@@ -4600,7 +4600,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         credential_service,
         secrets_manager: secrets_manager.clone(),
         webhook_sources: db_pool.as_ref().map(|pool| {
-            Arc::new(
+            let service =
                 aegis_orchestrator_core::application::webhook_source_service::WebhookSourceService::new(
                     Arc::new(
                         aegis_orchestrator_core::infrastructure::repositories::postgres_webhook_source::PgWebhookSourceRepository::new(
@@ -4608,8 +4608,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         ),
                     ),
                     secrets_manager.clone(),
-                ),
-            )
+                );
+            // A team's owner or admin may change any of its sources, not
+            // only their own (aegis-architecture ITEM-214).
+            Arc::new(match (team_repo_opt.clone(), membership_repo_opt.clone()) {
+                (Some(teams), Some(memberships)) => service.with_teams(teams, memberships),
+                _ => service,
+            })
         }),
         webhook_deliveries: match db_pool.as_ref() {
             Some(pool) => Arc::new(

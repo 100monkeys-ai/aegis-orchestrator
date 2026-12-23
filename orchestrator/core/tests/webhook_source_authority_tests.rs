@@ -1,0 +1,390 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # Only a webhook source's owner, or a team's Owner or Admin, changes it
+//!
+//! A delivery signed with a source's secret starts the source's workflow as
+//! the source's owner (`cli/src/daemon/handlers/stimulus.rs`,
+//! `start_registered_delivery`). In a team's workspace, then, a plain Member
+//! who is not the owner may not rotate the secret (and be answered the new
+//! one), delete the source, or register over it: each is refused before
+//! anything changes (aegis-architecture ITEM-214; the team-secret rule of
+//! ITEM-40 and ITEM-183, and ADR-166's Update of 2026-12-23 on Q-52). The
+//! source's owner, and an active Owner or Admin of the team, may. A team
+//! whose memberships cannot be read refuses everyone but the owner.
+
+use std::sync::{Arc, Mutex};
+
+use aegis_orchestrator_core::application::webhook_source_service::{
+    secret_path, WebhookSourceError, WebhookSourceService,
+};
+use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+use aegis_orchestrator_core::domain::repository::RepositoryError;
+use aegis_orchestrator_core::domain::schedule::ScheduleOwner;
+use aegis_orchestrator_core::domain::secrets::AccessContext;
+use aegis_orchestrator_core::domain::team::{
+    Membership, MembershipRepository, MembershipRole, MembershipStatus, Team, TeamId,
+    TeamRepository, TeamSlug,
+};
+use aegis_orchestrator_core::domain::tenancy::TenantTier;
+use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::domain::webhook_source::{
+    WebhookSource, WebhookSourceRepository, WebhookSourceSpec,
+};
+use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+use async_trait::async_trait;
+
+/// The team's owner.
+const ALICE: &str = "5e6f0000-alice";
+/// An admin.
+const BOB: &str = "7a8b0000-bob";
+/// A plain member, not the source's owner.
+const CAROL: &str = "9c0d0000-carol";
+/// A plain member who registers the source.
+const DAVE: &str = "1d2e0000-dave";
+
+fn person(sub: &str) -> UserIdentity {
+    UserIdentity {
+        sub: sub.to_string(),
+        realm_slug: "zaru-consumer".to_string(),
+        email: None,
+        email_verified: true,
+        name: None,
+        identity_kind: IdentityKind::ConsumerUser {
+            zaru_tier: ZaruTier::Pro,
+            tenant_id: TenantId::for_consumer_user(sub).unwrap(),
+        },
+    }
+}
+
+fn spec(workflow: &str) -> WebhookSourceSpec {
+    serde_json::from_value(serde_json::json!({ "workflow": workflow })).unwrap()
+}
+
+/// The registered sources, in memory.
+#[derive(Default)]
+struct Sources(Mutex<Vec<WebhookSource>>);
+
+#[async_trait]
+impl WebhookSourceRepository for Sources {
+    async fn save(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        spec: &WebhookSourceSpec,
+        owner: &ScheduleOwner,
+        created_by: &str,
+    ) -> Result<WebhookSource, RepositoryError> {
+        let saved = WebhookSource {
+            tenant_id: tenant.clone(),
+            name: name.to_string(),
+            spec: spec.clone(),
+            owner: owner.clone(),
+            created_by: created_by.to_string(),
+            created_at: chrono::Utc::now(),
+        };
+        let mut all = self.0.lock().unwrap();
+        all.retain(|s| !(&s.tenant_id == tenant && s.name == name));
+        all.push(saved.clone());
+        Ok(saved)
+    }
+    async fn get(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<Option<WebhookSource>, RepositoryError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| &s.tenant_id == tenant && s.name == name)
+            .cloned())
+    }
+    async fn list(&self, tenant: &TenantId) -> Result<Vec<WebhookSource>, RepositoryError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| &s.tenant_id == tenant)
+            .cloned()
+            .collect())
+    }
+    async fn delete(&self, tenant: &TenantId, name: &str) -> Result<bool, RepositoryError> {
+        let mut all = self.0.lock().unwrap();
+        let before = all.len();
+        all.retain(|s| !(&s.tenant_id == tenant && s.name == name));
+        Ok(all.len() != before)
+    }
+    async fn tenants_for(&self, name: &str) -> Result<Vec<TenantId>, RepositoryError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.name == name)
+            .map(|s| s.tenant_id.clone())
+            .collect())
+    }
+}
+
+/// One team.
+struct OneTeam(Team);
+
+#[async_trait]
+impl TeamRepository for OneTeam {
+    async fn save(&self, _: &Team) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_id(&self, id: &TeamId) -> Result<Option<Team>, RepositoryError> {
+        Ok((self.0.id == *id).then(|| self.0.clone()))
+    }
+    async fn find_by_slug(&self, _: &TeamSlug) -> Result<Option<Team>, RepositoryError> {
+        Ok(None)
+    }
+    async fn find_by_owner(&self, _: &str) -> Result<Vec<Team>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn find_by_tenant_id(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<Team>, RepositoryError> {
+        Ok((&self.0.tenant_id == tenant_id).then(|| self.0.clone()))
+    }
+    async fn delete(&self, _: &TeamId) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+/// The team's memberships.
+struct TeamMembers(Vec<Membership>);
+
+#[async_trait]
+impl MembershipRepository for TeamMembers {
+    async fn save(&self, _: &Membership) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_team(&self, team_id: &TeamId) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|m| m.team_id == *team_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_by_user(&self, user_id: &str) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|m| m.user_id == user_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_active_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|m| m.user_id == user_id && m.status == MembershipStatus::Active)
+            .cloned()
+            .collect())
+    }
+    async fn find_active_team_tenants_for_user(
+        &self,
+        _: &str,
+    ) -> Result<Vec<String>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn is_active_member(
+        &self,
+        user_id: &str,
+        team_id: &TeamId,
+    ) -> Result<bool, RepositoryError> {
+        Ok(self.0.iter().any(|m| {
+            m.user_id == user_id && m.team_id == *team_id && m.status == MembershipStatus::Active
+        }))
+    }
+    async fn count_active(&self, _: &TeamId) -> Result<u32, RepositoryError> {
+        Ok(self.0.len() as u32)
+    }
+    async fn revoke(&self, _: &TeamId, _: &str) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+struct World {
+    service: WebhookSourceService,
+    secrets: Arc<SecretsManager>,
+    team: TenantId,
+}
+
+/// A team with `ALICE` its owner, `BOB` an admin, `CAROL` and `DAVE`
+/// plain members; with `wired` false the service has no team store, as a
+/// node whose memberships cannot be read.
+fn world(wired: bool) -> World {
+    let team = Team::provision("Night Shift".into(), ALICE.into(), TenantTier::Business)
+        .expect("a team");
+    let tenant = team.tenant_id.clone();
+    let members = TeamMembers(vec![
+        Membership::new_active(team.id, ALICE.into(), MembershipRole::Owner),
+        Membership::new_active(team.id, BOB.into(), MembershipRole::Admin),
+        Membership::new_active(team.id, CAROL.into(), MembershipRole::Member),
+        Membership::new_active(team.id, DAVE.into(), MembershipRole::Member),
+    ]);
+    let secrets = Arc::new(SecretsManager::from_store(
+        Arc::new(TestSecretStore::new()),
+        Arc::new(EventBus::new(64)),
+    ));
+    let mut service = WebhookSourceService::new(Arc::new(Sources::default()), secrets.clone());
+    if wired {
+        service = service.with_teams(Arc::new(OneTeam(team)), Arc::new(members));
+    }
+    World {
+        service,
+        secrets,
+        team: tenant,
+    }
+}
+
+impl World {
+    /// The secret stored for `name` now.
+    async fn stored(&self, name: &str) -> Option<String> {
+        let at = secret_path(&self.team, name);
+        self.secrets
+            .read_secret(
+                &at.effective_mount(),
+                at.path(),
+                &AccessContext::system("webhook-source-authority-test"),
+            )
+            .await
+            .ok()?
+            .get("secret")
+            .map(|s| s.expose().to_string())
+    }
+
+    /// `DAVE` registers `ci`; answers its first secret.
+    async fn daves_source(&self) -> String {
+        let (saved, secret) = self
+            .service
+            .register(&self.team, "ci", spec("ci"), &person(DAVE))
+            .await
+            .expect("Dave registers ci");
+        assert_eq!(saved.owner.sub, DAVE);
+        secret.expect("a new source's secret")
+    }
+}
+
+fn is_refused(e: &WebhookSourceError) -> bool {
+    matches!(e, WebhookSourceError::Forbidden(_))
+}
+
+#[tokio::test]
+async fn a_member_cannot_rotate_another_members_source_secret() {
+    let w = world(true);
+    let first = w.daves_source().await;
+
+    let refused = w
+        .service
+        .rotate_secret(&w.team, "ci", &person(CAROL))
+        .await
+        .expect_err("Carol may not rotate Dave's source");
+    assert!(is_refused(&refused), "{refused:?}");
+    assert_eq!(w.stored("ci").await.as_deref(), Some(first.as_str()));
+}
+
+#[tokio::test]
+async fn a_member_cannot_delete_or_register_over_another_members_source() {
+    let w = world(true);
+    let first = w.daves_source().await;
+
+    let refused = w
+        .service
+        .delete(&w.team, "ci", &person(CAROL))
+        .await
+        .expect_err("Carol may not delete Dave's source");
+    assert!(is_refused(&refused), "{refused:?}");
+
+    let refused = w
+        .service
+        .register(&w.team, "ci", spec("carols-workflow"), &person(CAROL))
+        .await
+        .expect_err("Carol may not register over Dave's source");
+    assert!(is_refused(&refused), "{refused:?}");
+
+    let kept = w.service.get(&w.team, "ci").await.expect("still there");
+    assert_eq!(kept.owner.sub, DAVE);
+    assert_eq!(kept.spec.workflow, "ci");
+    assert_eq!(w.stored("ci").await.as_deref(), Some(first.as_str()));
+}
+
+#[tokio::test]
+async fn the_owner_and_a_teams_owner_or_admin_may_change_the_source() {
+    let w = world(true);
+    let first = w.daves_source().await;
+
+    let daves = w
+        .service
+        .rotate_secret(&w.team, "ci", &person(DAVE))
+        .await
+        .expect("Dave rotates his own source");
+    assert_ne!(daves, first);
+    assert_eq!(w.stored("ci").await.as_deref(), Some(daves.as_str()));
+
+    let bobs = w
+        .service
+        .rotate_secret(&w.team, "ci", &person(BOB))
+        .await
+        .expect("an admin rotates it");
+    assert_eq!(w.stored("ci").await.as_deref(), Some(bobs.as_str()));
+
+    w.service
+        .register(&w.team, "ci", spec("ci"), &person(ALICE))
+        .await
+        .expect("the team's owner registers over it");
+
+    w.service
+        .delete(&w.team, "ci", &person(ALICE))
+        .await
+        .expect("the team's owner deletes it");
+    assert!(w.service.get(&w.team, "ci").await.is_err());
+}
+
+#[tokio::test]
+async fn unread_memberships_refuse_everyone_but_the_sources_owner() {
+    let w = world(false);
+    w.daves_source().await;
+
+    for sub in [CAROL, ALICE] {
+        let refused = w
+            .service
+            .rotate_secret(&w.team, "ci", &person(sub))
+            .await
+            .expect_err("no team store: refused");
+        assert!(is_refused(&refused), "{sub}: {refused:?}");
+    }
+    w.service
+        .rotate_secret(&w.team, "ci", &person(DAVE))
+        .await
+        .expect("the owner still rotates his own source");
+}
+
+#[tokio::test]
+async fn a_person_changes_the_sources_of_their_own_workspace() {
+    let w = world(false);
+    let own = TenantId::for_consumer_user(DAVE).unwrap();
+    w.service
+        .register(&own, "ci", spec("ci"), &person(DAVE))
+        .await
+        .expect("registered");
+    w.service
+        .rotate_secret(&own, "ci", &person(DAVE))
+        .await
+        .expect("rotated");
+    w.service
+        .delete(&own, "ci", &person(DAVE))
+        .await
+        .expect("deleted");
+}

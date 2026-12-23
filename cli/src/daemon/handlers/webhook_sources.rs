@@ -37,6 +37,7 @@ fn refused(e: WebhookSourceError) -> Answer {
     let status = match e {
         WebhookSourceError::Invalid(_) => StatusCode::BAD_REQUEST,
         WebhookSourceError::NotFound(_) => StatusCode::NOT_FOUND,
+        WebhookSourceError::Forbidden(_) => StatusCode::FORBIDDEN,
         WebhookSourceError::Unavailable(_) | WebhookSourceError::Repository(_) => {
             StatusCode::SERVICE_UNAVAILABLE
         }
@@ -110,26 +111,31 @@ pub(crate) async fn get_webhook_source_handler(
     Ok(Json(view(&s)))
 }
 
+/// Delete a source: its owner, or a team's owner or an admin (ITEM-214).
 pub(crate) async fn delete_webhook_source_handler(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<TenantId>,
+    Extension(identity): Extension<UserIdentity>,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, Answer> {
     service(&state)?
-        .delete(&tenant, &name)
+        .delete(&tenant, &name, &identity)
         .await
         .map_err(refused)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// A new secret, answered once; the old one stops verifying.
+/// A new secret, answered once; the old one stops verifying. Only the
+/// source's owner, or a team's owner or an admin, rotates it: a delivery
+/// signed with it runs as the owner (aegis-architecture ITEM-214).
 pub(crate) async fn rotate_webhook_source_secret_handler(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<TenantId>,
+    Extension(identity): Extension<UserIdentity>,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, Answer> {
     let secret = service(&state)?
-        .rotate_secret(&tenant, &name)
+        .rotate_secret(&tenant, &name, &identity)
         .await
         .map_err(refused)?;
     Ok(Json(json!({ "name": name, "secret": secret,

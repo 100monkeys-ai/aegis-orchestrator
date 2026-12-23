@@ -8,16 +8,21 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::application::registration_authority::holds_registration_authority;
 use crate::domain::iam::UserIdentity;
 use crate::domain::repository::RepositoryError;
 use crate::domain::schedule::ScheduleOwner;
 use crate::domain::secrets::{AccessContext, SecretPath, SensitiveString};
 use crate::domain::shared_kernel::TenantId;
+use crate::domain::team::{MembershipRepository, TeamRepository};
 use crate::domain::webhook_source::{WebhookSource, WebhookSourceRepository, WebhookSourceSpec};
 use crate::infrastructure::secrets_manager::SecretsManager;
 use crate::presentation::webhook_guard::WebhookSecretProvider;
 
 const SECRET_FIELD: &str = "secret";
+
+/// The sentence a caller who may not change a source is refused with.
+pub const NOT_YOURS_REFUSAL: &str = "Only the source's owner, or the team's owner or an admin, can change this webhook source; a delivery it verifies runs as its owner.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum WebhookSourceError {
@@ -25,6 +30,10 @@ pub enum WebhookSourceError {
     Invalid(Vec<String>),
     #[error("no webhook source named {0}")]
     NotFound(String),
+    /// The caller is neither the source's owner nor an active owner or
+    /// admin of the team (aegis-architecture ITEM-214).
+    #[error("{0}")]
+    Forbidden(String),
     #[error("{0}")]
     Unavailable(String),
     #[error("{0}")]
@@ -34,6 +43,11 @@ pub enum WebhookSourceError {
 pub struct WebhookSourceService {
     repo: Arc<dyn WebhookSourceRepository>,
     secrets: Arc<SecretsManager>,
+    /// The teams and memberships, for whether a caller is an active owner
+    /// or admin of a team's workspace; without them only a source's owner
+    /// changes it.
+    teams: Option<Arc<dyn TeamRepository>>,
+    memberships: Option<Arc<dyn MembershipRepository>>,
 }
 
 /// Where a source's secret lives: `webhooks/<name>` in the tenant's own
@@ -57,12 +71,59 @@ fn new_secret() -> String {
 
 impl WebhookSourceService {
     pub fn new(repo: Arc<dyn WebhookSourceRepository>, secrets: Arc<SecretsManager>) -> Self {
-        Self { repo, secrets }
+        Self {
+            repo,
+            secrets,
+            teams: None,
+            memberships: None,
+        }
+    }
+
+    /// Wire the team store, so an active owner or admin of a team may
+    /// change any of the team's sources, not only their own.
+    pub fn with_teams(
+        mut self,
+        teams: Arc<dyn TeamRepository>,
+        memberships: Arc<dyn MembershipRepository>,
+    ) -> Self {
+        self.teams = Some(teams);
+        self.memberships = Some(memberships);
+        self
+    }
+
+    /// Refuse `caller` unless they own `source` or hold `tenant`'s
+    /// authority: their own personal workspace, or a team's in which they
+    /// are an active owner or admin. A delivery the source verifies starts
+    /// its workflow as its owner, so whoever holds its secret, or chooses
+    /// its workflow and inputs, acts as that person (aegis-architecture
+    /// ITEM-214; the team-secret rule of ITEM-40). Memberships that cannot
+    /// be read admit only the owner.
+    async fn may_change(
+        &self,
+        tenant: &TenantId,
+        source: &WebhookSource,
+        caller: &UserIdentity,
+    ) -> Result<(), WebhookSourceError> {
+        if !caller.sub.is_empty() && source.owner.sub == caller.sub {
+            return Ok(());
+        }
+        if holds_registration_authority(
+            self.teams.as_deref(),
+            self.memberships.as_deref(),
+            &caller.sub,
+            tenant,
+        )
+        .await
+        {
+            return Ok(());
+        }
+        Err(WebhookSourceError::Forbidden(NOT_YOURS_REFUSAL.to_string()))
     }
 
     /// Register or update `name` for `tenant`, owned by `owner`. A new source
     /// gets a generated secret, answered here once and never again; an update
-    /// keeps its secret.
+    /// keeps its secret, and is refused unless `owner` may change the
+    /// source as it stands.
     pub async fn register(
         &self,
         tenant: &TenantId,
@@ -76,8 +137,11 @@ impl WebhookSourceService {
         }
         let projection = ScheduleOwner::from_identity(owner)
             .map_err(|e| WebhookSourceError::Invalid(vec![e]))?;
-        let existed = self.repo.get(tenant, name).await?.is_some();
-        let secret = if existed {
+        let existing = self.repo.get(tenant, name).await?;
+        if let Some(source) = &existing {
+            self.may_change(tenant, source, owner).await?;
+        }
+        let secret = if existing.is_some() {
             None
         } else {
             Some(self.store_secret(tenant, name).await?)
@@ -89,13 +153,16 @@ impl WebhookSourceService {
         Ok((saved, secret))
     }
 
-    /// A new secret for `name`, answered once; the old one stops verifying.
+    /// A new secret for `name`, answered once to `caller`, who must be
+    /// allowed to change the source; the old one stops verifying.
     pub async fn rotate_secret(
         &self,
         tenant: &TenantId,
         name: &str,
+        caller: &UserIdentity,
     ) -> Result<String, WebhookSourceError> {
-        self.get(tenant, name).await?;
+        let source = self.get(tenant, name).await?;
+        self.may_change(tenant, &source, caller).await?;
         self.store_secret(tenant, name).await
     }
 
@@ -138,7 +205,15 @@ impl WebhookSourceService {
         Ok(self.repo.list(tenant).await?)
     }
 
-    pub async fn delete(&self, tenant: &TenantId, name: &str) -> Result<(), WebhookSourceError> {
+    /// Delete `name` and its secret, for a `caller` allowed to change it.
+    pub async fn delete(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        caller: &UserIdentity,
+    ) -> Result<(), WebhookSourceError> {
+        let source = self.get(tenant, name).await?;
+        self.may_change(tenant, &source, caller).await?;
         if !self.repo.delete(tenant, name).await? {
             return Err(WebhookSourceError::NotFound(name.to_string()));
         }
