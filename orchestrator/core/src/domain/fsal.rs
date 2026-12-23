@@ -1893,6 +1893,41 @@ impl AegisFSAL {
         Ok(attrs)
     }
 
+    /// The storage path a quota or a usage of `path` in the handle's volume
+    /// reaches: the volume's own root for `/`, else the path under it, both
+    /// resolved by the volume's record after the handle's execution is
+    /// authorized and the path sanitized (zaru ITEM-1470, ADR-064 §3).
+    async fn quota_path(&self, handle: &AegisFileHandle, path: &str) -> Result<String, FsalError> {
+        let volume = self.authorize_handle(handle).await?;
+        let canonical = self.path_sanitizer.canonicalize(path, Some("/"))?;
+        let canonical = canonical.to_string_lossy();
+        Ok(if canonical == "/" {
+            self.routed_usage_path(&volume)
+        } else {
+            self.routed_storage_path(&volume, &canonical)
+        })
+    }
+
+    /// Set the quota of `path` in the handle's volume, `/` for the whole
+    /// volume (zaru ITEM-1470).
+    pub async fn set_quota(
+        &self,
+        handle: &AegisFileHandle,
+        path: &str,
+        bytes: u64,
+    ) -> Result<(), FsalError> {
+        let full_path = self.quota_path(handle, path).await?;
+        self.storage_provider.set_quota(&full_path, bytes).await?;
+        Ok(())
+    }
+
+    /// The bytes `path` in the handle's volume uses, `/` for the whole
+    /// volume (zaru ITEM-1470).
+    pub async fn get_usage(&self, handle: &AegisFileHandle, path: &str) -> Result<u64, FsalError> {
+        let full_path = self.quota_path(handle, path).await?;
+        Ok(self.storage_provider.get_usage(&full_path).await?)
+    }
+
     /// List directory contents (readdir)
     #[allow(clippy::too_many_arguments)]
     pub async fn readdir(

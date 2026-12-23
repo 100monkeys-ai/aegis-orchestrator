@@ -118,6 +118,17 @@ impl RemoteStorageServiceHandler {
             .map_err(|e| Status::invalid_argument(format!("Invalid volume_id: {e}")))
     }
 
+    /// The sentinel's handle of `path` in the volume a peer names, once its
+    /// `volume_id` parses as a volume id (zaru ITEM-1470).
+    fn volume_handle(volume_id: &str, path: &str) -> Result<AegisFileHandle, Status> {
+        let volume_id = Self::parse_volume_id(volume_id)?;
+        Ok(AegisFileHandle::new(
+            Self::sentinel_execution_id(),
+            volume_id,
+            path,
+        ))
+    }
+
     /// System-level access policy granting full read/write.
     ///
     /// The SEAL envelope already authenticates the caller as a trusted AEGIS node
@@ -273,18 +284,14 @@ impl RemoteStorageService for RemoteStorageServiceHandler {
         let req = request.into_inner();
         self.authenticate(req.envelope).await?;
 
-        // Sanitize path before building full path to prevent traversal.
-        let sanitized = self.sanitize_path(&req.path)?;
-        let path = Self::full_path(&req.volume_id, &sanitized);
-
+        // The volume id parses, and the FSAL authorizes, sanitizes and
+        // resolves the path from the volume's record (zaru ITEM-1470).
         // TODO: emit StorageEvent for quota administrative operations.
-        // set_quota is an administrative operation not covered by FSAL;
-        // delegate directly to the storage provider.
+        let handle = Self::volume_handle(&req.volume_id, &req.path)?;
         self.fsal
-            .storage_provider()
-            .set_quota(&path, req.bytes)
+            .set_quota(&handle, &req.path, req.bytes)
             .await
-            .map_err(|e| Self::storage_err_to_status(&e))?;
+            .map_err(Self::fsal_err_to_status)?;
 
         Ok(Response::new(Self::ok_response()))
     }
@@ -296,16 +303,14 @@ impl RemoteStorageService for RemoteStorageServiceHandler {
         let req = request.into_inner();
         self.authenticate(req.envelope).await?;
 
-        // Sanitize path before building full path to prevent traversal.
-        let sanitized = self.sanitize_path(&req.path)?;
-        let path = Self::full_path(&req.volume_id, &sanitized);
-
+        // The volume id parses, and the FSAL authorizes, sanitizes and
+        // resolves the path from the volume's record (zaru ITEM-1470).
+        let handle = Self::volume_handle(&req.volume_id, &req.path)?;
         let bytes_used = self
             .fsal
-            .storage_provider()
-            .get_usage(&path)
+            .get_usage(&handle, &req.path)
             .await
-            .map_err(|e| Self::storage_err_to_status(&e))?;
+            .map_err(Self::fsal_err_to_status)?;
 
         Ok(Response::new(GetUsageResponse { bytes_used }))
     }
@@ -1270,5 +1275,138 @@ mod tests {
             has_violation,
             "Expected FilesystemPolicyViolation event, got: {events:?}"
         );
+    }
+
+    /// Storage provider that records every path a quota or a usage reaches.
+    struct RecordingStorage {
+        reached: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl StorageProvider for RecordingStorage {
+        async fn create_directory(&self, _: &str) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn delete_directory(&self, _: &str) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn set_quota(&self, path: &str, _: u64) -> Result<(), StorageError> {
+            self.reached.lock().unwrap().push(path.to_string());
+            Ok(())
+        }
+        async fn get_usage(&self, path: &str) -> Result<u64, StorageError> {
+            self.reached.lock().unwrap().push(path.to_string());
+            Ok(0)
+        }
+        async fn health_check(&self) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn open_file(&self, _: &str, _: OpenMode) -> Result<FileHandle, StorageError> {
+            Ok(FileHandle(vec![1, 2, 3]))
+        }
+        async fn read_at(&self, _: &FileHandle, _: u64, _: usize) -> Result<Vec<u8>, StorageError> {
+            Ok(vec![])
+        }
+        async fn write_at(
+            &self,
+            _: &FileHandle,
+            _: u64,
+            data: &[u8],
+        ) -> Result<usize, StorageError> {
+            Ok(data.len())
+        }
+        async fn close_file(&self, _: &FileHandle) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn stat(&self, _: &str) -> Result<FileAttributes, StorageError> {
+            Err(StorageError::NotFound(
+                "recording storage holds no files".into(),
+            ))
+        }
+        async fn readdir(&self, _: &str) -> Result<Vec<SDirEntry>, StorageError> {
+            Ok(vec![])
+        }
+        async fn create_file(&self, _: &str, _: u32) -> Result<FileHandle, StorageError> {
+            Ok(FileHandle(vec![1, 2, 3]))
+        }
+        async fn delete_file(&self, _: &str) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn rename(&self, _: &str, _: &str) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+
+    /// zaru ITEM-1470 (ADR-064 §3): a peer's `volume_id` is parsed before
+    /// anything is built from it. `set_quota` and `get_usage` formatted the
+    /// raw string into `/aegis/volumes/{volume_id}{path}`, so a peer node
+    /// could name any path, another tenant's volume included.
+    #[test]
+    fn a_quota_or_usage_volume_id_that_is_not_a_volume_is_refused() {
+        for volume_id in ["../tenant-b/other", "tenant-b/v", ""] {
+            let refused = RemoteStorageServiceHandler::volume_handle(volume_id, "/");
+            assert!(
+                matches!(refused, Err(ref status) if status.code() == tonic::Code::InvalidArgument),
+                "{volume_id:?}: {refused:?}"
+            );
+        }
+    }
+
+    /// zaru ITEM-1470: a quota and a usage reach the path the volume's own
+    /// record resolves to (`/aegis/volumes/{tenant}/{volume}` for SeaweedFS),
+    /// through the FSAL's authorization and path sanitizer, never a path
+    /// built from the request.
+    #[tokio::test]
+    async fn quota_and_usage_reach_the_volumes_own_path_through_the_fsal() {
+        let volume_id = VolumeId::new();
+        let volume_repo = Arc::new(InMemoryVolumeRepository::new());
+        volume_repo
+            .save(&make_sentinel_volume(volume_id))
+            .await
+            .unwrap();
+        let storage = Arc::new(RecordingStorage {
+            reached: Mutex::new(Vec::new()),
+        });
+        let fsal = build_fsal(storage.clone(), volume_repo, Arc::new(NoopPublisher));
+        let handle =
+            RemoteStorageServiceHandler::volume_handle(&volume_id.to_string(), "/").unwrap();
+
+        fsal.set_quota(&handle, "/", 5_000)
+            .await
+            .expect("the volume's quota is set");
+        fsal.get_usage(&handle, "/")
+            .await
+            .expect("the volume's usage is read");
+        let own = format!("/aegis/volumes/test/{volume_id}");
+        assert_eq!(*storage.reached.lock().unwrap(), vec![own.clone(), own]);
+
+        let climbed = fsal.get_usage(&handle, "/../../other").await;
+        assert!(
+            matches!(climbed, Err(FsalError::PathSanitization(_))),
+            "{climbed:?}"
+        );
+    }
+
+    /// zaru ITEM-1470: the quota of a volume the execution does not hold is
+    /// refused before storage is reached; ownership is the FSAL's check.
+    #[tokio::test]
+    async fn the_quota_of_a_volume_not_held_is_refused() {
+        let volume_id = VolumeId::new();
+        let mut volume = make_sentinel_volume(volume_id);
+        volume.ownership = VolumeOwnership::Execution {
+            execution_id: ExecutionId::new(),
+        };
+        let volume_repo = Arc::new(InMemoryVolumeRepository::new());
+        volume_repo.save(&volume).await.unwrap();
+        let storage = Arc::new(RecordingStorage {
+            reached: Mutex::new(Vec::new()),
+        });
+        let fsal = build_fsal(storage.clone(), volume_repo, Arc::new(NoopPublisher));
+        let handle =
+            RemoteStorageServiceHandler::volume_handle(&volume_id.to_string(), "/").unwrap();
+
+        assert!(fsal.set_quota(&handle, "/", 1).await.is_err());
+        assert!(fsal.get_usage(&handle, "/").await.is_err());
+        assert!(storage.reached.lock().unwrap().is_empty());
     }
 }
