@@ -13,6 +13,7 @@
 //! fresh keys from the realm's `jwks_uri` endpoint. Cache refresh events are
 //! published to the [`EventBus`] for audit.
 
+use crate::domain::api_scope::ApiScope;
 use crate::domain::events::IamEvent;
 use crate::domain::iam::{
     AegisRole, FamilyRealmOwner, IamError, IdentityKind, IdentityProvider, IdentityRealm,
@@ -519,7 +520,10 @@ impl StandardIamService {
 
     /// Whether a verified token may stand as its realm configures (Zaru
     /// ADR-0088 Q4, O3): a family's token, or another client's in a realm
-    /// naming its own, only as an MCP connection's.
+    /// naming its own, only as an MCP connection's. A session of such a
+    /// realm is bound to the client Keycloak authenticated: its token names
+    /// one of the realm's own clients and carries a scope of
+    /// [`ApiScope`], which the realm grants to those clients alone.
     fn admit_client(
         &self,
         realm: &IdentityRealm,
@@ -554,6 +558,18 @@ impl StandardIamService {
                     ),
                 });
             }
+            if !scope
+                .split_whitespace()
+                .any(|granted| ApiScope::parse(granted).is_some())
+            {
+                return Err(IamError::InvalidClaimValue {
+                    claim: "scope".to_string(),
+                    value: format!(
+                        "a session of realm '{}' carries a scope granted to its own clients; this token has none",
+                        realm.realm_slug
+                    ),
+                });
+            }
         }
         Ok(())
     }
@@ -581,15 +597,25 @@ impl StandardIamService {
                 // to the global `zaru-consumer` tenant — that would let one
                 // user's data accidentally land in another's tenant scope.
                 //
+                // A connection's tenant is always its person's own, from
+                // `sub`: the claim is read from the realm's own clients'
+                // tokens only.
+                //
                 // Resolution order:
                 //   1. Use the explicit claim value when it parses as a TenantId.
                 //   2. Otherwise derive the canonical per-user slug from `sub`.
                 //   3. If derivation also fails (e.g. unusable `sub`), reject
                 //      the JWT.
+                let connection = claims
+                    .extra
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(crate::domain::iam::is_connection_scope);
                 let tenant_id = match claims
                     .extra
                     .get(&self.claims_config.tenant_id)
                     .and_then(|v| v.as_str())
+                    .filter(|_| !connection)
                 {
                     Some(slug) => match crate::domain::tenant::TenantId::from_string(slug) {
                         Ok(t) => t,
@@ -611,11 +637,13 @@ impl StandardIamService {
                         }
                     },
                     None => {
-                        tracing::warn!(
-                            claim = %self.claims_config.tenant_id,
-                            sub = %claims.sub,
-                            "tenant_id claim absent from token; deriving per-user tenant from `sub`"
-                        );
+                        if !connection {
+                            tracing::warn!(
+                                claim = %self.claims_config.tenant_id,
+                                sub = %claims.sub,
+                                "tenant_id claim absent from token; deriving per-user tenant from `sub`"
+                            );
+                        }
                         crate::domain::tenant::TenantId::for_consumer_user(&claims.sub).map_err(
                             |e| IamError::InvalidTenantSlug {
                                 slug: String::new(),
@@ -2763,11 +2791,89 @@ mod tests {
         let service = test_service_with_mcp_realms();
         populate_mcp_realms(&service).await;
         for azp in ["zaru-client", "aegis-cli"] {
-            let token = sign_test_jwt(token_claims(TEST_ISSUER, azp, "openid profile"));
-            service
+            for scope in [
+                "openid profile agent:list execution:read",
+                "openid credential:read",
+            ] {
+                let token = sign_test_jwt(token_claims(TEST_ISSUER, azp, scope));
+                service
+                    .validate_token(&token)
+                    .await
+                    .unwrap_or_else(|e| panic!("{azp}, {scope:?}: {e:?}"));
+            }
+        }
+    }
+
+    /// A session is bound to the client Keycloak authenticated: beside the
+    /// client's name its token carries a scope granted to the realm's own
+    /// clients.
+    #[tokio::test]
+    async fn a_session_without_a_scope_of_the_realms_own_clients_is_refused() {
+        let service = test_service_with_mcp_realms();
+        populate_mcp_realms(&service).await;
+        for scope in [
+            "openid profile email roles",
+            "offline_access",
+            "openid agent",
+            "openid agent:no-such-act",
+            "",
+        ] {
+            let token = sign_test_jwt(token_claims(TEST_ISSUER, "zaru-client", scope));
+            let err = service
                 .validate_token(&token)
                 .await
-                .unwrap_or_else(|e| panic!("{azp}: {e:?}"));
+                .expect_err("a session carries a scope granted to the realm's own clients");
+            assert!(
+                matches!(err, IamError::InvalidClaimValue { ref claim, .. } if claim == "scope"),
+                "{scope:?}: got {err:?}"
+            );
+        }
+        let mut claims = token_claims(TEST_ISSUER, "zaru-client", "");
+        claims
+            .as_object_mut()
+            .expect("claims are an object")
+            .remove("scope");
+        assert!(service
+            .validate_token(&sign_test_jwt(claims))
+            .await
+            .is_err());
+    }
+
+    async fn consumer_tenant_of(
+        service: &StandardIamService,
+        azp: &str,
+        scope: &str,
+        tenant_id: &str,
+    ) -> String {
+        let mut claims = token_claims(TEST_ISSUER, azp, scope);
+        claims["tenant_id"] = serde_json::json!(tenant_id);
+        let validated = service
+            .validate_token(&sign_test_jwt(claims))
+            .await
+            .expect("the token is accepted");
+        match validated.identity.identity_kind {
+            IdentityKind::ConsumerUser { tenant_id, .. } => tenant_id.as_str().to_string(),
+            other => panic!("expected ConsumerUser, got {other:?}"),
+        }
+    }
+
+    /// The realm's own clients' tokens carry the tenant the platform keeps
+    /// for the person (ADR-097); a connection's tenant is the person's own,
+    /// from `sub`.
+    #[tokio::test]
+    async fn a_connections_tenant_is_its_persons_own() {
+        let service = test_service_with_mcp_realms();
+        populate_mcp_realms(&service).await;
+        assert_eq!(
+            consumer_tenant_of(&service, "zaru-client", "openid agent:list", "u-kept").await,
+            "u-kept"
+        );
+        for azp in [DCR_CLIENT, "zaru-client"] {
+            assert_eq!(
+                consumer_tenant_of(&service, azp, "openid zaru-mcp agent:list", "u-kept").await,
+                "u-person1",
+                "{azp}"
+            );
         }
     }
 

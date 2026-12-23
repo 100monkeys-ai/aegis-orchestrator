@@ -2205,7 +2205,10 @@ pub struct IamRealmConfig {
     /// client is accepted only as an MCP connection's (`scope` holding
     /// `zaru-mcp`): anonymous dynamic registration lets any client obtain a
     /// person's token, and one registered without the connection scope must
-    /// not act as the person's own session (Zaru ADR-0088 O3).
+    /// not act as the person's own session (Zaru ADR-0088 O3). The realm
+    /// grants every client named here at least one of the scopes core
+    /// defines (`domain::api_scope`), such as `agent:list`, and grants those
+    /// to no other client: a session's token without one is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub first_party_clients: Vec<String>,
 }
