@@ -52,6 +52,38 @@ fi
 # Ensure FUSE mount directory is writable by aegis user
 chown aegis:aegis /tmp/aegis-fuse-mounts 2>/dev/null || true
 
+# Each folder of /app/platform is one platform service's volume, where the
+# runtime writes that service's certificate as aegis (AEGIS ADR-171 U3). A
+# volume another image's container mounted first, as the temporal worker's
+# does, belongs to root, and the runtime could write nothing there. Such a
+# folder is given to aegis; one that is aegis's is left as it is. The files in
+# it are left too, since the runtime replaces each one whole. No link is
+# followed: /app is aegis's, so a link there could lead root anywhere.
+give_platform_volumes() {
+  if [ -L /app/platform ]; then
+    echo "runtime-entrypoint: /app/platform is a link, so no platform volume is given to aegis" >&2
+    return 0
+  fi
+  aegis_owner="$(id -u aegis):$(id -g aegis)"
+  for volume in /app/platform/*; do
+    if [ -L "$volume" ] || [ ! -d "$volume" ]; then
+      continue
+    fi
+    owner="$(stat -c '%u:%g' "$volume" 2>/dev/null || echo unknown)"
+    if [ "$owner" = "$aegis_owner" ]; then
+      continue
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+      echo "runtime-entrypoint: not started as root, so $volume (owner $owner) cannot be given to aegis ($aegis_owner): its service gets no certificate" >&2
+    elif chown -h "$aegis_owner" "$volume"; then
+      echo "runtime-entrypoint: $volume (owner $owner) now belongs to aegis ($aegis_owner)" >&2
+    else
+      echo "runtime-entrypoint: could not give $volume (owner $owner) to aegis ($aegis_owner): its service gets no certificate" >&2
+    fi
+  done
+}
+give_platform_volumes
+
 # Drop root privileges and run runtime in foreground as PID 1 child under tini.
 # With `sh -c`, first arg after `--` becomes $0, so exec must include $0.
 exec su -s /bin/sh aegis -c 'exec "$0" "$@"' -- "$@"
