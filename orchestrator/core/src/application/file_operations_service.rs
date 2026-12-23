@@ -212,17 +212,18 @@ impl FileOperationsService {
         Ok(routed)
     }
 
-    /// The answer for `error`, a storage failure at `routed`, the volume's
-    /// own path for the caller's `requested`. A missing path is
-    /// `NotFound(requested)`; a path of the wrong kind for what was
-    /// `expected` is `NotADirectory(requested)` or `IsDirectory(requested)`,
-    /// the kind read from storage's entry by `stat`; anything else is `Fsal`
-    /// with the storage error's text, for the server's log only. No answer
-    /// but `Fsal` carries a storage root, a routed path or a filer URL.
+    /// The answer for `error`, a storage failure at the caller's `requested`
+    /// path in `volume`. A missing path is `NotFound(requested)`; a path of
+    /// the wrong kind for what was `expected` is `NotADirectory(requested)`
+    /// or `IsDirectory(requested)`, the kind read from storage's entry by a
+    /// stat through the FSAL (ADR-079 SD2; DEC-79 CLAUSE-722); anything else
+    /// is `Fsal` with the storage error's text, for the server's log only.
+    /// No answer but `Fsal` carries a storage root, a routed path or a filer
+    /// URL.
     async fn storage_failure(
         &self,
         requested: &str,
-        routed: &str,
+        volume: &crate::domain::volume::Volume,
         expected: Expected,
         error: StorageError,
     ) -> FileOperationsError {
@@ -236,7 +237,7 @@ impl FileOperationsService {
             }
             _ => {}
         }
-        match self.fsal.storage_provider().stat(routed).await {
+        match self.fsal.getattr_for_user(volume, requested).await {
             Ok(attrs) => match (expected, attrs.file_type) {
                 (Expected::Directory | Expected::NewDirectory, FileType::File) => {
                     FileOperationsError::NotADirectory(requested.to_string())
@@ -246,7 +247,9 @@ impl FileOperationsService {
                 }
                 _ => FileOperationsError::Fsal(error.to_string()),
             },
-            Err(StorageError::FileNotFound(_) | StorageError::NotFound(_)) if !creates => {
+            Err(FsalError::Storage(StorageError::FileNotFound(_) | StorageError::NotFound(_)))
+                if !creates =>
+            {
                 FileOperationsError::NotFound(requested.to_string())
             }
             Err(_) => FileOperationsError::Fsal(error.to_string()),
@@ -254,18 +257,18 @@ impl FileOperationsService {
     }
 
     /// The answer for `error`, an FSAL failure of a person's operation at
-    /// `routed`: a storage failure is answered by [`Self::storage_failure`],
-    /// any other as the FSAL's own.
+    /// the caller's `requested` path in `volume`: a storage failure is
+    /// answered by [`Self::storage_failure`], any other as the FSAL's own.
     async fn fsal_failure(
         &self,
         requested: &str,
-        routed: &str,
+        volume: &crate::domain::volume::Volume,
         expected: Expected,
         error: FsalError,
     ) -> FileOperationsError {
         match error {
             FsalError::Storage(error) => {
-                self.storage_failure(requested, routed, expected, error)
+                self.storage_failure(requested, volume, expected, error)
                     .await
             }
             other => other.into(),
@@ -283,7 +286,7 @@ impl FileOperationsService {
             .fsal
             .authorize_for_user(tenant_id, owner, volume_id)
             .await?;
-        let full_path = self.sanitize_and_resolve(path, &volume)?;
+        self.sanitize_and_resolve(path, &volume)?;
 
         // The entry's kind decides a listing of a file, before anything is
         // listed: a provider's listing of a file fails in its own way (the
@@ -297,7 +300,7 @@ impl FileOperationsService {
             Ok(_) => {}
             Err(e) => {
                 return Err(self
-                    .fsal_failure(path, &full_path, Expected::Directory, e)
+                    .fsal_failure(path, &volume, Expected::Directory, e)
                     .await);
             }
         }
@@ -306,7 +309,7 @@ impl FileOperationsService {
             Ok(entries) => entries,
             Err(e) => {
                 return Err(self
-                    .fsal_failure(path, &full_path, Expected::Directory, e)
+                    .fsal_failure(path, &volume, Expected::Directory, e)
                     .await)
             }
         };
@@ -334,7 +337,7 @@ impl FileOperationsService {
             .fsal
             .authorize_for_user(tenant_id, owner, volume_id)
             .await?;
-        let full_path = self.sanitize_and_resolve(path, &volume)?;
+        self.sanitize_and_resolve(path, &volume)?;
 
         // The entry's kind decides a read of a directory, before it is
         // opened: a provider may open a directory and read its listing as
@@ -345,7 +348,7 @@ impl FileOperationsService {
                 return Err(FileOperationsError::IsDirectory(path.to_string()));
             }
             Ok(attrs) => attrs,
-            Err(e) => return Err(self.fsal_failure(path, &full_path, Expected::File, e).await),
+            Err(e) => return Err(self.fsal_failure(path, &volume, Expected::File, e).await),
         };
 
         let data = match self
@@ -354,7 +357,7 @@ impl FileOperationsService {
             .await
         {
             Ok(data) => data,
-            Err(e) => return Err(self.fsal_failure(path, &full_path, Expected::File, e).await),
+            Err(e) => return Err(self.fsal_failure(path, &volume, Expected::File, e).await),
         };
 
         let content_type = guess_content_type(path);
@@ -407,29 +410,16 @@ impl FileOperationsService {
             }
         }
 
-        let storage = self.fsal.storage_provider();
-        let handle = match storage.create_file(&full_path, 0o644).await {
-            Ok(handle) => handle,
-            Err(e) => {
-                return Err(self
-                    .storage_failure(path, &full_path, Expected::NewFile, e)
-                    .await)
-            }
-        };
-
-        let written = storage.write_at(&handle, 0, data).await;
-        let _ = storage.close_file(&handle).await;
-        if let Err(e) = written {
-            // The file was created and may hold part of the bytes: its count
-            // is read again in full.
-            self.fsal.forget_user_usage(&volume);
-            return Err(self
-                .storage_failure(path, &full_path, Expected::NewFile, e)
-                .await);
+        // Written through the FSAL (ADR-079 SD2; DEC-79 CLAUSE-722), which
+        // counts the admitted bytes and records the write naming the person.
+        match self
+            .fsal
+            .write_for_user(&volume, owner, path, data, &admission)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.fsal_failure(path, &volume, Expected::NewFile, e).await),
         }
-        self.fsal.record_user_write(&admission, data.len() as u64);
-
-        Ok(())
     }
 
     /// Write a file with size limits resolved from the caller's tier.
@@ -463,23 +453,15 @@ impl FileOperationsService {
             .fsal
             .authorize_for_user(tenant_id, owner, volume_id)
             .await?;
-        let full_path = self.sanitize_and_resolve(path, &volume)?;
+        self.sanitize_and_resolve(path, &volume)?;
 
-        // Try file first, then directory
-        let storage = self.fsal.storage_provider();
-        let deleted = match storage.delete_file(&full_path).await {
-            Err(StorageError::FileNotFound(_)) | Err(StorageError::NotFound(_)) => {
-                storage.delete_directory(&full_path).await
-            }
-            other => other,
-        };
-        match deleted {
-            Ok(()) => {
-                self.fsal.forget_user_usage(&volume);
-                Ok(())
-            }
+        // A file, else a directory, deleted through the FSAL (ADR-079 SD2;
+        // DEC-79 CLAUSE-722), which drops the volume's count and records the
+        // delete naming the person.
+        match self.fsal.delete_for_user(&volume, owner, path).await {
+            Ok(()) => Ok(()),
             Err(e) => Err(self
-                .storage_failure(path, &full_path, Expected::Existing, e)
+                .fsal_failure(path, &volume, Expected::Existing, e)
                 .await),
         }
     }
@@ -495,7 +477,7 @@ impl FileOperationsService {
             .fsal
             .authorize_for_user(tenant_id, owner, volume_id)
             .await?;
-        let full_path = self.sanitize_and_resolve(path, &volume)?;
+        self.sanitize_and_resolve(path, &volume)?;
 
         match self
             .fsal
@@ -504,7 +486,7 @@ impl FileOperationsService {
         {
             Ok(()) => Ok(()),
             Err(e) => Err(self
-                .fsal_failure(path, &full_path, Expected::NewDirectory, e)
+                .fsal_failure(path, &volume, Expected::NewDirectory, e)
                 .await),
         }
     }
@@ -521,21 +503,15 @@ impl FileOperationsService {
             .fsal
             .authorize_for_user(tenant_id, owner, volume_id)
             .await?;
-        let from_full = self.sanitize_and_resolve(from, &volume)?;
-        let to_full = self.sanitize_and_resolve(to, &volume)?;
+        self.sanitize_and_resolve(from, &volume)?;
+        self.sanitize_and_resolve(to, &volume)?;
 
-        match self
-            .fsal
-            .storage_provider()
-            .rename(&from_full, &to_full)
-            .await
-        {
-            Ok(()) => {
-                self.fsal.forget_user_usage(&volume);
-                Ok(())
-            }
+        // Moved through the FSAL (ADR-079 SD2; DEC-79 CLAUSE-722), which drops
+        // the volume's count and records the move naming the person.
+        match self.fsal.rename_for_user(&volume, owner, from, to).await {
+            Ok(()) => Ok(()),
             Err(e) => Err(self
-                .storage_failure(from, &from_full, Expected::Existing, e)
+                .fsal_failure(from, &volume, Expected::Existing, e)
                 .await),
         }
     }
@@ -551,13 +527,13 @@ impl FileOperationsService {
             .fsal
             .authorize_for_user(tenant_id, owner, volume_id)
             .await?;
-        let full_path = self.sanitize_and_resolve(path, &volume)?;
+        self.sanitize_and_resolve(path, &volume)?;
 
         let attrs = match self.fsal.getattr_for_user(&volume, path).await {
             Ok(attrs) => attrs,
             Err(e) => {
                 return Err(self
-                    .fsal_failure(path, &full_path, Expected::Existing, e)
+                    .fsal_failure(path, &volume, Expected::Existing, e)
                     .await)
             }
         };
@@ -1071,19 +1047,33 @@ mod tests {
         assert!(!super::stays_under("/../../etc", root));
     }
 
-    /// AEGIS ADR-079 SD2 (DEC-79 CLAUSE-722; aegis-architecture ITEM-177): a
-    /// person's listing, read, stat and mkdir go through the FSAL's person
-    /// operations, never straight to the storage provider, so each is
-    /// sanitized, served from the write-back queue and recorded as a storage
-    /// event naming the person.
+    /// AEGIS ADR-079 SD2 (DEC-79 CLAUSE-722; aegis-architecture ITEM-177 and
+    /// its follow-up for writes): a person's listing, read, stat, mkdir,
+    /// write, delete and move go through the FSAL's person operations, never
+    /// straight to the storage provider, so each is sanitized, held to the
+    /// owner policy, ordered with the write-back queue and recorded as a
+    /// storage event naming the person. The stat that decides how a failure
+    /// is answered goes through the FSAL too.
     #[test]
     fn a_persons_listings_reads_stats_and_mkdirs_go_through_the_fsal() {
         let source = include_str!("file_operations_service.rs");
+        let start = source
+            .find("async fn storage_failure(")
+            .expect("no `storage_failure` in FileOperationsService");
+        let rest = &source[start..];
+        let body = &rest[..rest.find("async fn fsal_failure(").unwrap_or(rest.len())];
+        assert!(
+            !body.contains("storage_provider()"),
+            "`storage_failure` stats through the storage provider directly, not the FSAL"
+        );
         for name in [
             "list_directory",
             "read_file",
             "create_directory",
             "get_attributes",
+            "write_file",
+            "delete_path",
+            "move_path",
         ] {
             let start = source
                 .find(&format!("pub async fn {name}("))

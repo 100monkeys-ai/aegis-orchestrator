@@ -122,6 +122,10 @@ impl PostgresStorageEventRepository {
                 Ok(StorageEvent::FileWritten {
                     execution_id: exec_id,
                     workflow_execution_id,
+                    user_id: details
+                        .get("user_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                     volume_id,
                     path,
                     offset,
@@ -177,6 +181,10 @@ impl PostgresStorageEventRepository {
             "FileDeleted" => Ok(StorageEvent::FileDeleted {
                 execution_id: exec_id,
                 workflow_execution_id,
+                user_id: details
+                    .get("user_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
                 volume_id,
                 path,
                 deleted_at: parse_timestamp("timestamp"),
@@ -224,6 +232,10 @@ impl PostgresStorageEventRepository {
                 Ok(StorageEvent::QuotaExceeded {
                     execution_id: exec_id,
                     workflow_execution_id,
+                    user_id: details
+                        .get("user_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                     volume_id,
                     requested_bytes,
                     available_bytes,
@@ -311,6 +323,7 @@ impl PostgresStorageEventRepository {
                 StorageEvent::FileWritten {
                     execution_id,
                     workflow_execution_id,
+                    user_id,
                     volume_id,
                     path,
                     offset,
@@ -326,6 +339,7 @@ impl PostgresStorageEventRepository {
                     *volume_id,
                     path.clone(),
                     serde_json::json!({
+                        "user_id": user_id,
                         "offset": offset,
                         "bytes_written": bytes_written,
                         "duration_ms": duration_ms,
@@ -403,6 +417,7 @@ impl PostgresStorageEventRepository {
                 StorageEvent::FileDeleted {
                     execution_id,
                     workflow_execution_id,
+                    user_id,
                     volume_id,
                     path,
                     deleted_at,
@@ -415,6 +430,7 @@ impl PostgresStorageEventRepository {
                     *volume_id,
                     path.clone(),
                     serde_json::json!({
+                        "user_id": user_id,
                         "timestamp": deleted_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
                         "host_node_id": host_node_id,
@@ -462,6 +478,7 @@ impl PostgresStorageEventRepository {
                 StorageEvent::QuotaExceeded {
                     execution_id,
                     workflow_execution_id,
+                    user_id,
                     volume_id,
                     requested_bytes,
                     available_bytes,
@@ -475,6 +492,7 @@ impl PostgresStorageEventRepository {
                     *volume_id,
                     "".to_string(), // No specific path
                     serde_json::json!({
+                        "user_id": user_id,
                         "requested_bytes": requested_bytes,
                         "available_bytes": available_bytes,
                         "timestamp": exceeded_at.to_rfc3339(),

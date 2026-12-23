@@ -690,6 +690,7 @@ fn storage_event_file_written_serde_roundtrip() {
     let event = StorageEvent::FileWritten {
         execution_id: Some(eid),
         workflow_execution_id: None,
+        user_id: None,
         volume_id: vid,
         path: "/workspace/output.txt".to_string(),
         offset: 0,
@@ -740,6 +741,7 @@ fn storage_event_quota_exceeded_serde_roundtrip() {
     let event = StorageEvent::QuotaExceeded {
         execution_id: Some(eid),
         workflow_execution_id: None,
+        user_id: None,
         volume_id: vid,
         requested_bytes: 10_000_000,
         available_bytes: 500_000,

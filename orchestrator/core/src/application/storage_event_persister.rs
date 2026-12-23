@@ -317,6 +317,7 @@ mod tests {
         crate::domain::events::StorageEvent::FileWritten {
             execution_id: Some(execution_id),
             workflow_execution_id: None,
+            user_id: None,
             volume_id: crate::domain::volume::VolumeId::new(),
             path: "/.git/config".to_string(),
             offset: 0,

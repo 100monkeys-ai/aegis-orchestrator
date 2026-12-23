@@ -947,6 +947,14 @@ impl AegisFSAL {
                 .publish_storage_event(StorageEvent::QuotaExceeded {
                     execution_id: None,
                     workflow_execution_id: None,
+                    // A person's write: the event names the volume's owner, the
+                    // person `authorize_for_user` held it to (migration 111).
+                    user_id: match &volume.ownership {
+                        crate::domain::volume::VolumeOwnership::Persistent { owner } => {
+                            Some(owner.clone())
+                        }
+                        _ => None,
+                    },
                     volume_id: volume.id,
                     requested_bytes,
                     available_bytes,
@@ -1179,6 +1187,163 @@ impl AegisFSAL {
                 user_id: Some(user_id.to_string()),
                 volume_id: volume.id,
                 path,
+                created_at: Utc::now(),
+                caller_node_id: None,
+                host_node_id: None,
+            })
+            .await;
+
+        Ok(())
+    }
+
+    /// Write `data` as the whole of the file at `path` in a person's own
+    /// `volume`: the file is created, or emptied, and written from offset 0,
+    /// as [`Self::create_file`] and [`Self::write`] write an execution's,
+    /// after what the volume's write-back queue holds. `admission` is the
+    /// write [`Self::admit_user_write`] held to the volume's quota for the
+    /// same file and size; the bytes are counted once written, and a write
+    /// that fails once the file exists drops the volume's count so it is
+    /// read again in full. Emits `FileWritten` naming `user_id`.
+    pub async fn write_for_user(
+        &self,
+        volume: &Volume,
+        user_id: &str,
+        path: &str,
+        data: &[u8],
+        admission: &UserWriteAdmission,
+    ) -> Result<(), FsalError> {
+        let start = std::time::Instant::now();
+        let path = self.user_path(path, true)?;
+        let full_path = self.routed_own_path(volume, &path);
+
+        let mut gate = self.write_back_gate(volume).await?;
+        if let Some(gate) = gate.as_mut() {
+            gate.barrier().await?;
+        }
+        let handle = self.storage_provider.create_file(&full_path, 0o644).await?;
+        let written = self.storage_provider.write_at(&handle, 0, data).await;
+        let _ = self.storage_provider.close_file(&handle).await;
+        if let Some(gate) = gate.as_mut() {
+            gate.created(&full_path, crate::domain::storage::FileType::File);
+        }
+        drop(gate);
+        let bytes_written = match written {
+            Ok(bytes_written) => bytes_written,
+            Err(e) => {
+                self.forget_user_usage(volume);
+                return Err(e.into());
+            }
+        };
+        self.record_user_write(admission, data.len() as u64);
+
+        self.event_publisher
+            .publish_storage_event(StorageEvent::FileWritten {
+                execution_id: None,
+                workflow_execution_id: None,
+                user_id: Some(user_id.to_string()),
+                volume_id: volume.id,
+                path,
+                offset: 0,
+                bytes_written: bytes_written as u64,
+                duration_ms: start.elapsed().as_millis() as u64,
+                written_at: Utc::now(),
+                caller_node_id: None,
+                host_node_id: None,
+            })
+            .await;
+
+        Ok(())
+    }
+
+    /// Delete the file or the directory at `path` in a person's own
+    /// `volume`, as [`Self::delete_file`] and [`Self::delete_directory`]
+    /// delete an execution's: from the write-back queue when it holds it,
+    /// otherwise from storage after what the queue holds, as a file and,
+    /// when there is no such file, as a directory. The volume's count is
+    /// read again in full. Emits `FileDeleted` naming `user_id`.
+    pub async fn delete_for_user(
+        &self,
+        volume: &Volume,
+        user_id: &str,
+        path: &str,
+    ) -> Result<(), FsalError> {
+        let path = self.user_path(path, true)?;
+        let full_path = self.routed_own_path(volume, &path);
+
+        let mut gate = self.write_back_gate(volume).await?;
+        let queued = match gate.as_mut() {
+            Some(gate) => {
+                gate.try_delete_file(&full_path).is_some() || gate.try_delete_directory(&full_path)
+            }
+            None => false,
+        };
+        if !queued {
+            if let Some(gate) = gate.as_mut() {
+                gate.barrier().await?;
+            }
+            match self.storage_provider.delete_file(&full_path).await {
+                Err(StorageError::FileNotFound(_)) | Err(StorageError::NotFound(_)) => {
+                    self.storage_provider.delete_directory(&full_path).await?
+                }
+                other => other?,
+            }
+            if let Some(gate) = gate.as_mut() {
+                gate.removed(&full_path);
+            }
+        }
+        drop(gate);
+        self.forget_user_usage(volume);
+
+        self.event_publisher
+            .publish_storage_event(StorageEvent::FileDeleted {
+                execution_id: None,
+                workflow_execution_id: None,
+                user_id: Some(user_id.to_string()),
+                volume_id: volume.id,
+                path,
+                deleted_at: Utc::now(),
+                caller_node_id: None,
+                host_node_id: None,
+            })
+            .await;
+
+        Ok(())
+    }
+
+    /// Move `from` to `to` in a person's own `volume`, as [`Self::rename`]
+    /// moves an execution's: in storage, after what the write-back queue
+    /// holds. The volume's count is read again in full. Emits `FileCreated`
+    /// at `to` naming `user_id`, as `rename` records a move.
+    pub async fn rename_for_user(
+        &self,
+        volume: &Volume,
+        user_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(), FsalError> {
+        let from = self.user_path(from, true)?;
+        let to = self.user_path(to, true)?;
+        let from_full = self.routed_own_path(volume, &from);
+        let to_full = self.routed_own_path(volume, &to);
+
+        let mut gate = self.write_back_gate(volume).await?;
+        if let Some(gate) = gate.as_mut() {
+            gate.barrier().await?;
+        }
+        self.storage_provider.rename(&from_full, &to_full).await?;
+        if let Some(gate) = gate.as_mut() {
+            gate.renamed(&from_full, &to_full);
+        }
+        drop(gate);
+        self.forget_user_usage(volume);
+
+        self.event_publisher
+            .publish_storage_event(StorageEvent::FileCreated {
+                execution_id: None,
+                workflow_execution_id: None,
+                user_id: Some(user_id.to_string()),
+                volume_id: volume.id,
+                path: to,
                 created_at: Utc::now(),
                 caller_node_id: None,
                 host_node_id: None,
@@ -1452,6 +1617,7 @@ impl AegisFSAL {
                 .publish_storage_event(StorageEvent::QuotaExceeded {
                     execution_id: handle.execution_id().copied(),
                     workflow_execution_id: handle.workflow_execution_id(),
+                    user_id: None,
                     volume_id: handle.volume_id,
                     requested_bytes,
                     available_bytes,
@@ -1505,6 +1671,7 @@ impl AegisFSAL {
             .publish_storage_event(StorageEvent::FileWritten {
                 execution_id: handle.execution_id().copied(),
                 workflow_execution_id: handle.workflow_execution_id(),
+                user_id: None,
                 volume_id: handle.volume_id,
                 path: path_str.to_string(),
                 offset,
@@ -1574,6 +1741,7 @@ impl AegisFSAL {
                     .publish_storage_event(StorageEvent::QuotaExceeded {
                         execution_id: handle.execution_id().copied(),
                         workflow_execution_id: handle.workflow_execution_id(),
+                        user_id: None,
                         volume_id: handle.volume_id,
                         requested_bytes,
                         available_bytes,
@@ -2181,6 +2349,7 @@ impl AegisFSAL {
                     Some(execution_id)
                 },
                 workflow_execution_id,
+                user_id: None,
                 volume_id,
                 path: path_str.to_string(),
                 deleted_at: Utc::now(),
@@ -2265,6 +2434,7 @@ impl AegisFSAL {
                     Some(execution_id)
                 },
                 workflow_execution_id,
+                user_id: None,
                 volume_id,
                 path: path_str.to_string(),
                 deleted_at: Utc::now(),
@@ -2526,6 +2696,7 @@ impl AegisFSAL {
                 .publish_storage_event(StorageEvent::QuotaExceeded {
                     execution_id: Some(execution_id),
                     workflow_execution_id: None,
+                    user_id: None,
                     volume_id,
                     requested_bytes,
                     available_bytes,
@@ -2553,6 +2724,7 @@ impl AegisFSAL {
             .publish_storage_event(StorageEvent::FileWritten {
                 execution_id: Some(execution_id),
                 workflow_execution_id: None,
+                user_id: None,
                 volume_id,
                 path: path.to_string(),
                 offset,
@@ -4614,5 +4786,134 @@ mod manifest_policy_tests {
             "{refused:?}"
         );
         assert!(publisher.0.lock().is_empty());
+    }
+
+    /// AEGIS ADR-079 SD2 (DEC-79 CLAUSE-722): a person's write, move and
+    /// delete on their own volume go through the FSAL as their reads do
+    /// (ITEM-177), and each emits the storage event an execution's emits,
+    /// naming the person in `user_id` with neither execution id set. A move
+    /// is recorded at its target, as `rename` records an execution's.
+    #[tokio::test]
+    async fn a_persons_write_move_and_delete_emit_events_naming_the_person() {
+        let vol = make_available_persistent_volume("alice");
+        let publisher = Arc::new(CapturingPublisher::default());
+        let fsal = make_fsal_for_person(&vol, publisher.clone()).await;
+        let volume = fsal
+            .authorize_for_user(&vol.tenant_id, "alice", &vol.id)
+            .await
+            .unwrap();
+
+        let data = b"hello";
+        let admission = fsal
+            .admit_user_write(
+                &volume,
+                &fsal.routed_own_path(&volume, "/notes/a.txt"),
+                data.len() as u64,
+            )
+            .await
+            .unwrap();
+        fsal.write_for_user(&volume, "alice", "/notes/a.txt", data, &admission)
+            .await
+            .unwrap();
+        fsal.rename_for_user(&volume, "alice", "/notes/a.txt", "/notes/b.txt")
+            .await
+            .unwrap();
+        fsal.delete_for_user(&volume, "alice", "/notes/b.txt")
+            .await
+            .unwrap();
+
+        let events = publisher.0.lock().clone();
+        assert_eq!(events.len(), 3, "{events:?}");
+        for event in &events {
+            let (execution_id, workflow_execution_id, user_id, volume_id) = match event {
+                StorageEvent::FileWritten {
+                    execution_id,
+                    workflow_execution_id,
+                    user_id,
+                    volume_id,
+                    ..
+                }
+                | StorageEvent::FileCreated {
+                    execution_id,
+                    workflow_execution_id,
+                    user_id,
+                    volume_id,
+                    ..
+                }
+                | StorageEvent::FileDeleted {
+                    execution_id,
+                    workflow_execution_id,
+                    user_id,
+                    volume_id,
+                    ..
+                } => (execution_id, workflow_execution_id, user_id, volume_id),
+                other => panic!("a person's operation emitted {other:?}"),
+            };
+            assert_eq!(user_id.as_deref(), Some("alice"), "{event:?}");
+            assert!(
+                execution_id.is_none() && workflow_execution_id.is_none(),
+                "{event:?}"
+            );
+            assert_eq!(*volume_id, vol.id);
+        }
+        assert!(
+            matches!(
+                &events[0],
+                StorageEvent::FileWritten { path, bytes_written: 5, .. } if path == "/notes/a.txt"
+            ),
+            "{events:?}"
+        );
+        assert!(
+            matches!(&events[1], StorageEvent::FileCreated { path, .. } if path == "/notes/b.txt"),
+            "{events:?}"
+        );
+        assert!(
+            matches!(&events[2], StorageEvent::FileDeleted { path, .. } if path == "/notes/b.txt"),
+            "{events:?}"
+        );
+    }
+
+    /// A person's write past their volume's quota is refused (ITEM-87), and
+    /// the `QuotaExceeded` it records names the person: the event has an
+    /// owner, so the storage-event store (migration 111: exactly one owner)
+    /// keeps it rather than refusing it.
+    #[tokio::test]
+    async fn a_persons_write_past_the_quota_is_refused_naming_the_person() {
+        let vol = make_available_persistent_volume("alice");
+        let publisher = Arc::new(CapturingPublisher::default());
+        let fsal = make_fsal_for_person(&vol, publisher.clone()).await;
+        let volume = fsal
+            .authorize_for_user(&vol.tenant_id, "alice", &vol.id)
+            .await
+            .unwrap();
+
+        let refused = fsal
+            .admit_user_write(
+                &volume,
+                &fsal.routed_own_path(&volume, "/big.bin"),
+                vol.size_limit_bytes + 1,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(FsalError::QuotaExceeded { .. })),
+            "{refused:?}"
+        );
+
+        let events = publisher.0.lock().clone();
+        assert_eq!(events.len(), 1, "{events:?}");
+        match &events[0] {
+            StorageEvent::QuotaExceeded {
+                execution_id,
+                workflow_execution_id,
+                user_id,
+                volume_id,
+                ..
+            } => {
+                assert_eq!(user_id.as_deref(), Some("alice"));
+                assert!(execution_id.is_none() && workflow_execution_id.is_none());
+                assert_eq!(*volume_id, vol.id);
+            }
+            other => panic!("a refused write emitted {other:?}"),
+        }
     }
 }

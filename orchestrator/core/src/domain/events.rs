@@ -183,6 +183,12 @@ pub enum StorageEvent {
     FileWritten {
         execution_id: Option<ExecutionId>,
         workflow_execution_id: Option<uuid::Uuid>,
+        /// The person whose operation on their own volume this was (AEGIS
+        /// ADR-079 SD2: `AegisFSAL`'s `*_for_user` operations, and a
+        /// person's write refused by `admit_user_write`), with both
+        /// execution ids `None`; `None` for an execution's operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
         volume_id: VolumeId,
         path: String,
         offset: u64,
@@ -241,6 +247,12 @@ pub enum StorageEvent {
     FileDeleted {
         execution_id: Option<ExecutionId>,
         workflow_execution_id: Option<uuid::Uuid>,
+        /// The person whose operation on their own volume this was (AEGIS
+        /// ADR-079 SD2: `AegisFSAL`'s `*_for_user` operations, and a
+        /// person's write refused by `admit_user_write`), with both
+        /// execution ids `None`; `None` for an execution's operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
         volume_id: VolumeId,
         path: String,
         deleted_at: DateTime<Utc>,
@@ -271,6 +283,12 @@ pub enum StorageEvent {
     QuotaExceeded {
         execution_id: Option<ExecutionId>,
         workflow_execution_id: Option<uuid::Uuid>,
+        /// The person whose operation on their own volume this was (AEGIS
+        /// ADR-079 SD2: `AegisFSAL`'s `*_for_user` operations, and a
+        /// person's write refused by `admit_user_write`), with both
+        /// execution ids `None`; `None` for an execution's operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
         volume_id: VolumeId,
         requested_bytes: u64,
         available_bytes: u64,
@@ -1966,6 +1984,7 @@ mod tests {
         let event = StorageEvent::QuotaExceeded {
             execution_id: Some(ExecutionId::new()),
             workflow_execution_id: None,
+            user_id: None,
             volume_id: VolumeId::new(),
             requested_bytes: 1024,
             available_bytes: 0,

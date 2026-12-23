@@ -54,6 +54,7 @@ fn written(step: ExecutionId, volume_id: VolumeId) -> StorageEvent {
     StorageEvent::FileWritten {
         execution_id: Some(step),
         workflow_execution_id: None,
+        user_id: None,
         volume_id,
         path: "/.git/objects/pack/pack-1.pack".to_string(),
         offset: 0,

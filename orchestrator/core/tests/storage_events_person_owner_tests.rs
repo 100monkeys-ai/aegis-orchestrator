@@ -105,6 +105,97 @@ async fn a_persons_event_is_stored_under_the_person() {
     db.drop().await;
 }
 
+/// A person's write, delete and move of their own volume, and a write of
+/// theirs refused at the quota, are stored under the person (DEC-79
+/// CLAUSE-722; the follow-up to ITEM-177), and read back naming them.
+#[tokio::test]
+async fn a_persons_write_delete_move_and_refused_write_are_stored_under_the_person() {
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let pool = db.pool.clone();
+    let volume_id = a_volume(&pool).await;
+    let repository = PostgresStorageEventRepository::new(pool.clone());
+    let alice = || Some("alice".to_string());
+    let now = chrono::Utc::now;
+
+    for event in [
+        StorageEvent::FileWritten {
+            execution_id: None,
+            workflow_execution_id: None,
+            user_id: alice(),
+            volume_id,
+            path: "/notes/a.txt".to_string(),
+            offset: 0,
+            bytes_written: 5,
+            duration_ms: 1,
+            written_at: now(),
+            caller_node_id: None,
+            host_node_id: None,
+        },
+        StorageEvent::FileCreated {
+            execution_id: None,
+            workflow_execution_id: None,
+            user_id: alice(),
+            volume_id,
+            path: "/notes/b.txt".to_string(),
+            created_at: now(),
+            caller_node_id: None,
+            host_node_id: None,
+        },
+        StorageEvent::FileDeleted {
+            execution_id: None,
+            workflow_execution_id: None,
+            user_id: alice(),
+            volume_id,
+            path: "/notes/b.txt".to_string(),
+            deleted_at: now(),
+            caller_node_id: None,
+            host_node_id: None,
+        },
+        StorageEvent::QuotaExceeded {
+            execution_id: None,
+            workflow_execution_id: None,
+            user_id: alice(),
+            volume_id,
+            requested_bytes: 1001,
+            available_bytes: 1000,
+            exceeded_at: now(),
+            caller_node_id: None,
+            host_node_id: None,
+        },
+    ] {
+        repository
+            .save(&event)
+            .await
+            .unwrap_or_else(|e| panic!("the person's {event:?} was refused: {e}"));
+    }
+
+    let owned: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM storage_events WHERE volume_id = $1 AND user_id = 'alice' \
+         AND execution_id IS NULL AND workflow_execution_id IS NULL AND git_step_id IS NULL",
+    )
+    .bind(volume_id.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(owned, 4);
+
+    let events = repository.find_by_volume(volume_id, None).await.unwrap();
+    assert_eq!(events.len(), 4, "{events:?}");
+    for event in &events {
+        let user_id = match event {
+            StorageEvent::FileWritten { user_id, .. }
+            | StorageEvent::FileCreated { user_id, .. }
+            | StorageEvent::FileDeleted { user_id, .. }
+            | StorageEvent::QuotaExceeded { user_id, .. } => user_id,
+            other => panic!("read back {other:?}"),
+        };
+        assert_eq!(user_id.as_deref(), Some("alice"), "{event:?}");
+    }
+    db.drop().await;
+}
+
 /// A person is one owner among the four: a person and a git step together
 /// are refused, and an event with no owner still is.
 #[tokio::test]
