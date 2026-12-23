@@ -13,11 +13,12 @@
 //! - every `FROM` pinned (D4);
 //! - the publish binding (D6).
 //!
-//! The build's `RUN` containers join the run's step network, bound to the
-//! state's policy wherever in the build range the engine addresses them and
-//! sent through the network layer's proxy, or no network at all (D5). The
-//! state's timeout bounds the
-//! build, and the build minutes are recorded on the run for its tenant (D7).
+//! The build's `RUN` containers join the run's step network at the one
+//! address the build is given, bound to the state's policy, with the network
+//! layer as their DNS server and proxy, or have no network at all; none has
+//! the host's (D5). The state's timeout bounds the build and its wait for
+//! that address, and the build minutes are recorded on the run for its
+//! tenant (D7).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 
 use crate::application::run_container_step::StepNetworks;
-use crate::domain::image_build::{admit_build, check_pinned_from, BuildOutput, EngineMode};
+use crate::domain::image_build::{
+    admit_build, check_pinned_from, check_run_networks, BuildOutput, EngineMode,
+};
 use crate::domain::network_policy::NetworkPolicy;
 use crate::domain::node_config::ImageBuildsConfig;
 use crate::domain::run_tree::VerifiedFile;
@@ -502,6 +505,9 @@ impl RunImageBuildUseCase {
         if let Err(sentence) = check_pinned_from(&input.file, &text, &input.build_args) {
             return refused(sentence);
         }
+        if let Err(sentence) = check_run_networks(&input.file, &text) {
+            return refused(sentence);
+        }
         let binding = match self
             .bindings
             .binding_for(&input.tenant_id, run, &input.destination)
@@ -534,7 +540,10 @@ impl RunImageBuildUseCase {
                 build_args: input.build_args.clone(),
                 network: network.clone(),
                 tag: tag.clone(),
-                timeout: input.timeout,
+                // What the wait for an address left of the state's bound.
+                timeout: input
+                    .timeout
+                    .map(|bound| bound.saturating_sub(started.elapsed())),
             })
             .await;
         if let BuildNetwork::Step(endpoint) = &network {
@@ -720,6 +729,8 @@ mod tests {
         released: Mutex<Vec<RunEndpoint>>,
         /// What was placed as a ContainerRun step: never a build.
         steps: Mutex<Vec<NetworkPolicy>>,
+        /// How long a build waits for its address.
+        wait: Duration,
     }
 
     fn endpoint() -> RunEndpoint {
@@ -750,6 +761,7 @@ mod tests {
             _state: &StateName,
             declared: &NetworkPolicy,
         ) -> Result<RunEndpoint, String> {
+            tokio::time::sleep(self.wait).await;
             self.placed.lock().unwrap().push(declared.clone());
             Ok(endpoint())
         }
@@ -990,7 +1002,11 @@ mod tests {
             builds[0].tag,
             format!("localhost/aegis-run/{}/app-image", uuid::Uuid::nil())
         );
-        assert_eq!(builds[0].timeout, Some(Duration::from_secs(3600)));
+        let left = builds[0].timeout.expect("the state's bound");
+        assert!(
+            left <= Duration::from_secs(3600) && left > Duration::from_secs(3500),
+            "{left:?}"
+        );
         assert!(builds[0].file.ends_with("deploy/Dockerfile"));
         assert!(fixture.engine.pushes.lock().unwrap().is_empty());
         assert!(fixture.networks.placed.lock().unwrap().is_empty());
@@ -1094,8 +1110,43 @@ mod tests {
         );
         assert!(
             fixture.networks.steps.lock().unwrap().is_empty(),
-            "a build is placed as a build, whose RUN containers the engine addresses"
+            "a build is placed as a build"
         );
+    }
+
+    #[tokio::test]
+    async fn a_builds_wait_for_an_address_comes_out_of_its_states_timeout() {
+        let mut fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        fixture.networks = Arc::new(Networks {
+            wait: Duration::from_millis(200),
+            ..Networks::default()
+        });
+        let mut networked = input();
+        networked.timeout = Some(Duration::from_secs(60));
+        networked.network = serde_json::from_value(serde_json::json!({
+            "egress": [{"host": "deb.debian.org", "ports": [443], "protocol": "tls"}]
+        }))
+        .unwrap();
+        let _ = fixture.use_case().run(networked).await;
+        let left = fixture.engine.builds.lock().unwrap()[0].timeout;
+        assert!(
+            left.is_some_and(|left| left <= Duration::from_millis(59_800)),
+            "{left:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_on_the_hosts_network_is_refused_before_the_engine_builds() {
+        let fixture = Fixture::new(
+            &format!("FROM alpine@sha256:{DIGEST}\nRUN --network=host true\n"),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let output = fixture.use_case().run(input()).await;
+        assert!(refusal(&output).contains("line 2"), "{output:?}");
+        assert!(fixture.engine.builds.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

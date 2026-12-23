@@ -4937,7 +4937,12 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     config.spec.node.id.clone(),
                     Some(image_builds),
                     states,
-                    Arc::new(image_build::NodeImageEngine::new(docker)),
+                    Arc::new(image_build::NodeImageEngine::new(
+                        docker,
+                        crate::daemon::run_networks::build_network_image(
+                            config.spec.network_layer.as_ref(),
+                        ),
+                    )),
                     tool_invocation_service.clone(),
                     publish_bindings,
                     image_build_networks,
@@ -7009,6 +7014,10 @@ models:
         assert!(
             body.contains("let image_build_networks = crate::daemon::run_networks::wire("),
             "an image build's RUN containers are not given the run's step networks"
+        );
+        assert!(
+            body.contains("crate::daemon::run_networks::build_network_image("),
+            "the engine is not told what holds a networked build's namespace"
         );
     }
 

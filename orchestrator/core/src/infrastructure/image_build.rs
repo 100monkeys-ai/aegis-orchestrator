@@ -8,7 +8,8 @@
 //!   API, which builds daemonless inside the engine's user namespace (D1);
 //!   it reports itself rootless or not, is never told to pull a tag (D4),
 //!   attaches the build's `RUN` containers to no network or to the run's
-//!   step network (D5), and pushes only what it is asked to (D6);
+//!   step network at the build's own address (D5), and pushes only what it
+//!   is asked to (D6);
 //! - [`RecordedRunStates`]: the state the worker names, read against the
 //!   run's registered workflow;
 //! - [`RegisteredPublishBindings`]: the publish binding of the Carbon tree
@@ -33,9 +34,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bollard::auth::DockerCredentials;
+use bollard::models::{ContainerCreateBody, HostConfig, NetworkingConfig};
 use bollard::query_parameters::{
-    BuildImageOptions, BuildImageOptionsBuilder, InspectImageOptions, PushImageOptionsBuilder,
-    RemoveImageOptionsBuilder, TagImageOptionsBuilder,
+    BuildImageOptions, BuildImageOptionsBuilder, CreateContainerOptions, CreateImageOptionsBuilder,
+    InspectContainerOptions, InspectImageOptions, PushImageOptionsBuilder, RemoveContainerOptions,
+    RemoveImageOptionsBuilder, StartContainerOptions, TagImageOptionsBuilder,
 };
 use bollard::Docker;
 use futures::StreamExt;
@@ -61,6 +64,7 @@ use crate::domain::secrets::AccessContext;
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{StateKind, StateName, Workflow};
 use crate::domain::workspace_secrets::SecretRef;
+use crate::infrastructure::network_layer::endpoint_settings;
 use crate::infrastructure::secrets_manager::SecretsManager;
 
 /// The name a build file outside its build context is sent under, inside
@@ -83,12 +87,15 @@ pub fn engine_mode(security_options: Option<&[String]>) -> EngineMode {
 
 /// The engine's build options for `build`, whose build file is `dockerfile`
 /// inside the archived context: tagged with the name the run owns, its
-/// `RUN` containers on no network (`none`) or on the run's step network
-/// through the network layer's proxy, and never told to pull.
+/// `RUN` containers on no network or through the network layer's proxy, and
+/// never told to pull. `networkmode` holds one of Podman's own words, for it
+/// reads any other, `none` and a network's name among them, as its default;
+/// an engine that is not Podman knows no network of that name and fails the
+/// build. Where they are attached is [`network_query`]'s.
 pub fn build_options(build: &EngineBuild, dockerfile: &str) -> BuildImageOptions {
     let network = match &build.network {
-        BuildNetwork::None => "none".to_string(),
-        BuildNetwork::Step(endpoint) => endpoint.network.clone(),
+        BuildNetwork::None => "NetworkDisabled",
+        BuildNetwork::Step(_) => "NetworkEnabled",
     };
     let mut args: HashMap<String, String> = build
         .build_args
@@ -113,13 +120,41 @@ pub fn build_options(build: &EngineBuild, dockerfile: &str) -> BuildImageOptions
         .t(&build.tag)
         .rm(true)
         .forcerm(true)
-        .networkmode(&network)
+        .networkmode(network)
         .platform(&build.platforms.join(","))
         .buildargs(&args);
     if let Some(target) = &build.target {
         options = options.target(target);
     }
     options.build()
+}
+
+/// What Podman's build API takes and [`BuildImageOptions`] cannot say, as a
+/// query (D5): the network namespace of the build's `RUN` containers, a new
+/// one with nothing in it or the one `held` names, and with it the network
+/// layer as their DNS server. A build that names no namespace has the
+/// host's.
+fn network_query(held: Option<&HeldNamespace>) -> String {
+    let mut namespace = serde_json::json!({"Name": "network", "Host": false});
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(held) = held {
+        namespace["Path"] = Value::from(held.path.as_str());
+        let servers = serde_json::json!([held.nal_address.to_string()]);
+        query.append_pair("dnsservers", &servers.to_string());
+    }
+    query.append_pair("nsoptions", &Value::from(vec![namespace]).to_string());
+    query.finish()
+}
+
+/// `request` with `query` joined to its own.
+fn with_query<B>(mut request: hyper::Request<B>, query: &str) -> hyper::Request<B> {
+    let mut parts = request.uri().clone().into_parts();
+    let own = parts.path_and_query.as_ref().map_or("/", |own| own.as_str());
+    let separator = if own.contains('?') { '&' } else { '?' };
+    let joined = format!("{own}{separator}{query}");
+    parts.path_and_query = Some(joined.parse().expect("an encoded query is a valid one"));
+    *request.uri_mut() = hyper::Uri::from_parts(parts).expect("only the query has changed");
+    request
 }
 
 /// The manifest digest a registry's push status names (`<tag>: digest:
@@ -157,11 +192,152 @@ pub fn context_archive(context_dir: &Path, file: &Path) -> std::io::Result<(Vec<
 /// no build daemon of its own.
 pub struct NodeImageEngine {
     docker: Docker,
+    /// The image whose `sleep` holds a networked build's namespace.
+    holder_image: String,
+}
+
+/// How long a build with no timeout may have its namespace.
+const UNBOUNDED_HOLD: Duration = Duration::from_secs(24 * 3600);
+
+/// How long past its build's timeout a namespace is held.
+const HOLD_MARGIN: Duration = Duration::from_secs(60);
+
+/// A network namespace on a run's step network, at the build's address, held
+/// by a container that only sleeps. A rootless Buildah joins no network by
+/// name, but it does join a namespace by its path (D5).
+struct HeldNamespace {
+    docker: Docker,
+    /// The holder's id, until it is removed.
+    holder: Option<String>,
+    path: String,
+    nal_address: std::net::Ipv4Addr,
+}
+
+impl HeldNamespace {
+    /// Remove the holder, and its namespace with it.
+    async fn release(mut self) {
+        if let Some(holder) = self.holder.take() {
+            remove_holder(&self.docker, &holder).await;
+        }
+    }
+}
+
+impl Drop for HeldNamespace {
+    /// A build whose caller went away releases its namespace too.
+    fn drop(&mut self) {
+        if let Some(holder) = self.holder.take() {
+            let docker = self.docker.clone();
+            tokio::spawn(async move { remove_holder(&docker, &holder).await });
+        }
+    }
+}
+
+async fn remove_holder(docker: &Docker, holder: &str) {
+    let options = RemoveContainerOptions {
+        force: true,
+        ..Default::default()
+    };
+    if let Err(e) = docker.remove_container(holder, Some(options)).await {
+        tracing::warn!(holder, error = %e, "a build's network namespace was not removed");
+    }
 }
 
 impl NodeImageEngine {
-    pub fn new(docker: Docker) -> Self {
-        Self { docker }
+    pub fn new(docker: Docker, holder_image: impl Into<String>) -> Self {
+        Self {
+            docker,
+            holder_image: holder_image.into(),
+        }
+    }
+
+    /// Hold a namespace at `endpoint` for a build of at most `timeout`. The
+    /// holder has no capability and ends by itself past that time, so one
+    /// this process could not remove does not stay.
+    async fn hold(
+        &self,
+        endpoint: &RunEndpoint,
+        timeout: Option<Duration>,
+    ) -> Result<HeldNamespace, String> {
+        let limit = timeout.unwrap_or(UNBOUNDED_HOLD) + HOLD_MARGIN;
+        let body = ContainerCreateBody {
+            image: Some(self.holder_image.clone()),
+            entrypoint: Some(vec!["sleep".to_string(), limit.as_secs().to_string()]),
+            cmd: Some(Vec::new()),
+            user: Some("65534:65534".to_string()),
+            host_config: Some(HostConfig {
+                network_mode: Some(endpoint.network.clone()),
+                privileged: Some(false),
+                cap_drop: Some(vec!["ALL".to_string()]),
+                security_opt: Some(vec!["no-new-privileges".to_string()]),
+                readonly_rootfs: Some(true),
+                auto_remove: Some(true),
+                ..Default::default()
+            }),
+            networking_config: Some(NetworkingConfig {
+                endpoints_config: Some(HashMap::from([(
+                    endpoint.network.clone(),
+                    endpoint_settings(Some(endpoint.address)),
+                )])),
+            }),
+            ..Default::default()
+        };
+        let docker = &self.docker;
+        let create = || docker.create_container(None::<CreateContainerOptions>, body.clone());
+        let created = match create().await {
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {
+                self.pull_holder().await?;
+                create().await
+            }
+            created => created,
+        };
+        let id = created
+            .map_err(|e| format!("its holder ({}): {e}", self.holder_image))?
+            .id;
+        let mut held = HeldNamespace {
+            docker: docker.clone(),
+            holder: Some(id.clone()),
+            path: String::new(),
+            nal_address: endpoint.nal_address,
+        };
+        let path = async {
+            docker
+                .start_container(&id, None::<StartContainerOptions>)
+                .await
+                .map_err(|e| format!("its holder did not start: {e}"))?;
+            docker
+                .inspect_container(&id, None::<InspectContainerOptions>)
+                .await
+                .map_err(|e| format!("its holder could not be read: {e}"))?
+                .network_settings
+                .and_then(|settings| settings.sandbox_key)
+                .filter(|path| path.starts_with('/'))
+                .ok_or_else(|| "the engine names no network namespace for its holder".to_string())
+        }
+        .await;
+        match path {
+            Ok(path) => {
+                held.path = path;
+                Ok(held)
+            }
+            Err(e) => {
+                held.release().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Pull the holder's image, on a node that does not have it yet.
+    async fn pull_holder(&self) -> Result<(), String> {
+        let options = CreateImageOptionsBuilder::new()
+            .from_image(&self.holder_image)
+            .build();
+        let mut stream = Box::pin(self.docker.create_image(Some(options), None, None));
+        while let Some(item) = stream.next().await {
+            item.map_err(|e| format!("its holder's image {}: {e}", self.holder_image))?;
+        }
+        Ok(())
     }
 
     /// Remove `tag`'s image, as a build stopped at its timeout leaves it.
@@ -181,6 +357,55 @@ impl ImageEngine for NodeImageEngine {
     }
 
     async fn build(&self, build: EngineBuild) -> EngineBuildResult {
+        let held = match &build.network {
+            BuildNetwork::None => None,
+            BuildNetwork::Step(endpoint) => match self.hold(endpoint, build.timeout).await {
+                Ok(held) => Some(held),
+                Err(e) => {
+                    let log = format!("the build's network could not be made: {e}\n");
+                    return EngineBuildResult::Failed { log };
+                }
+            },
+        };
+        let query = network_query(held.as_ref());
+        let result = self.build_in(build, query).await;
+        // Its address is another container's once the build is answered.
+        if let Some(held) = held {
+            held.release().await;
+        }
+        result
+    }
+
+    async fn push(
+        &self,
+        image_id: &str,
+        reference: &str,
+        binding: &PublishBinding,
+    ) -> Result<String, String> {
+        let credentials = || DockerCredentials {
+            username: Some(binding.username.clone()),
+            password: Some(binding.password.clone()),
+            serveraddress: Some(binding.registry.clone()),
+            ..Default::default()
+        };
+        let tag = format!("sha256-{}", image_id.trim_start_matches("sha256:"));
+        let digest = self
+            .push_tag(image_id, reference, &tag, credentials())
+            .await?;
+        // ADR-174 D6, Update of 2026-12-22: the run's archive commit, as
+        // GitHub's pushes tag the commit they built. The output stays named
+        // by the digest.
+        if let Some(source_tag) = &binding.source_tag {
+            self.push_tag(image_id, reference, source_tag, credentials())
+                .await?;
+        }
+        Ok(digest)
+    }
+}
+
+impl NodeImageEngine {
+    /// Run `build`, with `query` joined to the engine's build request.
+    async fn build_in(&self, build: EngineBuild, query: String) -> EngineBuildResult {
         let (context_dir, file) = (build.context_dir.clone(), build.file.clone());
         let archiving = tokio::task::spawn_blocking(move || context_archive(&context_dir, &file));
         let archived = match archiving.await {
@@ -196,10 +421,14 @@ impl ImageEngine for NodeImageEngine {
         };
         let options = build_options(&build, &dockerfile);
         let docker = &self.docker;
+        // Only this request is sent through `builder`.
+        let builder = docker
+            .clone()
+            .with_request_modifier(move |request| with_query(request, &query));
         let mut log = String::new();
         let building = async {
             let body = Some(bollard::body_full(archive.into()));
-            let mut stream = Box::pin(docker.build_image(options, None, body));
+            let mut stream = Box::pin(builder.build_image(options, None, body));
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(info) => {
@@ -248,34 +477,6 @@ impl ImageEngine for NodeImageEngine {
         EngineBuildResult::Built { image_id, log }
     }
 
-    async fn push(
-        &self,
-        image_id: &str,
-        reference: &str,
-        binding: &PublishBinding,
-    ) -> Result<String, String> {
-        let credentials = || DockerCredentials {
-            username: Some(binding.username.clone()),
-            password: Some(binding.password.clone()),
-            serveraddress: Some(binding.registry.clone()),
-            ..Default::default()
-        };
-        let tag = format!("sha256-{}", image_id.trim_start_matches("sha256:"));
-        let digest = self
-            .push_tag(image_id, reference, &tag, credentials())
-            .await?;
-        // ADR-174 D6, Update of 2026-12-22: the run's archive commit, as
-        // GitHub's pushes tag the commit they built. The output stays named
-        // by the digest.
-        if let Some(source_tag) = &binding.source_tag {
-            self.push_tag(image_id, reference, source_tag, credentials())
-                .await?;
-        }
-        Ok(digest)
-    }
-}
-
-impl NodeImageEngine {
     /// Name `image_id` `reference:tag` and push that tag with
     /// `credentials`; answers the manifest digest the registry reported.
     async fn push_tag(
@@ -593,9 +794,9 @@ mod tests {
     }
 
     #[test]
-    fn a_build_with_no_network_has_none_and_a_networked_one_joins_its_step_network() {
+    fn a_builds_options_name_its_image_and_the_engines_own_word_for_its_network() {
         let none = build_options(&build(BuildNetwork::None), "Dockerfile.pgbouncer");
-        assert_eq!(none.networkmode.as_deref(), Some("none"));
+        assert_eq!(none.networkmode.as_deref(), Some("NetworkDisabled"));
         assert_eq!(none.dockerfile, "Dockerfile.pgbouncer");
         assert_eq!(none.t.as_deref(), Some("localhost/aegis-run/x/app"));
         assert_eq!(none.platform, "linux/amd64");
@@ -610,7 +811,161 @@ mod tests {
         assert_eq!(none.pull, None, "the engine is never told to pull");
 
         let step = build_options(&build(BuildNetwork::Step(endpoint())), "Dockerfile");
-        assert_eq!(step.networkmode.as_deref(), Some("aegis-run-net"));
+        assert_eq!(step.networkmode.as_deref(), Some("NetworkEnabled"));
+    }
+
+    /// One request the engine double was sent: method, path, query, body.
+    type Sent = (String, String, HashMap<String, String>, Value);
+
+    /// An engine on loopback that answers what Podman's API does and records
+    /// each request. Its holder container has the namespace `sandbox`.
+    async fn engine(sandbox: &'static str) -> (NodeImageEngine, Arc<std::sync::Mutex<Vec<Sent>>>) {
+        use axum::http::{Method, StatusCode, Uri};
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<Sent>::new()));
+        let seen = sent.clone();
+        let answer = move |method: Method, uri: Uri, asked: axum::body::Bytes| {
+            let seen = seen.clone();
+            async move {
+                let path = uri.path().to_string();
+                let query = uri.query().unwrap_or_default();
+                let query = url::form_urlencoded::parse(query.as_bytes())
+                    .into_owned()
+                    .collect();
+                let asked = serde_json::from_slice(&asked).unwrap_or(Value::Null);
+                let (status, body) = if path.ends_with("/containers/create") {
+                    let created = serde_json::json!({"Id": "holder", "Warnings": []});
+                    (StatusCode::CREATED, created.to_string())
+                } else if path.ends_with("/containers/holder/json") {
+                    let network = serde_json::json!({"SandboxKey": sandbox});
+                    let shown = serde_json::json!({"Id": "holder", "NetworkSettings": network});
+                    (StatusCode::OK, shown.to_string())
+                } else if path.ends_with("/build") {
+                    (StatusCode::OK, "{\"stream\":\"STEP 1/1\"}\n".to_string())
+                } else if path.contains("/images/") {
+                    let image = serde_json::json!({"Id": format!("sha256:{}", "2".repeat(64))});
+                    (StatusCode::OK, image.to_string())
+                } else {
+                    (StatusCode::NO_CONTENT, String::new())
+                };
+                seen.lock()
+                    .unwrap()
+                    .push((method.to_string(), path, query, asked));
+                (status, body)
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker =
+            Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION).unwrap();
+        (NodeImageEngine::new(docker, "holder-image:1"), sent)
+    }
+
+    /// A build of an empty context, on `network`.
+    fn build_here(dir: &Path, network: BuildNetwork) -> EngineBuild {
+        std::fs::write(dir.join("Dockerfile"), "FROM scratch\n").unwrap();
+        EngineBuild {
+            context_dir: dir.to_path_buf(),
+            file: dir.join("Dockerfile"),
+            ..build(network)
+        }
+    }
+
+    /// Podman's build API takes no network's name: it reads an unknown
+    /// `networkmode` as its default, and with no `nsoptions` runs every
+    /// `RUN` on the host's own network.
+    #[tokio::test]
+    async fn a_networked_builds_run_containers_join_a_namespace_held_at_the_builds_address() {
+        let (engine, sent) = engine("/run/user/1000/netns/netns-1").await;
+        let dir = tempfile::tempdir().unwrap();
+        let result = engine
+            .build(build_here(dir.path(), BuildNetwork::Step(endpoint())))
+            .await;
+        assert!(
+            matches!(result, EngineBuildResult::Built { .. }),
+            "{result:?}"
+        );
+        let sent = sent.lock().unwrap();
+        let at = |method: &str, end: &str| {
+            sent.iter()
+                .position(|(m, path, _, _)| m == method && path.ends_with(end))
+                .unwrap_or_else(|| panic!("no {method} {end} in {sent:?}"))
+        };
+        let created = at("POST", "/containers/create");
+        let started = at("POST", "/containers/holder/start");
+        let built = at("POST", "/build");
+        let removed = at("DELETE", "/containers/holder");
+        assert!(created < started && started < built && built < removed);
+
+        let holder = &sent[created].3;
+        assert_eq!(holder["Image"], "holder-image:1");
+        assert_eq!(holder["HostConfig"]["NetworkMode"], "aegis-run-net");
+        assert_eq!(
+            holder["NetworkingConfig"]["EndpointsConfig"]["aegis-run-net"]["IPAMConfig"]
+                ["IPv4Address"],
+            "10.9.0.5"
+        );
+        assert_eq!(holder["HostConfig"]["CapDrop"][0], "ALL");
+
+        let query = &sent[built].2;
+        let namespaces: Value = serde_json::from_str(&query["nsoptions"]).unwrap();
+        assert_eq!(
+            namespaces,
+            serde_json::json!([{
+                "Name": "network",
+                "Host": false,
+                "Path": "/run/user/1000/netns/netns-1"
+            }])
+        );
+        assert_eq!(query["dnsservers"], "[\"10.9.0.1\"]");
+        assert_eq!(query["networkmode"], "NetworkEnabled");
+    }
+
+    #[tokio::test]
+    async fn a_build_with_no_network_is_never_given_the_hosts() {
+        let (engine, sent) = engine("").await;
+        let dir = tempfile::tempdir().unwrap();
+        let result = engine
+            .build(build_here(dir.path(), BuildNetwork::None))
+            .await;
+        assert!(
+            matches!(result, EngineBuildResult::Built { .. }),
+            "{result:?}"
+        );
+        let sent = sent.lock().unwrap();
+        assert!(sent.iter().all(|(_, path, _, _)| !path.contains("/containers/")));
+        let (_, _, query, _) = sent
+            .iter()
+            .find(|(_, path, _, _)| path.ends_with("/build"))
+            .expect("the build is asked for");
+        assert_eq!(query["networkmode"], "NetworkDisabled");
+        let namespaces: Value = serde_json::from_str(&query["nsoptions"]).unwrap();
+        assert_eq!(
+            namespaces,
+            serde_json::json!([{"Name": "network", "Host": false}])
+        );
+        assert!(!query.contains_key("dnsservers"));
+    }
+
+    #[tokio::test]
+    async fn a_build_whose_namespace_cannot_be_named_fails_and_is_never_asked_for() {
+        let (engine, sent) = engine("").await;
+        let dir = tempfile::tempdir().unwrap();
+        let result = engine
+            .build(build_here(dir.path(), BuildNetwork::Step(endpoint())))
+            .await;
+        assert!(
+            matches!(&result, EngineBuildResult::Failed { log } if log.contains("network")),
+            "{result:?}"
+        );
+        let sent = sent.lock().unwrap();
+        assert!(sent.iter().all(|(_, path, _, _)| !path.ends_with("/build")));
+        assert!(
+            sent.iter()
+                .any(|(method, path, _, _)| method == "DELETE" && path.ends_with("/holder")),
+            "the holder is removed: {sent:?}"
+        );
     }
 
     #[test]

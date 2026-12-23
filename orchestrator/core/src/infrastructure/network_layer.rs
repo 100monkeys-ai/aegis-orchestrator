@@ -135,10 +135,9 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
 }
 
 /// The engine's request for `kind`'s network of `execution_id`, in `subnet`
-/// where one is given: internal, IPv4 only, labelled with its run. On a step
-/// network the engine hands out addresses itself only in the subnet's build
-/// range, to an image build's `RUN` containers (AEGIS ADR-174 D5); every
-/// other container is given its address by the layer, below that range.
+/// where one is given: internal, IPv4 only, labelled with its run. The layer
+/// gives every container on it its address, so the engine is told no range
+/// to give addresses from.
 pub fn network_request(
     execution_id: uuid::Uuid,
     kind: RunNetworkKind,
@@ -148,7 +147,6 @@ pub fn network_request(
         config: Some(vec![IpamConfig {
             subnet: Some(subnet.to_string()),
             gateway: Some(subnet.gateway().to_string()),
-            ip_range: (kind == RunNetworkKind::Steps).then(|| subnet.build_range().to_string()),
             ..Default::default()
         }]),
         ..Default::default()
@@ -338,22 +336,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_engine_gives_addresses_on_a_step_network_only_in_its_build_range() {
+    fn a_run_network_is_internal_and_leaves_the_engine_no_range_to_give_addresses_from() {
         let subnet = Subnet::parse("10.89.0.16/28").unwrap();
-        let ranges = |kind: RunNetworkKind| {
-            network_request(uuid::Uuid::nil(), kind, Some(subnet))
+        for kind in [RunNetworkKind::Steps, RunNetworkKind::Services] {
+            let config = network_request(uuid::Uuid::nil(), kind, Some(subnet))
                 .ipam
                 .and_then(|ipam| ipam.config)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|config| config.ip_range)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            ranges(RunNetworkKind::Steps),
-            vec![Some("10.89.0.28/30".to_string())]
-        );
-        assert_eq!(ranges(RunNetworkKind::Services), vec![None]);
+                .unwrap_or_default();
+            assert_eq!(config.len(), 1);
+            assert_eq!(config[0].subnet.as_deref(), Some("10.89.0.16/28"));
+            assert_eq!(config[0].ip_range, None);
+        }
         let request = network_request(uuid::Uuid::nil(), RunNetworkKind::Steps, Some(subnet));
         assert_eq!(
             request.name,

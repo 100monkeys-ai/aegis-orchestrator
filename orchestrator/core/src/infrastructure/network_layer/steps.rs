@@ -238,9 +238,10 @@ impl StepNetworks for RunStepNetworks {
             },
             peers: HashMap::new(),
         };
+        let wait = self.address_wait_of(tenant_id, run, state).await;
         let placement = self
             .layer
-            .place_build(run, binding)
+            .place(run, RunNetworkKind::Steps, binding, wait)
             .await
             .map_err(|e| e.to_string())?;
         Ok(RunEndpoint {
@@ -248,10 +249,6 @@ impl StepNetworks for RunStepNetworks {
             address: placement.address,
             nal_address: placement.nal_address,
         })
-    }
-
-    async fn release_build(&self, run: uuid::Uuid, _endpoint: &RunEndpoint) {
-        self.layer.release_build(run).await;
     }
 
     async fn adopt_step(
@@ -484,7 +481,7 @@ mod tests {
     use std::time::Duration;
 
     /// The container addresses of a run's /28 step network.
-    const ADDRESSES: usize = 9;
+    const ADDRESSES: usize = 12;
 
     /// A container engine whose networks are only their names.
     struct NamedNetworks;
@@ -768,12 +765,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn twelve_steps_on_nine_addresses_all_run_nine_at_a_time_and_none_is_refused() {
+    async fn fifteen_steps_on_twelve_addresses_all_run_twelve_at_a_time_and_none_is_refused() {
         let node = node(Arc::new(CiRuns));
         let run = uuid::Uuid::new_v4();
         let running = Arc::new(AtomicUsize::new(0));
         let most = Arc::new(AtomicUsize::new(0));
-        let steps: Vec<_> = (0..12)
+        let steps: Vec<_> = (0..15)
             .map(|_| {
                 let (networks, running, most) =
                     (node.networks.clone(), running.clone(), most.clone());
@@ -796,6 +793,30 @@ mod tests {
         }
         assert_eq!(refused, Vec::<String>::new(), "a step was refused");
         assert_eq!(most.load(Ordering::SeqCst), ADDRESSES);
+    }
+
+    /// AEGIS ADR-174 D5: each image build of a run has an address of its own
+    /// on the step network, so none waits for another to end.
+    #[tokio::test]
+    async fn two_builds_of_one_run_are_placed_side_by_side_each_at_its_own_address() {
+        let node = node(Arc::new(CiRuns));
+        let run = uuid::Uuid::new_v4();
+        let mut placed = Vec::new();
+        for state in ["APP_IMAGE", "PGBOUNCER_IMAGE"] {
+            let (tenant, state) = (TenantId::consumer(), StateName::new(state).unwrap());
+            let deny = NetworkPolicy::deny_all();
+            let placing = node.networks.place_build(run, &tenant, &state, &deny);
+            let endpoint = tokio::time::timeout(Duration::from_secs(5), placing)
+                .await
+                .expect("a build does not wait for another's end")
+                .expect("an address is free");
+            placed.push(endpoint);
+        }
+        assert_ne!(placed[0].address, placed[1].address);
+        assert_eq!(placed[0].network, placed[1].network);
+        node.networks.release_build(run, &placed[0]).await;
+        let step = place(&node.networks, run).await.unwrap();
+        assert_eq!(step.address, placed[0].address, "a build's end frees it");
     }
 
     #[tokio::test]
@@ -836,7 +857,7 @@ mod tests {
             .await
             .expect_err("no address comes free");
         assert!(
-            sentence.contains("all 9 container addresses") && sentence.contains("within 3540s"),
+            sentence.contains("all 12 container addresses") && sentence.contains("within 3540s"),
             "{sentence}"
         );
     }

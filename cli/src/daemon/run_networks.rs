@@ -53,6 +53,18 @@ pub fn default_sidecar_image() -> String {
     )
 }
 
+/// The image that holds a networked image build's namespace (AEGIS ADR-174
+/// D5): the node's sidecar image, or the orchestrator's own where the node
+/// names none.
+pub fn build_network_image(config: Option<&NetworkLayerConfig>) -> String {
+    match config.map(|config| &config.attach) {
+        Some(NalAttachConfig::Sidecar {
+            image: Some(image), ..
+        }) => image.clone(),
+        _ => default_sidecar_image(),
+    }
+}
+
 /// Each configured context's network ceiling, by name; a context with no
 /// `network` has the ceiling that admits no egress.
 pub fn ceilings_of(

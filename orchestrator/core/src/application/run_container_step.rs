@@ -164,9 +164,8 @@ pub trait StepNetworks: Send + Sync {
         None
     }
     /// Place an image build of `state` on the run's step network, bound to
-    /// `declared` as a step is (AEGIS ADR-174 D5). The engine addresses the
-    /// build's `RUN` containers itself, so a layer that knows a container by
-    /// its address binds the range it gives them from. By default, as a step.
+    /// `declared` as a step is (AEGIS ADR-174 D5). The build's `RUN`
+    /// containers share the one address it is given. By default, as a step.
     async fn place_build(
         &self,
         run: uuid::Uuid,

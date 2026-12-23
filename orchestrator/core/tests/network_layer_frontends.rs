@@ -32,7 +32,6 @@ use aegis_orchestrator_core::domain::network_decision::{DenyReason, InternalHost
 use aegis_orchestrator_core::domain::network_event::{
     NetworkEvent, NetworkEventContext, NetworkEventSink,
 };
-use aegis_orchestrator_core::domain::network_layer::Subnet;
 use aegis_orchestrator_core::domain::network_policy::NetworkPolicy;
 use aegis_orchestrator_core::infrastructure::network_layer::dns;
 use aegis_orchestrator_core::infrastructure::network_layer::nal::{
@@ -572,19 +571,17 @@ async fn an_admitted_connection_records_allowed_then_closed_with_its_bytes() {
     assert_eq!((*bytes_in, *bytes_out), (10, 5));
 }
 
-/// AEGIS ADR-174 D5: the engine gives an image build's `RUN` containers
-/// their addresses itself, anywhere in the step network's build range, and
-/// each is held to the build state's policy as a ContainerRun step is: run
-/// DNS and the proxy its build args name admit the declared host and refuse
-/// any other, and at the build's end the range reaches nothing.
+/// AEGIS ADR-174 D5: an image build's `RUN` containers share the build's
+/// one address on the step network, and are held to the build state's policy
+/// as a ContainerRun step is: run DNS and the proxy its build args name
+/// admit the declared host and refuse any other, and at the build's end the
+/// address reaches nothing.
 #[tokio::test]
 async fn an_image_builds_run_containers_reach_an_allowed_host_and_are_refused_a_disallowed_one() {
     let run = run();
-    let range = Subnet::parse("10.89.0.12/30").unwrap();
-    let first = IpAddr::V4(Ipv4Addr::new(10, 89, 0, 13));
-    let second = IpAddr::V4(Ipv4Addr::new(10, 89, 0, 14));
-    run.nal.bind_range(
-        range,
+    let build = IpAddr::V4(Ipv4Addr::new(10, 89, 0, 13));
+    run.nal.bind_container(
+        build,
         ContainerBinding {
             policy: policy(
                 "egress:\n  - host: carbonforge.dev\n    ports: [443]\n    protocol: tls\n",
@@ -602,11 +599,11 @@ async fn an_image_builds_run_containers_reach_an_allowed_host_and_are_refused_a_
         )
         .unwrap()
     };
-    assert_eq!(ask(first, 1, "carbonforge.dev"), (0, vec![NAL]));
-    assert_eq!(ask(second, 2, "example.org").0, 3);
+    assert_eq!(ask(build, 1, "carbonforge.dev"), (0, vec![NAL]));
+    assert_eq!(ask(build, 2, "example.org").0, 3);
 
     let received = upstream(&run, 443, None).await;
-    let (mut client, task) = connect(&run, first, 3128, Frontend::Proxy);
+    let (mut client, task) = connect(&run, build, 3128, Frontend::Proxy);
     client
         .write_all(b"CONNECT carbonforge.dev:443 HTTP/1.1\r\nHost: carbonforge.dev:443\r\n\r\n")
         .await
@@ -624,7 +621,7 @@ async fn an_image_builds_run_containers_reach_an_allowed_host_and_are_refused_a_
         vec![SocketAddr::new(PUBLIC, 443)]
     );
 
-    let (mut client, task) = connect(&run, second, 3128, Frontend::Proxy);
+    let (mut client, task) = connect(&run, build, 3128, Frontend::Proxy);
     client
         .write_all(b"CONNECT example.org:443 HTTP/1.1\r\n\r\n")
         .await
@@ -638,6 +635,6 @@ async fn an_image_builds_run_containers_reach_an_allowed_host_and_are_refused_a_
     );
     assert_eq!(run.dialer.dialled.lock().unwrap().len(), 1);
 
-    run.nal.unbind_range(range);
-    assert_eq!(ask(first, 3, "carbonforge.dev").0, 3);
+    run.nal.unbind_container(build);
+    assert_eq!(ask(build, 3, "carbonforge.dev").0, 3);
 }

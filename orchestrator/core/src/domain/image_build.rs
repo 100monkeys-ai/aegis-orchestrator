@@ -7,7 +7,8 @@
 //! Before any work the orchestrator refuses a node that is no build host, a
 //! rootful engine and another tenant's build (D1, D2), and reads the build
 //! file: every `FROM` names an image by digest, a stage built earlier in the
-//! same file, or `scratch` (D4). The output is the image's content address on
+//! same file, or `scratch` (D4), and no `RUN` names the host's network (D5).
+//! The output is the image's content address on
 //! the build host, or under a publish binding its registry reference by
 //! digest (D6).
 
@@ -179,6 +180,60 @@ pub fn check_pinned_from(
         if let [_, keyword, name] = operands.as_slice() {
             if keyword.eq_ignore_ascii_case("AS") {
                 stages.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// No `RUN` of the build file `path`, whose text is `text`, leaves the
+/// network its build is given (D5): `Ok`, or the sentence the state is
+/// refused with, naming the line.
+///
+/// `RUN --network=host` runs on the engine host's own network whatever the
+/// build was given, past the state's policy. The engine expands variables
+/// and strips quotes in a flag, so a flag is admitted only as it is written:
+/// `--network=none` and `--network=default` alone, and any other flag by a
+/// plain name. A file that sets another escape character is refused, since
+/// its continued lines would be read otherwise than the engine reads them.
+pub fn check_run_networks(path: &str, text: &str) -> Result<(), String> {
+    let directives = text
+        .lines()
+        .map(str::trim)
+        .take_while(|line| line.starts_with('#'));
+    for (index, line) in directives.enumerate() {
+        let directive: String = line[1..].split_whitespace().collect();
+        let escape = directive.to_ascii_lowercase();
+        if escape.starts_with("escape=") && escape != "escape=\\" {
+            return Err(format!(
+                "{path}, line {}: {line} sets an escape character other than a backslash, which an image.build state does not read.",
+                index + 1
+            ));
+        }
+    }
+    for (line, instruction) in instructions(text) {
+        let mut words = instruction.split_whitespace().peekable();
+        words.next_if(|word| word.eq_ignore_ascii_case("ONBUILD"));
+        if !words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("RUN"))
+        {
+            continue;
+        }
+        for flag in words.take_while(|word| word.starts_with("--")) {
+            let (name, value) = match flag.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (flag, None),
+            };
+            let plain = name.chars().all(|c| c.is_ascii_lowercase() || c == '-');
+            let admitted = match name {
+                "--network" => matches!(value, Some("none" | "default")),
+                _ => plain,
+            };
+            if !admitted {
+                return Err(format!(
+                    "{path}, line {line}: {flag} is not a network an image.build state's RUN may name: it has the network its state declares, or --network=none."
+                ));
             }
         }
     }
@@ -362,6 +417,44 @@ mod tests {
         assert!(check_pinned_from("Dockerfile", file, &no_args()).is_err());
         let file = "FROM sha256:abc\n";
         assert!(check_pinned_from("Dockerfile", file, &no_args()).is_err());
+    }
+
+    #[test]
+    fn a_run_that_names_the_hosts_network_is_refused_with_its_line() {
+        for run in [
+            "RUN --network=host curl -fsS https://example.org",
+            "run --mount=type=cache,target=/x --network=host true",
+            "RUN \\\n  --network=host true",
+            "ONBUILD RUN --network=host true",
+            "RUN --network=$NET true",
+            "RUN --network=\"host\" true",
+            "RUN --net${X}=host true",
+            "RUN --network true",
+        ] {
+            let file = format!("FROM scratch\n{run}\n");
+            let refusal = check_run_networks("deploy/Dockerfile", &file)
+                .expect_err("a RUN has the build's network or none");
+            assert!(
+                refusal.contains("deploy/Dockerfile, line 2"),
+                "{run}: {refusal}"
+            );
+        }
+        // Another escape character would hide a flag on a continued line.
+        let file = "# escape=`\nFROM scratch\nRUN `\n --network=host true\n";
+        let refusal = check_run_networks("Dockerfile", file)
+            .expect_err("the file is read with a backslash as its escape");
+        assert!(refusal.contains("escape"), "{refusal}");
+    }
+
+    #[test]
+    fn a_run_on_the_builds_own_network_or_none_is_admitted() {
+        let file = "# escape=\\\nFROM scratch\n\
+                    RUN true\n\
+                    RUN --network=none true\n\
+                    RUN --network=default true\n\
+                    RUN --mount=type=cache,target=/x make\n\
+                    RUN podman run --network=host x\n";
+        assert_eq!(check_run_networks("Dockerfile", file), Ok(()));
     }
 
     #[test]
