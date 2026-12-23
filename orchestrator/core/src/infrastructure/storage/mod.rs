@@ -171,15 +171,17 @@ pub async fn resolve_opendal_options(
                 .expose()
                 .to_string()
         } else if raw.starts_with("env:") {
+            // ADR-047.
             anyhow::bail!(
                 "OpenDAL option '{name}' names an environment variable ('{raw}'): the \
                  backend's credentials are read from OpenBao, written \
-                 secret:engine/path[#field] (ADR-047)"
+                 secret:engine/path[#field]"
             );
         } else if OPENDAL_CREDENTIAL_OPTIONS.contains(&name.to_ascii_lowercase().as_str()) {
+            // ADR-047.
             anyhow::bail!(
                 "OpenDAL option '{name}' is a credential written into node configuration: \
-                 it is read from OpenBao, written secret:engine/path[#field] (ADR-047)"
+                 it is read from OpenBao, written secret:engine/path[#field]"
             );
         } else {
             raw.to_string()

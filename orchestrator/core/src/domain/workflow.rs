@@ -2008,12 +2008,14 @@ pub struct ContainerRunConfig {
     pub shell: bool,
 
     /// If true, the step's root filesystem is mounted read-only, as a
-    /// ContainerRun state's `read_only_root_filesystem` (ADR-087 D5).
+    /// ContainerRun state's `read_only_root_filesystem`.
+    // ADR-087 D5.
     #[serde(default)]
     pub read_only_root_filesystem: bool,
 
     /// User the step's process runs as, e.g. "65534:65534", as a
-    /// ContainerRun state's `run_as_user` (ADR-087 D5).
+    /// ContainerRun state's `run_as_user`.
+    // ADR-087 D5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as_user: Option<String>,
 
