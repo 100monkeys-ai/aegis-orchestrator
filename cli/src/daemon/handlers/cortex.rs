@@ -40,12 +40,12 @@ pub(crate) async fn list_cortex_patterns_handler(
     identity: Option<Extension<UserIdentity>>,
     Query(params): Query<CortexQueryParams>,
 ) -> impl IntoResponse {
-    let Some(ref cortex_client) = state.cortex_client else {
+    let Some(cortex_client) = state.cortex_client.as_ref().filter(|c| c.has_answered()) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
                 "error": "cortex_not_configured",
-                "message": "Cortex gRPC service is not configured; orchestrator running in memoryless mode"
+                "message": "Cortex gRPC service is not configured or has not answered yet; orchestrator running in memoryless mode"
             })),
         )
             .into_response();
@@ -104,12 +104,12 @@ pub(crate) async fn get_cortex_skills_handler(
     State(state): State<Arc<AppState>>,
     identity: Option<Extension<UserIdentity>>,
 ) -> impl IntoResponse {
-    let Some(ref cortex_client) = state.cortex_client else {
+    let Some(cortex_client) = state.cortex_client.as_ref().filter(|c| c.has_answered()) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
                 "error": "cortex_not_configured",
-                "message": "Cortex gRPC service is not configured; orchestrator running in memoryless mode"
+                "message": "Cortex gRPC service is not configured or has not answered yet; orchestrator running in memoryless mode"
             })),
         )
             .into_response();
@@ -192,12 +192,12 @@ pub(crate) async fn get_cortex_metrics_handler(
     State(state): State<Arc<AppState>>,
     identity: Option<Extension<UserIdentity>>,
 ) -> impl IntoResponse {
-    let Some(ref cortex_client) = state.cortex_client else {
+    let Some(cortex_client) = state.cortex_client.as_ref().filter(|c| c.has_answered()) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
                 "error": "cortex_not_configured",
-                "message": "Cortex gRPC service is not configured; orchestrator running in memoryless mode"
+                "message": "Cortex gRPC service is not configured or has not answered yet; orchestrator running in memoryless mode"
             })),
         )
             .into_response();

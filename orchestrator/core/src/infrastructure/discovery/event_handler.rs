@@ -40,6 +40,12 @@ use crate::infrastructure::event_bus::{DomainEvent, EventBus, EventBusError};
 /// gRPC channel. Implemented for `CortexGrpcClient` below.
 #[async_trait]
 pub trait CortexDiscoveryClient: Send + Sync + 'static {
+    /// Whether Cortex answered when it was last asked.
+    fn answers(&self) -> bool;
+
+    /// Wait until Cortex answers; at once if it does.
+    async fn wait_until_it_answers(&self);
+
     async fn index_agent(&self, request: IndexAgentRequest) -> Result<IndexAgentResponse, Status>;
 
     async fn index_workflow(
@@ -60,6 +66,14 @@ pub trait CortexDiscoveryClient: Send + Sync + 'static {
 
 #[async_trait]
 impl CortexDiscoveryClient for CortexGrpcClient {
+    fn answers(&self) -> bool {
+        CortexGrpcClient::answers(self)
+    }
+
+    async fn wait_until_it_answers(&self) {
+        CortexGrpcClient::wait_until_it_answers(self).await
+    }
+
     async fn index_agent(&self, request: IndexAgentRequest) -> Result<IndexAgentResponse, Status> {
         CortexGrpcClient::index_agent(self, request).await
     }
@@ -527,6 +541,10 @@ impl DiscoveryIndexEventHandler {
     // ──────────────────────────────────────────────────────────────────────
 
     async fn index_agent_with_retry(&self, req: IndexAgentRequest) -> anyhow::Result<()> {
+        // The reconciler indexes it once Cortex answers.
+        if !self.cortex_client.answers() {
+            anyhow::bail!("Cortex does not answer");
+        }
         let mut delay = Duration::from_millis(100);
         let mut last_err = None;
         for attempt in 0..3u32 {
@@ -551,6 +569,10 @@ impl DiscoveryIndexEventHandler {
     }
 
     async fn index_workflow_with_retry(&self, req: IndexWorkflowRequest) -> anyhow::Result<()> {
+        // The reconciler indexes it once Cortex answers.
+        if !self.cortex_client.answers() {
+            anyhow::bail!("Cortex does not answer");
+        }
         let mut delay = Duration::from_millis(100);
         let mut last_err = None;
         for attempt in 0..3u32 {
@@ -585,6 +607,10 @@ impl DiscoveryIndexEventHandler {
     /// Each record is indexed under its own `tenant_id` (sourced from the
     /// loaded entity), not a hardcoded singleton.
     pub async fn backfill(&self) -> anyhow::Result<(usize, usize)> {
+        if !self.cortex_client.answers() {
+            tracing::info!("Cortex does not answer yet; the reconciler indexes once it does");
+            return Ok((0, 0));
+        }
         tracing::info!("Starting Cortex discovery index backfill");
 
         let agents = self
@@ -733,6 +759,7 @@ impl DiscoveryIndexEventHandler {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
+                self.cortex_client.wait_until_it_answers().await;
                 match self.reconcile().await {
                     Ok(summary) => {
                         tracing::debug!(
@@ -814,10 +841,21 @@ mod tests {
         index_workflow_requests: Mutex<Vec<IndexWorkflowRequest>>,
         remove_agent_requests: Mutex<Vec<RemoveDiscoveryAgentRequest>>,
         remove_workflow_requests: Mutex<Vec<RemoveDiscoveryWorkflowRequest>>,
+        down: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
     impl CortexDiscoveryClient for FakeCortexClient {
+        fn answers(&self) -> bool {
+            !self.down.load(Ordering::SeqCst)
+        }
+
+        async fn wait_until_it_answers(&self) {
+            while !self.answers() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
         async fn index_agent(
             &self,
             request: IndexAgentRequest,
@@ -1039,6 +1077,33 @@ mod tests {
     }
 
     // ─── Regression tests ─────────────────────────────────────────────────
+
+    /// zaru ITEM-1899: what could not be indexed while Cortex was down is
+    /// indexed as soon as it answers, and nothing is sent to it before.
+    #[tokio::test]
+    async fn records_are_indexed_once_a_cortex_that_was_down_answers() {
+        let cortex = Arc::new(FakeCortexClient::default());
+        cortex.down.store(true, Ordering::SeqCst);
+        let agent_repo = Arc::new(InMemoryAgentRepository::new());
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        seed_agents(&agent_repo, &["alpha", "bravo"]).await;
+        let handler = make_handler(cortex.clone(), agent_repo, workflow_repo);
+
+        assert_eq!(handler.backfill().await.expect("backfill ok"), (0, 0));
+        let reconciler = handler.spawn_reconciler(Duration::from_secs(3600));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(cortex.index_agent_calls.load(Ordering::SeqCst), 0);
+
+        cortex.down.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cortex.index_agent_calls.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both agents are indexed once Cortex answers");
+        reconciler.abort();
+    }
 
     #[tokio::test]
     async fn reconcile_skips_unchanged_agents() {

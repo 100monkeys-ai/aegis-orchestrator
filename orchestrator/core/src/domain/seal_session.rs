@@ -225,6 +225,10 @@ pub enum CallerAnswer {
     /// `SERVICE_UNAVAILABLE`, ADR-137 R5): the gateway's sentence, which
     /// names the server and the reason and never a credential.
     RemoteUnreachable(String),
+    /// Search over agents or workflows cannot be asked on this node now (503
+    /// `SERVICE_UNAVAILABLE`): the sentence says so and names the list tool to
+    /// use meanwhile, never the reason, which is the log's.
+    SearchUnavailable(String),
     /// A call that would carry a credential found no confidential channel to
     /// the SEAL gateway (503 `CREDENTIAL_CHANNEL_NOT_CONFIDENTIAL`, an
     /// internal class: the caller reads the fixed sentence, the operator's
@@ -551,7 +555,7 @@ impl CallerAnswer {
             Self::RemoteRateLimited { message, .. } => {
                 SealRefusal::caller(429, "RATE_LIMIT_EXCEEDED", message.clone())
             }
-            Self::RemoteUnreachable(m) => {
+            Self::RemoteUnreachable(m) | Self::SearchUnavailable(m) => {
                 SealRefusal::caller(503, "SERVICE_UNAVAILABLE", m.clone())
             }
             Self::CredentialChannelNotConfidential => SealRefusal {

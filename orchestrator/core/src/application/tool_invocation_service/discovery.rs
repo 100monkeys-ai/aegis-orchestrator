@@ -23,6 +23,36 @@ fn retain_caller_scope(
     });
 }
 
+/// What a caller of a search tool reads while search is unavailable.
+fn search_unavailable(shown: SealSessionError, list_tool: &str) -> SealSessionError {
+    shown.answered(crate::domain::seal_session::CallerAnswer::SearchUnavailable(format!(
+        "Search is unavailable right now. Use {list_tool}, or try again later."
+    )))
+}
+
+/// This node has no `spec.cortex.grpc_url`.
+fn search_not_configured(list_tool: &str) -> SealSessionError {
+    search_unavailable(
+        SealSessionError::InternalError(
+            "no Cortex service is configured (spec.cortex.grpc_url), so there is no search".into(),
+        ),
+        list_tool,
+    )
+}
+
+/// A search that did not answer: said to be unavailable when Cortex could not
+/// be asked, else an internal failure.
+fn search_failed(kind: &str, list_tool: &str, error: anyhow::Error) -> SealSessionError {
+    let unavailable = crate::application::discovery_service::SearchUnavailable::is(&error);
+    let shown = SealSessionError::InternalError(format!("{kind} search failed: {error}"));
+    if unavailable {
+        tracing::warn!(%error, "{kind} search is unavailable");
+        search_unavailable(shown, list_tool)
+    } else {
+        shown
+    }
+}
+
 impl ToolInvocationService {
     pub(super) async fn invoke_aegis_agent_search_tool(
         &self,
@@ -36,16 +66,10 @@ impl ToolInvocationService {
         // configured on this node.
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
 
-        let discovery = self.discovery_service.as_ref().ok_or_else(|| {
-            SealSessionError::InternalError(
-                "Discovery service not configured — this is an enterprise feature. \
-                 Configure spec.discovery in aegis-config.yaml to enable semantic search."
-                    .into(),
-            )
-            .answered(crate::domain::seal_session::CallerAnswer::Internal(
-                crate::domain::seal_session::InternalFailure::Unavailable,
-            ))
-        })?;
+        let discovery = self
+            .discovery_service
+            .as_ref()
+            .ok_or_else(|| search_not_configured("aegis.agent.list"))?;
 
         let query_text = args.get("query").and_then(|v| v.as_str()).ok_or_else(|| {
             SealSessionError::InvalidArguments(
@@ -96,7 +120,7 @@ impl ToolInvocationService {
         let mut response = discovery
             .search_agents(&tenant_id, &tier, query)
             .await
-            .map_err(|e| SealSessionError::InternalError(format!("Agent search failed: {e}")))?;
+            .map_err(|e| search_failed("Agent", "aegis.agent.list", e))?;
         retain_caller_scope(&mut response.results, tenant_id.as_str(), include_templates);
 
         let mut results: Vec<serde_json::Value> = response
@@ -166,16 +190,10 @@ impl ToolInvocationService {
         // configured on this node.
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
 
-        let discovery = self.discovery_service.as_ref().ok_or_else(|| {
-            SealSessionError::InternalError(
-                "Discovery service not configured — this is an enterprise feature. \
-                 Configure spec.discovery in aegis-config.yaml to enable semantic search."
-                    .into(),
-            )
-            .answered(crate::domain::seal_session::CallerAnswer::Internal(
-                crate::domain::seal_session::InternalFailure::Unavailable,
-            ))
-        })?;
+        let discovery = self
+            .discovery_service
+            .as_ref()
+            .ok_or_else(|| search_not_configured("aegis.workflow.list"))?;
 
         let query_text = args.get("query").and_then(|v| v.as_str()).ok_or_else(|| {
             SealSessionError::InvalidArguments(
@@ -222,7 +240,7 @@ impl ToolInvocationService {
         let mut response = discovery
             .search_workflows(&tenant_id, &tier, query)
             .await
-            .map_err(|e| SealSessionError::InternalError(format!("Workflow search failed: {e}")))?;
+            .map_err(|e| search_failed("Workflow", "aegis.workflow.list", e))?;
         retain_caller_scope(&mut response.results, tenant_id.as_str(), include_templates);
 
         let results: Vec<serde_json::Value> = response
@@ -253,5 +271,40 @@ impl ToolInvocationService {
             "query_time_ms": response.query_time_ms,
             "results": results,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::discovery_service::SearchUnavailable;
+
+    /// zaru ITEM-1899: the caller reads that search is unavailable and what
+    /// to use meanwhile, never an empty list or the operator's detail.
+    #[test]
+    fn a_search_that_cannot_be_asked_says_so_and_names_the_list() {
+        let down = SearchUnavailable("Mk7-address: connection refused".into());
+        for error in [
+            search_failed("Agent", "aegis.agent.list", down.into()),
+            search_not_configured("aegis.agent.list"),
+        ] {
+            let refusal = error.refusal();
+            assert_eq!(refusal.http_status, 503);
+            assert_eq!(refusal.code, "SERVICE_UNAVAILABLE");
+            assert_eq!(
+                refusal.message,
+                "Search is unavailable right now. Use aegis.agent.list, or try again later."
+            );
+        }
+    }
+
+    #[test]
+    fn a_search_that_failed_stays_an_internal_failure() {
+        let error = search_failed(
+            "Workflow",
+            "aegis.workflow.list",
+            anyhow::anyhow!("bad query"),
+        );
+        assert_eq!(error.refusal().code, "INTERNAL_ERROR");
     }
 }

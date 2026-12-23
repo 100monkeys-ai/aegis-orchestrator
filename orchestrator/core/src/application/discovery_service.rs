@@ -90,6 +90,28 @@ impl CortexDiscoveryService {
     }
 }
 
+/// Search could not be asked, because Cortex does not answer or refuses this
+/// node's key.
+#[derive(Debug, thiserror::Error)]
+#[error("Cortex could not be asked: {0}")]
+pub struct SearchUnavailable(pub String);
+
+impl SearchUnavailable {
+    /// Whether `error` is one.
+    pub fn is(error: &anyhow::Error) -> bool {
+        error.is::<Self>()
+    }
+}
+
+fn search_error(rpc: &str, status: tonic::Status) -> anyhow::Error {
+    match status.code() {
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Unauthenticated => {
+            SearchUnavailable(format!("{rpc}: {status}")).into()
+        }
+        _ => anyhow::anyhow!("Cortex {rpc} RPC failed: {status}"),
+    }
+}
+
 /// Convert a tier to the string expected by the Cortex proto API.
 fn tier_str(tier: &ZaruTier) -> &'static str {
     match tier {
@@ -150,7 +172,7 @@ impl DiscoveryService for CortexDiscoveryService {
             .cortex_client
             .discover_agents(req)
             .await
-            .map_err(|e| anyhow::anyhow!("Cortex DiscoverAgents RPC failed: {e}"))?;
+            .map_err(|e| search_error("DiscoverAgents", e))?;
 
         let results = resp
             .results
@@ -188,7 +210,7 @@ impl DiscoveryService for CortexDiscoveryService {
             .cortex_client
             .discover_workflows(req)
             .await
-            .map_err(|e| anyhow::anyhow!("Cortex DiscoverWorkflows RPC failed: {e}"))?;
+            .map_err(|e| search_error("DiscoverWorkflows", e))?;
 
         let results = resp
             .results
@@ -244,5 +266,26 @@ impl DiscoveryService for CortexDiscoveryService {
             .await?;
 
         Ok(resp.results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// zaru ITEM-1899: a Cortex that cannot be asked is told apart from a
+    /// search that failed.
+    #[test]
+    fn a_cortex_that_cannot_be_asked_makes_search_unavailable() {
+        for status in [
+            tonic::Status::unavailable("connection refused"),
+            tonic::Status::deadline_exceeded("no answer"),
+            tonic::Status::unauthenticated("wrong key"),
+        ] {
+            let error = search_error("DiscoverAgents", status);
+            assert!(SearchUnavailable::is(&error), "{error}");
+        }
+        let error = search_error("DiscoverAgents", tonic::Status::internal("bad query"));
+        assert!(!SearchUnavailable::is(&error), "{error}");
     }
 }

@@ -15,7 +15,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use crate::application::agent::AgentLifecycleService;
-use crate::application::discovery_service::DiscoveryService;
+use crate::application::discovery_service::{DiscoveryService, SearchUnavailable};
 use crate::application::execution::ExecutionService;
 use crate::application::run_container_step::{RunContainerStepError, RunContainerStepUseCase};
 use crate::application::stimulus::StimulusService;
@@ -1579,6 +1579,9 @@ impl AegisRuntime for AegisRuntimeService {
                     search_mode: format!("{:?}", response.search_mode),
                 }))
             }
+            Err(e) if SearchUnavailable::is(&e) => Err(Status::unavailable(format!(
+                "Search is unavailable right now. {e}"
+            ))),
             Err(e) => Err(Status::internal(format!("Agent search failed: {e}"))),
         }
     }
@@ -1657,6 +1660,9 @@ impl AegisRuntime for AegisRuntimeService {
                     search_mode: format!("{:?}", response.search_mode),
                 }))
             }
+            Err(e) if SearchUnavailable::is(&e) => Err(Status::unavailable(format!(
+                "Search is unavailable right now. {e}"
+            ))),
             Err(e) => Err(Status::internal(format!("Workflow search failed: {e}"))),
         }
     }
@@ -1896,7 +1902,7 @@ impl AegisRuntime for AegisRuntimeService {
             None => req.tenant_id,
         };
 
-        let Some(ref cortex_client) = self.cortex_client else {
+        let Some(cortex_client) = self.cortex_client.as_ref().filter(|c| c.has_answered()) else {
             tracing::debug!("QueryCortexPatterns called in memoryless mode — returning empty");
             return Ok(Response::new(QueryCortexPatternsResponse {
                 patterns: vec![],
@@ -1974,7 +1980,7 @@ impl AegisRuntime for AegisRuntimeService {
             None => req.tenant_id,
         };
 
-        let Some(ref cortex_client) = self.cortex_client else {
+        let Some(cortex_client) = self.cortex_client.as_ref().filter(|c| c.has_answered()) else {
             tracing::debug!("StoreCortexPattern called in memoryless mode — returning noop");
             return Ok(Response::new(StoreCortexPatternResponse {
                 pattern_id: String::new(),

@@ -11,8 +11,16 @@
 //! a `CortexGrpcClient` and passes `None` throughout. The callers in
 //! `AegisRuntimeService` detect `None` and return empty / no-op responses
 //! without logging a warning on every call (one `INFO` at startup is enough).
+//! A configured Cortex that has not answered yet counts as absent there
+//! ([`CortexGrpcClient::has_answered`]; DEC-42 clause 4).
 //!
 //! ## Connection
+//!
+//! The connection is made when it is first used, and made again whenever it
+//! was lost, so Cortex may start or restart after the Orchestrator.
+//! [`CortexGrpcClient::keep_asking`] asks its health check for as long as the
+//! process lives, with a growing wait while nothing answers, and holds what it
+//! learnt for `/health`.
 //!
 //! Uses `tonic::transport::Channel` which maintains an internal connection pool.
 //! Cloning the client is cheap and is the idiomatic way to obtain a `&mut self`
@@ -31,17 +39,47 @@
 
 use crate::application::ports::{CortexPatternPort, StoreTrajectoryPatternCommand};
 use async_trait::async_trait;
-use tonic::transport::Channel;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tonic::transport::{Channel, Endpoint};
 use tonic::Status;
 
 use crate::infrastructure::aegis_cortex_proto::{
     cortex_service_client::CortexServiceClient, DiscoverAgentsRequest, DiscoverAgentsResponse,
-    DiscoverWorkflowsRequest, DiscoverWorkflowsResponse, IndexAgentRequest, IndexAgentResponse,
-    IndexWorkflowRequest, IndexWorkflowResponse, QueryPatternsRequest, QueryPatternsResponse,
-    RemoveDiscoveryAgentRequest, RemoveDiscoveryAgentResponse, RemoveDiscoveryWorkflowRequest,
-    RemoveDiscoveryWorkflowResponse, StorePatternRequest, StorePatternResponse,
-    StoreTrajectoryPatternRequest, StoreTrajectoryPatternResponse,
+    DiscoverWorkflowsRequest, DiscoverWorkflowsResponse, HealthCheckRequest, IndexAgentRequest,
+    IndexAgentResponse, IndexWorkflowRequest, IndexWorkflowResponse, QueryPatternsRequest,
+    QueryPatternsResponse, RemoveDiscoveryAgentRequest, RemoveDiscoveryAgentResponse,
+    RemoveDiscoveryWorkflowRequest, RemoveDiscoveryWorkflowResponse, StorePatternRequest,
+    StorePatternResponse, StoreTrajectoryPatternRequest, StoreTrajectoryPatternResponse,
 };
+
+/// How long one connection attempt, and one health check, may take.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+/// The wait between two health checks while Cortex answers.
+const ASK_EVERY: Duration = Duration::from_secs(30);
+/// The first wait once Cortex does not answer; each further one is twice the
+/// last, up to [`LONGEST_WAIT`].
+const FIRST_WAIT: Duration = Duration::from_secs(1);
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// The wait before the next health check, after `failures` in a row.
+fn wait_after(failures: u32) -> Duration {
+    match failures {
+        0 => ASK_EVERY,
+        n => LONGEST_WAIT.min(FIRST_WAIT * 2u32.saturating_pow(n - 1)),
+    }
+}
+
+/// What the health checks found.
+#[derive(Debug, Default)]
+struct CortexLink {
+    /// The last one was answered.
+    answers: watch::Sender<bool>,
+    /// Any one was answered since this process started.
+    has_answered: AtomicBool,
+}
 
 /// Thin wrapper around `CortexServiceClient` that exposes Cortex RPCs.
 ///
@@ -52,25 +90,93 @@ pub struct CortexGrpcClient {
     client: CortexServiceClient<Channel>,
     /// Bearer key for the Cortex service. Prints redacted.
     api_key: Option<crate::domain::secrets::SensitiveString>,
+    /// Shared by every clone.
+    link: Arc<CortexLink>,
 }
 
 impl CortexGrpcClient {
-    /// Connect to the standalone Cortex service at `url` (e.g. `http://cortex:50052`).
+    /// A client of the standalone Cortex service at `url` (e.g. `http://cortex:50052`).
+    /// Nothing is dialled yet, so Cortex need not be up. Called within a Tokio
+    /// runtime.
     ///
     /// `api_key` — when `Some`, every RPC will include `Authorization: Bearer <key>`.
     /// Pass `None` for self-hosted or unauthenticated deployments.
     ///
-    /// Returns an error if the endpoint URL is malformed or the initial
-    /// connection setup fails.
-    pub async fn new(
-        url: String,
-        api_key: Option<String>,
-    ) -> Result<Self, tonic::transport::Error> {
-        let client = CortexServiceClient::connect(url).await?;
+    /// Returns an error if the endpoint URL is malformed.
+    pub fn new(url: String, api_key: Option<String>) -> Result<Self, tonic::transport::Error> {
+        let channel = Endpoint::from_shared(url)?
+            .connect_timeout(ANSWER_WITHIN)
+            .connect_lazy();
         Ok(Self {
-            client,
+            client: CortexServiceClient::new(channel),
             api_key: api_key.map(crate::domain::secrets::SensitiveString::new),
+            link: Arc::default(),
         })
+    }
+
+    /// Whether Cortex answered the last health check.
+    pub fn answers(&self) -> bool {
+        *self.link.answers.borrow()
+    }
+
+    /// Wait until Cortex answers; at once if it does.
+    pub async fn wait_until_it_answers(&self) {
+        let mut link = self.link.answers.subscribe();
+        // The sender lives as long as `self`, so the wait cannot fail.
+        let _ = link.wait_for(|answers| *answers).await;
+    }
+
+    /// Whether Cortex has answered since this process started. Until it has,
+    /// the Orchestrator is in memoryless mode (DEC-42 clause 4).
+    pub fn has_answered(&self) -> bool {
+        self.link.has_answered.load(Ordering::Relaxed)
+    }
+
+    fn record(&self, answers: bool) {
+        if answers {
+            self.link.has_answered.store(true, Ordering::Relaxed);
+        }
+        self.link.answers.send_replace(answers);
+    }
+
+    /// Ask Cortex's health check once, which needs no key, and record whether
+    /// it answered. What it says of its own stores is not read.
+    pub async fn ask(&self) -> bool {
+        let mut client = self.client.clone();
+        let request = self.authed_request(HealthCheckRequest::default());
+        let asked = tokio::time::timeout(ANSWER_WITHIN, client.health_check(request)).await;
+        let answers = matches!(asked, Ok(Ok(_)));
+        self.record(answers);
+        answers
+    }
+
+    /// Ask for as long as the process lives: every [`ASK_EVERY`] while Cortex
+    /// answers, after [`wait_after`] while it does not (zaru ITEM-1899). Each
+    /// change is logged once.
+    pub fn keep_asking(&self) {
+        let client = self.clone();
+        tokio::spawn(async move {
+            let mut failures = 0u32;
+            loop {
+                let answered_before = client.answers();
+                if client.ask().await {
+                    if !answered_before {
+                        tracing::info!("Cortex answers: memory and search are available");
+                    }
+                    failures = 0;
+                } else {
+                    if answered_before {
+                        tracing::warn!("Cortex stopped answering; asking again");
+                    } else if failures == 0 {
+                        tracing::info!(
+                            "Cortex does not answer: Orchestrator running in memoryless mode until it does"
+                        );
+                    }
+                    failures = failures.saturating_add(1);
+                }
+                tokio::time::sleep(wait_after(failures)).await;
+            }
+        });
     }
 
     /// Wrap a request body in a `tonic::Request`, injecting the `Authorization`
@@ -245,6 +351,10 @@ impl CortexPatternPort for CortexGrpcClient {
         &self,
         request: StoreTrajectoryPatternCommand,
     ) -> anyhow::Result<()> {
+        if !self.has_answered() {
+            tracing::debug!("Trajectory pattern not stored: memoryless mode");
+            return Ok(());
+        }
         let proto_request = StoreTrajectoryPatternRequest {
             task_signature: request.task_signature,
             steps: request
@@ -268,7 +378,7 @@ impl CortexPatternPort for CortexGrpcClient {
 
         CortexGrpcClient::store_trajectory_pattern(self, proto_request)
             .await
-            .map(|_| ())
+            .map(|_| tracing::info!("Successfully stored TrajectoryPattern in Cortex"))
             .map_err(|e| anyhow::anyhow!(e.to_string()))
     }
 }
@@ -283,6 +393,7 @@ mod cortex_redaction_tests {
         let client = CortexGrpcClient {
             client: CortexServiceClient::new(channel),
             api_key: Some("Mk7-cortex-api-key-marker".into()),
+            link: Default::default(),
         };
         let printed = format!("{client:?}");
         assert!(
@@ -512,8 +623,61 @@ mod cortex_bearer_tests {
             &self,
             _: tonic::Request<HealthCheckRequest>,
         ) -> Result<tonic::Response<HealthCheckResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented("not used by this test"))
+            Ok(tonic::Response::new(HealthCheckResponse::default()))
         }
+    }
+
+    /// zaru ITEM-1899: a core started while Cortex was down did without
+    /// memory and search until its own next start.
+    #[tokio::test]
+    async fn a_client_made_while_cortex_is_down_reaches_it_once_it_is_up() {
+        use crate::infrastructure::aegis_cortex_proto::cortex_service_server::CortexServiceServer;
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let client =
+            CortexGrpcClient::new(format!("http://{addr}"), None).expect("a well-formed address");
+
+        assert!(!client.ask().await, "nothing listens, yet Cortex answered");
+        assert!(!client.answers());
+        assert!(!client.has_answered());
+
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let service = RecordingCortex {
+                seen: Default::default(),
+            };
+            let _ = tonic::transport::Server::builder()
+                .add_service(CortexServiceServer::new(service))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        assert!(client.ask().await, "Cortex is up, yet it was not reached");
+        assert!(client.answers());
+        assert!(client.has_answered());
+        client
+            .query_patterns(QueryPatternsRequest::default())
+            .await
+            .expect("the same client serves calls");
+    }
+
+    #[tokio::test]
+    async fn a_cortex_that_is_lost_has_still_answered_once() {
+        let client = CortexGrpcClient::new("http://127.0.0.1:1".to_string(), None)
+            .expect("a well-formed address");
+        client.record(true);
+        client.record(false);
+        assert!(!client.answers());
+        assert!(client.has_answered());
+    }
+
+    #[test]
+    fn the_wait_grows_to_a_minute_and_starts_over_after_an_answer() {
+        let waits = [1, 2, 3, 4, 5, 6, 7, 8, 1000].map(|n| wait_after(n).as_secs());
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(wait_after(0), ASK_EVERY);
     }
 
     /// A call from the Cortex client carries the API key, exactly as
@@ -536,8 +700,7 @@ mod cortex_bearer_tests {
             format!("http://{addr}"),
             Some("Mk7-cortex-bearer-marker".to_string()),
         )
-        .await
-        .expect("connect to the stand-in service");
+        .expect("a well-formed address");
 
         client
             .query_patterns(QueryPatternsRequest::default())

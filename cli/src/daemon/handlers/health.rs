@@ -21,18 +21,35 @@ pub(crate) struct HealthView {
     /// The commit CI built the running executable from; `null` for a local
     /// build.
     pub(crate) commit: Option<&'static str>,
+    /// The configured services the node does without because they do not
+    /// answer. `status` stays `healthy`: the node runs everything else, so
+    /// nothing takes it out of service for this. Absent when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) degraded: Vec<&'static str>,
 }
 
 pub(crate) async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthView> {
-    Json(health_view(state.start_time.elapsed().as_secs()))
+    Json(health_view(
+        state.start_time.elapsed().as_secs(),
+        degraded_services(state.cortex_client.as_ref().map(|cortex| cortex.answers())),
+    ))
 }
 
-fn health_view(uptime_seconds: u64) -> HealthView {
+/// `cortex`: whether Cortex answers, `None` when none is configured.
+fn degraded_services(cortex: Option<bool>) -> Vec<&'static str> {
+    match cortex {
+        Some(false) => vec!["cortex"],
+        Some(true) | None => vec![],
+    }
+}
+
+fn health_view(uptime_seconds: u64, degraded: Vec<&'static str>) -> HealthView {
     HealthView {
         status: "healthy".to_string(),
         mode: "live".to_string(),
         uptime_seconds,
         commit: crate::daemon::handlers::daemon_release::BUILD_COMMIT,
+        degraded,
     }
 }
 
@@ -124,7 +141,9 @@ pub(crate) async fn readiness_handler(
 
 #[cfg(test)]
 mod tests {
-    use super::{health_view, readiness_view, DatabaseReadiness, DATABASE_PROBE_TTL};
+    use super::{
+        degraded_services, health_view, readiness_view, DatabaseReadiness, DATABASE_PROBE_TTL,
+    };
     use crate::daemon::cluster_helpers::cluster_repository;
     use crate::daemon::handlers::daemon_release::BUILD_COMMIT;
     use aegis_orchestrator_core::domain::node_config::{ClusterConfig, NodeConfigManifest};
@@ -273,11 +292,29 @@ mod tests {
         );
     }
 
+    /// zaru ITEM-1899: a node that does without Cortex says so, and stays
+    /// healthy: it still runs everything else.
+    #[test]
+    fn health_names_cortex_when_it_does_not_answer_and_stays_healthy() {
+        assert_eq!(degraded_services(Some(false)), vec!["cortex"]);
+        assert!(degraded_services(Some(true)).is_empty());
+        assert!(
+            degraded_services(None).is_empty(),
+            "a node configured without Cortex lacks nothing"
+        );
+
+        let down = serde_json::to_value(health_view(7, vec!["cortex"])).expect("health view");
+        assert_eq!(down["status"], "healthy", "{down}");
+        assert_eq!(down["degraded"], serde_json::json!(["cortex"]), "{down}");
+        let up = serde_json::to_value(health_view(7, vec![])).expect("health view");
+        assert!(up.get("degraded").is_none(), "{up}");
+    }
+
     /// A member's commit is read from its `/health`: the commit CI built the
     /// running executable from, `null` for a local build.
     #[test]
     fn health_names_the_commit_the_node_runs() {
-        let view = serde_json::to_value(health_view(7)).expect("health view");
+        let view = serde_json::to_value(health_view(7, vec![])).expect("health view");
         assert!(
             view.as_object().is_some_and(|o| o.contains_key("commit")),
             "/health does not name the commit: {view}"

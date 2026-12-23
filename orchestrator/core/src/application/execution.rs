@@ -12766,8 +12766,6 @@ impl StandardExecutionService {
                                     "Failed to store trajectory pattern in Cortex: {}",
                                     e
                                 );
-                            } else {
-                                tracing::info!("Successfully stored TrajectoryPattern in Cortex");
                             }
                         });
                     }

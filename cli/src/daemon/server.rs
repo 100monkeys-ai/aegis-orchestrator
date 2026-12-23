@@ -2268,21 +2268,21 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             match aegis_orchestrator_core::infrastructure::CortexGrpcClient::new(
                 url.clone(),
                 cortex_api_key,
-            )
-            .await
-            {
+            ) {
                 Ok(client) => {
                     tracing::info!(
                         url = %SensitiveUrl::new(url.as_str()),
-                        "Connected to Cortex gRPC service"
+                        "Cortex gRPC service configured"
                     );
+                    // Cortex may start or restart after this process.
+                    client.keep_asking();
                     Some(std::sync::Arc::new(client))
                 }
                 Err(e) => {
                     tracing::warn!(
                         url = %SensitiveUrl::new(url.as_str()),
                         error = %e,
-                        "Failed to connect to Cortex gRPC service; running in memoryless mode"
+                        "The Cortex gRPC URL is malformed; running in memoryless mode"
                     );
                     None
                 }
@@ -2297,7 +2297,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     };
 
     // ─── Discovery Service (ADR-075) ───────────────────────────────────────
-    // Discovery is backed by the Cortex service when connected.
+    // Discovery is backed by the Cortex service when one is configured; while
+    // it does not answer, a search says it is unavailable.
     let discovery_service: Option<
         Arc<dyn aegis_orchestrator_core::application::discovery_service::DiscoveryService>,
     > = cortex_client.as_ref().map(|cx| {
