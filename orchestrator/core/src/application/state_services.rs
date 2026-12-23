@@ -10,8 +10,10 @@
 //! every declared port of every service accepts a TCP connection from the
 //! network layer. A step reaches a service only through the network layer,
 //! under a `network.peers` rule: the services' addresses are the state's
-//! peers, which [`StatePeers`] hands to each step's binding. A run's services
-//! still running when the run ends are removed with it.
+//! peers, which [`StatePeers`] hands to each step's binding. A service that
+//! names peers of its own starts once every service before it is ready, and
+//! reaches them the same way. A run's services still running when the run
+//! ends are removed with it.
 
 use crate::domain::runtime::RunEndpoint;
 use crate::domain::tenant::TenantId;
@@ -51,13 +53,15 @@ pub trait ServiceContainers: Send + Sync {
 #[async_trait::async_trait]
 pub trait ServiceNetworks: Send + Sync {
     /// Place `service` on run `run`'s service network, bound to its own
-    /// egress policy as the run's context bounds it.
+    /// policy as the run's context bounds it. `peers` are the state's services
+    /// before it, which its `peers` rules name.
     async fn place_service(
         &self,
         run: uuid::Uuid,
         tenant_id: &TenantId,
         state: &StateName,
         service: &ContainerService,
+        peers: HashMap<String, IpAddr>,
     ) -> Result<RunEndpoint, String>;
     /// Give the service's address back.
     async fn release_service(&self, run: uuid::Uuid, endpoint: &RunEndpoint);
@@ -107,6 +111,10 @@ pub struct StartedService {
     pub address: Ipv4Addr,
 }
 
+/// One state's services while they start and run, `None` before and after.
+/// Its lock is held while they start, so only that state waits.
+type StateSlot = Arc<tokio::sync::Mutex<Option<Vec<RunningService>>>>;
+
 struct RunningService {
     name: String,
     container_id: Option<String>,
@@ -116,13 +124,21 @@ struct RunningService {
     tenant_id: TenantId,
 }
 
+/// The started services by peer name, at their addresses.
+fn addresses(started: &[RunningService]) -> HashMap<String, IpAddr> {
+    started
+        .iter()
+        .map(|s| (s.name.clone(), IpAddr::V4(s.endpoint.address)))
+        .collect()
+}
+
 /// Starts and removes container states' services.
 pub struct StateServicesUseCase {
     containers: Arc<dyn ServiceContainers>,
     networks: parking_lot::RwLock<Option<Arc<dyn ServiceNetworks>>>,
     peers: Arc<StatePeers>,
     ready_within: Duration,
-    running: tokio::sync::Mutex<HashMap<(uuid::Uuid, String), Vec<RunningService>>>,
+    running: tokio::sync::Mutex<HashMap<(uuid::Uuid, String), StateSlot>>,
     /// This node's image store, which says which run built an unpushed
     /// image (aegis-architecture ITEM-287). Unset: a service naming an image
     /// only the store holds is refused.
@@ -178,8 +194,18 @@ impl StateServicesUseCase {
         services: &[ContainerService],
     ) -> Result<Vec<StartedService>, String> {
         let key = (run, state.as_str().to_string());
-        let mut running = self.running.lock().await;
-        if let Some(started) = running.get(&key) {
+        let networks = self.networks.read().clone().ok_or_else(|| {
+            "this node has no network layer (spec.network_layer), so it runs no service".to_string()
+        })?;
+        let slot = self
+            .running
+            .lock()
+            .await
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let mut held = slot.lock().await;
+        if let Some(started) = held.as_ref() {
             return Ok(started
                 .iter()
                 .map(|s| StartedService {
@@ -188,9 +214,6 @@ impl StateServicesUseCase {
                 })
                 .collect());
         }
-        let networks = self.networks.read().clone().ok_or_else(|| {
-            "this node has no network layer (spec.network_layer), so it runs no service".to_string()
-        })?;
         let did_not_start = |name: &str, reason: String| {
             format!("service {name} of state {state} did not start: {reason}")
         };
@@ -209,11 +232,31 @@ impl StateServicesUseCase {
             .map_err(|e| did_not_start(&service.name, e))?;
         }
 
+        let mut left = self.ready_within;
         let mut started: Vec<RunningService> = Vec::new();
         let outcome: Result<(), String> = async {
             for service in services {
+                let names_peers = service
+                    .network
+                    .as_ref()
+                    .is_some_and(|policy| !policy.peers.is_empty());
+                let peers = if names_peers {
+                    let before = &services[..started.len()];
+                    self.wait_until_ready(
+                        run,
+                        before,
+                        &started,
+                        networks.as_ref(),
+                        &did_not_start,
+                        &mut left,
+                    )
+                    .await?;
+                    addresses(&started)
+                } else {
+                    HashMap::new()
+                };
                 let endpoint = networks
-                    .place_service(run, tenant_id, state, service)
+                    .place_service(run, tenant_id, state, service, peers)
                     .await
                     .map_err(|e| did_not_start(&service.name, e))?;
                 started.push(RunningService {
@@ -229,14 +272,23 @@ impl StateServicesUseCase {
                     .map_err(|e| did_not_start(&service.name, e))?;
                 started.last_mut().expect("just pushed").container_id = Some(id);
             }
-            self.wait_until_ready(run, services, &started, networks.as_ref(), &did_not_start)
-                .await
+            self.wait_until_ready(
+                run,
+                services,
+                &started,
+                networks.as_ref(),
+                &did_not_start,
+                &mut left,
+            )
+            .await
         }
         .await;
 
         if let Err(error) = outcome {
             warn!(execution_id = %run, state = %state, error = %error, "a state's services did not start");
             self.remove(run, started, networks.as_ref()).await;
+            drop(held);
+            self.forget_if_empty(&key, slot).await;
             return Err(error);
         }
         let answered = started
@@ -246,19 +298,25 @@ impl StateServicesUseCase {
                 address: s.endpoint.address,
             })
             .collect();
-        self.peers.set(
-            run,
-            state,
-            started
-                .iter()
-                .map(|s| (s.name.clone(), IpAddr::V4(s.endpoint.address)))
-                .collect(),
-        );
+        self.peers.set(run, state, addresses(&started));
         info!(execution_id = %run, state = %state, services = started.len(), "a state's services are ready");
-        running.insert(key, started);
+        *held = Some(started);
         Ok(answered)
     }
 
+    /// Drop the entry of a state with no service running, unless another
+    /// call holds it. Under the map's lock no call can take it up meanwhile.
+    async fn forget_if_empty(&self, key: &(uuid::Uuid, String), slot: StateSlot) {
+        let mut running = self.running.lock().await;
+        // The map's own and this one.
+        let unshared = Arc::strong_count(&slot) == 2;
+        if unshared && slot.try_lock().is_ok_and(|held| held.is_none()) {
+            running.remove(key);
+        }
+    }
+
+    /// Wait for every port of `services`, for no longer than `left`, which is
+    /// what remains of the state's one bound and is lessened by the wait.
     async fn wait_until_ready(
         &self,
         run: uuid::Uuid,
@@ -266,8 +324,10 @@ impl StateServicesUseCase {
         started: &[RunningService],
         networks: &dyn ServiceNetworks,
         did_not_start: &(dyn Fn(&str, String) -> String + Sync),
+        left: &mut Duration,
     ) -> Result<(), String> {
-        let deadline = tokio::time::Instant::now() + self.ready_within;
+        let began = tokio::time::Instant::now();
+        let deadline = began + *left;
         let mut waiting: Vec<(usize, u16)> = services
             .iter()
             .enumerate()
@@ -287,6 +347,7 @@ impl StateServicesUseCase {
                 }
             }
             if still.is_empty() {
+                *left = left.saturating_sub(began.elapsed());
                 return Ok(());
             }
             for (i, _) in &still {
@@ -329,17 +390,21 @@ impl StateServicesUseCase {
         owner: Option<&TenantId>,
         state: &StateName,
     ) -> usize {
-        let started = {
-            let mut running = self.running.lock().await;
-            let key = (run, state.as_str().to_string());
-            if let (Some(owner), Some(started)) = (owner, running.get(&key)) {
-                if started.iter().any(|s| &s.tenant_id != owner) {
+        let key = (run, state.as_str().to_string());
+        let slot = self.running.lock().await.get(&key).cloned();
+        let mut started = None;
+        if let Some(slot) = slot {
+            let mut held = slot.lock().await;
+            if let (Some(owner), Some(running)) = (owner, held.as_ref()) {
+                if running.iter().any(|s| &s.tenant_id != owner) {
                     warn!(execution_id = %run, state = %state, "a stop in a tenant other than the state's removed nothing");
                     return 0;
                 }
             }
-            running.remove(&key)
-        };
+            started = held.take();
+            drop(held);
+            self.forget_if_empty(&key, slot).await;
+        }
         self.peers.clear(run, state);
         let Some(started) = started else {
             return 0;
@@ -397,6 +462,7 @@ impl StateServicesUseCase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::network_policy::{NetworkPolicy, PeerRule};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
@@ -441,6 +507,12 @@ mod tests {
         probes: AtomicUsize,
         /// Ports that open on the second try.
         slow: Vec<u16>,
+        /// Ports that open only this long after the first try of any.
+        opens_after: HashMap<u16, Duration>,
+        first_try: parking_lot::Mutex<Option<tokio::time::Instant>>,
+        /// The peers each service was placed with, and how many ports had
+        /// been tried by then.
+        placed: parking_lot::Mutex<Vec<(String, HashMap<String, IpAddr>, usize)>>,
     }
 
     impl FakeNetworks {
@@ -451,6 +523,9 @@ mod tests {
                 closed,
                 probes: AtomicUsize::new(0),
                 slow,
+                opens_after: HashMap::new(),
+                first_try: parking_lot::Mutex::new(None),
+                placed: parking_lot::Mutex::new(Vec::new()),
             }
         }
     }
@@ -462,8 +537,14 @@ mod tests {
             run: uuid::Uuid,
             _: &TenantId,
             _: &StateName,
-            _: &ContainerService,
+            service: &ContainerService,
+            peers: HashMap<String, IpAddr>,
         ) -> Result<RunEndpoint, String> {
+            self.placed.lock().push((
+                service.name.clone(),
+                peers,
+                self.probes.load(Ordering::SeqCst),
+            ));
             let host = self.next.fetch_add(1, Ordering::SeqCst) as u8;
             Ok(RunEndpoint {
                 network: format!("aegis-svc-{run}"),
@@ -476,6 +557,15 @@ mod tests {
         }
         async fn accepts(&self, _: uuid::Uuid, address: SocketAddr) -> Result<(), String> {
             let n = self.probes.fetch_add(1, Ordering::SeqCst);
+            let first = *self
+                .first_try
+                .lock()
+                .get_or_insert_with(tokio::time::Instant::now);
+            if let Some(after) = self.opens_after.get(&address.port()) {
+                if first.elapsed() < *after {
+                    return Err("connection refused".to_string());
+                }
+            }
             if self.closed.contains(&address.port()) {
                 return Err("connection refused".to_string());
             }
@@ -582,6 +672,137 @@ mod tests {
             containers.started.lock().len(),
             2,
             "nothing more is started"
+        );
+    }
+
+    /// A pooler in front of the state's database.
+    fn pgbouncer() -> ContainerService {
+        ContainerService {
+            name: "pgbouncer".to_string(),
+            image: "pgbouncer:1".to_string(),
+            env: HashMap::from([("DB_HOST".to_string(), "postgres".to_string())]),
+            command: vec![],
+            ports: vec![6432],
+            registry_credentials: None,
+            network: Some(NetworkPolicy {
+                peers: vec![PeerRule {
+                    service: "postgres".to_string(),
+                    ports: vec![5432],
+                }],
+                ..NetworkPolicy::deny_all()
+            }),
+        }
+    }
+
+    /// zaru ITEM-1719: a service that names a peer is placed with the services
+    /// before it as its peers, once every port of theirs is open.
+    #[tokio::test]
+    async fn a_service_with_a_peer_starts_once_the_services_before_it_are_ready() {
+        let containers = Arc::new(FakeContainers::default());
+        let networks = Arc::new(FakeNetworks::new(vec![], vec![5432]));
+        let services = use_case(containers.clone(), networks.clone());
+
+        services
+            .start(
+                uuid::Uuid::new_v4(),
+                &TenantId::consumer(),
+                &test_state(),
+                &[postgres(), pgbouncer()],
+            )
+            .await
+            .expect("the services start");
+
+        let placed = networks.placed.lock();
+        assert_eq!(placed[0], ("postgres".to_string(), HashMap::new(), 0));
+        assert_eq!(
+            placed[1],
+            (
+                "pgbouncer".to_string(),
+                HashMap::from([(
+                    "postgres".to_string(),
+                    IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2))
+                )]),
+                2
+            ),
+            "postgres opened its port on the second try, before pgbouncer was placed"
+        );
+    }
+
+    /// A service that names no peer is given none and waits for none.
+    #[tokio::test]
+    async fn a_service_with_no_peer_is_placed_with_none_at_once() {
+        let networks = Arc::new(FakeNetworks::new(vec![], vec![]));
+        let services = use_case(Arc::new(FakeContainers::default()), networks.clone());
+
+        services
+            .start(
+                uuid::Uuid::new_v4(),
+                &TenantId::consumer(),
+                &test_state(),
+                &[postgres(), redis()],
+            )
+            .await
+            .expect("the services start");
+
+        let placed = networks.placed.lock();
+        assert_eq!(placed[1], ("redis".to_string(), HashMap::new(), 0));
+    }
+
+    /// However many of a state's services name peers, the state waits for
+    /// ports no longer than its one bound.
+    #[tokio::test]
+    async fn a_states_services_share_one_bound() {
+        let mut networks = FakeNetworks::new(vec![6432], vec![]);
+        networks
+            .opens_after
+            .insert(5432, Duration::from_millis(900));
+        let services = use_case(Arc::new(FakeContainers::default()), Arc::new(networks));
+
+        let began = tokio::time::Instant::now();
+        services
+            .start(
+                uuid::Uuid::new_v4(),
+                &TenantId::consumer(),
+                &test_state(),
+                &[postgres(), pgbouncer()],
+            )
+            .await
+            .expect_err("pgbouncer never opens its port");
+
+        let waited = began.elapsed();
+        assert!(
+            waited < Duration::from_millis(2000),
+            "900 ms of the 1200 ms were spent on postgres, yet it waited {waited:?}"
+        );
+    }
+
+    /// One state waiting for its ports holds up no other run's services.
+    #[tokio::test]
+    async fn a_slow_state_holds_up_no_other_runs_services() {
+        let services = use_case(
+            Arc::new(FakeContainers::default()),
+            Arc::new(FakeNetworks::new(vec![5432], vec![])),
+        );
+        let (tenant, state) = (TenantId::consumer(), test_state());
+        let (databases, caches) = ([postgres()], [redis()]);
+        let other = uuid::Uuid::new_v4();
+
+        let (slow, quick) = tokio::join!(
+            services.start(uuid::Uuid::new_v4(), &tenant, &state, &databases),
+            tokio::time::timeout(Duration::from_millis(600), async {
+                services
+                    .start(other, &tenant, &state, &caches)
+                    .await
+                    .expect("the other run's services start");
+                services.stop(other, &tenant, &state).await
+            })
+        );
+
+        assert!(slow.is_err(), "postgres never opens its port");
+        assert_eq!(quick.expect("it did not wait for the slow state"), 1);
+        assert!(
+            services.running.lock().await.is_empty(),
+            "a state with no services running keeps no entry"
         );
     }
 

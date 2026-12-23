@@ -1756,7 +1756,8 @@ fn validate_step_files(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
 
 // AEGIS ADR-169, Update of 2026-12-19 (where a service is declared), item 1.
 /// A service of a container state: a container on the run's service network,
-/// reached by the state's steps only through a `network.peers` rule.
+/// reached by the state's steps, and by the services after it, only through a
+/// `network.peers` rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContainerService {
@@ -1774,7 +1775,8 @@ pub struct ContainerService {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_credentials: Option<String>,
     // AEGIS ADR-169 D6.
-    /// The service's own egress policy; none when absent.
+    /// The service's own policy: its egress, and the services before it that it
+    /// reaches; none when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::domain::network_policy::NetworkPolicy>,
 }
@@ -1799,7 +1801,8 @@ fn service_name_refusal(name: &str) -> Option<String> {
 
 /// Registration refuses a service that cannot run, a `services` list on a
 /// state that runs no containers, and a `peers` rule naming a service or a
-/// port the state does not declare (the Update's items 1 and 3).
+/// port the state does not declare (the Update's items 1 and 3). A service's
+/// own `peers` name only services declared before it.
 fn validate_services(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
     let refuse = |state: &StateName, detail: String| WorkflowError::InvalidContainerState {
         state: state.clone(),
@@ -1852,11 +1855,57 @@ fn validate_services(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
                 ));
             }
             if let Some(policy) = &service.network {
-                if !policy.peers.is_empty() {
-                    return Err(refuse(
-                        name,
-                        format!("service '{}' may not have peers of its own", service.name),
-                    ));
+                if let Some(workflow) = &spec.network {
+                    let wider = |rule: String| {
+                        refuse(
+                            name,
+                            format!(
+                                "service '{}' has {rule}, which is wider than the workflow's spec.network; a service may narrow it, never widen it",
+                                service.name
+                            ),
+                        )
+                    };
+                    if let Some(rule) = policy.egress.iter().find(|r| !workflow.admits_rule(r)) {
+                        return Err(wider(format!("an egress rule {rule}")));
+                    }
+                    if let Some(peer) = policy.peers.iter().find(|p| !workflow.admits_peer(p)) {
+                        return Err(wider(format!("a peer rule {peer}")));
+                    }
+                }
+                for (i, peer) in policy.peers.iter().enumerate() {
+                    for other in &policy.peers[..i] {
+                        let shared = peer.ports.iter().find(|p| other.ports.contains(p));
+                        if let (Some(port), true) = (shared, other.service != peer.service) {
+                            return Err(refuse(
+                                name,
+                                format!(
+                                    "service '{}' names peers '{}' and '{}' on port {port}; the network layer tells peers apart by port, so each needs its own",
+                                    service.name, other.service, peer.service
+                                ),
+                            ));
+                        }
+                    }
+                    let before = ports_of
+                        .get(peer.service.as_str())
+                        .filter(|_| peer.service != service.name);
+                    let Some(ports) = before else {
+                        return Err(refuse(
+                            name,
+                            format!(
+                                "service '{}' names peer '{}', which this state does not declare before it",
+                                service.name, peer.service
+                            ),
+                        ));
+                    };
+                    if let Some(port) = peer.ports.iter().find(|p| !ports.contains(p)) {
+                        return Err(refuse(
+                            name,
+                            format!(
+                                "service '{}' names port {port} of peer '{}', which that service does not declare",
+                                service.name, peer.service
+                            ),
+                        ));
+                    }
                 }
             }
             every_service

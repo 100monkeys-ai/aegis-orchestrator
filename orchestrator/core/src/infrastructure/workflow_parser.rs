@@ -2248,6 +2248,90 @@ spec:
         );
     }
 
+    /// `A_TEST_WITH_POSTGRES` with a second service that names `peer` as its own.
+    fn a_pooler_with_peer(peer: &str) -> String {
+        A_TEST_WITH_POSTGRES.replace(
+            "      transitions: []",
+            &format!(
+                "        - name: pgbouncer\n          image: \"pgbouncer:1\"\n          ports: [6432]\n          network:\n            peers:\n              - {peer}\n      transitions: []"
+            ),
+        )
+    }
+
+    #[test]
+    fn a_service_may_name_a_service_before_it_as_its_peer() {
+        let workflow =
+            WorkflowParser::parse_yaml(&a_pooler_with_peer("{ service: postgres, ports: [5432] }"))
+                .expect("a service names the one before it");
+        let test = StateName::new("TEST").expect("state name");
+        let pooler = &workflow.spec.states[&test].services[1];
+        let peers = &pooler.network.as_ref().expect("a policy").peers;
+        assert_eq!(peers[0].service, "postgres");
+        assert_eq!(peers[0].ports, vec![5432]);
+    }
+
+    #[test]
+    fn a_services_peer_must_be_a_service_declared_before_it() {
+        for (peer, refusal) in [
+            (
+                "{ service: redis, ports: [6379] }",
+                "service 'pgbouncer' names peer 'redis', which this state does not declare before it",
+            ),
+            (
+                "{ service: pgbouncer, ports: [6432] }",
+                "service 'pgbouncer' names peer 'pgbouncer', which this state does not declare before it",
+            ),
+            (
+                "{ service: postgres, ports: [5433] }",
+                "service 'pgbouncer' names port 5433 of peer 'postgres', which that service does not declare",
+            ),
+        ] {
+            let error = needs_refusal(&a_pooler_with_peer(peer));
+            assert!(
+                error.contains(refusal),
+                "expected {refusal:?}, got {error:?}"
+            );
+        }
+    }
+
+    /// ADR-169 D1: a workflow's `spec.network` bounds its services too.
+    #[test]
+    fn a_services_policy_is_never_wider_than_the_workflows() {
+        let bounded = |peer: &str| {
+            a_pooler_with_peer(peer)
+                .replace("          ports: [5432]\n", "          ports: [5432, 5433]\n")
+                .replace(
+                    "  initial_state: TEST\n",
+                    "  initial_state: TEST\n  network:\n    peers:\n      - { service: postgres, ports: [5432] }\n",
+                )
+        };
+        WorkflowParser::parse_yaml(&bounded("{ service: postgres, ports: [5432] }"))
+            .expect("a service may name what the workflow admits");
+        let error = needs_refusal(&bounded("{ service: postgres, ports: [5433] }"));
+        assert!(
+            error.contains("service 'pgbouncer' has a peer rule")
+                && error.contains("wider than the workflow's spec.network"),
+            "{error}"
+        );
+    }
+
+    /// The network layer tells a service's peers apart by port alone.
+    #[test]
+    fn a_services_peers_never_share_a_port() {
+        let yaml = a_pooler_with_peer(
+            "{ service: postgres, ports: [5432] }\n              - { service: replica, ports: [5432] }",
+        )
+        .replace(
+            "        - name: pgbouncer\n",
+            "        - name: replica\n          image: postgres:17\n          ports: [5432]\n        - name: pgbouncer\n",
+        );
+        let error = needs_refusal(&yaml);
+        assert!(
+            error.contains("service 'pgbouncer' names peers 'postgres' and 'replica' on port 5432"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn only_a_container_state_may_declare_services() {
         let yaml = r#"apiVersion: 100monkeys.ai/v1

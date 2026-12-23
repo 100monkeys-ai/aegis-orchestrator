@@ -279,6 +279,7 @@ impl ServiceNetworks for RunStepNetworks {
         tenant_id: &TenantId,
         state: &StateName,
         service: &ContainerService,
+        peers: HashMap<String, std::net::IpAddr>,
     ) -> Result<RunEndpoint, String> {
         // A service has no egress of its own unless it declares one (D6),
         // and what it declares is bounded by the run's context, as a step's.
@@ -297,7 +298,7 @@ impl ServiceNetworks for RunStepNetworks {
                 container_role: format!("service {}", service.name),
                 workload_identity: None,
             },
-            peers: HashMap::new(),
+            peers,
         };
         let placement = self
             .layer
