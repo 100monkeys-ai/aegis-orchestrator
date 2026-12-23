@@ -748,8 +748,8 @@ mod tests {
             container_uid: 1000,
             container_gid: 1000,
             policy: FsalAccessPolicy {
-                read: vec!["/*".to_string()],
-                write: vec!["/*".to_string()],
+                read: vec!["/**".to_string()],
+                write: vec!["/**".to_string()],
             },
             mount_point: PathBuf::from(mount_point),
             remote_path: String::new(),

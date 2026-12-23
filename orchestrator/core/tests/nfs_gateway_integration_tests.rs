@@ -819,8 +819,8 @@ async fn test_fsal_denies_access_when_execution_id_does_not_match_volume_ownersh
         create_attached_test_volume(&volume_repository, agent_execution_id, 1024 * 1024).await;
 
     let policy = FsalAccessPolicy {
-        read: vec!["/*".to_string()],
-        write: vec!["/*".to_string()],
+        read: vec!["/**".to_string()],
+        write: vec!["/**".to_string()],
     };
 
     // Access with the agent's execution_id succeeds (normal case)

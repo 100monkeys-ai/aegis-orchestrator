@@ -2018,8 +2018,8 @@ impl World {
                 container_uid: 1000,
                 container_gid: 1000,
                 policy: crate::domain::fsal::FsalAccessPolicy {
-                    read: vec!["/*".to_string()],
-                    write: vec!["/*".to_string()],
+                    read: vec!["/**".to_string()],
+                    write: vec!["/**".to_string()],
                 },
                 mount_point: std::path::PathBuf::from("/workspace"),
                 remote_path: String::new(),

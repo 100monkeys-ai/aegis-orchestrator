@@ -3200,11 +3200,11 @@ impl RunTrees for ToolInvocationService {
             container_uid: 1000,
             container_gid: 1000,
             policy: FsalAccessPolicy {
-                read: vec!["/*".to_string()],
+                read: vec!["/**".to_string()],
                 write: if read_only {
                     Vec::new()
                 } else {
-                    vec!["/*".to_string()]
+                    vec!["/**".to_string()]
                 },
             },
             mount_point: mount.mount_point.clone(),

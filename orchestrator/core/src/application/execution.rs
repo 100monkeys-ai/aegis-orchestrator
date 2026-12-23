@@ -9042,7 +9042,7 @@ impl DeclaredOutputReader for FsalOutputReader {
             Vec::new()
         } else {
             let policy = FsalAccessPolicy {
-                read: vec!["/*".to_string()],
+                read: vec!["/**".to_string()],
                 write: Vec::new(),
             };
             // As the execution first; a workflow's workspace volume answers

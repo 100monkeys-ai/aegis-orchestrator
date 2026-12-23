@@ -2123,8 +2123,8 @@ mod tests {
                 container_uid: 0,
                 container_gid: 0,
                 policy: FsalAccessPolicy {
-                    read: vec!["/*".to_string()],
-                    write: vec!["/*".to_string()],
+                    read: vec!["/**".to_string()],
+                    write: vec!["/**".to_string()],
                 },
             },
             inode_table: Arc::new(InodeTable::new()),
@@ -2250,8 +2250,8 @@ mod tests {
                 container_uid: 0,
                 container_gid: 0,
                 policy: FsalAccessPolicy {
-                    read: vec!["/*".to_string()],
-                    write: vec!["/*".to_string()],
+                    read: vec!["/**".to_string()],
+                    write: vec!["/**".to_string()],
                 },
             },
             inode_table: Arc::new(InodeTable::new()),
@@ -2323,8 +2323,8 @@ mod handle_tests {
 
     fn all_paths() -> FsalAccessPolicy {
         FsalAccessPolicy {
-            read: vec!["/*".to_string()],
-            write: vec!["/*".to_string()],
+            read: vec!["/**".to_string()],
+            write: vec!["/**".to_string()],
         }
     }
 
@@ -3338,8 +3338,8 @@ mod inode_tests {
                     container_uid: 0,
                     container_gid: 0,
                     policy: FsalAccessPolicy {
-                        read: vec!["/*".to_string()],
-                        write: vec!["/*".to_string()],
+                        read: vec!["/**".to_string()],
+                        write: vec!["/**".to_string()],
                     },
                 },
                 inode_table: Arc::new(InodeTable::new()),

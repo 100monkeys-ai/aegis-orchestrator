@@ -46,8 +46,8 @@ impl EventPublisher for NoEvents {
 
 fn all_paths() -> FsalAccessPolicy {
     FsalAccessPolicy {
-        read: vec!["/*".to_string()],
-        write: vec!["/*".to_string()],
+        read: vec!["/**".to_string()],
+        write: vec!["/**".to_string()],
     }
 }
 

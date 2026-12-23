@@ -896,7 +896,7 @@ impl FileOperationsService {
         let length =
             usize::try_from(attributes.size).map_err(|_| FileOperationsError::FileTooLarge)?;
         let policy = FsalAccessPolicy {
-            read: vec!["/*".to_string()],
+            read: vec!["/**".to_string()],
             write: Vec::new(),
         };
         let as_execution = AegisFileHandle::new(execution.id, volume_id, path_in_volume);

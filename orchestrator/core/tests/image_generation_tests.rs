@@ -2005,8 +2005,8 @@ spec:
             container_uid: 1000,
             container_gid: 1000,
             policy: FsalAccessPolicy {
-                read: vec!["/*".to_string()],
-                write: vec!["/*".to_string()],
+                read: vec!["/**".to_string()],
+                write: vec!["/**".to_string()],
             },
             mount_point: PathBuf::from("/workspace"),
             remote_path: String::new(),
@@ -2292,7 +2292,7 @@ spec:
                 "/",
             );
             let policy = FsalAccessPolicy {
-                read: vec!["/*".to_string()],
+                read: vec!["/**".to_string()],
                 write: vec![],
             };
             let bytes = f
@@ -2446,7 +2446,7 @@ spec:
         let handle =
             aegis_orchestrator_core::domain::fsal::AegisFileHandle::new(f.run, f.run_volume, "/");
         let policy = FsalAccessPolicy {
-            read: vec!["/*".to_string()],
+            read: vec!["/**".to_string()],
             write: vec![],
         };
         let bytes = f
@@ -2608,7 +2608,7 @@ spec:
                 "/",
             );
             let policy = FsalAccessPolicy {
-                read: vec!["/*".to_string()],
+                read: vec!["/**".to_string()],
                 write: vec![],
             };
             self.fsal
@@ -2753,7 +2753,7 @@ spec:
                 "/",
             );
             let policy = FsalAccessPolicy {
-                read: vec!["/*".to_string()],
+                read: vec!["/**".to_string()],
                 write: vec![],
             };
             self.fsal
@@ -2821,8 +2821,8 @@ spec:
             container_uid: 1000,
             container_gid: 1000,
             policy: FsalAccessPolicy {
-                read: vec!["/*".to_string()],
-                write: vec!["/*".to_string()],
+                read: vec!["/**".to_string()],
+                write: vec!["/**".to_string()],
             },
             mount_point: PathBuf::from("/workspace"),
             remote_path: String::new(),

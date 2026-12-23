@@ -1623,8 +1623,8 @@ spec:
                     container_uid: 1000,
                     container_gid: 1000,
                     policy: aegis_orchestrator_core::domain::fsal::FsalAccessPolicy {
-                        read: vec!["/*".to_string()],
-                        write: vec!["/*".to_string()],
+                        read: vec!["/**".to_string()],
+                        write: vec!["/**".to_string()],
                     },
                     mount_point: PathBuf::from("/workspace"),
                     remote_path: String::new(),

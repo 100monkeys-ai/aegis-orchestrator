@@ -272,8 +272,8 @@ fn git_clones_commits_and_logs_through_a_fuse_mount_of_a_seaweedfs_volume() {
                     container_uid: 0,
                     container_gid: 0,
                     policy: FsalAccessPolicy {
-                        read: vec!["/*".to_string()],
-                        write: vec!["/*".to_string()],
+                        read: vec!["/**".to_string()],
+                        write: vec!["/**".to_string()],
                     },
                 },
             )
@@ -452,8 +452,8 @@ fn mount_a_volume(rt: &tokio::runtime::Runtime, filer_url: &str, scratch: &Path)
                     container_uid: 0,
                     container_gid: 0,
                     policy: FsalAccessPolicy {
-                        read: vec!["/*".to_string()],
-                        write: vec!["/*".to_string()],
+                        read: vec!["/**".to_string()],
+                        write: vec!["/**".to_string()],
                     },
                 },
             )

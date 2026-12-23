@@ -3932,8 +3932,8 @@ impl ToolInvocationService {
                     container_uid: 1000,
                     container_gid: 1000,
                     policy: crate::domain::fsal::FsalAccessPolicy {
-                        read: vec!["/*".to_string()],
-                        write: vec!["/*".to_string()],
+                        read: vec!["/**".to_string()],
+                        write: vec!["/**".to_string()],
                     },
                     mount_point: execution
                         .input
@@ -4040,8 +4040,8 @@ impl ToolInvocationService {
             container_uid: 1000,
             container_gid: 1000,
             policy: crate::domain::fsal::FsalAccessPolicy {
-                read: vec!["/*".to_string()],
-                write: vec!["/*".to_string()],
+                read: vec!["/**".to_string()],
+                write: vec!["/**".to_string()],
             },
             remote_path: volume
                 .to_mount(

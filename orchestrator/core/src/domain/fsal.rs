@@ -144,6 +144,25 @@ impl FsalAccessPolicy {
 /// glob; a bare `/a` names `/a` and everything under it, as a security
 /// context's path allowlist does (`PathBuf::starts_with`). A relative path,
 /// or one with a `.` or `..` segment, names nothing.
+/// Whether one filesystem-policy pattern admits a volume-local path.
+/// `/a/**` admits `/a` and every path below it. `/a/*` admits only a direct
+/// child of `/a`: `*` is one path segment and never crosses `/`. Any other
+/// pattern admits only itself. The FSAL's read and write checks both use it.
+fn policy_pattern_admits(pattern: &str, path: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix("/**") {
+        path == prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    } else if let Some(prefix) = pattern.strip_suffix("/*") {
+        path.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|name| !name.contains('/'))
+    } else {
+        path == pattern
+    }
+}
+
 fn volume_local_pattern(pattern: &str, mount: &str) -> Option<String> {
     if !pattern.starts_with('/') || pattern.split('/').any(|seg| seg == "." || seg == "..") {
         return None;
@@ -1375,22 +1394,10 @@ impl AegisFSAL {
     /// Enforce filesystem policy for read operation
     fn enforce_read_policy(&self, policy: &FsalAccessPolicy, path: &str) -> Result<(), FsalError> {
         // Check if path matches any read allowlist pattern
-        let allowed = policy.read.iter().any(|pattern| {
-            // Wildcard matching: support both "/path/*" (single level) and "/path/**" (recursive)
-            if pattern.ends_with("/**") {
-                // Recursive glob pattern (/workspace/** matches /workspace and all nested)
-                let prefix = &pattern[..pattern.len() - 3]; // Remove "/**"
-                path.starts_with(prefix)
-                    && (path == prefix || path.starts_with(&format!("{prefix}/")))
-            } else if pattern.ends_with("/*") {
-                // Single-level glob pattern (/workspace/* matches /workspace/file but not /workspace/dir/file)
-                let prefix = &pattern[..pattern.len() - 2];
-                path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/')
-            } else {
-                // Exact match
-                path == pattern
-            }
-        });
+        let allowed = policy
+            .read
+            .iter()
+            .any(|pattern| policy_pattern_admits(pattern, path));
 
         if !allowed {
             return Err(FsalError::PolicyViolation(format!(
@@ -1404,22 +1411,10 @@ impl AegisFSAL {
     /// Enforce filesystem policy for write operation
     fn enforce_write_policy(&self, policy: &FsalAccessPolicy, path: &str) -> Result<(), FsalError> {
         // Check if path matches any write allowlist pattern
-        let allowed = policy.write.iter().any(|pattern| {
-            // Wildcard matching: support both "/path/*" (single level) and "/path/**" (recursive)
-            if pattern.ends_with("/**") {
-                // Recursive glob pattern (/workspace/** matches /workspace and all nested)
-                let prefix = &pattern[..pattern.len() - 3]; // Remove "/**"
-                path.starts_with(prefix)
-                    && (path == prefix || path.starts_with(&format!("{prefix}/")))
-            } else if pattern.ends_with("/*") {
-                // Single-level glob pattern (/workspace/* matches /workspace/file but not /workspace/dir/file)
-                let prefix = &pattern[..pattern.len() - 2];
-                path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/')
-            } else {
-                // Exact match
-                path == pattern
-            }
-        });
+        let allowed = policy
+            .write
+            .iter()
+            .any(|pattern| policy_pattern_admits(pattern, path));
 
         if !allowed {
             return Err(FsalError::PolicyViolation(format!(
@@ -3896,6 +3891,99 @@ mod tests {
         assert!(
             matches!(refused, Err(FsalError::UnauthorizedAccess { .. })),
             "a volume the step did not declare was open to it: {refused:?}"
+        );
+    }
+
+    /// A policy pattern `/a/*` admits only a direct child of `/a`: `*` is
+    /// one path segment and never crosses `/`, and `/a/**` is the recursive
+    /// form (the matcher's own contract in `enforce_read_policy` and
+    /// `enforce_write_policy`; ADR-036 §4 allowlist; manifest spec §4.3
+    /// globs; deny-by-default). Before this, the single-level branch checked
+    /// only the `/` after the prefix, so `/data/*` admitted every depth.
+    #[tokio::test]
+    async fn a_single_star_pattern_admits_one_segment_and_double_star_every_depth() {
+        use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
+        use parking_lot::RwLock;
+
+        fn refused_by_policy<T>(result: &Result<T, FsalError>) -> bool {
+            matches!(result, Err(FsalError::PolicyViolation(_)))
+        }
+
+        let volume = make_available_persistent_volume("alice");
+        let repo = Arc::new(InMemoryVolumeRepository::new());
+        repo.save(&volume).await.unwrap();
+        let execution = ExecutionId::new();
+        let single = FsalAccessPolicy {
+            read: vec!["/data/*".to_string()],
+            write: vec!["/data/*".to_string()],
+        };
+        let recursive = FsalAccessPolicy {
+            read: vec!["/data/**".to_string()],
+            write: vec!["/data/**".to_string()],
+        };
+        let registry = NfsVolumeRegistry::new();
+        registry.register(VolumeRegistration {
+            volume_id: volume.id,
+            execution_id: execution,
+            workflow_execution_id: None,
+            run_repository: None,
+            container_uid: 1000,
+            container_gid: 1000,
+            policy: single.clone(),
+            mount_point: std::path::PathBuf::from("/workspace"),
+            remote_path: String::new(),
+        });
+        let fsal = AegisFSAL::new(
+            Arc::new(CountedFiles::default()),
+            repo as Arc<dyn crate::domain::repository::VolumeRepository>,
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(NoopPublisher),
+        )
+        .with_volume_context_lookup(Arc::new(registry))
+        .with_usage_ledger(Arc::new(VolumeUsageLedger::default()));
+
+        // A direct child of /data: admitted by `/data/*`.
+        let top = AegisFileHandle::new(execution, volume.id, "/data/top.txt");
+        let read = fsal.read(&top, "/data/top.txt", &single, 0, 16).await;
+        assert!(
+            !refused_by_policy(&read),
+            "/data/* refused /data/top.txt: {read:?}"
+        );
+        let write = fsal.write(&top, "/data/top.txt", &single, 0, b"ok").await;
+        assert!(
+            !refused_by_policy(&write),
+            "/data/* refused a write to /data/top.txt: {write:?}"
+        );
+
+        // Two segments below /data: refused by `/data/*`.
+        let deep = AegisFileHandle::new(execution, volume.id, "/data/sub/deep.txt");
+        let read = fsal.read(&deep, "/data/sub/deep.txt", &single, 0, 16).await;
+        assert!(
+            refused_by_policy(&read),
+            "/data/* admitted a read of /data/sub/deep.txt: {read:?}"
+        );
+        let write = fsal
+            .write(&deep, "/data/sub/deep.txt", &single, 0, b"no")
+            .await;
+        assert!(
+            refused_by_policy(&write),
+            "/data/* admitted a write to /data/sub/deep.txt: {write:?}"
+        );
+
+        // `/data/**` admits every depth.
+        let read = fsal
+            .read(&deep, "/data/sub/deep.txt", &recursive, 0, 16)
+            .await;
+        assert!(
+            !refused_by_policy(&read),
+            "/data/** refused /data/sub/deep.txt: {read:?}"
+        );
+        let write = fsal
+            .write(&deep, "/data/sub/deep.txt", &recursive, 0, b"ok")
+            .await;
+        assert!(
+            !refused_by_policy(&write),
+            "/data/** refused a write to /data/sub/deep.txt: {write:?}"
         );
     }
 
