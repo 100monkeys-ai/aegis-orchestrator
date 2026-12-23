@@ -220,9 +220,17 @@ fn state_result(state: &Value, outcome: Outcome) -> Value {
 fn action_result(action: &str, done: bool) -> Value {
     let mut output = match action {
         "update_blackboard" => return json!({ "status": "success", "exit_code": 0 }),
-        "repository_diff" | "repository_commit" | "repository_land" | "tree_diff"
-        | "tree_write" | "drift_report" | "tree_land" | "tree_cut" | "archive_render"
-        | "archive_push" | "archive_deploy_wait" => {
+        "repository_diff"
+        | "repository_commit"
+        | "repository_land"
+        | "tree_diff"
+        | "tree_write"
+        | "drift_report"
+        | "tree_land"
+        | "tree_cut"
+        | "archive_render"
+        | "archive_push"
+        | "archive_deploy_wait" => {
             json!({ "commit_sha": "c", "branch": "b", "ref": "r", "diff": "d" })
         }
         "host_state_plan" | "host_state_apply" if done => {
@@ -237,8 +245,13 @@ fn action_result(action: &str, done: bool) -> Value {
         // A create that raised the person's consent card names no workflow.
         "workflow_create" if done => json!({ "result": { "status": "approval_pending" } }),
         "tool_call" if done => json!({ "result": {} }),
-        "host_state_plan" | "host_state_apply" | "provider_state_plan" | "provider_state_apply"
-        | "agent_create" | "workflow_create" | "tool_call" => {
+        "host_state_plan"
+        | "host_state_apply"
+        | "provider_state_plan"
+        | "provider_state_apply"
+        | "agent_create"
+        | "workflow_create"
+        | "tool_call" => {
             json!({ "result": null })
         }
         _ => panic!("this test does not know what the action {action} answers"),
@@ -296,7 +309,8 @@ impl Walk<'_> {
     fn check(&mut self, at: &str, template: &str, blackboard: &Map<String, Value>) -> String {
         let text = render(&self.engine, template, blackboard);
         if text.contains(ERROR) {
-            self.failures.insert(format!("{at}: {template}\n    {text}"));
+            self.failures
+                .insert(format!("{at}: {template}\n    {text}"));
         }
         text
     }

@@ -104,6 +104,11 @@ const SECRET_FIELD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "a ((secret.PATH#FIELD)) reference the network layer reads from the vault (AEGIS ADR-169 D3), not the secret's value",
     ),
     (
+        "HarnessModelApi",
+        "secret",
+        "where the model API's key is kept in the workspace's secrets, as PATH#FIELD (AEGIS DEC-172 D3), not the key",
+    ),
+    (
         "OAuthTokenResponse",
         "token_type",
         "the token's type name (\"bearer\"), not a token",
