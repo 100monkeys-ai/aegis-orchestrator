@@ -19,7 +19,7 @@
 //! callers may supply an `x-aegis-tenant` metadata key to override the derived
 //! tenant (same semantics as the HTTP `X-Aegis-Tenant` header).
 
-use crate::domain::iam::{IdentityKind, IdentityProvider, UserIdentity};
+use crate::domain::iam::{is_connection_scope, IdentityKind, IdentityProvider, UserIdentity};
 use crate::domain::node_config::GrpcAuthConfig;
 use crate::domain::tenant::TenantId;
 use crate::presentation::keycloak_auth::ScopeGuard;
@@ -120,6 +120,23 @@ pub async fn validate_grpc_request<T>(
             Status::unauthenticated(format!("Token validation failed: {e}"))
         })?;
 
+    // The resource:action scopes of the JWT "scope" claim.
+    let scope_str = validated
+        .raw_claims
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    // A connected app's token reaches no gRPC method: it acts only over the
+    // routes that hold it to its connection.
+    if is_connection_scope(scope_str) {
+        warn!(method, "an MCP connection's token refused on gRPC");
+        return Err(Status::unauthenticated(
+            "This sign-in belongs to a connected app, and a connected app cannot make this call. Sign in yourself to make it.",
+        ));
+    }
+    let scopes: Vec<String> = scope_str.split_whitespace().map(String::from).collect();
+    let scope_guard = ScopeGuard(scopes);
+
     let identity = validated.identity;
 
     // Derive tenant from identity, then check for admin override via x-aegis-tenant metadata.
@@ -157,15 +174,6 @@ pub async fn validate_grpc_request<T>(
             }
         }
     };
-
-    // Extract resource:action scopes from the JWT "scope" claim.
-    let scope_str = validated
-        .raw_claims
-        .get("scope")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let scopes: Vec<String> = scope_str.split_whitespace().map(String::from).collect();
-    let scope_guard = ScopeGuard(scopes);
 
     Ok(Some((identity, tenant_id, scope_guard)))
 }

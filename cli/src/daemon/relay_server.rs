@@ -543,11 +543,20 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use aegis_orchestrator_core::domain::node_config::{NodeConfigManifest, NodeRole};
-    use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::node_cluster_service_server::SERVICE_NAME as NODE_CLUSTER_SERVICE;
+    use aegis_orchestrator_core::domain::iam::AegisRole;
+    use aegis_orchestrator_core::domain::node_config::{
+        GrpcAuthConfig, NodeConfigManifest, NodeRole,
+    };
+    use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::node_cluster_service_server::{
+        NodeClusterService, SERVICE_NAME as NODE_CLUSTER_SERVICE,
+    };
+    use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::IssueEnrollmentTokenRequest;
     use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
     use aegis_orchestrator_core::infrastructure::secrets_manager::{
         SecretsManager, TestSecretStore,
+    };
+    use aegis_orchestrator_core::presentation::grpc::auth_interceptor::{
+        validate_grpc_request, GrpcIamAuthInterceptor,
     };
     use aegis_orchestrator_core::presentation::grpc::health::tonic_health::pb::{
         health_check_response::ServingStatus, health_client::HealthClient, HealthCheckRequest,
@@ -557,6 +566,105 @@ mod tests {
     use tonic::transport::{Certificate, Channel, ClientTlsConfig};
 
     use super::{build_relay_cluster, relay_readiness, serve_relay_cluster, RelayCluster};
+    use crate::daemon::handlers::test_support::{
+        consumer, identity_provider, operator, service_account,
+    };
+
+    /// A gRPC request carrying `token` as its bearer.
+    fn with_bearer<T>(token: &str, message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {token}").parse().expect("a header value"),
+        );
+        request
+    }
+
+    /// No gRPC method takes a connected app's token, whichever method it is;
+    /// a person's own session and a service account are taken as before.
+    #[tokio::test]
+    async fn no_grpc_method_takes_a_connected_apps_token() {
+        let interceptor = GrpcIamAuthInterceptor::new(
+            identity_provider(&[
+                ("app", consumer("person-1"), "openid zaru-mcp offline_access"),
+                ("person", consumer("person-1"), "openid agent:list"),
+                ("service", service_account(), "agent:execute"),
+            ]),
+            &GrpcAuthConfig {
+                enabled: true,
+                exempt_methods: vec![],
+            },
+        );
+        for method in [
+            "/aegis.runtime.v1.AegisRuntime/SearchAgents",
+            "/aegis.runtime.v1.AegisRuntime/StoreCortexPattern",
+            "/aegis.cluster.v1.NodeClusterService/IssueEnrollmentToken",
+        ] {
+            let refused = validate_grpc_request(&interceptor, &with_bearer("app", ()), method)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{method} took a connected app's token"));
+            assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{method}");
+            assert!(refused.message().contains("connected app"), "{refused}");
+            for token in ["person", "service"] {
+                assert!(
+                    validate_grpc_request(&interceptor, &with_bearer(token, ()), method)
+                        .await
+                        .is_ok(),
+                    "{method} refused {token}"
+                );
+            }
+        }
+    }
+
+    /// Adding a machine with a bearer token takes `node:register`, through
+    /// the handler the relay builds; a token without it is told what to do.
+    #[tokio::test]
+    async fn a_bearer_adds_a_machine_only_with_the_scope_for_it() {
+        let secrets_manager = SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(EventBus::new(16)),
+        );
+        let RelayCluster { handler, .. } = build_relay_cluster(
+            &NodeConfigManifest::default(),
+            &unreachable_pool(),
+            &secrets_manager,
+            &Some(identity_provider(&[
+                ("person", consumer("person-1"), "openid agent:list"),
+                ("operator", operator(AegisRole::Admin), "openid node:register"),
+            ])),
+            "127.0.0.1:0",
+        );
+        let ask = |token| {
+            with_bearer(
+                token,
+                IssueEnrollmentTokenRequest {
+                    issued_to: "web-1".to_string(),
+                },
+            )
+        };
+
+        let refused = handler
+            .issue_enrollment_token(ask("person"))
+            .await
+            .err()
+            .expect("a token without the scope adds no machine");
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+        assert!(refused.message().contains("node:register"), "{refused}");
+
+        // With the scope the call reaches the signer, where it ends here: the
+        // test store's signature is not in the form the issuer reads.
+        let reached = handler
+            .issue_enrollment_token(ask("operator"))
+            .await
+            .err()
+            .expect("the test store cannot sign an enrollment token");
+        assert_eq!(reached.code(), tonic::Code::Internal, "{reached}");
+        assert!(
+            reached.message().contains("issue enrollment token"),
+            "{reached}"
+        );
+    }
 
     /// The overall server, as `grpc_health_probe -addr=…` asks without `-service`.
     const OVERALL: &str = "";

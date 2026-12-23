@@ -38,6 +38,7 @@ use crate::application::cluster::membership::NodeMembership;
 use crate::application::edge::connect_edge::ConnectEdgeService;
 use crate::application::edge::issue_enrollment_token::IssueEnrollmentToken;
 use crate::application::edge::rotate_edge_key::RotateEdgeKeyService;
+use crate::domain::api_scope::ApiScope;
 use crate::domain::cluster_membership::NodeIncarnation;
 use crate::infrastructure::aegis_cluster_proto::{
     EdgeCommand, EdgeEvent, IssueEnrollmentTokenRequest, IssueEnrollmentTokenResponse,
@@ -1079,7 +1080,8 @@ impl NodeClusterService for NodeClusterServiceHandler {
     ///   (see [`call_attestation::admit`]); it is then the request's only
     ///   credential;
     /// * otherwise a bearer JWT in `authorization`, with the tenant in
-    ///   `x-aegis-tenant`, is validated by `validate_grpc_request`;
+    ///   `x-aegis-tenant`, is validated by `validate_grpc_request` and must
+    ///   carry the scope `node:register`;
     /// * a request with neither is refused as unattested.
     ///
     /// Every refusal is logged with its reason; every issuance on an
@@ -1120,7 +1122,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
                         "IssueEnrollmentToken with a bearer token requires grpc_auth on the cluster server",
                     )
                 })?;
-                let (_identity, tenant, _scope) =
+                let (_identity, tenant, scope) =
                     validate_grpc_request(interceptor, &request, METHOD)
                         .await
                         .inspect_err(|status| {
@@ -1135,6 +1137,15 @@ impl NodeClusterService for NodeClusterServiceHandler {
                                 "IssueEnrollmentToken cannot be marked exempt from auth",
                             )
                         })?;
+                if scope.require(ApiScope::NodeRegister.as_str()).is_err() {
+                    tracing::warn!(
+                        method = METHOD,
+                        "IssueEnrollmentToken refused: the token lacks node:register"
+                    );
+                    return Err(Status::permission_denied(
+                        "This sign-in may not add a machine: it lacks the permission node:register. Add the machine in Zaru, or ask an operator.",
+                    ));
+                }
                 (tenant, None)
             }
         };
