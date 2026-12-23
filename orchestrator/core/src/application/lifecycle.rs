@@ -1139,6 +1139,8 @@ spec:
     async fn the_platform_deploys_an_agent_with_a_host_path_volume() {
         let (svc, _bus) = make_service();
         let mut declaring = manifest("platform-volume-agent", "1.0.0");
+        // A read-write volume needs a tool that uses it (ADR-005 O4).
+        declaring.spec.tools = vec!["fs.write".to_string()];
         declaring.spec.volumes = vec![declared_volume(
             "hostPath",
             serde_json::json!({ "path": "/platform/data" }),

@@ -19,7 +19,7 @@
 //!
 //! A tenant user, a service account or a workload is held to the tier of
 //! the tenant it acts in, read through the [`TenantTierSource`] port: the
-//! tier that tenant's quotas are held to ([`quota_tier`]). That is how the
+//! tier that tenant's quotas are held to (`quota_tier`). That is how the
 //! tenant-scope checks (`ExecutionService::start_execution`,
 //! `StartWorkflowExecutionUseCase::start_execution_for_tenant`) and the
 //! Temporal worker's agent states reach here, so a Free person's own tenant
@@ -127,7 +127,7 @@ impl ConsumerTierSource for EffectiveTierSource {
 }
 
 /// A tenant's tier from the orchestrator's database: the tier its quotas
-/// are held to ([`quota_tier`]). A person's own tenant (`u-{hex}`) is held
+/// are held to (`quota_tier`). A person's own tenant (`u-{hex}`) is held
 /// to its person's tier (the highest of their own subscription and their
 /// active, non-suspended teams', [`crate::application::person_tier`]); any
 /// other tenant to its own active subscription's, else Free; the platform's

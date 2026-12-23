@@ -286,7 +286,7 @@ impl StandardOutputHandlerService {
                 .store
                 .read_secret_field(
                     &at.effective_mount(),
-                    &at.path,
+                    at.path(),
                     &r.field,
                     &crate::domain::secrets::AccessContext::system("aegis-webhook-header-secrets"),
                 )
@@ -1508,10 +1508,6 @@ mod tests {
         }
     }
 
-    /// The start and the outcome of a workflow state's output handler are
-    /// recorded on the workflow run the request names, whether the state had
-    /// an agent execution of its own or none and whether the handler ran or
-    /// failed, so the run's logs say what its handler did.
     // ── zaru ITEM-1473: the webhook's egress allowlist and header secrets ──
     //
     // ADR-103 D2 (CLAUSE-857): a webhook is POSTed only to a URL the
@@ -1694,7 +1690,7 @@ mod tests {
             store
                 .write_secret(
                     &at.effective_mount(),
-                    &at.path,
+                    at.path(),
                     std::collections::HashMap::from([(
                         "token".to_string(),
                         SensitiveString::new("h00k-T0K3N"),
@@ -1759,6 +1755,10 @@ mod tests {
         );
     }
 
+    /// The start and the outcome of a workflow state's output handler are
+    /// recorded on the workflow run the request names, whether the state had
+    /// an agent execution of its own or none and whether the handler ran or
+    /// failed, so the run's logs say what its handler did.
     #[tokio::test]
     async fn an_output_handlers_start_and_outcome_are_recorded_on_its_workflow_run() {
         let tenant = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");

@@ -2880,7 +2880,7 @@ mod tests {
     use crate::infrastructure::repositories::InMemoryVolumeRepository;
     use std::sync::Arc;
 
-    struct NoopStorage;
+    pub(super) struct NoopStorage;
 
     #[async_trait::async_trait]
     impl StorageProvider for NoopStorage {
@@ -2940,7 +2940,7 @@ mod tests {
         async fn publish_storage_event(&self, _: StorageEvent) {}
     }
 
-    fn make_available_persistent_volume(owner: &str) -> crate::domain::volume::Volume {
+    pub(super) fn make_available_persistent_volume(owner: &str) -> crate::domain::volume::Volume {
         use crate::domain::volume::{FilerEndpoint, StorageClass, VolumeBackend, VolumeOwnership};
         use chrono::Utc;
         crate::domain::volume::Volume {
@@ -4800,8 +4800,16 @@ mod manifest_policy_tests {
             "container_step_runner.rs builds a `/*` policy at lines {lines:?}"
         );
     }
+}
 
-    // ── A person's operations on their own volume (ITEM-177) ───────────────
+/// A person's operations on their own volume (ITEM-177).
+#[cfg(test)]
+mod person_volume_tests {
+    use super::tests::{make_available_persistent_volume, NoopStorage};
+    use super::*;
+    use crate::domain::events::StorageEvent;
+    use crate::infrastructure::repositories::InMemoryVolumeRepository;
+    use std::sync::Arc;
 
     /// Every storage event the FSAL publishes, in order.
     #[derive(Default)]

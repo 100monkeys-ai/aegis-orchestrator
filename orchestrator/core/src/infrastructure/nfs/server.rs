@@ -1487,25 +1487,25 @@ mod tests {
 
         let issued = signer.wire_handle(id, bound(id).as_ref());
         assert!(
-            matches!(signer.verify(&issued.data, &bound), Ok(got) if got == id),
+            matches!(signer.verify(&issued.data, bound), Ok(got) if got == id),
             "the handle the server issued is refused"
         );
 
         // nfsserve's own handle for the id: the generation and the id alone.
         let mut forged = issued.data[..16].to_vec();
         assert!(matches!(
-            signer.verify(&forged, &bound),
+            signer.verify(&forged, bound),
             Err(nfsstat3::NFS3ERR_BADHANDLE)
         ));
         // The right length, with a guessed tag.
         forged.extend_from_slice(&[0u8; 16]);
         assert!(matches!(
-            signer.verify(&forged, &bound),
+            signer.verify(&forged, bound),
             Err(nfsstat3::NFS3ERR_BADHANDLE)
         ));
         // Another server start's key does not verify here.
         let elsewhere = HandleSigner::new().wire_handle(id, bound(id).as_ref());
-        assert!(signer.verify(&elsewhere.data, &bound).is_err());
+        assert!(signer.verify(&elsewhere.data, bound).is_err());
     }
 
     /// zaru ITEM-1481: an issued handle's tag does not open another
@@ -1536,16 +1536,16 @@ mod tests {
         let mut moved = issued.data.clone();
         moved[8..16].copy_from_slice(&theirs.to_le_bytes());
         assert!(matches!(
-            signer.verify(&moved, &bound),
+            signer.verify(&moved, bound),
             Err(nfsstat3::NFS3ERR_BADHANDLE)
         ));
 
         let mut unknown = issued.data.clone();
         unknown[8..16].copy_from_slice(&(theirs + 100).to_le_bytes());
-        assert!(signer.verify(&unknown, &bound).is_err());
+        assert!(signer.verify(&unknown, bound).is_err());
 
         let root = signer.wire_handle(1, None);
-        assert!(matches!(signer.verify(&root.data, &bound), Ok(1)));
+        assert!(matches!(signer.verify(&root.data, bound), Ok(1)));
     }
 
     /// zaru ITEM-1481: the `{tenant}` segment of

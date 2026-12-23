@@ -374,6 +374,7 @@ mod tests {
             controller_endpoint: "relay.example.com:443".to_string(),
             node_security_token: "Mk7-handshake-token-marker".into(),
             expires_at: None,
+            controller_keys: None,
         };
         let printed = format!("{outcome:?}");
         assert!(

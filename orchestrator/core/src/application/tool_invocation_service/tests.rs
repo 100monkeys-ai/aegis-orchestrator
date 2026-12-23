@@ -6568,7 +6568,7 @@ async fn aegis_workflow_signal_names_who_answered() {
 /// no signal reaches the run.
 #[tokio::test]
 async fn aegis_workflow_signal_answers_only_the_runs_starter_or_an_operator() {
-    let team = TenantId::from_realm_slug(&format!("t-{}", uuid::Uuid::new_v4())).unwrap();
+    let team = TenantId::from_realm_slug(format!("t-{}", uuid::Uuid::new_v4())).unwrap();
     let member = |sub: &str| crate::domain::iam::UserIdentity {
         sub: sub.to_string(),
         realm_slug: "zaru-consumer".to_string(),

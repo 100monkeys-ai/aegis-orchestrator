@@ -2212,7 +2212,7 @@ spec:
             _team: &crate::domain::tenant::TenantId,
             sub: &str,
         ) -> anyhow::Result<bool> {
-            Ok(self.0.iter().any(|admin| *admin == sub))
+            Ok(self.0.contains(&sub))
         }
     }
 

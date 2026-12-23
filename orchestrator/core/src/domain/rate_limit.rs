@@ -245,7 +245,7 @@ pub trait ConsumerTierSource: Send + Sync {
 /// Where the policy resolver reads the tier of a tenant charged for its
 /// own executions (ADR-072 §1/2: agent and workflow executions are limited
 /// per tenant): the tier the tenant's quotas are held to
-/// ([`crate::application::tenant_quota::quota_tier`]), so a Free person's
+/// (`crate::application::tenant_quota::quota_tier`), so a Free person's
 /// own tenant is held to Free whoever starts the execution in it, a
 /// workflow's agent state the Temporal worker starts included.
 #[async_trait]

@@ -358,6 +358,7 @@ fn unregistered_source(source: &str) -> axum::response::Response {
 /// the key a named delivery was recorded by, so a delivery that is then not
 /// accepted can release it (aegis-architecture ITEM-14); `Err` is the
 /// refusal to answer.
+#[allow(clippy::result_large_err)]
 async fn accept_once(
     state: &AppState,
     source: &str,
