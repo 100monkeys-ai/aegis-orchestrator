@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::domain::provider_registration::{
-    KindVia, ProviderCall, ProviderRegistrationSpec, ToolConverge,
+    KindVia, ProviderCall, ProviderRegistrationSpec, ToolConverge, ToolShape,
 };
 
 /// DNS record types a `dns_record` may declare.
@@ -179,8 +179,11 @@ impl ProviderStateManifest {
                     generate(generator, kind, r, &self.spec, true).map(|_| ())
                 }
                 KindVia::Tools {
-                    identity, delete, ..
-                } => tools_resource(r, identity).and_then(|(_, _, present)| {
+                    identity,
+                    delete,
+                    shape,
+                    ..
+                } => tools_resource(r, identity, shape.as_deref()).and_then(|(_, _, present)| {
                     if !present && delete.is_none() {
                         Err(
                             "state: absent needs a delete tool, and its kind has no delete tool"
@@ -231,8 +234,11 @@ impl ProviderStateManifest {
                         create,
                         update,
                         delete,
+                        shape,
                     } => {
-                        let (identity, declared, present) = tools_resource(r, identity).ok()?;
+                        let (identity, declared, present) =
+                            tools_resource(r, identity, shape.as_deref()).ok()?;
+                        let shape = shape.as_deref().cloned().unwrap_or_default();
                         ProviderCall::Converge(ToolConverge {
                             read: read.clone(),
                             create: create.clone(),
@@ -240,6 +246,8 @@ impl ProviderStateManifest {
                             delete: delete.clone(),
                             identity,
                             declared,
+                            object_argument: shape.object_argument,
+                            absent: shape.absent.map(Box::new),
                             present,
                         })
                     }
@@ -273,10 +281,15 @@ fn generate(
     }
 }
 
-/// A `tools` resource: its identity fields, its declared fields (without
-/// `id`, `kind` and `state`) and whether it is to be present.
-fn tools_resource(r: &Value, identity: &[String]) -> Result<(Value, Value, bool), String> {
-    let mut ident = Map::new();
+/// A `tools` resource: its identity fields with the shape's fixed arguments,
+/// its declared fields (without `id`, `kind` and `state`) laid out as the
+/// shape says, and whether it is to be present.
+fn tools_resource(
+    r: &Value,
+    identity: &[String],
+    shape: Option<&ToolShape>,
+) -> Result<(Value, Value, bool), String> {
+    let mut ident = shape.map(|s| s.args.clone()).unwrap_or_default();
     for f in identity {
         match r.get(f) {
             Some(v @ (Value::String(_) | Value::Number(_))) => {
@@ -290,7 +303,20 @@ fn tools_resource(r: &Value, identity: &[String]) -> Result<(Value, Value, bool)
     for k in ["id", "kind", "state"] {
         declared.remove(k);
     }
-    Ok((Value::Object(ident), Value::Object(declared), present))
+    let mut declared = Value::Object(declared);
+    if let Some(shape) = shape {
+        // A field with no place would be dropped in silence.
+        if let (Some(placed), Some(fields)) = (shape.placed(), declared.as_object()) {
+            if let Some(f) = fields.keys().find(|f| !placed.contains(&f.as_str())) {
+                return Err(format!(
+                    "{f} is not a field of its kind, which has {}",
+                    placed.join(", ")
+                ));
+            }
+        }
+        declared = shape.lay_out(declared);
+    }
+    Ok((Value::Object(ident), declared, present))
 }
 
 /// A Cloudflare Load Balancing object a state declares (`lb_monitor`,

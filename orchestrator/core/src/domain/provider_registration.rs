@@ -7,7 +7,8 @@
 //! each mapped one of two ways:
 //!
 //! - `mode: tools`: the server's `read`, `create` and optional `update` and
-//!   `delete` tools, with the `identity` fields that name the object;
+//!   `delete` tools, with the `identity` fields that name the object, and
+//!   optionally the `shape` the server's tools give it;
 //! - `mode: code`: the server's code tool (`execute`) with a generator built
 //!   into the orchestrator, which turns a resource into code no model wrote.
 //!
@@ -15,7 +16,7 @@
 //! is offered to every workspace. Cloudflare's is seeded by migration 074.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::TenantId;
@@ -70,9 +71,125 @@ pub enum KindVia {
         update: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delete: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape: Option<Box<ToolShape>>,
     },
     /// A code tool, with code a built-in generator writes.
     Code { tool: String, generator: String },
+}
+
+/// How a server's tools take and answer a kind, where that is not the
+/// resource's own fields: a server whose tools serve every kind, as a
+/// Kubernetes one's do, or that answers a missing object as an error. It is
+/// data a workspace writes; nothing in it is code.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolShape {
+    /// Fixed arguments of the read and delete tools, beside the identity.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub args: Map<String, Value>,
+    /// The object as the server holds it: what is written, and what the read
+    /// object is compared with. Each `{"$field": name}` in it stands for the
+    /// resource's field of that name, and is left out where the resource
+    /// declares none. Without it, the object is the declared fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<Value>,
+    /// The one argument of the create and update tools, which takes `object`
+    /// as JSON text. Without it, the object's fields are the arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_argument: Option<String>,
+    /// What the structured content of a failed read holds when the object is
+    /// not there, as `{"code": 404}`. Any other failure stays a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absent: Option<Map<String, Value>>,
+}
+
+/// The field a `{"$field": name}` names, or `None` for any other value.
+fn placed_field(v: &Value) -> Option<&str> {
+    let o = v.as_object().filter(|o| o.len() == 1)?;
+    o.get("$field")?.as_str()
+}
+
+impl ToolShape {
+    /// The resource fields `object` places, or `None` with no `object`.
+    pub fn placed(&self) -> Option<Vec<&str>> {
+        fn walk<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+            if let Some(f) = placed_field(v) {
+                out.push(f);
+                return;
+            }
+            match v {
+                Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+                Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(self.object.as_ref()?, &mut out);
+        Some(out)
+    }
+
+    /// `declared` laid out as `object`; as it is with no `object`.
+    pub fn lay_out(&self, declared: Value) -> Value {
+        fn fill(template: &Value, declared: &Value) -> Option<Value> {
+            if let Some(f) = placed_field(template) {
+                return declared.get(f).cloned();
+            }
+            Some(match template {
+                Value::Object(o) => Value::Object(
+                    o.iter()
+                        .filter_map(|(k, v)| Some((k.clone(), fill(v, declared)?)))
+                        .collect(),
+                ),
+                Value::Array(a) => {
+                    Value::Array(a.iter().filter_map(|v| fill(v, declared)).collect())
+                }
+                other => other.clone(),
+            })
+        }
+        match &self.object {
+            Some(object) => fill(object, &declared).unwrap_or(Value::Null),
+            None => declared,
+        }
+    }
+
+    /// Every problem with the shape of a kind named by `identity`.
+    fn problems(&self, identity: &[String]) -> Vec<String> {
+        let mut p = Vec::new();
+        for f in identity.iter().filter(|f| self.args.contains_key(*f)) {
+            p.push(format!("shape.args {f:?} is an identity field"));
+        }
+        if self.object.as_ref().is_some_and(|o| !o.is_object()) {
+            p.push("shape.object must be a JSON object".into());
+        }
+        if let Some(placed) = self.placed() {
+            // An object written without what names it would not be the one read.
+            for f in identity.iter().filter(|f| !placed.contains(&f.as_str())) {
+                p.push(format!("shape.object does not place {f}, an identity field"));
+            }
+            for f in placed {
+                if f.is_empty() || ["id", "kind", "state"].contains(&f) {
+                    p.push(format!(
+                        "shape.object places {f:?}, which is not a resource field"
+                    ));
+                }
+            }
+        }
+        if let Some(argument) = &self.object_argument {
+            if argument.is_empty() {
+                p.push("shape.object_argument must name an argument".into());
+            }
+            if self.object.is_none() {
+                p.push("shape.object_argument needs object".into());
+            }
+        }
+        // An empty one would match every failure, and a failed read must not
+        // become a create.
+        if self.absent.as_ref().is_some_and(Map::is_empty) {
+            p.push("shape.absent must name at least one field".into());
+        }
+        p
+    }
 }
 
 /// 1-63 lowercase letters, digits, '-' or '.', starting with a letter or
@@ -183,6 +300,7 @@ impl ProviderRegistrationSpec {
                     create,
                     update,
                     delete,
+                    shape,
                 } => {
                     tool("read", read);
                     tool("create", create);
@@ -203,6 +321,14 @@ impl ProviderRegistrationSpec {
                                 "{at}: identity field {f:?} is not a resource field"
                             ));
                         }
+                    }
+                    if let Some(shape) = shape {
+                        p.extend(
+                            shape
+                                .problems(identity)
+                                .into_iter()
+                                .map(|problem| format!("{at}: {problem}")),
+                        );
                     }
                 }
             }
@@ -392,11 +518,17 @@ pub struct ToolConverge {
     pub create: String,
     pub update: Option<String>,
     pub delete: Option<String>,
-    /// The identity fields, the read and delete tools' arguments.
+    /// The identity fields and the shape's fixed arguments, the read and
+    /// delete tools' arguments.
     pub identity: Value,
-    /// The declared fields (the resource without `id`, `kind` and
-    /// `state`), the create and update tools' arguments.
+    /// The declared fields (the resource without `id`, `kind` and `state`),
+    /// laid out as the shape's object: what is compared and written.
     pub declared: Value,
+    /// The create and update tools' one argument taking `declared` as JSON
+    /// text; `None`, its fields are their arguments.
+    pub object_argument: Option<String>,
+    /// What a failed read answers for an absent object.
+    pub absent: Option<Box<Map<String, Value>>>,
     pub present: bool,
 }
 
@@ -437,6 +569,26 @@ fn project(have: Option<&Value>, want: &Value) -> Value {
 }
 
 impl ToolConverge {
+    /// The read tool's answer, as `read_object`, but none for a failure that
+    /// is the registration's own sign of an absent object.
+    pub fn read_answer(&self, answer: &Value) -> Result<Option<Value>, String> {
+        let failed = answer.get("isError").and_then(Value::as_bool) == Some(true);
+        if let (true, Some(absent)) = (failed, &self.absent) {
+            let want = Value::Object((**absent).clone());
+            if project(answer.get("structuredContent"), &want) == want {
+                return Ok(None);
+            }
+        }
+        read_object(answer)
+    }
+
+    fn write_args(&self) -> Value {
+        match &self.object_argument {
+            Some(argument) => json!({ argument: self.declared.to_string() }),
+            None => self.declared.clone(),
+        }
+    }
+
     pub fn decide(&self, have: Option<&Value>) -> ToolStep {
         match (have, self.present) {
             (None, false) => ToolStep::AbsentAlready,
@@ -444,7 +596,7 @@ impl ToolConverge {
                 Some(_) => ToolStep::Delete(self.identity.clone()),
                 None => ToolStep::Refused("its kind has no delete tool".into()),
             },
-            (None, true) => ToolStep::Create(self.declared.clone()),
+            (None, true) => ToolStep::Create(self.write_args()),
             (Some(have), true) => {
                 let fields: Vec<String> = self
                     .declared
@@ -465,7 +617,7 @@ impl ToolConverge {
                     ))
                 } else {
                     ToolStep::Update {
-                        args: self.declared.clone(),
+                        args: self.write_args(),
                         fields,
                     }
                 }

@@ -260,6 +260,205 @@ fn a_converge_writes_only_the_difference() {
     }
 }
 
+/// A workspace's Kubernetes registration (zaru ITEM-935) on the maintained
+/// server containers/kubernetes-mcp-server v0.2.0, whose `resources_*` tools
+/// take any kind: each kind fixes its apiVersion and kind, and lays its
+/// fields out as the manifest the write tool takes as text.
+fn kubernetes() -> ProviderRegistrationSpec {
+    let kind = |kind: &str, api: &str, object_kind: &str, namespaced: bool, fields: Value| {
+        let mut identity = vec!["name"];
+        let mut metadata = json!({ "name": { "$field": "name" } });
+        if namespaced {
+            identity.push("namespace");
+            metadata["namespace"] = json!({ "$field": "namespace" });
+        }
+        let mut object = json!({ "apiVersion": api, "kind": object_kind, "metadata": metadata });
+        for (k, v) in fields.as_object().unwrap() {
+            object[k] = v.clone();
+        }
+        json!({
+            "kind": kind, "mode": "tools", "identity": identity,
+            "read": "resources_get", "create": "resources_create_or_update",
+            "update": "resources_create_or_update", "delete": "resources_delete",
+            "shape": {
+                "args": { "apiVersion": api, "kind": object_kind },
+                "object": object,
+                "object_argument": "resource",
+                "absent": { "code": 404 },
+            },
+        })
+    };
+    let rbac = "rbac.authorization.k8s.io/v1";
+    let rules = json!({ "rules": { "$field": "rules" } });
+    let binding = json!({ "roleRef": { "$field": "role_ref" }, "subjects": { "$field": "subjects" } });
+    serde_json::from_value(json!({
+        "name": "kubernetes",
+        "server": "kubernetes-ab12cd34",
+        "kinds": [
+            kind("service_account", "v1", "ServiceAccount", true, json!({})),
+            kind("config_map", "v1", "ConfigMap", true, json!({ "data": { "$field": "data" } })),
+            kind("role", rbac, "Role", true, rules.clone()),
+            kind("role_binding", rbac, "RoleBinding", true, binding.clone()),
+            kind("cluster_role", rbac, "ClusterRole", false, rules),
+            kind("cluster_role_binding", rbac, "ClusterRoleBinding", false, binding),
+        ],
+    }))
+    .expect("the Kubernetes registration deserialises")
+}
+
+const KUBERNETES_STATE: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: aegis-platform-kubernetes }
+spec:
+  provider: kubernetes
+  resources:
+    - { id: worker-sa, kind: service_account, namespace: aegis, name: aegis-temporal-worker }
+    - { id: trust, kind: config_map, namespace: aegis, name: aegis-platform-trust, data: { ca.pem: PEM } }
+    - id: review
+      kind: cluster_role_binding
+      name: aegis-orchestrator-token-review
+      role_ref: { kind: ClusterRole, name: "system:auth-delegator" }
+      subjects: [{ kind: ServiceAccount, namespace: aegis, name: aegis-orchestrator }]
+    - { id: old, kind: config_map, namespace: aegis, name: old, state: absent }
+"#;
+
+fn converges(check: bool) -> Vec<ToolConverge> {
+    let m = ProviderStateManifest::parse(KUBERNETES_STATE, Some(&kubernetes())).expect("valid");
+    m.calls(&kubernetes(), check)
+        .into_iter()
+        .map(|(id, call)| match call {
+            ProviderCall::Converge(c) => c,
+            other => panic!("{id}: expected a converge call, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_shaped_kind_reads_and_deletes_with_its_fixed_arguments() {
+    assert_eq!(kubernetes().problems(), Vec::<String>::new());
+    let all = converges(true);
+    let config_map = |name: &str| json!({ "apiVersion": "v1", "kind": "ConfigMap", "namespace": "aegis", "name": name });
+    assert_eq!(all[1].identity, config_map("aegis-platform-trust"));
+    // A cluster-scoped kind names no namespace.
+    assert_eq!(
+        all[2].identity,
+        json!({ "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+                "name": "aegis-orchestrator-token-review" })
+    );
+    assert_eq!(
+        all[3].decide(Some(&json!({ "kind": "ConfigMap" }))),
+        ToolStep::Delete(config_map("old"))
+    );
+}
+
+#[test]
+fn a_shaped_kind_writes_its_whole_object_as_one_argument() {
+    let trust = &converges(false)[1];
+    let ToolStep::Create(args) = trust.decide(None) else {
+        panic!("expected a create")
+    };
+    assert_eq!(args.as_object().unwrap().len(), 1, "{args}");
+    let manifest: Value = serde_json::from_str(args["resource"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        manifest,
+        json!({ "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": { "name": "aegis-platform-trust", "namespace": "aegis" },
+                "data": { "ca.pem": "PEM" } })
+    );
+}
+
+#[test]
+fn a_shaped_kind_compares_the_object_the_server_answers() {
+    let all = converges(false);
+    // As resources_get answers it: the object whole, with what Kubernetes adds.
+    let mut have = json!({ "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": { "name": "aegis-platform-trust", "namespace": "aegis", "uid": "u", "resourceVersion": "9" },
+        "data": { "ca.pem": "PEM" } });
+    let read = |v: &Value| {
+        all[1]
+            .read_answer(&json!({ "content": [{ "type": "text", "text": "kind: ConfigMap" }], "structuredContent": v }))
+            .unwrap()
+    };
+    assert_eq!(all[1].decide(read(&have).as_ref()), ToolStep::InPlace);
+    have["data"]["ca.pem"] = json!("OLD");
+    match all[1].decide(read(&have).as_ref()) {
+        ToolStep::Update { args, fields } => {
+            assert_eq!(fields, ["data"]);
+            assert!(args["resource"].as_str().unwrap().contains("PEM"), "{args}");
+        }
+        other => panic!("expected an update, got {other:?}"),
+    }
+    let binding = json!({ "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+        "metadata": { "name": "aegis-orchestrator-token-review", "uid": "u" },
+        "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "system:auth-delegator" },
+        "subjects": [{ "kind": "ServiceAccount", "namespace": "aegis", "name": "aegis-orchestrator" }] });
+    assert_eq!(all[2].decide(Some(&binding)), ToolStep::InPlace);
+}
+
+/// The server answers a missing object as an error whose structured content
+/// is the API's status. Only the status the registration names is "absent".
+#[test]
+fn a_failed_read_is_absent_only_as_the_registration_says() {
+    let trust = &converges(true)[1];
+    let failed = |code: u16, text: &str| {
+        json!({ "isError": true, "structuredContent": { "code": code, "reason": "R" },
+                "content": [{ "type": "text", "text": text }] })
+    };
+    assert_eq!(trust.read_answer(&failed(404, "not found")), Ok(None));
+    assert!(matches!(
+        trust.read_answer(&failed(403, "forbidden")),
+        Err(s) if s.contains("forbidden")
+    ));
+    let bare = json!({ "isError": true, "content": [{ "type": "text", "text": "not found" }] });
+    assert!(trust.read_answer(&bare).is_err());
+    // A kind that says nothing of absence keeps every error a failure.
+    let m = ProviderStateManifest::parse(LABELS_STATE, Some(&labels())).unwrap();
+    let ProviderCall::Converge(label) = &m.calls(&labels(), true)[0].1 else {
+        panic!("expected a converge call")
+    };
+    assert!(label.read_answer(&failed(404, "not found")).is_err());
+}
+
+#[test]
+fn a_field_a_shaped_kind_does_not_place_is_refused() {
+    let state = KUBERNETES_STATE.replace("data: { ca.pem: PEM }", "binary_data: { x: eA== }");
+    let p = ProviderStateManifest::parse(&state, Some(&kubernetes())).unwrap_err();
+    assert!(
+        p.iter().any(|x| x.contains("binary_data is not a field")),
+        "{p:?}"
+    );
+}
+
+#[test]
+fn a_bad_shape_is_refused() {
+    let with = |shape: Value| -> Vec<String> {
+        serde_json::from_value::<ProviderRegistrationSpec>(json!({
+            "name": "s", "server": "s",
+            "kinds": [{ "kind": "x", "mode": "tools", "identity": ["name"],
+                        "read": "get", "create": "put", "shape": shape }],
+        }))
+        .unwrap()
+        .problems()
+    };
+    let object = json!({ "metadata": { "name": { "$field": "name" } } });
+    for (shape, needle) in [
+        (json!({ "args": { "name": "fixed" } }), "is an identity field"),
+        (json!({ "object": { "kind": "X" } }), "does not place name"),
+        (json!({ "object": "text" }), "object must be"),
+        (
+            json!({ "object": { "n": { "$field": "name" }, "s": { "$field": "state" } } }),
+            "places \"state\"",
+        ),
+        (json!({ "object_argument": "resource" }), "needs object"),
+        (json!({ "object": object, "absent": {} }), "absent must name"),
+    ] {
+        let p = with(shape);
+        assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
+    }
+    assert_eq!(with(json!({ "object": object })), Vec::<String>::new());
+}
+
 /// A read tool's answer: the object, or none. An error is never "absent",
 /// so a failed read cannot become a create.
 #[test]

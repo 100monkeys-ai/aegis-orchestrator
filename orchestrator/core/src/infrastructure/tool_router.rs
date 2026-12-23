@@ -620,7 +620,7 @@ impl ToolRouter {
                 "properties": {
                     "registration": {
                         "type": "object",
-                        "description": "The registration: name (what spec.provider names), server (the MCP server, a platform server or your own), description, and kinds: each {kind, mode: \"tools\", identity: [fields], read, create, update?, delete?} or {kind, mode: \"code\", tool, generator}.",
+                        "description": "The registration: name (what spec.provider names), server (the MCP server, a platform server or your own), description, and kinds: each {kind, mode: \"tools\", identity: [fields], read, create, update?, delete?, shape?} or {kind, mode: \"code\", tool, generator}. shape is for a server whose tools do not take the resource's own fields: {args?: fixed read and delete arguments, object?: the object as the server holds it, each {\"$field\": name} standing for a resource field, object_argument?: the write tools' argument taking that object as JSON text, absent?: what a failed read's structured content holds when the object is missing, as {\"code\": 404}}.",
                         "properties": {
                             "name": { "type": "string" },
                             "server": { "type": "string" },

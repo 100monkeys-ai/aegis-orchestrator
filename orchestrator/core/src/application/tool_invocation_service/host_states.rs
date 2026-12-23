@@ -9,7 +9,7 @@ use super::*;
 use crate::application::host_state_service::{HostStatePrincipal, HostStateService};
 use crate::domain::host_state::{manifest_from_tree, HostStatePin};
 use crate::domain::iam::{TenantScope, UserIdentity};
-use crate::domain::provider_registration::{read_object, ProviderCall, ToolConverge, ToolStep};
+use crate::domain::provider_registration::{ProviderCall, ToolConverge, ToolStep};
 use serde_json::json;
 
 pub(super) const HOST_STATE_TOOLS: [&str; 8] = [
@@ -1293,7 +1293,7 @@ impl ToolInvocationService {
             )
             .await
         {
-            Ok(answer) => read_object(&answer),
+            Ok(answer) => converge.read_answer(&answer),
             Err(e) => Err(e.to_string()),
         };
         let have = match read {
