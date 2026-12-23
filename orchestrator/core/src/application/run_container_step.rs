@@ -6,6 +6,7 @@
 //! workflow states. Delegates execution to the [`ContainerStepRunner`] domain trait
 //! and applies retry logic and parallel completion strategies.
 
+use crate::application::container_step_metrics::StepTry;
 use crate::application::git_repo_service::{RunMount, RunRepositories, RunRepositoryError};
 use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
 use crate::domain::agent::ImagePullPolicy;
@@ -1132,8 +1133,10 @@ impl RunContainerStepUseCase {
         call: Option<String>,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let Some(networks) = self.networks.get().cloned() else {
+            drop(StepTry::begin());
             return Err(RunContainerStepError::Refused(NO_NETWORK_LAYER.to_string()));
         };
+        let mut step_try = StepTry::begin();
         let Some(run) = input.workflow_execution_id else {
             return Err(RunContainerStepError::Refused(
                 "a container step names no workflow run, so it has no run network".to_string(),
@@ -1203,6 +1206,7 @@ impl RunContainerStepUseCase {
             Err(refusal) => Err(RunContainerStepError::Refused(refusal)),
         };
         networks.release_step(run, &endpoint).await;
+        step_try.ended(&result);
         result
     }
 
@@ -2239,6 +2243,60 @@ mod tests {
         let use_case = RunContainerStepUseCase::new(runner);
         use_case.set_step_networks(Arc::new(OneNetwork));
         use_case
+    }
+
+    /// A node whose runtime refuses every run network.
+    struct NoPlace;
+
+    #[async_trait]
+    impl StepNetworks for NoPlace {
+        async fn place_step(
+            &self,
+            _run: uuid::Uuid,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _state: &StateName,
+            _declared: &crate::domain::network_policy::NetworkPolicy,
+        ) -> Result<crate::domain::runtime::RunEndpoint, String> {
+            Err("the container runtime refused the run network".to_string())
+        }
+
+        async fn release_step(
+            &self,
+            _run: uuid::Uuid,
+            _endpoint: &crate::domain::runtime::RunEndpoint,
+        ) {
+        }
+    }
+
+    /// zaru ITEM-1978: for two days no container step ran and no metric said
+    /// so.
+    #[tokio::test]
+    async fn every_try_of_a_step_is_counted_by_whether_its_container_ran() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let scrape = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "test".to_string(),
+            vec![StubOutcome::Success(ok_result(1))],
+        )]));
+
+        placed(runner.clone())
+            .run(make_input("test"))
+            .await
+            .unwrap();
+        let refused = RunContainerStepUseCase::new(runner.clone());
+        refused.set_step_networks(Arc::new(NoPlace));
+        refused.run(make_input("test")).await.unwrap_err();
+        let unconfigured = RunContainerStepUseCase::new(runner);
+        unconfigured.run(make_input("test")).await.unwrap_err();
+
+        let scrape = scrape.render();
+        for line in [
+            "aegis_container_step_tries_total{outcome=\"ran\"} 1",
+            "aegis_container_step_tries_total{outcome=\"not_run\"} 2",
+        ] {
+            assert!(scrape.contains(line), "{line} is not in {scrape}");
+        }
     }
 
     fn make_input(name: &str) -> RunContainerStepInput {

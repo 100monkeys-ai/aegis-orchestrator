@@ -81,6 +81,7 @@ pub mod policy;
 pub mod ports;
 // pub mod workflow_engine; Removed during Temporal integration
 pub mod complete_workflow_execution;
+pub mod container_step_metrics;
 pub mod execution_event_persister;
 pub mod execution_events;
 pub mod file_operations_service;

@@ -54,6 +54,9 @@ pub fn init_metrics(
     // separate metrics endpoint.
     register_relay_metrics();
 
+    // Whether container steps run on this node (zaru ITEM-1978).
+    crate::application::container_step_metrics::register_container_step_metrics();
+
     tracing::info!("Metrics exporter listening on {}", addr);
     Ok(())
 }

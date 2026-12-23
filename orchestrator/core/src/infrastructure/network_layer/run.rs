@@ -332,7 +332,24 @@ impl RunNetworkLayer {
     /// on this node hold them all. A service does not wait: a state's
     /// services are placed together and held until it ends, so two states
     /// each waiting for the other's would never start.
+    ///
+    /// A container this node cannot place is counted and logged here, since
+    /// the refusal itself goes to its run alone.
     pub async fn place(
+        &self,
+        execution_id: uuid::Uuid,
+        kind: RunNetworkKind,
+        binding: ContainerBinding,
+        wait: Duration,
+    ) -> Result<Placement, RunNetworkError> {
+        let placed = self.place_bound(execution_id, kind, binding, wait).await;
+        if let Err(error) = &placed {
+            crate::application::container_step_metrics::run_network_failed(execution_id, error);
+        }
+        placed
+    }
+
+    async fn place_bound(
         &self,
         execution_id: uuid::Uuid,
         kind: RunNetworkKind,

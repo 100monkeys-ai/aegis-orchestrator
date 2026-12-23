@@ -867,6 +867,30 @@ mod tests {
             .await
     }
 
+    /// zaru ITEM-1978: the refusal goes to its run alone, so the node counts
+    /// it too.
+    #[tokio::test]
+    async fn a_step_the_node_cannot_place_is_counted_by_its_cause() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let scrape = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let node = node(Arc::new(CiRuns));
+        // Sixteen subnets, two for each run.
+        for _ in 0..8 {
+            place(&node.networks, uuid::Uuid::new_v4()).await.unwrap();
+        }
+        assert!(!scrape.render().contains("aegis_run_network_failures_total"));
+
+        place(&node.networks, uuid::Uuid::new_v4())
+            .await
+            .unwrap_err();
+        let scrape = scrape.render();
+        assert!(
+            scrape.contains("aegis_run_network_failures_total{cause=\"pool_spent\"} 1"),
+            "{scrape}"
+        );
+    }
+
     /// Take every address of `run`'s step network.
     async fn fill(networks: &RunStepNetworks, run: uuid::Uuid) -> Vec<RunEndpoint> {
         let mut placed = Vec::new();
