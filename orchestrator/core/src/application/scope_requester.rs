@@ -11,9 +11,10 @@ use crate::domain::tenant::TenantId;
 pub struct ScopeChangeRequester {
     pub user_id: String,
     pub tenant_id: TenantId,
-    /// Whether the authenticated identity is an operator (AEGIS
-    /// security-audits/020). Set only from the identity the request was
-    /// authenticated as, never from a role a caller names: a scope change to
-    /// or from global is an operator's alone.
+    /// Whether the authenticated identity may change a scope (AEGIS
+    /// security-audits/020): an operator whose role is `aegis:operator` or
+    /// `aegis:admin`, never `aegis:readonly` (AEGIS DEC-97 c4, DEC-76 c5). Set
+    /// only from the identity the request was authenticated as, never from a
+    /// role a caller names: a scope change to or from global is theirs alone.
     pub operator: bool,
 }

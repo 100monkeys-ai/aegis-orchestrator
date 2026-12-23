@@ -227,8 +227,10 @@ pub(crate) fn refuse_global_write(
     })
 }
 
-/// The requester of a REST scope change: whether it is an operator comes
-/// from the authenticated identity alone (AEGIS security-audits/020).
+/// The requester of a REST scope change: whether it may change a scope
+/// comes from the authenticated identity alone (AEGIS security-audits/020),
+/// an operator whose role is `aegis:operator` or `aegis:admin`, never
+/// `aegis:readonly` (AEGIS DEC-97 c4, DEC-76 c5).
 pub(crate) fn scope_change_requester(
     identity: Option<&UserIdentity>,
     tenant_id: TenantId,
@@ -236,7 +238,10 @@ pub(crate) fn scope_change_requester(
     aegis_orchestrator_core::application::scope_requester::ScopeChangeRequester {
         user_id: identity.map(|i| i.sub.clone()).unwrap_or_default(),
         tenant_id,
-        operator: is_operator(identity),
+        operator: matches!(
+            identity.map(|i| &i.identity_kind),
+            Some(IdentityKind::Operator { aegis_role }) if aegis_role.changes_scope()
+        ),
     }
 }
 
@@ -592,5 +597,28 @@ pub(crate) mod global_scope_identities {
             );
         }
         assert!(scope_change_requester(Some(&operator()), tenant).operator);
+    }
+
+    /// AEGIS DEC-97 c4 and DEC-76 c5 (Jeshua, aegis-architecture Q-4): a REST
+    /// scope change (`POST /v1/workflows/{name}/scope`) is an
+    /// `aegis:operator`'s or an `aegis:admin`'s; an `aegis:readonly` operator
+    /// holding `workflow:deploy` is refused by the scope service.
+    #[test]
+    fn a_readonly_operator_is_no_scope_change_requester() {
+        let tenant = TenantId::from_realm_slug("u-1").unwrap();
+        for (role, may) in [
+            (AegisRole::Admin, true),
+            (AegisRole::Operator, true),
+            (AegisRole::Readonly, false),
+        ] {
+            let who = identity(IdentityKind::Operator {
+                aegis_role: role.clone(),
+            });
+            assert_eq!(
+                scope_change_requester(Some(&who), tenant.clone()).operator,
+                may,
+                "an {role:?} operator"
+            );
+        }
     }
 }

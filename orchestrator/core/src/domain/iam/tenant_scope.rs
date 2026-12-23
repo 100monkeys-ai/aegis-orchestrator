@@ -159,4 +159,21 @@ impl TenantScope {
         matches!(self.identity_kind, IdentityKind::Operator { .. })
             || self.operator_escalation.is_some()
     }
+
+    /// Whether the dispatch may change a workflow's or an agent's scope: an
+    /// operator identity, or an escalation, whose role
+    /// [`AegisRole::changes_scope`] (`aegis:operator` or `aegis:admin`;
+    /// AEGIS DEC-97 c4, DEC-76 c5). An `aegis:readonly` operator is an
+    /// operator for reads, never for a scope change.
+    pub fn changes_scope(&self) -> bool {
+        let by_identity = match &self.identity_kind {
+            IdentityKind::Operator { aegis_role } => aegis_role.changes_scope(),
+            _ => false,
+        };
+        by_identity
+            || self
+                .operator_escalation
+                .as_ref()
+                .is_some_and(|escalation| escalation.aegis_role.changes_scope())
+    }
 }

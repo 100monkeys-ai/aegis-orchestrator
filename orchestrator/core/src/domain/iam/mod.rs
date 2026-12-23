@@ -324,6 +324,14 @@ impl AegisRole {
         matches!(self, AegisRole::Admin)
     }
 
+    /// Whether this role changes a workflow's or an agent's scope, to or
+    /// from global: `aegis:operator` and `aegis:admin`, never
+    /// `aegis:readonly`, whatever API scopes its key holds (AEGIS DEC-97 c4,
+    /// DEC-76 c5; Jeshua, aegis-architecture Q-4).
+    pub fn changes_scope(&self) -> bool {
+        matches!(self, AegisRole::Admin | AegisRole::Operator)
+    }
+
     /// Convert to the canonical claim string representation.
     pub fn as_claim_str(&self) -> &'static str {
         match self {

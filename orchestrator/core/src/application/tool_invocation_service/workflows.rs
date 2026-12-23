@@ -244,8 +244,9 @@ impl ToolInvocationService {
 
     /// The requester of `aegis.workflow.promote` and `demote`, from the
     /// identity the dispatch was authenticated as and nothing the call
-    /// supplies (AEGIS security-audits/020): whether it is an operator comes
-    /// from `scope` ([`crate::domain::iam::TenantScope::is_operator`]), and
+    /// supplies (AEGIS security-audits/020): whether it may change a scope
+    /// comes from `scope` ([`crate::domain::iam::TenantScope::changes_scope`]:
+    /// `aegis:operator` or `aegis:admin`, AEGIS DEC-97 c4), and
     /// its user from the caller's `sub`, else the security context's name.
     /// The tools once read `roles` and `user_id` from their arguments, so a
     /// caller that passed `"roles": ["aegis:operator"]` promoted to global.
@@ -260,7 +261,7 @@ impl ToolInvocationService {
                 .map(|identity| identity.sub.clone())
                 .unwrap_or_else(|| security_context.name.clone()),
             tenant_id: tenant_id.clone(),
-            operator: scope.is_operator(),
+            operator: scope.changes_scope(),
         }
     }
 
@@ -3897,6 +3898,44 @@ mod scope_requester_tests {
         );
         assert!(!requester.operator);
         assert_eq!(requester.user_id, "zaru-free");
+    }
+
+    /// AEGIS DEC-97 c4 and DEC-76 c5 (Jeshua, aegis-architecture Q-4): a
+    /// workflow's scope changes only for `aegis:operator` or `aegis:admin`.
+    /// An `aegis:readonly` operator, or a key escalated as one, holding
+    /// `workflow:deploy` is no scope-change requester; an operator and an
+    /// admin are, by identity or by escalation.
+    #[test]
+    fn only_an_operator_or_admin_role_changes_a_scope() {
+        let tenant = TenantId::system();
+        for (role, may) in [
+            (AegisRole::Admin, true),
+            (AegisRole::Operator, true),
+            (AegisRole::Readonly, false),
+        ] {
+            let kind = IdentityKind::Operator {
+                aegis_role: role.clone(),
+            };
+            let scope = TenantScope::new(tenant.clone(), kind.clone());
+            let requester = ToolInvocationService::resolve_scope_change_requester(
+                Some(&identity("operator-sub", kind)),
+                &security_context(),
+                &tenant,
+                &scope,
+            );
+            assert_eq!(requester.operator, may, "an {role:?} operator");
+            let (home, consumer) = consumer();
+            let escalated = consumer.with_operator_escalation(EscalationScope {
+                aegis_role: role.clone(),
+            });
+            let requester = ToolInvocationService::resolve_scope_change_requester(
+                None,
+                &security_context(),
+                &home,
+                &escalated,
+            );
+            assert_eq!(requester.operator, may, "a key escalated as {role:?}");
+        }
     }
 
     #[test]
