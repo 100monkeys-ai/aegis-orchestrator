@@ -2944,6 +2944,7 @@ impl ToolInvocationService {
             &self.schema_registry,
             mail_call,
             calendar_call,
+            Some(security_context),
         )
         .await
         {

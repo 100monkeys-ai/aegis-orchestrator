@@ -135,6 +135,20 @@ pub trait ExternalWebToolPort: Send + Sync {
         &self,
         request: WebFetchRequest,
     ) -> Result<ToolInvocationResult, SealSessionError>;
+
+    /// `fetch` for a call admitted under `hop_policy`, the security context
+    /// the dispatch checked the first URL against: a port that follows
+    /// redirects admits every hop by it again (`domain_allowlist`; zaru
+    /// ITEM-1520). The default is for a port that follows no redirect of its
+    /// own; the reqwest adapter overrides it.
+    async fn fetch_under(
+        &self,
+        request: WebFetchRequest,
+        hop_policy: Option<&crate::domain::security_context::SecurityContext>,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let _ = hop_policy;
+        self.fetch(request).await
+    }
 }
 
 #[derive(Debug, Clone)]

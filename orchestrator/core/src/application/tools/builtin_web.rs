@@ -26,6 +26,19 @@ pub async fn invoke_web_tool(
     execution_id: ExecutionId,
     web_port: &dyn ExternalWebToolPort,
 ) -> Result<ToolInvocationResult, SealSessionError> {
+    invoke_web_tool_under(tool_name, args, execution_id, web_port, None).await
+}
+
+/// `invoke_web_tool` for a call admitted under `hop_policy`: a `web.fetch`
+/// hands it to the port, which admits every redirect hop by it as the
+/// dispatch admitted the first URL (zaru ITEM-1520).
+pub async fn invoke_web_tool_under(
+    tool_name: &str,
+    args: &Value,
+    execution_id: ExecutionId,
+    web_port: &dyn ExternalWebToolPort,
+    hop_policy: Option<&crate::domain::security_context::SecurityContext>,
+) -> Result<ToolInvocationResult, SealSessionError> {
     debug!(
         "invoke_web_tool execution_id={:?}, tool_name={}",
         execution_id, tool_name
@@ -89,12 +102,15 @@ pub async fn invoke_web_tool(
             };
 
             let result = web_port
-                .fetch(WebFetchRequest {
-                    url,
-                    to_markdown,
-                    follow_redirects,
-                    timeout_secs,
-                })
+                .fetch_under(
+                    WebFetchRequest {
+                        url,
+                        to_markdown,
+                        follow_redirects,
+                        timeout_secs,
+                    },
+                    hop_policy,
+                )
                 .await?;
             bound_fetched_page(result, offset)
         }
@@ -443,6 +459,71 @@ mod tests {
         assert!(
             matches!(&res, Err(SealSessionError::InvalidArguments(m)) if m.contains("1000")),
             "an offset at or past the end must be refused naming the page's length, got {res:?}"
+        );
+    }
+
+    /// zaru ITEM-1520: a `web.fetch` hands the port the security context the
+    /// call was admitted under, so each redirect hop is admitted by it too.
+    #[tokio::test]
+    async fn web_fetch_hands_the_calls_context_to_the_port() {
+        use crate::domain::security_context::{SecurityContext, SecurityContextMetadata};
+
+        struct ContextPort(Arc<Mutex<Option<String>>>);
+
+        #[async_trait]
+        impl ExternalWebToolPort for ContextPort {
+            async fn search(
+                &self,
+                _request: WebSearchRequest,
+            ) -> Result<ToolInvocationResult, SealSessionError> {
+                panic!("not a search");
+            }
+
+            async fn fetch(
+                &self,
+                _request: WebFetchRequest,
+            ) -> Result<ToolInvocationResult, SealSessionError> {
+                panic!("a fetch under a context goes through fetch_under");
+            }
+
+            async fn fetch_under(
+                &self,
+                _request: WebFetchRequest,
+                hop_policy: Option<&SecurityContext>,
+            ) -> Result<ToolInvocationResult, SealSessionError> {
+                *self.0.lock().expect("context mutex poisoned") =
+                    hop_policy.map(|context| context.name.clone());
+                Ok(ToolInvocationResult::Direct(
+                    json!({"status": "success", "content": "page"}),
+                ))
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(None));
+        let port = ContextPort(Arc::clone(&seen));
+        let context = SecurityContext {
+            name: "zaru-free".to_string(),
+            description: String::new(),
+            capabilities: vec![],
+            deny_list: vec![],
+            metadata: SecurityContextMetadata {
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                version: 1,
+            },
+        };
+        invoke_web_tool_under(
+            "web.fetch",
+            &json!({"url": "https://example.com/"}),
+            ExecutionId::new(),
+            &port,
+            Some(&context),
+        )
+        .await
+        .expect("the fetch succeeds");
+        assert_eq!(
+            seen.lock().expect("context mutex poisoned").as_deref(),
+            Some("zaru-free")
         );
     }
 }

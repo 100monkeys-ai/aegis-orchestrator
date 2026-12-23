@@ -48,6 +48,9 @@ pub async fn try_invoke_builtin(
     schema_registry: &Arc<SchemaRegistry>,
     mail: Option<MailCall<'_>>,
     calendar: Option<CalendarCall<'_>>,
+    // The security context the call was admitted under: a `web.fetch`
+    // admits every redirect hop by it (zaru ITEM-1520).
+    web_policy: Option<&crate::domain::security_context::SecurityContext>,
 ) -> Result<BuiltinToolResult, SealSessionError> {
     if builtin_calendar::is_calendar_tool(tool_name) {
         if let Some(call) = calendar {
@@ -85,9 +88,15 @@ pub async fn try_invoke_builtin(
     }
 
     if tool_name.starts_with("web.") {
-        return builtin_web::invoke_web_tool(tool_name, args, execution_id, web_tool_port.as_ref())
-            .await
-            .map(BuiltinToolResult::Handled);
+        return builtin_web::invoke_web_tool_under(
+            tool_name,
+            args,
+            execution_id,
+            web_tool_port.as_ref(),
+            web_policy,
+        )
+        .await
+        .map(BuiltinToolResult::Handled);
     }
 
     if tool_name == "aegis.schema.get" {

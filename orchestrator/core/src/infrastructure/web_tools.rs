@@ -6,6 +6,7 @@
 use crate::application::ports::{ExternalWebToolPort, WebFetchRequest, WebSearchRequest};
 use crate::application::tool_invocation_service::ToolInvocationResult;
 use crate::domain::seal_session::SealSessionError;
+use crate::domain::security_context::SecurityContext;
 use async_trait::async_trait;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -22,6 +23,62 @@ const MAX_FETCH_BODY_BYTES: usize = 5 * 1024 * 1024;
 /// conversion. A tool result is copied into the execution's context, its
 /// trajectory and the LLM request, so it must stay small whatever the page.
 const MAX_FETCH_CONTENT_CHARS: usize = 200_000;
+
+/// The most redirects one `web.fetch` follows. Each hop is admitted again
+/// before it is requested (zaru ITEM-1520).
+const MAX_FETCH_REDIRECTS: usize = 10;
+
+/// The answer of a [`FetchResolver`].
+pub type ResolveFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send>,
+>;
+
+/// Resolves a host name and port to the addresses a fetch may connect to.
+pub type FetchResolver = std::sync::Arc<dyn Fn(String, u16) -> ResolveFuture + Send + Sync>;
+
+/// How a fetch finds the addresses of a host, and which addresses it never
+/// connects to (zaru ITEM-1520).
+#[derive(Clone)]
+struct FetchNetwork {
+    resolver: FetchResolver,
+    address_forbidden: fn(std::net::IpAddr) -> bool,
+}
+
+impl FetchNetwork {
+    /// The system resolver, and the guard a webhook delivery and an
+    /// http_check have (ADR-103 D2, ITEM-1473, ITEM-1690): loopback,
+    /// private, link-local (the cloud metadata address), CGNAT, multicast,
+    /// reserved and documentation addresses, and their IPv4-mapped and NAT64
+    /// forms, are never connected to.
+    fn system() -> Self {
+        let resolver: FetchResolver = std::sync::Arc::new(|host: String, port: u16| {
+            let answer: ResolveFuture = Box::pin(async move {
+                Ok::<Vec<std::net::SocketAddr>, std::io::Error>(
+                    tokio::net::lookup_host((host.as_str(), port))
+                        .await?
+                        .collect(),
+                )
+            });
+            answer
+        });
+        Self {
+            resolver,
+            address_forbidden: crate::application::output_handler_service::webhook_ip_is_forbidden,
+        }
+    }
+}
+
+/// Why a fetch did not answer: refused before a request, or failed.
+enum FetchFailure {
+    Refused(String),
+    Failed(String),
+}
+
+impl From<String> for FetchFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
 
 /// Maximum number of attempts for a Brave Search request when the upstream
 /// returns a transient failure (HTTP 429 / 5xx). The first attempt counts
@@ -48,6 +105,7 @@ pub(super) fn brave_retry_backoff_ms(attempt: u32) -> u64 {
 pub struct ReqwestWebToolAdapter {
     api_key: Option<String>,
     brave_base_url: String,
+    network: FetchNetwork,
 }
 
 impl ReqwestWebToolAdapter {
@@ -55,6 +113,7 @@ impl ReqwestWebToolAdapter {
         Self {
             api_key,
             brave_base_url: "https://api.search.brave.com".to_string(),
+            network: FetchNetwork::system(),
         }
     }
 
@@ -67,7 +126,30 @@ impl ReqwestWebToolAdapter {
         Self {
             api_key,
             brave_base_url: base_url,
+            network: FetchNetwork::system(),
         }
+    }
+
+    /// The adapter with its resolver and address guard replaced (tests).
+    #[cfg(test)]
+    fn with_network(
+        mut self,
+        resolver: FetchResolver,
+        address_forbidden: fn(std::net::IpAddr) -> bool,
+    ) -> Self {
+        self.network = FetchNetwork {
+            resolver,
+            address_forbidden,
+        };
+        self
+    }
+
+    /// The adapter fetching from a local mock server (tests): the system
+    /// resolver, and no address refused.
+    #[cfg(test)]
+    fn allowing_internal_addresses(self) -> Self {
+        let resolver = FetchNetwork::system().resolver;
+        self.with_network(resolver, |_| false)
     }
 }
 
@@ -213,6 +295,14 @@ impl ExternalWebToolPort for ReqwestWebToolAdapter {
         &self,
         request: WebFetchRequest,
     ) -> Result<ToolInvocationResult, SealSessionError> {
+        self.fetch_under(request, None).await
+    }
+
+    async fn fetch_under(
+        &self,
+        request: WebFetchRequest,
+        hop_policy: Option<&SecurityContext>,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
         if !request.url.starts_with("http://") && !request.url.starts_with("https://") {
             return Err(SealSessionError::InvalidArguments(format!(
                 "Invalid URL: {}. Must start with http:// or https://",
@@ -221,9 +311,11 @@ impl ExternalWebToolPort for ReqwestWebToolAdapter {
         }
 
         match perform_fetch(
+            &self.network,
             &request.url,
             Duration::from_secs(request.timeout_secs),
             request.follow_redirects,
+            hop_policy,
         )
         .await
         {
@@ -266,37 +358,125 @@ impl ExternalWebToolPort for ReqwestWebToolAdapter {
                     "content": content
                 })))
             }
-            Err(e) => Err(SealSessionError::UpstreamUnavailable(format!(
+            Err(FetchFailure::Refused(e)) => Err(SealSessionError::InvalidArguments(format!(
+                "Web fetch refused: {e}"
+            ))),
+            Err(FetchFailure::Failed(e)) => Err(SealSessionError::UpstreamUnavailable(format!(
                 "Web fetch failed: {e}"
             ))),
         }
     }
 }
 
+/// Where one hop of a `web.fetch` may go (zaru ITEM-1520): an http or https
+/// URL, admitted by the call's security context when one is given (its
+/// `domain_allowlist`, as the dispatch admitted the first URL), whose host
+/// is, or resolves once to, public addresses only. Answers the host and the
+/// addresses the hop is pinned to, or the refusal.
+async fn fetch_destination(
+    network: &FetchNetwork,
+    url: &reqwest::Url,
+    hop_policy: Option<&SecurityContext>,
+) -> Result<(String, Vec<std::net::SocketAddr>), FetchFailure> {
+    let shown = sanitize_url(url.as_str());
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(FetchFailure::Refused(format!(
+            "{shown}: only http and https URLs are fetched"
+        )));
+    }
+    if let Some(policy) = hop_policy {
+        policy
+            .evaluate("web.fetch", &serde_json::json!({ "url": url.as_str() }))
+            .map_err(|violation| {
+                FetchFailure::Refused(format!(
+                    "{shown} is not admitted by the call's security context: {violation:?}"
+                ))
+            })?;
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| FetchFailure::Refused(format!("{shown} names no host")))?
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| FetchFailure::Refused(format!("{shown} names no port")))?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<std::net::SocketAddr> = match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => vec![std::net::SocketAddr::new(ip, port)],
+        Err(_) => (network.resolver)(bare.to_string(), port)
+            .await
+            .map_err(|e| FetchFailure::Failed(format!("{host} did not resolve: {e}")))?,
+    };
+    if addrs.is_empty() {
+        return Err(FetchFailure::Failed(format!(
+            "{host} resolved to no address"
+        )));
+    }
+    if let Some(internal) = addrs
+        .iter()
+        .find(|addr| (network.address_forbidden)(addr.ip()))
+    {
+        return Err(FetchFailure::Refused(format!(
+            "{host} is {}, an internal address (loopback, private, link-local or reserved)",
+            internal.ip()
+        )));
+    }
+    Ok((host, addrs))
+}
+
+/// One `web.fetch`: each hop's destination is checked by
+/// [`fetch_destination`] and its connection pinned to the addresses checked,
+/// so a second resolution cannot move it inward; redirects are followed here,
+/// at most [`MAX_FETCH_REDIRECTS`], never by the client (zaru ITEM-1520).
+/// `timeout` bounds each hop.
 async fn perform_fetch(
+    network: &FetchNetwork,
     url: &str,
     timeout: Duration,
     follow_redirects: bool,
-) -> Result<(u16, bool, String, bool), String> {
+    hop_policy: Option<&SecurityContext>,
+) -> Result<(u16, bool, String, bool), FetchFailure> {
     info!("Web fetch requested: {}", sanitize_url(url));
     debug!("Fetching: {}", sanitize_url(url));
 
-    let client = reqwest::Client::builder()
-        .user_agent("AEGIS Orchestrator WebFetch/1.0")
-        .timeout(timeout)
-        .redirect(if follow_redirects {
-            reqwest::redirect::Policy::limited(10)
-        } else {
-            reqwest::redirect::Policy::none()
-        })
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
-
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {e}"))?;
+    let mut target = reqwest::Url::parse(url)
+        .map_err(|e| FetchFailure::Refused(format!("{} is not a URL: {e}", sanitize_url(url))))?;
+    let mut redirects = 0;
+    let response = loop {
+        let (host, addrs) = fetch_destination(network, &target, hop_policy).await?;
+        let client = reqwest::Client::builder()
+            .user_agent("AEGIS Orchestrator WebFetch/1.0")
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(&host, &addrs)
+            .build()
+            .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+        let response = client
+            .get(target.clone())
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {e}"))?;
+        if !follow_redirects || !response.status().is_redirection() {
+            break response;
+        }
+        let Some(location) = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+        else {
+            break response;
+        };
+        if redirects == MAX_FETCH_REDIRECTS {
+            return Err(FetchFailure::Failed(format!(
+                "more than {MAX_FETCH_REDIRECTS} redirects"
+            )));
+        }
+        redirects += 1;
+        target = target
+            .join(location)
+            .map_err(|e| FetchFailure::Refused(format!("a redirect names no valid URL: {e}")))?;
+        debug!("Following redirect to {}", sanitize_url(target.as_str()));
+    };
 
     let status = response.status().as_u16();
     let is_html = response
@@ -764,7 +944,8 @@ mod tests {
             .with_body(page.clone())
             .create_async()
             .await;
-        let adapter = ReqwestWebToolAdapter::with_base_url(None, server.url());
+        let adapter =
+            ReqwestWebToolAdapter::with_base_url(None, server.url()).allowing_internal_addresses();
         let result = adapter
             .fetch(WebFetchRequest {
                 url: format!("{}/big", server.url()),
@@ -944,7 +1125,7 @@ mod tests {
             .create_async()
             .await;
 
-        let adapter = ReqwestWebToolAdapter::unconfigured();
+        let adapter = ReqwestWebToolAdapter::unconfigured().allowing_internal_addresses();
         let url = format!("{}/page", server.url());
         let result = adapter
             .fetch(WebFetchRequest {
@@ -991,5 +1172,253 @@ mod tests {
         if let Ok(ToolInvocationResult::Direct(v)) = result {
             assert_eq!(v["result_count"], 0);
         }
+    }
+
+    /// Whether `result` is web.fetch's refusal of an internal address
+    /// (zaru ITEM-1520): an invalid-arguments answer that says so, never
+    /// the failure of a connection that was attempted.
+    fn refused_as_internal(result: &Result<ToolInvocationResult, SealSessionError>) -> bool {
+        matches!(
+            result,
+            Err(SealSessionError::InvalidArguments(message))
+                if message.contains("an internal address")
+        )
+    }
+
+    /// zaru ITEM-1520: the production adapter refuses a loopback URL, in
+    /// each of its forms and by name, before any request is made. Before
+    /// the fix it connected (port 1 refuses) and answered the connection's
+    /// failure, so a listening internal service would have been read.
+    #[tokio::test]
+    async fn web_fetch_refuses_a_loopback_url_before_any_request() {
+        let adapter = ReqwestWebToolAdapter::unconfigured();
+        for url in [
+            "http://127.0.0.1:1/",
+            "http://[::1]:1/",
+            "http://[::ffff:127.0.0.1]:1/",
+            "http://localhost:1/",
+        ] {
+            let result = adapter
+                .fetch(WebFetchRequest {
+                    url: url.to_string(),
+                    to_markdown: false,
+                    follow_redirects: true,
+                    timeout_secs: 5,
+                })
+                .await;
+            assert!(refused_as_internal(&result), "{url}: {result:?}");
+        }
+    }
+
+    /// A resolver answering each named host with its addresses; a name it
+    /// does not hold does not resolve. No query leaves the test.
+    fn stub_resolver(answers: Vec<(&'static str, Vec<std::net::SocketAddr>)>) -> FetchResolver {
+        let answers: std::collections::HashMap<String, Vec<std::net::SocketAddr>> = answers
+            .into_iter()
+            .map(|(host, addrs)| (host.to_string(), addrs))
+            .collect();
+        std::sync::Arc::new(move |host: String, _port: u16| {
+            let found = answers.get(&host).cloned();
+            let answer: ResolveFuture = Box::pin(async move {
+                found.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, format!("{host}: no stub"))
+                })
+            });
+            answer
+        })
+    }
+
+    /// The real guard, except that 127.0.0.1 (the mock server) stands in
+    /// for a public address.
+    fn only_the_mock_server_is_public(ip: std::net::IpAddr) -> bool {
+        ip != std::net::IpAddr::from([127, 0, 0, 1])
+            && crate::application::output_handler_service::webhook_ip_is_forbidden(ip)
+    }
+
+    fn fetch_of(url: String) -> WebFetchRequest {
+        WebFetchRequest {
+            url,
+            to_markdown: false,
+            follow_redirects: true,
+            timeout_secs: 5,
+        }
+    }
+
+    fn mock_address(server: &mockito::Server) -> std::net::SocketAddr {
+        server
+            .host_with_port()
+            .parse()
+            .expect("the mock server listens on an IP address")
+    }
+
+    /// zaru ITEM-1520: a host whose name resolves to a private, link-local
+    /// (the cloud metadata address), loopback, unique-local, IPv4-mapped or
+    /// CGNAT address, or to a public and a private one, is refused before
+    /// any connection is made.
+    #[tokio::test]
+    async fn web_fetch_refuses_a_host_that_resolves_inward() {
+        let addr = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        let inward: Vec<(&'static str, Vec<std::net::SocketAddr>)> = vec![
+            ("private.test", vec![addr("10.1.2.3:80")]),
+            ("metadata.test", vec![addr("169.254.169.254:80")]),
+            ("loopback.test", vec![addr("[::1]:80")]),
+            ("ula.test", vec![addr("[fd00::1]:80")]),
+            ("mapped.test", vec![addr("[::ffff:192.168.0.1]:80")]),
+            ("cgnat.test", vec![addr("100.64.0.1:80")]),
+            (
+                "mixed.test",
+                vec![addr("93.184.216.34:80"), addr("10.0.0.1:80")],
+            ),
+        ];
+        let adapter = ReqwestWebToolAdapter::unconfigured().with_network(
+            stub_resolver(inward.clone()),
+            crate::application::output_handler_service::webhook_ip_is_forbidden,
+        );
+        for (host, addrs) in inward {
+            let result = adapter.fetch(fetch_of(format!("http://{host}/"))).await;
+            assert!(
+                refused_as_internal(&result),
+                "{host} -> {addrs:?}: {result:?}"
+            );
+        }
+    }
+
+    /// zaru ITEM-1520: a public URL that redirects to an internal address,
+    /// by name or as a literal, is refused at that hop; the internal path is
+    /// never requested.
+    #[tokio::test]
+    async fn web_fetch_refuses_a_redirect_to_an_internal_address() {
+        let mut server = mockito::Server::new_async().await;
+        let public = mock_address(&server);
+        let port = public.port();
+        let to_name = server
+            .mock("GET", "/to-name")
+            .with_status(302)
+            .with_header("location", &format!("http://inside.test:{port}/secret"))
+            .create_async()
+            .await;
+        let to_literal = server
+            .mock("GET", "/to-literal")
+            .with_status(301)
+            .with_header("location", &format!("http://10.0.0.1:{port}/secret"))
+            .create_async()
+            .await;
+        let secret = server
+            .mock("GET", "/secret")
+            .with_status(200)
+            .with_body("internal")
+            .expect(0)
+            .create_async()
+            .await;
+        let adapter = ReqwestWebToolAdapter::unconfigured().with_network(
+            stub_resolver(vec![
+                ("public.test", vec![public]),
+                (
+                    "inside.test",
+                    vec![std::net::SocketAddr::from(([10, 0, 0, 7], port))],
+                ),
+            ]),
+            only_the_mock_server_is_public,
+        );
+        for path in ["/to-name", "/to-literal"] {
+            let result = adapter
+                .fetch(fetch_of(format!("http://public.test:{port}{path}")))
+                .await;
+            assert!(refused_as_internal(&result), "{path}: {result:?}");
+        }
+        to_name.assert_async().await;
+        to_literal.assert_async().await;
+        secret.assert_async().await;
+    }
+
+    /// zaru ITEM-1520: every redirect hop is admitted by the call's security
+    /// context, as the first URL is: a hop within its `domain_allowlist` is
+    /// followed, a hop off it is refused and never requested.
+    #[tokio::test]
+    async fn web_fetch_admits_every_redirect_hop_by_the_calls_context() {
+        use crate::domain::security_context::{
+            Capability, SecurityContext, SecurityContextMetadata,
+        };
+        let mut server = mockito::Server::new_async().await;
+        let address = mock_address(&server);
+        let port = address.port();
+        let _within = server
+            .mock("GET", "/within")
+            .with_status(302)
+            .with_header("location", &format!("http://public.test:{port}/landing"))
+            .create_async()
+            .await;
+        let _landing = server
+            .mock("GET", "/landing")
+            .with_status(200)
+            .with_body("landed")
+            .create_async()
+            .await;
+        let _off = server
+            .mock("GET", "/off")
+            .with_status(302)
+            .with_header("location", &format!("http://elsewhere.test:{port}/away"))
+            .create_async()
+            .await;
+        let away = server
+            .mock("GET", "/away")
+            .with_status(200)
+            .expect(0)
+            .create_async()
+            .await;
+        let context = SecurityContext {
+            name: "zaru-free".to_string(),
+            description: "web.fetch of public.test only".to_string(),
+            capabilities: vec![Capability {
+                tool_pattern: "web.fetch".to_string(),
+                path_allowlist: None,
+                command_allowlist: None,
+                subcommand_allowlist: None,
+                domain_allowlist: Some(vec!["public.test".to_string()]),
+                max_response_size: None,
+                rate_limit: None,
+                max_concurrent: None,
+            }],
+            deny_list: vec![],
+            metadata: SecurityContextMetadata {
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                version: 1,
+            },
+        };
+        let adapter = ReqwestWebToolAdapter::unconfigured().with_network(
+            stub_resolver(vec![
+                ("public.test", vec![address]),
+                ("elsewhere.test", vec![address]),
+            ]),
+            only_the_mock_server_is_public,
+        );
+
+        let followed = adapter
+            .fetch_under(
+                fetch_of(format!("http://public.test:{port}/within")),
+                Some(&context),
+            )
+            .await;
+        let Ok(ToolInvocationResult::Direct(value)) = &followed else {
+            panic!("a redirect within the allowlist is followed: {followed:?}");
+        };
+        assert_eq!(value["content"], "landed");
+
+        let refused = adapter
+            .fetch_under(
+                fetch_of(format!("http://public.test:{port}/off")),
+                Some(&context),
+            )
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(SealSessionError::InvalidArguments(message))
+                    if message.contains("elsewhere.test") && message.contains("security context")
+            ),
+            "{refused:?}"
+        );
+        away.assert_async().await;
     }
 }
