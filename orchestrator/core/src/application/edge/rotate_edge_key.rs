@@ -168,20 +168,22 @@ impl RotateEdgeKeyService {
         // is signed by the cluster's Transit key for this edge, in its
         // tenant, expired or not (a refresh may renew an expired token).
         if old_token_id.is_some() {
-            let verifier = NodeTokenVerifier::new(
-                self.secret_store.clone(),
-                self.signing_key_path.clone(),
-            );
+            let verifier =
+                NodeTokenVerifier::new(self.secret_store.clone(), self.signing_key_path.clone());
             let presented = verifier
                 .verify_signature(&envelope.node_security_token)
                 .await
                 .map_err(|e| anyhow!("the presented node security token: {e}"))?;
             if presented.node_id != node_id {
-                return Err(anyhow!("the presented node security token is another edge's"));
+                return Err(anyhow!(
+                    "the presented node security token is another edge's"
+                ));
             }
             let tenant = presented.tenant_id.as_deref();
             if tenant.is_some_and(|tid| tid != edge.tenant_id.as_str()) {
-                return Err(anyhow!("the presented node security token is another tenant's"));
+                return Err(anyhow!(
+                    "the presented node security token is another tenant's"
+                ));
             }
         }
 
