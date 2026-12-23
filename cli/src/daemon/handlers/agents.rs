@@ -663,7 +663,9 @@ pub(crate) async fn list_agents_handler(
 /// caller folds the refusal into the 404 of a missing agent.
 fn agent_admin_authorized(scope: &AgentScope, identity: Option<&UserIdentity>) -> bool {
     match scope {
-        AgentScope::Global => super::is_operator(identity),
+        // An `aegis:operator` or `aegis:admin`, never `aegis:readonly`
+        // (AEGIS DEC-97 c4; ITEM-227).
+        AgentScope::Global => super::writes_global_definitions(identity),
         AgentScope::Tenant => true,
     }
 }
@@ -1152,7 +1154,7 @@ mod tests {
 
     use super::*;
     use crate::daemon::handlers::global_scope_identities::{
-        assert_refused, consumer, non_operators, operator,
+        assert_refused, consumer, non_operators, operator, readonly_operator,
     };
 
     /// A manifest for the `?version=` tests: `name` at `version`.
@@ -1477,6 +1479,24 @@ mod tests {
         for who in non_operators() {
             assert!(agent_admin_authorized(&AgentScope::Tenant, who.as_ref()));
         }
+    }
+
+    /// AEGIS DEC-97 c4 (Jeshua, Q-4; ITEM-227): an `aegis:readonly` operator
+    /// neither deploys an agent with `scope=global` (403) nor updates or
+    /// deletes a global one; it still deploys in its own tenant.
+    #[test]
+    fn a_readonly_operator_deploys_updates_or_deletes_no_global_agent() {
+        assert_refused(
+            deploy_scope(Some("global"), Some(&readonly_operator())).expect_err("refused"),
+        );
+        assert!(!agent_admin_authorized(
+            &AgentScope::Global,
+            Some(&readonly_operator())
+        ));
+        assert_eq!(
+            deploy_scope(None, Some(&readonly_operator())).expect("own tenant"),
+            AgentScope::Tenant
+        );
     }
 
     #[test]

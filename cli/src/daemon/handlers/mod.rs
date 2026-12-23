@@ -205,10 +205,27 @@ pub(crate) fn is_operator(identity: Option<&UserIdentity>) -> bool {
     )
 }
 
+/// Whether the authenticated identity writes a global workflow or agent:
+/// registering or deploying one with a global scope, updating or deleting
+/// one, or changing a definition's scope to or from global (AEGIS
+/// security-audits/020). Only an operator whose role
+/// [`AegisRole::changes_scope`] (`aegis:operator` or `aegis:admin`), never
+/// `aegis:readonly`, whatever API scopes its key holds (AEGIS DEC-97 c4,
+/// DEC-76 CLAUSE-706; Jeshua, aegis-architecture Q-4; ITEM-190, ITEM-227).
+///
+/// [`AegisRole::changes_scope`]: aegis_orchestrator_core::domain::iam::AegisRole::changes_scope
+pub(crate) fn writes_global_definitions(identity: Option<&UserIdentity>) -> bool {
+    matches!(
+        identity.map(|i| &i.identity_kind),
+        Some(IdentityKind::Operator { aegis_role }) if aegis_role.changes_scope()
+    )
+}
+
 /// Refuse a request that writes a global workflow or agent unless its
-/// identity is an operator (AEGIS security-audits/020): 403 with
-/// [`GLOBAL_SCOPE_OPERATOR_ONLY`]. A tenant user, a consumer user, a service
-/// account and a request with no identity are each refused.
+/// identity [`writes_global_definitions`] (AEGIS security-audits/020,
+/// DEC-97 c4): 403 with [`GLOBAL_SCOPE_OPERATOR_ONLY`]. A tenant user, a
+/// consumer user, a service account, an `aegis:readonly` operator and a
+/// request with no identity are each refused.
 ///
 /// [`GLOBAL_SCOPE_OPERATOR_ONLY`]: aegis_orchestrator_core::domain::global_scope::GLOBAL_SCOPE_OPERATOR_ONLY
 pub(crate) fn refuse_global_write(
@@ -217,7 +234,7 @@ pub(crate) fn refuse_global_write(
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     aegis_orchestrator_core::domain::global_scope::refuse_global_write_unless_operator(
         writes_global,
-        is_operator(identity),
+        writes_global_definitions(identity),
     )
     .map_err(|sentence| {
         (
@@ -238,10 +255,7 @@ pub(crate) fn scope_change_requester(
     aegis_orchestrator_core::application::scope_requester::ScopeChangeRequester {
         user_id: identity.map(|i| i.sub.clone()).unwrap_or_default(),
         tenant_id,
-        operator: matches!(
-            identity.map(|i| &i.identity_kind),
-            Some(IdentityKind::Operator { aegis_role }) if aegis_role.changes_scope()
-        ),
+        operator: writes_global_definitions(identity),
     }
 }
 
@@ -540,6 +554,13 @@ pub(crate) mod global_scope_identities {
         })
     }
 
+    /// An operator whose role is `aegis:readonly` (AEGIS DEC-97 c4).
+    pub(crate) fn readonly_operator() -> UserIdentity {
+        identity(IdentityKind::Operator {
+            aegis_role: AegisRole::Readonly,
+        })
+    }
+
     pub(crate) fn service_account() -> UserIdentity {
         identity(IdentityKind::ServiceAccount {
             client_id: "zaru-backend".to_string(),
@@ -585,6 +606,28 @@ pub(crate) mod global_scope_identities {
         }
         refuse_global_write(true, Some(&operator())).expect("an operator writes global");
         refuse_global_write(false, Some(&consumer())).expect("anyone writes their own tenant");
+    }
+
+    /// AEGIS DEC-97 c4 and DEC-76 CLAUSE-706 (Jeshua, aegis-architecture
+    /// Q-4; ITEM-227): a global write is an `aegis:operator`'s or an
+    /// `aegis:admin`'s. An `aegis:readonly` operator holding
+    /// `workflow:deploy` is refused with 403 and the sentence, and still
+    /// writes its own tenant.
+    #[test]
+    fn a_readonly_operator_writes_no_global_definition() {
+        assert_refused(
+            refuse_global_write(true, Some(&readonly_operator())).expect_err("refused"),
+        );
+        for role in [AegisRole::Admin, AegisRole::Operator] {
+            let who = identity(IdentityKind::Operator {
+                aegis_role: role.clone(),
+            });
+            assert!(
+                refuse_global_write(true, Some(&who)).is_ok(),
+                "an {role:?} operator writes global"
+            );
+        }
+        assert!(refuse_global_write(false, Some(&readonly_operator())).is_ok());
     }
 
     #[test]

@@ -1075,7 +1075,7 @@ mod tests {
 mod global_scope_tests {
     use super::*;
     use crate::daemon::handlers::global_scope_identities::{
-        assert_refused, non_operators, operator,
+        assert_refused, non_operators, operator, readonly_operator,
     };
     use aegis_orchestrator_core::domain::global_scope::GlobalScopeAction;
     use aegis_orchestrator_core::domain::workflow::WorkflowScope;
@@ -1087,6 +1087,20 @@ mod global_scope_tests {
                 register_target(Some("global"), who.as_ref(), None).expect_err("refused"),
             );
         }
+    }
+
+    /// AEGIS DEC-97 c4 (Jeshua, Q-4; ITEM-227): `POST /v1/workflows?scope=global`
+    /// by an `aegis:readonly` operator holding `workflow:deploy` is refused,
+    /// 403; it still registers in its own tenant.
+    #[test]
+    fn a_readonly_operator_registers_no_global_workflow() {
+        assert_refused(
+            register_target(Some("global"), Some(&readonly_operator()), None)
+                .expect_err("refused"),
+        );
+        let (_, scope) =
+            register_target(None, Some(&readonly_operator()), None).expect("own tenant");
+        assert_eq!(scope, WorkflowScope::Tenant);
     }
 
     #[test]
