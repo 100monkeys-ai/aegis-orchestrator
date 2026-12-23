@@ -249,7 +249,7 @@ async fn a_runs_tool_call_writes_one_tool_value_used_row_naming_the_execution() 
         "a row carries the value"
     );
 
-    let reads = reads_of(&mut events, &binding.secret_path.path);
+    let reads = reads_of(&mut events, binding.secret_path.path());
     assert_eq!(reads.len(), 1, "{reads:#?}");
     assert_eq!(reads[0].execution_id, Some(ExecutionId(EXECUTION)));
     assert_eq!(reads[0].agent_id, Some(agent));
@@ -271,7 +271,7 @@ async fn a_runs_oauth_token_use_is_read_for_the_run_and_recorded() {
     h.secrets
         .write_secret(
             &binding.secret_path.effective_mount(),
-            &binding.secret_path.path,
+            binding.secret_path.path(),
             token,
             &AccessContext::system("test"),
         )
@@ -306,7 +306,7 @@ async fn a_runs_oauth_token_use_is_read_for_the_run_and_recorded() {
     );
     assert!(!format!("{rows:?}").contains("oauth-access-fixture-2Hq"));
 
-    let reads = reads_of(&mut events, &binding.secret_path.path);
+    let reads = reads_of(&mut events, binding.secret_path.path());
     assert_eq!(reads.len(), 1, "{reads:#?}");
     assert_eq!(reads[0].execution_id, Some(ExecutionId(EXECUTION)));
     assert_eq!(reads[0].orchestrator_id, OWNER);
@@ -336,7 +336,7 @@ async fn no_row_outside_a_run_or_for_a_binding_the_run_does_not_reach() {
         .unwrap()
         .expect("the value, outside a run");
     assert_eq!(outside.expose(), VALUE);
-    let reads = reads_of(&mut events, &binding.secret_path.path);
+    let reads = reads_of(&mut events, binding.secret_path.path());
     assert_eq!(reads.len(), 1, "{reads:#?}");
     assert_eq!(reads[0].execution_id, None);
     assert_eq!(reads[0].orchestrator_id, "aegis-credential-service");

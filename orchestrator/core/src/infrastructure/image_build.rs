@@ -482,7 +482,7 @@ impl PublishBindings for RegisteredPublishBindings {
             .secrets
             .read_secret(
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 &AccessContext::system("aegis-image-publish"),
             )
             .await
@@ -778,7 +778,7 @@ spec:
             secrets
                 .write_secret(
                     &at.effective_mount(),
-                    &at.path,
+                    at.path(),
                     fields,
                     &AccessContext::system("test"),
                 )

@@ -1368,7 +1368,7 @@ impl Vault {
         self.secrets
             .write_secret(
                 &path.effective_mount(),
-                &path.path,
+                path.path(),
                 fields
                     .iter()
                     .map(|(k, v)| (k.to_string(), SensitiveString::new(*v)))
@@ -1414,7 +1414,7 @@ impl Vault {
         self.secrets
             .read_secret(
                 &b.secret_path.effective_mount(),
-                &b.secret_path.path,
+                b.secret_path.path(),
                 &AccessContext::system("wire-test"),
             )
             .await

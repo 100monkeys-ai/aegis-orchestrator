@@ -1402,7 +1402,7 @@ async fn credential(
     let mut secret = HashMap::new();
     secret.insert("value".to_string(), SensitiveString::new(DECOY_VALUE));
     store
-        .write(&secret_path.effective_mount(), &secret_path.path, secret)
+        .write(&secret_path.effective_mount(), secret_path.path(), secret)
         .await
         .expect("store the secret");
     credentials

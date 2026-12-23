@@ -142,7 +142,7 @@ impl MachineReadService {
         };
         let (value, version) = match self
             .vault
-            .read_versioned(&at.effective_mount(), &at.path)
+            .read_versioned(&at.effective_mount(), at.path())
             .await
         {
             Ok(mut secret) => match secret.values.remove(&request.field) {

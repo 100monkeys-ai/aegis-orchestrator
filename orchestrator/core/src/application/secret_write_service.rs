@@ -136,9 +136,8 @@ pub fn staging_root(tenant: &TenantId) -> SecretPath {
 
 /// Where the value held under `id` is staged in `tenant`'s vault.
 pub fn staging_path(tenant: &TenantId, id: Uuid) -> SecretPath {
-    let mut at = staging_root(tenant);
-    at.path.push_str(&id.to_string());
-    at
+    let root = staging_root(tenant);
+    SecretPath::for_tenant(tenant.clone(), "kv", format!("{}{id}", root.path()))
 }
 
 const STAGED_VALUE: &str = "value";
@@ -186,7 +185,7 @@ impl SecretWriteService {
             ),
         ]);
         self.vault()
-            .write(&at.effective_mount(), &at.path, staged)
+            .write(&at.effective_mount(), at.path(), staged)
             .await
             .map_err(|_| "the value could not be held for its person's answer".to_string())?;
         Ok(id)
@@ -198,7 +197,7 @@ impl SecretWriteService {
         let at = staging_path(tenant, id);
         let mut staged = self
             .vault()
-            .read(&at.effective_mount(), &at.path)
+            .read(&at.effective_mount(), at.path())
             .await
             .ok()?;
         self.discard_hold(tenant, id).await;
@@ -211,7 +210,7 @@ impl SecretWriteService {
     /// Delete the value staged under `id` in `tenant`, if any.
     pub async fn discard_hold(&self, tenant: &TenantId, id: Uuid) {
         let at = staging_path(tenant, id);
-        match self.vault().delete(&at.effective_mount(), &at.path).await {
+        match self.vault().delete(&at.effective_mount(), at.path()).await {
             Ok(()) | Err(SecretsError::SecretNotFound { .. }) => {}
             Err(e) => tracing::warn!(
                 tenant = %tenant.as_str(),
@@ -226,12 +225,12 @@ impl SecretWriteService {
     async fn staged_ids(&self, tenant: &TenantId) -> Vec<Uuid> {
         let root = staging_root(tenant);
         self.vault()
-            .list(&root.effective_mount(), &root.path)
+            .list(&root.effective_mount(), root.path())
             .await
             .unwrap_or_default()
             .iter()
             .filter_map(|p| {
-                let name = p.strip_prefix(root.path.as_str()).unwrap_or(p);
+                let name = p.strip_prefix(root.path()).unwrap_or(p);
                 Uuid::parse_str(name.trim_end_matches('/')).ok()
             })
             .collect()
@@ -250,7 +249,7 @@ impl SecretWriteService {
         let mut swept = 0;
         for id in self.staged_ids(tenant).await {
             let at = staging_path(tenant, id);
-            let held_at = match self.vault().read(&at.effective_mount(), &at.path).await {
+            let held_at = match self.vault().read(&at.effective_mount(), at.path()).await {
                 Ok(staged) => staged
                     .get(STAGED_AT)
                     .and_then(|t| DateTime::parse_from_rfc3339(t.expose()).ok())
@@ -287,7 +286,7 @@ impl SecretWriteService {
         self.secrets
             .write_secret(
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 fields,
                 &AccessContext::system(ACCESS),
             )
@@ -317,19 +316,19 @@ impl SecretWriteService {
                 }
                 if fields.is_empty() {
                     self.secrets
-                        .delete_secret(&at.effective_mount(), &at.path, &context)
+                        .delete_secret(&at.effective_mount(), at.path(), &context)
                         .await
                         .map_err(|_| unwritable())?;
                 } else {
                     self.secrets
-                        .write_secret(&at.effective_mount(), &at.path, fields, &context)
+                        .write_secret(&at.effective_mount(), at.path(), fields, &context)
                         .await
                         .map_err(|_| unwritable())?;
                 }
             }
             None => self
                 .secrets
-                .delete_secret(&at.effective_mount(), &at.path, &context)
+                .delete_secret(&at.effective_mount(), at.path(), &context)
                 .await
                 .map_err(|_| unwritable())?,
         }
@@ -347,7 +346,7 @@ impl SecretWriteService {
     ) -> Result<Value, String> {
         // The store's own top: the location of a one-letter path, less it.
         let top = store.location(tenant, "x")?;
-        let root = top.path.trim_end_matches('x').to_string();
+        let root = top.path().trim_end_matches('x').to_string();
         let (at, fields) = if path.is_empty() {
             (top, None)
         } else {
@@ -361,7 +360,7 @@ impl SecretWriteService {
         let prefix = if path.is_empty() {
             root.clone()
         } else {
-            format!("{}/", at.path)
+            format!("{}/", at.path())
         };
         let entries: Vec<String> = self
             .secrets
@@ -396,7 +395,7 @@ impl SecretWriteService {
             .secrets
             .read_secret(
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 &AccessContext::system(ACCESS),
             )
             .await

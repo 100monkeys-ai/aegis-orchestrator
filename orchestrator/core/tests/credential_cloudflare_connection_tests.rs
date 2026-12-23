@@ -299,7 +299,7 @@ impl Vault {
         self.secrets
             .read_secret(
                 &binding.secret_path.effective_mount(),
-                &binding.secret_path.path,
+                binding.secret_path.path(),
                 &AccessContext::system("test"),
             )
             .await

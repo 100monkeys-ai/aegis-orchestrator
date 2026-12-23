@@ -88,7 +88,7 @@ pub fn owned_tree(tenant: &crate::domain::shared_kernel::TenantId) -> Option<(St
         // own mount is its whole tree.
         SecretPath::for_tenant(tenant.clone(), "kv", "")
     };
-    Some((at.effective_mount(), at.path))
+    Some((at.effective_mount(), at.path().to_string()))
 }
 
 /// What one drain did.

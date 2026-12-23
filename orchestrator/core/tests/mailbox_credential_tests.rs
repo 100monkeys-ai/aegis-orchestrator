@@ -287,7 +287,7 @@ async fn imap_mailbox_is_created_after_both_standins_accept_and_its_password_is_
             .secrets
             .read_secret(
                 &binding.secret_path.effective_mount(),
-                &binding.secret_path.path,
+                binding.secret_path.path(),
                 &AccessContext::system("test"),
             )
             .await
@@ -298,7 +298,7 @@ async fn imap_mailbox_is_created_after_both_standins_accept_and_its_password_is_
         );
         assert!(binding
             .secret_path
-            .path
+            .path()
             .ends_with(&binding.id.0.to_string()));
 
         // ...and nowhere else: not in the binding as served, not in the
@@ -784,7 +784,7 @@ async fn access_token_for_refreshes_when_expiry_is_inside_sixty_seconds() {
         .secrets
         .read_secret(
             &b.secret_path.effective_mount(),
-            &b.secret_path.path,
+            b.secret_path.path(),
             &AccessContext::system("test"),
         )
         .await
@@ -990,7 +990,7 @@ async fn token_written(h: &Harness, binding: &CredentialBindingId) -> bool {
     h.secrets
         .read_secret(
             &b.secret_path.effective_mount(),
-            &b.secret_path.path,
+            b.secret_path.path(),
             &AccessContext::system("test"),
         )
         .await
@@ -1225,7 +1225,7 @@ async fn an_oauth_mailbox_answers_its_access_token_for_xoauth2_never_the_value_f
     let mount = b.secret_path.effective_mount();
     let mut stored =
         c.h.secrets
-            .read_secret(&mount, &b.secret_path.path, &ctx)
+            .read_secret(&mount, b.secret_path.path(), &ctx)
             .await
             .unwrap();
     stored.insert(
@@ -1233,7 +1233,7 @@ async fn an_oauth_mailbox_answers_its_access_token_for_xoauth2_never_the_value_f
         SensitiveString::new("Mk7-planted-value-field"),
     );
     c.h.secrets
-        .write_secret(&mount, &b.secret_path.path, stored, &ctx)
+        .write_secret(&mount, b.secret_path.path(), stored, &ctx)
         .await
         .unwrap();
 

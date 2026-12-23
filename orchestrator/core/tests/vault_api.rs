@@ -412,7 +412,7 @@ async fn the_owner_is_answered_only_under_v3s_conditions() {
     h.secrets
         .delete_secret(
             &b.secret_path.effective_mount(),
-            &b.secret_path.path,
+            b.secret_path.path(),
             &AccessContext::system("test"),
         )
         .await

@@ -3413,7 +3413,7 @@ mod mailbox_route_tests {
             .secrets
             .read_secret(
                 &stored.secret_path.effective_mount(),
-                &stored.secret_path.path,
+                stored.secret_path.path(),
                 &AccessContext::system("test"),
             )
             .await
@@ -3755,7 +3755,7 @@ mod mailbox_route_tests {
                 .secrets
                 .read_secret(
                     &stored.secret_path.effective_mount(),
-                    &stored.secret_path.path,
+                    stored.secret_path.path(),
                     &AccessContext::system("test"),
                 )
                 .await

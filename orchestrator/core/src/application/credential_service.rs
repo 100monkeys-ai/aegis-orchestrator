@@ -1652,7 +1652,7 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         self.secrets
             .write_secret(
                 &path.effective_mount(),
-                &path.path,
+                path.path(),
                 fields,
                 &AccessContext::system("aegis-credential-service"),
             )
@@ -1671,7 +1671,7 @@ impl ToolCredentialSource for StandardCredentialManagementService {
             .secrets
             .read_secret(
                 &path.effective_mount(),
-                &path.path,
+                path.path(),
                 &AccessContext::system("aegis-credential-service"),
             )
             .await
@@ -1705,7 +1705,7 @@ impl ToolCredentialSource for StandardCredentialManagementService {
             .secrets
             .delete_secret(
                 &path.effective_mount(),
-                &path.path,
+                path.path(),
                 &AccessContext::system("aegis-credential-service"),
             )
             .await
@@ -1755,7 +1755,7 @@ impl ToolMailboxSource for StandardCredentialManagementService {
             .secrets
             .read_secret(
                 &binding.secret_path.effective_mount(),
-                &binding.secret_path.path,
+                binding.secret_path.path(),
                 &AccessContext::system("aegis-credential-service"),
             )
             .await?;
@@ -1807,7 +1807,7 @@ impl ToolCalendarSource for StandardCredentialManagementService {
                 .secrets
                 .read_secret(
                     &binding.secret_path.effective_mount(),
-                    &binding.secret_path.path,
+                    binding.secret_path.path(),
                     &AccessContext::system("aegis-credential-service"),
                 )
                 .await?;
@@ -1992,7 +1992,7 @@ impl StandardCredentialManagementService {
         let mount = binding.secret_path.effective_mount();
         let mut stored = self
             .secrets
-            .read_secret(&mount, &binding.secret_path.path, ctx)
+            .read_secret(&mount, binding.secret_path.path(), ctx)
             .await?;
         let access_token =
             stored
@@ -2061,7 +2061,7 @@ impl StandardCredentialManagementService {
             stored.insert("scope".to_string(), SensitiveString::new(scope));
         }
         self.secrets
-            .write_secret(&mount, &binding.secret_path.path, stored, ctx)
+            .write_secret(&mount, binding.secret_path.path(), stored, ctx)
             .await?;
         tracing::info!(
             binding_id = %binding_id,
@@ -2203,7 +2203,7 @@ impl StandardCredentialManagementService {
             .secrets
             .read_secret(
                 &binding.secret_path.effective_mount(),
-                &binding.secret_path.path,
+                binding.secret_path.path(),
                 &reader.access_context(),
             )
             .await?;
@@ -3036,7 +3036,7 @@ impl StandardCredentialManagementService {
             .secrets
             .read_secret(
                 &binding.secret_path.effective_mount(),
-                &binding.secret_path.path,
+                binding.secret_path.path(),
                 &AccessContext::system("aegis-credential-service"),
             )
             .await
@@ -3678,7 +3678,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         self.secrets
             .write_secret(
                 &secret_path.effective_mount(),
-                &secret_path.path,
+                secret_path.path(),
                 secret_data,
                 &AccessContext::system("aegis-credential-service"),
             )
@@ -3795,7 +3795,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         self.secrets
             .write_secret(
                 &secret_path.effective_mount(),
-                &secret_path.path,
+                secret_path.path(),
                 secret_data,
                 &AccessContext::system("aegis-credential-service"),
             )
@@ -4042,7 +4042,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         self.secrets
             .write_secret(
                 &secret_path.effective_mount(),
-                &secret_path.path,
+                secret_path.path(),
                 secret_data,
                 &AccessContext::system("aegis-credential-service"),
             )
@@ -4163,7 +4163,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         self.secrets
             .write_secret(
                 &secret_path.effective_mount(),
-                &secret_path.path,
+                secret_path.path(),
                 secret_data,
                 &AccessContext::system("aegis-credential-service"),
             )
@@ -4612,7 +4612,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         self.secrets
             .write_secret(
                 &secret_path.effective_mount(),
-                &secret_path.path,
+                secret_path.path(),
                 secret_data,
                 &AccessContext::system("aegis-credential-service"),
             )
@@ -4675,7 +4675,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
             self.secrets
                 .write_secret(
                     &binding.secret_path.effective_mount(),
-                    &binding.secret_path.path,
+                    binding.secret_path.path(),
                     secret_data,
                     &AccessContext::system("aegis-credential-service"),
                 )
@@ -4708,7 +4708,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         self.secrets
             .write_secret(
                 &binding.secret_path.effective_mount(),
-                &binding.secret_path.path,
+                binding.secret_path.path(),
                 secret_data,
                 &AccessContext::system("aegis-credential-service"),
             )
@@ -4830,7 +4830,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .secrets
             .delete_secret(
                 &binding.secret_path.effective_mount(),
-                &binding.secret_path.path,
+                binding.secret_path.path(),
                 &AccessContext::system("aegis-credential-service"),
             )
             .await;
@@ -4923,7 +4923,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .secrets
             .read_secret(
                 &binding.secret_path.effective_mount(),
-                &binding.secret_path.path,
+                binding.secret_path.path(),
                 &AccessContext::system(owner_user_id),
             )
             .await?;
@@ -4975,7 +4975,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 .secrets
                 .read_secret(
                     &binding.secret_path.effective_mount(),
-                    &binding.secret_path.path,
+                    binding.secret_path.path(),
                     &AccessContext::system("aegis-credential-service"),
                 )
                 .await?;
@@ -5283,13 +5283,13 @@ mod execution_token_tests {
         let keys: Vec<String> = kv.0.lock().unwrap().keys().cloned().collect();
         let path = execution_token_path(&tenant, "the-person", run);
         assert_eq!(
-            path.path,
+            path.path(),
             format!("users/{}/the-person/executions/{run}", tenant.as_str()),
             "the child's secret is not kept keyed by the execution id"
         );
         assert_eq!(
             keys,
-            vec![format!("{}/{}", path.effective_mount(), path.path)],
+            vec![format!("{}/{}", path.effective_mount(), path.path())],
             "the child's secret is not kept at its path"
         );
         let kept = service

@@ -449,7 +449,7 @@ pub(crate) async fn db_query_handler(
         &team,
         &identity.sub,
         &at.effective_mount(),
-        &at.path,
+        at.path(),
         &reference.field,
         &body.sql,
     )
@@ -476,7 +476,7 @@ async fn audit(state: &DbQueryState, actor: &str, workspace: Option<&TenantId>, 
     let (mount, path) = match workspace {
         Some(workspace) => {
             let at = reference.location(workspace);
-            (at.effective_mount(), at.path)
+            (at.effective_mount(), at.path().to_string())
         }
         None => (String::new(), reference.path.clone()),
     };

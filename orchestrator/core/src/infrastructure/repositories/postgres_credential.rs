@@ -404,7 +404,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         .bind(credential_type_to_str(&binding.credential_type))
         .bind(provider_to_str(&binding.provider))
         .bind(&binding.metadata.label)
-        .bind(&binding.secret_path.path)
+        .bind(binding.secret_path.path())
         .bind(scope_str)
         .bind(scope_team_id)
         .bind(status_to_str(&binding.status))
@@ -629,7 +629,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
             super::postgres_vault_delete_queue::enqueue(
                 &mut tx,
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 false,
             )
             .await

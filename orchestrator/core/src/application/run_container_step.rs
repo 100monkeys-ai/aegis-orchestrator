@@ -858,7 +858,7 @@ impl RunContainerStepUseCase {
             let read = store
                 .read_secret_field(
                     &at.effective_mount(),
-                    &at.path,
+                    at.path(),
                     &r.field,
                     &crate::domain::secrets::AccessContext::system("aegis-step-secrets"),
                 )
@@ -1848,7 +1848,7 @@ mod tests {
         store
             .write_secret(
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 HashMap::from([(
                     "api_token".to_string(),
                     SensitiveString::new("cf-T0K3N-value"),
@@ -2038,7 +2038,7 @@ spec:
         store
             .write_secret(
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 HashMap::from([(
                     "read_token".to_string(),
                     SensitiveString::new("carbon-R34D-value"),
@@ -2142,7 +2142,7 @@ spec:
         store
             .write_secret(
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 HashMap::from([(
                     "url".to_string(),
                     SensitiveString::new("postgres://reader:R34D3R@db.internal/platform"),

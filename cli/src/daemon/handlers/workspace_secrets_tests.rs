@@ -55,7 +55,7 @@ async fn serve() -> Served {
     secrets
         .write_secret(
             &at.effective_mount(),
-            &at.path,
+            at.path(),
             HashMap::from([("url".to_string(), SensitiveString::new(STORED))]),
             &AccessContext::system("test"),
         )
@@ -125,7 +125,7 @@ async fn stored(served: &Served) -> String {
         .secrets
         .read_secret_field(
             &at.effective_mount(),
-            &at.path,
+            at.path(),
             "url",
             &AccessContext::system("test"),
         )

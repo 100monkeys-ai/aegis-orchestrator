@@ -398,7 +398,7 @@ async fn serve(url: Option<&str>) -> Served {
         secrets
             .write_secret(
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 HashMap::from([("url".to_string(), SensitiveString::new(url))]),
                 &aegis_orchestrator_core::domain::secrets::AccessContext::system("test"),
             )

@@ -2327,7 +2327,7 @@ async fn audit_host_state_secret_write(
             actor,
             VaultAction::SecretWritten,
             &at.effective_mount(),
-            &at.path,
+            at.path(),
             &BindingAuditState {
                 caller: VaultCaller::Session,
                 tenant_id: Some(tenant.as_str().to_string()),

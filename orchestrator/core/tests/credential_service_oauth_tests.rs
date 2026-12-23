@@ -275,14 +275,14 @@ async fn oauth_exchange_happy_path_stores_real_access_token() {
         .unwrap()
         .expect("binding present");
     assert_eq!(binding.status, CredentialStatus::Active);
-    assert_ne!(binding.secret_path.path, "PENDING_OAUTH");
+    assert_ne!(binding.secret_path.path(), "PENDING_OAUTH");
 
     // Stored secret contains the real access token — NOT the placeholder.
     let stored = harness
         .secrets
         .read_secret(
             &binding.secret_path.effective_mount(),
-            &binding.secret_path.path,
+            binding.secret_path.path(),
             &AccessContext::system("test"),
         )
         .await
@@ -355,12 +355,12 @@ async fn oauth_exchange_error_returns_typed_error_and_writes_no_secret() {
         .await
         .unwrap()
         .expect("binding present");
-    assert_eq!(binding.secret_path.path, "PENDING_OAUTH");
+    assert_eq!(binding.secret_path.path(), "PENDING_OAUTH");
     let read = harness
         .secrets
         .read_secret(
             &binding.secret_path.effective_mount(),
-            &binding.secret_path.path,
+            binding.secret_path.path(),
             &AccessContext::system("test"),
         )
         .await;
@@ -409,7 +409,7 @@ async fn regression_pending_real_token_placeholder_is_never_stored() {
         .secrets
         .read_secret(
             &binding.secret_path.effective_mount(),
-            &binding.secret_path.path,
+            binding.secret_path.path(),
             &AccessContext::system("test"),
         )
         .await
@@ -454,7 +454,7 @@ async fn oauth_exchange_rejects_insecure_non_localhost_token_url() {
         .await
         .unwrap()
         .expect("binding present");
-    assert_eq!(binding.secret_path.path, "PENDING_OAUTH");
+    assert_eq!(binding.secret_path.path(), "PENDING_OAUTH");
 }
 
 // ---------------------------------------------------------------------------
@@ -754,12 +754,12 @@ async fn a_callback_by_another_person_is_refused_and_stores_nothing_in_the_owner
         .expect("the owner's binding is kept");
     assert_eq!(binding.owner_user_id, OWNER);
     assert_eq!(binding.status, CredentialStatus::PendingOAuth);
-    assert_eq!(binding.secret_path.path, "PENDING_OAUTH");
+    assert_eq!(binding.secret_path.path(), "PENDING_OAUTH");
     assert!(harness
         .secrets
         .read_secret(
             &binding.secret_path.effective_mount(),
-            &binding.secret_path.path,
+            binding.secret_path.path(),
             &AccessContext::system("test"),
         )
         .await
@@ -814,7 +814,7 @@ async fn a_callback_by_the_owner_from_another_tenant_is_refused() {
         .unwrap()
         .expect("binding present");
     assert_eq!(binding.status, CredentialStatus::PendingOAuth);
-    assert_eq!(binding.secret_path.path, "PENDING_OAUTH");
+    assert_eq!(binding.secret_path.path(), "PENDING_OAUTH");
 }
 
 /// The owner's own callback, from the tenant the flow was started in,

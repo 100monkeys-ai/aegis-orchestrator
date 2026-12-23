@@ -2302,7 +2302,7 @@ impl Harness {
         use crate::domain::secrets::SecretStore;
         let at = crate::application::host_state_service::host_state_secret_path(&self.tenant, path);
         self.secret_store
-            .read(&at.effective_mount(), &at.path)
+            .read(&at.effective_mount(), at.path())
             .await
             .ok()
             .map(|fields| {
@@ -2568,7 +2568,7 @@ impl Harness {
         use crate::domain::secrets::SecretStore;
         let root = crate::application::secret_write_service::staging_root(&self.tenant);
         self.secret_store
-            .list(&root.effective_mount(), &root.path)
+            .list(&root.effective_mount(), root.path())
             .await
             .unwrap_or_default()
     }

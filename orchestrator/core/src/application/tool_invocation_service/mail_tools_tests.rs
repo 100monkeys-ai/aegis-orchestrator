@@ -255,7 +255,7 @@ impl Vault {
         self.secrets
             .write_secret(
                 &path.effective_mount(),
-                &path.path,
+                path.path(),
                 [(
                     "password".to_string(),
                     SensitiveString::new("Mk5-mail-password"),

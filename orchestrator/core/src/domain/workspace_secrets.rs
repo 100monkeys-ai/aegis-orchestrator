@@ -163,7 +163,7 @@ mod tests {
         let at = refs[0].1.location(&team);
         assert_eq!(at.effective_mount(), "tenant-zaru-consumer/kv");
         assert_eq!(
-            at.path,
+            at.path(),
             "teams/t-465fa94f-36a6-464b-b82d-88f2bc07b03e/secrets/cloudflare/zaru"
         );
     }

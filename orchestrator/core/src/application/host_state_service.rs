@@ -1253,7 +1253,7 @@ impl HostStateService {
         store
             .write_secret(
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 fields
                     .into_iter()
                     .map(|(k, v)| (k, crate::domain::secrets::SensitiveString::new(v)))
@@ -1277,7 +1277,7 @@ impl HostStateService {
         match store
             .read_secret(
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 &AccessContext::system("aegis-host-state-service"),
             )
             .await
@@ -1345,7 +1345,7 @@ impl HostStateService {
         let fields = store
             .read_secret(
                 &path.effective_mount(),
-                &path.path,
+                path.path(),
                 &AccessContext::system("aegis-host-state-service"),
             )
             .await

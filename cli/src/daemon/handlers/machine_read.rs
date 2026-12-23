@@ -266,7 +266,7 @@ mod tests {
         let mut fields = HashMap::new();
         fields.insert("token".to_string(), SensitiveString::new(VALUE));
         vault
-            .write(&at.effective_mount(), &at.path, fields)
+            .write(&at.effective_mount(), at.path(), fields)
             .await
             .unwrap();
         let service = MachineReadService::new(

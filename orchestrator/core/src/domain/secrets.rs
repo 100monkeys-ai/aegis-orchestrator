@@ -540,17 +540,49 @@ pub fn secret_reference(raw: &str) -> Option<&str> {
 ///
 /// Use [`SecretPath::effective_mount`] to obtain the correctly-routed engine mount
 /// string when calling the secret store.
+///
+/// ## Built only by its constructors
+///
+/// The fields are private. A value is made by [`SecretPath::new`],
+/// [`SecretPath::for_tenant`] or serde, which builds it as those do, and is
+/// read through its accessors, so no code can move a person's or a team's
+/// path outside its own prefix after construction (zaru ITEM-1484; Jeshua's
+/// answer to Q-46).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "SecretPathRecord")]
 pub struct SecretPath {
     /// Backend namespace (e.g. `"aegis-system"`, `"tenant-acme"`).
-    pub namespace: String,
+    namespace: String,
     /// Engine mount point (e.g. `"kv"`, `"transit"`).
-    pub mount_point: String,
+    mount_point: String,
     /// Path within the mount (e.g. `"mcp-tools/gmail"`).
-    pub path: String,
+    path: String,
     /// Optional tenant owning this secret. When set to a non-system tenant,
     /// read/write operations are routed to the tenant's OpenBao namespace.
-    pub tenant_id: Option<TenantId>,
+    tenant_id: Option<TenantId>,
+}
+
+/// A [`SecretPath`] as serde reads it (a stored binding, a queued event),
+/// before its constructors build it.
+#[derive(Deserialize)]
+struct SecretPathRecord {
+    namespace: String,
+    mount_point: String,
+    path: String,
+    tenant_id: Option<TenantId>,
+}
+
+impl From<SecretPathRecord> for SecretPath {
+    /// A tenant's record is built by [`SecretPath::for_tenant`], so its path
+    /// is put back under the tenant's own prefix and its namespace is the
+    /// tenant's; a record with no tenant is a system path, as
+    /// [`SecretPath::new`] makes it. A well-formed record reads back unchanged.
+    fn from(record: SecretPathRecord) -> Self {
+        match record.tenant_id {
+            Some(tenant) => SecretPath::for_tenant(tenant, record.mount_point, record.path),
+            None => SecretPath::new(record.namespace, record.mount_point, record.path),
+        }
+    }
 }
 
 impl SecretPath {
@@ -633,6 +665,28 @@ impl SecretPath {
     /// Returns the fully-qualified canonical path: `namespace/mount_point/path`.
     pub fn full_path(&self) -> String {
         format!("{}/{}/{}", self.namespace, self.mount_point, self.path)
+    }
+
+    /// The backend namespace (e.g. `"aegis-system"`, `"tenant-acme"`).
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// The engine mount point (e.g. `"kv"`, `"transit"`); see
+    /// [`SecretPath::effective_mount`] for the mount to call the store with.
+    pub fn mount_point(&self) -> &str {
+        &self.mount_point
+    }
+
+    /// The path within the mount; for a person or a team it is under the
+    /// tenant's own `users/<tenant>/` or `teams/<tenant>/` prefix.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The tenant owning this secret, if any.
+    pub fn tenant_id(&self) -> Option<&TenantId> {
+        self.tenant_id.as_ref()
     }
 }
 
@@ -1449,6 +1503,69 @@ mod tests {
                     "{rel} kept a dot segment: {}",
                     p.path
                 );
+            }
+        }
+
+        /// No public way to obtain a `SecretPath` yields a person's or a
+        /// team's path outside its own prefix: a value read back through
+        /// serde (a stored binding, a queued event) is built as `for_tenant`
+        /// builds it, so a record naming another person's or team's path, or
+        /// climbing out with `..`, stays inside the tenant's own prefix
+        /// (zaru ITEM-1484 follow-up: the fields are private, the
+        /// constructors are the only way in).
+        #[test]
+        fn a_deserialized_path_cannot_leave_its_tenants_prefix() {
+            let alice = "u-d7f8170035d349b6b237c391ccc19035";
+            let bob = "u-0b6c2f4e9a1d4c7e8f3a2b1c0d9e8f7a";
+            let team = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+            for (tenant, own, path) in [
+                (
+                    alice,
+                    format!("users/{alice}/"),
+                    format!("users/{bob}/credentials/c"),
+                ),
+                (
+                    alice,
+                    format!("users/{alice}/"),
+                    format!("users/{alice}/../{bob}/c"),
+                ),
+                (
+                    team,
+                    format!("teams/{team}/"),
+                    "teams/t-other/x".to_string(),
+                ),
+            ] {
+                let record = serde_json::json!({
+                    "namespace": "tenant-zaru-consumer",
+                    "mount_point": "kv",
+                    "path": path,
+                    "tenant_id": tenant,
+                });
+                let p: SecretPath = serde_json::from_value(record).unwrap();
+                let full = p.full_path();
+                let inner = full
+                    .strip_prefix("tenant-zaru-consumer/kv/")
+                    .unwrap_or_else(|| panic!("{path} left the realm mount: {full}"));
+                assert!(inner.starts_with(&own), "{path} -> {full}");
+                assert!(
+                    !inner.split('/').any(|s| s == ".." || s == "."),
+                    "{path} kept a dot segment: {full}"
+                );
+            }
+        }
+
+        /// A well-formed path survives a serde round trip unchanged, so a
+        /// stored binding reads back as it was written.
+        #[test]
+        fn a_well_formed_path_round_trips_through_serde() {
+            let alice = TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+            for p in [
+                SecretPath::for_tenant(alice, "kv", "credentials/c"),
+                SecretPath::new("aegis-system", "kv", "openai/key"),
+            ] {
+                let back: SecretPath =
+                    serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+                assert_eq!(back, p);
             }
         }
     }

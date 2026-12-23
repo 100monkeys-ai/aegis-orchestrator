@@ -294,7 +294,7 @@ async fn token_written(c: &Connect, binding: &CredentialBindingId) -> bool {
     c.secrets
         .read_secret(
             &b.secret_path.effective_mount(),
-            &b.secret_path.path,
+            b.secret_path.path(),
             &AccessContext::system("test"),
         )
         .await
@@ -4046,7 +4046,7 @@ mod password_form {
             .secrets
             .read_secret(
                 &binding.secret_path.effective_mount(),
-                &binding.secret_path.path,
+                binding.secret_path.path(),
                 &AccessContext::system("test"),
             )
             .await

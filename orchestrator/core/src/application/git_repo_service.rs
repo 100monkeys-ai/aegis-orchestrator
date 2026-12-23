@@ -1936,7 +1936,7 @@ impl GitRepoService {
                 // default `x-access-token`.
                 let pat = self
                     .secret_manager
-                    .read_secret_field(&engine, &cb.secret_path.path, "value", &ctx)
+                    .read_secret_field(&engine, cb.secret_path.path(), "value", &ctx)
                     .await
                     .map_err(|e| GitRepoError::SecretResolutionFailed(e.to_string()))?;
 
@@ -1945,7 +1945,7 @@ impl GitRepoService {
                 // existing API-key bindings).
                 let kind = self
                     .secret_manager
-                    .read_secret_field(&engine, &cb.secret_path.path, "kind", &ctx)
+                    .read_secret_field(&engine, cb.secret_path.path(), "kind", &ctx)
                     .await
                     .map(|s| s.expose_owned())
                     .unwrap_or_else(|_| "pat".to_string());
@@ -1953,7 +1953,7 @@ impl GitRepoService {
                 if kind == "ssh_key" {
                     let passphrase = self
                         .secret_manager
-                        .read_secret_field(&engine, &cb.secret_path.path, "passphrase", &ctx)
+                        .read_secret_field(&engine, cb.secret_path.path(), "passphrase", &ctx)
                         .await
                         .ok();
                     return Ok(Some(ResolvedCredential::SshKey {
@@ -1964,7 +1964,7 @@ impl GitRepoService {
 
                 let username = self
                     .secret_manager
-                    .read_secret_field(&engine, &cb.secret_path.path, "username", &ctx)
+                    .read_secret_field(&engine, cb.secret_path.path(), "username", &ctx)
                     .await
                     .map(|s| s.expose_owned())
                     .unwrap_or_else(|_| default_username_for(&cb));

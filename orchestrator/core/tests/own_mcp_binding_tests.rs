@@ -327,7 +327,7 @@ async fn stored_value(vault: &Vault, id: CredentialBindingId) -> String {
         .secrets
         .read_secret(
             &binding.secret_path.effective_mount(),
-            &binding.secret_path.path,
+            binding.secret_path.path(),
             &AccessContext::system("own-mcp-test"),
         )
         .await

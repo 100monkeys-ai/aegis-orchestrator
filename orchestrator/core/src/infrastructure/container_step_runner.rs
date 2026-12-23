@@ -1629,7 +1629,7 @@ fn registry_secret_location(
             // The tenant's own location: a team's path gains its
             // `teams/<tenant>/` prefix here, in the realm's mount.
             let at = crate::domain::secrets::SecretPath::for_tenant(t.clone(), engine, path);
-            Ok((at.effective_mount(), at.path))
+            Ok((at.effective_mount(), at.path().to_string()))
         }
         _ => Ok((engine.to_string(), path.to_string())),
     }

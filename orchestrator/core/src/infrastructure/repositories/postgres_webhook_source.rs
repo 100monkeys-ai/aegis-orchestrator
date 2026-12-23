@@ -121,7 +121,7 @@ impl WebhookSourceRepository for PgWebhookSourceRepository {
             super::postgres_vault_delete_queue::enqueue(
                 &mut tx,
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 false,
             )
             .await

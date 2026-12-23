@@ -160,7 +160,7 @@ async fn audit_write(
     outcome: &str,
 ) {
     let (mount, at) = match tenant.and_then(|t| location(t, path).ok()) {
-        Some(at) => (at.effective_mount(), at.path),
+        Some(at) => (at.effective_mount(), at.path().to_string()),
         None => (String::new(), path.to_string()),
     };
     append_after_act(
@@ -256,7 +256,7 @@ async fn write(
         .collect();
     state
         .secrets_manager
-        .write_secret(&at.effective_mount(), &at.path, fields, &AccessContext::system("aegis-workspace-secrets"))
+        .write_secret(&at.effective_mount(), at.path(), fields, &AccessContext::system("aegis-workspace-secrets"))
         .await
         .map_err(|_| {
             (
@@ -287,7 +287,7 @@ pub(crate) async fn get_workspace_secret_handler(
         .secrets_manager
         .read_secret(
             &at.effective_mount(),
-            &at.path,
+            at.path(),
             &AccessContext::system("aegis-workspace-secrets"),
         )
         .await

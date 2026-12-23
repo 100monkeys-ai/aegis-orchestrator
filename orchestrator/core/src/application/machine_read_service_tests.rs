@@ -185,7 +185,7 @@ async fn fixture() -> Fixture {
         fields.insert("token".to_string(), SensitiveString::new(value));
         fields.insert("account".to_string(), SensitiveString::new("acct-1"));
         vault
-            .write(&at.effective_mount(), &at.path, fields)
+            .write(&at.effective_mount(), at.path(), fields)
             .await
             .unwrap();
     }

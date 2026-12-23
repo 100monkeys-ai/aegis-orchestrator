@@ -109,7 +109,7 @@ impl WebhookSourceService {
         self.secrets
             .write_secret(
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 HashMap::from([(
                     SECRET_FIELD.to_string(),
                     SensitiveString::new(secret.clone()),
@@ -147,7 +147,7 @@ impl WebhookSourceService {
             .secrets
             .delete_secret(
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 &AccessContext::system("aegis-webhook-sources"),
             )
             .await;
@@ -168,7 +168,7 @@ impl WebhookSecretProvider for WebhookSourceService {
             .secrets
             .read_secret(
                 &at.effective_mount(),
-                &at.path,
+                at.path(),
                 &AccessContext::system("aegis-webhook-sources"),
             )
             .await
@@ -201,7 +201,7 @@ mod tests {
         let at = secret_path(&team, "aegis-temporal-worker");
         assert_eq!(at.effective_mount(), "tenant-zaru-consumer/kv");
         assert_eq!(
-            at.path,
+            at.path(),
             "teams/t-465fa94f-36a6-464b-b82d-88f2bc07b03e/webhooks/aegis-temporal-worker"
         );
         assert_eq!(new_secret().len(), 64);

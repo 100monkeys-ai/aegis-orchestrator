@@ -597,7 +597,7 @@ async fn a_rotated_token_is_grounded_before_its_secret_is_written() {
         .secrets
         .read_secret(
             &binding.secret_path.effective_mount(),
-            &binding.secret_path.path,
+            binding.secret_path.path(),
             &AccessContext::system("test"),
         )
         .await
