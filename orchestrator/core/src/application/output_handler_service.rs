@@ -273,7 +273,9 @@ async fn invoke_agent_handler(
     let rendered_input = if let Some(template) = input_template {
         // Render the Handlebars template against `{ "output": final_output, "intent": ... }`.
         let mut hb = handlebars::Handlebars::new();
-        hb.set_strict_mode(false);
+        // AEGIS DEC-31 c3 (CLAUSE-474): a missing key fails, and the agent is
+        // handed the error placeholder, never a blank or the raw output.
+        hb.set_strict_mode(true);
         // Disable HTML escaping: the rendered template is fed to an LLM as plain
         // text, so backticks, quotes, and angle brackets in `{{output}}` /
         // `{{intent}}` must reach the agent verbatim. Mirrors the configuration
@@ -283,8 +285,9 @@ async fn invoke_agent_handler(
             "output": final_output,
             "intent": intent.unwrap_or(""),
         });
-        hb.render_template(template, &ctx)
-            .unwrap_or_else(|_| final_output.to_string())
+        hb.render_template(template, &ctx).unwrap_or_else(|e| {
+            crate::infrastructure::prompt_template_engine::render_error_placeholder(template, &e)
+        })
     } else {
         final_output.to_string()
     };
@@ -365,14 +368,17 @@ async fn invoke_webhook_handler(
     // Render the body template if provided.
     let body = if let Some(template) = body_template {
         let mut hb = handlebars::Handlebars::new();
-        hb.set_strict_mode(false);
+        // AEGIS DEC-31 c3 (CLAUSE-474): a missing key fails, and the body is
+        // the error placeholder, never a blank or the raw output.
+        hb.set_strict_mode(true);
         // Disable HTML escaping: webhook bodies are typically JSON or plain
         // text and must not have backticks/quotes/angle brackets mangled into
         // HTML entities.
         hb.register_escape_fn(handlebars::no_escape);
         let ctx = serde_json::json!({ "output": final_output });
-        hb.render_template(template, &ctx)
-            .unwrap_or_else(|_| final_output.to_string())
+        hb.render_template(template, &ctx).unwrap_or_else(|e| {
+            crate::infrastructure::prompt_template_engine::render_error_placeholder(template, &e)
+        })
     } else {
         final_output.to_string()
     };
@@ -1039,6 +1045,52 @@ mod tests {
         assert_eq!(
             workflow_input, "Format this: raw-final-output (intent: summarize)",
             "workflow_input must contain the Handlebars-rendered prompt text"
+        );
+    }
+
+    /// AEGIS DEC-31 c3 (CLAUSE-474): a handler's `input_template` renders in
+    /// strict mode, so a key it does not hold (`{{outptu}}`) hands the agent
+    /// the error placeholder, not the template with a blank where the output
+    /// should be, and not the raw output as if the template had rendered.
+    #[tokio::test]
+    async fn a_handler_template_with_a_missing_key_hands_the_agent_the_error_placeholder() {
+        let agent_name = "test-formatter";
+        let agent = test_agent(agent_name);
+        let lifecycle: Arc<dyn AgentLifecycleService> = Arc::new(OneAgentLifecycle {
+            agent,
+            only_for: None,
+        });
+        let tenant = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");
+
+        let capturing = Arc::new(CapturingExecutionService::new(tenant.clone()));
+        let exec_svc: Arc<dyn ExecutionService> = capturing.clone();
+
+        let _ = invoke_agent_handler(
+            &exec_svc,
+            &lifecycle,
+            agent_name,
+            Some("Format this: {{outptu}}"),
+            "raw-final-output",
+            None,
+            Some(5),
+            None,
+            &tenant,
+            None,
+        )
+        .await
+        .expect("a strict failure answers the placeholder, not an error");
+
+        let inputs = capturing.captured_inputs();
+        assert_eq!(inputs.len(), 1, "exactly one execution should be started");
+        let workflow_input = inputs[0]
+            .input
+            .as_object()
+            .and_then(|p| p.get("workflow_input"))
+            .and_then(|v| v.as_str())
+            .expect("synthetic payload must include workflow_input");
+        assert!(
+            workflow_input.starts_with("{{ ERROR: ") && workflow_input.contains("outptu"),
+            "a missing key must hand the agent the error placeholder, got: {workflow_input:?}"
         );
     }
 

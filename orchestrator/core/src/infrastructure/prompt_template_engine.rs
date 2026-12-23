@@ -42,34 +42,34 @@ use std::collections::HashMap;
 // ============================================================================
 
 /// Context data for prompt template rendering
+///
+/// The first-class fields serialize as `null` when unset rather than being
+/// left out: rendering is strict (AEGIS DEC-31 c3), and a declared variable
+/// with no value this time (`{{intent}}` with no intent, `{{previous_error}}`
+/// on the first iteration) renders empty, while a key the context does not
+/// declare at all (a typo) fails.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptContext {
     /// Caller-supplied intent (free-text steering for the LLM). Rendered as
     /// `{{intent}}` in the prompt template (ADR-092).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
 
     /// Agent's task instruction
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub instruction: Option<String>,
 
     /// Normalized user input for this execution.  Always a `Value::String`
     /// after passing through `PromptContext::input()` — non-string values are
     /// JSON-serialized at the builder layer so `{{input}}` renders the full
     /// JSON text rather than Handlebars' `[object]` fallback (ADR-092).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<serde_json::Value>,
 
     /// Current iteration number (1-based)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub iteration_number: Option<u32>,
 
     /// Error message from previous iteration
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_error: Option<String>,
 
     /// Concatenated context attachments
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
 
     /// Additional custom fields
@@ -166,7 +166,10 @@ impl PromptTemplateEngine {
         let mut handlebars = Handlebars::new();
 
         // Configure Handlebars
-        handlebars.set_strict_mode(false); // Don't fail on missing variables
+        // AEGIS DEC-31 c3 (CLAUSE-474): strict, so a missing key such as the
+        // typo `{{GENRATE.output}}` fails instead of rendering empty. A missing
+        // key inside a helper's parameter (`{{#if x}}`) stays falsy.
+        handlebars.set_strict_mode(true);
 
         // LLM prompts are plain text — disable HTML escaping so that backticks,
         // quotes, and angle brackets in `{{input}}` / `{{instruction}}` reach the
@@ -190,10 +193,16 @@ impl PromptTemplateEngine {
     ///
     /// let prompt = engine.render("Task: {{instruction}}\nUser: {{input}}", &context)?;
     /// ```
+    ///
+    /// A template that fails to render (a missing key in strict mode, or bad
+    /// syntax) answers the error placeholder and logs the error with its
+    /// template, so the execution goes on with a visible failure rather than
+    /// failing or silently blanking (AEGIS DEC-31 c3).
     pub fn render(&self, template: &str, context: &PromptContext) -> Result<String> {
-        self.handlebars
+        Ok(self
+            .handlebars
             .render_template(template, context)
-            .context("Failed to render prompt template")
+            .unwrap_or_else(|e| render_error_placeholder(template, &e)))
     }
 
     /// Render template from agent manifest (with fallback)
@@ -231,6 +240,14 @@ impl Default for PromptTemplateEngine {
 // ============================================================================
 // Convenience Functions
 // ============================================================================
+
+/// The answer of a template that failed to render (AEGIS DEC-31 c3,
+/// CLAUSE-474; ADR-031 "Error Handling Strategy"): the error is logged with
+/// its template, and `{{ ERROR: <error> }}` stands in for the rendered text.
+pub fn render_error_placeholder(template: &str, error: &impl std::fmt::Display) -> String {
+    tracing::error!(template = template, error = %error, "Template rendering failed");
+    format!("{{{{ ERROR: {error} }}}}")
+}
 
 /// Render a template string with a simple key-value map
 pub fn render_simple(template: &str, vars: &HashMap<String, String>) -> Result<String> {
@@ -284,16 +301,61 @@ mod tests {
         assert!(result.contains("SyntaxError"));
     }
 
+    /// AEGIS DEC-31 c3 (CLAUSE-474): rendering is strict, so a key the
+    /// context does not hold (the typo `{{GENRATE.output}}`) fails instead of
+    /// rendering empty, and the failure answers the error placeholder rather
+    /// than failing the execution.
     #[test]
-    fn test_missing_variables() {
+    fn a_missing_key_renders_the_error_placeholder_not_empty() {
+        let engine = PromptTemplateEngine::new();
+        let context = PromptContext::new()
+            .instruction("Test")
+            .extra("GENERATE", serde_json::json!({ "output": "draft" }));
+
+        let result = engine
+            .render("Review: {{GENRATE.output}}", &context)
+            .expect("a strict failure answers the placeholder, not an error");
+
+        assert!(
+            result.starts_with("{{ ERROR: ") && result.ends_with(" }}"),
+            "a missing key must render the error placeholder, got: {result:?}"
+        );
+        assert!(
+            result.contains("GENRATE"),
+            "the placeholder names what failed, got: {result:?}"
+        );
+    }
+
+    /// A first-class variable left unset (no `intent`, no `previous_error` on
+    /// the first iteration) is declared by the context, so it renders empty
+    /// in strict mode: only a key outside the context is missing.
+    #[test]
+    fn an_unset_first_class_variable_renders_empty_in_strict_mode() {
         let engine = PromptTemplateEngine::new();
         let context = PromptContext::new().instruction("Test");
 
-        // Missing 'input' should not cause error (strict_mode = false)
-        let template = "Task: {{instruction}}\nInput: {{input}}";
-        let result = engine.render(template, &context).unwrap();
+        let result = engine
+            .render(
+                "Task: {{instruction}}|{{input}}|{{intent}}|{{previous_error}}|{{context}}|{{iteration_number}}",
+                &context,
+            )
+            .unwrap();
 
-        assert!(result.contains("Test"));
+        assert_eq!(result, "Task: Test|||||");
+    }
+
+    /// A missing key inside a helper's parameter (`#if`) is not a failure:
+    /// the default template and `done_when` counts test optional values so.
+    #[test]
+    fn a_missing_key_in_an_if_is_falsy_in_strict_mode() {
+        let engine = PromptTemplateEngine::new();
+        let result = engine
+            .render(
+                "{{#if ANALYZE.output.acceptance_criteria}}{{len ANALYZE.output.acceptance_criteria}}{{/if}}",
+                &PromptContext::new(),
+            )
+            .unwrap();
+        assert_eq!(result, "");
     }
 
     #[test]
