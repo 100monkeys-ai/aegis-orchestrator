@@ -1782,12 +1782,7 @@ async fn do_capture(
                 if stdout_bytes < STREAM_BYTES_CAP {
                     let remaining = STREAM_BYTES_CAP - stdout_bytes;
                     let chunk = String::from_utf8_lossy(&message);
-                    let truncated = if chunk.len() > remaining {
-                        &chunk[..remaining]
-                    } else {
-                        &chunk
-                    };
-                    stdout_buf.push_str(truncated);
+                    stdout_buf.push_str(&chunk[..chunk.floor_char_boundary(remaining)]);
                     stdout_bytes += message.len();
                 }
             }
@@ -1795,12 +1790,7 @@ async fn do_capture(
                 if stderr_bytes < STREAM_BYTES_CAP {
                     let remaining = STREAM_BYTES_CAP - stderr_bytes;
                     let chunk = String::from_utf8_lossy(&message);
-                    let truncated = if chunk.len() > remaining {
-                        &chunk[..remaining]
-                    } else {
-                        &chunk
-                    };
-                    stderr_buf.push_str(truncated);
+                    stderr_buf.push_str(&chunk[..chunk.floor_char_boundary(remaining)]);
                     stderr_bytes += message.len();
                 }
             }
@@ -2636,12 +2626,18 @@ mod tests {
     /// for 15 s. Serves one container, silent for `quiet`, then writing
     /// `done` and exiting 0.
     async fn podman_like_engine(quiet: std::time::Duration) -> std::path::PathBuf {
+        engine_writing(quiet, b"done\n".to_vec()).await
+    }
+
+    /// [`podman_like_engine`] whose container writes `output`.
+    async fn engine_writing(quiet: std::time::Duration, output: Vec<u8>) -> std::path::PathBuf {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let socket =
             std::env::temp_dir().join(format!("aegis-podman-like-{}.sock", uuid::Uuid::new_v4()));
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind the engine socket");
         tokio::spawn(async move {
             while let Ok((mut conn, _)) = listener.accept().await {
+                let output = output.clone();
                 tokio::spawn(async move {
                     let mut head = Vec::new();
                     let mut byte = [0u8; 1];
@@ -2654,8 +2650,9 @@ mod tests {
                     let request = String::from_utf8_lossy(&head);
                     let (kind, body) = if request.contains("/logs") {
                         tokio::time::sleep(quiet).await;
-                        let mut frame = vec![1u8, 0, 0, 0, 0, 0, 0, 5];
-                        frame.extend_from_slice(b"done\n");
+                        let mut frame = vec![1u8, 0, 0, 0];
+                        frame.extend_from_slice(&(output.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(&output);
                         // Podman 4.9 sets no Content-Type on a log stream,
                         // so Go sniffs the multiplexed frame as binary.
                         ("application/octet-stream", frame)
@@ -2998,6 +2995,37 @@ mod tests {
                 panic!("the quiet step timed out after {timeout_secs} s")
             }
         }
+    }
+
+    /// Output past the cap is cut between two characters. Before, a step
+    /// whose cap fell inside one (an accent, a box-drawing line) panicked
+    /// where its output was read, and its exit status was lost.
+    #[tokio::test]
+    async fn output_is_cut_at_the_cap_between_two_characters() {
+        let mut output = vec![b'a'; super::STREAM_BYTES_CAP - 1];
+        output.extend_from_slice("\u{e9}t\u{e9}\n".as_bytes());
+        let socket = engine_writing(std::time::Duration::ZERO, output).await;
+        let docker = bollard::Docker::connect_with_unix(
+            socket.to_str().expect("a UTF-8 socket path"),
+            10,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("a client on the engine socket");
+
+        let captured = capture_logs_and_wait(
+            &docker,
+            "loud-step",
+            Some(std::time::Duration::from_secs(30)),
+        )
+        .await;
+        let _ = std::fs::remove_file(&socket);
+
+        let Ok(out) = captured else {
+            panic!("the step's output was not read");
+        };
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout.len(), super::STREAM_BYTES_CAP - 1);
+        assert!(out.stdout.bytes().all(|byte| byte == b'a'));
     }
 
     /// A step container whose process died is one no runner removes: named
