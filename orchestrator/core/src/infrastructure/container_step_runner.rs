@@ -35,8 +35,8 @@ use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::image_manager::DockerImageManager;
 use crate::infrastructure::secrets_manager::SecretsManager;
 use async_trait::async_trait;
-use bollard::container::LogOutput;
-use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
+use bollard::container::{AttachContainerResults, LogOutput};
+use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig, Mount, MountType};
 use bollard::query_parameters::{
     AttachContainerOptions, CreateContainerOptions, LogsOptions, RemoveContainerOptions,
     StartContainerOptions, UploadToContainerOptions, WaitContainerOptions,
@@ -349,11 +349,11 @@ impl ContainerStepRunnerImpl {
 /// The name every step container's name starts with.
 pub const STEP_CONTAINER_PREFIX: &str = "aegis-step-";
 
-/// How much longer than its step's timeout the followed log of a step may
-/// wait: the step's own timeout ends the wait, never the engine client's
-/// (`storage-faults`, 2026-12-12: with the two equal, a silent step ended as
-/// an engine error instead of `TimeoutExpired`).
-const FOLLOW_MARGIN: Duration = Duration::from_secs(60);
+/// How much longer than its step's timeout a request that waits for the step's
+/// end may take: the step's own timeout ends the wait, never the engine
+/// client's (`storage-faults`, 2026-12-12: with the two equal, a silent step
+/// ended as an engine error instead of `TimeoutExpired`).
+const WAIT_MARGIN: Duration = Duration::from_secs(60);
 
 /// Removes its step's container when the step ends without the runner's own
 /// removal: the future running the step was dropped, its caller gone
@@ -1188,7 +1188,10 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             attach_stderr: Some(true),
             // No tty — we want raw stdout/stderr separately
             tty: Some(false),
-            host_config: Some(host_config),
+            host_config: Some(HostConfig {
+                log_config: Some(step_log_config()),
+                ..host_config
+            }),
             networking_config: config.run_endpoint.as_ref().map(|endpoint| {
                 bollard::models::NetworkingConfig {
                     endpoints_config: Some(HashMap::from([(
@@ -1236,33 +1239,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         let mut container_guard =
             StepContainerGuard::new(self.docker.clone(), container_id.clone());
 
-        // ─── 6b. Attach to standard input before the process starts ──────────
-        let mut stdin_writer = None;
-        if takes_stdin {
-            match self
-                .docker
-                .attach_container(
-                    &container_id,
-                    Some(AttachContainerOptions {
-                        stdin: true,
-                        stream: true,
-                        ..Default::default()
-                    }),
-                )
-                .await
-            {
-                Ok(attached) => stdin_writer = Some(attached.input),
-                Err(e) => {
-                    self.remove_after_failure(&container_id).await;
-                    container_guard.disarm();
-                    let error = ContainerStepError::DockerError(format!("attach_container: {e}"));
-                    self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
-                    return Err(error);
-                }
-            }
-        }
-
-        // ─── 6c. Place the step's files before the process starts ────────────
+        // ─── 6b. Place the step's files before the process starts ────────────
         // (AEGIS ADR-005 O7c: an agent's program and its sample input.)
         if !config.files.is_empty() {
             let archive = self
@@ -1293,7 +1270,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             }
         }
 
-        // ─── 6d. Restore the step's cache (AEGIS ADR-050 E7 item 3) ──────────
+        // ─── 6c. Restore the step's cache (AEGIS ADR-050 E7 item 3) ──────────
         // A cache never fails a step (item 5): one that cannot be put is
         // logged and the step runs without it.
         for archive in &config.restore {
@@ -1307,6 +1284,33 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                 );
             }
         }
+
+        // ─── 6d. Attach before the process starts ────────────────────────────
+        // Its output is read here from its first byte, and its standard input,
+        // if it takes one, is written here.
+        let attached = match self
+            .docker
+            .attach_container(
+                &container_id,
+                Some(AttachContainerOptions {
+                    stdin: takes_stdin,
+                    stdout: true,
+                    stderr: true,
+                    stream: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+        {
+            Ok(attached) => attached,
+            Err(e) => {
+                self.remove_after_failure(&container_id).await;
+                container_guard.disarm();
+                let error = ContainerStepError::DockerError(format!("attach_container: {e}"));
+                self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
+                return Err(error);
+            }
+        };
 
         // ─── 7. Start container ───────────────────────────────────────────────
         if let Err(e) = self
@@ -1343,37 +1347,19 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             "Container step started"
         );
 
-        // ─── 8. Hand the process its standard input, then close it ───────────
-        if let (Some(mut writer), Some(bytes)) = (stdin_writer, config.stdin.as_ref()) {
-            use tokio::io::AsyncWriteExt;
-            let written = async {
-                writer.write_all(bytes.expose()).await?;
-                writer.flush().await?;
-                writer.shutdown().await
-            }
-            .await;
-            drop(writer);
-            if let Err(e) = written {
-                self.remove_after_failure(&container_id).await;
-                container_guard.disarm();
-                let error = ContainerStepError::DockerError(format!("write stdin: {e}"));
-                self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
-                return Err(error);
-            }
-        }
-
-        // ─── 9. Stream logs + wait with optional timeout ──────────────────────
+        // ─── 8. Hand it its input, read its output, wait for its end ──────────
         let timeout_duration = config.resources.as_ref().and_then(|r| r.timeout);
-
-        let capture_result = capture_logs_and_wait(
+        let capture_result = capture_attached(
             &self.docker,
             &container_id,
+            attached,
+            config.stdin.as_ref().map(|bytes| bytes.expose()),
             timeout_duration,
             &config.output,
         )
         .await;
 
-        // ─── 9b. Read the paths the step keeps (E7 item 4, E8 item 2) ────────
+        // ─── 9. Read the paths the step keeps (E7 item 4, E8 item 2) ────────
         let collected = match &capture_result {
             Ok(captured) => {
                 self.collect_paths(&container_id, &config, captured.exit_code)
@@ -1543,7 +1529,7 @@ impl ContainerStepRunnerImpl {
             StepContainerGuard::new(self.docker.clone(), container.to_string());
         let timeout_duration = config.resources.as_ref().and_then(|r| r.timeout);
         let capture_result =
-            capture_logs_and_wait(&self.docker, container, timeout_duration, &config.output).await;
+            capture_left(&self.docker, container, timeout_duration, &config.output).await;
         let collected = match &capture_result {
             Ok(captured) => {
                 self.collect_paths(container, &config, captured.exit_code)
@@ -1723,121 +1709,262 @@ enum CaptureError {
     Docker(String),
 }
 
-/// How long a followed log may wait for its response headers when the step
-/// has no timeout of its own: as long as the container runs.
-const UNBOUNDED_FOLLOW: Duration = Duration::from_secs(u32::MAX as u64);
+/// How long a request that waits for a step's end may take when the step has
+/// no timeout of its own: as long as the container runs.
+const UNBOUNDED_WAIT: Duration = Duration::from_secs(u32::MAX as u64);
 
-/// Stream stdout/stderr from a started container and wait for it to exit.
-/// Applies an optional `timeout_duration` around the entire wait window.
-/// `keep` says what is kept of each stream.
-async fn capture_logs_and_wait(
-    docker: &Docker,
-    container_id: &str,
-    timeout_duration: Option<Duration>,
-    keep: &KeptOutput,
-) -> Result<CapturedOutput, CaptureError> {
-    let fut = do_capture(
-        docker,
-        container_id,
-        timeout_duration
-            .map(|d| d.saturating_add(FOLLOW_MARGIN))
-            .unwrap_or(UNBOUNDED_FOLLOW),
-        keep,
-    );
+/// How long the log of a step that has ended may take to be read.
+const LEFT_LOG_LIMIT: Duration = Duration::from_secs(120);
 
-    if let Some(dur) = timeout_duration {
-        match timeout(dur, fut).await {
-            Ok(result) => result,
-            Err(_elapsed) => Err(CaptureError::Timeout {
-                timeout_secs: dur.as_secs(),
-            }),
+/// How long a container may still count as running once its output has ended.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// Why a step's output could not be read to its end.
+struct Broken {
+    why: String,
+    /// The engine reset the connection, rather than broke off in a piece.
+    reset: bool,
+}
+
+/// A step's two streams, as they are read.
+struct StepStreams {
+    stdout: StreamCapture,
+    stderr: StreamCapture,
+}
+
+impl StepStreams {
+    fn new(keep: &KeptOutput) -> Self {
+        Self {
+            stdout: StreamCapture::new(keep),
+            stderr: StreamCapture::new(keep),
         }
-    } else {
-        fut.await
+    }
+
+    /// Read `output` to its end.
+    async fn read(
+        &mut self,
+        mut output: impl futures::Stream<Item = Result<LogOutput, bollard::errors::Error>> + Unpin,
+    ) -> Result<(), Broken> {
+        while let Some(piece) = output.next().await {
+            match piece {
+                Ok(LogOutput::StdOut { message }) => self.stdout.take(&message),
+                Ok(LogOutput::StdErr { message }) => self.stderr.take(&message),
+                Ok(LogOutput::StdIn { .. }) => {}
+                // A step has no terminal, so every piece names its stream:
+                // one that does not is what is left of a broken connection.
+                Ok(LogOutput::Console { .. }) => {
+                    return Err(Broken {
+                        why: "it broke off inside a piece".to_string(),
+                        reset: false,
+                    })
+                }
+                Err(e) => {
+                    return Err(Broken {
+                        why: e.to_string(),
+                        reset: matches!(
+                            &e,
+                            bollard::errors::Error::IOError { err }
+                                if err.kind() == std::io::ErrorKind::ConnectionReset
+                        ),
+                    })
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ended(self, exit_code: i32) -> CapturedOutput {
+        CapturedOutput {
+            exit_code,
+            stdout: self.stdout.finish(),
+            stderr: self.stderr.finish(),
+        }
     }
 }
 
-async fn do_capture(
+/// `step`, held to the step's time limit.
+async fn within<T>(
+    limit: Option<Duration>,
+    step: impl std::future::Future<Output = Result<T, CaptureError>>,
+) -> Result<T, CaptureError> {
+    let Some(limit) = limit else {
+        return step.await;
+    };
+    timeout(limit, step)
+        .await
+        .unwrap_or(Err(CaptureError::Timeout {
+            timeout_secs: limit.as_secs(),
+        }))
+}
+
+/// Hand a started step its standard input, read its output and wait for its
+/// end, all within its time limit.
+///
+/// `attached` was opened before the container started. The container's log is
+/// not read: what an engine answers of a log it follows depends on its log
+/// driver (Podman 4.9.3, 420,000 short lines: from the journal 800 a second,
+/// from a file most of them left out). An attached stream carries every byte
+/// at the speed it is read, and the step waits for its reader.
+async fn capture_attached(
     docker: &Docker,
     container_id: &str,
-    follow_budget: Duration,
+    attached: AttachContainerResults,
+    stdin: Option<&[u8]>,
+    limit: Option<Duration>,
     keep: &KeptOutput,
 ) -> Result<CapturedOutput, CaptureError> {
-    // Stream logs with follow=true — this blocks until the container stops.
-    let log_opts = LogsOptions {
-        stdout: true,
-        stderr: true,
-        follow: true,
-        ..Default::default()
-    };
-
-    // Podman answers a followed log only when the container first writes,
-    // and the client's request timeout runs until that answer, so a step
-    // quiet for longer than it (a `git fetch` indexing a pack) failed as an
-    // engine error. The step's own budget bounds the follow instead.
-    let follower = docker.clone().with_timeout(follow_budget);
-    let mut log_stream = follower.logs(container_id, Some(log_opts));
-
-    let mut stdout = StreamCapture::new(keep);
-    let mut stderr = StreamCapture::new(keep);
-
-    while let Some(msg) = log_stream.next().await {
-        match msg {
-            Ok(LogOutput::StdOut { message }) => stdout.take(&message),
-            Ok(LogOutput::StdErr { message }) => stderr.take(&message),
-            Ok(_) => {}
-            Err(e) => {
-                return Err(CaptureError::Docker(format!("logs stream error: {e}")));
+    let AttachContainerResults { output, mut input } = attached;
+    // How the writing of the input ended, once it has.
+    let written = std::sync::OnceLock::new();
+    let read = async {
+        let mut streams = StepStreams::new(keep);
+        let broken = streams.read(output).await.err();
+        let exit = exit_code_of(docker, container_id, limit);
+        // A step may end with its input unread: writing the rest fails, and
+        // Podman resets the connection once all the output is read. The
+        // container has ended then; one that has not lost its input.
+        let cut_off = match (written.get(), &broken) {
+            (_, Some(broken)) if !broken.reset || stdin.is_none() => {
+                return Err(CaptureError::Docker(format!(
+                    "the step's output stream: {}",
+                    broken.why
+                )))
             }
+            (Some(Err(e)), _) => Some(format!("write stdin: {e}")),
+            (_, Some(broken)) => Some(format!("write stdin: {}", broken.why)),
+            _ => None,
+        };
+        match (timeout(EXIT_GRACE, exit).await, cut_off) {
+            (Ok(exit_code), _) => Ok(streams.ended(exit_code?)),
+            (Err(_elapsed), Some(e)) => Err(CaptureError::Docker(e)),
+            // It closed its output and runs on, or the engine's service was
+            // restarted and the stream went with it: the log knows.
+            (Err(_elapsed), None) => capture_left(docker, container_id, limit, keep).await,
+        }
+    };
+    // Beside the reading: a step may print before it has read all its input,
+    // and may go on reading once it has closed its output.
+    let write = async {
+        let done = async {
+            if let Some(bytes) = stdin {
+                use tokio::io::AsyncWriteExt;
+                input.write_all(bytes).await?;
+                input.flush().await?;
+                input.shutdown().await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let _ = written.set(done.await);
+        std::future::pending::<std::convert::Infallible>().await
+    };
+    within(limit, async {
+        tokio::select! {
+            biased;
+            never = write => match never {},
+            ended = read => ended,
+        }
+    })
+    .await
+}
+
+/// Where a step's log goes, whatever the engine's own default: to a file, by
+/// the name both engines take for it. The engine writes the log as the step
+/// prints, so a slow one holds the step up, and the journal is slow; and only
+/// a file is read back whole by [`capture_left`].
+fn step_log_config() -> HostConfigLogConfig {
+    HostConfigLogConfig {
+        typ: Some("json-file".to_string()),
+        config: None,
+    }
+}
+
+/// Wait for the end of a container that a process that has since died
+/// started, then read its output from the engine's log.
+///
+/// The stream that process had attached went with it, and one attached now
+/// would lack what was printed before. The log is read once the container has
+/// ended, not followed: a followed one leaves lines out (see
+/// [`capture_attached`]). It is still only what the engine kept: a container
+/// started before [`step_log_config`] may have logged to a journal that
+/// dropped lines without a word. Where the log is known not to have been read
+/// to its end, both streams say so.
+async fn capture_left(
+    docker: &Docker,
+    container_id: &str,
+    limit: Option<Duration>,
+    keep: &KeptOutput,
+) -> Result<CapturedOutput, CaptureError> {
+    let exit_code = within(limit, exit_code_of(docker, container_id, limit)).await?;
+    let mut streams = StepStreams::new(keep);
+    // The step's own limit no longer counts: it has ended within it.
+    let reader = docker.clone().with_timeout(LEFT_LOG_LIMIT);
+    let log = reader.logs(
+        container_id,
+        Some(LogsOptions {
+            stdout: true,
+            stderr: true,
+            ..Default::default()
+        }),
+    );
+    let unread = match timeout(LEFT_LOG_LIMIT, streams.read(log)).await {
+        Ok(read) => read.err().map(|broken| broken.why),
+        Err(_elapsed) => Some(format!("not within {} s", LEFT_LOG_LIMIT.as_secs())),
+    };
+    let mut captured = streams.ended(exit_code);
+    if let Some(why) = unread {
+        warn!(container_id = %container_id, error = %why, "the log of a step taken over after a restart was not read to its end");
+        for stream in [&mut captured.stdout, &mut captured.stderr] {
+            stream.text.push_str(UNREAD_LOG_LINE);
         }
     }
+    Ok(captured)
+}
 
-    // Wait for container exit to get the exit code.
+/// Ends each stream of a step whose log could not be read to its end.
+const UNREAD_LOG_LINE: &str = "\n[The output may go on here. AEGIS restarted while the step ran and could not read the rest of its log.]\n";
+
+/// Wait for the container to exit and answer its exit code.
+async fn exit_code_of(
+    docker: &Docker,
+    container_id: &str,
+    limit: Option<Duration>,
+) -> Result<i32, CaptureError> {
     let wait_opts = WaitContainerOptions {
         condition: "not-running".to_string(),
     };
-    let mut wait_stream = docker.wait_container(container_id, Some(wait_opts));
-
-    let exit_code = match wait_stream.next().await {
-        Some(Ok(body)) => body.status_code as i32,
-        Some(Err(e)) => {
-            // Podman compatibility: when a container has already exited before
-            // wait_container is called, Podman returns an error instead of the
-            // exit code. Fall back to inspect_container to retrieve it.
-            warn!(
-                container_id = %container_id,
-                error = %e,
-                "wait_container failed; falling back to inspect for exit code (Podman compatibility)"
-            );
-            let info = docker
-                .inspect_container(container_id, None)
-                .await
-                .map_err(|ie| CaptureError::Docker(format!("inspect after wait failure: {ie}")))?;
-            info.state
-                .and_then(|s| s.exit_code)
-                .map(|c| c as i32)
-                .unwrap_or(-1)
-        }
-        None => {
-            // Empty stream — container already gone. Inspect for exit code.
-            let info = docker
-                .inspect_container(container_id, None)
-                .await
-                .map_err(|ie| {
-                    CaptureError::Docker(format!("inspect after empty wait stream: {ie}"))
-                })?;
-            info.state
-                .and_then(|s| s.exit_code)
-                .map(|c| c as i32)
-                .unwrap_or(0)
-        }
+    // Podman answers only when the container has ended, and the client's
+    // request timeout runs until that answer: the step's own limit bounds it.
+    let waiter = docker.clone().with_timeout(
+        limit
+            .map(|d| d.saturating_add(WAIT_MARGIN))
+            .unwrap_or(UNBOUNDED_WAIT),
+    );
+    let mut wait_stream = waiter.wait_container(container_id, Some(wait_opts));
+    let why = match wait_stream.next().await {
+        Some(Ok(body)) => return Ok(body.status_code as i32),
+        // The client answers an exit code other than 0 so, too.
+        Some(Err(e)) => e.to_string(),
+        None => "no answer".to_string(),
     };
-
-    Ok(CapturedOutput {
-        exit_code,
-        stdout: stdout.finish(),
-        stderr: stderr.finish(),
-    })
+    // Podman compatibility: when a container has already exited before
+    // wait_container is called, Podman returns an error instead of the
+    // exit code. Fall back to inspect_container to retrieve it.
+    warn!(
+        container_id = %container_id,
+        error = %why,
+        "wait_container gave no exit code; falling back to inspect for it (Podman compatibility)"
+    );
+    let state = docker
+        .inspect_container(container_id, None)
+        .await
+        .map_err(|e| CaptureError::Docker(format!("inspect after wait ({why}): {e}")))?
+        .state
+        .unwrap_or_default();
+    // A running container's exit code reads 0.
+    if state.running == Some(true) {
+        return Err(CaptureError::Docker(format!("wait_container: {why}")));
+    }
+    Ok(state.exit_code.map_or(-1, |code| code as i32))
 }
 
 /// Parse Docker-style memory strings (e.g. `"512m"`, `"2g"`, `"1024k"`, `"1073741824"`).
@@ -2534,7 +2661,7 @@ impl ContainerStepRunnerImpl {
 #[cfg(test)]
 mod tests {
     use super::{
-        capture_logs_and_wait, first_file, is_orphaned_step, parse_memory_string,
+        capture_attached, capture_left, first_file, is_orphaned_step, parse_memory_string,
         step_capabilities, step_container_identity, trust_bundle,
         unrecognised_registry_credentials_message, ContainerStepRunnerConfig, ListedContainer,
         STEP_CONTAINER_PREFIX,
@@ -2613,24 +2740,38 @@ mod tests {
         assert!(step_labels("dead", &config, mounts, None, now).is_none());
     }
 
-    /// An engine that answers a followed log request only when the
-    /// container first writes, as Podman does: Podman 4.9.3 on node-3 sent
-    /// the headers of `logs?follow=1` after 15.4 s for a container silent
-    /// for 15 s. Serves one container, silent for `quiet`, then writing
-    /// `done` and exiting 0.
+    /// An engine that answers a wait, and a log request, only when the
+    /// container has ended, as Podman does: Podman 4.9.3 on node-3 sent the
+    /// headers of `logs?follow=1` after 15.4 s for a container silent for
+    /// 15 s. Serves one container, silent for `quiet`, then writing `done`
+    /// and exiting 0.
     async fn podman_like_engine(quiet: std::time::Duration) -> std::path::PathBuf {
         engine_writing(quiet, b"done\n".to_vec()).await
     }
 
     /// [`podman_like_engine`] whose container writes `output`.
     async fn engine_writing(quiet: std::time::Duration, output: Vec<u8>) -> std::path::PathBuf {
+        engine_sending(quiet, frame(&output)).await
+    }
+
+    /// `output` as an engine frames a piece of a step's stdout.
+    fn frame(output: &[u8]) -> Vec<u8> {
+        let mut frame = vec![1u8, 0, 0, 0];
+        frame.extend_from_slice(&(output.len() as u32).to_be_bytes());
+        frame.extend_from_slice(output);
+        frame
+    }
+
+    /// [`podman_like_engine`] that sends `frames` for its container's output.
+    async fn engine_sending(quiet: std::time::Duration, frames: Vec<u8>) -> std::path::PathBuf {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let socket =
             std::env::temp_dir().join(format!("aegis-podman-like-{}.sock", uuid::Uuid::new_v4()));
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind the engine socket");
+        let ends = tokio::time::Instant::now() + quiet;
         tokio::spawn(async move {
             while let Ok((mut conn, _)) = listener.accept().await {
-                let output = output.clone();
+                let frames = frames.clone();
                 tokio::spawn(async move {
                     let mut head = Vec::new();
                     let mut byte = [0u8; 1];
@@ -2641,15 +2782,22 @@ mod tests {
                         head.push(byte[0]);
                     }
                     let request = String::from_utf8_lossy(&head);
+                    if request.contains("/attach") {
+                        // Podman 4.9.3 names the stream's type in `Upgrade`.
+                        let reply = "HTTP/1.1 101 UPGRADED\r\nContent-Type: tcp\r\nConnection: Upgrade\r\nUpgrade: application/vnd.docker.multiplexed-stream\r\n\r\n";
+                        let _ = conn.write_all(reply.as_bytes()).await;
+                        tokio::time::sleep_until(ends).await;
+                        let _ = conn.write_all(&frames).await;
+                        let _ = conn.shutdown().await;
+                        return;
+                    }
                     let (kind, body) = if request.contains("/logs") {
-                        tokio::time::sleep(quiet).await;
-                        let mut frame = vec![1u8, 0, 0, 0];
-                        frame.extend_from_slice(&(output.len() as u32).to_be_bytes());
-                        frame.extend_from_slice(&output);
+                        tokio::time::sleep_until(ends).await;
                         // Podman 4.9 sets no Content-Type on a log stream,
                         // so Go sniffs the multiplexed frame as binary.
-                        ("application/octet-stream", frame)
+                        ("application/octet-stream", frames)
                     } else if request.contains("/wait") {
+                        tokio::time::sleep_until(ends).await;
                         ("application/json", br#"{"StatusCode":0}"#.to_vec())
                     } else if request.contains("/json") {
                         // The client reads the container's TTY setting to
@@ -2956,63 +3104,92 @@ mod tests {
         assert_eq!(other, "Failed to pull image x: denied");
     }
 
+    /// What is captured of the one container of the engine at `socket`, whose
+    /// client gives a request `patience` seconds to be answered: of a step
+    /// attached before its start, or of one `left` by a process that died.
+    async fn captured_from(
+        socket: std::path::PathBuf,
+        patience: u64,
+        left: bool,
+        keep: &KeptOutput,
+    ) -> super::CapturedOutput {
+        let docker = bollard::Docker::connect_with_unix(
+            socket.to_str().expect("a UTF-8 socket path"),
+            patience,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("a client on the engine socket");
+        let limit = Some(std::time::Duration::from_secs(30));
+        let captured = if left {
+            capture_left(&docker, "step", limit, keep).await
+        } else {
+            let attached = docker
+                .attach_container("step", None)
+                .await
+                .expect("the engine attaches");
+            capture_attached(&docker, "step", attached, None, limit, keep).await
+        };
+        let _ = std::fs::remove_file(&socket);
+        match captured {
+            Ok(captured) => captured,
+            Err(super::CaptureError::Docker(e)) => panic!("the step failed (left: {left}): {e}"),
+            Err(super::CaptureError::Timeout { timeout_secs }) => {
+                panic!("the step timed out after {timeout_secs} s (left: {left})")
+            }
+        }
+    }
+
     /// A step that writes nothing for longer than the engine client's
     /// request timeout still runs to its end: the step's own budget bounds
-    /// the followed log, not the client's wait for response headers. Before,
+    /// the wait for it, not the client's wait for response headers. Before,
     /// a quiet `git fetch` in a run's preparation failed after 120 s with
     /// `logs stream error: Timeout error`.
     #[tokio::test]
     async fn a_step_quiet_past_the_client_timeout_runs_to_its_end() {
-        let socket = podman_like_engine(std::time::Duration::from_secs(3)).await;
-        let docker = bollard::Docker::connect_with_unix(
-            socket.to_str().expect("a UTF-8 socket path"),
-            1,
-            bollard::API_DEFAULT_VERSION,
-        )
-        .expect("a client on the engine socket");
-
-        let captured = capture_logs_and_wait(
-            &docker,
-            "quiet-step",
-            Some(std::time::Duration::from_secs(30)),
-            &KeptOutput::both_ends(),
-        )
-        .await;
-        let _ = std::fs::remove_file(&socket);
-
-        match captured {
-            Ok(out) => {
-                assert_eq!(out.exit_code, 0);
-                assert_eq!(out.stdout.text, "done\n");
-            }
-            Err(super::CaptureError::Docker(e)) => panic!("the quiet step failed: {e}"),
-            Err(super::CaptureError::Timeout { timeout_secs }) => {
-                panic!("the quiet step timed out after {timeout_secs} s")
-            }
+        for left in [false, true] {
+            let socket = podman_like_engine(std::time::Duration::from_secs(3)).await;
+            let out = captured_from(socket, 1, left, &KeptOutput::both_ends()).await;
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(out.stdout.text, "done\n");
         }
     }
 
     /// What is captured of a step that writes `output` to its stdout.
     async fn captured_of(output: Vec<u8>, keep: &KeptOutput) -> super::CapturedOutput {
         let socket = engine_writing(std::time::Duration::ZERO, output).await;
+        captured_from(socket, 10, false, keep).await
+    }
+
+    /// An output that breaks off is no whole one: the step fails, and one
+    /// taken over, which is known to have ended, says that more may be missing.
+    #[tokio::test]
+    async fn an_output_that_breaks_off_is_not_taken_for_whole() {
+        let mut frames = frame(b"whole\n");
+        frames.extend_from_slice(&frame(b"broken off\n")[..14]);
+        let keep = KeptOutput::both_ends();
+        let socket = engine_sending(std::time::Duration::ZERO, frames.clone()).await;
+        let out = captured_from(socket, 10, true, &keep).await;
+        assert_eq!(out.exit_code, 0);
+        assert!(out
+            .stdout
+            .text
+            .starts_with("whole\n\n[The output may go on here."));
+        assert!(out.stderr.text.starts_with("\n[The output may go on here."));
+
+        let socket = engine_sending(std::time::Duration::ZERO, frames).await;
         let docker = bollard::Docker::connect_with_unix(
             socket.to_str().expect("a UTF-8 socket path"),
             10,
             bollard::API_DEFAULT_VERSION,
         )
         .expect("a client on the engine socket");
-        let captured = capture_logs_and_wait(
-            &docker,
-            "loud-step",
-            Some(std::time::Duration::from_secs(30)),
-            keep,
-        )
-        .await;
+        let attached = docker
+            .attach_container("step", None)
+            .await
+            .expect("the engine attaches");
+        let captured = capture_attached(&docker, "step", attached, None, None, &keep).await;
         let _ = std::fs::remove_file(&socket);
-        let Ok(captured) = captured else {
-            panic!("the step's output was not read");
-        };
-        captured
+        assert!(matches!(captured, Err(super::CaptureError::Docker(_))));
     }
 
     /// 1 MiB was once where an output was cut, inside a character if one lay
@@ -3651,45 +3828,31 @@ mod tests {
         );
     }
 
-    /// A step that prints much more than is kept ends as its command did, and
-    /// the event of its end says how much it printed. Needs a container
-    /// engine (see `container_engine`).
-    #[tokio::test]
-    async fn a_step_that_prints_64_mib_ends_as_its_command_did() {
-        use crate::application::git_test_server::{container_engine, container_runner};
-        use crate::domain::events::ContainerRunEvent;
-        use crate::domain::execution::ExecutionId;
-        use crate::domain::runtime::ContainerStepRunner;
-        use crate::domain::shared_kernel::ImagePullPolicy;
-        use crate::domain::workflow::StateName;
-        use crate::infrastructure::event_bus::{DomainEvent, EventBus};
-        use std::sync::Arc;
-
-        let test = "a_step_that_prints_64_mib_ends_as_its_command_did";
-        let Some(docker) = container_engine(test).await else {
-            return;
-        };
-        let bus = Arc::new(EventBus::new(16));
-        let mut events = bus.subscribe();
-        let runner = container_runner(docker, bus);
-        let config = ContainerStepConfig {
+    /// A step of [`STEP_TEST_IMAGE`]'s shell for a real engine.
+    fn shell_step(
+        command: &str,
+        stdin: Option<Vec<u8>>,
+        timeout: std::time::Duration,
+    ) -> ContainerStepConfig {
+        ContainerStepConfig {
             name: "loud".to_string(),
             image: crate::application::git_test_server::STEP_TEST_IMAGE.to_string(),
-            image_pull_policy: ImagePullPolicy::IfNotPresent,
+            image_pull_policy: crate::domain::shared_kernel::ImagePullPolicy::IfNotPresent,
             entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
-            command: vec![
-                "echo it began; head -c 67108864 /dev/zero | tr '\\0' x; echo; echo 97 passed ──"
-                    .to_string(),
-            ],
-            stdin: None,
+            command: vec![command.to_string()],
+            stdin: stdin.map(crate::domain::secrets::SensitiveBytes::from),
             env: HashMap::new(),
             workdir: None,
             volumes: vec![],
-            resources: None,
+            resources: Some(crate::domain::runtime::ContainerResources {
+                cpu: None,
+                memory: None,
+                timeout: Some(timeout),
+            }),
             registry_credentials: None,
             tenant_id: None,
-            execution_id: ExecutionId::new(),
-            state_name: StateName::new("LOUD").unwrap(),
+            execution_id: crate::domain::execution::ExecutionId::new(),
+            state_name: crate::domain::workflow::StateName::new("LOUD").unwrap(),
             read_only_root_filesystem: true,
             run_as_user: None,
             network_mode: None,
@@ -3699,26 +3862,220 @@ mod tests {
             restore: Vec::new(),
             collect: Vec::new(),
             output: KeptOutput::of_a_run_step(Default::default()),
-        };
-        let result = runner.run_step(config).await.expect("the step runs");
+        }
+    }
 
-        assert_eq!(result.exit_code, 0);
-        assert!(result.stdout.starts_with("it began\nxxx"));
-        assert!(result.stdout.ends_with("\n97 passed ──\n"));
-        assert!(result.stdout.len() < 257 * 1024);
-        let printed = loop {
+    /// The bytes a step printed to each stream, as the event of its end says.
+    async fn printed(events: &mut crate::infrastructure::event_bus::EventReceiver) -> (u64, u64) {
+        use crate::domain::events::ContainerRunEvent;
+        use crate::infrastructure::event_bus::DomainEvent;
+        loop {
             if let DomainEvent::ContainerRun(ContainerRunEvent::ContainerRunCompleted {
                 stdout_bytes,
+                stderr_bytes,
                 ..
             }) = events.recv().await.expect("the event of the step's end")
             {
-                break stdout_bytes;
+                return (stdout_bytes, stderr_bytes);
             }
+        }
+    }
+
+    /// 420,002 short lines, each of which an engine's log keeps as an entry
+    /// of its own: a followed log gave some 800 of them a second with one
+    /// log driver and left most of them out with another.
+    const MANY_LINES: &str = "echo FIRST-LINE-A; seq 1 420000; echo LAST-LINE-A";
+    const MANY_LINES_BYTES: u64 = 2_828_920;
+
+    /// A step that prints much more than is kept ends as its command did, and
+    /// the event of its end says how much it printed: in few long lines or in
+    /// many short ones. Needs a container engine (see `container_engine`);
+    /// run it on Podman too, with each log driver.
+    #[tokio::test]
+    async fn a_step_that_prints_much_is_read_whole_within_seconds() {
+        use crate::application::git_test_server::{container_engine, container_runner};
+        use crate::domain::runtime::ContainerStepRunner;
+        use crate::infrastructure::event_bus::EventBus;
+        use std::sync::Arc;
+
+        let test = "a_step_that_prints_much_is_read_whole_within_seconds";
+        let Some(docker) = container_engine(test).await else {
+            return;
         };
-        assert_eq!(
-            printed,
-            ("it began\n".len() + 67_108_864 + "\n97 passed ──\n".len()) as u64
+        for (command, first, last, bytes) in [
+            (
+                MANY_LINES,
+                "FIRST-LINE-A\n1\n2\n",
+                "\n420000\nLAST-LINE-A\n",
+                MANY_LINES_BYTES,
+            ),
+            (
+                "echo it began; head -c 67108864 /dev/zero | tr '\\0' x; echo; echo 97 passed ──",
+                "it began\nxxx",
+                "xxx\n97 passed ──\n",
+                67_108_864 + "it began\n\n97 passed ──\n".len() as u64,
+            ),
+        ] {
+            let bus = Arc::new(EventBus::new(16));
+            let mut events = bus.subscribe();
+            let runner = container_runner(docker.clone(), bus);
+            let limit = std::time::Duration::from_secs(45);
+            let result = runner
+                .run_step(shell_step(command, None, limit))
+                .await
+                .unwrap_or_else(|e| panic!("{command}: {e}"));
+
+            assert_eq!(result.exit_code, 0);
+            assert!(
+                result.stdout.starts_with(first),
+                "{command}: its first line"
+            );
+            assert!(result.stdout.ends_with(last), "{command}: its last line");
+            assert!(result.stdout.len() < 257 * 1024);
+            assert_eq!(printed(&mut events).await, (bytes, 0), "{command}");
+        }
+    }
+
+    /// A step that prints while it reads: neither its input nor either of its
+    /// streams waits for another. Needs a container engine.
+    #[tokio::test]
+    async fn a_step_that_prints_its_long_input_to_both_streams_ends() {
+        use crate::application::git_test_server::{container_engine, container_runner};
+        use crate::domain::runtime::ContainerStepRunner;
+        use crate::infrastructure::event_bus::EventBus;
+        use std::sync::Arc;
+
+        let test = "a_step_that_prints_its_long_input_to_both_streams_ends";
+        let Some(docker) = container_engine(test).await else {
+            return;
+        };
+        let bus = Arc::new(EventBus::new(16));
+        let mut events = bus.subscribe();
+        let runner = container_runner(docker, bus);
+        let input = "0123456789abcde\n".repeat(512 * 1024).into_bytes();
+        let bytes = input.len() as u64;
+        let limit = std::time::Duration::from_secs(60);
+        let result = runner
+            .run_step(shell_step("tee /proc/self/fd/2", Some(input), limit))
+            .await
+            .expect("the step runs");
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(printed(&mut events).await, (bytes, bytes));
+    }
+
+    /// A step that leaves its input unread ends as its command did, or at its
+    /// time limit: the rest of the input holds nothing up. Needs a container
+    /// engine.
+    #[tokio::test]
+    async fn a_step_that_leaves_its_long_input_unread_still_ends() {
+        use crate::application::git_test_server::{container_engine, container_runner};
+        use crate::domain::runtime::{ContainerStepError, ContainerStepRunner};
+        use crate::infrastructure::event_bus::EventBus;
+        use std::sync::Arc;
+
+        let test = "a_step_that_leaves_its_long_input_unread_still_ends";
+        let Some(docker) = container_engine(test).await else {
+            return;
+        };
+        let runner = container_runner(docker, Arc::new(EventBus::new(16)));
+        let run = async |command: &str, input: usize| {
+            let input = vec![b'x'; input];
+            let limit = std::time::Duration::from_secs(10);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                runner.run_step(shell_step(command, Some(input), limit)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{command}: it ran on past its limit"))
+        };
+        // More than any buffer on its way takes, and as much as one may.
+        let (long, buffered) = (8 * 1024 * 1024, 150_000);
+        for (command, input, code) in [
+            ("echo ready", long, 0),
+            ("sleep 2; echo ready; exit 3", long, 3),
+            ("echo ready", buffered, 0),
+            ("sleep 2; echo ready", buffered, 0),
+        ] {
+            let result = run(command, input)
+                .await
+                .unwrap_or_else(|e| panic!("{command}: {e}"));
+            assert_eq!(
+                (result.exit_code, &*result.stdout),
+                (code, "ready\n"),
+                "{command}"
+            );
+        }
+        let ended = run("sleep 300", long).await;
+        assert!(
+            matches!(ended, Err(ContainerStepError::TimeoutExpired { .. })),
+            "{ended:?}"
         );
+    }
+
+    /// A container left by a process that died is read from the engine's log,
+    /// all of it. Needs a container engine.
+    #[tokio::test]
+    async fn a_left_step_that_prints_much_is_read_whole() {
+        use crate::application::git_test_server::{
+            container_engine, container_runner, STEP_TEST_IMAGE,
+        };
+        use crate::domain::runtime::ContainerStepRunner;
+        use crate::infrastructure::event_bus::EventBus;
+        use std::sync::Arc;
+
+        let test = "a_left_step_that_prints_much_is_read_whole";
+        let Some(docker) = container_engine(test).await else {
+            return;
+        };
+        let bus = Arc::new(EventBus::new(16));
+        let mut events = bus.subscribe();
+        let runner = container_runner(docker.clone(), bus);
+        let limit = std::time::Duration::from_secs(60);
+        // A step that outlives its output is read so, too.
+        let closes = "echo said; exec >&- 2>&-; sleep 8; exit 3";
+        let result = runner
+            .run_step(shell_step(closes, None, limit))
+            .await
+            .expect("a step runs");
+        assert_eq!((result.exit_code, &*result.stdout), (3, "said\n"));
+        // The image is there once a step has run.
+        runner
+            .run_step(shell_step("true", None, limit))
+            .await
+            .expect("a step runs");
+        assert_eq!(printed(&mut events).await, (0, 0));
+        let command = format!("sleep 2; {MANY_LINES}");
+        let left = docker
+            .create_container(
+                Some(bollard::query_parameters::CreateContainerOptions {
+                    name: Some(format!("aegis-step-left-{}", uuid::Uuid::new_v4())),
+                    platform: String::new(),
+                }),
+                bollard::models::ContainerCreateBody {
+                    image: Some(STEP_TEST_IMAGE.to_string()),
+                    cmd: Some(vec!["sh".to_string(), "-c".to_string(), command]),
+                    host_config: Some(bollard::models::HostConfig {
+                        log_config: Some(super::step_log_config()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a container")
+            .id;
+        docker
+            .start_container(&left, None)
+            .await
+            .expect("the container starts");
+        let result = runner
+            .resume_step(&left, shell_step(MANY_LINES, None, limit))
+            .await
+            .expect("the step is taken over");
+        assert_eq!(result.exit_code, 0);
+        assert!(result.stdout.starts_with("FIRST-LINE-A\n1\n2\n"));
+        assert!(result.stdout.ends_with("\n420000\nLAST-LINE-A\n"));
+        assert_eq!(printed(&mut events).await, (MANY_LINES_BYTES, 0));
     }
 
     /// `storage-faults`, 2026-12-12: a git step on node-2 (Podman 4.9.3),
