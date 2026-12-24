@@ -18,6 +18,7 @@ use crate::domain::runtime::{
     ContainerStepConfig, ContainerStepError, ContainerStepRunner, LeftStep, RunEndpoint,
 };
 use crate::domain::shared_kernel::VolumeId;
+use crate::domain::step_output::KeptOutput;
 pub use crate::domain::workflow::RUN_ATTACHMENTS_VOLUME;
 use crate::domain::workflow::{run_repository_volume, RUN_REPOSITORY_VOLUME};
 use crate::domain::workflow::{ContainerRunConfig, ParallelCompletionStrategy, StateName};
@@ -226,11 +227,13 @@ pub trait StepNetworks: Send + Sync {
 }
 
 /// How a step starts: the id its volumes are mounted under, the worker's call
-/// it is for, and the container it takes over, if its last try left one.
+/// it is for, the container it takes over, if its last try left one, and the
+/// secrets its environment holds.
 struct StepStart {
     mounts: ExecutionId,
     call: Option<String>,
     taken: Option<LeftStep>,
+    secrets: std::collections::HashMap<crate::domain::workspace_secrets::SecretRef, String>,
 }
 
 /// The CA a step with a `tls: terminate` rule verifies that host by (AEGIS
@@ -1191,6 +1194,7 @@ impl RunContainerStepUseCase {
                 .map_or_else(|| mount_id_of(&input), |left| left.mounts),
             call,
             taken,
+            secrets: Default::default(),
         };
         let result = match step_run_ca(networks.as_ref(), run, &input, &endpoint).await {
             Ok(run_ca) => {
@@ -1313,7 +1317,7 @@ impl RunContainerStepUseCase {
     async fn run_placed(
         &self,
         mut input: RunContainerStepInput,
-        start: StepStart,
+        mut start: StepStart,
         endpoint: crate::domain::runtime::RunEndpoint,
         run_ca: Option<String>,
         environment: Option<&str>,
@@ -1335,6 +1339,7 @@ impl RunContainerStepUseCase {
                 return Err(refused);
             }
         };
+        start.secrets = secrets.clone();
         let staged = match self.mount_run_attachments(&mut input, step).await {
             Ok(staged) => staged,
             Err(refused) => {
@@ -1365,7 +1370,10 @@ impl RunContainerStepUseCase {
             .await;
         self.put_back(step);
         self.remove_attachments(staged).await;
-        // The run's record and the workflow never see a secret's value.
+        // The run's record and the workflow never see a secret's value. The
+        // runner takes each out before it cuts a long output, since half a
+        // secret is found by nobody; what it answers is looked at again here,
+        // whichever runner it is.
         let mut output = result?;
         if let (Some(plan), Some(files), Some(run)) = (plan, self.files.get(), identity.1) {
             let collected = std::mem::take(&mut output.collected);
@@ -1788,6 +1796,7 @@ impl RunContainerStepUseCase {
             mounts: input.execution_id,
             call: None,
             taken: None,
+            secrets: Default::default(),
         };
         self.execute_with(input, start, endpoint, Vec::new(), Vec::new(), None)
             .await
@@ -1862,6 +1871,7 @@ impl RunContainerStepUseCase {
                 files: Vec::new(),
                 restore: restore.clone(),
                 collect: collect.clone(),
+                output: KeptOutput::of_a_run_step(start.secrets.clone()),
             };
             let config = match &run_ca {
                 Some(ca) => config.trusting_run_ca(ca.clone()),
@@ -2595,6 +2605,15 @@ mod tests {
         assert_eq!(
             runner.recorded_configs()[0].env["CLOUDFLARE_API_TOKEN"],
             "cf-T0K3N-value"
+        );
+        assert_eq!(
+            runner.recorded_configs()[0]
+                .output
+                .secrets
+                .values()
+                .collect::<Vec<_>>(),
+            ["cf-T0K3N-value"],
+            "the runner takes it out before it cuts the output"
         );
         assert_eq!(
             out.stdout,

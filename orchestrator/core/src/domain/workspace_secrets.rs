@@ -90,14 +90,25 @@ pub fn render(
     Ok(out)
 }
 
-/// `text` with every value replaced by `[secret PATH#FIELD]`, longest first.
+/// The shortest value taken out of an output: a shorter one is no secret and
+/// would be found everywhere.
+pub const SHORTEST_SCRUBBED: usize = 4;
+
+/// What stands in an output in place of `reference`'s value.
+pub fn scrubbed_as(reference: &SecretRef) -> String {
+    format!("[secret {}#{}]", reference.path, reference.field)
+}
+
+/// `text` with every value replaced by [`scrubbed_as`], longest first.
 pub fn scrub(text: &str, values: &std::collections::HashMap<SecretRef, String>) -> String {
-    let mut by_len: Vec<(&SecretRef, &String)> =
-        values.iter().filter(|(_, v)| v.len() >= 4).collect();
+    let mut by_len: Vec<(&SecretRef, &String)> = values
+        .iter()
+        .filter(|(_, v)| v.len() >= SHORTEST_SCRUBBED)
+        .collect();
     by_len.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
     let mut s = text.to_string();
     for (r, v) in by_len {
-        s = s.replace(v.as_str(), &format!("[secret {}#{}]", r.path, r.field));
+        s = s.replace(v.as_str(), &scrubbed_as(r));
     }
     s
 }

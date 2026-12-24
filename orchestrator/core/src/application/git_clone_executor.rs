@@ -59,6 +59,7 @@ use crate::domain::runtime::{
 };
 use crate::domain::secrets::{SensitiveBytes, SensitiveString};
 use crate::domain::shared_kernel::ImagePullPolicy;
+use crate::domain::step_output::KeptOutput;
 use crate::domain::volume::{Volume, VolumeBackend, VolumeId};
 use crate::domain::workflow::StateName;
 use crate::infrastructure::secrets_manager::SecretsManager;
@@ -110,8 +111,8 @@ pub const PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN: &str =
 pub const DIFF_TOO_LARGE: &str =
     "the diff is larger than 1 MiB; commit or narrow the change and ask again";
 
-/// The most a step's standard output carries: the container step runner
-/// keeps 1 MiB of each stream and drops the rest without saying so.
+/// The most of a step's standard output that is read. A longer one is kept
+/// as [`KeptOutput::beginning`] keeps it, which is longer than this too.
 const STEP_OUTPUT_CAP: usize = 1024 * 1024;
 
 /// The exit status the commit step uses for a tree with nothing to commit.
@@ -621,6 +622,7 @@ impl EphemeralCliEngine {
             files: Vec::new(),
             restore: Vec::new(),
             collect: Vec::new(),
+            output: KeptOutput::beginning(),
         };
 
         let result = self.runner.run_step(cfg).await.map_err(|e| {
@@ -2662,6 +2664,7 @@ mod credential_tests {
             files: Vec::new(),
             restore: Vec::new(),
             collect: Vec::new(),
+            output: KeptOutput::beginning(),
         };
         let started = std::time::Instant::now();
         let result =

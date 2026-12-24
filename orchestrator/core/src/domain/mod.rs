@@ -112,6 +112,7 @@ pub mod seal_session_repository;
 pub mod secrets;
 pub mod security_context;
 pub mod shared_kernel;
+pub mod step_output;
 pub mod stimulus;
 pub mod storage;
 pub mod supervisor;

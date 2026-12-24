@@ -669,6 +669,10 @@ pub struct ContainerStepConfig {
     /// Paths read out of the stopped container before it is removed (E7
     /// item 4, E8 item 2), each request into its own directory.
     pub collect: Vec<CollectRequest>,
+
+    /// What is kept of its standard output and error, and which secrets are
+    /// taken out of them first.
+    pub output: crate::domain::step_output::KeptOutput,
 }
 
 /// Where a container that trusts its run's CA finds it (AEGIS ADR-169 D3):
@@ -751,10 +755,10 @@ pub struct ContainerStepResult {
     /// Process exit code (0 = success by convention)
     pub exit_code: i32,
 
-    /// Captured stdout (tail-truncated at 1 MiB)
+    /// What the config's `output` keeps of its stdout
     pub stdout: String,
 
-    /// Captured stderr (tail-truncated at 1 MiB)
+    /// What the config's `output` keeps of its stderr
     pub stderr: String,
 
     /// Wall-clock duration of the container execution in milliseconds

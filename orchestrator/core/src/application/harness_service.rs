@@ -52,6 +52,7 @@ use crate::domain::runtime::{
 use crate::domain::runtime_registry::StandardRuntimeRegistry;
 use crate::domain::secrets::SensitiveBytes;
 use crate::domain::shared_kernel::{ImagePullPolicy, TenantId};
+use crate::domain::step_output::KeptOutput;
 use crate::domain::volume::{AccessMode, StorageClass, VolumeOwnership};
 use crate::domain::workflow::StateName;
 use crate::domain::workspace_secrets::{
@@ -653,6 +654,8 @@ impl HarnessService {
             },
             restore: Vec::new(),
             collect: Vec::new(),
+            // It says what it used on its last line.
+            output: KeptOutput::both_ends(),
         }
     }
 

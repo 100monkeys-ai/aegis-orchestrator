@@ -950,6 +950,7 @@ impl ToolInvocationService {
             files: program_container_files(&program.files, Some(&sample.to_string())),
             restore: Vec::new(),
             collect: Vec::new(),
+            output: crate::domain::step_output::KeptOutput::both_ends(),
         };
         let result = match runner.run_step(config).await {
             Ok(result) => result,

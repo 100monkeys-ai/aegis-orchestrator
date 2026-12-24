@@ -10,7 +10,7 @@
 //! - Pull container image using shared [`crate::infrastructure::image_manager::DockerImageManager`]
 //! - Apply optional resource limits (CPU millicores, memory, timeout)
 //! - Mount volumes via FUSE transport (gRPC daemon or local FUSE daemon — ADR-107)
-//! - Stream stdout/stderr from the container with a 1 MiB cap per stream
+//! - Keep of its stdout and stderr what the step's config asks for, in bounded memory
 //! - Return exit code, captured output, and duration to the application layer
 //! - Publish [`ContainerRunEvent`] domain events for audit trail and Cortex learning
 //! - Always remove the container on completion or error (no leaked resources)
@@ -29,6 +29,7 @@ use crate::domain::runtime::{
     ContainerVolumeMount, InstanceId,
 };
 use crate::domain::secrets::AccessContext;
+use crate::domain::step_output::{CapturedStream, KeptOutput, StreamCapture};
 use crate::domain::volume::VolumeId;
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::image_manager::DockerImageManager;
@@ -48,9 +49,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::time::{timeout, Duration};
 use tracing::{debug, error, info, warn};
-
-// 1 MiB cap per stream (stdout/stderr) to prevent runaway output from flooding memory.
-const STREAM_BYTES_CAP: usize = 1_048_576;
 
 /// Timeout for gRPC FUSE mount/unmount operations.
 pub(crate) const FUSE_GRPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1367,8 +1365,13 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         // ─── 9. Stream logs + wait with optional timeout ──────────────────────
         let timeout_duration = config.resources.as_ref().and_then(|r| r.timeout);
 
-        let capture_result =
-            capture_logs_and_wait(&self.docker, &container_id, timeout_duration).await;
+        let capture_result = capture_logs_and_wait(
+            &self.docker,
+            &container_id,
+            timeout_duration,
+            &config.output,
+        )
+        .await;
 
         // ─── 9b. Read the paths the step keeps (E7 item 4, E8 item 2) ────────
         let collected = match &capture_result {
@@ -1539,7 +1542,8 @@ impl ContainerStepRunnerImpl {
         let mut container_guard =
             StepContainerGuard::new(self.docker.clone(), container.to_string());
         let timeout_duration = config.resources.as_ref().and_then(|r| r.timeout);
-        let capture_result = capture_logs_and_wait(&self.docker, container, timeout_duration).await;
+        let capture_result =
+            capture_logs_and_wait(&self.docker, container, timeout_duration, &config.output).await;
         let collected = match &capture_result {
             Ok(captured) => {
                 self.collect_paths(container, &config, captured.exit_code)
@@ -1658,8 +1662,8 @@ impl ContainerStepRunnerImpl {
                 let result = ContainerStepResult {
                     collected,
                     exit_code: captured.exit_code,
-                    stdout: captured.stdout,
-                    stderr: captured.stderr,
+                    stdout: captured.stdout.text,
+                    stderr: captured.stderr.text,
                     duration_ms,
                 };
 
@@ -1677,8 +1681,8 @@ impl ContainerStepRunnerImpl {
                             state_name: config.state_name.to_string(),
                             step_name: config.name.clone(),
                             exit_code: result.exit_code,
-                            stdout_bytes: result.stdout.len() as u64,
-                            stderr_bytes: result.stderr.len() as u64,
+                            stdout_bytes: captured.stdout.written,
+                            stderr_bytes: captured.stderr.written,
                             duration_ms,
                             completed_at: Utc::now(),
                         },
@@ -1710,8 +1714,8 @@ impl ContainerStepRunnerImpl {
 
 struct CapturedOutput {
     exit_code: i32,
-    stdout: String,
-    stderr: String,
+    stdout: CapturedStream,
+    stderr: CapturedStream,
 }
 
 enum CaptureError {
@@ -1725,11 +1729,12 @@ const UNBOUNDED_FOLLOW: Duration = Duration::from_secs(u32::MAX as u64);
 
 /// Stream stdout/stderr from a started container and wait for it to exit.
 /// Applies an optional `timeout_duration` around the entire wait window.
-/// Truncates each stream at [`STREAM_BYTES_CAP`] bytes.
+/// `keep` says what is kept of each stream.
 async fn capture_logs_and_wait(
     docker: &Docker,
     container_id: &str,
     timeout_duration: Option<Duration>,
+    keep: &KeptOutput,
 ) -> Result<CapturedOutput, CaptureError> {
     let fut = do_capture(
         docker,
@@ -1737,6 +1742,7 @@ async fn capture_logs_and_wait(
         timeout_duration
             .map(|d| d.saturating_add(FOLLOW_MARGIN))
             .unwrap_or(UNBOUNDED_FOLLOW),
+        keep,
     );
 
     if let Some(dur) = timeout_duration {
@@ -1755,6 +1761,7 @@ async fn do_capture(
     docker: &Docker,
     container_id: &str,
     follow_budget: Duration,
+    keep: &KeptOutput,
 ) -> Result<CapturedOutput, CaptureError> {
     // Stream logs with follow=true — this blocks until the container stops.
     let log_opts = LogsOptions {
@@ -1771,29 +1778,13 @@ async fn do_capture(
     let follower = docker.clone().with_timeout(follow_budget);
     let mut log_stream = follower.logs(container_id, Some(log_opts));
 
-    let mut stdout_bytes: usize = 0;
-    let mut stderr_bytes: usize = 0;
-    let mut stdout_buf = String::new();
-    let mut stderr_buf = String::new();
+    let mut stdout = StreamCapture::new(keep);
+    let mut stderr = StreamCapture::new(keep);
 
     while let Some(msg) = log_stream.next().await {
         match msg {
-            Ok(LogOutput::StdOut { message }) => {
-                if stdout_bytes < STREAM_BYTES_CAP {
-                    let remaining = STREAM_BYTES_CAP - stdout_bytes;
-                    let chunk = String::from_utf8_lossy(&message);
-                    stdout_buf.push_str(&chunk[..chunk.floor_char_boundary(remaining)]);
-                    stdout_bytes += message.len();
-                }
-            }
-            Ok(LogOutput::StdErr { message }) => {
-                if stderr_bytes < STREAM_BYTES_CAP {
-                    let remaining = STREAM_BYTES_CAP - stderr_bytes;
-                    let chunk = String::from_utf8_lossy(&message);
-                    stderr_buf.push_str(&chunk[..chunk.floor_char_boundary(remaining)]);
-                    stderr_bytes += message.len();
-                }
-            }
+            Ok(LogOutput::StdOut { message }) => stdout.take(&message),
+            Ok(LogOutput::StdErr { message }) => stderr.take(&message),
             Ok(_) => {}
             Err(e) => {
                 return Err(CaptureError::Docker(format!("logs stream error: {e}")));
@@ -1844,8 +1835,8 @@ async fn do_capture(
 
     Ok(CapturedOutput {
         exit_code,
-        stdout: stdout_buf,
-        stderr: stderr_buf,
+        stdout: stdout.finish(),
+        stderr: stderr.finish(),
     })
 }
 
@@ -2548,6 +2539,7 @@ mod tests {
         unrecognised_registry_credentials_message, ContainerStepRunnerConfig, ListedContainer,
         STEP_CONTAINER_PREFIX,
     };
+    use crate::domain::step_output::KeptOutput;
 
     /// A run step's container says whose it is, so the core that starts
     /// after its own died can tell a step sent again from any other (zaru
@@ -2598,6 +2590,7 @@ mod tests {
             files: Vec::new(),
             restore: Vec::new(),
             collect: Vec::new(),
+            output: KeptOutput::both_ends(),
         };
         let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let labels = step_labels("dead", &config, mounts, Some("call-7"), now).unwrap();
@@ -2902,6 +2895,7 @@ mod tests {
             files: Vec::new(),
             restore: Vec::new(),
             collect: Vec::new(),
+            output: KeptOutput::both_ends(),
         };
 
         let stranger = VolumeId::new().0.to_string();
@@ -2981,6 +2975,7 @@ mod tests {
             &docker,
             "quiet-step",
             Some(std::time::Duration::from_secs(30)),
+            &KeptOutput::both_ends(),
         )
         .await;
         let _ = std::fs::remove_file(&socket);
@@ -2988,7 +2983,7 @@ mod tests {
         match captured {
             Ok(out) => {
                 assert_eq!(out.exit_code, 0);
-                assert_eq!(out.stdout, "done\n");
+                assert_eq!(out.stdout.text, "done\n");
             }
             Err(super::CaptureError::Docker(e)) => panic!("the quiet step failed: {e}"),
             Err(super::CaptureError::Timeout { timeout_secs }) => {
@@ -2997,13 +2992,8 @@ mod tests {
         }
     }
 
-    /// Output past the cap is cut between two characters. Before, a step
-    /// whose cap fell inside one (an accent, a box-drawing line) panicked
-    /// where its output was read, and its exit status was lost.
-    #[tokio::test]
-    async fn output_is_cut_at_the_cap_between_two_characters() {
-        let mut output = vec![b'a'; super::STREAM_BYTES_CAP - 1];
-        output.extend_from_slice("\u{e9}t\u{e9}\n".as_bytes());
+    /// What is captured of a step that writes `output` to its stdout.
+    async fn captured_of(output: Vec<u8>, keep: &KeptOutput) -> super::CapturedOutput {
         let socket = engine_writing(std::time::Duration::ZERO, output).await;
         let docker = bollard::Docker::connect_with_unix(
             socket.to_str().expect("a UTF-8 socket path"),
@@ -3011,21 +3001,55 @@ mod tests {
             bollard::API_DEFAULT_VERSION,
         )
         .expect("a client on the engine socket");
-
         let captured = capture_logs_and_wait(
             &docker,
             "loud-step",
             Some(std::time::Duration::from_secs(30)),
+            keep,
         )
         .await;
         let _ = std::fs::remove_file(&socket);
-
-        let Ok(out) = captured else {
+        let Ok(captured) = captured else {
             panic!("the step's output was not read");
         };
+        captured
+    }
+
+    /// 1 MiB was once where an output was cut, inside a character if one lay
+    /// there: that panicked, and what came after it was lost.
+    #[tokio::test]
+    async fn a_step_that_prints_past_1_mib_keeps_its_last_line() {
+        let mut output = vec![b'a'; 1_048_575];
+        output.extend_from_slice("──\n97 passed\n".as_bytes());
+        let written = output.len() as u64;
+        let out = captured_of(output, &KeptOutput::of_a_run_step(Default::default())).await;
         assert_eq!(out.exit_code, 0);
-        assert_eq!(out.stdout.len(), super::STREAM_BYTES_CAP - 1);
-        assert!(out.stdout.bytes().all(|byte| byte == b'a'));
+        assert_eq!(out.stdout.written, written);
+        assert!(out.stdout.text.starts_with("aaaa"));
+        assert!(out.stdout.text.ends_with("a──\n97 passed\n"));
+        assert!(out.stdout.text.contains("bytes left out here"));
+        assert!(out.stdout.text.len() < 257 * 1024);
+    }
+
+    /// The secret lies across the end of what is kept of the beginning.
+    #[tokio::test]
+    async fn a_secret_where_the_output_is_cut_is_not_kept_in_part() {
+        use crate::domain::workspace_secrets::SecretRef;
+        let secret = "cf-T0K3N-0123456789";
+        let token = SecretRef::parse("cloudflare/zaru#api_token").unwrap();
+        let keep = KeptOutput::of_a_run_step([(token, secret.to_string())].into());
+        for edge in [keep.first, keep.last] {
+            let mut output = vec![b'a'; edge - 8];
+            output.extend_from_slice(secret.as_bytes());
+            output.resize(1_048_576, b'a');
+            if edge == keep.last {
+                output.reverse();
+                let at = output.len() - (edge - 8) - secret.len();
+                output[at..at + secret.len()].copy_from_slice(secret.as_bytes());
+            }
+            let text = captured_of(output, &keep).await.stdout.text;
+            assert!(!text.contains("cf-T") && !text.contains("6789"));
+        }
     }
 
     /// A step container whose process died is one no runner removes: named
@@ -3356,6 +3380,7 @@ mod tests {
             files: Vec::new(),
             restore: Vec::new(),
             collect: Vec::new(),
+            output: KeptOutput::both_ends(),
         };
 
         assert!(config.read_only_root_filesystem);
@@ -3560,6 +3585,7 @@ mod tests {
             files: Vec::new(),
             restore: Vec::new(),
             collect: Vec::new(),
+            output: KeptOutput::both_ends(),
         };
 
         // While the step sleeps, read what the engine shows about it.
@@ -3625,6 +3651,76 @@ mod tests {
         );
     }
 
+    /// A step that prints much more than is kept ends as its command did, and
+    /// the event of its end says how much it printed. Needs a container
+    /// engine (see `container_engine`).
+    #[tokio::test]
+    async fn a_step_that_prints_64_mib_ends_as_its_command_did() {
+        use crate::application::git_test_server::{container_engine, container_runner};
+        use crate::domain::events::ContainerRunEvent;
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::runtime::ContainerStepRunner;
+        use crate::domain::shared_kernel::ImagePullPolicy;
+        use crate::domain::workflow::StateName;
+        use crate::infrastructure::event_bus::{DomainEvent, EventBus};
+        use std::sync::Arc;
+
+        let test = "a_step_that_prints_64_mib_ends_as_its_command_did";
+        let Some(docker) = container_engine(test).await else {
+            return;
+        };
+        let bus = Arc::new(EventBus::new(16));
+        let mut events = bus.subscribe();
+        let runner = container_runner(docker, bus);
+        let config = ContainerStepConfig {
+            name: "loud".to_string(),
+            image: crate::application::git_test_server::STEP_TEST_IMAGE.to_string(),
+            image_pull_policy: ImagePullPolicy::IfNotPresent,
+            entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
+            command: vec![
+                "echo it began; head -c 67108864 /dev/zero | tr '\\0' x; echo; echo 97 passed ──"
+                    .to_string(),
+            ],
+            stdin: None,
+            env: HashMap::new(),
+            workdir: None,
+            volumes: vec![],
+            resources: None,
+            registry_credentials: None,
+            tenant_id: None,
+            execution_id: ExecutionId::new(),
+            state_name: StateName::new("LOUD").unwrap(),
+            read_only_root_filesystem: true,
+            run_as_user: None,
+            network_mode: None,
+            run_endpoint: None,
+            workflow_execution_id: None,
+            files: Vec::new(),
+            restore: Vec::new(),
+            collect: Vec::new(),
+            output: KeptOutput::of_a_run_step(Default::default()),
+        };
+        let result = runner.run_step(config).await.expect("the step runs");
+
+        assert_eq!(result.exit_code, 0);
+        assert!(result.stdout.starts_with("it began\nxxx"));
+        assert!(result.stdout.ends_with("\n97 passed ──\n"));
+        assert!(result.stdout.len() < 257 * 1024);
+        let printed = loop {
+            if let DomainEvent::ContainerRun(ContainerRunEvent::ContainerRunCompleted {
+                stdout_bytes,
+                ..
+            }) = events.recv().await.expect("the event of the step's end")
+            {
+                break stdout_bytes;
+            }
+        };
+        assert_eq!(
+            printed,
+            ("it began\n".len() + 67_108_864 + "\n97 passed ──\n".len()) as u64
+        );
+    }
+
     /// `storage-faults`, 2026-12-12: a git step on node-2 (Podman 4.9.3),
     /// handed its credential on standard input and writing nothing, ran on
     /// past its 30-minute timeout: no request after its start reached the
@@ -3680,6 +3776,7 @@ mod tests {
             files: Vec::new(),
             restore: Vec::new(),
             collect: Vec::new(),
+            output: KeptOutput::both_ends(),
         };
 
         let started = std::time::Instant::now();
@@ -3786,6 +3883,7 @@ mod tests {
             files: Vec::new(),
             restore: Vec::new(),
             collect: Vec::new(),
+            output: KeptOutput::both_ends(),
         };
 
         let mut filters = HashMap::new();
