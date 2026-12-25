@@ -11,8 +11,9 @@
 use aegis_orchestrator_core::domain::network_layer::{
     RunNetwork, RunNetworkKind, RunNetworkProvider,
 };
+use aegis_orchestrator_core::domain::runtime::RunEndpoint;
 use aegis_orchestrator_core::infrastructure::network_layer::{
-    tenant_host_config, EngineRunNetworkProvider,
+    tenant_host_config, widened_setting, EngineRunNetworkProvider,
 };
 use bollard::Docker;
 use std::process::Command;
@@ -69,9 +70,18 @@ impl Runtime {
     }
 }
 
+/// A place on `network`. The probe is handed neither of its addresses.
+fn endpoint_on(network: &RunNetwork) -> RunEndpoint {
+    RunEndpoint {
+        network: network.name.clone(),
+        address: std::net::Ipv4Addr::new(10, 89, 0, 3),
+        nal_address: std::net::Ipv4Addr::new(10, 89, 0, 2),
+    }
+}
+
 /// Run the probe in a container on `network`, as a tenant container is run.
 fn probe(runtime: &Runtime, network: &RunNetwork) -> String {
-    let host = tenant_host_config(network);
+    let host = tenant_host_config(&endpoint_on(network), None);
     let mut args: Vec<String> = vec!["run".into(), "--rm".into()];
     args.push(format!(
         "--network={}",
@@ -79,6 +89,9 @@ fn probe(runtime: &Runtime, network: &RunNetwork) -> String {
     ));
     for cap in host.cap_drop.clone().unwrap_or_default() {
         args.push(format!("--cap-drop={cap}"));
+    }
+    for cap in host.cap_add.clone().unwrap_or_default() {
+        args.push(format!("--cap-add={cap}"));
     }
     for opt in host.security_opt.clone().unwrap_or_default() {
         args.push(format!("--security-opt={opt}"));
@@ -325,8 +338,11 @@ fn a_tenant_container_has_no_host_network_and_no_privileged_escape() {
         kind: RunNetworkKind::Steps,
         subnet: None,
     };
-    let host = tenant_host_config(&network);
+    let endpoint = endpoint_on(&network);
+    let host = tenant_host_config(&endpoint, None);
+    assert_eq!(widened_setting(&host, Some(&endpoint)), None);
     assert_eq!(host.network_mode.as_deref(), Some(network.name.as_str()));
+    assert_eq!(host.dns, Some(vec!["10.89.0.2".to_string()]));
     assert_ne!(host.privileged, Some(true));
     assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
     assert!(host

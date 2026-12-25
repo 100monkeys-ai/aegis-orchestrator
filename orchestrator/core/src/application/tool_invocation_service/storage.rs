@@ -1641,6 +1641,21 @@ impl ToolInvocationService {
             return approval;
         }
         approval.approval = workflow.approval_of_matched_step(state);
+        // The version's registration consents to what it fixes. What a run
+        // fills in of a root step is consented to in a team only when the
+        // owner, an admin or landed files chose it (ADR-164, zaru Q-127).
+        if approval.approval == StepApproval::Unattended
+            && workflow.run_fills_in_root_step(state)
+            && !self.input_needs_no_answer(tenant_id, run.as_ref()).await
+        {
+            tracing::info!(
+                execution_id = %execution_id,
+                state = %state,
+                tool_name = %tool,
+                "An unattended root step the run fills in asks: neither the owner, an admin nor landed files chose its input"
+            );
+            approval.approval = StepApproval::Ask;
+        }
         approval
     }
 
@@ -1709,8 +1724,89 @@ impl ToolInvocationService {
         // this tenant: no one here consented to it running unattended.
         if &workflow.tenant_id == tenant_id {
             approval.approval = workflow.approval_of_tool(tool);
+            if approval.approval == StepApproval::Unattended
+                && crate::domain::workflow::is_an_agents_root_call(
+                    tool,
+                    found.workload_initiator.is_some(),
+                )
+                && !self.input_needs_no_answer(tenant_id, Some(&found)).await
+            {
+                approval.approval = StepApproval::Ask;
+            }
         }
         Some(approval)
+    }
+
+    /// Whether a root step `run` fills in asks no one. Outside a team it never
+    /// asks: only a team has members who are not its managers. In a team it
+    /// asks no one when what the run fills in was chosen by the team's owner
+    /// or an admin now, themselves or through a schedule or a webhook of
+    /// theirs, or by landed files a CI run started from by itself. A run that
+    /// cannot be read, or does not say, needs an answer there.
+    async fn input_needs_no_answer(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        run: Option<&crate::domain::workflow::WorkflowExecution>,
+    ) -> bool {
+        use crate::domain::workflow::InputChooser;
+        if !tenant_id.is_team() {
+            return true;
+        }
+        match run.map(|run| run.input_chooser()) {
+            Some(InputChooser::LandedFiles) => true,
+            Some(InputChooser::Person(person)) => match &self.tool_approval_service {
+                Some(approvals) => approvals.is_approver(tenant_id, person).await,
+                None => false,
+            },
+            Some(InputChooser::Unknown) | None => false,
+        }
+    }
+
+    /// Whether the call `execution_id` makes comes from a workflow run, or an
+    /// agent started on its own, whose record does not say who chose its
+    /// input: from the run's own agent, or from an execution under either. A
+    /// run that is not found does not say; a record that cannot be read
+    /// refuses the call; a call of neither is its person's.
+    pub(super) async fn called_from_a_run_of_unknown_input(
+        &self,
+        execution_id: crate::domain::execution::ExecutionId,
+    ) -> Result<bool, SealSessionError> {
+        let Some(mut execution) = self.execution_record(execution_id).await? else {
+            return Ok(false);
+        };
+        loop {
+            if execution.input.input_chooser_unknown() {
+                return Ok(true);
+            }
+            if execution.input.workflow_execution_id.is_some() {
+                break;
+            }
+            let Some(parent) = execution.hierarchy.parent_execution_id else {
+                return Ok(false);
+            };
+            let Some(found) = self.execution_record(parent).await? else {
+                return Ok(true);
+            };
+            execution = found;
+        }
+        let run = match (
+            execution.input.workflow_execution_id,
+            self.workflow_execution_repo.as_ref(),
+        ) {
+            (Some(run), Some(runs)) => runs
+                .find_by_id_for_tenant(
+                    &execution.tenant_id,
+                    crate::domain::execution::ExecutionId(run),
+                )
+                .await
+                .map_err(|e| {
+                    SealSessionError::InternalError(format!("{RUN_RECORD_UNREADABLE}: {e}"))
+                })?,
+            _ => None,
+        };
+        Ok(run.is_none_or(|run| {
+            run.input_chooser() == crate::domain::workflow::InputChooser::Unknown
+        }))
     }
 
     /// The profile a run's gated step is held to: a workflow run's record's,

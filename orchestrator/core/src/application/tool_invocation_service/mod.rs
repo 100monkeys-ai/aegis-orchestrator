@@ -36,6 +36,8 @@ mod profile_aegis_tests;
 mod provider_states;
 mod repository_args;
 #[cfg(test)]
+mod run_input_tests;
+#[cfg(test)]
 mod run_record_tests;
 mod run_steps;
 mod runtime;
@@ -223,6 +225,9 @@ pub struct ToolInvocationService {
     /// ADR-147 Update `tree-by-signed-links-2026-12-23`). Unset: none, and
     /// every file is read with `blobs.get`.
     tree_links: std::sync::OnceLock<tree_links::TreeLinks>,
+    /// How far the copy of each run's tree is, while it is copied: the files
+    /// copied, and all (zaru ITEM-2054).
+    tree_copies: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, (u64, u64)>>,
     /// The mail tools (AEGIS ADR-125 D4): the acting person's mailbox and
     /// the connector their sessions open over. `None`: every mail tool is
     /// answered as not configured.

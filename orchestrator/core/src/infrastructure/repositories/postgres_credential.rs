@@ -367,7 +367,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
             .transpose()
             .map_err(|e| anyhow::anyhow!("Failed to encode credential_template: {e}"))?;
 
-        sqlx::query(
+        let saved = sqlx::query(
             r#"
             INSERT INTO credential_bindings (
                 id, owner_user_id, tenant_id, credential_type, provider,
@@ -379,7 +379,6 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
             ON CONFLICT (id) DO UPDATE SET
                 owner_user_id       = EXCLUDED.owner_user_id,
-                tenant_id           = EXCLUDED.tenant_id,
                 credential_type     = EXCLUDED.credential_type,
                 provider            = EXCLUDED.provider,
                 label               = EXCLUDED.label,
@@ -396,6 +395,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
                 reach               = EXCLUDED.reach,
                 calendar_settings   = EXCLUDED.calendar_settings,
                 credential_template = EXCLUDED.credential_template
+            WHERE credential_bindings.tenant_id = EXCLUDED.tenant_id
             "#,
         )
         .bind(binding.id.0)
@@ -421,6 +421,14 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to save credential binding {}: {e}", binding.id))?;
+        // Only the saving tenant's own row is updated (ADR-056;
+        // aegis-architecture ITEM-476); its grants are left too.
+        anyhow::ensure!(
+            saved.rows_affected() > 0,
+            "credential binding {} is not tenant {}'s; nothing was saved",
+            binding.id,
+            binding.tenant_id.as_str()
+        );
 
         // Replace grants: DELETE existing rows then INSERT the current set.
         sqlx::query("DELETE FROM credential_grants WHERE binding_id = $1")

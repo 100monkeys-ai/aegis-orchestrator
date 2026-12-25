@@ -327,7 +327,7 @@ pub fn manifest_from_tree(
 /// The version of a host state a step applies, by its number and the
 /// SHA-256 of its manifest (AEGIS ADR-157 Update
 /// `host-state-from-the-cut-2026-12-22`, H4).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostStatePin {
     pub version: i32,
     pub manifest_sha256: String,
@@ -499,6 +499,28 @@ impl HostStateSpec {
         }
         state["resources"] = Value::Array(sent);
         (state, left_out)
+    }
+
+    /// The secrets the state declares: each one's name, its `path#field`, and
+    /// the ids of the resources that name it, in the state's order.
+    pub fn secret_uses(&self) -> Vec<(&str, &str, Vec<&str>)> {
+        self.secrets
+            .iter()
+            .map(|(secret, place)| {
+                let names_it = |r: &&Value| {
+                    let mut found = false;
+                    each_string(r, &mut |s| {
+                        found |= placeholders(s)
+                            .iter()
+                            .any(|(_, scope, name)| *scope == "secret" && name == secret);
+                    });
+                    found
+                };
+                let users = self.resources.iter().filter(names_it);
+                let users = users.filter_map(|r| str_field(r, "id")).collect();
+                (secret.as_str(), place.as_str(), users)
+            })
+            .collect()
     }
 
     /// The secrets the state declares, parsed.

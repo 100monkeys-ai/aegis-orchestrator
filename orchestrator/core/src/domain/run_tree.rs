@@ -693,6 +693,12 @@ pub trait RunTrees: Send + Sync {
         .await
     }
 
+    /// The files copied and all files of the tree being materialized for
+    /// `run` on this node, while one is (zaru ITEM-2054).
+    fn copied_files(&self, _run: uuid::Uuid) -> Option<(u64, u64)> {
+        None
+    }
+
     /// The mount of the workflow execution `run`'s tree at `mount_point`,
     /// registered for `execution` (an agent state or a step of the run) so
     /// its container reaches the volume as the run's; `None` when the run

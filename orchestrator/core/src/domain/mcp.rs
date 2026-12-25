@@ -413,7 +413,15 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
     ApprovalDeclaration {
         tool: "aegis.host_state.apply",
         binding_argument: None,
-        approval_summary: Some(&["name", "version", "path", "vars", "manifest_yaml"]),
+        approval_summary: Some(&[
+            "name",
+            "version",
+            "path",
+            "vars",
+            "hosts",
+            "secrets",
+            "manifest_yaml",
+        ]),
     },
     ApprovalDeclaration {
         tool: "aegis.provider_state.apply",

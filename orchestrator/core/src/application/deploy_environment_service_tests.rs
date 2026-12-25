@@ -129,6 +129,23 @@ fn workload(deploy_environment: Option<bool>) -> WorkloadInitiator {
     }
 }
 
+/// A pipeline's run started by hand for `person`: by their agent in the seat
+/// `seat`, or by the person when it is `None`. A `person` of `None` is one
+/// its token does not name.
+fn by_hand(person: Option<&str>, seat: Option<&str>) -> WorkloadInitiator {
+    let mut run = workload(Some(true));
+    run.src["run_event"] = json!("manual");
+    run.src["started_as"] = json!(if seat.is_some() { "agent" } else { "person" });
+    if let Some(person) = person {
+        run.src["started_by_sub"] = json!(person);
+    }
+    if let Some(seat) = seat {
+        run.src["seat_id"] = json!("seat-id");
+        run.src["seat"] = json!(seat);
+    }
+    run
+}
+
 fn cut_input() -> Value {
     json!({ "carbon_pipeline": {
         "run_id": "r-1",
@@ -211,6 +228,29 @@ fn is_entered(step: &EnvironmentStep) -> bool {
     matches!(step, EnvironmentStep::Entered { .. })
 }
 
+/// The cut a run is recorded with is the one its workload's token signed,
+/// never the one its input names.
+#[tokio::test]
+async fn a_runs_cut_is_the_one_its_token_signed() {
+    let f = fixture().await;
+    let mut signed = workload(Some(true));
+    signed.src["run_cut"] = json!("v1.3.0");
+    for (starter, cut) in [
+        (Err(signed), Some("v1.3.0")),
+        (Err(workload(Some(true))), None),
+        (Ok(REVIEWER), None),
+    ] {
+        let run = f.run(cut_input(), starter).await;
+        let execution = f
+            .executions
+            .find_by_id_for_tenant(&f.tenant, ExecutionId(run))
+            .await
+            .unwrap()
+            .expect("the run");
+        assert_eq!(execution.signed_cut(), cut);
+    }
+}
+
 #[tokio::test]
 async fn a_state_that_names_no_environment_runs_as_before() {
     let f = fixture().await;
@@ -264,8 +304,8 @@ async fn a_run_from_elsewhere_is_refused() {
     let run = f.cut_run().await;
     let refused = refusal(f.enter(run, "MIGRATE").await);
     assert!(refused.contains("v1.2.0"), "{refused}");
-    let by_hand = f.run(json!({}), Ok(REVIEWER)).await;
-    let refused = refusal(f.enter(by_hand, "MIGRATE").await);
+    let treeless = f.run(json!({}), Err(workload(Some(true)))).await;
+    let refused = refusal(f.enter(treeless, "MIGRATE").await);
     assert!(refused.contains("no Carbon tree"), "{refused}");
 }
 
@@ -350,8 +390,98 @@ async fn a_denied_review_refuses_every_state_of_the_run() {
     assert!(f.gate.admitted(&f.tenant, run, "DEPLOY").await.is_err());
 }
 
-/// A person's own run: another reviewer sees and answers its card, and its
-/// starter does only where the environment lets them.
+/// aa ITEM-299: what a run started directly in AEGIS deploys from is its own
+/// input's word, so it enters no environment, reviewed or not. The same
+/// input in a run Carbon Forge started is that pipeline's, and enters.
+#[tokio::test]
+async fn a_run_started_directly_enters_no_environment_reviewed_or_not() {
+    for reviewers in [json!([]), json!([REVIEWER, SECOND])] {
+        let f = fixture().await;
+        f.environment(json!({ "reviewers": reviewers, "secret_paths": ["app/production"] }))
+            .await;
+        let direct = f.run(cut_input(), Ok(OUTSIDER)).await;
+        let refused = refusal(f.enter(direct, "MIGRATE").await);
+        assert!(refused.contains("Carbon Forge"), "{refused}");
+        assert!(f.gate.admitted(&f.tenant, direct, "DEPLOY").await.is_err());
+        assert!(f
+            .environments
+            .entry(&f.tenant, direct, "production")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(f
+            .gate
+            .check_run_scope(&f.tenant, direct, "app/production")
+            .await
+            .is_err());
+        let pipeline = f.cut_run().await;
+        assert!(!matches!(
+            f.enter(pipeline, "MIGRATE").await,
+            EnvironmentStep::Refused(_)
+        ));
+    }
+}
+
+/// aa ITEM-299: a run and its review card say who started it, an agent's
+/// seat with its person, and an agent or a person with no seat as that.
+#[tokio::test]
+async fn a_run_and_its_review_card_say_who_started_it() {
+    let f = fixture().await;
+    f.environment(json!({ "reviewers": [REVIEWER] })).await;
+    for (starter, seat, said) in [
+        (
+            by_hand(Some(OUTSIDER), Some("SEAT-3 fleet")),
+            json!({ "id": "seat-id", "name": "SEAT-3 fleet", "session": null }),
+            "SEAT-3 fleet",
+        ),
+        (by_hand(Some(OUTSIDER), None), Value::Null, OUTSIDER),
+    ] {
+        let run = f.run(cut_input(), Err(starter)).await;
+        let card = f.card(run, "MIGRATE").await;
+        let shown = f
+            .approvals
+            .list_for_user(&f.tenant, REVIEWER, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == card)
+            .expect("the reviewer sees the card");
+        assert_eq!(shown.arguments["started_by"]["person"], json!(OUTSIDER));
+        assert_eq!(shown.arguments["started_by"]["seat"], seat);
+        let sentence = shown.arguments["starter"].as_str().unwrap_or_default();
+        assert!(sentence.contains(said), "{sentence}");
+    }
+
+    let direct = f.run(json!({}), Ok(OUTSIDER)).await;
+    let direct = f
+        .executions
+        .find_by_id_for_tenant(&f.tenant, ExecutionId(direct))
+        .await
+        .unwrap()
+        .expect("the run");
+    assert_eq!(
+        json!(direct.started_by()),
+        json!({ "kind": "person", "person": OUTSIDER, "carbon_user": null, "seat": null })
+    );
+}
+
+/// aa ITEM-299: where no one may review their own run, a run started by hand
+/// whose token does not name its person has no reviewer who can be told
+/// apart from them, so it is not let in.
+#[tokio::test]
+async fn a_run_by_hand_that_names_no_person_is_refused_when_self_review_is_prevented() {
+    let f = fixture().await;
+    f.environment(json!({ "reviewers": [REVIEWER], "prevent_self_review": true }))
+        .await;
+    let unnamed = f.run(cut_input(), Err(by_hand(None, None))).await;
+    let refused = refusal(f.enter(unnamed, "MIGRATE").await);
+    assert!(refused.contains("does not name"), "{refused}");
+    // An event's run is nobody's own.
+    f.card(f.cut_run().await, "MIGRATE").await;
+}
+
+/// A run a person's agent started: another reviewer sees and answers its
+/// card, and that person does only where the environment lets them.
 #[tokio::test]
 async fn a_persons_run_is_not_reviewed_by_its_starter_when_prevented() {
     let f = fixture().await;
@@ -360,7 +490,8 @@ async fn a_persons_run_is_not_reviewed_by_its_starter_when_prevented() {
         "prevent_self_review": true,
     }))
     .await;
-    let run = f.run(cut_input(), Ok(REVIEWER)).await;
+    let starter = by_hand(Some(REVIEWER), Some("SEAT-3 fleet"));
+    let run = f.run(cut_input(), Err(starter)).await;
     let card = f.card(run, "MIGRATE").await;
     let own = f
         .answer(card, REVIEWER, ToolApprovalDecision::Once)
@@ -464,68 +595,4 @@ async fn a_scoped_secret_is_refused_outside_its_environment() {
         f.gate.check_scopes(&f.tenant, None, &paths[1..]).await,
         Ok(())
     );
-}
-
-/// aa ITEM-299 (Carbon Forge ADR-0217 D3.9, interim until a person's
-/// dispatch is verified): a run a person starts names its origin in its own
-/// input, which nothing checks. Its `deploys_from` passes only through the
-/// environment's reviewers, so a reviewer-less environment refuses it and
-/// none of its scoped secrets is read; the review card says the origin is
-/// claimed by the input and not verified. A workload's run is unchanged.
-#[tokio::test]
-async fn a_persons_claimed_origin_enters_no_reviewerless_environment() {
-    let f = fixture().await;
-    f.environment(json!({ "secret_paths": ["app/production"] }))
-        .await;
-    let planted = f.run(cut_input(), Ok(OUTSIDER)).await;
-    let refused = refusal(f.enter(planted, "MIGRATE").await);
-    assert!(refused.contains("not verified"), "{refused}");
-    assert!(f.gate.admitted(&f.tenant, planted, "DEPLOY").await.is_err());
-    assert!(f
-        .environments
-        .entry(&f.tenant, planted, "production")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(
-        f.gate
-            .check_run_scope(&f.tenant, planted, "app/production")
-            .await
-            .is_err(),
-        "a scoped secret was read by a run that claimed its origin"
-    );
-    let dispatched = f.cut_run().await;
-    assert!(is_entered(&f.enter(dispatched, "MIGRATE").await));
-}
-
-#[tokio::test]
-async fn a_persons_review_card_marks_its_origin_unverified() {
-    let f = fixture().await;
-    f.environment(json!({ "reviewers": [REVIEWER] })).await;
-    let planted = f.run(cut_input(), Ok(OUTSIDER)).await;
-    let card = f.card(planted, "MIGRATE").await;
-    let shown = f
-        .approvals
-        .list_for_user(&f.tenant, REVIEWER, None)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|r| r.id == card)
-        .expect("the reviewer sees the card");
-    let origin = shown.arguments["deploys_from"].as_str().unwrap_or_default();
-    assert!(
-        origin.contains("claimed by input, unverified"),
-        "the card showed a claimed origin as verified: {origin}"
-    );
-    let dispatched = f.cut_run().await;
-    let card = f.card(dispatched, "MIGRATE").await;
-    let shown = f
-        .approvals
-        .list_for_user(&f.tenant, REVIEWER, None)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|r| r.id == card)
-        .expect("the reviewer sees the card");
-    assert_eq!(shown.arguments["deploys_from"], json!("the cut \"v1.2.0\""));
 }

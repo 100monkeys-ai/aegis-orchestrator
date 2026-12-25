@@ -900,6 +900,50 @@ mod tests {
         );
     }
 
+    /// AEGIS ADR-164 (zaru Q-127): a schedule made or changed from a run that
+    /// does not say who chose its input does not say it either, and a later
+    /// change by its person leaves that as it is.
+    #[tokio::test]
+    async fn a_schedule_from_a_run_says_no_more_of_who_chose_its_input() {
+        use super::super::run_input_tests::with_step_run;
+        for by_hand in [false, true] {
+            let (h, schedules) = with_schedules().await;
+            let h = with_step_run(h, by_hand).await;
+            let run = h.session_for(h.step_execution).await;
+            let person = h.session_for(ExecutionId::new()).await;
+            let mut ids = Vec::new();
+            for token in [&run, &person] {
+                let made = h
+                    .route_tool(token, "aegis.schedule.create", draft(json!({})), None)
+                    .await
+                    .expect("create answers");
+                ids.push(
+                    made["schedule"]["id"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("no schedule made: {made}"))
+                        .to_string(),
+                );
+            }
+            let unknown = |schedule: Schedule| schedule.input_chooser_unknown;
+            assert_eq!(unknown(stored(&schedules, &ids[0]).await), by_hand);
+            assert!(
+                !unknown(stored(&schedules, &ids[1]).await),
+                "a person's own"
+            );
+            for token in [&run, &person] {
+                h.route_tool(
+                    token,
+                    "aegis.schedule.update",
+                    json!({ "schedule_id": ids[1], "input": { "folder": "inbox" } }),
+                    None,
+                )
+                .await
+                .expect("update answers");
+                assert_eq!(unknown(stored(&schedules, &ids[1]).await), by_hand);
+            }
+        }
+    }
+
     /// A refusal of the service is answered with its sentence, and a node
     /// with no schedule service answers every tool as unavailable.
     #[tokio::test]

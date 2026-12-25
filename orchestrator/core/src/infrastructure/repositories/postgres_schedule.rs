@@ -5,7 +5,8 @@
 //! [`PostgresScheduleRepository`] stores schedules and their fires in the
 //! `schedules` and `schedule_fires` tables of migration `048_schedules.sql`
 //! (with the `profile_id` column of `050_profile_scoping.sql`, the
-//! `profile_bounds` of `089_profile_bounds.sql`, and the
+//! `profile_bounds` of `089_profile_bounds.sql`, the
+//! `input_chooser_unknown` of `144_schedule_input_chooser.sql`, and the
 //! nullable `scheduled_time` of `051_schedule_run_now.sql`),
 //! and records a started run's schedule by the `schedule_id` column that
 //! migration adds to `executions` and `workflow_executions` (as a goal's id
@@ -32,7 +33,8 @@ use crate::domain::tenant::TenantId;
 const SCHEDULE_COLUMNS: &str = "id, tenant_id, owner_sub, owner_realm, owner_kind, \
      name, target_kind, target, target_version, intent, input, attachments, \
      repositories, contexts, run_at, cron, timezone, jitter_seconds, state, paused_reason, \
-     temporal_schedule_id, created_at, updated_at, deleted_at, profile_id, profile_bounds";
+     temporal_schedule_id, created_at, updated_at, deleted_at, profile_id, profile_bounds, \
+     input_chooser_unknown";
 
 const FIRE_COLUMNS: &str =
     "id, schedule_id, scheduled_time, fired_at, outcome, execution_id, detail";
@@ -152,6 +154,7 @@ fn hydrate_schedule(row: &PgRow) -> Result<Schedule, RepositoryError> {
         profile_id: column(row, "profile_id")?,
         profile_bounds: column::<Option<Vec<uuid::Uuid>>>(row, "profile_bounds")?
             .unwrap_or_default(),
+        input_chooser_unknown: column(row, "input_chooser_unknown")?,
         timing,
         state: ScheduleState::parse(&state).ok_or_else(|| unknown("state", &state))?,
         paused_reason: column(row, "paused_reason")?,
@@ -206,7 +209,8 @@ impl ScheduleRepository for PostgresScheduleRepository {
         let (run_at, cron, timezone, jitter) = timing_columns(&s.timing);
         sqlx::query(&format!(
             "INSERT INTO schedules ({SCHEDULE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
-             $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)"
+             $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, \
+             $27)"
         ))
         .bind(s.id.0)
         .bind(s.tenant_id.as_str())
@@ -234,6 +238,7 @@ impl ScheduleRepository for PostgresScheduleRepository {
         .bind(s.deleted_at)
         .bind(s.profile_id)
         .bind(&s.profile_bounds)
+        .bind(s.input_chooser_unknown)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -247,7 +252,7 @@ impl ScheduleRepository for PostgresScheduleRepository {
              intent = $9, input = $10, attachments = $11, repositories = $12, contexts = $13, \
              run_at = $14, cron = $15, timezone = $16, jitter_seconds = $17, state = $18, \
              paused_reason = $19, updated_at = $20, deleted_at = $21, profile_id = $22, \
-             profile_bounds = $23 WHERE id = $1",
+             profile_bounds = $23, input_chooser_unknown = $24 WHERE id = $1",
         )
         .bind(s.id.0)
         .bind(&s.owner.sub)
@@ -272,6 +277,7 @@ impl ScheduleRepository for PostgresScheduleRepository {
         .bind(s.deleted_at)
         .bind(s.profile_id)
         .bind(&s.profile_bounds)
+        .bind(s.input_chooser_unknown)
         .execute(&self.pool)
         .await?;
         if done.rows_affected() == 0 {

@@ -38,6 +38,9 @@ use crate::domain::shared_kernel::TenantId;
 use crate::infrastructure::aegis_cluster_proto::SealEnvelope;
 use crate::infrastructure::secrets_manager::SecretsManager;
 
+mod apply_card;
+pub use apply_card::{ApplyCard, ApprovedHost, ApprovedSpoke};
+
 #[derive(Debug, thiserror::Error)]
 pub enum HostStateError {
     #[error("the host state is not valid: {}", .0.join("; "))]
@@ -66,6 +69,10 @@ pub enum HostStateError {
     /// `host-state-from-the-cut-2026-12-22`, H4). The sentence names both.
     #[error("{0}")]
     Moved(String),
+    /// No host of the target was on the card the apply was approved by. The
+    /// sentence names each.
+    #[error("{0}")]
+    NotApproved(String),
 }
 
 /// A host whose edge daemon refuses an attested call: a daemon from before
@@ -406,15 +413,17 @@ impl HostStateService {
     /// Set `vars` on the active version of `name`, as its next version, by
     /// `actor`; nothing is stored when they are already its values. A deploy
     /// of a new image tag is this, then an apply: the registered state stays
-    /// the desired one, and each deploy is a version.
+    /// the desired one, and each deploy is a version. Refused, with nothing
+    /// stored, when another version than `from` names is active.
     pub async fn set_vars(
         &self,
         tenant: &TenantId,
         name: &str,
         vars: BTreeMap<String, String>,
+        from: Option<&HostStatePin>,
         actor: &str,
     ) -> Result<HostState, HostStateError> {
-        let current = self.get(tenant, name).await?;
+        let current = self.active(tenant, name, from).await?;
         let Some(yaml) = crate::domain::host_state::with_vars(&current.manifest_yaml, &vars)
             .map_err(|e| HostStateError::Invalid(vec![e]))?
         else {
@@ -636,9 +645,24 @@ impl HostStateService {
         principal: &HostStatePrincipal,
         pin: Option<&HostStatePin>,
     ) -> Result<HostStateRun, HostStateError> {
+        self.run_on(tenant, name, check, principal, pin, None).await
+    }
+
+    /// [`HostStateService::run_pinned`] over only the hosts `card` names, for
+    /// an apply its person approved by that card. A host of the target that
+    /// is not on it is sent nothing and is named in `skipped`.
+    pub async fn run_on(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        check: bool,
+        principal: &HostStatePrincipal,
+        pin: Option<&HostStatePin>,
+        card: Option<&[ApprovedHost]>,
+    ) -> Result<HostStateRun, HostStateError> {
         if !check && self.handoff.is_some() {
             return self
-                .apply_split_pinned(tenant, name, principal, None, pin)
+                .apply_split_pinned(tenant, name, principal, None, pin, card)
                 .await;
         }
         let mut state = self.active(tenant, name, pin).await?;
@@ -667,12 +691,14 @@ impl HostStateService {
         let spec = &state.manifest.spec;
         let mut secrets = self.read_secrets(tenant, spec).await?;
         let targets = self.targets_of(tenant, &spec.target).await?;
+        let mut skipped = self.unreached(tenant, &spec.target, &targets).await?;
+        let (targets, not_approved) = self.only_approved(tenant, targets, card).await?;
+        skipped.extend(not_approved);
         let routes = self.routes_of(&targets);
         if !check {
             self.refuse_own_host(&format!("host state {name}"), &targets)?;
         }
         self.check_platform_values(spec)?;
-        let mut skipped = self.unreached(tenant, &spec.target, &targets).await?;
         let (state_arg, left_out) = if check {
             let approved =
                 spec.secrets.is_empty() || self.approved_on_each(tenant, &state, &targets).await?;
@@ -680,6 +706,9 @@ impl HostStateService {
         } else {
             (spec.apply_state(&secrets, &self.platform), Vec::new())
         };
+        let sent = self
+            .sent_state(tenant, &state, state_arg, check, &targets)
+            .await?;
         let daemons: Vec<NodeId> = targets
             .iter()
             .filter_map(|t| match t {
@@ -694,7 +723,6 @@ impl HostStateService {
                 ResolvedHost::Daemon(_) => None,
             })
             .collect();
-        let sent = self.sent_state(tenant, &state, state_arg, check).await?;
 
         let mut fleet_command_id = None;
         let mut hosts = Vec::new();
@@ -744,10 +772,7 @@ impl HostStateService {
                 continue;
             }
             let key_name = format!("ssh_key:{}", spoke.name);
-            let key = match self
-                .read_secret(tenant, &key_name, &spoke.ssh_key_ref())
-                .await
-            {
+            let key = match self.key_for_hub(tenant, &key_name, &spoke).await {
                 Ok(k) => k,
                 Err(e) => {
                     hosts.push(HostRun {
@@ -827,16 +852,16 @@ impl HostStateService {
         state: &HostState,
         whole: Value,
         check: bool,
+        targets: &[ResolvedHost],
     ) -> Result<SentState, HostStateError> {
         let without = check
             .then(|| crate::domain::host_state::without_programs(&whole))
             .filter(|(_, held)| !held.is_empty());
         let approved = match (&self.handoff, &without) {
-            (Some(h), Some(_)) => h
-                .store
-                .approved_hosts(tenant, &state.name, state.version)
-                .await
-                .map_err(|e| HostStateError::Unavailable(e.to_string()))?,
+            (Some(h), Some(_)) => {
+                self.approved_as_enrolled(h, tenant, (&state.name, state.version), targets)
+                    .await?
+            }
             _ => Vec::new(),
         };
         Ok(SentState {
@@ -861,13 +886,13 @@ impl HostStateService {
         principal: &HostStatePrincipal,
         key: Option<&str>,
     ) -> Result<HostStateRun, HostStateError> {
-        self.apply_split_pinned(tenant, name, principal, key, None)
+        self.apply_split_pinned(tenant, name, principal, key, None, None)
             .await
     }
 
     /// [`HostStateService::apply_split`] of exactly the version `pin` names
     /// when it names one (ADR-157 Update `host-state-from-the-cut-2026-12-22`,
-    /// H4).
+    /// H4), over only the hosts `card` names when the apply had one.
     async fn apply_split_pinned(
         &self,
         tenant: &TenantId,
@@ -875,25 +900,33 @@ impl HostStateService {
         principal: &HostStatePrincipal,
         key: Option<&str>,
         pin: Option<&HostStatePin>,
+        card: Option<&[ApprovedHost]>,
     ) -> Result<HostStateRun, HostStateError> {
         let Some(h) = self.handoff.as_ref() else {
-            return Box::pin(self.run_pinned(tenant, name, false, principal, pin)).await;
+            return Box::pin(self.run_on(tenant, name, false, principal, pin, card)).await;
         };
         let unavailable = |e: anyhow::Error| HostStateError::Unavailable(e.to_string());
         let state = self.active(tenant, name, pin).await?;
         let spec = &state.manifest.spec;
         let mut secrets = self.read_secrets(tenant, spec).await?;
         let targets = self.targets_of(tenant, &spec.target).await?;
+        let mut skipped = self.unreached(tenant, &spec.target, &targets).await?;
+        let (targets, not_approved) = self.only_approved(tenant, targets, card).await?;
+        skipped.extend(not_approved);
         let routes = self.routes_of(&targets);
         let members = h.store.live_member_hosts().await.map_err(unavailable)?;
         let apply = apply_id(tenant, name, state.version, key);
         let who = principal_name(principal);
         self.check_platform_values(spec)?;
         let state_arg = spec.apply_state(&secrets, &self.platform);
+        let enrolled = self
+            .resolver
+            .enrolments(tenant)
+            .await
+            .map_err(|e| HostStateError::NoTargets(e.to_string()))?;
 
         let mut fleet_command_id = None;
         let mut hosts: Vec<HostRun> = Vec::new();
-        let mut skipped = self.unreached(tenant, &spec.target, &targets).await?;
         for target in targets {
             let (host, on) = match &target {
                 ResolvedHost::Daemon(id) => (id.to_string(), Some(*id)),
@@ -922,15 +955,18 @@ impl HostStateService {
             };
             let row = h
                 .store
-                .open(&HostApply::new(
-                    apply,
-                    host.clone(),
-                    tenant.clone(),
-                    state.name.clone(),
-                    state.version,
-                    executor,
-                    who.clone(),
-                ))
+                .open(
+                    &HostApply::new(
+                        apply,
+                        host.clone(),
+                        tenant.clone(),
+                        state.name.clone(),
+                        state.version,
+                        executor,
+                        who.clone(),
+                    ),
+                    enrolled.get(&target.edge()).copied(),
+                )
                 .await
                 .map_err(unavailable)?;
             if row.status == HostApplyStatus::Applied {
@@ -977,6 +1013,39 @@ impl HostStateService {
         Ok(run)
     }
 
+    /// The hosts of `targets` an apply of this name and version was approved
+    /// for since the edge that reaches each was enrolled. An edge enrolled
+    /// again may be another machine, and what was approved before is not
+    /// approved for it.
+    async fn approved_as_enrolled(
+        &self,
+        h: &Handoff,
+        tenant: &TenantId,
+        (name, version): (&str, i32),
+        targets: &[ResolvedHost],
+    ) -> Result<Vec<String>, HostStateError> {
+        let approvals = h
+            .store
+            .approvals(tenant, name, version)
+            .await
+            .map_err(|e| HostStateError::Unavailable(e.to_string()))?;
+        let enrolled = self
+            .resolver
+            .enrolments(tenant)
+            .await
+            .map_err(|e| HostStateError::NoTargets(e.to_string()))?;
+        Ok(targets
+            .iter()
+            .filter_map(|t| {
+                let (host, since) = (t.id().to_string(), enrolled.get(&t.edge())?);
+                approvals
+                    .iter()
+                    .any(|(id, at)| *id == host && at >= since)
+                    .then_some(host)
+            })
+            .collect())
+    }
+
     /// Whether an apply of exactly this version was approved for each of
     /// `targets`, as each is enrolled now. A node that keeps no applies knows
     /// of no approval.
@@ -989,18 +1058,13 @@ impl HostStateService {
         let Some(h) = &self.handoff else {
             return Ok(false);
         };
-        let approved = h
-            .store
-            .approved_as_enrolled(tenant, &state.name, state.version)
-            .await
-            .map_err(|e| HostStateError::Unavailable(e.to_string()))?;
-        Ok(targets.iter().all(|t| {
-            let host = match t {
-                ResolvedHost::Daemon(id) => id.to_string(),
-                ResolvedHost::Spoke(s) => s.id.to_string(),
-            };
-            approved.contains(&host)
-        }))
+        let version = (state.name.as_str(), state.version);
+        let approved = self
+            .approved_as_enrolled(h, tenant, version, targets)
+            .await?;
+        Ok(targets
+            .iter()
+            .all(|t| approved.contains(&t.id().to_string())))
     }
 
     /// Wait for a host another member applies, until it finishes or the
@@ -1095,6 +1159,7 @@ impl HostStateService {
                     row.host, row.state_name
                 ))
             })?;
+        self.refuse_enrolled_again(row, &target).await?;
         // D6 kept exactly: whatever was decided elsewhere, this node never
         // applies its own host.
         self.refuse_own_host(
@@ -1121,6 +1186,32 @@ impl HostStateService {
         Ok(run)
     }
 
+    /// Refuse a handed host when its edge, or the hub it is reached through,
+    /// was enrolled again after the apply opened its row: that may be another
+    /// machine than the one approved.
+    async fn refuse_enrolled_again(
+        &self,
+        row: &HostApply,
+        target: &ResolvedHost,
+    ) -> Result<(), HostStateError> {
+        let Some(h) = self.handoff.as_ref() else {
+            return Ok(());
+        };
+        let version = (row.state_name.as_str(), row.version);
+        let target = std::slice::from_ref(target);
+        let approved = self
+            .approved_as_enrolled(h, &row.tenant_id, version, target)
+            .await?;
+        if approved.contains(&row.host) {
+            return Ok(());
+        }
+        Err(HostStateError::NotApproved(format!(
+            "not applied: {}, or the hub it is reached through, was enrolled again after this \
+             apply was approved",
+            row.host
+        )))
+    }
+
     /// Apply one host: a daemon runs `host.apply` itself, a spoke is
     /// reached through its hub with its key read for this run. The report
     /// and error come back with the state's secrets redacted.
@@ -1142,10 +1233,7 @@ impl HostStateService {
             ),
             ResolvedHost::Spoke(spoke) => {
                 let key_name = format!("ssh_key:{}", spoke.name);
-                let key = match self
-                    .read_secret(tenant, &key_name, &spoke.ssh_key_ref())
-                    .await
-                {
+                let key = match self.key_for_hub(tenant, &key_name, spoke).await {
                     Ok(k) => k,
                     Err(e) => {
                         return Ok((
@@ -1444,10 +1532,7 @@ impl HostStateService {
             });
         }
         let key_name = format!("ssh_key:{}", spoke.name);
-        let key = match self
-            .read_secret(tenant, &key_name, &spoke.ssh_key_ref())
-            .await
-        {
+        let key = match self.key_for_hub(tenant, &key_name, spoke).await {
             Ok(k) => k,
             Err(e) => {
                 return Ok(HostRun {
@@ -1598,6 +1683,31 @@ impl HostStateService {
             values.insert(name, value);
         }
         Ok(values)
+    }
+
+    /// `spoke`'s SSH key, named `name` in errors, read for this run and for
+    /// its hub. The hub counts as it was enrolled when the spoke was
+    /// registered with it: an edge enrolled again may be another machine, so
+    /// nothing goes through it until the spoke is registered again.
+    async fn key_for_hub(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        spoke: &Spoke,
+    ) -> Result<String, HostStateError> {
+        let enrolled = self
+            .resolver
+            .enrolled_at(tenant, &spoke.hub)
+            .await
+            .map_err(|e| HostStateError::Unavailable(e.to_string()))?;
+        if enrolled.is_none_or(|at| at > spoke.created_at) {
+            return Err(HostStateError::Unavailable(format!(
+                "nothing was sent for spoke {}: its hub {} was enrolled again since the spoke was \
+                 registered; if this hub should still reach it, register the spoke again",
+                spoke.name, spoke.hub
+            )));
+        }
+        self.read_secret(tenant, name, &spoke.ssh_key_ref()).await
     }
 
     /// The value of `reference` in the tenant's own store, read for this
@@ -1942,6 +2052,7 @@ fn summarise(
 mod tests {
     use super::*;
 
+    mod card_tests;
     mod plan_tests;
 
     #[test]
@@ -1998,8 +2109,20 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
+        /// One edge for an id, as in the database: written again with the
+        /// same key it stays enrolled since then, with another it is new.
         async fn upsert(&self, e: &EdgeDaemon) -> anyhow::Result<()> {
-            self.0.lock().push(e.clone());
+            let mut edge = e.clone();
+            let mut edges = self.0.lock();
+            match edges.iter_mut().find(|known| known.node_id == edge.node_id) {
+                Some(known) => {
+                    if known.public_key == edge.public_key {
+                        edge.enrolled_at = known.enrolled_at;
+                    }
+                    *known = edge;
+                }
+                None => edges.push(edge),
+            }
             Ok(())
         }
         async fn get(&self, id: &NodeId) -> anyhow::Result<Option<EdgeDaemon>> {
@@ -2138,6 +2261,8 @@ mod tests {
             display_name: "hub".into(),
         }
     }
+
+    mod hub_tests;
 
     struct World {
         service: HostStateService,

@@ -195,6 +195,50 @@ async fn a_core_table_with_a_row_is_never_dropped() {
     );
 }
 
+/// A release may bring a migration numbered below one that is applied
+/// already, as 138 after 140 (zaru ITEM-2054): the next start applies it,
+/// once, and none of the others again.
+#[tokio::test]
+async fn a_migration_numbered_below_an_applied_one_is_applied() {
+    let Some(postgres) = url("AEGIS_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let (server, name, pool) = new_database(&postgres).await;
+    apply_migrations(&pool).await.expect("the first start");
+    // The database as a release without migration 138 leaves it.
+    sqlx::query("DROP TABLE workflow_starts")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let forgotten = sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 138")
+        .execute(&pool)
+        .await
+        .unwrap()
+        .rows_affected();
+    let later: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE version >= 140")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let again = apply_migrations(&pool).await.map_err(|e| e.to_string());
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(-1);
+    let made: bool = sqlx::query_scalar("SELECT to_regclass('workflow_starts') IS NOT NULL")
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(false);
+    drop_database(server, &name, pool).await;
+
+    assert_eq!(forgotten, 1, "migration 138 was recorded");
+    assert!(later > 0, "migration 140 or a later one is recorded");
+    assert_eq!(again, Ok(()));
+    assert_eq!(recorded, MIGRATOR.iter().count() as i64);
+    assert!(made, "migration 138 made its table again");
+}
+
 /// An empty core table holds nothing to lose, so the start goes on.
 #[tokio::test]
 async fn an_empty_core_table_does_not_stop_the_first_start() {

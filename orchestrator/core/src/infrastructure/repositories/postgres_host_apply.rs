@@ -80,7 +80,11 @@ impl HostApplyStore for PgHostApplyStore {
         Ok(())
     }
 
-    async fn open(&self, row: &HostApply) -> anyhow::Result<HostApply> {
+    async fn open(
+        &self,
+        row: &HostApply,
+        enrolled_at: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<HostApply> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO host_state_host_applies \
@@ -88,8 +92,10 @@ impl HostApplyStore for PgHostApplyStore {
              VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending') \
              ON CONFLICT (apply_id, host) DO UPDATE SET \
                status = 'pending', executor = EXCLUDED.executor, report = NULL, error = NULL, \
-               claimed_until = NULL, finished_at = NULL \
-             WHERE host_state_host_applies.status = 'failed'",
+               claimed_until = NULL, finished_at = NULL, created_at = now() \
+             WHERE host_state_host_applies.status = 'failed' \
+                OR (host_state_host_applies.status = 'applied' \
+                    AND host_state_host_applies.created_at < $8)",
         )
         .bind(row.apply_id)
         .bind(&row.host)
@@ -98,6 +104,7 @@ impl HostApplyStore for PgHostApplyStore {
         .bind(row.version)
         .bind(row.executor.0)
         .bind(&row.principal)
+        .bind(enrolled_at)
         .execute(&mut *tx)
         .await?;
         let now = sqlx::query(&format!(
@@ -210,23 +217,6 @@ impl HostApplyStore for PgHostApplyStore {
         .transpose()
     }
 
-    async fn approved_hosts(
-        &self,
-        tenant: &TenantId,
-        name: &str,
-        version: i32,
-    ) -> anyhow::Result<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT DISTINCT host FROM host_state_host_applies \
-             WHERE tenant_id = $1 AND state_name = $2 AND version = $3 ORDER BY host",
-        )
-        .bind(tenant.as_str())
-        .bind(name)
-        .bind(version)
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
     async fn applied_versions(
         &self,
         tenant: &TenantId,
@@ -245,20 +235,16 @@ impl HostApplyStore for PgHostApplyStore {
             .collect()
     }
 
-    async fn approved_as_enrolled(
+    async fn approvals(
         &self,
         tenant: &TenantId,
         name: &str,
         version: i32,
-    ) -> anyhow::Result<Vec<String>> {
-        // A spoke has no row in edge_daemons: it gets a new id each time it is
-        // registered, with its host key pinned.
-        Ok(sqlx::query_scalar(
-            "SELECT DISTINCT a.host FROM host_state_host_applies a \
-             LEFT JOIN edge_daemons e ON e.node_id::text = a.host \
-             WHERE a.tenant_id = $1 AND a.state_name = $2 AND a.version = $3 \
-               AND (e.node_id IS NULL OR a.created_at >= e.enrolled_at) \
-             ORDER BY a.host",
+    ) -> anyhow::Result<Vec<(String, DateTime<Utc>)>> {
+        Ok(sqlx::query_as(
+            "SELECT host, max(created_at) FROM host_state_host_applies \
+             WHERE tenant_id = $1 AND state_name = $2 AND version = $3 \
+             GROUP BY host ORDER BY host",
         )
         .bind(tenant.as_str())
         .bind(name)

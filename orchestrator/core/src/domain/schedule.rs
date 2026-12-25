@@ -596,6 +596,11 @@ pub struct Schedule {
     /// governing the call that made or last re-chose it.
     #[serde(default)]
     pub profile_bounds: Vec<Uuid>,
+    /// Whether a run that does not say who chose its input made or changed
+    /// it: its own runs do not say it either (AEGIS ADR-164, zaru Q-127). It
+    /// stays for as long as the schedule does.
+    #[serde(default)]
+    pub input_chooser_unknown: bool,
     pub timing: Timing,
     pub state: ScheduleState,
     /// Why the schedule paused itself, when it did (N7).
@@ -624,6 +629,11 @@ pub struct ScheduleDraft {
     /// the platform for a call governed by a profile (AEGIS ADR-140
     /// Updates, 2026-12-13, D-b revised item 4 (d)).
     pub profile_bounds: Option<Value>,
+    /// The run it is sent from does not say who chose its input: written by
+    /// the platform (AEGIS ADR-164, zaru Q-127). A person who sends it only
+    /// makes the schedule's own runs ask.
+    #[serde(default)]
+    pub input_chooser_unknown: bool,
     pub at: Option<String>,
     pub recurrence: Option<RecurrenceInput>,
 }
@@ -656,6 +666,9 @@ pub struct SchedulePatch {
     pub profile: Option<Value>,
     /// As the draft's; not sent, unchanged.
     pub profile_bounds: Option<Value>,
+    /// As the draft's; not sent, unchanged, and never taken back.
+    #[serde(default)]
+    pub input_chooser_unknown: bool,
     pub at: Option<String>,
     pub recurrence: Option<RecurrenceInput>,
 }
@@ -785,6 +798,7 @@ impl Schedule {
             contexts,
             profile_id,
             profile_bounds,
+            input_chooser_unknown: draft.input_chooser_unknown,
             timing,
             state: ScheduleState::Active,
             paused_reason: None,
@@ -843,6 +857,7 @@ impl Schedule {
         }
         (next.profile_id, next.profile_bounds) =
             chain_of(next.profile_id, std::mem::take(&mut next.profile_bounds));
+        next.input_chooser_unknown |= patch.input_chooser_unknown;
         if patch.repositories.is_some() {
             next.repositories = check_repositories(patch.repositories)?;
         }

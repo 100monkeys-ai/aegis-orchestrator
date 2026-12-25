@@ -452,20 +452,52 @@ pub fn run_url(template: &str, claims: &Map<String, Value>) -> Option<String> {
 }
 
 /// The GitHub claims a session's attest row carries beside those matched.
-const GITHUB_CONTEXT_CLAIMS: [&str; 6] = [
+const GITHUB_CONTEXT_CLAIMS: [&str; 7] = [
     "repository",
     "sha",
     "ref",
     "workflow_ref",
     "run_id",
     "event_name",
+    REF_PROTECTED_CLAIM,
 ];
+
+/// The GitLab claims a session's attest row carries beside those matched:
+/// what started the pipeline, and the ref it runs on.
+const GITLAB_CONTEXT_CLAIMS: [&str; 3] = ["pipeline_source", "ref_path", REF_PROTECTED_CLAIM];
+
+/// The claim GitHub and GitLab sign saying whether the run's ref is
+/// protected there.
+const REF_PROTECTED_CLAIM: &str = "ref_protected";
+
+/// Kept in `src`, as a boolean no claim of a token is kept as: the binding
+/// itself names the one branch the run is on.
+const BRANCH_NAMED_BY_BINDING: &str = "branch_named_by_binding";
+
+/// The prefix of a branch's full ref; a tag's and a pull request's differ.
+const BRANCH_REF_PREFIX: &str = "refs/heads/";
+
+/// The events on which GitHub and GitLab start a run by themselves, with the
+/// files of the branch it is on.
+const PUSH_OR_SCHEDULE: [&str; 2] = ["push", "schedule"];
 
 /// The Carbon Forge pipeline run's context a session's attest row carries
 /// beside the claims matched (Carbon Forge ADR-0229, zaru ITEM-1458): the
-/// run's event and its tree's migration state. Any other generic issuer's
-/// token carries neither, and its `src` is unchanged.
-const CARBON_CONTEXT_CLAIMS: [&str; 2] = ["run_event", "migration_state"];
+/// run's event, its cut and its tree's migration state, and who started it
+/// (aa ITEM-299; [`WorkloadInitiator::starter`]). Any other generic issuer's
+/// token carries none of them, and its `src` is unchanged.
+const CARBON_CONTEXT_CLAIMS: [&str; 10] = [
+    "run_event",
+    "run_cut",
+    "migration_state",
+    "started_as",
+    "started_by",
+    "started_by_iss",
+    "started_by_sub",
+    "seat_id",
+    "seat",
+    "seat_session",
+];
 
 /// The claim a Carbon Forge pipeline run's token carries saying whether the
 /// run may have its deploy environment (Carbon Forge ADR-0229 D1.3, D1.6):
@@ -480,10 +512,47 @@ pub const DEPLOY_ENVIRONMENT_CLAIM: &str = "deploy_environment";
 /// so neither the run's input nor any of its steps can set it.
 pub const COMMIT_CLAIM: &str = "commit_sha";
 
+/// The claim a Carbon Forge pipeline run's token carries saying where the
+/// run's files come from: `trunk`, or `lane` for files not landed. Kept in
+/// `src` beside the run's event.
+const RUN_ON_CLAIM: &str = "run_on";
+
+/// The events on which Carbon Forge starts a pipeline run by itself, with the
+/// input its pipeline file holds. Not among them: `manual`, whose inputs a
+/// person gives; `lane.updated`, on files not landed; `cut.prepared`, on a
+/// cut nobody approved yet; and `pipeline.concluded`, whose claims do not say
+/// how the first run of its chain started.
+const STARTED_BY_ITSELF_EVENTS: [&str; 3] = ["lane.landed", "cut.taken", "schedule"];
+
+/// Whether `binding` itself names the branch a GitHub or GitLab token of
+/// `claims`, which it matches, is for: GitHub's `ref`; GitLab's `ref_path`,
+/// or its default `sub`, which ends in the branch.
+fn binding_names_the_branch(
+    kind: IssuerKind,
+    claims: &Map<String, Value>,
+    binding: &BindingSpec,
+) -> bool {
+    match kind {
+        IssuerKind::Github => binding.claim_matches.contains_key("ref"),
+        IssuerKind::Generic => {
+            binding.claim_matches.contains_key("ref_path")
+                || claims
+                    .get("ref_path")
+                    .and_then(Value::as_str)
+                    .and_then(|path| path.strip_prefix(BRANCH_REF_PREFIX))
+                    .zip(binding.claim_matches.get("sub"))
+                    .is_some_and(|(branch, sub)| {
+                        sub.ends_with(&format!(":ref_type:branch:ref:{branch}"))
+                    })
+        }
+    }
+}
+
 /// The `src` snapshot of a subject token: its `iss` and `sub`, the claims
-/// the binding matched, for GitHub the run's context, for Carbon Forge the
-/// pipeline run's context, its `deploy_environment` and `commit_sha` when
-/// it carries them, and the run's URL.
+/// the binding matched, for GitHub and GitLab the run's context and whether
+/// the binding names its branch, for Carbon Forge the pipeline run's context,
+/// its `deploy_environment` and `commit_sha` when it carries them, and the
+/// run's URL.
 pub fn source_snapshot(
     kind: IssuerKind,
     claims: &Map<String, Value>,
@@ -496,8 +565,11 @@ pub fn source_snapshot(
             src.insert(name.to_string(), Value::String(v));
         }
     }
+    let of_gitlab = claims.get("iss").and_then(Value::as_str)
+        == Some(crate::domain::workload_identity::GITLAB_ISSUER);
     let context: &[&str] = match kind {
         IssuerKind::Github => &GITHUB_CONTEXT_CLAIMS,
+        IssuerKind::Generic if of_gitlab => &GITLAB_CONTEXT_CLAIMS,
         IssuerKind::Generic => &CARBON_CONTEXT_CLAIMS,
     };
     for name in binding
@@ -508,6 +580,18 @@ pub fn source_snapshot(
     {
         if let Some(v) = claims.get(name).and_then(claim_string) {
             src.insert(name.to_string(), Value::String(v));
+        }
+    }
+    if kind == IssuerKind::Github || of_gitlab {
+        // GitLab's documentation leaves open whether it is a string.
+        if let Some(protected) = claims.get(REF_PROTECTED_CLAIM).and_then(Value::as_bool) {
+            src.insert(
+                REF_PROTECTED_CLAIM.to_string(),
+                Value::String(protected.to_string()),
+            );
+        }
+        if binding_names_the_branch(kind, claims, binding) {
+            src.insert(BRANCH_NAMED_BY_BINDING.to_string(), Value::Bool(true));
         }
     }
     if let Some(flag) = claims
@@ -521,10 +605,90 @@ pub fn source_snapshot(
     {
         src.insert(COMMIT_CLAIM.to_string(), Value::String(commit.to_string()));
     }
+    if let Some(run_on) = claims.get(RUN_ON_CLAIM).and_then(claim_string) {
+        src.insert(RUN_ON_CLAIM.to_string(), Value::String(run_on));
+    }
     if let Some(url) = run_url {
         src.insert("run_url".to_string(), Value::String(url));
     }
     Value::Object(src)
+}
+
+/// Take the person's id out of a snapshot when its issuer is none of
+/// `issuers`, where this deployment's own people sign in (aa ITEM-299): an id
+/// another service gave can equal the id of somebody else here. The run then
+/// does not name its person. The issuer it did name stays.
+pub fn forget_unknown_person(src: &mut Value, issuers: &[String]) {
+    let Some(claims) = src.as_object_mut() else {
+        return;
+    };
+    let known = claims
+        .get("started_by_iss")
+        .and_then(Value::as_str)
+        .is_some_and(|issuer| issuers.iter().any(|known| known == issuer));
+    if !known {
+        claims.remove("started_by_sub");
+    }
+}
+
+/// What started a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StarterKind {
+    /// A person, themselves.
+    Person,
+    /// An agent, for a person.
+    Agent,
+    /// An event of the run's tree: a landing, a cut or a schedule.
+    Event,
+    /// A workload whose token does not say who started it.
+    Workload,
+    /// The run's record does not say.
+    Unrecorded,
+}
+
+/// The seat an agent held when it started a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StarterSeat {
+    pub id: String,
+    pub name: Option<String>,
+    pub session: Option<String>,
+}
+
+/// Who started a run (aa ITEM-299), from what its starter's verified token
+/// said and never from the run's input. `seat` is `None` for a starter that
+/// held none; only for [`StarterKind::Workload`] and
+/// [`StarterKind::Unrecorded`] is it not known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunStarter {
+    pub kind: StarterKind,
+    /// The person's user id, when the token named one.
+    pub person: Option<String>,
+    /// The person's Carbon Forge user id, for a pipeline's run.
+    pub carbon_user: Option<String>,
+    pub seat: Option<StarterSeat>,
+}
+
+impl std::fmt::Display for RunStarter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let person = match (&self.person, &self.carbon_user) {
+            (Some(person), _) => format!("the person {person}"),
+            (None, Some(user)) => format!("the Carbon Forge user {user}"),
+            (None, None) => "a person it does not name".to_string(),
+        };
+        match (self.kind, &self.seat) {
+            (StarterKind::Person, _) => write!(f, "{person}"),
+            (StarterKind::Agent, Some(seat)) => write!(
+                f,
+                "an agent in the seat {}, for {person}",
+                seat.name.as_deref().unwrap_or(&seat.id)
+            ),
+            (StarterKind::Agent, None) => write!(f, "an agent with no seat, for {person}"),
+            (StarterKind::Event, _) => write!(f, "an event of its tree, no person"),
+            (StarterKind::Workload, _) => write!(f, "a workload that does not say for whom"),
+            (StarterKind::Unrecorded, _) => write!(f, "not recorded"),
+        }
+    }
 }
 
 /// The binding a machine token was issued for, at the revision it then had.
@@ -634,6 +798,78 @@ impl WorkloadInitiator {
             == Some(false)
     }
 
+    /// Who started the workload's run, as its token named them (aa ITEM-299).
+    pub fn starter(&self) -> RunStarter {
+        let text = |name: &str| self.src_str(name).map(str::to_string);
+        let kind = match self.src_str("started_as") {
+            Some("person") => StarterKind::Person,
+            Some("agent") => StarterKind::Agent,
+            Some("event") => StarterKind::Event,
+            _ => StarterKind::Workload,
+        };
+        RunStarter {
+            kind,
+            person: text("started_by_sub"),
+            carbon_user: text("started_by"),
+            seat: text("seat_id").map(|id| StarterSeat {
+                id,
+                name: text("seat"),
+                session: text("seat_session"),
+            }),
+        }
+    }
+
+    /// The cut the run was started on, as its token signed it; `None` when
+    /// the token named none.
+    pub fn cut(&self) -> Option<&str> {
+        self.src_str("run_cut")
+    }
+
+    /// Whether a person or their agent started the run by hand and its token
+    /// does not name the person.
+    pub fn hides_its_person(&self) -> bool {
+        self.src_str("run_event") == Some("manual") && self.src_str("started_by_sub").is_none()
+    }
+
+    /// Whether the run's own CI signed that it started by itself from landed
+    /// files, so that its input is what was landed (AEGIS ADR-164, zaru
+    /// Q-127): Carbon Forge on the trunk; GitHub or GitLab on a push to a
+    /// branch, or on a schedule, where the branch is protected or is the one
+    /// the binding names. A claim the token did not carry says no, and so
+    /// does any other issuer.
+    pub fn started_by_itself_from_landed_files(&self) -> bool {
+        use crate::domain::workload_identity::{
+            CARBON_FORGE_ISSUER, GITHUB_ACTIONS_ISSUER, GITLAB_ISSUER,
+        };
+        match self.src_str("iss") {
+            Some(CARBON_FORGE_ISSUER) => {
+                self.src_str(RUN_ON_CLAIM) == Some("trunk")
+                    && self
+                        .src_str("run_event")
+                        .is_some_and(|event| STARTED_BY_ITSELF_EVENTS.contains(&event))
+            }
+            Some(GITHUB_ACTIONS_ISSUER) => self.pushed_or_scheduled("event_name", "ref"),
+            Some(GITLAB_ISSUER) => self.pushed_or_scheduled("pipeline_source", "ref_path"),
+            _ => false,
+        }
+    }
+
+    /// Whether the claim `event` says a push or a schedule, and the claim
+    /// `git_ref` a branch that is protected or that the binding names.
+    fn pushed_or_scheduled(&self, event: &str, git_ref: &str) -> bool {
+        self.src_str(event)
+            .is_some_and(|event| PUSH_OR_SCHEDULE.contains(&event))
+            && self
+                .src_str(git_ref)
+                .is_some_and(|git_ref| git_ref.starts_with(BRANCH_REF_PREFIX))
+            && (self.src_str(REF_PROTECTED_CLAIM) == Some("true")
+                || self
+                    .src
+                    .get(BRANCH_NAMED_BY_BINDING)
+                    .and_then(Value::as_bool)
+                    == Some(true))
+    }
+
     /// A source claim as a string, when the token carried one.
     fn src_str(&self, name: &str) -> Option<&str> {
         self.src.get(name).and_then(Value::as_str)
@@ -641,7 +877,7 @@ impl WorkloadInitiator {
 
     /// What a person answering the workload's call is shown beside the
     /// call (W9): the binding, the commit and the run's URL, with the
-    /// repository and ref they belong to. A claim the token did not carry is
+    /// repository and ref they belong to, and who started the run. A claim the token did not carry is
     /// null.
     pub fn card(&self) -> Value {
         json!({
@@ -651,6 +887,7 @@ impl WorkloadInitiator {
             "ref": self.src_str("ref"),
             "sha": self.src_str("sha"),
             "run_url": self.src_str("run_url"),
+            "started_by": self.starter(),
         })
     }
 }
@@ -956,6 +1193,41 @@ mod tests {
         );
     }
 
+    /// AEGIS ADR-164 (zaru Q-127): a Carbon Forge run's `run_on` is kept
+    /// beside its event, and the two say whether it started by itself from
+    /// landed files.
+    #[test]
+    fn a_carbon_runs_event_and_place_say_whether_it_started_by_itself() {
+        let sub = "carbon-forge:instance:i:workspace:w:tree:t:pipeline:deploy";
+        let binding: BindingSpec = serde_json::from_value(json!({
+            "name": "pipelines",
+            "claim_matches": { "sub": sub },
+            "profile": Uuid::new_v4(),
+            "security_context": "zaru-pro",
+        }))
+        .unwrap();
+        let initiator = |event: &str, run_on: &str| {
+            let mut claims = Map::new();
+            claims.insert("iss".into(), json!("https://carbonforge.dev"));
+            claims.insert("sub".into(), json!(sub));
+            claims.insert("run_event".into(), json!(event));
+            claims.insert("run_on".into(), json!(run_on));
+            WorkloadInitiator {
+                binding: MachineTokenBinding {
+                    id: Uuid::new_v4(),
+                    revision: 1,
+                },
+                issuer: Uuid::new_v4(),
+                src: source_snapshot(IssuerKind::Generic, &claims, &binding, None),
+            }
+        };
+        let landed = initiator("lane.landed", "trunk");
+        assert_eq!(landed.src["run_on"], "trunk");
+        assert!(landed.started_by_itself_from_landed_files());
+        assert!(!initiator("manual", "trunk").started_by_itself_from_landed_files());
+        assert!(!initiator("lane.updated", "lane").started_by_itself_from_landed_files());
+    }
+
     /// zaru ITEM-1436 (Carbon Forge ADR-0229 D1.3, D1.6): a Carbon Forge
     /// run's `deploy_environment` is kept in `src` as the boolean it is,
     /// beside its run event and migration state, and its initiator has a
@@ -997,6 +1269,76 @@ mod tests {
         let silent = initiator(None);
         assert!(silent.src.get(DEPLOY_ENVIRONMENT_CLAIM).is_none());
         assert!(!silent.deploy_environment());
+    }
+
+    /// aa ITEM-299: a Carbon Forge run's token names who started it, and the
+    /// run keeps it: the person, and the seat of an agent that held one. A
+    /// run of an agent with no seat says so, and a token that names no
+    /// starter is read as a workload's and never as "no seat".
+    #[test]
+    fn a_carbon_runs_starter_is_kept_and_read() {
+        let binding: BindingSpec = serde_json::from_value(json!({
+            "name": "pipelines",
+            "claim_matches": { "sub": "carbon" },
+            "profile": Uuid::new_v4(),
+            "security_context": "zaru-pro",
+        }))
+        .unwrap();
+        let run = |extra: Value| {
+            let mut claims = Map::new();
+            claims.insert("iss".into(), json!("https://carbonforge.dev"));
+            claims.insert("sub".into(), json!("carbon"));
+            claims.insert("run_event".into(), json!("manual"));
+            for (name, value) in extra.as_object().expect("claims") {
+                claims.insert(name.clone(), value.clone());
+            }
+            WorkloadInitiator {
+                binding: MachineTokenBinding {
+                    id: Uuid::new_v4(),
+                    revision: 1,
+                },
+                issuer: Uuid::new_v4(),
+                src: source_snapshot(IssuerKind::Generic, &claims, &binding, None),
+            }
+        };
+        let seated = run(json!({
+            "started_as": "agent",
+            "started_by": "carbon-user",
+            "started_by_iss": "https://auth.example.test/realms/r",
+            "started_by_sub": "person-1",
+            "seat_id": "seat-id",
+            "seat": "SEAT-3 fleet",
+            "seat_session": "session-1",
+            "run_cut": "v1.2.0",
+        }));
+        assert_eq!(seated.cut(), Some("v1.2.0"));
+        assert_eq!(
+            json!(seated.starter()),
+            json!({
+                "kind": "agent",
+                "person": "person-1",
+                "carbon_user": "carbon-user",
+                "seat": { "id": "seat-id", "name": "SEAT-3 fleet", "session": "session-1" },
+            })
+        );
+        assert_eq!(seated.card()["started_by"], json!(seated.starter()));
+        assert!(seated.starter().to_string().contains("SEAT-3 fleet"));
+        assert!(!seated.hides_its_person());
+
+        let seatless = run(json!({ "started_as": "agent", "started_by_sub": "person-1" }));
+        assert_eq!(seatless.starter().seat, None);
+        assert!(seatless.starter().to_string().contains("no seat"));
+
+        let event = run(json!({ "started_as": "event", "run_event": "cut.taken" }));
+        assert_eq!(event.starter().kind, StarterKind::Event);
+        assert_eq!(event.starter().person, None);
+        assert!(!event.hides_its_person());
+
+        let silent = run(json!({}));
+        assert_eq!(silent.cut(), None);
+        assert_eq!(silent.starter().kind, StarterKind::Workload);
+        assert!(!silent.starter().to_string().contains("no seat"));
+        assert!(silent.hides_its_person());
     }
 
     /// zaru ITEM-2025: the commit a Carbon Forge run's cut has in its tree's

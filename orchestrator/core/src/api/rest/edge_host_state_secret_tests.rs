@@ -10,16 +10,21 @@
 use super::*;
 use crate::application::edge::dispatch_to_edge::DispatchToEdgeService;
 use crate::application::edge::fleet::{FleetDispatcher, FleetRegistry};
-use crate::application::host_state_service::HostStateService;
+use crate::application::host_state_service::{host_state_secret_path, HostStateService};
+use crate::application::secret_write_service::{
+    submission_aad, SecretStoreKind, SecretWriteService,
+};
 use crate::domain::cluster::NodePeerStatus;
 use crate::domain::edge::{
     EdgeDaemon, EdgeDaemonRepository, EdgeGroup, EdgeGroupRepoError, EdgeGroupRepository,
 };
 use crate::domain::host_state::{HostState, HostStateManifest, HostStateRepository};
 use crate::domain::repository::RepositoryError;
+use crate::domain::secrets::AccessContext;
 use crate::domain::team::{Membership, MembershipRepository, MembershipRole, Team, TeamRepository};
 use crate::domain::vault_audit::{VaultAction, VaultAuditRow, VaultAuditSink};
 use crate::infrastructure::repositories::postgres_vault_audit::InMemoryVaultAuditSink;
+use crate::infrastructure::secret_submission::seal;
 use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
 use crate::presentation::tenant_middleware::tests::{
     consumer_identity, InMemoryMembershipRepo, InMemoryTeamRepo,
@@ -133,6 +138,8 @@ struct World {
     host_states: Arc<HostStateService>,
     audit: Arc<InMemoryVaultAuditSink>,
     team: TenantId,
+    secrets: Arc<SecretsManager>,
+    writes: Arc<SecretWriteService>,
 }
 
 fn world(with_team_store: bool) -> World {
@@ -174,8 +181,9 @@ fn world(with_team_store: bool) -> World {
         Arc::new(NoStates),
         resolver.clone(),
         dispatcher,
-        Some(secrets),
+        Some(secrets.clone()),
     ));
+    let writes = Arc::new(SecretWriteService::new(secrets.clone()));
     let audit = Arc::new(InMemoryVaultAuditSink::new());
     let state = EdgeApiState {
         edge_repo: edges,
@@ -189,19 +197,31 @@ fn world(with_team_store: bool) -> World {
         vault_audit: audit.clone() as Arc<dyn VaultAuditSink>,
         teams: with_team_store.then(|| teams.clone() as Arc<dyn TeamRepository>),
         memberships: with_team_store.then(|| memberships.clone() as Arc<dyn MembershipRepository>),
-        secret_writes: None,
+        secret_writes: Some(writes.clone()),
     };
     World {
         state,
         host_states,
         audit,
         team: tenant,
+        secrets,
+        writes,
     }
 }
 
 /// `PUT /v1/host-state-secrets/{PATH}` in `tenant` as `sub` (no identity
 /// when `None`), writing `private_key = value`.
 async fn put(w: &World, sub: Option<&str>, value: &str) -> StatusCode {
+    let body = serde_json::json!({ "fields": { "private_key": value } });
+    put_body(w, sub, body).await
+}
+
+async fn put_body(w: &World, sub: Option<&str>, body: serde_json::Value) -> StatusCode {
+    answer(w, sub, body).await.0
+}
+
+/// The route's status and the text of its body.
+async fn answer(w: &World, sub: Option<&str>, body: serde_json::Value) -> (StatusCode, String) {
     let identity = sub.map(consumer_identity);
     let tenant = w.team.clone();
     let app = router(w.state.clone()).layer(from_fn(
@@ -217,14 +237,18 @@ async fn put(w: &World, sub: Option<&str>, value: &str) -> StatusCode {
             }
         },
     ));
-    let body = serde_json::json!({ "fields": { "private_key": value } }).to_string();
     let req = HttpRequest::builder()
         .method("PUT")
         .uri(format!("/v1/host-state-secrets/{PATH}"))
         .header("content-type", "application/json")
-        .body(Body::from(body))
+        .body(Body::from(body.to_string()))
         .unwrap();
-    app.oneshot(req).await.unwrap().status()
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status();
+    let text = axum::body::to_bytes(res.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&text).into_owned())
 }
 
 fn outcomes(rows: &[VaultAuditRow]) -> Vec<(String, String)> {
@@ -285,6 +309,138 @@ async fn a_member_cannot_put_a_team_host_state_secret() {
             ("admin".into(), "answered".into()),
             ("member".into(), "host_state_secret_role".into()),
         ]
+    );
+}
+
+/// `value` encrypted to the team's key and bound to `path` and `field`, as
+/// the page sends it.
+async fn encrypted(w: &World, path: &str, field: &str, value: &str) -> serde_json::Value {
+    let key = w.writes.submission_key(&w.team).await.unwrap();
+    let aad = submission_aad(SecretStoreKind::HostState, path, field);
+    let sealed = seal(&key.public_key, &aad, value).unwrap();
+    serde_json::json!({
+        "key_id": key.key_id, "enc": sealed.enc, "ciphertext": sealed.ciphertext,
+    })
+}
+
+/// The value stored at `PATH` under `private_key`.
+async fn stored(w: &World) -> Option<String> {
+    let at = host_state_secret_path(&w.team, PATH);
+    let reader = AccessContext::system("test");
+    let mut fields = w
+        .secrets
+        .read_secret(&at.effective_mount(), at.path(), &reader)
+        .await
+        .ok()?;
+    fields.remove("private_key").map(|v| v.expose_owned())
+}
+
+#[tokio::test]
+async fn an_encrypted_value_is_opened_and_stored() {
+    let w = world(true);
+    let sealed = encrypted(&w, PATH, "private_key", "Mk7-sealed").await;
+    let body = serde_json::json!({ "sealed_fields": { "private_key": sealed } });
+    assert_eq!(
+        put_body(&w, Some("member"), body.clone()).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(stored(&w).await, None);
+    assert_eq!(
+        put_body(&w, Some("owner"), body).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(stored(&w).await.as_deref(), Some("Mk7-sealed"));
+    assert_eq!(
+        outcomes(&w.audit.rows().await),
+        vec![
+            ("member".into(), "host_state_secret_role".into()),
+            ("owner".into(), "answered".into()),
+        ]
+    );
+}
+
+/// One that was made for another place, was changed, comes beside a readable
+/// value or holds no field is refused, and what was stored stays.
+#[tokio::test]
+async fn an_encrypted_value_that_does_not_fit_stores_nothing() {
+    let w = world(true);
+    assert_eq!(
+        put(&w, Some("owner"), "Mk7-first").await,
+        StatusCode::NO_CONTENT
+    );
+    let good = encrypted(&w, PATH, "private_key", "Mk7-next").await;
+    let elsewhere = encrypted(&w, "ssh/appliance-2", "private_key", "Mk7-next").await;
+    let other_field = encrypted(&w, PATH, "password", "Mk7-next").await;
+    let mut other_key = good.clone();
+    other_key["key_id"] = "0000000000000000".into();
+    let of = |sealed: &serde_json::Value| serde_json::json!({ "sealed_fields": { "private_key": sealed } });
+    let bodies = [
+        of(&elsewhere),
+        of(&other_field),
+        of(&other_key),
+        of(&serde_json::json!("Mk7-next")),
+        serde_json::json!({
+            "fields": { "user": "Mk7-user" },
+            "sealed_fields": { "private_key": good },
+        }),
+        serde_json::json!({ "sealed_fields": {} }),
+        serde_json::json!({}),
+    ];
+    for body in &bodies {
+        assert_eq!(
+            put_body(&w, Some("owner"), body.clone()).await,
+            StatusCode::BAD_REQUEST,
+            "{body}"
+        );
+        assert_eq!(stored(&w).await.as_deref(), Some("Mk7-first"), "{body}");
+    }
+    let rows = outcomes(&w.audit.rows().await);
+    assert_eq!(rows.len(), 1 + bodies.len());
+    for (_, outcome) in &rows[1..] {
+        assert_eq!(outcome, "bad_request");
+    }
+}
+
+#[tokio::test]
+async fn a_write_holds_a_limited_number_of_encrypted_values() {
+    let w = world(true);
+    let sealed = encrypted(&w, PATH, "private_key", "Mk7-sealed").await;
+    let fields: serde_json::Map<_, _> =
+        (0..33).map(|n| (format!("f{n}"), sealed.clone())).collect();
+    let body = serde_json::json!({ "sealed_fields": fields });
+    let (status, answer) = answer(&w, Some("owner"), body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(answer.contains("at most 32"), "{answer}");
+}
+
+/// The vault's fault is not the caller's.
+#[tokio::test]
+async fn an_encrypted_value_is_answered_503_when_the_key_cannot_be_read() {
+    let w = world(true);
+    let sealed = encrypted(&w, PATH, "private_key", "Mk7-sealed").await;
+    let at = crate::application::secret_write_service::submission_key_path(&w.team);
+    let broken = std::collections::HashMap::from([(
+        "unknown".to_string(),
+        crate::domain::secrets::SensitiveString::new("x"),
+    )]);
+    w.secrets
+        .write_secret(
+            &at.effective_mount(),
+            at.path(),
+            broken,
+            &AccessContext::system("test"),
+        )
+        .await
+        .unwrap();
+    let body = serde_json::json!({ "sealed_fields": { "private_key": sealed } });
+    assert_eq!(
+        put_body(&w, Some("owner"), body).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(stored(&w).await, None);
+    assert_eq!(
+        outcomes(&w.audit.rows().await),
+        vec![("owner".into(), "store_unavailable".into())]
     );
 }
 

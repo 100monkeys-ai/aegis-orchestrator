@@ -1408,6 +1408,50 @@ async fn a_security_context_refusal_is_a_refused_event_and_a_refused_step() {
     assert!(complaints.is_empty(), "{}", complaints.join("\n"));
 }
 
+/// AEGIS DEC-44 clause 4: an agent from a custom image is held to its
+/// security context as any other is. The call is refused by the orchestrator
+/// and never handed to the container.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_custom_images_call_outside_its_context_is_refused() {
+    let mut custom = agent("60s", 30);
+    custom.manifest.spec.runtime.language = None;
+    custom.manifest.spec.runtime.version = None;
+    custom.manifest.spec.runtime.image = Some("ghcr.io/example/custom:v1".to_string());
+    assert_eq!(
+        custom.manifest.spec.runtime.runtime_type(),
+        crate::domain::agent::RuntimeType::Custom
+    );
+    let mut context = every_tool_context();
+    context.deny_list = vec!["cmd.run".to_string()];
+    let w = world_in(
+        custom,
+        vec![
+            run_command(json!({"command": "rm -rf /tmp/x", "cwd": "/tmp"})),
+            answer("I could not run it"),
+        ],
+        context,
+    )
+    .await;
+    w.records.update(w.execution_id, |e| {
+        e.start_iteration("remove the directory".to_string())
+            .unwrap();
+    });
+
+    let answered = w.generate().await;
+
+    assert!(
+        matches!(answered, Ok(OrchestratorMessage::Final { .. })),
+        "{answered:?}"
+    );
+    let dispatched = w.records.events_named("ToolDispatched");
+    assert_eq!(dispatched.len(), 1, "{dispatched:?}");
+    assert_eq!(dispatched[0]["status"], "refused", "{dispatched:?}");
+    assert_eq!(
+        dispatched[0]["refused_by"], "security_context",
+        "{dispatched:?}"
+    );
+}
+
 /// AEGIS ADR-131 U34: each dispatch of a try is an event, in order, with the
 /// arguments as the model wrote them (a relative `fs.write` path, before the
 /// orchestrator makes it absolute); a command handed to the container is

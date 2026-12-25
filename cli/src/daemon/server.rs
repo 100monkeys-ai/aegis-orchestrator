@@ -3819,6 +3819,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     Arc::new(
                         aegis_orchestrator_core::infrastructure::rate_limit::exchange_limits::ExchangeRateLimits::new(),
                     ),
+                )
+                .with_people_issuers(
+                    iam_service
+                        .iter()
+                        .flat_map(|iam| iam.known_realms())
+                        .map(|realm| realm.issuer_url)
+                        .collect(),
                 ),
             ));
             machine_read = Some(Arc::new(
@@ -4356,6 +4363,37 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         // failed with the reason.
         service.clone().reconcile_interrupted_periodically();
     }
+    // A run is on record from its acceptance on, with what its start is doing
+    // (zaru ITEM-2054): in PostgreSQL (migration 138), or in process on a
+    // node without one. A start whose server is gone is ended.
+    let run_starts: Arc<dyn aegis_orchestrator_core::domain::run_start::RunStarts> = {
+        use aegis_orchestrator_core::infrastructure::repositories::postgres_run_starts::{
+            InMemoryRunStarts, PostgresRunStarts,
+        };
+        match db_pool.as_ref() {
+            Some(pool) => Arc::new(PostgresRunStarts::new(pool.clone())),
+            None => Arc::new(InMemoryRunStarts::default()),
+        }
+    };
+    start_workflow_execution_use_case.set_run_starts(run_starts.clone());
+    let starting_runs = workflow_execution_repo.clone();
+    tokio::spawn(async move {
+        let mut every_minute = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            every_minute.tick().await;
+            match aegis_orchestrator_core::application::run_start::end_lost_starts(
+                run_starts.as_ref(),
+                starting_runs.as_ref(),
+                chrono::Utc::now(),
+            )
+            .await
+            {
+                Ok(0) => {}
+                Ok(ended) => info!(ended, "runs whose start was lost were ended"),
+                Err(e) => tracing::warn!(error = %e, "lost starts of runs were not ended"),
+            }
+        }
+    });
     // AEGIS ADR-147 C4: a run's Carbon Forge tree is materialized, mounted at /workspace and written back through the SEAL gateway.
     start_workflow_execution_use_case.set_trees(tool_invocation_service.clone());
     temporal_event_listener.set_execution_tokens(tool_invocation_service.clone());

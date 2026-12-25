@@ -95,6 +95,8 @@ impl ToolInvocationService {
         // AEGIS ADR-126, Update of 2026-10-07 (2), clauses 3 and 3a: the
         // conversation the run was started from, only as the facade wrote it.
         super::context_args::carry_conversation(args, &mut input);
+        // AEGIS ADR-164 (zaru Q-127): and whether who chose it is known.
+        super::context_args::carry_input_unknown(args, &mut input);
 
         // The run's tenant is the verified one (`enforce_tenant_arg`: the
         // caller's, or an ADR-100 / ADR-129 D17 named one), written over any

@@ -303,6 +303,7 @@ impl ToolInvocationService {
             run_tree_server: Default::default(),
             tree_origin: None,
             tree_links: std::sync::OnceLock::new(),
+            tree_copies: Default::default(),
             mail_tools: None,
             calendar_tools: None,
             schema_registry: Arc::new(SchemaRegistry::build()),
@@ -4274,6 +4275,24 @@ impl ToolInvocationService {
             // profiles the call carries, and a profile it names itself is
             // bounded by them.
             super::context_args::give_profile(args, run_chain);
+        }
+        // A run or an agent started from a run or an agent, or a schedule
+        // made or changed from one, says no more of who chose its input than
+        // that one does (AEGIS ADR-164, zaru Q-127).
+        if STARTING_TOOLS.contains(&tool_name)
+            || matches!(
+                tool_name,
+                "aegis.workflow.create"
+                    | "aegis.document.render"
+                    | "aegis.schedule.create"
+                    | "aegis.schedule.update"
+            )
+        {
+            match self.called_from_a_run_of_unknown_input(execution_id).await {
+                Ok(true) => super::context_args::say_input_unknown(tool_name, args),
+                Ok(false) => {}
+                Err(e) => return Some(Err(e)),
+            }
         }
         // AEGIS ADR-157 D2: the tenant's host state.
         if super::host_states::HOST_STATE_TOOLS.contains(&tool_name) {

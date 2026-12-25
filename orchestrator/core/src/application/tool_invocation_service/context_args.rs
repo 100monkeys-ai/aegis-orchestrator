@@ -25,8 +25,8 @@ use serde_json::{Map, Value};
 
 use crate::domain::execution::{
     check_contexts_shape, check_profile_choice, contexts_chosen, read_profile_value, ProfileChain,
-    CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY, PROFILE_BOUNDS_INPUT_KEY, PROFILE_INPUT_KEY,
-    PROFILE_WITH_CONTEXTS,
+    CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY, INPUT_CHOOSER_UNKNOWN_KEY,
+    PROFILE_BOUNDS_INPUT_KEY, PROFILE_INPUT_KEY, PROFILE_WITH_CONTEXTS,
 };
 use crate::domain::seal_session::SealSessionError;
 
@@ -106,6 +106,56 @@ pub(super) fn give_profile(args: &mut Value, chain: &ProfileChain) {
         None => None,
     };
     chain.clone().chosen(own).write_into(args);
+}
+
+/// Write into the `args` of a tool that starts something, or makes or changes
+/// a schedule, that who chose the input of what it starts is not known (AEGIS
+/// ADR-164, zaru Q-127). A `blackboard` of `aegis.workflow.run` that is not
+/// an object is left for the start to refuse.
+pub(super) fn say_input_unknown(tool_name: &str, args: &mut Value) {
+    let Some(args) = args.as_object_mut() else {
+        return;
+    };
+    if tool_name != "aegis.workflow.run" {
+        args.insert(INPUT_CHOOSER_UNKNOWN_KEY.to_string(), Value::Bool(true));
+        return;
+    }
+    let blackboard = args.entry("blackboard").or_insert(Value::Null);
+    if blackboard.is_null() {
+        *blackboard = Value::Object(Map::new());
+    }
+    if let Some(entries) = blackboard.as_object_mut() {
+        entries.insert(
+            crate::domain::workflow::INPUT_CHOOSER_UNKNOWN_BLACKBOARD_KEY.to_string(),
+            Value::Bool(true),
+        );
+    }
+}
+
+/// Keep in the `input` of an agent started on its own what
+/// [`say_input_unknown`] wrote into its call's `args`. A non-object input is
+/// first wrapped as `{"input": <value>}`, as [`put_contexts`] does.
+pub(super) fn carry_input_unknown(args: &Value, input: &mut Value) {
+    if args.get(INPUT_CHOOSER_UNKNOWN_KEY).is_none() {
+        return;
+    }
+    if !input.is_object() {
+        let original = std::mem::replace(input, Value::Null);
+        *input = serde_json::json!({ "input": original });
+    }
+    if let Value::Object(map) = input {
+        map.insert(INPUT_CHOOSER_UNKNOWN_KEY.to_string(), Value::Bool(true));
+    }
+}
+
+/// The blackboard a platform's own workflow starts with: what
+/// [`say_input_unknown`] wrote into its call's `args`, or none.
+pub(super) fn blackboard_of_unknown_input(args: &Value) -> Option<Value> {
+    args.get(INPUT_CHOOSER_UNKNOWN_KEY).map(|_| {
+        serde_json::json!({
+            crate::domain::workflow::INPUT_CHOOSER_UNKNOWN_BLACKBOARD_KEY: true
+        })
+    })
 }
 
 /// Keep `contexts` in `input`'s reserved key. A non-object input is first

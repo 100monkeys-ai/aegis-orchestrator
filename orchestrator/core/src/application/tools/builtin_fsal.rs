@@ -2196,6 +2196,133 @@ mod tests {
         );
     }
 
+    /// Calls `tool` by its name, as the inner loop does, and gives its answer.
+    async fn answer_of(
+        fixture: &EditFixture,
+        registry: &NfsVolumeRegistry,
+        tool: &str,
+        args: Value,
+    ) -> Value {
+        let answer = invoke_fs_tool(
+            tool,
+            &args,
+            fixture.context.execution_id,
+            &fixture.fsal,
+            registry,
+        )
+        .await;
+        match answer {
+            Ok(ToolInvocationResult::Direct(answer)) => answer,
+            Ok(_) => panic!("{tool} answers directly"),
+            Err(refused) => panic!("{tool} was refused: {refused}"),
+        }
+    }
+
+    /// AEGIS DEC-48 clause 2: each file tool, called by its name, runs on the
+    /// host through the FSAL, on the volume the execution has at `/workspace`.
+    #[tokio::test]
+    async fn each_file_tool_called_by_name_runs_on_the_executions_volume() {
+        let (fixture, registry) = directory_fixture().await;
+        let on_disk = |file: &str| std::fs::read_to_string(fixture.on_disk(file));
+        let notes = "/workspace/docs/notes.txt";
+
+        answer_of(
+            &fixture,
+            &registry,
+            "fs.write",
+            json!({"path": notes, "content": "one\ntwo\n"}),
+        )
+        .await;
+        assert_eq!(on_disk("docs/notes.txt").expect("written"), "one\ntwo\n");
+
+        let read = answer_of(&fixture, &registry, "fs.read", json!({"path": notes})).await;
+        assert_eq!(read["content"], "one\ntwo\n", "{read}");
+
+        answer_of(
+            &fixture,
+            &registry,
+            "fs.edit",
+            json!({"path": notes, "target_content": "two", "replacement_content": "three"}),
+        )
+        .await;
+        assert_eq!(on_disk("docs/notes.txt").expect("edited"), "one\nthree\n");
+
+        answer_of(
+            &fixture,
+            &registry,
+            "fs.multi_edit",
+            json!({"path": notes, "edits": [
+                {"target_content": "one", "replacement_content": "four"},
+                {"target_content": "three", "replacement_content": "five"},
+            ]}),
+        )
+        .await;
+        assert_eq!(on_disk("docs/notes.txt").expect("edited"), "four\nfive\n");
+
+        answer_of(
+            &fixture,
+            &registry,
+            "fs.create_dir",
+            json!({"path": "/workspace/empty"}),
+        )
+        .await;
+        assert!(fixture.on_disk("empty").is_dir(), "empty/ was not made");
+
+        let listed = answer_of(
+            &fixture,
+            &registry,
+            "fs.list",
+            json!({"path": "/workspace"}),
+        )
+        .await;
+        let mut names: Vec<&str> = listed["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["docs", "empty", "sub"], "{listed}");
+
+        let found = answer_of(
+            &fixture,
+            &registry,
+            "fs.grep",
+            json!({"path": "/workspace", "pattern": "^fi"}),
+        )
+        .await;
+        assert_eq!(found["count"], 1, "{found}");
+        assert_eq!(found["matches"][0]["file"], "/docs/notes.txt", "{found}");
+
+        let matched = answer_of(
+            &fixture,
+            &registry,
+            "fs.glob",
+            json!({"path": "/workspace", "pattern": "note*.txt"}),
+        )
+        .await;
+        assert_eq!(matched["matches"], json!(["/docs/notes.txt"]), "{matched}");
+        let none = answer_of(
+            &fixture,
+            &registry,
+            "fs.glob",
+            json!({"path": "/workspace", "pattern": "*.rs"}),
+        )
+        .await;
+        assert_eq!(none["count"], 0, "{none}");
+
+        answer_of(&fixture, &registry, "fs.delete", json!({"path": notes})).await;
+        assert!(!fixture.on_disk("docs/notes.txt").exists(), "still there");
+        answer_of(
+            &fixture,
+            &registry,
+            "fs.delete",
+            json!({"path": "/workspace/sub", "recursive": true}),
+        )
+        .await;
+        assert!(!fixture.on_disk("sub").exists(), "sub/ is still there");
+    }
+
     /// A run's volumes as a workflow's agent state holds them: the agent's own
     /// volume at `/workspace` and, when `repository` is set, the run's
     /// repository `app` at `/workspace/app`. Each volume holds `x` ("kept\n").

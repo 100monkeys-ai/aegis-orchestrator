@@ -1259,6 +1259,63 @@ async fn a_workflow_run_starts_as_the_owner_with_the_schedules_choices() {
     );
 }
 
+/// AEGIS ADR-164 (zaru Q-127): the run of a schedule that does not say who
+/// chose its input does not say it either; any other schedule's run is its
+/// owner's.
+#[tokio::test]
+async fn a_workflow_run_says_no_more_of_who_chose_its_input_than_its_schedule() {
+    use aegis_orchestrator_core::domain::workflow::INPUT_CHOOSER_UNKNOWN_BLACKBOARD_KEY;
+    let workflows = Arc::new(RecordingWorkflowStarts::default());
+    let starter = ServiceRunStarter::new(
+        Arc::new(RecordingExecutions::default()),
+        Arc::new(OneAgent(AgentId::new())),
+        Some(workflows.clone()),
+        None,
+    );
+    let mut schedule = scheduled("workflow", "email-inbox-triage");
+    let owner = schedule
+        .owner
+        .to_identity(&schedule.tenant_id, ZaruTier::Pro)
+        .unwrap();
+    starter.start(&schedule, &owner).await.expect("started");
+    schedule.input_chooser_unknown = true;
+    starter.start(&schedule, &owner).await.expect("started");
+    let started = workflows.started.lock().unwrap();
+    assert_eq!(started[0].1.blackboard, None);
+    assert_eq!(
+        started[1].1.blackboard,
+        Some(json!({ INPUT_CHOOSER_UNKNOWN_BLACKBOARD_KEY: true }))
+    );
+}
+
+/// AEGIS ADR-164 (zaru Q-127): the agent a schedule starts says no more of
+/// who chose its input than the schedule does.
+#[tokio::test]
+async fn an_agent_run_says_no_more_of_who_chose_its_input_than_its_schedule() {
+    use aegis_orchestrator_core::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY;
+    let executions = Arc::new(RecordingExecutions::default());
+    let starter = ServiceRunStarter::new(
+        executions.clone(),
+        Arc::new(OneAgent(AgentId::new())),
+        None,
+        None,
+    );
+    let mut schedule = scheduled("agent", "mail-triage");
+    let owner = schedule
+        .owner
+        .to_identity(&schedule.tenant_id, ZaruTier::Pro)
+        .unwrap();
+    starter.start(&schedule, &owner).await.expect("started");
+    schedule.input_chooser_unknown = true;
+    starter.start(&schedule, &owner).await.expect("started");
+    let started = executions.started.lock().unwrap();
+    assert_eq!(started[0].1.input.get(INPUT_CHOOSER_UNKNOWN_KEY), None);
+    assert_eq!(
+        started[1].1.input.get(INPUT_CHOOSER_UNKNOWN_KEY),
+        Some(&json!(true))
+    );
+}
+
 // ── N12: what a manifest may say ─────────────────────────────────────────────
 
 const AGENT_YAML: &str = r#"apiVersion: 100monkeys.ai/v1
@@ -1362,6 +1419,8 @@ mod postgres {
     const MIGRATION_048: &str = include_str!("../../../cli/migrations/048_schedules.sql");
     const MIGRATION_050: &str = include_str!("../../../cli/migrations/050_profile_scoping.sql");
     const MIGRATION_089: &str = include_str!("../../../cli/migrations/089_profile_bounds.sql");
+    const MIGRATION_144: &str =
+        include_str!("../../../cli/migrations/144_schedule_input_chooser.sql");
 
     /// The two run tables as migration 001 made them, in the columns this
     /// migration touches.
@@ -1467,17 +1526,22 @@ mod postgres {
 
         // The store reads and writes the columns of every migration it
         // ships: 050 adds `schedules.profile_id` (AEGIS ADR-140 D8), 089
-        // its `profile_bounds`.
+        // its `profile_bounds`, 144 its `input_chooser_unknown`.
         pool.execute(MIGRATION_050).await.expect("migration 050");
         pool.execute(MIGRATION_089).await.expect("migration 089");
         pool.execute(MIGRATION_089)
             .await
             .expect("migration 089 applied a second time");
+        pool.execute(MIGRATION_144).await.expect("migration 144");
+        pool.execute(MIGRATION_144)
+            .await
+            .expect("migration 144 applied a second time");
         let store = PostgresScheduleRepository::new(pool.clone());
         // Times at a whole second, as PostgreSQL keeps microseconds.
         let mut schedule = scheduled("agent", "mail-triage");
         schedule.profile_id = Some(uuid::Uuid::new_v4());
         schedule.profile_bounds = vec![uuid::Uuid::new_v4()];
+        schedule.input_chooser_unknown = true;
         schedule.created_at = at(0);
         schedule.updated_at = at(0);
         store.insert(&schedule).await.expect("insert");

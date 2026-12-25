@@ -6,8 +6,10 @@
 
 use super::gateway::GatewayActing;
 use super::*;
-use crate::application::host_state_service::{HostStatePrincipal, HostStateService};
-use crate::domain::host_state::{manifest_from_tree, HostStatePin};
+use crate::application::host_state_service::{
+    ApplyCard, ApprovedHost, HostStatePrincipal, HostStateService,
+};
+use crate::domain::host_state::{manifest_from_tree, with_vars, HostStateManifest, HostStatePin};
 use crate::domain::iam::{TenantScope, UserIdentity};
 use crate::domain::provider_registration::{ProviderCall, ToolConverge, ToolStep};
 use serde_json::json;
@@ -92,6 +94,36 @@ pub(super) fn approved_pin(args: &Value) -> Option<HostStatePin> {
     })
 }
 
+/// The stored call's own list of the hosts its card named. The underscore
+/// keeps it off the card, which shows them as text.
+const APPROVED_HOSTS: &str = "_approved_hosts";
+
+/// The version the card of a step with `vars` was made from, kept the same
+/// way; null for a step whose version comes from its tree's file.
+const APPROVED_FROM: &str = "_approved_from";
+
+/// The refusal of an approved apply whose card kept no list of its hosts, as
+/// one made before cards had it.
+const NO_HOSTS_KEPT: &str = "nothing was applied: this approval does not say which hosts it is \
+     for, because its card was made before cards named them; ask for the apply again";
+
+/// The hosts an apply's card named; none for a call that had no card.
+fn approved_hosts(stored: Option<&Value>) -> Result<Option<Vec<ApprovedHost>>, String> {
+    stored
+        .map(|hosts| serde_json::from_value(hosts.clone()))
+        .transpose()
+        .map_err(|e| format!("the hosts this apply was approved for cannot be read: {e}"))
+}
+
+/// Write `card` into `args`, over anything the caller gave.
+fn show_card(args: &mut Value, card: ApplyCard) {
+    if let Some(map) = args.as_object_mut() {
+        map.insert("hosts".to_string(), json!(card.hosts));
+        map.insert("secrets".to_string(), json!(card.secrets));
+        map.insert(APPROVED_HOSTS.to_string(), json!(card.approved));
+    }
+}
+
 /// Why an apply did nothing, as its person reads it.
 fn apply_refusal(e: crate::application::host_state_service::HostStateError) -> String {
     use crate::application::host_state_service::HostStateError;
@@ -105,8 +137,9 @@ fn apply_refusal(e: crate::application::host_state_service::HostStateError) -> S
 
 impl ToolInvocationService {
     /// Write the version and the manifest `args`' state stands on into
-    /// `args`, over any the caller gave, before the gate stores the call. A
-    /// state that does not exist is refused, so no person is asked about it.
+    /// `args`, over any the caller gave, before the gate stores the call; for
+    /// a host state also the hosts and the secrets of its card. A state that
+    /// does not exist is refused, so no person is asked about it.
     pub(super) async fn show_state_to_apply(
         &self,
         tool_name: &str,
@@ -124,6 +157,11 @@ impl ToolInvocationService {
                 .get(tenant, &name)
                 .await
                 .map_err(|e| e.to_string())?;
+            let card = service
+                .apply_card(tenant, &state.manifest.spec)
+                .await
+                .map_err(|e| e.to_string())?;
+            show_card(args, card);
             (state.version, state.manifest_yaml)
         } else {
             let Some(service) = self.provider_state_service.as_ref() else {
@@ -138,6 +176,46 @@ impl ToolInvocationService {
         if let Some(map) = args.as_object_mut() {
             map.insert("version".to_string(), json!(version));
             map.insert("manifest_yaml".to_string(), json!(manifest_yaml));
+        }
+        Ok(())
+    }
+
+    /// The card of a step that makes the version it applies, from its tree's
+    /// file or by its `vars`: its hosts and its secrets, written into
+    /// `shown`. The step's own arguments say which version that is.
+    async fn show_state_it_makes(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+        args: &serde_json::Map<String, Value>,
+        shown: &mut Value,
+    ) -> Result<(), String> {
+        let name = args.get("name").and_then(Value::as_str);
+        let (Some(service), Some(name)) = (self.host_state_service.as_ref(), name) else {
+            return Ok(());
+        };
+        let vars = match arg_json(args, "vars") {
+            Some(vars) => string_vars(&vars).ok_or("`vars` must be a JSON object of strings")?,
+            None => Default::default(),
+        };
+        let (yaml, from) = if let Some(path) = args.get("path").and_then(Value::as_str) {
+            let (_, bytes) = self.verified_run_tree_file(tenant, run, path).await?;
+            (manifest_from_tree(name, path, &bytes, &vars)?, None)
+        } else {
+            let active = service.get(tenant, name).await.map_err(|e| e.to_string())?;
+            let from = HostStatePin::of(&active);
+            let yaml = with_vars(&active.manifest_yaml, &vars)?.unwrap_or(active.manifest_yaml);
+            (yaml, Some(from))
+        };
+        let manifest = HostStateManifest::parse(&yaml)
+            .map_err(|p| format!("the host state is not valid: {}", p.join("; ")))?;
+        let card = service
+            .apply_card(tenant, &manifest.spec)
+            .await
+            .map_err(|e| e.to_string())?;
+        show_card(shown, card);
+        if let Some(map) = shown.as_object_mut() {
+            map.insert(APPROVED_FROM.to_string(), json!(from));
         }
         Ok(())
     }
@@ -289,7 +367,7 @@ impl ToolInvocationService {
             "aegis.host_state.update" => {
                 let name = text_arg(args, "name")?;
                 let yaml = text_arg(args, "manifest_yaml")?;
-                let manifest = crate::domain::host_state::HostStateManifest::parse(yaml)
+                let manifest = HostStateManifest::parse(yaml)
                     .map_err(|p| format!("the host state is not valid: {}", p.join("; ")))?;
                 if manifest.metadata.name != name {
                     return Err(format!(
@@ -324,14 +402,25 @@ impl ToolInvocationService {
                     reference: execution_id.to_string(),
                 };
                 let plan = tool_name == "aegis.host_state.plan";
-                let pin = if plan { None } else { approved_pin(args) };
+                let (pin, card) = if plan {
+                    (None, None)
+                } else {
+                    (
+                        approved_pin(args),
+                        approved_hosts(args.get(APPROVED_HOSTS))?,
+                    )
+                };
+                if pin.is_some() && card.is_none() {
+                    return Err(NO_HOSTS_KEPT.to_string());
+                }
                 let run = service
-                    .run_pinned(
+                    .run_on(
                         tenant,
                         text_arg(args, "name")?,
                         plan,
                         &principal,
                         pin.as_ref(),
+                        card.as_deref(),
                     )
                     .await
                     .map_err(apply_refusal)?;
@@ -917,14 +1006,16 @@ impl ToolInvocationService {
                     arguments["security_context"] = json!(fleet_step_context(args));
                 }
                 // A step that names its tree's file or sets `vars` makes the
-                // version it applies, so its card shows those instead.
-                if action == "host_state_apply"
-                    && !args.contains_key("path")
-                    && !args.contains_key("vars")
-                {
-                    if let Err(sentence) =
+                // version it applies, so its card shows those instead of the
+                // version and the manifest.
+                if action == "host_state_apply" {
+                    let shown = if args.contains_key("path") || args.contains_key("vars") {
+                        self.show_state_it_makes(tenant, execution.0, args, &mut arguments)
+                            .await
+                    } else {
                         self.show_state_to_apply(tool, tenant, &mut arguments).await
-                    {
+                    };
+                    if let Err(sentence) = shown {
                         return HostActionAnswer::refused(sentence);
                     }
                 }
@@ -1192,6 +1283,9 @@ impl ToolInvocationService {
             return Some(Ok(refused.to_value()));
         }
         let args = request.arguments.as_object()?.clone();
+        if action == "host_state_apply" && !args.contains_key(APPROVED_HOSTS) {
+            return Some(Ok(HostActionAnswer::refused(NO_HOSTS_KEPT).to_value()));
+        }
         let principal = HostStatePrincipal::Attested {
             principal: request.user_sub.clone(),
             via: "workflow_run",
@@ -1244,6 +1338,8 @@ impl ToolInvocationService {
                 let Some(name) = args.get("name").and_then(Value::as_str) else {
                     return HostActionAnswer::refused("`name` is required");
                 };
+                // The version `vars` made, which is then the one applied.
+                let mut made = None;
                 if action == "host_state_apply" {
                     // ADR-157 Update `host-state-from-the-cut-2026-12-22`: a
                     // deploy applies exactly the HostState file its run's tree
@@ -1262,20 +1358,36 @@ impl ToolInvocationService {
                         let HostStatePrincipal::Attested {
                             principal: actor, ..
                         } = principal;
-                        if let Err(e) = service.set_vars(tenant, name, vars, actor).await {
-                            return HostActionAnswer::refused(e.to_string());
+                        let from = args.get(APPROVED_FROM).cloned().unwrap_or_default();
+                        let from: Option<HostStatePin> = match serde_json::from_value(from) {
+                            Ok(from) => from,
+                            Err(e) => {
+                                return HostActionAnswer::refused(format!(
+                                    "the version this apply was approved from cannot be read: {e}"
+                                ))
+                            }
+                        };
+                        match service
+                            .set_vars(tenant, name, vars, from.as_ref(), actor)
+                            .await
+                        {
+                            Ok(state) => made = Some(HostStatePin::of(&state)),
+                            Err(e) => return HostActionAnswer::refused(apply_refusal(e)),
                         }
                     }
                 }
                 let plan = action == "host_state_plan";
-                // `vars` make a version of their own at the apply.
-                let pin = if plan || args.contains_key("vars") {
+                let pin = if plan {
                     None
                 } else {
-                    approved_pin(&Value::Object(args.clone()))
+                    made.or_else(|| approved_pin(&Value::Object(args.clone())))
+                };
+                let card = match approved_hosts(args.get(APPROVED_HOSTS)) {
+                    Ok(card) => card.filter(|_| !plan),
+                    Err(sentence) => return HostActionAnswer::refused(sentence),
                 };
                 match service
-                    .run_pinned(tenant, name, plan, principal, pin.as_ref())
+                    .run_on(tenant, name, plan, principal, pin.as_ref(), card.as_deref())
                     .await
                 {
                     Ok(r) => {
@@ -1389,6 +1501,10 @@ impl ToolInvocationService {
                 return HostActionAnswer::refused("`vars` must be a JSON object of strings")
             }
         };
+        let card = match approved_hosts(args.get(APPROVED_HOSTS)) {
+            Ok(card) => card,
+            Err(sentence) => return HostActionAnswer::refused(sentence),
+        };
         let (tree, bytes) = match self.verified_run_tree_file(tenant, run, path).await {
             Ok(file) => file,
             Err(sentence) => return HostActionAnswer::refused(sentence),
@@ -1417,7 +1533,7 @@ impl ToolInvocationService {
             registered,
         );
         match service
-            .run_pinned(tenant, name, false, principal, Some(&pin))
+            .run_on(tenant, name, false, principal, Some(&pin), card.as_deref())
             .await
         {
             Ok(r) => {
@@ -1436,24 +1552,20 @@ impl ToolInvocationService {
         }
     }
 
-    /// The cut a Carbon pipeline's run was started on, as Carbon Forge
-    /// dispatched it (`carbon_pipeline.cut`); none for any other run.
+    /// The cut a Carbon pipeline's run was started on, as Carbon Forge signed
+    /// it in the run's token; none for any other run, whatever its input says.
     async fn cut_of_run(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
         run: uuid::Uuid,
-    ) -> Option<Value> {
+    ) -> Option<String> {
         let execution = self
             .workflow_execution_repo
             .as_ref()?
             .find_by_id_for_tenant(tenant, crate::domain::execution::ExecutionId(run))
             .await
             .ok()??;
-        execution
-            .input
-            .get("carbon_pipeline")
-            .and_then(|pipeline| pipeline.get("cut"))
-            .cloned()
+        execution.signed_cut().map(str::to_string)
     }
 }
 
@@ -1468,15 +1580,17 @@ fn string_vars(vars: &Value) -> Option<std::collections::BTreeMap<String, String
 /// What a deploy's apply records of the file it applied (AEGIS ADR-157
 /// Update `host-state-from-the-cut-2026-12-22`, H5): the run's cut, its tree,
 /// the file's path and SHA-256, and the version applied, by its digest.
+/// `cut_known` is false when the run's token signed no cut.
 fn tree_source(
     tree: &crate::domain::run_tree::RunTree,
-    cut: Option<Value>,
+    cut: Option<String>,
     path: &str,
     file_sha256: &str,
     pin: &HostStatePin,
     registered: bool,
 ) -> Value {
     json!({
+        "cut_known": cut.is_some(),
         "cut": cut,
         "tree": {
             "workspace": tree.workspace,
@@ -2396,7 +2510,7 @@ mod host_action_tests {
         };
         let source = tree_source(
             &tree,
-            Some(json!("cut-1")),
+            Some("cut-1".to_string()),
             "host-states/web-pod.yaml",
             "f",
             &pin,
@@ -2411,6 +2525,11 @@ mod host_action_tests {
         assert_eq!(source["version"], 3);
         assert_eq!(source["manifest_sha256"], "m".repeat(64));
         assert_eq!(source["registered"], true);
+        assert_eq!(source["cut_known"], true);
+        // A run whose token signed no cut says so.
+        let unsigned = tree_source(&tree, None, "host-states/web-pod.yaml", "f", &pin, true);
+        assert_eq!(unsigned["cut"], Value::Null);
+        assert_eq!(unsigned["cut_known"], false);
     }
 
     /// zaru ITEM-729 v14 (AEGIS ADR-157 D4): an edge_fleet_invoke of

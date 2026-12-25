@@ -5037,6 +5037,95 @@ mod tests {
         );
     }
 
+    /// The link to a parent ends when the parent is deleted, so a child's own
+    /// record says that who chose the input above it is not known.
+    #[tokio::test]
+    async fn a_child_records_that_who_chose_its_parents_input_is_not_known() {
+        use crate::domain::repository::WorkflowExecutionRepository;
+        const KEY: &str = crate::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY;
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let (persons, persons_run) = workflow_started_by(&tenant, Some("u-starter")).await;
+        let (unsaid, unsaid_run) = workflow_started_by(&tenant, Some("u-starter")).await;
+        let mut run = unsaid
+            .find_by_id_for_tenant(&tenant, ExecutionId(unsaid_run))
+            .await
+            .unwrap()
+            .expect("the run");
+        run.blackboard.set(
+            crate::domain::workflow::INPUT_CHOOSER_UNKNOWN_BLACKBOARD_KEY.to_string(),
+            serde_json::json!(true),
+        );
+        unsaid.save_for_tenant(&tenant, &run).await.unwrap();
+
+        // The case, whether the parent says it itself, its run, the runs the
+        // node holds, and whether the child says so.
+        for (case, marked, run, runs, unknown) in [
+            ("a person's execution", false, None, None, false),
+            ("a marked execution", true, None, None, true),
+            (
+                "a person's run",
+                false,
+                Some(persons_run),
+                Some(persons.clone()),
+                false,
+            ),
+            (
+                "a run that does not say it",
+                false,
+                Some(unsaid_run),
+                Some(unsaid),
+                true,
+            ),
+            (
+                "a run with no record",
+                false,
+                Some(unsaid_run),
+                Some(persons),
+                true,
+            ),
+        ] {
+            let parent_agent = make_agent("parent-worker", None, None);
+            let child_agent = make_agent("child-worker", None, None);
+            let mut parent = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+            if marked {
+                parent.input.input[KEY] = serde_json::json!(true);
+            }
+            parent.input.workflow_execution_id = run;
+            let (mut service, executions) =
+                build_child_spawn_service(&tenant, &parent_agent, &child_agent, &parent).await;
+            if let Some(runs) = runs {
+                service = service.with_workflow_executions(runs);
+            }
+            let child_id = service
+                .start_child_execution(
+                    child_agent.id,
+                    ExecutionInput {
+                        intent: Some("child-task".to_string()),
+                        input: serde_json::json!({ "task": "do-thing" }),
+                        workspace_volume_id: None,
+                        workspace_volume_mount_path: None,
+                        workspace_remote_path: None,
+                        workflow_execution_id: None,
+                        attachments: Vec::new(),
+                    },
+                    parent.id,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("the child of {case} starts: {e}"));
+            let child = executions
+                .find_by_id_for_tenant(&tenant, child_id)
+                .await
+                .unwrap()
+                .expect("the child's record");
+            assert_eq!(
+                child.input.input.get(KEY) == Some(&serde_json::json!(true)),
+                unknown,
+                "the child of {case}: {}",
+                child.input.input
+            );
+        }
+    }
+
     #[tokio::test]
     async fn start_child_execution_accepts_explicit_matching_child_tenant() {
         let tenant = CoreTenantId::from_string("u-abc123").unwrap();
@@ -6117,6 +6206,21 @@ mod tests {
             }
         }
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
+    /// AEGIS ADR-164 (zaru Q-127): that who chose an input is not known is
+    /// the platform's, never the agent's.
+    #[test]
+    fn who_chose_the_input_reaches_neither_the_schema_nor_the_prompt() {
+        let key = crate::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY;
+        let payload = serde_json::json!({ "topic": "delivery", key: true });
+        let topic = serde_json::json!({ "topic": "delivery" });
+        for seen in [
+            StandardExecutionService::without_caller_outputs(&payload),
+            StandardExecutionService::without_contexts(&payload),
+        ] {
+            assert_eq!(seen.as_ref(), &topic);
+        }
     }
 
     /// I2: a caller's `outputs` are not the agent's input: an agent whose
@@ -8238,6 +8342,81 @@ mod tests {
         }
     }
 
+    /// AEGIS DEC-44 clauses 1 and 3: an agent that names an image, and no
+    /// language or version, runs to its end in a container of that image,
+    /// with the bootstrap path its manifest gives, or none.
+    #[tokio::test]
+    async fn an_agent_from_a_custom_image_runs_to_its_end_in_that_image() {
+        let tenant_id = CoreTenantId::consumer();
+        for bootstrap_path in [None, Some("/opt/agent/bootstrap.py".to_string())] {
+            let mut agent = make_agent("custom", None, None);
+            agent.manifest.spec.runtime.image = Some("ghcr.io/example/custom:v1".to_string());
+            agent.manifest.spec.advanced =
+                bootstrap_path
+                    .clone()
+                    .map(|path| crate::domain::agent::AdvancedConfig {
+                        warm_pool_size: 0,
+                        startup_script: None,
+                        health_check: None,
+                        bootstrap_path: Some(path),
+                    });
+            assert_eq!(
+                agent.manifest.spec.runtime.runtime_type(),
+                crate::domain::agent::RuntimeType::Custom
+            );
+            let (service, runtime, _execution_repo, _event_bus) =
+                refusal_service(&tenant_id, &[&agent], &[]).await;
+            let service = service.shared();
+
+            let id = service
+                .start_execution(
+                    agent.id,
+                    input_with(serde_json::json!({
+                        "tenant_id": "zaru-consumer",
+                        "task": "say hello",
+                    })),
+                    "test-ctx".to_string(),
+                    Some(&repository_person()),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("the agent did not start: {e}"));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let record = loop {
+                let record = service
+                    .get_execution_for_tenant(&tenant_id, id)
+                    .await
+                    .unwrap_or_else(|e| panic!("the execution {id} has no record: {e}"));
+                if record.is_completed() {
+                    break record;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the execution {id} stayed {:?}",
+                    record.status
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            };
+
+            assert_eq!(
+                record.status,
+                ExecutionStatus::Completed,
+                "{:?}",
+                record.error
+            );
+            let spawned: Vec<(String, Option<String>)> = runtime
+                .spawned
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|config| (config.image.clone(), config.bootstrap_path.clone()))
+                .collect();
+            assert_eq!(
+                spawned,
+                [("ghcr.io/example/custom:v1".to_string(), bootstrap_path)]
+            );
+        }
+    }
+
     /// G4: a run whose start fails after its repositories were prepared
     /// releases them (here, no image can be resolved for the agent), and
     /// the run is `Failed`.
@@ -9869,9 +10048,11 @@ impl StandardExecutionService {
                     || map.contains_key(crate::domain::git_repo::REPOSITORIES_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::CONVERSATION_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::PROFILE_INPUT_KEY)
-                    || map.contains_key(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY) =>
+                    || map.contains_key(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY)
+                    || map.contains_key(crate::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY) =>
             {
                 let mut map = map.clone();
+                map.remove(crate::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY);
                 map.remove(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY);
                 map.remove("outputs");
                 map.remove(crate::domain::execution::CONTEXTS_INPUT_KEY);
@@ -9897,9 +10078,11 @@ impl StandardExecutionService {
                     || map.contains_key(crate::domain::git_repo::REPOSITORIES_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::CONVERSATION_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::PROFILE_INPUT_KEY)
-                    || map.contains_key(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY) =>
+                    || map.contains_key(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY)
+                    || map.contains_key(crate::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY) =>
             {
                 let mut map = map.clone();
+                map.remove(crate::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY);
                 map.remove(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY);
                 map.remove(crate::domain::execution::CONTEXTS_INPUT_KEY);
                 map.remove(crate::domain::git_repo::REPOSITORIES_INPUT_KEY);
@@ -10333,6 +10516,49 @@ impl StandardExecutionService {
         if let JsonValue::Object(map) = &mut input.input {
             map.entry(key.to_string())
                 .or_insert_with(|| conversation.clone());
+        }
+    }
+
+    /// Say on a child's `input` that who chose it is not known when that holds
+    /// for its `parent` (AEGIS ADR-164, zaru Q-127): the parent says so
+    /// itself, or its workflow run does, or that run cannot be read. The
+    /// child's own record says it, because its link to the parent ends when
+    /// the parent is deleted.
+    async fn inherit_input_chooser(
+        &self,
+        tenant_id: &TenantId,
+        input: &mut ExecutionInput,
+        parent: &Execution,
+    ) {
+        let unknown = parent.input.input_chooser_unknown()
+            || match parent.input.workflow_execution_id {
+                Some(run) => {
+                    let run = match &self.workflow_executions {
+                        Some(runs) => runs
+                            .find_by_id_for_tenant(tenant_id, ExecutionId(run))
+                            .await
+                            .ok()
+                            .flatten(),
+                        None => None,
+                    };
+                    run.is_none_or(|run| {
+                        run.input_chooser() == crate::domain::workflow::InputChooser::Unknown
+                    })
+                }
+                None => false,
+            };
+        if !unknown {
+            return;
+        }
+        if !input.input.is_object() {
+            let original = std::mem::replace(&mut input.input, JsonValue::Null);
+            input.input = serde_json::json!({ "input": original });
+        }
+        if let JsonValue::Object(map) = &mut input.input {
+            map.insert(
+                crate::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY.to_string(),
+                JsonValue::Bool(true),
+            );
         }
     }
 
@@ -11877,7 +12103,7 @@ impl StandardExecutionService {
                     .unwrap_or("");
                 let version = agent.manifest.spec.runtime.version.as_deref().unwrap_or("");
                 if let Some(ref registry) = self.runtime_registry {
-                    match registry.resolve(language, version) {
+                    match registry.resolve_to_run(language, version) {
                         Ok(img) => {
                             tracing::info!(
                                 "Resolved StandardRuntime image for {}/{}: {}",
@@ -12446,6 +12672,10 @@ impl ExecutionService for StandardExecutionService {
         // AEGIS ADR-140 D6: and its parent's profiles, bounded by its own
         // definition's (Updates, 2026-12-13, D-b revised item 4 (d)).
         Self::inherit_profile(&mut input, Some(&parent_input));
+        // AEGIS ADR-164 (zaru Q-127): and whether who chose its input is
+        // known.
+        self.inherit_input_chooser(&tenant_id, &mut input, &parent)
+            .await;
         let connections_dropped = self
             .resolve_profiles(
                 &tenant_id,
@@ -12592,7 +12822,7 @@ impl ExecutionService for StandardExecutionService {
                 .unwrap_or("");
             let version = agent.manifest.spec.runtime.version.as_deref().unwrap_or("");
             if let Some(ref reg) = self.runtime_registry {
-                reg.resolve(language, version).map_err(|e| {
+                reg.resolve_to_run(language, version).map_err(|e| {
                     anyhow!("Unsupported Standard Runtime for judge: {language} {version}. {e}")
                 })?
             } else {

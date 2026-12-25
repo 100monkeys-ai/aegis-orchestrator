@@ -171,7 +171,7 @@ impl ScriptRepository for PostgresScriptRepository {
             RepositoryError::Database(format!("failed to begin script save tx: {e}"))
         })?;
 
-        sqlx::query(
+        let saved = sqlx::query(
             r#"
             INSERT INTO scripts (
                 id, tenant_id, created_by, name, description, code, tags,
@@ -187,6 +187,7 @@ impl ScriptRepository for PostgresScriptRepository {
                 version     = EXCLUDED.version,
                 updated_at  = EXCLUDED.updated_at,
                 deleted_at  = EXCLUDED.deleted_at
+            WHERE scripts.tenant_id = EXCLUDED.tenant_id
             "#,
         )
         .bind(script.id.0)
@@ -206,6 +207,16 @@ impl ScriptRepository for PostgresScriptRepository {
         .map_err(|e| {
             RepositoryError::Database(format!("failed to save script {}: {e}", script.id))
         })?;
+        // Only the saving tenant's own row is updated (ADR-056;
+        // aegis-architecture ITEM-476); the
+        // dropped transaction adds no version.
+        if saved.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "script {} is not tenant {}'s; nothing was saved",
+                script.id,
+                script.tenant_id.as_str()
+            )));
+        }
 
         // Append a history row ONLY for active (non-deleted) rows. A
         // soft-delete save preserves the existing history untouched.

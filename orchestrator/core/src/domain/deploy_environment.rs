@@ -69,6 +69,10 @@ pub const PROPOSED_RUN_HAS_NO_ENVIRONMENT: &str = "This run is a proposed change
 /// workload's token does not say it may have one.
 pub const RUN_HAS_NO_DEPLOY_ENVIRONMENT: &str = "This run was started without a deploy environment (an automatic run of a tree that has not cut over is given none), so its state was not run.";
 
+/// The refusal of a state that names an environment in a run no workload
+/// started: what it deploys from is its own input's word (aa ITEM-299).
+pub const DIRECT_RUN_HAS_NO_ENVIRONMENT: &str = "This run was started directly and not by a Carbon Forge pipeline, so nothing verified what it deploys from. It is given no environment and its state was not run; start the pipeline in Carbon Forge.";
+
 /// An environment as a put gives it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -295,7 +299,8 @@ pub fn scope_refusal(
 /// Why `user_sub` may not let in the run a review card asks about, or
 /// `None` when they may. `card` is the card's arguments, as the gate stored
 /// them; `starter` is the person who started the run, `None` for a
-/// workload's run.
+/// workload's run, whose person, if its token named one, the card carries as
+/// `started_by.person`.
 pub fn review_refusal(card: &Value, starter: Option<&str>, user_sub: &str) -> Option<String> {
     let environment = card
         .get("environment")
@@ -315,7 +320,8 @@ pub fn review_refusal(card: &Value, starter: Option<&str>, user_sub: &str) -> Op
         .get("prevent_self_review")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    if prevented && starter == Some(user_sub) {
+    let named = card.pointer("/started_by/person").and_then(Value::as_str);
+    if prevented && (starter == Some(user_sub) || named == Some(user_sub)) {
         return Some(format!(
             "The environment {environment:?} does not let the person who started a run review it."
         ));

@@ -33,6 +33,9 @@ use crate::domain::step_output::{CapturedStream, KeptOutput, StreamCapture};
 use crate::domain::volume::VolumeId;
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::image_manager::DockerImageManager;
+use crate::infrastructure::network_layer::{
+    contained_host_config, tenant_host_config, widened_setting,
+};
 use crate::infrastructure::secrets_manager::SecretsManager;
 use async_trait::async_trait;
 use bollard::container::{AttachContainerResults, LogOutput};
@@ -309,25 +312,15 @@ impl ContainerStepRunnerImpl {
         }
     }
 
-    /// Remove a container the step could not go on with.
-    async fn remove_after_failure(&self, container_id: &str) {
-        if let Err(e) = self
-            .docker
-            .remove_container(
-                container_id,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-        {
-            warn!(
-                container_id = %container_id,
-                error = %e,
-                "a step's container could not be removed"
-            );
-        }
+    /// A guard for a step that holds nothing yet.
+    fn step_guard(&self) -> StepGuard {
+        StepGuard(StepHoldings {
+            docker: self.docker.clone(),
+            fuse: self.fuse_mount_client.clone(),
+            container: None,
+            handles: Vec::new(),
+            mounted: Vec::new(),
+        })
     }
 
     fn publish_failed_event(
@@ -355,57 +348,145 @@ pub const STEP_CONTAINER_PREFIX: &str = "aegis-step-";
 /// ended as an engine error instead of `TimeoutExpired`).
 const WAIT_MARGIN: Duration = Duration::from_secs(60);
 
-/// Removes its step's container when the step ends without the runner's own
-/// removal: the future running the step was dropped, its caller gone
-/// (`storage-faults`, 2026-12-12: a refresh given up by its HTTP client
-/// after 120 s left its container running past its timeout). Disarmed once
-/// the runner removed the container itself.
-struct StepContainerGuard {
+type FuseClient =
+    crate::infrastructure::aegis_runtime_proto::fuse_mount_service_client::FuseMountServiceClient<
+        tonic::transport::Channel,
+    >;
+
+/// What a step holds on the host while it runs: its container, and the
+/// volumes mounted for it. Let go of in one place, [`Self::release`], however
+/// the step ends.
+struct StepHoldings {
     docker: Docker,
-    container_id: String,
-    armed: bool,
+    fuse: Option<FuseClient>,
+    container: Option<String>,
+    /// The mounts this process made; dropping one unmounts it.
+    handles: Vec<crate::infrastructure::fuse::daemon::FuseMountHandle>,
+    /// Each `(execution, volume)` the host's FUSE daemon mounted: the mounts
+    /// live in that daemon, so dropping something here does not unmount them.
+    mounted: Vec<(String, String)>,
 }
 
-impl StepContainerGuard {
-    fn new(docker: Docker, container_id: String) -> Self {
-        Self {
-            docker,
-            container_id,
-            armed: true,
+impl StepHoldings {
+    /// Remove the container, then unmount what it had mounted. Each is
+    /// forgotten once it was tried, so a second call does only what the first
+    /// did not get to.
+    async fn release(&mut self) {
+        if let Some(container_id) = &self.container {
+            remove_step_container(&self.docker, container_id).await;
+            self.container = None;
+        }
+        self.handles.clear();
+        while let Some((execution_id, volume_id)) = self.mounted.last() {
+            if let Some(fuse) = &self.fuse {
+                unmount_remote(fuse.clone(), execution_id, volume_id).await;
+            }
+            self.mounted.pop();
         }
     }
 
-    fn disarm(&mut self) {
-        self.armed = false;
+    fn is_empty(&self) -> bool {
+        self.container.is_none() && self.handles.is_empty() && self.mounted.is_empty()
     }
 }
 
-impl Drop for StepContainerGuard {
+/// Lets go of what its step still holds when the future running the step was
+/// dropped, its caller gone (`storage-faults`, 2026-12-12: a refresh given up
+/// by its HTTP client after 120 s left its container running past its
+/// timeout).
+struct StepGuard(StepHoldings);
+
+impl Drop for StepGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        if self.0.is_empty() {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            warn!(container_id = %self.container_id, "a step's container could not be removed: no runtime");
+            warn!(container_id = ?self.0.container, "a step's container and volumes could not be let go of: no runtime");
             return;
         };
-        let docker = self.docker.clone();
-        let container_id = std::mem::take(&mut self.container_id);
+        let mut left = StepHoldings {
+            docker: self.0.docker.clone(),
+            fuse: self.0.fuse.clone(),
+            container: self.0.container.take(),
+            handles: std::mem::take(&mut self.0.handles),
+            mounted: std::mem::take(&mut self.0.mounted),
+        };
         runtime.spawn(async move {
-            match docker
-                .remove_container(
-                    &container_id,
-                    Some(RemoveContainerOptions {
-                        force: true,
-                        ..Default::default()
-                    }),
-                )
-                .await
-            {
-                Ok(()) => info!(container_id = %container_id, "removed the container of a step whose caller went away"),
-                Err(e) => warn!(container_id = %container_id, error = %e, "the container of a step whose caller went away could not be removed"),
-            }
+            info!(
+                container_id = ?left.container,
+                volumes = left.handles.len() + left.mounted.len(),
+                "letting go of what a step whose caller went away still held"
+            );
+            left.release().await;
         });
+    }
+}
+
+/// Whether the host's FUSE daemon itself refused a mount, so that there is
+/// none. The other answers also come from a connection that broke, and then
+/// the daemon may have mounted the volume all the same.
+fn mount_was_refused(answer: &tonic::Status) -> bool {
+    !matches!(
+        answer.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::Unknown
+            | tonic::Code::Cancelled
+            | tonic::Code::DeadlineExceeded
+    )
+}
+
+/// Ask the host's FUSE daemon to unmount `volume_id` as mounted for
+/// `execution_id`.
+async fn unmount_remote(mut client: FuseClient, execution_id: &str, volume_id: &str) {
+    let unmount_req = crate::infrastructure::aegis_runtime_proto::FuseUnmountRequest {
+        volume_id: volume_id.to_string(),
+        execution_id: execution_id.to_string(),
+    };
+    match tokio::time::timeout(FUSE_GRPC_TIMEOUT, client.unmount(unmount_req)).await {
+        Err(_elapsed) => {
+            warn!(
+                volume_id = %volume_id,
+                execution_id = %execution_id,
+                timeout_secs = FUSE_GRPC_TIMEOUT.as_secs(),
+                "gRPC FUSE unmount timed out — mount may linger"
+            );
+        }
+        Ok(Err(e)) => {
+            warn!(
+                error = %e,
+                volume_id = %volume_id,
+                execution_id = %execution_id,
+                "gRPC FUSE unmount failed — mount may linger"
+            );
+        }
+        Ok(Ok(_)) => {
+            debug!(
+                volume_id = %volume_id,
+                execution_id = %execution_id,
+                "gRPC FUSE unmount succeeded"
+            );
+        }
+    }
+}
+
+/// Remove a step's container, running or not.
+async fn remove_step_container(docker: &Docker, container_id: &str) {
+    if let Err(e) = docker
+        .remove_container(
+            container_id,
+            Some(RemoveContainerOptions {
+                force: true,
+                ..Default::default()
+            }),
+        )
+        .await
+    {
+        warn!(
+            container_id = %container_id,
+            error = %e,
+            "a step's container could not be removed"
+        );
     }
 }
 
@@ -675,29 +756,16 @@ impl ContainerStepRunnerImpl {
     }
 }
 
-#[async_trait]
-impl ContainerStepRunner for ContainerStepRunnerImpl {
-    async fn run_step(
-        &self,
-        config: ContainerStepConfig,
-    ) -> Result<ContainerStepResult, ContainerStepError> {
-        let mounts = config.execution_id;
-        self.run_step_mounted_as(config, mounts).await
-    }
-
-    async fn run_step_mounted_as(
-        &self,
-        config: ContainerStepConfig,
-        mounts: ExecutionId,
-    ) -> Result<ContainerStepResult, ContainerStepError> {
-        self.run_step_called(config, mounts, None).await
-    }
-
-    async fn run_step_called(
+impl ContainerStepRunnerImpl {
+    /// Run the step. What it holds on the host is written to `held`, before
+    /// it is asked for where a lost answer could leave it behind, and the
+    /// caller lets go of it: no exit here has to.
+    async fn run_step_holding(
         &self,
         config: ContainerStepConfig,
         mounts: ExecutionId,
         call: Option<&str>,
+        held: &mut StepHoldings,
     ) -> Result<ContainerStepResult, ContainerStepError> {
         let start = Instant::now();
 
@@ -758,35 +826,23 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         }
 
         // ─── 4. Build NFS volume mounts (ADR-036) ─────────────────────────────────
-        // _fuse_mount_handles keeps FUSE mounts alive for the container's lifetime.
-        // Dropping the handles triggers unmount, so they must outlive the container.
-        let (host_config, _fuse_mount_handles, grpc_mounted_volumes) = {
-            let mut return_fuse_handles: Vec<crate::infrastructure::fuse::daemon::FuseMountHandle> =
-                Vec::new();
+        // Every mount goes to `held`, which outlives the container.
+        let host_config = {
             let readonly_rootfs = config.read_only_root_filesystem;
-            let mut hc = HostConfig {
-                // A step on its run's network is on that network alone, with
-                // the network layer as its DNS server (ADR-169 D8). Otherwise
-                // the step-level network_mode overrides the runner-level
-                // default (ADR-087 D5).
-                network_mode: match &config.run_endpoint {
-                    Some(endpoint) => Some(endpoint.network.clone()),
-                    None => config
+            let user = config.run_as_user.as_deref();
+            let contained = match &config.run_endpoint {
+                Some(endpoint) => tenant_host_config(endpoint, user),
+                // Off a run's network the step-level network_mode overrides
+                // the runner-level default (ADR-087 D5).
+                None => HostConfig {
+                    network_mode: config
                         .network_mode
                         .clone()
                         .or_else(|| self.network_mode.clone()),
+                    ..contained_host_config(user)
                 },
-                dns: config
-                    .run_endpoint
-                    .as_ref()
-                    .map(|endpoint| vec![endpoint.nal_address.to_string()]),
-                // No step opens raw sockets, changes its network or gains a
-                // privilege it did not start with (ADR-169 D8, Update of
-                // 2026-12-19).
-                cap_drop: Some(vec!["ALL".to_string()]),
-                cap_add: Some(step_capabilities(config.run_as_user.as_deref())),
-                security_opt: Some(vec!["no-new-privileges".to_string()]),
-                privileged: Some(false),
+            };
+            let mut hc = HostConfig {
                 readonly_rootfs: Some(readonly_rootfs),
                 // When the root filesystem is read-only, mount a writable tmpfs at /tmp
                 // so runtimes (Python, Node, etc.) can use temporary files as expected.
@@ -797,7 +853,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                 } else {
                     None
                 },
-                ..Default::default()
+                ..contained
             };
 
             // Resource limits
@@ -860,11 +916,6 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                 }
             }
 
-            // Track (execution_id, volume_id) pairs for gRPC FUSE mounts so we can
-            // unmount them after the container exits. Only populated when using the
-            // gRPC FuseMountService path.
-            let mut grpc_mounted_volumes: Vec<(String, String)> = Vec::new();
-
             // ─── Volume mounts: gRPC FUSE (ADR-107) → local FUSE (ADR-107) ────────────────
             // The user the step's container runs as when the step names none:
             // its image's, read once for its capabilities and every volume's
@@ -917,7 +968,6 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                         let volume_id = match uuid::Uuid::parse_str(&vm.name) {
                             Ok(uuid) => VolumeId(uuid),
                             Err(_) => {
-                                self.unmount_remote(&grpc_mounted_volumes).await;
                                 return Err(self.mount_failed(&config, vm, NO_SUCH_VOLUME));
                             }
                         };
@@ -929,7 +979,6 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                         ) {
                             Some(ctx) => ctx,
                             None => {
-                                self.unmount_remote(&grpc_mounted_volumes).await;
                                 return Err(self.mount_failed(&config, vm, NO_SUCH_VOLUME));
                             }
                         };
@@ -955,14 +1004,13 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                                     .unwrap_or_default(),
                             };
 
+                        // Held before it is asked for: the daemon may finish a
+                        // mount whose answer never came.
+                        held.mounted
+                            .push((mounts.0.to_string(), volume_id.0.to_string()));
                         match tokio::time::timeout(FUSE_GRPC_TIMEOUT, client.mount(grpc_req)).await
                         {
                             Err(_elapsed) => {
-                                // The daemon may still finish it, so it is
-                                // unmounted with the others.
-                                grpc_mounted_volumes
-                                    .push((mounts.0.to_string(), volume_id.0.to_string()));
-                                self.unmount_remote(&grpc_mounted_volumes).await;
                                 let why = node_did_not_mount(&format!(
                                     "the node did not mount it within {} s",
                                     FUSE_GRPC_TIMEOUT.as_secs()
@@ -980,8 +1028,6 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                                         read_only = vm.read_only,
                                         "Configured gRPC FUSE mount for container step"
                                     );
-                                    grpc_mounted_volumes
-                                        .push((mounts.0.to_string(), volume_id.0.to_string()));
                                     grpc_mounts.push(Mount {
                                         target: Some(vm.mount_path.clone()),
                                         source: Some(mountpoint),
@@ -991,7 +1037,9 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                                     });
                                 }
                                 Err(e) => {
-                                    self.unmount_remote(&grpc_mounted_volumes).await;
+                                    if mount_was_refused(&e) {
+                                        held.mounted.pop();
+                                    }
                                     let why = node_did_not_mount(e.message());
                                     return Err(self.mount_failed(&config, vm, &why));
                                 }
@@ -1108,7 +1156,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                         );
                     }
 
-                    return_fuse_handles = fuse_handles;
+                    held.handles = fuse_handles;
                 } else {
                     // No FUSE transport configured — this is a fatal misconfiguration.
                     // Volumes require either a gRPC FUSE client or a local FUSE daemon.
@@ -1124,7 +1172,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                 }
             }
 
-            (hc, return_fuse_handles, grpc_mounted_volumes)
+            hc
         };
 
         // ─── 4. Build env vars ────────────────────────────────────────────────
@@ -1163,6 +1211,19 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             uuid::Uuid::new_v4()
         );
 
+        let host_config = HostConfig {
+            log_config: Some(step_log_config()),
+            ..host_config
+        };
+        if let Some(setting) = widened_setting(&host_config, config.run_endpoint.as_ref()) {
+            let error = ContainerStepError::DockerError(format!(
+                "step '{}' was not run: its container would have {setting}",
+                config.name
+            ));
+            self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
+            return Err(error);
+        }
+
         // A step handed a secret gets it on standard input (see
         // `ContainerStepConfig::stdin`), opened here and closed once written.
         let takes_stdin = config.stdin.is_some();
@@ -1181,10 +1242,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             attach_stderr: Some(true),
             // No tty — we want raw stdout/stderr separately
             tty: Some(false),
-            host_config: Some(HostConfig {
-                log_config: Some(step_log_config()),
-                ..host_config
-            }),
+            host_config: Some(host_config),
             networking_config: config.run_endpoint.as_ref().map(|endpoint| {
                 bollard::models::NetworkingConfig {
                     endpoints_config: Some(HashMap::from([(
@@ -1227,10 +1285,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         };
 
         let container_id = container.id.clone();
-        // From here the container is removed however the step ends, even when
-        // the future running it is dropped.
-        let mut container_guard =
-            StepContainerGuard::new(self.docker.clone(), container_id.clone());
+        held.container = Some(container_id.clone());
 
         // ─── 6b. Place the step's files before the process starts ────────────
         // (AEGIS ADR-005 O7c: an agent's program and its sample input.)
@@ -1255,8 +1310,6 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                 Err(e) => Err(e),
             };
             if let Err(e) = placed {
-                self.remove_after_failure(&container_id).await;
-                container_guard.disarm();
                 let error = ContainerStepError::DockerError(e);
                 self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
                 return Err(error);
@@ -1286,9 +1339,6 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         )
         .await
         {
-            self.remove_after_failure(&container_id).await;
-            container_guard.disarm();
-            self.unmount_remote(&grpc_mounted_volumes).await;
             self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
             return Err(error);
         }
@@ -1312,8 +1362,6 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         {
             Ok(attached) => attached,
             Err(e) => {
-                self.remove_after_failure(&container_id).await;
-                container_guard.disarm();
                 let error = ContainerStepError::DockerError(format!("attach_container: {e}"));
                 self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
                 return Err(error);
@@ -1326,24 +1374,6 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             .start_container(&container_id, None::<StartContainerOptions>)
             .await
         {
-            if let Err(cleanup_error) = self
-                .docker
-                .remove_container(
-                    &container_id,
-                    Some(RemoveContainerOptions {
-                        force: true,
-                        ..Default::default()
-                    }),
-                )
-                .await
-            {
-                warn!(
-                    container_id = %container_id,
-                    error = %cleanup_error,
-                    "Failed to remove container after start failure"
-                );
-            }
-            container_guard.disarm();
             let error = ContainerStepError::DockerError(format!("start_container: {e}"));
             self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
             return Err(error);
@@ -1376,39 +1406,10 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             Err(_) => vec![Vec::new(); config.collect.len()],
         };
 
-        // ─── 10. Always remove container ───────────────────────────────────────────
-        container_guard.disarm();
-        if let Err(e) = self
-            .docker
-            .remove_container(
-                &container_id,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-        {
-            warn!(
-                container_id = %container_id,
-                error = %e,
-                "Failed to remove container step; resource may linger"
-            );
-        }
+        // ─── 10. Remove the container, then unmount its volumes ──────────────
+        held.release().await;
 
-        // ─── 10b. Drop FUSE mount handles (ADR-107) ─────────────────────────
-        // _fuse_mount_handles is dropped when this function returns, which is
-        // after the container has been removed. Each handle's Drop impl triggers
-        // FUSE_DESTROY + unmount, so the host mountpoints are cleaned up here.
-        drop(_fuse_mount_handles);
-
-        // ─── 10c. Unmount gRPC FUSE mounts (ADR-107) ────────────────────────
-        // When the gRPC FuseMountService path was used, the FUSE mounts live in
-        // the remote daemon process — dropping local handles does nothing. We
-        // must explicitly call unmount for each volume that was gRPC-mounted.
-        self.unmount_remote(&grpc_mounted_volumes).await;
-
-        // ─── 10d. Detach workspace volumes ─────────────────────────────────
+        // ─── 10b. Detach workspace volumes ─────────────────────────────────
         // Transition attached volumes back to Available so they can be reused
         // or deleted. Best-effort: warn and continue on failure.
         if let Some(ref volume_service) = self.volume_service {
@@ -1424,6 +1425,39 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             collected,
             duration_ms,
         )
+    }
+}
+
+#[async_trait]
+impl ContainerStepRunner for ContainerStepRunnerImpl {
+    async fn run_step(
+        &self,
+        config: ContainerStepConfig,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
+        let mounts = config.execution_id;
+        self.run_step_mounted_as(config, mounts).await
+    }
+
+    async fn run_step_mounted_as(
+        &self,
+        config: ContainerStepConfig,
+        mounts: ExecutionId,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
+        self.run_step_called(config, mounts, None).await
+    }
+
+    async fn run_step_called(
+        &self,
+        config: ContainerStepConfig,
+        mounts: ExecutionId,
+        call: Option<&str>,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
+        let mut guard = self.step_guard();
+        let result = self
+            .run_step_holding(config, mounts, call, &mut guard.0)
+            .await;
+        guard.0.release().await;
+        result
     }
 
     async fn find_step(
@@ -1465,7 +1499,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
     }
 
     async fn remove_step(&self, container: &str) {
-        self.remove_after_failure(container).await;
+        remove_step_container(&self.docker, container).await;
     }
 
     async fn left_steps(&self, run: uuid::Uuid) -> Vec<LeftStep> {
@@ -1500,13 +1534,14 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
     }
 
     async fn remove_left(&self, left: &LeftStep) {
-        self.remove_after_failure(&left.container).await;
-        let mounted: Vec<(String, String)> = left
+        let mut guard = self.step_guard();
+        guard.0.container = Some(left.container.clone());
+        guard.0.mounted = left
             .volumes
             .iter()
             .map(|volume| (left.mounts.0.to_string(), volume.clone()))
             .collect();
-        self.unmount_remote(&mounted).await;
+        guard.0.release().await;
     }
 }
 
@@ -1533,8 +1568,13 @@ impl ContainerStepRunnerImpl {
             self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
             return Err(error);
         }
-        let mut container_guard =
-            StepContainerGuard::new(self.docker.clone(), container.to_string());
+        let mut guard = self.step_guard();
+        guard.0.container = Some(container.to_string());
+        guard.0.mounted = config
+            .volumes
+            .iter()
+            .map(|volume| (mounts.0.to_string(), volume.name.clone()))
+            .collect();
         let timeout_duration = config.resources.as_ref().and_then(|r| r.timeout);
         let capture_result =
             capture_left(&self.docker, container, timeout_duration, &config.output).await;
@@ -1545,14 +1585,7 @@ impl ContainerStepRunnerImpl {
             }
             Err(_) => Vec::new(),
         };
-        container_guard.disarm();
-        self.remove_step(container).await;
-        let mounted: Vec<(String, String)> = config
-            .volumes
-            .iter()
-            .map(|volume| (mounts.0.to_string(), volume.name.clone()))
-            .collect();
-        self.unmount_remote(&mounted).await;
+        guard.0.release().await;
         if let Some(ref volume_service) = self.volume_service {
             detach_after_step(volume_service.as_ref(), &config.volumes, container).await;
         }
@@ -1589,46 +1622,6 @@ impl ContainerStepRunnerImpl {
         );
         self.publish_failed_event(config, Self::failure_reason_for_error(&failure));
         failure
-    }
-
-    /// Unmount each `(execution, volume)` the host's FUSE daemon mounted for
-    /// a step: the mounts live in that daemon, so nothing here drops them.
-    async fn unmount_remote(&self, mounted: &[(String, String)]) {
-        let Some(ref fuse_mount_client) = self.fuse_mount_client else {
-            return;
-        };
-        let mut client = fuse_mount_client.clone();
-        for (execution_id, volume_id) in mounted {
-            let unmount_req = crate::infrastructure::aegis_runtime_proto::FuseUnmountRequest {
-                volume_id: volume_id.clone(),
-                execution_id: execution_id.clone(),
-            };
-            match tokio::time::timeout(FUSE_GRPC_TIMEOUT, client.unmount(unmount_req)).await {
-                Err(_elapsed) => {
-                    warn!(
-                        volume_id = %volume_id,
-                        execution_id = %execution_id,
-                        timeout_secs = FUSE_GRPC_TIMEOUT.as_secs(),
-                        "gRPC FUSE unmount timed out — mount may linger"
-                    );
-                }
-                Ok(Err(e)) => {
-                    warn!(
-                        error = %e,
-                        volume_id = %volume_id,
-                        execution_id = %execution_id,
-                        "gRPC FUSE unmount failed — mount may linger"
-                    );
-                }
-                Ok(Ok(_)) => {
-                    debug!(
-                        volume_id = %volume_id,
-                        execution_id = %execution_id,
-                        "gRPC FUSE unmount succeeded"
-                    );
-                }
-            }
-        }
     }
 
     /// A step's result from what was captured of its container, and the
@@ -1879,16 +1872,57 @@ async fn capture_attached(
     .await
 }
 
+/// How the engine runs a state's service, with the processor and memory of
+/// `size`: on the run's service network `network` alone, with the network
+/// layer at `dns` as its DNS server (ADR-169 D8 and the Update of 2026-12-19,
+/// two networks per run), and with a log of the size a step's may have.
+///
+/// A service starts as its image does, `image_user`: a database image as
+/// root, to take its data directory and drop to its own user (ADR-169 D8),
+/// another as a user that needs none. Never NET_RAW.
+fn service_host_config(
+    size: &crate::domain::step_room::Room,
+    network: String,
+    dns: String,
+    image_user: Option<&str>,
+) -> HostConfig {
+    HostConfig {
+        nano_cpus: i64::try_from(size.cpu_millis.saturating_mul(1_000_000)).ok(),
+        memory: i64::try_from(size.memory_bytes).ok(),
+        network_mode: Some(network),
+        dns: Some(vec![dns]),
+        cap_drop: Some(vec!["ALL".to_string()]),
+        cap_add: Some(step_capabilities(image_user)),
+        security_opt: Some(vec!["no-new-privileges".to_string()]),
+        privileged: Some(false),
+        log_config: Some(step_log_config()),
+        ..Default::default()
+    }
+}
+
 /// Where a step's log goes, whatever the engine's own default: to a file, by
 /// the name both engines take for it. The engine writes the log as the step
 /// prints, so a slow one holds the step up, and the journal is slow; and only
 /// a file is read back whole by [`capture_left`].
-fn step_log_config() -> HostConfigLogConfig {
+///
+/// The file may grow to [`STEP_LOG_MAX_SIZE`]. At that size the engine empties
+/// it and goes on, and the step is not held up. A step core reads as it prints
+/// loses nothing by it. One taken over after a restart that printed more than
+/// that is read from the newest part its log still holds, which may be short.
+pub(crate) fn step_log_config() -> HostConfigLogConfig {
     HostConfigLogConfig {
         typ: Some("json-file".to_string()),
-        config: None,
+        config: Some(HashMap::from([(
+            "max-size".to_string(),
+            STEP_LOG_MAX_SIZE.to_string(),
+        )])),
     }
 }
+
+/// How large the log of one step may grow on the engine's disk, which every
+/// container of the host shares: far above what is kept of a step's output.
+/// Without it the engine sets no limit.
+const STEP_LOG_MAX_SIZE: &str = "100m";
 
 /// Wait for the end of a container that a process that has since died
 /// started, then read its output from the engine's log.
@@ -2661,24 +2695,12 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
                     service.name.clone(),
                 ),
             ])),
-            host_config: Some(HostConfig {
-                nano_cpus: i64::try_from(size.cpu_millis.saturating_mul(1_000_000)).ok(),
-                memory: i64::try_from(size.memory_bytes).ok(),
-                // On the run's service network alone, with the network layer
-                // as its DNS server (ADR-169 D8 and the Update of 2026-12-19,
-                // two networks per run).
-                network_mode: Some(endpoint.network.clone()),
-                dns: Some(vec![endpoint.nal_address.to_string()]),
-                // A service starts as its image does: a database image as
-                // root, to take its data directory and drop to its own user
-                // (ADR-169 D8), another as a user that needs none. Never
-                // NET_RAW.
-                cap_drop: Some(vec!["ALL".to_string()]),
-                cap_add: Some(step_capabilities(image_user.as_deref())),
-                security_opt: Some(vec!["no-new-privileges".to_string()]),
-                privileged: Some(false),
-                ..Default::default()
-            }),
+            host_config: Some(service_host_config(
+                &size,
+                endpoint.network.clone(),
+                endpoint.nal_address.to_string(),
+                image_user.as_deref(),
+            )),
             networking_config: Some(bollard::models::NetworkingConfig {
                 endpoints_config: Some(HashMap::from([(
                     endpoint.network.clone(),
@@ -2687,6 +2709,12 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
             }),
             ..Default::default()
         };
+        let widened = body.host_config.as_ref();
+        if let Some(setting) = widened.and_then(|host| widened_setting(host, Some(endpoint))) {
+            return Err(format!(
+                "it was not started: its container would have {setting}"
+            ));
+        }
         let created = self
             .docker
             .create_container(
@@ -2993,6 +3021,98 @@ mod tests {
         creates
     }
 
+    /// ADR-169 D8, read from what the engine is sent: a step and a service of
+    /// a run are on their run's network alone, whatever network the step
+    /// names, and neither gets a way out of its container.
+    #[tokio::test]
+    async fn the_engine_is_asked_for_a_contained_step_and_a_contained_service() {
+        use crate::application::git_test_server::container_runner;
+        use crate::application::state_services::ServiceContainers;
+        use crate::domain::runtime::{ContainerStepRunner, RunEndpoint};
+        use crate::domain::workflow::{ContainerService, StateName};
+        use crate::infrastructure::event_bus::EventBus;
+        use axum::http::{StatusCode, Uri};
+        use serde_json::{json, Value};
+        use std::net::Ipv4Addr;
+        use std::sync::{Arc, Mutex};
+
+        // It holds every image, keeps what it is asked to create, and
+        // creates nothing.
+        let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = asked.clone();
+        let answer = move |uri: Uri, body: axum::body::Bytes| {
+            let seen = seen.clone();
+            async move {
+                if uri.path().contains("/images/") {
+                    let image = json!({ "Id": "sha256:0", "Config": { "User": "" } });
+                    return (StatusCode::OK, image.to_string());
+                }
+                if uri.path().ends_with("/containers/create") {
+                    let create = serde_json::from_slice(&body).expect("a JSON request");
+                    seen.lock().unwrap().push(create);
+                }
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({ "message": "no" }).to_string(),
+                )
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker =
+            bollard::Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION).unwrap();
+        let runner = container_runner(docker, Arc::new(EventBus::new(16)));
+        let endpoint = RunEndpoint {
+            network: "aegis-run-test".to_string(),
+            address: Ipv4Addr::new(10, 89, 0, 3),
+            nal_address: Ipv4Addr::new(10, 89, 0, 2),
+        };
+
+        let mut step = shell_step("true", None, std::time::Duration::from_secs(5));
+        step.network_mode = Some("host".to_string());
+        step.run_endpoint = Some(endpoint.clone());
+        assert!(runner.run_step(step).await.is_err());
+        let service = ContainerService {
+            name: "postgres".to_string(),
+            image: "postgres:15".to_string(),
+            env: HashMap::new(),
+            command: vec![],
+            ports: vec![5432],
+            registry_credentials: None,
+            network: None,
+            resources: None,
+        };
+        let started = runner
+            .start_service(
+                uuid::Uuid::new_v4(),
+                &crate::domain::tenant::TenantId::consumer(),
+                &StateName::new("TEST").unwrap(),
+                &service,
+                &endpoint,
+            )
+            .await;
+        assert!(started.is_err());
+
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        for create in asked.iter() {
+            let host = &create["HostConfig"];
+            assert_eq!(host["NetworkMode"], "aegis-run-test", "{host}");
+            assert_eq!(host["Dns"], json!(["10.89.0.2"]), "{host}");
+            assert_eq!(host["Privileged"], false, "{host}");
+            assert_eq!(host["SecurityOpt"][0], "no-new-privileges", "{host}");
+            for never in ["ExtraHosts", "PortBindings", "PidMode", "IpcMode"] {
+                assert_eq!(host[never], Value::Null, "{never}: {host}");
+            }
+            let added = host["CapAdd"].to_string();
+            assert!(!added.contains("NET_RAW"), "{host}");
+            assert!(!added.contains("NET_ADMIN"), "{host}");
+        }
+        assert_eq!(asked[0]["HostConfig"]["CapDrop"], json!(["ALL"]));
+    }
+
     /// A FUSE daemon stand-in: mounts every volume but `failing` and records
     /// each unmount.
     struct FailingFuseDaemon {
@@ -3052,24 +3172,21 @@ mod tests {
         }
     }
 
-    /// A step whose volume did not mount ran without it: the mount's failure
-    /// was only a warning in the node's log, and the step's `cp /workspace/.`
-    /// failed as if its tree were missing (zaru ITEM-1341). It now fails
-    /// before any container, says which path is not there, why and what to
-    /// do, and unmounts what it had mounted. So does one that names a volume
-    /// its run does not have.
-    #[tokio::test]
-    async fn a_step_whose_volume_did_not_mount_is_not_run_and_says_so() {
-        use super::ContainerStepRunnerImpl;
+    /// A runner whose volumes are mounted by a [`FailingFuseDaemon`], with
+    /// `volumes` registered for `execution_id`; its events, and what that
+    /// daemon was asked to unmount.
+    async fn runner_mounting(
+        docker: bollard::Docker,
+        execution_id: crate::domain::execution::ExecutionId,
+        volumes: &[crate::domain::volume::VolumeId],
+        failing: Option<crate::domain::volume::VolumeId>,
+    ) -> (
+        super::ContainerStepRunnerImpl,
+        std::sync::Arc<crate::infrastructure::event_bus::EventBus>,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    ) {
         use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
-        use crate::domain::execution::ExecutionId;
         use crate::domain::fsal::FsalAccessPolicy;
-        use crate::domain::runtime::{
-            ContainerStepConfig, ContainerStepError, ContainerStepRunner, ContainerVolumeMount,
-        };
-        use crate::domain::shared_kernel::ImagePullPolicy;
-        use crate::domain::volume::VolumeId;
-        use crate::domain::workflow::StateName;
         use crate::infrastructure::aegis_runtime_proto::fuse_mount_service_client::FuseMountServiceClient;
         use crate::infrastructure::aegis_runtime_proto::fuse_mount_service_server::FuseMountServiceServer;
         use crate::infrastructure::event_bus::EventBus;
@@ -3079,35 +3196,19 @@ mod tests {
         use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
         use std::sync::{Arc, Mutex};
 
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("engine.sock");
-        let creates = recording_engine(socket.clone()).await;
-        let docker = bollard::Docker::connect_with_unix(
-            socket.to_str().expect("a UTF-8 socket path"),
-            5,
-            bollard::API_DEFAULT_VERSION,
-        )
-        .expect("a client on the engine socket");
-
-        let mounted = VolumeId::new();
-        let failing = VolumeId::new();
         let unmounts = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let daemon = listener.local_addr().unwrap();
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(FuseMountServiceServer::new(FailingFuseDaemon {
-                    failing: failing.0.to_string(),
+                    failing: failing.map(|id| id.0.to_string()).unwrap_or_default(),
                     unmounts: unmounts.clone(),
                 }))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
-
-        let bus = Arc::new(EventBus::new(64));
-        let mut events = bus.subscribe();
         let registry = Arc::new(NfsVolumeRegistry::new());
-        let execution_id = ExecutionId::new();
-        for volume_id in [mounted, failing] {
+        for &volume_id in volumes {
             registry.register(VolumeRegistration {
                 volume_id,
                 execution_id,
@@ -3120,7 +3221,8 @@ mod tests {
                 remote_path: format!("/volumes/{}", volume_id.0),
             });
         }
-        let runner = ContainerStepRunnerImpl::new(
+        let bus = Arc::new(EventBus::new(64));
+        let runner = super::ContainerStepRunnerImpl::new(
             docker.clone(),
             Arc::new(StandardDockerImageManager::new(
                 docker,
@@ -3144,10 +3246,20 @@ mod tests {
             registry,
             None,
         );
-        let step = |volumes: Vec<(String, &str)>| ContainerStepConfig {
+        (runner, bus, unmounts)
+    }
+
+    /// A step of `execution_id` that mounts `volumes`, each at its path.
+    fn step_mounting(
+        execution_id: crate::domain::execution::ExecutionId,
+        volumes: Vec<(String, &str)>,
+    ) -> ContainerStepConfig {
+        use crate::domain::runtime::ContainerVolumeMount;
+
+        ContainerStepConfig {
             name: "lint".to_string(),
             image: "node:24-slim".to_string(),
-            image_pull_policy: ImagePullPolicy::IfNotPresent,
+            image_pull_policy: crate::domain::shared_kernel::ImagePullPolicy::IfNotPresent,
             entrypoint: None,
             command: vec!["true".to_string()],
             stdin: None,
@@ -3165,7 +3277,7 @@ mod tests {
             registry_credentials: None,
             tenant_id: None,
             execution_id,
-            state_name: StateName::new("LINT").unwrap(),
+            state_name: crate::domain::workflow::StateName::new("LINT").unwrap(),
             read_only_root_filesystem: false,
             run_as_user: None,
             network_mode: None,
@@ -3175,7 +3287,259 @@ mod tests {
             restore: Vec::new(),
             collect: Vec::new(),
             output: KeptOutput::both_ends(),
-        };
+        }
+    }
+
+    /// Where a [`stopping_engine`] stops a step.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum StopsAt {
+        Create,
+        Files,
+        /// The engine does not see the step's first volume.
+        Volumes,
+        Attach,
+        Start,
+        /// The attach is never answered.
+        Silence,
+    }
+
+    /// An engine stand-in that takes a step as far as `at` and refuses there.
+    /// It records what it was asked: `create`, `files`, `look` for each
+    /// volume, `attach`, `start`, `remove`.
+    async fn stopping_engine(
+        socket: &std::path::Path,
+        at: StopsAt,
+    ) -> (
+        bollard::Docker,
+        std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    ) {
+        use axum::http::{header, Method, StatusCode, Uri};
+        use axum::response::IntoResponse;
+        use base64::Engine as _;
+        // The root of a volume, by its mark (`step_volumes`).
+        let volume_root = base64::engine::general_purpose::STANDARD.encode(
+            r#"{"name":"workspace","size":4096,"mode":2147484141,"mtime":"1970-01-01T00:00:00Z","linkTarget":""}"#,
+        );
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let seen = seen.clone();
+            let volume_root = volume_root.clone();
+            async move {
+                let path = uri.path();
+                let json = |status: StatusCode, body: &'static str| {
+                    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+                };
+                if method == Method::GET && path.contains("/images/") {
+                    return json(StatusCode::OK, r#"{"Id":"sha256:0","Config":{"User":""}}"#);
+                }
+                let (what, stop) = if path.ends_with("/containers/create") {
+                    ("create", StopsAt::Create)
+                } else if method == Method::HEAD && path.ends_with("/archive") {
+                    ("look", StopsAt::Volumes)
+                } else if path.ends_with("/archive") {
+                    ("files", StopsAt::Files)
+                } else if path.ends_with("/attach") {
+                    ("attach", StopsAt::Attach)
+                } else if path.ends_with("/start") {
+                    ("start", StopsAt::Start)
+                } else if method == Method::DELETE {
+                    seen.lock().unwrap().push("remove");
+                    return StatusCode::NO_CONTENT.into_response();
+                } else {
+                    return json(StatusCode::NOT_FOUND, r#"{"message":"no such route"}"#);
+                };
+                seen.lock().unwrap().push(what);
+                if at == stop {
+                    let refusal = r#"{"message":"refused by the stand-in"}"#;
+                    return json(StatusCode::INTERNAL_SERVER_ERROR, refusal);
+                }
+                match what {
+                    "create" => json(StatusCode::CREATED, r#"{"Id":"step","Warnings":[]}"#),
+                    "look" => (
+                        StatusCode::OK,
+                        [("X-Docker-Container-Path-Stat", volume_root)],
+                    )
+                        .into_response(),
+                    "attach" if at == StopsAt::Silence => std::future::pending().await,
+                    "attach" => (
+                        StatusCode::SWITCHING_PROTOCOLS,
+                        [
+                            (header::CONNECTION, "Upgrade"),
+                            (header::UPGRADE, "tcp"),
+                            // Without it the client asks for the container.
+                            (
+                                header::CONTENT_TYPE,
+                                "application/vnd.docker.multiplexed-stream",
+                            ),
+                        ],
+                    )
+                        .into_response(),
+                    _ => StatusCode::OK.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker = bollard::Docker::connect_with_unix(
+            socket.to_str().expect("a UTF-8 socket path"),
+            30,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("a client on the engine socket");
+        (docker, asked)
+    }
+
+    /// A step that fails before its container runs lets go of what it held:
+    /// its container is removed, and each volume the host's FUSE daemon
+    /// mounted for it is unmounted once.
+    #[tokio::test]
+    async fn a_step_that_fails_before_its_start_unmounts_its_volumes() {
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::runtime::{ContainerStepFile, ContainerStepRunner};
+        use crate::domain::volume::VolumeId;
+
+        for (at, reached) in [
+            (StopsAt::Create, vec!["create"]),
+            (StopsAt::Files, vec!["create", "files", "remove"]),
+            (StopsAt::Volumes, vec!["create", "files", "look", "remove"]),
+            (
+                StopsAt::Attach,
+                vec!["create", "files", "look", "look", "attach", "remove"],
+            ),
+            (
+                StopsAt::Start,
+                vec![
+                    "create", "files", "look", "look", "attach", "start", "remove",
+                ],
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (docker, asked) = stopping_engine(&dir.path().join("engine.sock"), at).await;
+            let execution_id = ExecutionId::new();
+            let volumes = [VolumeId::new(), VolumeId::new()];
+            let (runner, _bus, unmounts) =
+                runner_mounting(docker, execution_id, &volumes, None).await;
+            let mut step = step_mounting(
+                execution_id,
+                vec![
+                    (volumes[0].0.to_string(), "/cache"),
+                    (volumes[1].0.to_string(), "/workspace"),
+                ],
+            );
+            step.files = vec![ContainerStepFile {
+                path: "/opt/a".to_string(),
+                content: b"a".to_vec(),
+                mode: 0o644,
+            }];
+
+            let result = runner.run_step(step).await;
+
+            assert!(result.is_err(), "{at:?}: {result:?}");
+            assert_eq!(*asked.lock().unwrap(), reached, "{at:?}");
+            let mut unmounted = unmounts.lock().unwrap().clone();
+            unmounted.sort();
+            let mut held = volumes.map(|id| (execution_id.0.to_string(), id.0.to_string()));
+            held.sort();
+            assert_eq!(unmounted, held, "{at:?}");
+        }
+    }
+
+    /// So does a step whose caller goes away before it ends.
+    #[tokio::test]
+    async fn a_step_whose_caller_goes_away_unmounts_its_volumes() {
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::runtime::ContainerStepRunner;
+        use crate::domain::volume::VolumeId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let (docker, asked) = stopping_engine(&socket, StopsAt::Silence).await;
+        let execution_id = ExecutionId::new();
+        let volume = VolumeId::new();
+        let (runner, _bus, unmounts) = runner_mounting(docker, execution_id, &[volume], None).await;
+        let step = step_mounting(execution_id, vec![(volume.0.to_string(), "/workspace")]);
+
+        let mut running = Box::pin(runner.run_step(step));
+        for _ in 0..200 {
+            if asked.lock().unwrap().contains(&"attach") {
+                break;
+            }
+            tokio::select! {
+                ended = &mut running => panic!("the step ended on its own: {ended:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+        }
+        assert_eq!(*asked.lock().unwrap(), ["create", "look", "attach"]);
+        drop(running);
+
+        for _ in 0..200 {
+            if !unmounts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            *unmounts.lock().unwrap(),
+            [(execution_id.0.to_string(), volume.0.to_string())]
+        );
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["create", "look", "attach", "remove"]
+        );
+    }
+
+    /// Only the daemon's own refusal says that a volume is not mounted: a
+    /// connection that broke may have carried the request to it.
+    #[test]
+    fn a_broken_connection_does_not_say_that_a_volume_is_not_mounted() {
+        for refused in [
+            tonic::Status::internal("fusermount3: failed to access mountpoint"),
+            tonic::Status::not_found("no such volume"),
+            tonic::Status::invalid_argument("volume_id"),
+            tonic::Status::permission_denied("not on this node"),
+        ] {
+            assert!(super::mount_was_refused(&refused), "{refused:?}");
+        }
+        for unclear in [
+            tonic::Status::unavailable("connection reset"),
+            tonic::Status::unknown("transport error"),
+            tonic::Status::cancelled("the stream ended"),
+            tonic::Status::deadline_exceeded("too late"),
+        ] {
+            assert!(!super::mount_was_refused(&unclear), "{unclear:?}");
+        }
+    }
+
+    /// A step whose volume did not mount ran without it: the mount's failure
+    /// was only a warning in the node's log, and the step's `cp /workspace/.`
+    /// failed as if its tree were missing (zaru ITEM-1341). It now fails
+    /// before any container, says which path is not there, why and what to
+    /// do, and unmounts what it had mounted. So does one that names a volume
+    /// its run does not have.
+    #[tokio::test]
+    async fn a_step_whose_volume_did_not_mount_is_not_run_and_says_so() {
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::runtime::{ContainerStepError, ContainerStepRunner};
+        use crate::domain::volume::VolumeId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let creates = recording_engine(socket.clone()).await;
+        let docker = bollard::Docker::connect_with_unix(
+            socket.to_str().expect("a UTF-8 socket path"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("a client on the engine socket");
+
+        let mounted = VolumeId::new();
+        let failing = VolumeId::new();
+        let execution_id = ExecutionId::new();
+        let (runner, bus, unmounts) =
+            runner_mounting(docker, execution_id, &[mounted, failing], Some(failing)).await;
+        let mut events = bus.subscribe();
+        let step = |volumes| step_mounting(execution_id, volumes);
 
         let stranger = VolumeId::new().0.to_string();
         let cases = [
@@ -4410,6 +4774,114 @@ mod tests {
             assert!(result.stdout.len() < 257 * 1024);
             assert_eq!(printed(&mut events).await, (bytes, 0), "{command}");
         }
+    }
+
+    /// A state's service keeps its network, its DNS server and its limits, and
+    /// its log has the size a step's has.
+    #[test]
+    fn the_log_of_a_service_has_a_size_it_may_not_pass() {
+        let size = crate::domain::step_room::Room {
+            cpu_millis: 500,
+            memory_bytes: 1024 * 1024 * 1024,
+        };
+        let host = super::service_host_config(
+            &size,
+            "run-net".to_string(),
+            "10.0.0.2".to_string(),
+            Some("postgres"),
+        );
+        assert_eq!(host.nano_cpus, Some(500_000_000));
+        assert_eq!(host.memory, Some(1024 * 1024 * 1024));
+        assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
+        assert_eq!(host.cap_add, Some(Vec::new()));
+        let as_root = super::service_host_config(&size, String::new(), String::new(), None);
+        assert_eq!(as_root.cap_add, Some(super::step_capabilities(None)));
+        assert_eq!(host.network_mode.as_deref(), Some("run-net"));
+        assert_eq!(host.dns, Some(vec!["10.0.0.2".to_string()]));
+        assert_eq!(host.privileged, Some(false));
+        assert_eq!(
+            host.security_opt,
+            Some(vec!["no-new-privileges".to_string()])
+        );
+        assert_eq!(host.log_config, Some(super::step_log_config()));
+    }
+
+    /// The engine is told how large a step's log may grow: its own default is
+    /// no limit, and the disk is shared.
+    #[test]
+    fn the_log_of_a_step_has_a_size_it_may_not_pass() {
+        let log = super::step_log_config();
+        assert_eq!(log.typ.as_deref(), Some("json-file"));
+        let options = log.config.expect("the log has options");
+        assert_eq!(options.get("max-size").map(String::as_str), Some("100m"));
+    }
+
+    /// A step that prints more than its log may hold runs on and ends as its
+    /// command did. Its output is counted whole while core reads it as it is
+    /// printed; taken over after a restart, it is what the log still holds,
+    /// the newest part. Needs a container engine (see `container_engine`);
+    /// run it on Podman too.
+    #[tokio::test]
+    async fn a_step_that_prints_past_the_size_of_its_log_ends_with_its_last_line() {
+        use crate::application::git_test_server::{
+            container_engine, container_runner, STEP_TEST_IMAGE,
+        };
+        use crate::domain::runtime::ContainerStepRunner;
+        use crate::infrastructure::event_bus::EventBus;
+        use std::sync::Arc;
+
+        const PRINTED: u64 = 150_000_000;
+        let test = "a_step_that_prints_past_the_size_of_its_log_ends_with_its_last_line";
+        let Some(docker) = container_engine(test).await else {
+            return;
+        };
+        let bus = Arc::new(EventBus::new(16));
+        let mut events = bus.subscribe();
+        let runner = container_runner(docker.clone(), bus);
+        let limit = std::time::Duration::from_secs(120);
+        let command =
+            format!("head -c {PRINTED} /dev/zero | tr '\\0' x | fold -w 1000; echo; echo LAST");
+        let result = runner
+            .run_step(shell_step(&command, None, limit))
+            .await
+            .expect("a step runs");
+        assert_eq!(result.exit_code, 0);
+        assert!(result.stdout.ends_with("\nLAST\n"), "its last line");
+        assert!(printed(&mut events).await.0 > PRINTED, "counted whole");
+
+        let left = docker
+            .create_container(
+                Some(bollard::query_parameters::CreateContainerOptions {
+                    name: Some(format!("aegis-step-left-{}", uuid::Uuid::new_v4())),
+                    platform: String::new(),
+                }),
+                bollard::models::ContainerCreateBody {
+                    image: Some(STEP_TEST_IMAGE.to_string()),
+                    cmd: Some(vec!["sh".to_string(), "-c".to_string(), command.clone()]),
+                    host_config: Some(bollard::models::HostConfig {
+                        log_config: Some(super::step_log_config()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a container")
+            .id;
+        docker
+            .start_container(&left, None)
+            .await
+            .expect("the container starts");
+        let result = runner
+            .resume_step(&left, shell_step(&command, None, limit))
+            .await
+            .expect("the step is taken over");
+        assert_eq!(result.exit_code, 0);
+        assert!(result.stdout.ends_with("\nLAST\n"), "its last line");
+        assert!(
+            printed(&mut events).await.0 < PRINTED,
+            "the log was held to its size"
+        );
     }
 
     /// A step that prints while it reads: neither its input nor either of its

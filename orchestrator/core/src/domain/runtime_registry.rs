@@ -351,6 +351,19 @@ impl StandardRuntimeRegistry {
         Ok(entry.image.clone())
     }
 
+    /// [`Self::resolve`] for an agent about to run: a deprecated runtime still
+    /// runs, and a warning names it (ADR-043).
+    pub fn resolve_to_run(&self, language: &str, version: &str) -> Result<String, RegistryError> {
+        let entry = self.resolve_entry(language, version)?;
+        if entry.metadata.deprecated {
+            tracing::warn!(
+                "StandardRuntime {language} {version} is deprecated: move the agent to a newer \
+                 version"
+            );
+        }
+        Ok(entry.image)
+    }
+
     /// Resolve a language+version and return the full RuntimeEntry (with metadata).
     ///
     /// # Errors
@@ -651,5 +664,65 @@ spec:
             }
             other => panic!("Expected ParseError, got: {other:?}"),
         }
+    }
+
+    /// AEGIS DEC-43 clause 4: a deprecated runtime still runs, and running it
+    /// is logged as a warning that names it; any other runtime logs none.
+    #[test]
+    fn running_a_deprecated_runtime_logs_a_warning_and_still_resolves() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let registry = StandardRuntimeRegistry::from_yaml_str(
+            r#"
+apiVersion: 100monkeys.ai/v1
+kind: StandardRuntimeRegistry
+metadata:
+  name: standard-runtimes
+spec:
+  registry_url: "docker.io"
+  runtimes:
+    python:
+      "3.9":
+        image: "python:3.9-slim"
+        description: "Python 3.9"
+        deprecated: true
+      "3.11":
+        image: "python:3.11-slim"
+        description: "Python 3.11"
+"#,
+        )
+        .unwrap();
+        let run = |version: &str| {
+            let buf = Buf::default();
+            let writer = buf.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish();
+            let image = tracing::subscriber::with_default(subscriber, || {
+                registry.resolve_to_run("python", version).unwrap()
+            });
+            let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+            (image, logged)
+        };
+
+        let (image, logged) = run("3.9");
+        assert_eq!(image, "python:3.9-slim");
+        assert!(logged.contains("WARN"), "{logged}");
+        assert!(logged.contains("python 3.9 is deprecated"), "{logged}");
+
+        let (image, logged) = run("3.11");
+        assert_eq!(image, "python:3.11-slim");
+        assert_eq!(logged, "");
     }
 }

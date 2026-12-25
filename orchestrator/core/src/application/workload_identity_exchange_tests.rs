@@ -26,6 +26,8 @@ const ORIGIN: &str = "https://api.test.example";
 const TENANT: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
 const OTHER_TENANT: &str = "t-00000000-0000-4000-8000-000000000001";
 const FORGE: &str = "https://carbonforge.dev";
+/// Where the deployment's own people sign in.
+const PEOPLE_ISSUER: &str = "https://auth.example.test/realms/people";
 const GH_JWKS: &str = "https://token.actions.githubusercontent.com/.well-known/jwks";
 const FORGE_JWKS: &str = "https://carbonforge.dev/.well-known/jwks.json";
 const GITLAB_JWKS: &str = "https://gitlab.com/oauth/discovery/keys";
@@ -285,7 +287,8 @@ async fn fixture() -> Fixture {
         transit.clone(),
         ORIGIN.to_string(),
         Arc::new(ExchangeRateLimits::new()),
-    );
+    )
+    .with_people_issuers(vec![PEOPLE_ISSUER.to_string()]);
     let verifier = MachineTokenVerifier::new(transit, ORIGIN.to_string(), registry.clone());
     Fixture {
         service,
@@ -515,6 +518,46 @@ async fn a_carbon_forge_token_for_a_bound_workspace_is_exchanged() {
     let claims = decode_segment(grant.access_token.expose(), 1);
     assert_eq!(claims["sub"], format!("wi:{TENANT}:{}", f.forge.id));
     assert_eq!(claims["src"]["sub"], CARBON_SUB);
+}
+
+/// aa ITEM-299: the id of the person who started a run is kept only when it
+/// was given by the deployment's own sign-in. The same id from another
+/// service, or from one the token does not name, is another person's.
+#[tokio::test]
+async fn a_run_names_its_person_only_by_an_id_of_the_deployments_own_sign_in() {
+    let f = fixture().await;
+    for (iss, sub, person) in [
+        (json!(PEOPLE_ISSUER), json!("person-1"), Some("person-1")),
+        (
+            json!("https://auth.other.test/realms/people"),
+            json!("person-1"),
+            None,
+        ),
+        (Value::Null, json!("person-1"), None),
+        (Value::Null, Value::Null, None),
+    ] {
+        let token = with(
+            forge_claims(),
+            json!({
+                "run_event": "manual",
+                "started_as": "person",
+                "started_by": "carbon-user",
+                "started_by_iss": iss,
+                "started_by_sub": sub,
+            }),
+        );
+        let grant = exchange(&f, &es256(&f, &token)).await.expect("exchanged");
+        let claims: crate::domain::workload_identity_exchange::MachineTokenClaims =
+            serde_json::from_value(decode_segment(grant.access_token.expose(), 1))
+                .expect("the machine token's claims");
+        let run = crate::domain::workload_identity_exchange::WorkloadInitiator::of_token(
+            &claims, f.forge.id,
+        );
+        let starter = run.starter();
+        assert_eq!(starter.person.as_deref(), person, "{iss}");
+        assert_eq!(starter.carbon_user.as_deref(), Some("carbon-user"));
+        assert_eq!(run.hides_its_person(), person.is_none(), "{iss}");
+    }
 }
 
 /// GitLab CI is a generic issuer that signs RS256. A token is exchanged

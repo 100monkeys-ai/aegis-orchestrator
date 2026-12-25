@@ -441,7 +441,7 @@ impl Workflow {
     /// The warned tools (those whose standing allow changes infrastructure)
     /// that a run of this version calls unattended: by an unattended Action,
     /// or an agent's call an unattended rule decides. In the warned tools'
-    /// order.
+    /// order, then a daemon release each run fills in.
     pub fn unattended_warned_tools(&self) -> Vec<&'static str> {
         crate::domain::tool_approval::INFRASTRUCTURE_WARNED_TOOLS
             .into_iter()
@@ -462,7 +462,54 @@ impl Workflow {
                         _ => false,
                     })
             })
+            .chain(
+                Some(DAEMON_RELEASE_TOOL)
+                    .filter(|tool| !self.unattended_root_steps_filled_in(tool).is_empty()),
+            )
             .collect()
+    }
+
+    /// Whether the Action `state` acts as root with something each run fills
+    /// in: its command, its servers or its files. False for a step the
+    /// manifest fixes and for one that is not root.
+    pub fn run_fills_in_root_step(&self, state: &str) -> bool {
+        StateName::new(state)
+            .ok()
+            .and_then(|name| self.spec.states.get(&name))
+            .is_some_and(|found| match &found.kind {
+                StateKind::Action { action, args, .. } => ROOT_TOOLS
+                    .iter()
+                    .any(|tool| !root_parts_filled_in(action, args, tool).is_empty()),
+                _ => false,
+            })
+    }
+
+    /// The unattended Action states that call `tool` as root with something
+    /// each run fills in, by name, each with what the run fills in and the
+    /// servers it names itself.
+    fn unattended_root_steps_filled_in(&self, tool: &str) -> Vec<FilledInRootStep> {
+        let mut steps: Vec<FilledInRootStep> = self
+            .spec
+            .states
+            .iter()
+            .filter_map(|(name, state)| match &state.kind {
+                StateKind::Action {
+                    action,
+                    args,
+                    approval: Some(StepApproval::Unattended),
+                } => {
+                    let parts = root_parts_filled_in(action, args, tool);
+                    (!parts.is_empty()).then(|| FilledInRootStep {
+                        state: name.as_str().to_string(),
+                        parts,
+                        target: args.get("target").cloned(),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        steps.sort_by(|a, b| a.state.cmp(&b.state));
+        steps
     }
 
     /// The secrets of the steps and services that may reach any public host,
@@ -488,13 +535,28 @@ impl Workflow {
     pub fn registration_warnings(&self) -> Vec<RegistrationWarning> {
         let name = &self.metadata.name;
         let version = self.metadata.version.clone().unwrap_or_default();
-        let tools = self
-            .unattended_warned_tools()
-            .into_iter()
-            .map(|tool| RegistrationWarning {
-                sentence: unattended_warning(name, &version, tool),
+        let tools = self.unattended_warned_tools().into_iter().map(|tool| {
+            let filled_in = self.unattended_root_steps_filled_in(tool);
+            let agents = agents_root_calls_wait(self, tool);
+            let every_run = filled_in.is_empty() && agents.is_none();
+            let mut sentence = unattended_warning(name, &version, tool, every_run);
+            for step in &filled_in {
+                sentence.push(' ');
+                sentence.push_str(&who_chooses(tool, step));
+            }
+            if !filled_in.is_empty() {
+                sentence.push(' ');
+                sentence.push_str(FILLED_IN_STEPS_WAIT);
+            }
+            if let Some(agents) = agents {
+                sentence.push(' ');
+                sentence.push_str(agents);
+            }
+            RegistrationWarning {
+                sentence,
                 tool: tool.to_string(),
-            });
+            }
+        });
         let steps = open_secrets(&self.spec)
             .into_iter()
             .map(|(step, variables)| RegistrationWarning {
@@ -1443,6 +1505,7 @@ impl RegistrationConsent {
             authority: true,
             acknowledged_warnings: crate::domain::tool_approval::INFRASTRUCTURE_WARNED_TOOLS
                 .iter()
+                .chain(&[DAEMON_RELEASE_TOOL])
                 .map(|tool| tool.to_string())
                 .collect(),
         }
@@ -1489,10 +1552,12 @@ impl std::fmt::Display for RegistrationRefusal {
 pub const UNATTENDED_NEEDS_AUTHORITY: &str = "this workflow declares approval: unattended, which only the workspace's own person, or an owner or admin of its team, consents to: declare every step ask, or have one of them register it";
 
 /// The warning shown, at registration, before `workflow` `version` is
-/// registered with `tool` unattended.
-pub fn unattended_warning(workflow: &str, version: &str, tool: &str) -> String {
+/// registered with `tool` unattended. `every_run` is false when some of its
+/// runs ask all the same.
+pub fn unattended_warning(workflow: &str, version: &str, tool: &str, every_run: bool) -> String {
+    let runs = if every_run { "every run" } else { "runs" };
     format!(
-        "Registering {workflow} {version} lets every run of it call {tool} without asking anyone, including scheduled and CI-started runs. It changes real infrastructure. We strongly advise declaring ask."
+        "Registering {workflow} {version} lets {runs} of it call {tool} without asking anyone, including scheduled and CI-started runs. It changes real infrastructure. We strongly advise declaring ask."
     )
 }
 
@@ -1519,6 +1584,253 @@ pub fn open_secret_warning(
         .join(", ");
     format!(
         "Step {step} of {workflow} {version} is given a secret in {named} and may reach any host, so whatever runs in it can send that secret to any host. We strongly advise two steps: one that reaches any host and is given no secret, and one that is given the secret and names its hosts."
+    )
+}
+
+/// The tool that replaces a host's own daemon. A fixed release of it is not
+/// among the warned tools; one each run fills in is warned of.
+const DAEMON_RELEASE_TOOL: &str = "aegis.edge.daemon.release";
+
+/// The tools that act as root on a host.
+const ROOT_TOOLS: [&str; 3] = [
+    "aegis.edge.fleet.invoke",
+    "aegis.host_state.apply",
+    DAEMON_RELEASE_TOOL,
+];
+
+/// Whether an agent's call of `tool` in a run acts as root. The agent chooses
+/// what the call holds, so it is never fixed at registration. A fleet call in
+/// a person's run carries that person's own context, which is not root; one
+/// in a run a workload started has no person's.
+pub fn is_an_agents_root_call(tool: &str, by_a_workload: bool) -> bool {
+    ROOT_TOOLS.contains(&tool) && (by_a_workload || tool != "aegis.edge.fleet.invoke")
+}
+
+/// The blackboard key of a run whose record does not say who chose its input,
+/// though it names a person: one started from a run that does not say it, or
+/// by a schedule such a run made or changed. A starter who sets it only makes
+/// their own root steps ask.
+pub const INPUT_CHOOSER_UNKNOWN_BLACKBOARD_KEY: &str = "aegis_input_chooser_unknown";
+
+/// Who chose what a run fills its steps with, as far as its record says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputChooser<'a> {
+    /// The person the run was started as: they typed it, set the schedule or
+    /// registered the webhook that started it, or an agent acting for them
+    /// chose it.
+    Person(&'a str),
+    /// Landed files: a CI run that started by itself, or a run an agent of
+    /// such a run started.
+    LandedFiles,
+    /// The record does not say, or somebody who started a CI run by hand
+    /// chose it.
+    Unknown,
+}
+
+impl WorkflowExecution {
+    /// Who chose this run's input. Read from what the run's start recorded of
+    /// its verified caller, never from the input itself, which any starter
+    /// writes.
+    pub fn input_chooser(&self) -> InputChooser<'_> {
+        if self
+            .blackboard
+            .contains_key(INPUT_CHOOSER_UNKNOWN_BLACKBOARD_KEY)
+        {
+            return InputChooser::Unknown;
+        }
+        if let Some(workload) = &self.workload_initiator {
+            // The verified session's own, or the calling run's record's when an
+            // agent of that run called the start: the agent works from what
+            // that run was given.
+            return if workload.started_by_itself_from_landed_files() {
+                InputChooser::LandedFiles
+            } else {
+                InputChooser::Unknown
+            };
+        }
+        if matches!(
+            self.initiating_identity_kind,
+            Some(crate::domain::iam::IdentityKind::Workload { .. })
+        ) {
+            return InputChooser::Unknown;
+        }
+        match self.initiating_user_sub.as_deref() {
+            Some(person) if !person.is_empty() => InputChooser::Person(person),
+            _ => InputChooser::Unknown,
+        }
+    }
+}
+
+/// What the warning adds for steps each run fills in.
+const FILLED_IN_STEPS_WAIT: &str = "In a person's own workspace such a step asks no one. In a team's it asks no one when an owner or an admin, or a schedule or a webhook of theirs, starts the run, or when CI starts it by itself from landed files (at GitHub and GitLab: a push or a schedule on a protected branch, or on the branch its binding names); any other run waits there for an owner or an admin. A run that an agent starts counts as the run the agent works in. Whoever holds the secret of a webhook that starts this workflow chooses what runs as root.";
+
+/// What the warning of `tool` adds when a rule lets agents call it unattended
+/// and it acts as root: which of those calls wait.
+fn agents_root_calls_wait(workflow: &Workflow, tool: &str) -> Option<&'static str> {
+    if workflow.approval_of_tool(tool) != StepApproval::Unattended {
+        return None;
+    }
+    if is_an_agents_root_call(tool, false) {
+        Some("An agent's call of it asks no one in a person's own workspace. In a team's it asks no one when an owner or an admin, or a schedule or a webhook of theirs, started the run, or when CI started it by itself from landed files (at GitHub and GitLab: a push or a schedule on a protected branch, or on the branch its binding names); in any other run it waits for an owner or an admin. The agent works from what the run is given, by whoever holds the secret of a webhook that starts it too.")
+    } else if is_an_agents_root_call(tool, true) {
+        Some("An agent's call of it in a run CI started asks no one in a person's own workspace. In a team's it asks no one when CI started that run by itself from landed files (at GitHub and GitLab: a push or a schedule on a protected branch, or on the branch its binding names); in any other CI run it waits for an owner or an admin.")
+    } else {
+        None
+    }
+}
+
+/// The servers a step says it runs on, as a person reads them.
+const SERVERS: &str = "the servers";
+
+/// The longest target a warning repeats; a longer one is only mentioned.
+const LONGEST_SHOWN_TARGET: usize = 120;
+
+/// An unattended step that acts as root with something each run fills in.
+struct FilledInRootStep {
+    state: String,
+    /// What the run fills in, in a person's words.
+    parts: Vec<&'static str>,
+    /// The step's `target`, where it has one.
+    target: Option<String>,
+}
+
+/// Whether `value` holds an expression a run resolves: `{{`, unless one
+/// backslash escapes it. A run resolves it from its input and its
+/// blackboard, and whoever starts the run gives both.
+fn is_filled_in_by_the_run(value: &str) -> bool {
+    value.match_indices("{{").any(|(at, _)| {
+        let backslashes = value[..at].chars().rev().take_while(|c| *c == '\\').count();
+        backslashes != 1
+    })
+}
+
+/// What a run fills in of an `action` with `args` that calls `tool` as root,
+/// in a person's words: empty for another tool, for a call that is not root,
+/// and for a step the manifest fixes.
+fn root_parts_filled_in(
+    action: &ActionName,
+    args: &HashMap<String, String>,
+    tool: &str,
+) -> Vec<&'static str> {
+    if *action != ActionName::ToolCall {
+        return if action.gate_tool() == Some(tool) {
+            root_arguments_filled_in(tool, args)
+        } else {
+            Vec::new()
+        };
+    }
+    let named = args
+        .get("tool")
+        .map(|named| named.trim())
+        .unwrap_or_default();
+    let inner = args.get("args").map(String::as_str).unwrap_or_default();
+    if is_filled_in_by_the_run(named) {
+        // It may be any tool, the fleet's among them, which reaches the most.
+        return if tool == ActionName::EdgeFleetInvoke.gate_tool().unwrap_or_default() {
+            vec!["the tool"]
+        } else {
+            Vec::new()
+        };
+    }
+    if named != tool {
+        return Vec::new();
+    }
+    match serde_json::from_str::<HashMap<String, serde_json::Value>>(inner) {
+        Ok(inner) => {
+            let inner = inner
+                .into_iter()
+                .map(|(name, value)| match value {
+                    serde_json::Value::String(text) => (name, text),
+                    other => (name, other.to_string()),
+                })
+                .collect();
+            root_arguments_filled_in(tool, &inner)
+        }
+        Err(_) if is_filled_in_by_the_run(inner) => vec!["the tool's arguments"],
+        Err(_) => Vec::new(),
+    }
+}
+
+/// [`root_parts_filled_in`] for the arguments of the tool itself.
+fn root_arguments_filled_in(tool: &str, args: &HashMap<String, String>) -> Vec<&'static str> {
+    let filled = |name: &str| {
+        args.get(name)
+            .is_some_and(|value| is_filled_in_by_the_run(value))
+    };
+    let named: &[(&str, &'static str)] = match tool {
+        "aegis.edge.fleet.invoke" => {
+            // Every context but a plan's own may be a host's root one.
+            let context = args.get("security_context").map(|context| context.trim());
+            use crate::domain::iam::ZaruTier;
+            let of_a_plan = [
+                ZaruTier::Free,
+                ZaruTier::Pro,
+                ZaruTier::Business,
+                ZaruTier::Enterprise,
+            ]
+            .iter()
+            .any(|tier| context == Some(tier.to_security_context_name()));
+            if of_a_plan {
+                return Vec::new();
+            }
+            &[
+                ("target", SERVERS),
+                ("tool", "the tool"),
+                ("args", "the tool's arguments"),
+                ("security_context", "the security context"),
+            ]
+        }
+        "aegis.host_state.apply" => &[("name", "the host state"), ("vars", "the variables")],
+        DAEMON_RELEASE_TOOL => &[
+            ("target", SERVERS),
+            ("url", "the daemon's address"),
+            ("sha256", "the daemon's checksum"),
+        ],
+        _ => return Vec::new(),
+    };
+    let mut parts: Vec<&'static str> = named
+        .iter()
+        .filter(|(name, _)| filled(name))
+        .map(|(_, words)| *words)
+        .collect();
+    // Files of the run's tree, which the run names.
+    let checkout = args.get("tool").map(|tool| tool.trim())
+        == Some(crate::domain::run_tree::HOST_CHECKOUT_TOOL);
+    if checkout || (tool == "aegis.host_state.apply" && args.contains_key("path")) {
+        parts.push("the files");
+    }
+    parts
+}
+
+/// Who chooses what an unattended root step does, for a step each run fills
+/// in: whoever starts the run, though only the version was consented to.
+fn who_chooses(tool: &str, step: &FilledInRootStep) -> String {
+    let parts = match step.parts.as_slice() {
+        [one] => one.to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+        [] => String::new(),
+    };
+    let chooses = if tool == "aegis.edge.fleet.invoke" {
+        let what = if step.parts == [SERVERS] {
+            "where it runs as root".to_string()
+        } else if step.parts.contains(&SERVERS) {
+            "what runs as root, and where".to_string()
+        } else {
+            let on = step
+                .target
+                .as_deref()
+                .filter(|target| target.chars().count() <= LONGEST_SHOWN_TARGET)
+                .unwrap_or("the servers it names");
+            format!("what runs as root on {on}")
+        };
+        format!("Anyone who may start this workflow chooses {what}")
+    } else {
+        "The owner, admin or CI run that starts this workflow chooses what changes as root"
+            .to_string()
+    };
+    format!(
+        "{chooses}: each run fills in {parts} of step {}.",
+        step.state
     )
 }
 
@@ -3433,6 +3745,37 @@ impl WorkflowExecution {
             initiating_user_sub: None,
             initiating_identity_kind: None,
             security_context_name,
+        }
+    }
+
+    /// The cut the run was started on, as its workload's token signed it:
+    /// never what the run's input says. `None` when no token named one.
+    pub fn signed_cut(&self) -> Option<&str> {
+        self.workload_initiator.as_ref()?.cut()
+    }
+
+    /// Who started the run (aa ITEM-299): what its workload's token said, or
+    /// the person who started it directly, whose sign-in names no seat.
+    pub fn started_by(&self) -> crate::domain::workload_identity_exchange::RunStarter {
+        use crate::domain::iam::IdentityKind;
+        use crate::domain::workload_identity_exchange::{RunStarter, StarterKind};
+        if let Some(workload) = &self.workload_initiator {
+            return workload.starter();
+        }
+        let by_workload = matches!(
+            self.initiating_identity_kind,
+            Some(IdentityKind::Workload { .. })
+        );
+        let (kind, person) = match &self.initiating_user_sub {
+            Some(_) if by_workload => (StarterKind::Workload, None),
+            Some(sub) => (StarterKind::Person, Some(sub.clone())),
+            None => (StarterKind::Unrecorded, None),
+        };
+        RunStarter {
+            kind,
+            person,
+            carbon_user: None,
+            seat: None,
         }
     }
 

@@ -4914,6 +4914,84 @@ mod tests {
                 err.code()
             );
         }
+
+        /// AEGIS DEC-42 clause 3: with a Cortex service running, both calls
+        /// reach it, as the caller's own tenant, and its answer comes back.
+        /// Clause 4: with none, a query finds nothing and a store does
+        /// nothing, and neither is an error.
+        #[tokio::test]
+        async fn both_pattern_calls_reach_a_running_cortex_and_do_nothing_without_one() {
+            use crate::infrastructure::aegis_cortex_proto::cortex_service_server::CortexServiceServer;
+            use crate::infrastructure::cortex_client::cortex_bearer_tests::RecordingCortex;
+
+            let query = || {
+                make_request(QueryCortexPatternsRequest {
+                    error_signature: "sig".to_string(),
+                    error_type: Some("type".to_string()),
+                    limit: Some(10),
+                    min_success_score: Some(0.5),
+                    tenant_id: String::new(),
+                })
+            };
+            let store = || {
+                make_request(StoreCortexPatternRequest {
+                    error_signature: "sig".to_string(),
+                    error_type: "type".to_string(),
+                    error_message: "msg".to_string(),
+                    solution_approach: "approach".to_string(),
+                    solution_code: Some("code".to_string()),
+                    agent_id: None,
+                    tags: vec!["rust".to_string()],
+                    tenant_id: String::new(),
+                })
+            };
+
+            let memoryless = build_service_with_auth();
+            let found = memoryless.query_cortex_patterns(query()).await;
+            assert!(found.expect("answered").into_inner().patterns.is_empty());
+            let stored = memoryless.store_cortex_pattern(store()).await;
+            assert_eq!(stored.expect("answered").into_inner().pattern_id, "");
+
+            let cortex = RecordingCortex::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let served = CortexServiceServer::new(cortex.clone());
+            tokio::spawn(async move {
+                let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+                let _ = tonic::transport::Server::builder()
+                    .add_service(served)
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            let client =
+                crate::infrastructure::CortexGrpcClient::new(format!("http://{addr}"), None)
+                    .expect("a well-formed address");
+            assert!(client.ask().await, "the stand-in Cortex does not answer");
+            let service = build_service_with_auth().with_cortex(Arc::new(client));
+
+            let found = service.query_cortex_patterns(query()).await;
+            found.expect("the query is answered");
+            let stored = service.store_cortex_pattern(store()).await;
+            assert_eq!(
+                stored
+                    .expect("the store is answered")
+                    .into_inner()
+                    .pattern_id,
+                "pattern-1"
+            );
+
+            let own = TenantId::for_consumer_user("user-a-sub")
+                .expect("tenant A construction")
+                .to_string();
+            let queried = cortex.queried.lock().unwrap();
+            assert_eq!(queried.len(), 1, "{queried:?}");
+            assert_eq!(queried[0].error_signature, "sig");
+            assert_eq!(queried[0].tenant_id, own);
+            let stored = cortex.stored.lock().unwrap();
+            assert_eq!(stored.len(), 1, "{stored:?}");
+            assert_eq!(stored[0].solution_approach, "approach");
+            assert_eq!(stored[0].tenant_id, own);
+        }
     }
 
     /// security-audits/016: `invoke_output_handler` was the one AegisRuntime

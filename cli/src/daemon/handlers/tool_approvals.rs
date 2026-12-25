@@ -201,6 +201,22 @@ fn request_view(request: &ToolApprovalRequest) -> Value {
     })
 }
 
+/// A request's view for its own person: while it waits, with the
+/// `connections` its run may act through, by id, for its card to name; empty
+/// where its choice names none, and null for a tool of no remote server.
+async fn person_view(state: &ToolApprovalsState, request: &ToolApprovalRequest) -> Value {
+    let mut view = request_view(request);
+    if request.status == ToolApprovalStatus::Pending {
+        let connections = state.runner.connections_of(request).await.map(|ids| {
+            ids.iter()
+                .map(|id| id.0.to_string())
+                .collect::<Vec<String>>()
+        });
+        view["connections"] = json!(connections);
+    }
+    view
+}
+
 /// A request as the list shows it (AEGIS ADR-126, Status tracking of
 /// 2026-12-13): a settled request's `arguments` and `result` are left out,
 /// and its card reads them by the request's id when opened.
@@ -295,6 +311,7 @@ pub(crate) async fn list_tool_approvals_handler(
         limit: limit.map(|n| n + 1),
         before,
     };
+    let own = matches!(caller, Caller::User { .. });
     let mut requests = match caller {
         Caller::User { tenant_id, sub } => {
             service
@@ -311,9 +328,18 @@ pub(crate) async fn list_tool_approvals_handler(
         }
         _ => None,
     };
+    let listed: Vec<Value> = if own {
+        futures::future::join_all(requests.iter().map(|r| person_view(&state, r)))
+            .await
+            .into_iter()
+            .map(as_listed)
+            .collect()
+    } else {
+        requests.iter().map(listed_view).collect()
+    };
     let mut body = json!({
         "count": requests.len(),
-        "requests": requests.iter().map(listed_view).collect::<Vec<_>>(),
+        "requests": listed,
     });
     if let Some(next) = next {
         body["next"] = Value::String(next);
@@ -342,7 +368,9 @@ pub(crate) async fn read_tool_approval_handler(
         .get_for_user(id, &tenant_id, &sub)
         .await
         .map_err(from_service_error)?;
-    Ok(Json(json!({ "request": request_view(&request) })))
+    Ok(Json(
+        json!({ "request": person_view(&state, &request).await }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -440,6 +468,7 @@ mod tests {
         ApprovedCallRunner, GateOutcome, GatedCall, ToolApprovalService,
     };
     use aegis_orchestrator_core::domain::agent::AgentId;
+    use aegis_orchestrator_core::domain::credential::CredentialBindingId;
     use aegis_orchestrator_core::domain::execution::ExecutionId;
     use aegis_orchestrator_core::domain::iam::{AegisRole, UserIdentity};
     use aegis_orchestrator_core::domain::shared_kernel::TenantId;
@@ -467,6 +496,14 @@ mod tests {
                 .unwrap()
                 .push((request.user_sub.clone(), request.arguments.clone()));
             Ok(json!({"sent": true}))
+        }
+
+        async fn connections_of(
+            &self,
+            request: &ToolApprovalRequest,
+        ) -> Option<Vec<CredentialBindingId>> {
+            (request.tool_name == "github.push_files")
+                .then(|| vec![CredentialBindingId(uuid::Uuid::from_u128(7))])
         }
     }
 
@@ -662,6 +699,35 @@ mod tests {
                 .contains_key("standing_allow_warning"),
             "{plain}"
         );
+    }
+
+    /// A call that waits names the connections its run may act through, read
+    /// by its id and in its person's list; null for a tool that has none, and
+    /// nothing once it is answered.
+    #[tokio::test]
+    async fn a_waiting_call_names_its_connections() {
+        let f = fixture(&[("owner", owner(), SCOPES)]).await;
+        let named = json!([uuid::Uuid::from_u128(7).to_string()]);
+        let id = pending_tool(&f.service, "github.push_files").await;
+        assert_eq!(read(&f, id).await["connections"], named);
+        let (status, body) = send(
+            &f.base,
+            &Method::GET,
+            "/v1/tool-approvals?status=pending",
+            &None,
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["requests"][0]["connections"], named, "{body}");
+
+        let other = read(&f, pending_tool(&f.service, "aegis.secret.write").await).await;
+        assert_eq!(other.get("connections"), Some(&Value::Null), "{other}");
+
+        let (status, body) = decide(&f, "owner", id, "deny").await;
+        assert_eq!(status, 200, "{body}");
+        let answered = read(&f, id).await;
+        assert_eq!(answered.get("connections"), None, "{answered}");
     }
 
     /// A secret's write or delete takes a standing allow once its warning was

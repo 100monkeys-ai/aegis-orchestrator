@@ -456,7 +456,7 @@ mod cortex_redaction_tests {
 }
 
 #[cfg(test)]
-mod cortex_bearer_tests {
+pub(crate) mod cortex_bearer_tests {
     use super::*;
     use crate::infrastructure::aegis_cortex_proto::{
         ApplyCortisolRequest, ApplyCortisolResponse, ApplyDopamineRequest, ApplyDopamineResponse,
@@ -476,9 +476,13 @@ mod cortex_bearer_tests {
     };
 
     /// A stand-in Cortex service on a loopback port: records the
-    /// `authorization` metadata of a QueryPatterns call.
-    struct RecordingCortex {
+    /// `authorization` metadata of a QueryPatterns call, and what each
+    /// QueryPatterns and StorePattern call asked.
+    #[derive(Clone, Default)]
+    pub(crate) struct RecordingCortex {
         seen: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        pub(crate) queried: std::sync::Arc<std::sync::Mutex<Vec<QueryPatternsRequest>>>,
+        pub(crate) stored: std::sync::Arc<std::sync::Mutex<Vec<StorePatternRequest>>>,
     }
 
     #[tonic::async_trait]
@@ -494,13 +498,18 @@ mod cortex_bearer_tests {
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            self.queried.lock().unwrap().push(request.into_inner());
             Ok(tonic::Response::new(QueryPatternsResponse::default()))
         }
         async fn store_pattern(
             &self,
-            _: tonic::Request<StorePatternRequest>,
+            request: tonic::Request<StorePatternRequest>,
         ) -> Result<tonic::Response<StorePatternResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented("not used by this test"))
+            self.stored.lock().unwrap().push(request.into_inner());
+            Ok(tonic::Response::new(StorePatternResponse {
+                pattern_id: "pattern-1".to_string(),
+                ..Default::default()
+            }))
         }
         async fn store_trajectory_pattern(
             &self,
@@ -648,9 +657,7 @@ mod cortex_bearer_tests {
         let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
         tokio::spawn(async move {
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-            let service = RecordingCortex {
-                seen: Default::default(),
-            };
+            let service = RecordingCortex::default();
             let _ = tonic::transport::Server::builder()
                 .add_service(CortexServiceServer::new(service))
                 .serve_with_incoming(incoming)
@@ -715,7 +722,10 @@ mod cortex_bearer_tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let service = RecordingCortex { seen: seen.clone() };
+        let service = RecordingCortex {
+            seen: seen.clone(),
+            ..Default::default()
+        };
         tokio::spawn(async move {
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
             let _ = tonic::transport::Server::builder()

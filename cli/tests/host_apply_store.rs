@@ -128,11 +128,11 @@ async fn only_live_active_members_with_a_recorded_host_are_candidates() {
     db.remove().await;
 }
 
-/// An edge enrolled again under its id with another key may be another
-/// machine: an apply approved before counts no more. The same key keeps it,
-/// and so does a spoke, which is no enrolled edge.
+/// An edge under its id with another key may be another machine: it is
+/// enrolled at another time, which an approval is compared with. The same key
+/// keeps the time.
 #[tokio::test]
-async fn an_approval_is_of_the_edge_as_it_was_enrolled() {
+async fn an_edge_is_enrolled_again_only_by_another_key() {
     use aegis_orchestrator_core::domain::cluster::NodePeerStatus;
     use aegis_orchestrator_core::domain::edge::{
         EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository,
@@ -142,7 +142,6 @@ async fn an_approval_is_of_the_edge_as_it_was_enrolled() {
     let Some(db) = TestDb::create().await else {
         return;
     };
-    let store = PgHostApplyStore::new(db.pool.clone());
     let edges = PgEdgeDaemonRepository::new(db.pool.clone());
     let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
     let enrolled = |key: u8, minutes: i64| EdgeDaemon {
@@ -156,20 +155,63 @@ async fn an_approval_is_of_the_edge_as_it_was_enrolled() {
         enrolled_at: Utc::now() + chrono::Duration::minutes(minutes),
         display_name: "edge".into(),
     };
-    let edge = n(77).to_string();
-    edges.upsert(&enrolled(7, -5)).await.unwrap();
-    for host in [edge.as_str(), "spoke"] {
-        let mut applied = row(Uuid::new_v4(), n(5));
-        applied.host = host.into();
-        store.open(&applied).await.unwrap();
+    let mut seen = Vec::new();
+    for (key, minutes) in [(7, -5), (7, 5), (8, 5)] {
+        edges.upsert(&enrolled(key, minutes)).await.unwrap();
+        seen.push(edges.get(&n(77)).await.unwrap().unwrap().enrolled_at);
     }
-    let approved = || store.approved_as_enrolled(&tenant, "motd", 3);
-    assert_eq!(approved().await.unwrap(), [edge.as_str(), "spoke"]);
+    assert_eq!(seen[0], seen[1]);
+    assert!(seen[2] > seen[1]);
+    db.remove().await;
+}
 
-    edges.upsert(&enrolled(7, 5)).await.unwrap();
-    assert_eq!(approved().await.unwrap(), [edge.as_str(), "spoke"]);
-    edges.upsert(&enrolled(8, 5)).await.unwrap();
-    assert_eq!(approved().await.unwrap(), ["spoke"]);
+/// A host opened again is opened by a new approval, and counts from it: a
+/// failed one, and an applied one whose edge was enrolled since.
+#[tokio::test]
+async fn a_host_opened_again_counts_from_then() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let store = PgHostApplyStore::new(db.pool.clone());
+    let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let apply = Uuid::new_v4();
+    let ago = |hours: i64| Utc::now() - chrono::Duration::hours(hours);
+    // The row's run ended so, a day ago.
+    let ended = |applied: bool| {
+        let (store, pool) = (&store, &db.pool);
+        async move {
+            let until = Utc::now() + chrono::Duration::seconds(60);
+            assert!(store.claim(apply, "host-a", n(5), until).await.unwrap());
+            store
+                .finish(apply, "host-a", applied, None, None)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE host_state_host_applies SET created_at = now() - interval '1 day' \
+                 WHERE apply_id = $1",
+            )
+            .bind(apply)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    };
+    let row = row(apply, n(5));
+
+    store.open(&row, None).await.unwrap();
+    ended(false).await;
+    let again = store.open(&row, None).await.unwrap();
+    assert_eq!(again.status, HostApplyStatus::Pending);
+    let approved = store.approvals(&tenant, "motd", 3).await.unwrap();
+    assert!(approved[0].1 > ago(1), "{approved:?}");
+
+    ended(true).await;
+    let kept = store.open(&row, Some(ago(48))).await.unwrap();
+    assert_eq!(kept.status, HostApplyStatus::Applied);
+    let again = store.open(&row, Some(ago(2))).await.unwrap();
+    assert_eq!(again.status, HostApplyStatus::Pending);
+    let approved = store.approvals(&tenant, "motd", 3).await.unwrap();
+    assert!(approved[0].1 > ago(1), "{approved:?}");
     db.remove().await;
 }
 
@@ -180,7 +222,7 @@ async fn a_host_of_an_apply_is_claimed_once_and_a_lost_claim_is_never_run_again(
     };
     let store = PgHostApplyStore::new(db.pool.clone());
     let apply = Uuid::new_v4();
-    store.open(&row(apply, n(5))).await.unwrap();
+    store.open(&row(apply, n(5)), None).await.unwrap();
     let past = Utc::now() - chrono::Duration::seconds(1);
 
     let (a, b) = tokio::join!(
@@ -218,11 +260,11 @@ async fn the_approved_hosts_are_those_of_exactly_one_version() {
     let other = TenantId::new("t-0b7d1c2e-0000-4000-8000-000000000001").unwrap();
     // Two applies of version 3 on one host, and one of version 4 on another.
     for _ in 0..2 {
-        store.open(&row(Uuid::new_v4(), n(5))).await.unwrap();
+        store.open(&row(Uuid::new_v4(), n(5)), None).await.unwrap();
     }
     let mut next = row(Uuid::new_v4(), n(5));
     (next.host, next.version) = ("host-b".into(), 4);
-    store.open(&next).await.unwrap();
+    store.open(&next, None).await.unwrap();
 
     for (tenant, name, version, hosts) in [
         (&tenant, "motd", 3, vec!["host-a"]),
@@ -231,7 +273,8 @@ async fn the_approved_hosts_are_those_of_exactly_one_version() {
         (&tenant, "web", 3, vec![]),
         (&other, "motd", 3, vec![]),
     ] {
-        let approved = store.approved_hosts(tenant, name, version).await.unwrap();
+        let approved = store.approvals(tenant, name, version).await.unwrap();
+        let approved: Vec<String> = approved.into_iter().map(|(host, _)| host).collect();
         assert_eq!(approved, hosts, "{name} {version}");
     }
     db.remove().await;
@@ -245,7 +288,7 @@ async fn a_retry_reopens_a_failed_host_and_never_an_applied_one() {
     let store = PgHostApplyStore::new(db.pool.clone());
     let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
     let apply = Uuid::new_v4();
-    store.open(&row(apply, n(5))).await.unwrap();
+    store.open(&row(apply, n(5)), None).await.unwrap();
     assert!(store
         .claim(
             apply,
@@ -272,7 +315,7 @@ async fn a_retry_reopens_a_failed_host_and_never_an_applied_one() {
         .is_empty());
 
     // The retry: reopened, for the executor it names now.
-    let reopened = store.open(&row(apply, n(7))).await.unwrap();
+    let reopened = store.open(&row(apply, n(7)), None).await.unwrap();
     assert_eq!(reopened.status, HostApplyStatus::Pending);
     assert_eq!(reopened.executor, n(7));
     assert_eq!(reopened.error, None);
@@ -301,7 +344,7 @@ async fn a_retry_reopens_a_failed_host_and_never_an_applied_one() {
     );
 
     // A further retry leaves the applied row as it is.
-    let kept = store.open(&row(apply, n(9))).await.unwrap();
+    let kept = store.open(&row(apply, n(9)), None).await.unwrap();
     assert_eq!(kept.status, HostApplyStatus::Applied);
     assert_eq!(kept.executor, n(7));
     assert_eq!(kept.attempts, 2);

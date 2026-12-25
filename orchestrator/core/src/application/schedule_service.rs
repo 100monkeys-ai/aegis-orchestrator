@@ -807,6 +807,12 @@ impl ServiceRunStarter {
             &mut input,
             &schedule.tenant_id,
         );
+        if let (true, Some(entries)) = (schedule.input_chooser_unknown, input.as_object_mut()) {
+            entries.insert(
+                crate::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY.to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
         self.start_agent_run(schedule, owner, agent_id, input).await
     }
 
@@ -900,7 +906,11 @@ impl ServiceRunStarter {
                     seal_attestation: None,
                     workflow_id: schedule.target.clone(),
                     input: schedule.start_input(),
-                    blackboard: None,
+                    blackboard: schedule.input_chooser_unknown.then(|| {
+                        serde_json::json!({
+                            crate::domain::workflow::INPUT_CHOOSER_UNKNOWN_BLACKBOARD_KEY: true
+                        })
+                    }),
                     version: schedule.target_version.clone(),
                     tenant_id: Some(schedule.tenant_id.clone()),
                     security_context_name: Some(SCHEDULED_RUN_SECURITY_CONTEXT.to_string()),

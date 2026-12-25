@@ -406,4 +406,147 @@ mod tests {
         // Lock the production budget so a future change is intentional.
         assert_eq!(IMAGE_PULL_TIMEOUT_SECS, 180);
     }
+
+    /// Each pull an engine double was asked for: the image, and the username
+    /// and password sent with it.
+    type Pulls = Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>>;
+
+    const IMAGE: &str = "registry.example.test/acme/agent:1";
+
+    /// The username and password of a pull's `X-Registry-Auth` header.
+    fn sent_credentials(headers: &axum::http::HeaderMap) -> Option<(String, String)> {
+        use base64::Engine;
+        let sent = headers.get("X-Registry-Auth")?.to_str().ok()?;
+        let sent = sent
+            .trim_end_matches('=')
+            .replace('+', "-")
+            .replace('/', "_");
+        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(sent)
+            .ok()?;
+        let json: serde_json::Value = serde_json::from_slice(&json).ok()?;
+        Some((
+            json["username"].as_str()?.to_string(),
+            json["password"].as_str()?.to_string(),
+        ))
+    }
+
+    /// An image manager over an engine on loopback that holds [`IMAGE`] or
+    /// not, whose registry answers a pull or refuses it, and the pulls the
+    /// engine was asked for.
+    async fn manager(
+        held: bool,
+        registry_answers: bool,
+        credentials: Vec<RegistryCredentials>,
+    ) -> (StandardDockerImageManager, Pulls) {
+        use axum::http::{HeaderMap, StatusCode, Uri};
+        let pulls = Pulls::default();
+        let seen = pulls.clone();
+        let answer = move |uri: Uri, headers: HeaderMap| {
+            let seen = seen.clone();
+            async move {
+                if !uri.path().ends_with("/images/create") {
+                    return if held {
+                        (StatusCode::OK, "{\"Id\":\"sha256:1\"}")
+                    } else {
+                        (StatusCode::NOT_FOUND, "{\"message\":\"no such image\"}")
+                    };
+                }
+                let query = uri.query().unwrap_or_default();
+                let image = url::form_urlencoded::parse(query.as_bytes())
+                    .find(|(name, _)| name == "fromImage")
+                    .map(|(_, image)| image.into_owned())
+                    .unwrap_or_default();
+                let sent = sent_credentials(&headers);
+                seen.lock().unwrap().push((image, sent));
+                if registry_answers {
+                    (StatusCode::OK, "{\"status\":\"Pull complete\"}\n")
+                } else {
+                    (StatusCode::NOT_FOUND, "{\"message\":\"manifest unknown\"}")
+                }
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker = Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION).unwrap();
+        let resolver = Arc::new(NodeConfigCredentialResolver::new(credentials));
+        (StandardDockerImageManager::new(docker, resolver), pulls)
+    }
+
+    /// AEGIS DEC-45 clause 1: what each pull policy does with an image the
+    /// engine holds and one it does not, when the registry answers and when
+    /// it refuses.
+    #[tokio::test]
+    async fn each_pull_policy_pulls_and_fails_as_it_says() {
+        use ImagePullPolicy::{Always, IfNotPresent, Never};
+        let cached = Some(PullSource::Cached);
+        let downloaded = Some(PullSource::Downloaded);
+        // Policy, held by the engine, the registry answers: the source it
+        // gives (none: it fails), and how many pulls it asks for.
+        let cases = [
+            (Always, true, true, downloaded, 1),
+            (Always, false, true, downloaded, 1),
+            (Always, true, false, None, 1),
+            (IfNotPresent, true, false, cached, 0),
+            (IfNotPresent, false, true, downloaded, 1),
+            (IfNotPresent, false, false, None, 1),
+            (Never, true, false, cached, 0),
+            (Never, false, true, None, 0),
+        ];
+        for (policy, held, registry_answers, source, asked) in cases {
+            let case = format!("{policy:?}, held {held}, registry answers {registry_answers}");
+            let (images, pulls) = manager(held, registry_answers, Vec::new()).await;
+            let got = images.ensure_image(IMAGE, policy, None).await;
+            assert_eq!(got.as_ref().ok().copied(), source, "{case}: {got:?}");
+            let pulls = pulls.lock().unwrap();
+            assert_eq!(pulls.len(), asked, "{case}: {pulls:?}");
+            assert!(pulls.iter().all(|(image, _)| image == IMAGE), "{pulls:?}");
+        }
+    }
+
+    /// AEGIS DEC-45 clause 4: a pull from a private registry carries the
+    /// node's credentials for it, or the step's own when the call brings
+    /// them; a pull from another registry carries neither.
+    #[tokio::test]
+    async fn a_pull_carries_the_credentials_of_its_registry_or_of_its_step() {
+        let node = || {
+            vec![RegistryCredentials {
+                registry: "registry.example.test".to_string(),
+                username: "node".to_string(),
+                password: crate::domain::secrets::SensitiveString::new("node-password"),
+            }]
+        };
+        let sent = |name: &str| Some((name.to_string(), format!("{name}-password")));
+
+        let (images, pulls) = manager(false, true, node()).await;
+        images
+            .ensure_image(IMAGE, ImagePullPolicy::Always, None)
+            .await
+            .expect("pulled with the node's credentials");
+        let step = DockerCredentials {
+            username: Some("step".to_string()),
+            password: Some("step-password".to_string()),
+            ..Default::default()
+        };
+        images
+            .ensure_image(IMAGE, ImagePullPolicy::Always, Some(step))
+            .await
+            .expect("pulled with the step's credentials");
+        let elsewhere = "other.example.test/acme/agent:1";
+        images
+            .ensure_image(elsewhere, ImagePullPolicy::Always, None)
+            .await
+            .expect("pulled with none");
+
+        assert_eq!(
+            *pulls.lock().unwrap(),
+            [
+                (IMAGE.to_string(), sent("node")),
+                (IMAGE.to_string(), sent("step")),
+                (elsewhere.to_string(), None),
+            ]
+        );
+    }
 }

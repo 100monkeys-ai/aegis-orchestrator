@@ -75,27 +75,11 @@ impl ApprovedCallRunner for ToolInvocationService {
         let tenant_scope =
             TenantScope::new(request.tenant_id.clone(), identity.identity_kind.clone())
                 .with_workload(request.workload_initiator.clone());
-        // ADR-126, Update of 2026-10-14, clause 2: the stored call acts under
-        // the choice it was made with: its profiles, resolved to the
-        // bindings every one holds as a start resolves them (AEGIS ADR-140
-        // D6; Updates, 2026-12-13), else its stored contexts. A binding no
-        // longer the person's own active one is refused at dispatch with
-        // D15's sentence; a call that stored neither takes the grant path.
-        let chain = crate::domain::execution::ProfileChain::of(
-            request.profile_id,
-            request.profile_bounds.iter().copied(),
-        );
-        let call_contexts = match (chain.primary(), &request.contexts) {
-            (Some(_), _) => Some(
-                self.chain_contexts(&request.tenant_id, Some(request.user_sub.as_str()), &chain)
-                    .await
-                    .map_err(|e| e.to_string())?,
-            ),
-            (None, Some(contexts)) => Some(
-                crate::domain::execution::ExecutionContexts::from_value(Some(contexts)),
-            ),
-            (None, None) => None,
-        };
+        let chain = stored_chain(request);
+        let call_contexts = self
+            .stored_choice(request, &chain)
+            .await
+            .map_err(|e| e.to_string())?;
         let invocation_id = ToolInvocationId::new();
         let started_at = Instant::now();
         self.publish_invocation_requested(
@@ -205,9 +189,69 @@ impl ApprovedCallRunner for ToolInvocationService {
             Err(e) => Err(e.to_string()),
         }
     }
+
+    /// Read as the run reads it (`gateway_acting`): the choice of the
+    /// execution's record where it has one, else the stored call's own.
+    async fn connections_of(
+        &self,
+        request: &ToolApprovalRequest,
+    ) -> Option<Vec<crate::domain::credential::CredentialBindingId>> {
+        let (server, _) = self.remote_tool_of(&request.tool_name)?;
+        let choice = match self.execution_record(request.execution_id).await {
+            Ok(Some(execution)) => Ok(Some(
+                self.remote_tool_former_names
+                    .execution_contexts(execution.input.contexts()),
+            )),
+            Ok(None) => self.stored_choice(request, &stored_chain(request)).await,
+            Err(e) => Err(e),
+        };
+        let contexts = choice.unwrap_or_else(|e| {
+            tracing::warn!(
+                approval_id = %request.id,
+                error = %e,
+                "The connections of a waiting call could not be read"
+            );
+            None
+        });
+        Some(match contexts.unwrap_or_default().server(server) {
+            crate::domain::execution::ServerChoice::Bindings(ids) => ids,
+            _ => Vec::new(),
+        })
+    }
+}
+
+/// The profiles a stored call was made on.
+fn stored_chain(request: &ToolApprovalRequest) -> crate::domain::execution::ProfileChain {
+    crate::domain::execution::ProfileChain::of(
+        request.profile_id,
+        request.profile_bounds.iter().copied(),
+    )
 }
 
 impl ToolInvocationService {
+    /// ADR-126, Update of 2026-10-14, clause 2: the stored call acts under
+    /// the choice it was made with: its profiles, resolved to the bindings
+    /// every one holds as a start resolves them (AEGIS ADR-140 D6; Updates,
+    /// 2026-12-13), else its stored contexts. A binding no longer the
+    /// person's own active one is refused at dispatch with D15's sentence; a
+    /// call that stored neither takes the grant path.
+    async fn stored_choice(
+        &self,
+        request: &ToolApprovalRequest,
+        chain: &crate::domain::execution::ProfileChain,
+    ) -> Result<Option<crate::domain::execution::ExecutionContexts>, SealSessionError> {
+        Ok(match (chain.primary(), &request.contexts) {
+            (Some(_), _) => Some(
+                self.chain_contexts(&request.tenant_id, Some(request.user_sub.as_str()), chain)
+                    .await?,
+            ),
+            (None, Some(contexts)) => Some(
+                crate::domain::execution::ExecutionContexts::from_value(Some(contexts)),
+            ),
+            (None, None) => None,
+        })
+    }
+
     /// `aegis.approval.status` (ADR-126 D4): the status and result of one
     /// gated call, for the call's own user only.
     pub(super) async fn invoke_aegis_approval_status_tool(

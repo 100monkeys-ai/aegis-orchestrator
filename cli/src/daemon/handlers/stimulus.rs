@@ -583,6 +583,8 @@ fn webhook_start_request(
         seal_attestation: None,
         workflow_id: workflow,
         input,
+        // Its input counts as the owner's, who registered what it starts and
+        // holds its secret, as a schedule's does (AEGIS ADR-164, zaru Q-127).
         blackboard: None,
         version: None,
         tenant_id: Some(tenant_id.clone()),
@@ -606,6 +608,8 @@ mod webhook_start_tests {
             Some("aegis-system-agent-runtime")
         );
         assert_eq!(request.tenant_id, Some(tenant));
+        // Nothing on its record keeps the run from counting as its owner's.
+        assert_eq!(request.blackboard, None);
     }
 }
 

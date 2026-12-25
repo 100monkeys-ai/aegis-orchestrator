@@ -44,6 +44,8 @@ pub(super) const RUN_PROFILE: &str = "0b5e1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e";
 /// The profile bounding `RUN_PROFILE` on `Harness::chained_execution`'s
 /// record (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 4 (d)).
 pub(super) const BOUND_PROFILE: &str = "3c9d2e1f-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
+/// The workflow run `Harness::step_execution` is an agent of.
+pub(super) const STEP_RUN: uuid::Uuid = uuid::Uuid::from_u128(0x0164_0000_0127);
 
 fn agent() -> Agent {
     let manifest: AgentManifest = serde_yaml::from_str(
@@ -373,6 +375,16 @@ pub(super) struct Harness {
     /// An execution a workload's run started (AEGIS ADR-164 W9): its
     /// subject, its kind and [`harness_workload`]'s initiator recorded.
     pub(super) workload_execution: ExecutionId,
+    /// An execution of `USER`'s that is an agent of the workflow run
+    /// [`STEP_RUN`], whose record a test gives.
+    pub(super) step_execution: ExecutionId,
+    /// An execution started under `step_execution`.
+    pub(super) step_child_execution: ExecutionId,
+    /// An execution of `USER`'s started on its own whose record does not say
+    /// who chose its input.
+    pub(super) unknown_execution: ExecutionId,
+    /// An execution started under `unknown_execution`.
+    pub(super) unknown_child_execution: ExecutionId,
     target_agent: String,
     /// The secret tools' store and held values, over `secret_store`.
     secret_writes: Arc<crate::application::secret_write_service::SecretWriteService>,
@@ -549,7 +561,7 @@ async fn harness_built(
         e
     };
     let execution_for = |user: Option<&str>| execution_with(user, json!({}));
-    let executions: Vec<Execution> = vec![
+    let mut executions: Vec<Execution> = vec![
         execution_for(Some(USER)),
         execution_for(Some("user-2")),
         execution_for(None),
@@ -579,6 +591,20 @@ async fn harness_built(
     let profiled_execution = executions[5].id;
     let chained_execution = executions[6].id;
     let workload_execution = executions[7].id;
+    let mut of_a_run = execution_for(Some(USER));
+    of_a_run.input.workflow_execution_id = Some(STEP_RUN);
+    let mut under_it = execution_for(Some(USER));
+    under_it.hierarchy =
+        crate::domain::execution::ExecutionHierarchy::child(&of_a_run.hierarchy, under_it.id)
+            .expect("a child of a root execution");
+    let (step_execution, step_child_execution) = (of_a_run.id, under_it.id);
+    let unknown = execution_with(Some(USER), json!({ "input_chooser_unknown": true }));
+    let mut under_unknown = execution_for(Some(USER));
+    under_unknown.hierarchy =
+        crate::domain::execution::ExecutionHierarchy::child(&unknown.hierarchy, under_unknown.id)
+            .expect("a child of a root execution");
+    let (unknown_execution, unknown_child_execution) = (unknown.id, under_unknown.id);
+    executions.extend([of_a_run, under_it, unknown, under_unknown]);
     let started = Arc::new(StdMutex::new(Vec::new()));
     let exec_service = Arc::new(RecordingExecutionService {
         executions: executions.into_iter().map(|e| (e.id, e)).collect(),
@@ -681,6 +707,10 @@ async fn harness_built(
         profiled_execution,
         chained_execution,
         workload_execution,
+        step_execution,
+        step_child_execution,
+        unknown_execution,
+        unknown_child_execution,
         target_agent: agent.id.to_string(),
         secret_writes,
         secret_store,

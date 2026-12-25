@@ -50,7 +50,7 @@ impl VolumeRepository for PostgresVolumeRepository {
             _ => None,
         };
 
-        sqlx::query(
+        let saved = sqlx::query(
             r#"
             INSERT INTO volumes (
                 id, name, tenant_id, storage_class, backend,
@@ -60,6 +60,7 @@ impl VolumeRepository for PostgresVolumeRepository {
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             ON CONFLICT (id) DO UPDATE SET
+                name = EXCLUDED.name,
                 storage_class = EXCLUDED.storage_class,
                 backend = EXCLUDED.backend,
                 size_limit_bytes = EXCLUDED.size_limit_bytes,
@@ -70,6 +71,7 @@ impl VolumeRepository for PostgresVolumeRepository {
                 expires_at = EXCLUDED.expires_at,
                 owner_user_id = EXCLUDED.owner_user_id,
                 host_node_id = EXCLUDED.host_node_id
+            WHERE volumes.tenant_id = EXCLUDED.tenant_id
             -- Note: name and tenant_id are NOT unique - multiple executions can use same logical name
             -- remote_path is unique and includes volume_id, ensuring true isolation
             "#
@@ -91,6 +93,15 @@ impl VolumeRepository for PostgresVolumeRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| RepositoryError::Database(format!("Failed to save volume: {e}")))?;
+        // Only the saving tenant's own row is updated (ADR-056;
+        // aegis-architecture ITEM-476).
+        if saved.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "volume {} is not tenant {}'s; nothing was saved",
+                volume.id,
+                volume.tenant_id.as_str()
+            )));
+        }
 
         Ok(())
     }
@@ -487,6 +498,52 @@ mod tests {
         repository.save(&deleting).await.unwrap();
         let found = repository.find_owned_by_people().await.unwrap();
         assert!(!ids(found).contains(&volume.id), "it is being deleted");
+        db.drop().await;
+    }
+
+    /// A volume saved again under a new name is read back under it, by its id
+    /// and in its owner's list, and is still one volume.
+    #[tokio::test]
+    async fn a_second_save_stores_the_name() {
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let repository = PostgresVolumeRepository::new(db.pool.clone());
+        let mut volume = Volume {
+            id: VolumeId::new(),
+            name: "first".to_string(),
+            tenant_id: TenantId::default(),
+            storage_class: StorageClass::persistent(),
+            backend: VolumeBackend::HostPath {
+                path: "/aegis/volumes/local/first".into(),
+            },
+            size_limit_bytes: 1024 * 1024,
+            status: VolumeStatus::Available,
+            ownership: VolumeOwnership::Persistent {
+                owner: "user-477".to_string(),
+            },
+            created_at: Utc::now(),
+            attached_at: None,
+            detached_at: None,
+            expires_at: None,
+            host_node_id: None,
+        };
+        repository.save(&volume).await.expect("saved");
+
+        volume.name = "second".to_string();
+        repository.save(&volume).await.expect("saved again");
+
+        let loaded = repository.find_by_id(volume.id).await.unwrap().unwrap();
+        assert_eq!(loaded.name, "second");
+        assert_eq!(loaded.backend, volume.backend, "its files stay in place");
+        let names: Vec<String> = repository
+            .find_by_owner(&volume.tenant_id, "user-477")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(names, ["second"]);
         db.drop().await;
     }
 

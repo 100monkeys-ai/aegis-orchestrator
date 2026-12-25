@@ -17,6 +17,7 @@
 //! host's applied version is recorded only when its apply succeeded, so the
 //! recorded versions are what actually landed.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -165,10 +166,15 @@ pub trait HostApplyStore: Send + Sync {
     /// Record the edge daemon on `node`'s own host.
     async fn record_member_host(&self, node: NodeId, host_edge: NodeId) -> anyhow::Result<()>;
     /// Open `row`: insert it if its (apply, host) has none; a failed row is
-    /// reopened as pending for `row.executor` (a retry of the apply); a
-    /// pending, running or applied row is left as it is. The row as it now
-    /// stands.
-    async fn open(&self, row: &HostApply) -> anyhow::Result<HostApply>;
+    /// reopened as pending for `row.executor` (a retry of the apply), and so
+    /// is an applied row opened before `enrolled_at`, when the edge that
+    /// reaches the host was enrolled; any other row is left as it is. A row
+    /// opened again counts from now. The row as it now stands.
+    async fn open(
+        &self,
+        row: &HostApply,
+        enrolled_at: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<HostApply>;
     /// Take the pending row (apply, host) addressed to `executor`, for the
     /// lease: false when it is not pending for it.
     async fn claim(
@@ -194,23 +200,14 @@ pub trait HostApplyStore: Send + Sync {
         error: Option<String>,
     ) -> anyhow::Result<()>;
     async fn get(&self, apply_id: Uuid, host: &str) -> anyhow::Result<Option<HostApply>>;
-    /// The hosts an apply of exactly `version` of `name` was opened for. An
-    /// apply opens a host's row only after its approval.
-    async fn approved_hosts(
+    /// The hosts an apply of exactly `version` of `name` was opened for, and
+    /// when. An apply opens a host's row only after its approval.
+    async fn approvals(
         &self,
         tenant: &TenantId,
         name: &str,
         version: i32,
-    ) -> anyhow::Result<Vec<String>>;
-    /// The hosts an apply of exactly `version` of `name` was opened for since
-    /// each was enrolled: an edge enrolled again may be another machine, and
-    /// what was approved before is not approved for it.
-    async fn approved_as_enrolled(
-        &self,
-        tenant: &TenantId,
-        name: &str,
-        version: i32,
-    ) -> anyhow::Result<Vec<String>>;
+    ) -> anyhow::Result<Vec<(String, DateTime<Utc>)>>;
     /// The version of `name` each host last applied.
     async fn applied_versions(
         &self,
@@ -230,6 +227,8 @@ struct InMemory {
     members: Vec<MemberHost>,
     rows: Vec<(HostApply, Option<DateTime<Utc>>)>,
     applied: Vec<(TenantId, String, String, i32)>,
+    /// When each row was last opened.
+    opened: HashMap<(Uuid, String), DateTime<Utc>>,
 }
 
 impl InMemoryHostApplyStore {
@@ -255,23 +254,35 @@ impl HostApplyStore for InMemoryHostApplyStore {
         Ok(())
     }
 
-    async fn open(&self, row: &HostApply) -> anyhow::Result<HostApply> {
-        let mut s = self.inner.lock();
+    async fn open(
+        &self,
+        row: &HostApply,
+        enrolled_at: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<HostApply> {
+        let mut inner = self.inner.lock();
+        let s = &mut *inner;
+        let key = (row.apply_id, row.host.clone());
         if let Some((have, claim)) = s
             .rows
             .iter_mut()
             .find(|(r, _)| r.apply_id == row.apply_id && r.host == row.host)
         {
-            if have.status == HostApplyStatus::Failed {
+            let opened = s.opened.get(&key).copied();
+            let enrolled_since = opened.zip(enrolled_at).is_some_and(|(o, e)| o < e);
+            if have.status == HostApplyStatus::Failed
+                || (have.status == HostApplyStatus::Applied && enrolled_since)
+            {
                 have.status = HostApplyStatus::Pending;
                 have.executor = row.executor;
                 have.report = None;
                 have.error = None;
                 *claim = None;
+                s.opened.insert(key, Utc::now());
             }
             return Ok(have.clone());
         }
         s.rows.push((row.clone(), None));
+        s.opened.insert(key, Utc::now());
         Ok(row.clone())
     }
 
@@ -366,20 +377,6 @@ impl HostApplyStore for InMemoryHostApplyStore {
             .map(|(r, _)| r.clone()))
     }
 
-    async fn approved_hosts(
-        &self,
-        tenant: &TenantId,
-        name: &str,
-        version: i32,
-    ) -> anyhow::Result<Vec<String>> {
-        let s = self.inner.lock();
-        let rows = s.rows.iter().map(|(r, _)| r);
-        Ok(rows
-            .filter(|r| &r.tenant_id == tenant && r.state_name == name && r.version == version)
-            .map(|r| r.host.clone())
-            .collect())
-    }
-
     async fn applied_versions(
         &self,
         tenant: &TenantId,
@@ -397,18 +394,20 @@ impl HostApplyStore for InMemoryHostApplyStore {
         Ok(v)
     }
 
-    /// This store knows no enrolment, so every row counts.
-    async fn approved_as_enrolled(
+    async fn approvals(
         &self,
         tenant: &TenantId,
         name: &str,
         version: i32,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<Vec<(String, DateTime<Utc>)>> {
         let s = self.inner.lock();
         let rows = s.rows.iter().map(|(r, _)| r);
         Ok(rows
             .filter(|r| &r.tenant_id == tenant && r.state_name == name && r.version == version)
-            .map(|r| r.host.clone())
+            .filter_map(|r| {
+                let opened = s.opened.get(&(r.apply_id, r.host.clone()))?;
+                Some((r.host.clone(), *opened))
+            })
             .collect())
     }
 }
@@ -476,7 +475,7 @@ mod tests {
         let t = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
         let id = Uuid::new_v4();
         let row = HostApply::new(id, "h".into(), t, "motd".into(), 1, n(5), "user-1".into());
-        store.open(&row).await.unwrap();
+        store.open(&row, None).await.unwrap();
         let past = Utc::now() - chrono::Duration::seconds(1);
         assert!(store.claim(id, "h", n(5), past).await.unwrap());
         // A second claim of the same host of the same apply is refused.

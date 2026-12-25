@@ -264,6 +264,8 @@ impl ToolInvocationService {
         // AEGIS ADR-126, Update of 2026-10-07 (2), clauses 3 and 3a: the
         // conversation the run was started from, only as the facade wrote it.
         super::context_args::carry_conversation(args, &mut payload);
+        // AEGIS ADR-164 (zaru Q-127): and whether who chose it is known.
+        super::context_args::carry_input_unknown(args, &mut payload);
         // Over any `tenant_id` the caller put inside `input` (ITEM-116).
         super::bind_input_tenant(&mut payload, &tenant_id);
 

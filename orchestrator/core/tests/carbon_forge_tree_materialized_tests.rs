@@ -23,7 +23,7 @@
 //! | C4: the revision, verified, before ANALYZE | `a_run_reaches_analyze_with_its_tree_materialized_from_the_recorded_revision` |
 //! | C4: a blob that does not hash to its entry | `a_blob_that_does_not_hash_to_its_entry_refuses_the_start` |
 //! | ADR-147 Update `execution-token-2026-10-17` X2, X3: minted with the binding before the tree, carrying its calls | `execution_token_is_minted_with_the_binding_before_the_tree_and_carries_its_calls` |
-//! | X2: a refused mint refuses the run before it is persisted | `execution_token_refused_mint_refuses_the_run_before_it_is_persisted` |
+//! | X2: a refused mint refuses the run, which is left not active and never started | `execution_token_refused_mint_leaves_no_run_active_and_starts_nothing` |
 //! | X4: the terminal event revokes the child and deletes its secret | `execution_token_terminal_event_revokes_the_child_and_deletes_its_secret` |
 //! | X3: the child's secret is in no record or event | `execution_token_secret_is_in_no_serialized_execution_record_or_event` |
 //! | Carbon Forge ADR-0222: the mint sends no `workflow` argument | `execution_token_mint_sends_no_workflow_argument` |
@@ -836,7 +836,7 @@ async fn execution_token_mint_sends_no_workflow_argument() {
 }
 
 #[tokio::test]
-async fn execution_token_refused_mint_refuses_the_run_before_it_is_persisted() {
+async fn execution_token_refused_mint_leaves_no_run_active_and_starts_nothing() {
     const REFUSAL: &str =
         "This token may not mint execution tokens: its owner has not allowed it in the token form.";
     let started = start_answering(README_BEFORE, |answers| {
@@ -860,7 +860,7 @@ async fn execution_token_refused_mint_refuses_the_run_before_it_is_persisted() {
             .await
             .unwrap()
             .is_empty(),
-        "X2: a run whose mint was refused was persisted"
+        "X2: a run whose mint was refused is still active"
     );
     assert!(
         started.temporal.is_empty(),

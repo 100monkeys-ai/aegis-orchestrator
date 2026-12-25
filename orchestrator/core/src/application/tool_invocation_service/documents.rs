@@ -139,6 +139,8 @@ impl ToolInvocationService {
         if let Some(title) = &title {
             input["title"] = Value::String(title.clone());
         }
+        // AEGIS ADR-164 (zaru Q-127): and whether who chose it is known.
+        super::context_args::carry_input_unknown(args, &mut input);
 
         let agent_id = match self
             .agent_lifecycle

@@ -1222,6 +1222,22 @@ impl ToolInvocationService {
         Ok((listed, next))
     }
 
+    /// The copies of trees under way, by run.
+    fn tree_copies(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<uuid::Uuid, (u64, u64)>> {
+        self.tree_copies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// One more file of `run`'s tree is copied.
+    fn count_copied(&self, run: uuid::Uuid) {
+        if let Some((copied, _)) = self.tree_copies().get_mut(&run) {
+            *copied += 1;
+        }
+    }
+
     /// Copy those of `files` whose signed link serves into the run's tree
     /// volume at `root`, and answer their paths (AEGIS ADR-147 Update
     /// `tree-by-signed-links-2026-12-23`, S2 to S5). The tree is listed
@@ -1311,6 +1327,7 @@ impl ToolInvocationService {
                         )
                         .await
                         .map_err(RunTreeError::Failed)?;
+                        self.count_copied(run);
                         paths.push(file.path.clone());
                     }
                     Ok(Ok(paths))
@@ -1600,6 +1617,7 @@ impl ToolInvocationService {
                     workspace: entry_workspace(&manifest, &tree.workspace, entry)?.to_string(),
                 });
             }
+            self.tree_copies().insert(run, (0, files.len() as u64));
             let from_links = if manifest.iter().any(|entry| self.has_usable_link(entry)) {
                 self.copy_from_links(run, tenant_id, acting, storage, &root, &tree, &files, &turn)
                     .await?
@@ -1638,6 +1656,7 @@ impl ToolInvocationService {
             })
         }
         .await;
+        self.tree_copies().remove(&run);
         tracing::info!(
             workflow_execution_id = %run,
             entries = manifest.len(),
@@ -1684,6 +1703,7 @@ impl ToolInvocationService {
         )
         .await
         .map_err(RunTreeError::Failed)?;
+        self.count_copied(run);
         Ok(file.into_blob())
     }
 
@@ -3504,6 +3524,10 @@ impl RunTrees for ToolInvocationService {
             CallCredential::ExecutionToken,
         )
         .await
+    }
+
+    fn copied_files(&self, run: uuid::Uuid) -> Option<(u64, u64)> {
+        self.tree_copies().get(&run).copied()
     }
 
     async fn mount_for_execution(

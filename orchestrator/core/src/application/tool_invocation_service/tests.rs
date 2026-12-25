@@ -3108,6 +3108,11 @@ async fn workflow_execution_tools_list_and_get() {
         execution.id.to_string()
     );
     assert_eq!(get_payload["execution"]["blackboard"]["priority"], "high");
+    // A run whose starter was not recorded says that (aa ITEM-299).
+    for run in [&list_payload["executions"][0], &get_payload["execution"]] {
+        assert_eq!(run["started_by"]["kind"], "unrecorded");
+        assert!(run["started_by"]["seat"].is_null());
+    }
 
     let mut status_args = serde_json::json!({
         "execution_id": execution.id.to_string(),

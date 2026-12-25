@@ -18,12 +18,14 @@
 //! - **Purpose:** Implements internal responsibilities for start workflow execution
 
 use crate::application::ports::WorkflowEnginePort;
+use crate::application::run_start::Starting;
 use crate::domain::execution::ExecutionId;
 use crate::domain::iam::UserIdentity;
 use crate::domain::rate_limit::{
     RateLimitEnforcer, RateLimitExceeded, RateLimitPolicy, RateLimitResourceType, RateLimitScope,
 };
 use crate::domain::repository::{ArchivedTarget, WorkflowExecutionRepository, WorkflowRepository};
+use crate::domain::run_start::{RunStarts, StartPhase};
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{
     Workflow, WorkflowExecution, WorkflowId, WorkflowScope, WorkflowStatus,
@@ -192,10 +194,30 @@ pub struct StandardStartWorkflowExecutionUseCase {
     /// `set_run_contexts()`; unset, such a run off the system tenant is
     /// refused.
     run_contexts: std::sync::OnceLock<Arc<dyn crate::application::run_context::TenantRunContexts>>,
+    /// Where a run is on record while it starts (zaru ITEM-2054). Set once
+    /// at the composition root via `set_run_starts()`; unset, a run is on
+    /// record once its repositories and trees are prepared.
+    run_starts: std::sync::OnceLock<Arc<dyn RunStarts>>,
     /// The room the servers have for steps (AEGIS ADR-152, Update
     /// `steps-by-size-2026-12-23`, P4). Set once at the composition root via
     /// `set_step_rooms()`; unset, no run is refused for its steps' size.
     step_rooms: std::sync::OnceLock<Arc<crate::application::step_room::StepRooms>>,
+}
+
+/// A run whose request passed every check that needs nothing prepared.
+struct Accepted<'a> {
+    workflow: Workflow,
+    execution_id: ExecutionId,
+    /// The run's input as it is kept, with its profiles resolved.
+    input: serde_json::Value,
+    /// Its input as the workflow engine is given it.
+    engine_input: serde_json::Value,
+    blackboard: Option<HashMap<String, serde_json::Value>>,
+    connections_dropped: Vec<crate::domain::execution::DroppedConnection>,
+    /// The context the run is recorded under, or why it has none.
+    context: Result<String, String>,
+    /// Its record while it starts, where this node keeps one.
+    starting: Option<&'a mut Starting>,
 }
 
 impl StandardStartWorkflowExecutionUseCase {
@@ -276,8 +298,48 @@ impl StandardStartWorkflowExecutionUseCase {
             run_trees: std::sync::OnceLock::new(),
             execution_tokens: std::sync::OnceLock::new(),
             run_contexts: std::sync::OnceLock::new(),
+            run_starts: std::sync::OnceLock::new(),
             step_rooms: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Keep each run on record from its acceptance on, with what its start
+    /// is doing in `starts` (zaru ITEM-2054). Wired once at startup.
+    pub fn set_run_starts(&self, starts: Arc<dyn RunStarts>) {
+        // OnceLock silently ignores a second set; the store is wired once at startup.
+        let _ = self.run_starts.set(starts);
+    }
+
+    /// The record of the run `id` of `workflow` with `input`, under the
+    /// security context `context`.
+    fn run_record(
+        workflow: &Workflow,
+        id: ExecutionId,
+        input: serde_json::Value,
+        context: String,
+        identity: Option<&UserIdentity>,
+        request: &StartWorkflowExecutionRequest,
+    ) -> WorkflowExecution {
+        let mut run = WorkflowExecution::new(workflow, id, input, context);
+        // The person who started it, never a service account: the agents its
+        // states run act for this person (AEGIS ADR-132's Update, G2).
+        run.initiating_user_sub = crate::application::execution::person_sub(identity);
+        // With the person, what kind of person (AEGIS security-audits/015,
+        // so a state's manifest naming the tenant users' context is judged
+        // by its starter), from the authenticated caller only, and the
+        // workload that started the run, from its attested session only,
+        // never from the input (AEGIS ADR-164 W9).
+        run.initiating_identity_kind = crate::application::execution::person_kind(identity);
+        run.workload_initiator = request.workload_initiator.clone().filter(|_| {
+            matches!(
+                run.initiating_identity_kind,
+                Some(crate::domain::iam::IdentityKind::Workload { .. })
+            )
+        });
+        // The SEAL envelope that started the run, from the verified call
+        // only, never from the input (AEGIS ADR-167 D1; ADR-164 W6).
+        run.seal_attestation = request.seal_attestation.clone();
+        run
     }
 
     /// Materialize a workflow run's trees through `trees` (AEGIS ADR-147
@@ -995,7 +1057,7 @@ impl StandardStartWorkflowExecutionUseCase {
         tenant_id: &TenantId,
         request: StartWorkflowExecutionRequest,
         identity: Option<&UserIdentity>,
-        mut normalized_blackboard: Option<HashMap<String, serde_json::Value>>,
+        normalized_blackboard: Option<HashMap<String, serde_json::Value>>,
         charge: &mut StartCharge,
     ) -> Result<StartedWorkflowExecution> {
         // Step 1: Load workflow from repository
@@ -1028,7 +1090,7 @@ impl StandardStartWorkflowExecutionUseCase {
         // AEGIS ADR-141 F2: a workflow that works on a fixed number of
         // repositories refuses a run naming another number, before anything
         // is held. A `repositories` of another shape is refused by its own
-        // sentence when the run's repositories are prepared.
+        // sentence before the run is on record.
         Self::refuse_repository_count(&workflow, &request.input)?;
 
         // AEGIS ADR-152, Update `steps-by-size-2026-12-23`, P4: a step that
@@ -1106,6 +1168,90 @@ impl StandardStartWorkflowExecutionUseCase {
                 &mut persisted_input,
             )
             .await?;
+        // The context the run is recorded under (AEGIS ADR-169 D2): its
+        // starting person's, else its tenant's own tier context. The
+        // request's `security_context_name` is its child agents' SEAL
+        // context and never this.
+        let context = crate::application::run_context::run_context(
+            tenant_id,
+            identity,
+            self.run_contexts.get().map(|contexts| contexts.as_ref()),
+        )
+        .await;
+        // As an agent's start does: a `repositories` of another shape starts
+        // nothing (AEGIS ADR-136 G3).
+        if let Some(value) = persisted_input.get(crate::domain::git_repo::REPOSITORIES_INPUT_KEY) {
+            crate::domain::git_repo::parse_requested_repositories(value).map_err(|sentence| {
+                crate::domain::execution::ExecutionError::Refused(sentence.to_string())
+            })?;
+        }
+        // From here on the run is accepted: what follows may take minutes,
+        // and it is on record while it does (zaru ITEM-2054).
+        let mut starting = match (self.run_starts.get(), &context) {
+            (Some(starts), Ok(context)) => Some(
+                Starting::begin(
+                    starts.clone(),
+                    self.execution_repository.clone(),
+                    self.run_trees.get().cloned(),
+                    tenant_id.clone(),
+                    Self::run_record(
+                        &workflow,
+                        execution_id,
+                        persisted_input.clone(),
+                        context.clone(),
+                        identity,
+                        &request,
+                    ),
+                )
+                .await
+                .context("Failed to persist workflow execution to repository")?,
+            ),
+            _ => None,
+        };
+        let accepted = Accepted {
+            workflow,
+            execution_id,
+            input: persisted_input,
+            engine_input: input_without_contexts,
+            blackboard: normalized_blackboard,
+            connections_dropped,
+            context,
+            starting: starting.as_mut(),
+        };
+        let started = self
+            .start_accepted(tenant_id, request, identity, charge, accepted)
+            .await;
+        if let (Err(error), Some(starting)) = (&started, &mut starting) {
+            starting.failed(&error.to_string()).await;
+        }
+        started
+    }
+
+    /// Prepare what the run `accepted` needs and hand it to the workflow
+    /// engine.
+    async fn start_accepted(
+        &self,
+        tenant_id: &TenantId,
+        request: StartWorkflowExecutionRequest,
+        identity: Option<&UserIdentity>,
+        charge: &mut StartCharge,
+        accepted: Accepted<'_>,
+    ) -> Result<StartedWorkflowExecution> {
+        let Accepted {
+            workflow,
+            execution_id,
+            input: mut persisted_input,
+            engine_input: input_without_contexts,
+            blackboard: mut normalized_blackboard,
+            connections_dropped,
+            context,
+            mut starting,
+        } = accepted;
+        let enter = |starting: &Option<&mut Starting>, phase| {
+            if let Some(starting) = starting {
+                starting.enter(phase);
+            }
+        };
         let hold = self
             .prepare_repositories(
                 tenant_id,
@@ -1120,6 +1266,7 @@ impl StandardStartWorkflowExecutionUseCase {
         // before its trees are prepared.
         // AEGIS ADR-149 C2: a tree named on a lane is pinned to the lane's
         // composition first, so the token is minted for the lane it reads.
+        enter(&starting, StartPhase::GettingAccess);
         let requested_trees = self
             .requested_trees(tenant_id, identity, execution_id, &persisted_input)
             .await?;
@@ -1136,6 +1283,9 @@ impl StandardStartWorkflowExecutionUseCase {
             )
             .await?;
         let token_ms = began.elapsed().as_millis() as u64;
+        if !requested_trees.is_empty() {
+            enter(&starting, StartPhase::CopyingFiles);
+        }
         self.prepare_trees(
             &workflow,
             tenant_id,
@@ -1146,6 +1296,7 @@ impl StandardStartWorkflowExecutionUseCase {
         )
         .await?;
         let trees_ms = began.elapsed().as_millis() as u64 - token_ms;
+        enter(&starting, StartPhase::Starting);
         // ADR-167 D12.2: the run's tree, as its templates read it, so a
         // `tool_call` on the tree server names the lane the run checked and
         // the composition its start pinned (`{{tree.lane}}`).
@@ -1162,52 +1313,36 @@ impl StandardStartWorkflowExecutionUseCase {
                     tree.on_blackboard(execution_id.0),
                 );
         }
-        // The context the run is recorded under (AEGIS ADR-169 D2): its
-        // starting person's, else its tenant's own tier context. The
-        // request's `security_context_name` is its child agents' SEAL
-        // context and never this.
-        let security_context_name = crate::application::run_context::run_context(
-            tenant_id,
-            identity,
-            self.run_contexts.get().map(|contexts| contexts.as_ref()),
-        )
-        .await
-        .map_err(|why| {
+        let security_context_name = context.map_err(|why| {
             anyhow::Error::new(crate::domain::execution::ExecutionError::Refused(format!(
                 "the run's security context cannot be determined: {why}"
             )))
         })?;
-        let mut workflow_execution = WorkflowExecution::new(
+        let mut workflow_execution = Self::run_record(
             &workflow,
             execution_id,
             persisted_input,
             security_context_name,
+            identity,
+            &request,
         );
-        // The person who started it, never a service account: the agents its
-        // states run act for this person (AEGIS ADR-132's Update, G2).
-        workflow_execution.initiating_user_sub =
-            crate::application::execution::person_sub(identity);
-        // With the person, what kind of person (AEGIS security-audits/015,
-        // so a state's manifest naming the tenant users' context is judged
-        // by its starter), from the authenticated caller only, and the
-        // workload that started the run, from its attested session only,
-        // never from the input (AEGIS ADR-164 W9).
-        workflow_execution.initiating_identity_kind =
-            crate::application::execution::person_kind(identity);
-        workflow_execution.workload_initiator = request.workload_initiator.clone().filter(|_| {
-            matches!(
-                workflow_execution.initiating_identity_kind,
-                Some(crate::domain::iam::IdentityKind::Workload { .. })
-            )
-        });
-        // The SEAL envelope that started the run, from the verified call
-        // only, never from the input (AEGIS ADR-167 D1; ADR-164 W6).
-        workflow_execution.seal_attestation = request.seal_attestation.clone();
+        if let Some(starting) = &starting {
+            workflow_execution.started_at = starting.accepted_at();
+        }
 
         // Step 3: Merge initial blackboard if provided
         if let Some(blackboard_map) = normalized_blackboard.clone() {
             for (key, value) in blackboard_map {
                 workflow_execution.blackboard.set(key, value);
+            }
+        }
+
+        if let Some(starting) = &starting {
+            if starting.cancelled().await {
+                return Err(crate::domain::execution::ExecutionError::Refused(
+                    "This run was cancelled while it was starting.".to_string(),
+                )
+                .into());
             }
         }
 
@@ -1242,7 +1377,7 @@ impl StandardStartWorkflowExecutionUseCase {
         );
         let temporal_workflow_id = execution_id.0.to_string();
 
-        let temporal_run_id = engine
+        let engine_started = engine
             .start_workflow(crate::application::ports::StartWorkflowParams {
                 workflow_id: &workflow_id,
                 execution_id,
@@ -1266,8 +1401,14 @@ impl StandardStartWorkflowExecutionUseCase {
                     .get(crate::domain::git_repo::REPOSITORIES_INPUT_KEY)
                     .cloned(),
             })
-            .await
-            .context("Failed to start workflow execution in Temporal")?;
+            .await;
+        // The engine may have the run even when its answer was lost, so from
+        // here on the run's record is not this start's to fail.
+        if let Some(starting) = &mut starting {
+            starting.begun().await;
+        }
+        let temporal_run_id =
+            engine_started.context("Failed to start workflow execution in Temporal")?;
         charge.keep();
         tracing::info!(
             tenant_id = %tenant_id.as_str(),

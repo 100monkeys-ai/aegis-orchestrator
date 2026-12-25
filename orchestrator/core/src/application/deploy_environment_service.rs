@@ -11,10 +11,10 @@
 //! one on the worker's word.
 //!
 //! The environment a state names is read from the run's own workflow
-//! version, never from the worker. A proposed run, and a run whose
-//! workload's token does not say it may have a deploy environment, are
-//! refused first, before the environment is read (Carbon Forge ADR-0217
-//! D2.4, ADR-0229 D1.3).
+//! version, never from the worker. A proposed run, a run no workload
+//! started, and a run whose workload's token does not say it may have a
+//! deploy environment, are refused first, before the environment is read
+//! (Carbon Forge ADR-0217 D2.4 and D3.9, ADR-0229 D1.3; aa ITEM-299).
 //!
 //! The review card is the approval gate's (AEGIS ADR-126), raised as
 //! [`ENVIRONMENT_ENTER_TOOL`]: the workspace's approvers see it, one of the
@@ -30,7 +30,8 @@ use uuid::Uuid;
 use crate::application::tool_approval_service::{GateOutcome, GatedCall, ToolApprovalService};
 use crate::domain::deploy_environment::{
     scope_refusal, EntryStatus, EnvironmentEntry, EnvironmentRecord, EnvironmentRepository,
-    RunOrigin, PROPOSED_RUN_HAS_NO_ENVIRONMENT, RUN_HAS_NO_DEPLOY_ENVIRONMENT,
+    RunOrigin, DIRECT_RUN_HAS_NO_ENVIRONMENT, PROPOSED_RUN_HAS_NO_ENVIRONMENT,
+    RUN_HAS_NO_DEPLOY_ENVIRONMENT,
 };
 use crate::domain::execution::ExecutionId;
 use crate::domain::repository::{WorkflowExecutionRepository, WorkflowRepository};
@@ -42,11 +43,12 @@ use crate::domain::workflow::{StateName, Workflow, WorkflowExecution};
 use crate::domain::workload_identity::RegistryStatus;
 
 /// What the review card shows, in this order.
-const CARD_SUMMARY: [&str; 10] = [
+const CARD_SUMMARY: [&str; 11] = [
     "environment",
     "workflow",
     "version",
     "state",
+    "starter",
     "deploys_from",
     "revision_id",
     "run",
@@ -122,11 +124,10 @@ fn run_refusal(execution: &WorkflowExecution) -> Option<&'static str> {
     if crate::domain::proposed_run::is_proposed(&execution.input) {
         return Some(PROPOSED_RUN_HAS_NO_ENVIRONMENT);
     }
-    execution
-        .workload_initiator
-        .as_ref()
-        .is_some_and(|workload| !workload.deploy_environment())
-        .then_some(RUN_HAS_NO_DEPLOY_ENVIRONMENT)
+    let Some(workload) = &execution.workload_initiator else {
+        return Some(DIRECT_RUN_HAS_NO_ENVIRONMENT);
+    };
+    (!workload.deploy_environment()).then_some(RUN_HAS_NO_DEPLOY_ENVIRONMENT)
 }
 
 impl EnvironmentGate {
@@ -215,14 +216,13 @@ impl EnvironmentGate {
                 environment.spec.deploys_from.join(", ")
             ));
         }
-        // aa ITEM-299 (Carbon Forge ADR-0217 D3.9), until a person's dispatch
-        // is checked against Carbon Forge's record: a run a person started
-        // names its origin in its own input, which nothing has verified, so
-        // it passes `deploys_from` only through the environment's reviewers.
-        if !origin_verified(&execution) && environment.spec.reviewers.is_empty() {
+        let unnamed = execution
+            .workload_initiator
+            .as_ref()
+            .is_some_and(|workload| workload.hides_its_person());
+        if environment.spec.prevent_self_review && unnamed {
             return Err(format!(
-                "The environment {name:?} is deployed to from {}, and this run's origin, {origin}, is claimed by its input and not verified; a run a person starts enters it only through its reviewers, and it has none, so state {state:?} was not run.",
-                environment.spec.deploys_from.join(", ")
+                "The environment {name:?} does not let the person who started a run review it, and this run was started by hand and does not name that person, so state {state:?} was not run."
             ));
         }
         let now = Utc::now();
@@ -330,16 +330,15 @@ impl EnvironmentGate {
         let pipeline = execution
             .input
             .get(crate::domain::execution_token::CARBON_PIPELINE_INPUT_KEY);
+        let started_by = execution.started_by();
         let arguments = json!({
             "environment": environment.spec.name,
             "workflow": workflow.metadata.name,
             "version": workflow.metadata.version.clone().unwrap_or_default(),
             "state": entry.state_name,
-            "deploys_from": if origin_verified(execution) {
-                origin.to_string()
-            } else {
-                format!("{origin} (claimed by input, unverified)")
-            },
+            "starter": started_by.to_string(),
+            "started_by": started_by,
+            "deploys_from": origin.to_string(),
             "revision_id": pipeline.and_then(|p| p.get("revision_id")).cloned().unwrap_or(Value::Null),
             "run": entry.execution_id.to_string(),
             "ready_at": entry.ready_at.to_rfc3339(),
@@ -391,15 +390,6 @@ impl EnvironmentGate {
             approval_id: approval_id.to_string(),
         })
     }
-}
-
-/// Whether `execution`'s `carbon_pipeline` was dispatched by a verified
-/// caller: a run a workload started, whose dispatch Carbon Forge checks
-/// against its own record at the grant (AEGIS ADR-147 Update
-/// `issuer-mint-2026-12-22`). A person-started run's is its input's own
-/// claim (aa ITEM-299).
-fn origin_verified(execution: &WorkflowExecution) -> bool {
-    execution.workload_initiator.is_some()
 }
 
 fn entered(entry: EnvironmentEntry) -> EnvironmentStep {

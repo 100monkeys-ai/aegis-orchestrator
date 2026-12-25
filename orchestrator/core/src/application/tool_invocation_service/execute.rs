@@ -185,7 +185,7 @@ impl ToolInvocationService {
                     seal_attestation: _scope.seal_attestation.clone(),
                     workflow_id: "builtin-intent-to-execution".to_string(),
                     input,
-                    blackboard: None,
+                    blackboard: super::context_args::blackboard_of_unknown_input(args),
                     version: None,
                     tenant_id: Some(tenant_id.clone()),
                     security_context_name: Some("aegis-system-agent-runtime".to_string()),

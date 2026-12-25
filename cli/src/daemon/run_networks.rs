@@ -120,10 +120,30 @@ impl NetworkEventSink for LoggedNetworkEvents {
     }
 }
 
-/// The user a sidecar runs as: root in a rootless engine's namespace, which
-/// is the orchestrator's own user on the host; elsewhere the orchestrator's
-/// own uid and gid. Either way it can open the run directory's sockets,
-/// which only the orchestrator's user may.
+/// The user a sidecar runs as, so it can open the run directory's sockets,
+/// which only the orchestrator's user may (0700, 0600) and which a sidecar
+/// with every capability dropped cannot override:
+/// - a containerised orchestrator (`containerised`): its own uid and gid,
+///   which are already the engine's (zaru ITEM-1792: the core pod runs the
+///   runtime as 10000);
+/// - a host-process orchestrator under a rootless engine: root in that
+///   engine's namespace, which is the orchestrator's own user on the host;
+/// - elsewhere: the orchestrator's own uid and gid.
+pub fn sidecar_user_for(containerised: bool, rootless: bool, uid: u32, gid: u32) -> String {
+    if rootless && !containerised {
+        "0:0".to_string()
+    } else {
+        format!("{uid}:{gid}")
+    }
+}
+
+/// Whether this process runs in a container: Podman writes
+/// `/run/.containerenv` into every container, Docker `/.dockerenv`.
+fn containerised() -> bool {
+    std::path::Path::new("/run/.containerenv").exists()
+        || std::path::Path::new("/.dockerenv").exists()
+}
+
 async fn sidecar_user(docker: &Docker) -> String {
     let rootless = docker
         .info()
@@ -131,13 +151,9 @@ async fn sidecar_user(docker: &Docker) -> String {
         .ok()
         .and_then(|info| info.security_options)
         .is_some_and(|options| options.iter().any(|o| o.contains("rootless")));
-    if rootless {
-        "0:0".to_string()
-    } else {
-        // SAFETY: getuid and getgid cannot fail and touch no memory.
-        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        format!("{uid}:{gid}")
-    }
+    // SAFETY: getuid and getgid cannot fail and touch no memory.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    sidecar_user_for(containerised(), rootless, uid, gid)
 }
 
 /// Log each grant row naming a context the node does not configure: it
@@ -339,4 +355,27 @@ pub async fn wire(
     });
     info!("Run network layer initialized");
     Ok(image_builds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sidecar_user_for;
+
+    /// zaru ITEM-1792: a containerised orchestrator (the core pod's runtime
+    /// runs as uid 10000) makes the run directory 0700 and its sockets 0600
+    /// as its own uid, so its sidecar, which drops every capability, runs as
+    /// that same uid and gid, not as root of a rootless engine's namespace.
+    #[test]
+    fn a_containerised_orchestrator_s_sidecar_runs_as_its_own_user() {
+        assert_eq!(sidecar_user_for(true, true, 10000, 10000), "10000:10000");
+        assert_eq!(sidecar_user_for(true, false, 10000, 10000), "10000:10000");
+    }
+
+    /// A host-process orchestrator under a rootless engine is root in that
+    /// engine's namespace; elsewhere it is its own uid and gid.
+    #[test]
+    fn a_host_process_orchestrator_s_sidecar_runs_as_it_does_in_the_engine() {
+        assert_eq!(sidecar_user_for(false, true, 1001, 1001), "0:0");
+        assert_eq!(sidecar_user_for(false, false, 1001, 1002), "1001:1002");
+    }
 }

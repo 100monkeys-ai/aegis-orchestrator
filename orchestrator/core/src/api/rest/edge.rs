@@ -2083,6 +2083,8 @@ fn host_state_error(e: crate::application::host_state_service::HostStateError) -
         // ADR-157 Update host-state-from-the-cut-2026-12-22, H4: another
         // version became active between the step's registration and its apply.
         E::Moved(_) => ApiError::conflict(e.to_string()),
+        // No host of the target was on the approval card.
+        E::NotApproved(_) => ApiError::conflict(e.to_string()),
     }
 }
 
@@ -2352,9 +2354,14 @@ async fn update_host_state(
     .await
 }
 
-#[derive(Debug, Deserialize)]
+/// The secret's fields, either readable or each encrypted to the workspace's
+/// key (`GET /v1/vault/secrets/key`) and bound to this path and its field.
+#[derive(Deserialize)]
 struct HostStateSecretBody {
+    #[serde(default)]
     fields: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    sealed_fields: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// ADR-157 D2: store a secret a host state names as `path#field`. The
@@ -2411,16 +2418,64 @@ async fn write_host_state_secret(
         require_team_owner_or_admin(s, tenant, sub).await?;
     }
     let service = host_states(s).map_err(|e| ("store_unavailable", e))?;
-    service
-        .put_secret(tenant, path, body.fields)
-        .await
-        .map_err(|e| {
-            let outcome = match &e {
-                crate::application::host_state_service::HostStateError::Invalid(_) => "bad_request",
-                _ => "store_unavailable",
-            };
-            (outcome, host_state_error(e))
-        })
+    let fields = opened_fields(s, tenant, path, body).await?;
+    service.put_secret(tenant, path, fields).await.map_err(|e| {
+        let outcome = match &e {
+            crate::application::host_state_service::HostStateError::Invalid(_) => "bad_request",
+            _ => "store_unavailable",
+        };
+        (outcome, host_state_error(e))
+    })
+}
+
+/// Each encrypted field is opened with a read of the vault.
+const MAX_SEALED_FIELDS: usize = 32;
+
+/// The fields of `body` as they are stored. An encrypted one is opened here;
+/// one that does not open refuses the whole write.
+async fn opened_fields(
+    s: &EdgeApiState,
+    tenant: &TenantId,
+    path: &str,
+    body: HostStateSecretBody,
+) -> Result<std::collections::BTreeMap<String, String>, (&'static str, ApiError)> {
+    use crate::application::secret_write_service::{SecretStoreKind, NO_SUBMISSION_KEY};
+    if body.sealed_fields.is_empty() {
+        return Ok(body.fields);
+    }
+    let refused = |message: String| ("bad_request", ApiError::bad_request(message));
+    if !body.fields.is_empty() {
+        let both = "give `fields` or `sealed_fields`, not both";
+        return Err(refused(both.to_string()));
+    }
+    if body.sealed_fields.len() > MAX_SEALED_FIELDS {
+        return Err(refused(format!(
+            "a write holds at most {MAX_SEALED_FIELDS} encrypted fields"
+        )));
+    }
+    let unavailable = |message: String| {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        (
+            "store_unavailable",
+            ApiError::new(status, "vault_unavailable", message),
+        )
+    };
+    let writes = s
+        .secret_writes
+        .as_ref()
+        .ok_or_else(|| unavailable("this node opens no encrypted value".to_string()))?;
+    let mut fields = std::collections::BTreeMap::new();
+    for (field, sealed) in &body.sealed_fields {
+        let value = writes
+            .open_submission(tenant, sealed, SecretStoreKind::HostState, path, field)
+            .await
+            .map_err(|message| match message.as_str() {
+                NO_SUBMISSION_KEY => unavailable(message),
+                _ => refused(message),
+            })?;
+        fields.insert(field.clone(), value.expose_owned());
+    }
+    Ok(fields)
 }
 
 /// Refuse `sub` unless they are an active owner or admin of the team whose

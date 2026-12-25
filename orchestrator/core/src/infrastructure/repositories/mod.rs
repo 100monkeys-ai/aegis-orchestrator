@@ -74,6 +74,7 @@ pub mod postgres_provider_registration;
 pub mod postgres_provider_state;
 pub mod postgres_publish_binding;
 pub mod postgres_realm;
+pub mod postgres_run_starts;
 pub mod postgres_schedule;
 pub mod postgres_script;
 pub mod postgres_stimulus_receipts;

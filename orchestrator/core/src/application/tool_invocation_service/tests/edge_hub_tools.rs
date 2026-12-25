@@ -8,6 +8,9 @@
 //! daemon being replaced, under the edge's own security context.
 
 use super::*;
+
+mod host_state_card;
+
 use crate::application::edge::dispatch_to_edge::DispatchToEdgeService;
 use crate::application::edge::fleet::{EdgeFleetResolver, FleetDispatcher, FleetRegistry};
 use crate::application::edge::issue_enrollment_token::{
@@ -1367,6 +1370,7 @@ async fn a_members_step_in_a_run_their_schedule_started_is_theirs_to_answer() {
         contexts: None,
         profile_id: None,
         profile_bounds: Vec::new(),
+        input_chooser_unknown: false,
         timing: Timing::Once { at: now },
         state: ScheduleState::Active,
         paused_reason: None,
@@ -2840,6 +2844,576 @@ fn team_world_with(
     (w, tenant)
 }
 
+/// The owner and the admin of [`team_world`]'s team answer its cards.
+struct ManagersAnswer;
+
+#[async_trait]
+impl crate::application::tool_approval_service::WorkloadApprovers for ManagersAnswer {
+    async fn may_answer(&self, _: &TenantId, user_sub: &str) -> bool {
+        user_sub == ALICE || user_sub == BOB
+    }
+}
+
+/// Unattended steps that act as root: FILLED takes its command from the run,
+/// FIXED is wholly the manifest's, CHECKOUT writes the files of the run's tree.
+const UNATTENDED_ROOT_STEPS: &str = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: fix-web
+  version: "1.0.0"
+spec:
+  initial_state: FILLED
+  states:
+    FILLED:
+      kind: Action
+      action: edge_fleet_invoke
+      approval: unattended
+      args:
+        target: web-1
+        tool: cmd.run
+        args: '{"command":"{{input.command}}"}'
+      transitions:
+        - condition: on_success
+          target: FIXED
+    FIXED:
+      kind: Action
+      action: edge_fleet_invoke
+      approval: unattended
+      args:
+        target: web-1
+        tool: cmd.run
+        args: '{"command":"uptime"}'
+      transitions:
+        - condition: on_success
+          target: CHECKOUT
+    CHECKOUT:
+      kind: Action
+      action: edge_fleet_invoke
+      approval: unattended
+      args:
+        target: web-1
+        tool: host.checkout
+        args: '{"path":"/srv/app"}'
+      transitions: []
+"#;
+
+/// The people who answer the team's cards now, whom a test changes.
+struct ManagersNow(Arc<parking_lot::Mutex<Vec<&'static str>>>);
+
+#[async_trait]
+impl crate::application::tool_approval_service::WorkloadApprovers for ManagersNow {
+    async fn may_answer(&self, _: &TenantId, user_sub: &str) -> bool {
+        self.0.lock().contains(&user_sub)
+    }
+}
+
+/// A world whose gate the team's managers answer, `tenant`, and the workflow
+/// [`UNATTENDED_ROOT_STEPS`] registered in it.
+async fn unattended_world(tenant: TenantId) -> (World, TenantId, WorkflowId) {
+    unattended_world_answered_by(tenant, Arc::new(ManagersAnswer)).await
+}
+
+/// [`unattended_world`], its gate answered by `approvers`.
+async fn unattended_world_answered_by(
+    tenant: TenantId,
+    approvers: Arc<dyn crate::application::tool_approval_service::WorkloadApprovers>,
+) -> (World, TenantId, WorkflowId) {
+    let gate = crate::application::tool_approval_service::ToolApprovalService::new(
+        Arc::new(
+            crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository::new(),
+        ),
+        Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+    )
+    .with_workload_approvers(approvers);
+    let mut w = world_with(None, Some(Arc::new(gate)));
+    let mut workflow =
+        crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(UNATTENDED_ROOT_STEPS)
+            .expect("the manifest parses");
+    workflow.tenant_id = tenant.clone();
+    let workflows = crate::infrastructure::repositories::InMemoryWorkflowRepository::new();
+    crate::domain::repository::WorkflowRepository::save_for_tenant(&workflows, &tenant, &workflow)
+        .await
+        .unwrap();
+    w.service = w.service.with_workflow_repository(Arc::new(workflows));
+    (w, tenant, workflow.id)
+}
+
+/// A run of `workflow` that `person` started in `tenant`.
+fn started_by(tenant: &TenantId, workflow: WorkflowId, person: &str) -> WorkflowExecution {
+    let now = chrono::Utc::now();
+    WorkflowExecution {
+        workload_initiator: None,
+        seal_attestation: None,
+        id: ExecutionId::new(),
+        workflow_id: workflow,
+        tenant_id: tenant.clone(),
+        status: crate::domain::execution::ExecutionStatus::Running,
+        current_state: StateName::new("FILLED").unwrap(),
+        blackboard: Blackboard::new(),
+        input: json!({ "command": "systemctl restart web" }),
+        state_outputs: HashMap::new(),
+        final_output: None,
+        started_at: now,
+        last_transition_at: now,
+        initiating_user_sub: Some(person.to_string()),
+        initiating_identity_kind: None,
+        security_context_name: "zaru-business".to_string(),
+        running_states: Vec::new(),
+    }
+}
+
+/// A run Carbon Forge's machine started with the signed claims `src`, by the
+/// envelope of its own session.
+fn started_by_ci(tenant: &TenantId, workflow: WorkflowId, src: Value) -> WorkflowExecution {
+    use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+    let workload = WorkloadInitiator {
+        binding: MachineTokenBinding {
+            id: uuid::Uuid::new_v4(),
+            revision: 1,
+        },
+        issuer: uuid::Uuid::new_v4(),
+        src,
+    };
+    let subject = workload.subject(tenant);
+    WorkflowExecution {
+        initiating_identity_kind: Some(workload.identity(&subject, tenant).identity_kind),
+        workload_initiator: Some(workload),
+        seal_attestation: Some(crate::domain::seal_session::SealStartAttestation {
+            session_id: "session-1".into(),
+            envelope_digest: "00".repeat(32),
+        }),
+        ..started_by(tenant, workflow, &subject)
+    }
+}
+
+/// The signed claims of a pipeline run Carbon Forge started on `event`.
+fn carbon_run(event: &str, run_on: &str) -> Value {
+    json!({
+        "iss": crate::domain::workload_identity::CARBON_FORGE_ISSUER,
+        "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:deploy",
+        "run_event": event,
+        "run_on": run_on,
+    })
+}
+
+/// A run of a team's workflow, by who or what started it.
+type StartedRun = fn(&TenantId, WorkflowId) -> WorkflowExecution;
+
+/// The runs in which an unattended call asks no one: a manager's, and one CI
+/// started by itself from landed files.
+const RUNS_THAT_ASK_NO_ONE: [(&str, StartedRun); 2] = [
+    ("a manager's run", |team, workflow| {
+        started_by(team, workflow, BOB)
+    }),
+    ("CI by itself", |team, workflow| {
+        started_by_ci(team, workflow, carbon_run("lane.landed", "trunk"))
+    }),
+];
+
+/// The runs in which it asks the team's managers: a plain member's, and one a
+/// person started in CI by hand.
+const RUNS_THAT_ASK: [(&str, StartedRun); 2] = [
+    ("a member's run", |team, workflow| {
+        started_by(team, workflow, ALICE)
+    }),
+    ("CI by hand", |team, workflow| {
+        started_by_ci(team, workflow, carbon_run("manual", "trunk"))
+    }),
+];
+
+/// Whether the step `state` of `run` asks no one.
+async fn asks_no_one(w: &World, run: &WorkflowExecution, state: &str) -> bool {
+    use crate::application::tool_invocation_service::storage::{RunStep, RUN_STEP};
+    w.runs.save_for_tenant(&run.tenant_id, run).await.unwrap();
+    let step = RunStep {
+        state: Some(state.to_string()),
+        action: "edge_fleet_invoke".to_string(),
+        arg_keys: Some(vec!["target".into(), "tool".into(), "args".into()]),
+    };
+    RUN_STEP
+        .scope(
+            step,
+            w.service
+                .run_approval_of_step(&run.tenant_id, run.id, "aegis.edge.fleet.invoke"),
+        )
+        .await
+        .approval
+        == crate::domain::workflow::StepApproval::Unattended
+}
+
+/// ADR-164 (zaru Q-127): a root step the run fills in asks unless the owner
+/// or an admin chose what the run fills it with. An AEGIS schedule and an
+/// agent start a run as their person, so the same holds of them.
+#[tokio::test]
+async fn a_root_step_the_run_fills_in_asks_when_a_plain_member_started_the_run() {
+    let (w, team, workflow) = unattended_world(team_world().1).await;
+    for (person, free) in [(ALICE, true), (BOB, true), (CAROL, false), ("", false)] {
+        let run = started_by(&team, workflow, person);
+        assert_eq!(asks_no_one(&w, &run, "FILLED").await, free, "{person:?}");
+        assert_eq!(asks_no_one(&w, &run, "CHECKOUT").await, free, "{person:?}");
+    }
+    let mut nobody = started_by(&team, workflow, ALICE);
+    nobody.initiating_user_sub = None;
+    assert!(!asks_no_one(&w, &nobody, "FILLED").await);
+}
+
+#[tokio::test]
+async fn a_root_step_the_manifest_fixes_asks_no_one_whoever_started_the_run() {
+    let (w, team, workflow) = unattended_world(team_world().1).await;
+    let mut runs = vec![
+        started_by(&team, workflow, ALICE),
+        started_by(&team, workflow, CAROL),
+    ];
+    for event in ["manual", "lane.landed"] {
+        runs.push(started_by_ci(&team, workflow, carbon_run(event, "trunk")));
+    }
+    for run in runs {
+        assert!(
+            asks_no_one(&w, &run, "FIXED").await,
+            "{:?}",
+            run.initiating_user_sub
+        );
+    }
+}
+
+/// Only a team has members who are not its managers: in a person's own
+/// workspace no run asks, whoever or whatever started it.
+#[tokio::test]
+async fn no_run_asks_in_a_persons_own_workspace() {
+    let (w, own, workflow) = unattended_world(tenant(CAROL)).await;
+    let mut nobody = started_by(&own, workflow, CAROL);
+    nobody.initiating_user_sub = None;
+    let mut unknown = started_by(&own, workflow, CAROL);
+    unknown.blackboard = unknown_input_blackboard();
+    let runs = [
+        (
+            "the person, their schedule or their webhook",
+            started_by(&own, workflow, CAROL),
+        ),
+        (
+            "CI by hand",
+            started_by_ci(&own, workflow, carbon_run("manual", "trunk")),
+        ),
+        (
+            "CI on a lane",
+            started_by_ci(&own, workflow, carbon_run("lane.updated", "lane")),
+        ),
+        ("a run that does not say who chose its input", unknown),
+        ("nobody on record", nobody),
+    ];
+    for (by, run) in runs {
+        assert!(asks_no_one(&w, &run, "FILLED").await, "{by}");
+        assert!(asks_no_one(&w, &run, "CHECKOUT").await, "{by}");
+    }
+}
+
+/// The blackboard of a run that `aegis.workflow.run` starts from a run that
+/// does not say who chose its input.
+fn unknown_input_blackboard() -> Blackboard {
+    let mut args = json!({ "name": "fix-web" });
+    crate::application::tool_invocation_service::context_args::say_input_unknown(
+        "aegis.workflow.run",
+        &mut args,
+    );
+    let mut blackboard = Blackboard::new();
+    for (key, value) in args["blackboard"].as_object().expect("a blackboard") {
+        blackboard.set(key.clone(), value.clone());
+    }
+    blackboard
+}
+
+/// Carbon Forge signs the event and whether the run is on the trunk; what it
+/// starts by itself from landed files asks no one, everything else asks.
+#[tokio::test]
+async fn a_ci_run_asks_unless_it_started_by_itself_from_landed_files() {
+    let (w, team, workflow) = unattended_world(team_world().1).await;
+    for (event, run_on, free) in [
+        ("lane.landed", "trunk", true),
+        ("cut.taken", "trunk", true),
+        ("schedule", "trunk", true),
+        ("pipeline.concluded", "trunk", false),
+        ("manual", "trunk", false),
+        ("cut.prepared", "trunk", false),
+        ("lane.updated", "lane", false),
+        ("schedule", "lane", false),
+        ("pipeline.concluded", "lane", false),
+        ("another", "trunk", false),
+    ] {
+        let run = started_by_ci(&team, workflow, carbon_run(event, run_on));
+        assert_eq!(
+            asks_no_one(&w, &run, "FILLED").await,
+            free,
+            "{event} on {run_on}"
+        );
+    }
+}
+
+/// A run started by another pipeline's end did not start by itself when a
+/// person began its chain. The signed claims name only the last link, the
+/// same for a chain a landing began, one begun by hand, and one begun by hand
+/// on a lane, so each asks, whatever the input says of the first run.
+#[tokio::test]
+async fn a_run_another_pipelines_end_started_asks_however_its_chain_began() {
+    let (w, team, workflow) = unattended_world(team_world().1).await;
+    for (began, run_on) in [
+        ("lane.landed", "trunk"),
+        ("manual", "trunk"),
+        ("manual", "lane"),
+    ] {
+        let mut run = started_by_ci(&team, workflow, carbon_run("pipeline.concluded", run_on));
+        run.input = json!({
+            "command": "id",
+            "carbon_pipeline": { "event": "pipeline.concluded", "began": began },
+        });
+        assert!(
+            !asks_no_one(&w, &run, "FILLED").await,
+            "a chain begun by {began} on {run_on}"
+        );
+        assert!(asks_no_one(&w, &run, "FIXED").await);
+    }
+}
+
+/// The input a starter writes proves nothing, and a claim that is missing or
+/// not Carbon Forge's leaves the check unable to tell.
+#[tokio::test]
+async fn what_the_signed_claims_do_not_say_asks() {
+    let (w, team, workflow) = unattended_world(team_world().1).await;
+    let mut by_hand = started_by_ci(&team, workflow, carbon_run("manual", "trunk"));
+    by_hand.input = json!({ "command": "id", "carbon_pipeline": { "event": "lane.landed" } });
+    assert!(!asks_no_one(&w, &by_hand, "FILLED").await);
+
+    let mut member = started_by(&team, workflow, CAROL);
+    member.input = by_hand.input.clone();
+    assert!(!asks_no_one(&w, &member, "FILLED").await);
+
+    for missing in ["iss", "run_event", "run_on"] {
+        let mut src = carbon_run("lane.landed", "trunk");
+        src.as_object_mut().unwrap().remove(missing);
+        let run = started_by_ci(&team, workflow, src);
+        assert!(!asks_no_one(&w, &run, "FILLED").await, "no {missing}");
+    }
+    let mut other = carbon_run("lane.landed", "trunk");
+    other["iss"] = json!("https://gitlab.example");
+    let run = started_by_ci(&team, workflow, other);
+    assert!(!asks_no_one(&w, &run, "FILLED").await, "another issuer");
+}
+
+/// An agent works from what its run was given, so a run it starts counts as
+/// that run does. The run keeps the workload of the calling run's record, and
+/// no envelope.
+#[tokio::test]
+async fn a_run_an_agent_of_a_ci_run_started_counts_as_that_run() {
+    let (w, team, workflow) = unattended_world(team_world().1).await;
+    for (event, run_on, free) in [
+        ("lane.landed", "trunk", true),
+        ("schedule", "trunk", true),
+        ("manual", "trunk", false),
+        ("lane.updated", "lane", false),
+        ("pipeline.concluded", "trunk", false),
+    ] {
+        let mut run = started_by_ci(&team, workflow, carbon_run(event, run_on));
+        run.seal_attestation = None;
+        assert_eq!(
+            asks_no_one(&w, &run, "FILLED").await,
+            free,
+            "{event} on {run_on}"
+        );
+    }
+    let mut run = started_by_ci(&team, workflow, carbon_run("lane.landed", "trunk"));
+    run.blackboard = unknown_input_blackboard();
+    assert!(!asks_no_one(&w, &run, "FILLED").await, "a run that says so");
+    let mut run = started_by_ci(&team, workflow, carbon_run("lane.landed", "trunk"));
+    run.workload_initiator = None;
+    assert!(
+        !asks_no_one(&w, &run, "FILLED").await,
+        "a workload's kind alone"
+    );
+}
+
+/// An agent of a CI run a person started by hand starts a run that says no
+/// more of who chose its input, whoever it acts for.
+#[tokio::test]
+async fn a_run_an_agent_of_a_ci_run_by_hand_started_asks() {
+    let (w, team, workflow) = unattended_world(team_world().1).await;
+    let mut by_a_workload = started_by_ci(&team, workflow, carbon_run("manual", "trunk"));
+    by_a_workload.seal_attestation = None;
+    for mut run in [by_a_workload, started_by(&team, workflow, ALICE)] {
+        run.blackboard = unknown_input_blackboard();
+        assert!(!asks_no_one(&w, &run, "FILLED").await);
+        assert!(asks_no_one(&w, &run, "FIXED").await);
+    }
+}
+
+/// A registered webhook's run, and what an agent of it starts, is started as
+/// the webhook's owner. It counts as that person, at the role they hold when
+/// the step comes.
+#[tokio::test]
+async fn a_webhooks_run_counts_as_its_owner_at_their_role_now() {
+    let managers = Arc::new(parking_lot::Mutex::new(vec![ALICE, BOB]));
+    let (w, team, workflow) =
+        unattended_world_answered_by(team_world().1, Arc::new(ManagersNow(managers.clone()))).await;
+    for (owner, free) in [(ALICE, true), (BOB, true), (CAROL, false)] {
+        let run = started_by(&team, workflow, owner);
+        assert_eq!(asks_no_one(&w, &run, "FILLED").await, free, "{owner}");
+    }
+    let run = started_by(&team, workflow, BOB);
+    *managers.lock() = vec![ALICE];
+    assert!(!asks_no_one(&w, &run, "FILLED").await, "no longer an admin");
+    *managers.lock() = vec![ALICE, CAROL];
+    let run = started_by(&team, workflow, CAROL);
+    assert!(asks_no_one(&w, &run, "FILLED").await, "an admin by now");
+}
+
+/// What the exchange keeps of a token's `claims` for a binding that matches
+/// `matches`.
+fn kept_claims(
+    kind: crate::domain::workload_identity::IssuerKind,
+    claims: &Value,
+    matches: Value,
+) -> Value {
+    let binding: crate::domain::workload_identity::BindingSpec = serde_json::from_value(json!({
+        "name": "deploy",
+        "claim_matches": matches,
+        "profile": uuid::Uuid::new_v4(),
+        "security_context": "zaru-pro",
+    }))
+    .expect("a binding");
+    crate::domain::workload_identity_exchange::source_snapshot(
+        kind,
+        claims.as_object().expect("claims"),
+        &binding,
+        None,
+    )
+}
+
+const MAIN: &str = "refs/heads/main";
+
+/// GitHub signs the event, the ref and whether the ref is protected. A push
+/// or a schedule goes on where the ref is a branch that is protected, or the
+/// one branch the binding names.
+#[tokio::test]
+async fn a_github_run_asks_unless_it_started_by_itself_from_landed_files() {
+    use crate::domain::workload_identity::{IssuerKind, GITHUB_ACTIONS_ISSUER};
+    let (w, team, workflow) = unattended_world(team_world().1).await;
+    let (yes, no) = (Some("true"), Some("false"));
+    for (event, git_ref, protected, names_the_ref, free) in [
+        ("push", MAIN, yes, false, true),
+        ("schedule", MAIN, yes, false, true),
+        ("push", MAIN, no, true, true),
+        ("push", MAIN, None, true, true),
+        ("schedule", MAIN, no, true, true),
+        ("push", MAIN, no, false, false),
+        ("push", MAIN, None, false, false),
+        ("schedule", MAIN, no, false, false),
+        ("pull_request", "refs/pull/7/merge", yes, true, false),
+        ("pull_request_target", MAIN, yes, true, false),
+        ("workflow_dispatch", MAIN, yes, true, false),
+        ("repository_dispatch", MAIN, yes, true, false),
+        ("workflow_run", MAIN, yes, true, false),
+        ("push", "refs/tags/v1", yes, true, false),
+    ] {
+        let mut claims = json!({
+            "iss": GITHUB_ACTIONS_ISSUER,
+            "sub": "repo:acme/app:environment:production",
+            "repository_id": "123",
+            "repository_owner_id": "456",
+            "environment": "production",
+            "event_name": event,
+            "ref": git_ref,
+        });
+        if let Some(protected) = protected {
+            claims["ref_protected"] = json!(protected);
+        }
+        let mut matches = json!({
+            "repository_id": "123",
+            "repository_owner_id": "456",
+            "environment": "production",
+        });
+        if names_the_ref {
+            matches["ref"] = json!(git_ref);
+        }
+        let run = started_by_ci(
+            &team,
+            workflow,
+            kept_claims(IssuerKind::Github, &claims, matches.clone()),
+        );
+        assert_eq!(
+            asks_no_one(&w, &run, "FILLED").await,
+            free,
+            "{event} on {git_ref}, protected: {protected:?}, bound: {names_the_ref}"
+        );
+        assert!(asks_no_one(&w, &run, "FIXED").await);
+
+        claims["iss"] = json!("https://ci.example.test");
+        let run = started_by_ci(
+            &team,
+            workflow,
+            kept_claims(IssuerKind::Generic, &claims, matches),
+        );
+        assert!(!asks_no_one(&w, &run, "FILLED").await, "another issuer");
+    }
+}
+
+/// GitLab signs the same under its own names, and a binding of its default
+/// `sub` names the branch.
+#[tokio::test]
+async fn a_gitlab_run_asks_unless_it_started_by_itself_from_landed_files() {
+    use crate::domain::workload_identity::{IssuerKind, GITLAB_ISSUER};
+    const OF_MAIN: &str = "project_path:acme/app:ref_type:branch:ref:main";
+    const OF_THE_PROJECT: &str = "project_path:acme/app";
+    let (w, team, workflow) = unattended_world(team_world().1).await;
+    for (source, sub, ref_path, protected, free) in [
+        ("push", OF_THE_PROJECT, MAIN, json!("true"), true),
+        ("push", OF_THE_PROJECT, MAIN, json!(true), true),
+        ("schedule", OF_THE_PROJECT, MAIN, json!("true"), true),
+        ("push", OF_MAIN, MAIN, json!("false"), true),
+        ("push", OF_THE_PROJECT, MAIN, json!("false"), false),
+        ("push", OF_THE_PROJECT, MAIN, json!(false), false),
+        ("web", OF_MAIN, MAIN, json!("true"), false),
+        ("api", OF_MAIN, MAIN, json!("true"), false),
+        ("merge_request_event", OF_MAIN, MAIN, json!("true"), false),
+        ("push", OF_THE_PROJECT, "refs/tags/v1", json!("true"), false),
+    ] {
+        let claims = json!({
+            "iss": GITLAB_ISSUER,
+            "sub": sub,
+            "pipeline_source": source,
+            "ref_path": ref_path,
+            "ref_protected": protected,
+        });
+        let run = started_by_ci(
+            &team,
+            workflow,
+            kept_claims(IssuerKind::Generic, &claims, json!({ "sub": sub })),
+        );
+        assert_eq!(
+            asks_no_one(&w, &run, "FILLED").await,
+            free,
+            "{source} on {ref_path} as {sub}, protected: {protected}"
+        );
+    }
+}
+
+/// An agent chooses what its own call holds, so its call of a root tool is
+/// never fixed; a person's fleet call carries that person's own context.
+#[test]
+fn an_agents_call_of_a_root_tool_is_one_the_run_fills_in() {
+    use crate::domain::workflow::is_an_agents_root_call;
+    for by_a_workload in [true, false] {
+        assert!(is_an_agents_root_call(
+            "aegis.host_state.apply",
+            by_a_workload
+        ));
+        assert!(is_an_agents_root_call(
+            "aegis.edge.daemon.release",
+            by_a_workload
+        ));
+        assert!(!is_an_agents_root_call("aegis.git.push", by_a_workload));
+    }
+    assert!(is_an_agents_root_call("aegis.edge.fleet.invoke", true));
+    assert!(!is_an_agents_root_call("aegis.edge.fleet.invoke", false));
+}
+
 /// `tool` called by `sub` acting in the team's workspace.
 async fn call_in_team(w: &World, sub: &str, team: &TenantId, tool: &str, mut args: Value) -> Value {
     let id = identity(sub);
@@ -2917,10 +3491,10 @@ async fn only_a_teams_owner_or_admin_changes_the_teams_host_states() {
 
 /// The team's world, where `BOB` alone answers its machines' cards, and an
 /// execution a machine of the team started: its agent and its id. With
-/// `unattended`, a run of the team's whose version declares a host state's apply
-/// unattended.
+/// `unattended`, the run of the team's it makes, whose version declares a host
+/// state's apply unattended.
 async fn team_with_a_host_state_machine(
-    unattended: bool,
+    unattended: Option<StartedRun>,
 ) -> (
     World,
     TenantId,
@@ -2943,7 +3517,7 @@ async fn team_with_a_host_state_machine(
         )),
     );
     let mut started_by = None;
-    if unattended {
+    if let Some(started) = unattended {
         let mut workflow = WorkflowParser::parse_yaml(
             r#"apiVersion: 100monkeys.ai/v1
 kind: Workflow
@@ -2966,16 +3540,7 @@ spec:
         )
         .unwrap();
         workflow.tenant_id = team.clone();
-        let own = ExecutionId(run_of(&w, ALICE).await);
-        let mut run = w
-            .runs
-            .find_by_id_for_tenant(&tenant(ALICE), own)
-            .await
-            .unwrap()
-            .unwrap();
-        run.id = ExecutionId::new();
-        run.tenant_id = team.clone();
-        run.workflow_id = workflow.id;
+        let run = started(&team, workflow.id);
         w.runs.save_for_tenant(&team, &run).await.unwrap();
         let workflows = InMemoryWorkflowRepository::new();
         workflows.save_for_tenant(&team, &workflow).await.unwrap();
@@ -3044,7 +3609,7 @@ async fn machine_calls_host_state(
 #[tokio::test]
 async fn a_machines_host_state_apply_in_a_team_runs_on_a_managers_yes() {
     use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId};
-    let (w, team, gate, machine) = team_with_a_host_state_machine(false).await;
+    let (w, team, gate, machine) = team_with_a_host_state_machine(None).await;
     let host = edge(&team, &[]);
     w.edges.upsert(&host).await.unwrap();
     let manifest = format!(
@@ -3097,7 +3662,7 @@ async fn a_machines_host_state_apply_in_a_team_runs_on_a_managers_yes() {
 /// it is refused, the sentence naming who may do it, and nothing changes.
 #[tokio::test]
 async fn a_machines_host_state_change_that_waits_for_no_card_is_refused_in_a_team() {
-    let (w, team, gate, machine) = team_with_a_host_state_machine(false).await;
+    let (w, team, gate, machine) = team_with_a_host_state_machine(None).await;
     for (tool, args) in [
         (
             "aegis.host_state.create",
@@ -3122,35 +3687,92 @@ async fn a_machines_host_state_change_that_waits_for_no_card_is_refused_in_a_tea
     );
 }
 
-/// A version declaring the apply unattended raises no card, so the call of
-/// a machine's run is refused as one that waits for none.
+/// A host state that writes one file on the host `node`.
+fn motd_on(node: &str) -> String {
+    format!(
+        "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: motd }}\nspec:\n  \
+         target: {{ Node: {node} }}\n  resources:\n    \
+         - {{ id: motd, kind: file, path: /etc/motd, content: hi }}\n"
+    )
+}
+
+/// Where a version's `unattended` holds, the apply raises no card, so the call
+/// of a machine's run is refused as one that waits for none.
 #[tokio::test]
 async fn a_machines_unattended_host_state_apply_is_refused_in_a_team() {
-    let (w, team, _gate, machine) = team_with_a_host_state_machine(true).await;
-    let manifest = format!(
-        "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: motd }}\nspec:\n  \
-         target: {{ Node: {ENROLLED} }}\n  resources:\n    \
-         - {{ id: motd, kind: file, path: /etc/motd, content: hi }}\n"
-    );
-    let saved = host_state_in_team(
-        &w,
-        ALICE,
-        &team,
-        "aegis.host_state.create",
-        json!({ "manifest_yaml": manifest }),
-    )
-    .await;
-    assert_eq!(saved["host_state"]["version"], 1, "{saved}");
-    let refused = machine_calls_host_state(
-        &w,
-        &team,
-        machine,
-        "aegis.host_state.apply",
-        json!({ "name": "motd" }),
-    )
-    .await;
-    let sentence = refused["error"].as_str().unwrap_or_default();
-    assert!(sentence.contains("owner or an admin"), "{refused}");
+    for (by, run) in RUNS_THAT_ASK_NO_ONE {
+        let (w, team, _gate, machine) = team_with_a_host_state_machine(Some(run)).await;
+        let host = edge(&team, &[]);
+        w.edges.upsert(&host).await.unwrap();
+        let saved = host_state_in_team(
+            &w,
+            ALICE,
+            &team,
+            "aegis.host_state.create",
+            json!({ "manifest_yaml": motd_on(&host.node_id.to_string()) }),
+        )
+        .await;
+        assert_eq!(saved["host_state"]["version"], 1, "{saved}");
+        let (guard, seen) = hub(&w, host.node_id, installed);
+
+        let refused = machine_calls_host_state(
+            &w,
+            &team,
+            machine,
+            "aegis.host_state.apply",
+            json!({ "name": "motd" }),
+        )
+        .await;
+        let sentence = refused["error"].as_str().unwrap_or_default();
+        assert!(sentence.contains("owner or an admin"), "{by}: {refused}");
+        drop(guard);
+        assert!(
+            seen.await.unwrap().is_empty(),
+            "{by}: sent although refused"
+        );
+    }
+}
+
+/// In a run whose input a plain member chose, the version's `unattended` does
+/// not hold: a card asks the team's managers, and nothing is sent before a yes.
+#[tokio::test]
+async fn a_machines_unattended_host_state_apply_asks_in_a_members_run() {
+    use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId};
+    for (by, run) in RUNS_THAT_ASK {
+        let (w, team, gate, machine) = team_with_a_host_state_machine(Some(run)).await;
+        let host = edge(&team, &[]);
+        w.edges.upsert(&host).await.unwrap();
+        let saved = host_state_in_team(
+            &w,
+            ALICE,
+            &team,
+            "aegis.host_state.create",
+            json!({ "manifest_yaml": motd_on(&host.node_id.to_string()) }),
+        )
+        .await;
+        assert_eq!(saved["host_state"]["version"], 1, "{saved}");
+        let (guard, seen) = hub(&w, host.node_id, installed);
+
+        let held = machine_calls_host_state(
+            &w,
+            &team,
+            machine,
+            "aegis.host_state.apply",
+            json!({ "name": "motd" }),
+        )
+        .await;
+        assert_eq!(held["status"], "approval_pending", "{by}: {held}");
+        let card = ToolApprovalId::from_string(held["approval_id"].as_str().unwrap()).unwrap();
+        let refused = gate
+            .decide(card, &team, ALICE, ToolApprovalDecision::Once, &w.service)
+            .await;
+        assert!(
+            refused.is_err(),
+            "{by}: a plain member answered: {refused:?}"
+        );
+        drop(guard);
+        assert!(seen.await.unwrap().is_empty(), "{by}: sent before a yes");
+    }
 }
 
 /// A call that names no one, person or machine, changes no host state of a
@@ -3281,10 +3903,10 @@ async fn only_a_teams_owner_or_admin_changes_the_teams_edges() {
 
 /// The team's world, where `BOB` alone answers its machines' cards, and an
 /// execution a machine of the team started: its agent and its id. With
-/// `unattended`, a run of the team's whose version declares daemon release
-/// unattended.
+/// `unattended`, the run of the team's it makes, whose version declares daemon
+/// release unattended.
 async fn team_with_a_machine(
-    unattended: bool,
+    unattended: Option<StartedRun>,
 ) -> (
     World,
     TenantId,
@@ -3307,7 +3929,7 @@ async fn team_with_a_machine(
         )),
     );
     let mut started_by = None;
-    if unattended {
+    if let Some(started) = unattended {
         let mut workflow = WorkflowParser::parse_yaml(
             r#"apiVersion: 100monkeys.ai/v1
 kind: Workflow
@@ -3330,16 +3952,7 @@ spec:
         )
         .unwrap();
         workflow.tenant_id = team.clone();
-        let own = ExecutionId(run_of(&w, ALICE).await);
-        let mut run = w
-            .runs
-            .find_by_id_for_tenant(&tenant(ALICE), own)
-            .await
-            .unwrap()
-            .unwrap();
-        run.id = ExecutionId::new();
-        run.tenant_id = team.clone();
-        run.workflow_id = workflow.id;
+        let run = started(&team, workflow.id);
         w.runs.save_for_tenant(&team, &run).await.unwrap();
         let workflows = InMemoryWorkflowRepository::new();
         workflows.save_for_tenant(&team, &workflow).await.unwrap();
@@ -3408,7 +4021,7 @@ async fn machine_calls(
 #[tokio::test]
 async fn a_machines_daemon_release_in_a_team_runs_on_a_managers_yes() {
     use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId};
-    let (w, team, gate, machine) = team_with_a_machine(false).await;
+    let (w, team, gate, machine) = team_with_a_machine(None).await;
     let hub_edge = edge(&team, &[SSH_HUB_CAPABILITY]);
     let member = edge(&team, &[]);
     w.edges.upsert(&hub_edge).await.unwrap();
@@ -3457,7 +4070,7 @@ async fn a_machines_daemon_release_in_a_team_runs_on_a_managers_yes() {
 /// it is refused, the sentence naming who may do it, and nothing changes.
 #[tokio::test]
 async fn a_machines_edge_change_that_waits_for_no_card_is_refused_in_a_team() {
-    let (w, team, gate, machine) = team_with_a_machine(false).await;
+    let (w, team, gate, machine) = team_with_a_machine(None).await;
     let host = edge(&team, &[SSH_HUB_CAPABILITY]);
     w.edges.upsert(&host).await.unwrap();
     let node = host.node_id.to_string();
@@ -3502,21 +4115,56 @@ async fn a_machines_edge_change_that_waits_for_no_card_is_refused_in_a_team() {
     );
 }
 
-/// A version declaring the release unattended raises no card, so the call
-/// of a machine's run is refused as one that waits for none.
+/// Where a version's `unattended` holds, the release raises no card, so the
+/// call of a machine's run is refused as one that waits for none.
 #[tokio::test]
 async fn a_machines_unattended_daemon_release_is_refused_in_a_team() {
-    let (w, team, _gate, machine) = team_with_a_machine(true).await;
-    let refused = machine_calls(
-        &w,
-        &team,
-        machine,
-        "aegis.edge.daemon.release",
-        json!({ "target": { "Node": ENROLLED }, "release": release() }),
-    )
-    .await;
-    let sentence = refused["error"].as_str().unwrap_or_default();
-    assert!(sentence.contains("owner or an admin"), "{refused}");
+    for (by, run) in RUNS_THAT_ASK_NO_ONE {
+        let (w, team, _gate, machine) = team_with_a_machine(Some(run)).await;
+        let refused = machine_calls(
+            &w,
+            &team,
+            machine,
+            "aegis.edge.daemon.release",
+            json!({ "target": { "Node": ENROLLED }, "release": release() }),
+        )
+        .await;
+        let sentence = refused["error"].as_str().unwrap_or_default();
+        assert!(sentence.contains("owner or an admin"), "{by}: {refused}");
+    }
+}
+
+/// In a run whose input a plain member chose, the version's `unattended` does
+/// not hold for the release either.
+#[tokio::test]
+async fn a_machines_unattended_daemon_release_asks_in_a_members_run() {
+    use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId};
+    for (by, run) in RUNS_THAT_ASK {
+        let (w, team, gate, machine) = team_with_a_machine(Some(run)).await;
+        let host = edge(&team, &[]);
+        w.edges.upsert(&host).await.unwrap();
+        let (guard, seen) = hub(&w, host.node_id, installed);
+
+        let held = machine_calls(
+            &w,
+            &team,
+            machine,
+            "aegis.edge.daemon.release",
+            json!({ "target": { "Node": host.node_id.to_string() }, "release": release() }),
+        )
+        .await;
+        assert_eq!(held["status"], "approval_pending", "{by}: {held}");
+        let card = ToolApprovalId::from_string(held["approval_id"].as_str().unwrap()).unwrap();
+        let refused = gate
+            .decide(card, &team, ALICE, ToolApprovalDecision::Once, &w.service)
+            .await;
+        assert!(
+            refused.is_err(),
+            "{by}: a plain member answered: {refused:?}"
+        );
+        drop(guard);
+        assert!(seen.await.unwrap().is_empty(), "{by}: sent before a yes");
+    }
 }
 
 /// A call that names no one, person or machine, changes nothing in a team.

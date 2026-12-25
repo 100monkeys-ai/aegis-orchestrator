@@ -5048,6 +5048,66 @@ async fn a_gated_call_of_an_execution_with_a_record_stores_no_contexts() {
     );
 }
 
+/// A waiting call of a remote server's tool answers the connections its run
+/// may act through, read where the run reads them: the conversation's stored
+/// choice, its profile's bindings, or the execution's record. A tool of no
+/// remote server has none to name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_remote_call_answers_the_connections_its_run_may_act_through() {
+    use crate::application::tool_approval_service::ApprovedCallRunner;
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let tenant = TenantId::for_consumer_user(USER).unwrap();
+    let chosen = github_bindings(&vault, &tenant).await;
+    let profile = uuid::Uuid::new_v4();
+
+    for meta in [
+        json!({ "contexts": { GITHUB: chosen.0.to_string() } }),
+        json!({ "profile": profile.to_string() }),
+    ] {
+        let (mut h, approvals) = approving_github_harness(&url, &tls, &vault, None).await;
+        h.service = h.service.with_profiles(Arc::new(GithubProfile {
+            id: profile,
+            binding: chosen,
+        }));
+        let token = h
+            .session_for(AgentId::new(), ExecutionId::new(), &["*"])
+            .await;
+        h.route_with_meta(&token, PUSH_FILES, Some(meta.clone()))
+            .await
+            .expect("the gate answers");
+        let row = the_stored_row(&approvals.1, &h.tenant).await;
+        assert_eq!(
+            h.service.connections_of(&row).await,
+            Some(vec![chosen]),
+            "{meta}"
+        );
+        let mut mail = row;
+        mail.tool_name = "mail.send".to_string();
+        assert_eq!(h.service.connections_of(&mail).await, None);
+    }
+
+    let (h, approvals) = approving_github_harness(
+        &url,
+        &tls,
+        &vault,
+        Some(json!({ GITHUB: chosen.0.to_string() })),
+    )
+    .await;
+    let token = h.session_for(h.agent_id, h.execution, &["*"]).await;
+    h.route_with_meta(&token, PUSH_FILES, None)
+        .await
+        .expect("the gate answers");
+    let row = the_stored_row(&approvals.1, &h.tenant).await;
+    assert_eq!(
+        h.service.connections_of(&row).await,
+        Some(vec![chosen]),
+        "the record's choice"
+    );
+    assert!(credentials_received(&stub).is_empty());
+}
+
 /// Clause 2: a stored binding that is no longer the person's own active one
 /// at the re-run is refused with D15's sentence, the row records it, and
 /// nothing reaches the gateway; the grant path is not tried.

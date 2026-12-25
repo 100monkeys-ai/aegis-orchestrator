@@ -31,6 +31,34 @@ fn template_registry_resolves_bash_5() {
     );
 }
 
+/// AEGIS DEC-43 clause 1: each language and version ADR-043 names resolves to
+/// its own image, named by digest, so it is the same image each time.
+#[test]
+fn each_language_and_version_resolves_to_one_image_named_by_digest() {
+    let registry = registry();
+    for (language, version, tag) in [
+        ("python", "3.11", "python:3.11-slim"),
+        ("python", "3.10", "python:3.10-slim"),
+        ("python", "3.9", "python:3.9-slim"),
+        ("javascript", "20", "node:20-alpine"),
+        ("javascript", "18", "node:18-alpine"),
+        ("typescript", "5.1", "node:20-alpine"),
+        ("go", "1.21", "golang:1.21-alpine"),
+        ("go", "1.20", "golang:1.20-alpine"),
+        ("rust", "1.75", "rust:1.75-alpine"),
+        ("rust", "1.74", "rust:1.74-alpine"),
+    ] {
+        let image = registry
+            .resolve(language, version)
+            .unwrap_or_else(|e| panic!("{language} {version}: {e}"));
+        let digest = image
+            .split_once(&format!("/{tag}@sha256:"))
+            .map(|(_, digest)| digest)
+            .unwrap_or_else(|| panic!("{language} {version} is not {tag} by digest: {image}"));
+        assert_eq!(digest.len(), 64, "{language} {version}: {image}");
+    }
+}
+
 /// Every built-in agent template that names a StandardRuntime resolves in the
 /// registry the stack template ships.
 #[test]

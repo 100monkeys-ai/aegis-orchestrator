@@ -96,6 +96,262 @@ fn person(tenant: &TenantId) -> UserIdentity {
     }
 }
 
+/// A workflow of one unattended step, FIX, of `action` with `args`.
+fn one_step(action: &str, args: &[(&str, &str)]) -> String {
+    let args: String = args
+        .iter()
+        .map(|(name, value)| format!("        {name}: {}\n", serde_json::json!(value)))
+        .collect();
+    format!(
+        r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: fix-web
+  version: "1.0.0"
+spec:
+  initial_state: FIX
+  states:
+    FIX:
+      kind: Action
+      action: {action}
+      approval: unattended
+      args:
+{args}      transitions: []
+"#
+    )
+}
+
+/// What a person must acknowledge before `yaml` is registered.
+fn warnings_of(yaml: &str) -> Vec<crate::domain::workflow::RegistrationWarning> {
+    use crate::domain::workflow::{
+        check_registration_consent, RegistrationConsent, RegistrationRefusal,
+    };
+    let workflow = crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(yaml)
+        .expect("the manifest parses");
+    let consent = RegistrationConsent {
+        authority: true,
+        acknowledged_warnings: Vec::new(),
+    };
+    match check_registration_consent(&workflow, &consent) {
+        Ok(()) => Vec::new(),
+        Err(RegistrationRefusal::Unacknowledged(warnings)) => warnings,
+        Err(other) => panic!("not a warning: {other}"),
+    }
+}
+
+/// The one warning of an unattended step.
+fn warning_of(action: &str, args: &[(&str, &str)]) -> String {
+    let warnings = warnings_of(&one_step(action, args));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    warnings[0].sentence.clone()
+}
+
+const CHOOSES: &str = "chooses what";
+
+#[test]
+fn the_warning_says_who_chooses_a_root_command_the_run_fills_in() {
+    let sentence = warning_of(
+        "edge_fleet_invoke",
+        &[
+            ("target", "group:web"),
+            ("tool", "cmd.run"),
+            ("args", r#"{"command":"{{input.command}}"}"#),
+        ],
+    );
+    assert!(
+        sentence.contains(
+            "Anyone who may start this workflow chooses what runs as root on group:web: \
+             each run fills in the tool's arguments of step FIX."
+        ),
+        "{sentence}"
+    );
+}
+
+#[test]
+fn a_fixed_root_step_gets_no_such_words() {
+    for args in [r#"{"command":"uptime"}"#, r#"{"command":"echo \{{name}}"}"#] {
+        let sentence = warning_of(
+            "edge_fleet_invoke",
+            &[("target", "group:web"), ("tool", "cmd.run"), ("args", args)],
+        );
+        assert!(!sentence.contains("Anyone who may start"), "{sentence}");
+    }
+    let sentence = warning_of("host_state_apply", &[("name", "web")]);
+    assert!(!sentence.contains(CHOOSES), "{sentence}");
+}
+
+#[test]
+fn a_root_step_whose_servers_the_run_names_says_so() {
+    let sentence = warning_of(
+        "edge_fleet_invoke",
+        &[
+            ("target", "{{input.host}}"),
+            ("tool", "cmd.run"),
+            ("args", r#"{"command":"uptime"}"#),
+        ],
+    );
+    assert!(
+        sentence.contains(
+            "Anyone who may start this workflow chooses where it runs as root: \
+             each run fills in the servers of step FIX."
+        ),
+        "{sentence}"
+    );
+}
+
+/// A checkout writes files of the run's tree, which the run names.
+#[test]
+fn a_checkout_says_the_run_brings_the_files() {
+    let sentence = warning_of(
+        "edge_fleet_invoke",
+        &[
+            ("target", "web-1"),
+            ("tool", "host.checkout"),
+            ("args", r#"{"path":"/srv/app"}"#),
+        ],
+    );
+    assert!(
+        sentence.contains("each run fills in the files of step FIX."),
+        "{sentence}"
+    );
+}
+
+/// Under a plan's context a fleet call is not root; under one the run names
+/// it may be.
+#[test]
+fn the_words_are_for_a_step_that_runs_as_root() {
+    let with_context = |context: &str| {
+        warning_of(
+            "edge_fleet_invoke",
+            &[
+                ("target", "web-1"),
+                ("tool", "{{input.tool}}"),
+                ("security_context", context),
+            ],
+        )
+    };
+    assert!(!with_context("zaru-pro").contains(CHOOSES));
+    assert!(with_context("host-admin").contains(CHOOSES));
+    assert!(with_context("{{input.context}}").contains(CHOOSES));
+}
+
+/// A `tool_call` of the fleet tool is the same step written another way.
+#[test]
+fn a_tool_call_of_a_root_tool_gets_the_same_words() {
+    let call = |args: &str| {
+        warning_of(
+            "tool_call",
+            &[("tool", "aegis.edge.fleet.invoke"), ("args", args)],
+        )
+    };
+    let filled =
+        call(r#"{"target":"web-1","tool":"cmd.run","args":{"command":"{{input.command}}"}}"#);
+    assert!(
+        filled.contains("each run fills in the tool's arguments of step FIX."),
+        "{filled}"
+    );
+    let fixed = call(r#"{"target":"web-1","tool":"cmd.run","args":{"command":"uptime"}}"#);
+    assert!(!fixed.contains(CHOOSES), "{fixed}");
+}
+
+/// Only an owner, an admin or a CI run starts a run that changes a host's
+/// state or its daemon, so the words name them.
+#[test]
+fn a_host_state_or_a_daemon_the_run_fills_in_is_said_too() {
+    let sentence = warning_of(
+        "host_state_apply",
+        &[("name", "web"), ("vars", r#"{"tag":"{{input.tag}}"}"#)],
+    );
+    assert!(
+        sentence.contains(
+            "The owner, admin or CI run that starts this workflow chooses what changes as root: \
+             each run fills in the variables of step FIX."
+        ),
+        "{sentence}"
+    );
+
+    let release = |url: &str| {
+        warnings_of(&one_step(
+            "edge_daemon_release",
+            &[
+                ("target", "web-1"),
+                ("url", url),
+                (
+                    "sha256",
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                ),
+            ],
+        ))
+    };
+    assert!(release("https://example.test/aegis").is_empty());
+    let filled = release("{{input.url}}");
+    assert_eq!(filled.len(), 1, "{filled:?}");
+    assert_eq!(filled[0].tool, "aegis.edge.daemon.release");
+    assert!(filled[0].sentence.contains("the daemon's address"));
+}
+
+/// What the warning says of each run is what the gate does: a step the run
+/// fills in does not pass every run (zaru Q-127), a fixed one does.
+#[test]
+fn the_warning_says_which_runs_ask() {
+    const WAITS: &str = "any other run waits there for an owner or an admin";
+    let command = |command: &str| {
+        let args = format!(r#"{{"command":"{command}"}}"#);
+        warning_of(
+            "edge_fleet_invoke",
+            &[
+                ("target", "group:web"),
+                ("tool", "cmd.run"),
+                ("args", args.as_str()),
+            ],
+        )
+    };
+    let filled = command("{{input.command}}");
+    assert!(filled.contains(WAITS), "{filled}");
+    assert!(!filled.contains("every run"), "{filled}");
+    for said in [
+        "In a person's own workspace such a step asks no one.",
+        "a schedule or a webhook of theirs",
+        "A run that an agent starts counts as the run the agent works in",
+        "Whoever holds the secret of a webhook that starts this workflow chooses what runs as root.",
+    ] {
+        assert!(filled.contains(said), "{filled}");
+    }
+    let fixed = command("uptime");
+    assert!(!fixed.contains(WAITS), "{fixed}");
+    assert!(!fixed.contains("webhook"), "{fixed}");
+    assert!(fixed.contains("lets every run of it call"), "{fixed}");
+}
+
+/// The same of a rule that lets agents call a root tool unattended.
+#[test]
+fn the_warning_of_an_agents_rule_says_which_runs_ask() {
+    let ruled = |tool: &str| {
+        let yaml = one_step("host_state_plan", &[("name", "web")])
+            .replace("      approval: unattended\n", "")
+            .replace(
+                "  states:\n",
+                &format!(
+                    "  approvals:\n    - tool_pattern: \"{tool}\"\n      approval: unattended\n  states:\n"
+                ),
+            );
+        let warnings = warnings_of(&yaml);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        warnings[0].sentence.clone()
+    };
+    for tool in ["aegis.host_state.apply", "aegis.edge.fleet.invoke"] {
+        let sentence = ruled(tool);
+        assert!(sentence.contains("An agent's call of it"), "{sentence}");
+        assert!(
+            sentence.contains("asks no one in a person's own workspace"),
+            "{sentence}"
+        );
+        assert!(!sentence.contains("every run"), "{sentence}");
+    }
+    let other = ruled("aegis.provider_state.apply");
+    assert!(other.contains("lets every run of it call"), "{other}");
+}
+
 async fn create(f: &Fixture, yaml: &str) -> Value {
     let mut args = serde_json::json!({
         "manifest_yaml": yaml,

@@ -181,7 +181,7 @@ impl CanvasSessionRepository for PostgresCanvasSessionRepository {
         let (mode_kind, mode_label) = workspace_mode_to_db(&session.workspace_mode);
         let status_text = status_to_db(&session.status);
 
-        sqlx::query(
+        let saved = sqlx::query(
             r#"
             INSERT INTO canvas_sessions (
                 id, tenant_id, conversation_id, workspace_volume_id,
@@ -190,7 +190,6 @@ impl CanvasSessionRepository for PostgresCanvasSessionRepository {
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             ON CONFLICT (id) DO UPDATE SET
-                tenant_id             = EXCLUDED.tenant_id,
                 conversation_id       = EXCLUDED.conversation_id,
                 workspace_volume_id   = EXCLUDED.workspace_volume_id,
                 git_binding_id        = EXCLUDED.git_binding_id,
@@ -200,6 +199,7 @@ impl CanvasSessionRepository for PostgresCanvasSessionRepository {
                 name                  = EXCLUDED.name,
                 archived              = EXCLUDED.archived,
                 last_active_at        = EXCLUDED.last_active_at
+            WHERE canvas_sessions.tenant_id = EXCLUDED.tenant_id
             "#,
         )
         .bind(session.id.0)
@@ -219,6 +219,15 @@ impl CanvasSessionRepository for PostgresCanvasSessionRepository {
         .map_err(|e| {
             RepositoryError::Database(format!("Failed to save canvas_session {}: {e}", session.id))
         })?;
+        // Only the saving tenant's own row is updated (ADR-056;
+        // aegis-architecture ITEM-476).
+        if saved.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "canvas session {} is not tenant {}'s; nothing was saved",
+                session.id,
+                session.tenant_id.as_str()
+            )));
+        }
 
         Ok(())
     }

@@ -137,7 +137,7 @@ impl PgTeamRepository {
 #[async_trait]
 impl TeamRepository for PgTeamRepository {
     async fn save(&self, team: &Team) -> Result<(), RepositoryError> {
-        sqlx::query(
+        let saved = sqlx::query(
             r#"
             INSERT INTO teams (
                 id, slug, display_name, owner_user_id, tier, tenant_id, status,
@@ -149,6 +149,7 @@ impl TeamRepository for PgTeamRepository {
                 tier = EXCLUDED.tier,
                 status = EXCLUDED.status,
                 updated_at = EXCLUDED.updated_at
+            WHERE teams.tenant_id = EXCLUDED.tenant_id
             "#,
         )
         .bind(team.id.0)
@@ -163,6 +164,15 @@ impl TeamRepository for PgTeamRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        // Only the saving tenant's own row is updated (ADR-056;
+        // aegis-architecture ITEM-476).
+        if saved.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "team {} is not tenant {}'s; nothing was saved",
+                team.id.0,
+                team.tenant_id.as_str()
+            )));
+        }
         Ok(())
     }
 

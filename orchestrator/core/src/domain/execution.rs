@@ -276,6 +276,14 @@ pub const CONTEXTS_INPUT_KEY: &str = "contexts";
 /// schema and the rendered prompt never see it.
 pub const CONVERSATION_INPUT_KEY: &str = "conversation_id";
 
+/// The reserved key of an execution's `input` that says who chose the input
+/// is not known (AEGIS ADR-164, zaru Q-127): written by a starting tool
+/// called from a run, or an agent, that does not say it, and by a schedule
+/// that does not. A starter who writes it only makes what the agent starts
+/// ask. Like `contexts`, it is the platform's: the input schema and the
+/// rendered prompt never see it.
+pub const INPUT_CHOOSER_UNKNOWN_KEY: &str = "input_chooser_unknown";
+
 /// The reserved key of an execution's `input` that names the person's
 /// profile the run carries (AEGIS ADR-140 D6): one profile id. Like
 /// `contexts`, it is the platform's and never the agent's: the input schema
@@ -744,6 +752,12 @@ impl ExecutionInput {
         self.input
             .get(PROFILE_INPUT_KEY)
             .and_then(|value| read_profile_value(value).ok())
+    }
+
+    /// Whether the record does not say who chose the input: the reserved key
+    /// [`INPUT_CHOOSER_UNKNOWN_KEY`] is there, whatever it holds.
+    pub fn input_chooser_unknown(&self) -> bool {
+        self.input.get(INPUT_CHOOSER_UNKNOWN_KEY).is_some()
     }
 
     /// The conversation the run was started from, read from the reserved

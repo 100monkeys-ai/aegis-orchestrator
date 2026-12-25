@@ -182,6 +182,15 @@ fn only_a_listed_reviewer_answers_and_not_the_runs_own_person_when_prevented() {
     let other = review_refusal(&card(false), None, "someone-else").expect("no reviewer");
     assert!(other.contains("production"), "{other}");
     assert!(review_refusal(&json!({}), None, REVIEWER).is_some());
+    // The person a pipeline's token names is its own person too (aa ITEM-299).
+    let named = |prevent: bool| {
+        let mut card = card(prevent);
+        card["started_by"] = json!({ "kind": "agent", "person": REVIEWER, "seat": null });
+        card
+    };
+    assert!(review_refusal(&named(true), None, REVIEWER).is_some());
+    assert_eq!(review_refusal(&named(true), None, "second"), None);
+    assert_eq!(review_refusal(&named(false), None, REVIEWER), None);
 }
 
 #[tokio::test]

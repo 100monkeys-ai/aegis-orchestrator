@@ -14,6 +14,7 @@ pub mod wire;
 use crate::domain::network_layer::{
     RunNetwork, RunNetworkError, RunNetworkKind, RunNetworkProvider, Subnet,
 };
+use crate::domain::runtime::RunEndpoint;
 use bollard::models::{
     EndpointIpamConfig, EndpointSettings, HostConfig, Ipam, IpamConfig, NetworkConnectRequest,
     NetworkCreateRequest, NetworkDisconnectRequest,
@@ -252,6 +253,30 @@ impl EngineSidecars {
     }
 }
 
+/// How the engine runs the network layer's container of a run: on the run's
+/// steps network `network`, with only `run_dir` of the host, and with a log
+/// of the size a step's may have.
+fn sidecar_host_config(network: &str, run_dir: &std::path::Path) -> HostConfig {
+    HostConfig {
+        network_mode: Some(network.to_string()),
+        binds: Some(vec![format!(
+            "{}:{}",
+            run_dir.display(),
+            forwarder::SIDECAR_RUN_DIR
+        )]),
+        privileged: Some(false),
+        cap_drop: Some(vec!["ALL".to_string()]),
+        security_opt: Some(vec!["no-new-privileges".to_string()]),
+        readonly_rootfs: Some(true),
+        sysctls: Some(HashMap::from([(
+            "net.ipv4.ip_unprivileged_port_start".to_string(),
+            "0".to_string(),
+        )])),
+        log_config: Some(crate::infrastructure::container_step_runner::step_log_config()),
+        ..Default::default()
+    }
+}
+
 #[async_trait::async_trait]
 impl run::SidecarRuntime for EngineSidecars {
     async fn start(
@@ -281,23 +306,7 @@ impl run::SidecarRuntime for EngineSidecars {
                 RUN_NETWORK_EXECUTION_LABEL.to_string(),
                 execution_id.to_string(),
             )])),
-            host_config: Some(HostConfig {
-                network_mode: Some(steps.name.clone()),
-                binds: Some(vec![format!(
-                    "{}:{}",
-                    run_dir.display(),
-                    forwarder::SIDECAR_RUN_DIR
-                )]),
-                privileged: Some(false),
-                cap_drop: Some(vec!["ALL".to_string()]),
-                security_opt: Some(vec!["no-new-privileges".to_string()]),
-                readonly_rootfs: Some(true),
-                sysctls: Some(HashMap::from([(
-                    "net.ipv4.ip_unprivileged_port_start".to_string(),
-                    "0".to_string(),
-                )])),
-                ..Default::default()
-            }),
+            host_config: Some(sidecar_host_config(&steps.name, run_dir)),
             networking_config: Some(NetworkingConfig {
                 endpoints_config: Some(HashMap::from([(
                     steps.name.clone(),
@@ -373,23 +382,148 @@ pub fn endpoint_settings(address: Option<Ipv4Addr>) -> EndpointSettings {
     }
 }
 
-/// The host configuration every tenant container is created with on its
-/// run's network (ADR-169 D8): that network alone, no host network, not
-/// privileged, every capability dropped, no new privileges, no extra
-/// hosts and no published ports.
-pub fn tenant_host_config(network: &RunNetwork) -> HostConfig {
+/// The host configuration a run's step is created with at `endpoint`, its
+/// place on its run's network (ADR-169 D8): that network alone, with the
+/// network layer as its DNS server, and contained as
+/// [`contained_host_config`] says.
+pub fn tenant_host_config(endpoint: &RunEndpoint, run_as_user: Option<&str>) -> HostConfig {
     HostConfig {
-        network_mode: Some(network.name.clone()),
+        network_mode: Some(endpoint.network.clone()),
+        dns: Some(vec![endpoint.nal_address.to_string()]),
+        ..contained_host_config(run_as_user)
+    }
+}
+
+/// What holds every step inside its container, on any network: not
+/// privileged, no new privileges, and every capability dropped but those its
+/// user needs (`step_capabilities`).
+pub fn contained_host_config(run_as_user: Option<&str>) -> HostConfig {
+    HostConfig {
         privileged: Some(false),
         cap_drop: Some(vec!["ALL".to_string()]),
+        cap_add: Some(super::container_step_runner::step_capabilities(run_as_user)),
         security_opt: Some(vec!["no-new-privileges".to_string()]),
         ..Default::default()
+    }
+}
+
+/// The capabilities no step or service is ever given.
+const REFUSED_CAPABILITIES: [&str; 4] = ["ALL", "NET_ADMIN", "NET_RAW", "SYS_ADMIN"];
+
+/// The setting of `host` that would let a step or a service out of its
+/// container, or none (ADR-169 D8). At `endpoint` any network but its own is
+/// one too. Nothing a manifest or the node's configuration says leads to one,
+/// so a refusal is a fault in this program.
+pub fn widened_setting(host: &HostConfig, endpoint: Option<&RunEndpoint>) -> Option<String> {
+    if host.privileged == Some(true) {
+        return Some("privileged mode".to_string());
+    }
+    let refused = |added: &&String| {
+        let name = added.to_uppercase();
+        let name = name.strip_prefix("CAP_").unwrap_or(&name);
+        REFUSED_CAPABILITIES.contains(&name)
+    };
+    if let Some(added) = host.cap_add.iter().flatten().find(refused) {
+        return Some(format!("the capability {added}"));
+    }
+    let mut options = host.security_opt.iter().flatten();
+    if !options.any(|option| option == "no-new-privileges") {
+        return Some("new privileges".to_string());
+    }
+    if host.extra_hosts.iter().flatten().next().is_some() {
+        return Some("extra hosts".to_string());
+    }
+    let mut bound = host.port_bindings.iter().flatten();
+    if bound.next().is_some() || host.publish_all_ports == Some(true) {
+        return Some("published ports".to_string());
+    }
+    let shared = |mode: &Option<String>| {
+        let mode = mode.as_deref().unwrap_or_default();
+        mode == "host" || mode.starts_with("container:")
+    };
+    if shared(&host.pid_mode) {
+        return Some("another's process list".to_string());
+    }
+    if shared(&host.ipc_mode) {
+        return Some("another's shared memory".to_string());
+    }
+    let network = host.network_mode.as_deref().unwrap_or_default();
+    match endpoint {
+        Some(endpoint) if endpoint.network != network => Some(format!("the network '{network}'")),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-169 D8: a run's container may not be created with any of these,
+    /// whoever asked for it, and the refusal names the setting.
+    #[test]
+    fn a_widened_container_is_refused_and_the_setting_is_named() {
+        let endpoint = RunEndpoint {
+            network: "aegis-run-test".to_string(),
+            address: Ipv4Addr::new(10, 89, 0, 3),
+            nal_address: Ipv4Addr::new(10, 89, 0, 2),
+        };
+        let host = tenant_host_config(&endpoint, None);
+        assert_eq!(widened_setting(&host, Some(&endpoint)), None);
+
+        type Widen = fn(&mut HostConfig);
+        let cases: [(Widen, &str); 12] = [
+            (|h| h.privileged = Some(true), "privileged"),
+            (|h| h.cap_add = one("NET_ADMIN"), "NET_ADMIN"),
+            (|h| h.cap_add = one("cap_net_raw"), "cap_net_raw"),
+            (|h| h.cap_add = one("ALL"), "ALL"),
+            (|h| h.security_opt = None, "new privileges"),
+            (|h| h.extra_hosts = one("h:host-gateway"), "extra hosts"),
+            (|h| h.publish_all_ports = Some(true), "published ports"),
+            (|h| h.port_bindings = port_80(), "published ports"),
+            (|h| h.pid_mode = Some("host".into()), "process"),
+            (|h| h.ipc_mode = Some("container:c1".into()), "memory"),
+            (|h| h.network_mode = Some("host".into()), "'host'"),
+            (|h| h.network_mode = None, "network"),
+        ];
+        for (widen, named) in cases {
+            let mut host = tenant_host_config(&endpoint, None);
+            widen(&mut host);
+            let said = widened_setting(&host, Some(&endpoint)).unwrap_or_default();
+            assert!(said.contains(named), "{named}: {said:?}");
+        }
+    }
+
+    fn one(text: &str) -> Option<Vec<String>> {
+        Some(vec![text.to_string()])
+    }
+
+    fn port_80() -> Option<HashMap<String, Option<Vec<bollard::models::PortBinding>>>> {
+        Some(HashMap::from([("80/tcp".to_string(), None)]))
+    }
+
+    /// The network layer's container keeps what holds it in, and its log has
+    /// the size a step's has.
+    #[test]
+    fn the_log_of_a_runs_network_layer_has_a_size_it_may_not_pass() {
+        let host = sidecar_host_config("run-net", std::path::Path::new("/run/aegis/1"));
+        assert_eq!(host.network_mode.as_deref(), Some("run-net"));
+        assert_eq!(
+            host.binds,
+            Some(vec![format!("/run/aegis/1:{}", forwarder::SIDECAR_RUN_DIR)])
+        );
+        assert_eq!(host.privileged, Some(false));
+        assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
+        assert_eq!(
+            host.security_opt,
+            Some(vec!["no-new-privileges".to_string()])
+        );
+        assert_eq!(host.readonly_rootfs, Some(true));
+        assert!(host.sysctls.is_some());
+        assert_eq!(
+            host.log_config,
+            Some(crate::infrastructure::container_step_runner::step_log_config())
+        );
+    }
 
     #[test]
     fn a_run_network_is_internal_and_leaves_the_engine_no_range_to_give_addresses_from() {

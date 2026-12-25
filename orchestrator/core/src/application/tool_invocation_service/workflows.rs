@@ -757,6 +757,7 @@ impl ToolInvocationService {
                             "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                             "started_at": execution.started_at,
                             "last_transition_at": execution.last_transition_at,
+                            "started_by": execution.started_by(),
                             "summary": super::summary::summarize_intent(
                                 &execution
                                     .input
@@ -831,6 +832,7 @@ impl ToolInvocationService {
                         "state_outputs": execution.state_outputs,
                         "started_at": execution.started_at,
                         "last_transition_at": execution.last_transition_at,
+                        "started_by": execution.started_by(),
                     }
                 });
                 // The run's own, under `execution`: an `error` beside it is
@@ -1079,7 +1081,7 @@ impl ToolInvocationService {
                     seal_attestation: _scope.seal_attestation.clone(),
                     workflow_id: "builtin-workflow-generator".to_string(),
                     input: payload,
-                    blackboard: None,
+                    blackboard: super::context_args::blackboard_of_unknown_input(args),
                     version: None,
                     tenant_id: Some(tenant_id.clone()),
                     security_context_name: Some("aegis-system-agent-runtime".to_string()),
@@ -2025,7 +2027,7 @@ impl ToolInvocationService {
                     seal_attestation: scope.seal_attestation.clone(),
                     workflow_id: WORKFLOW_CREATE_WORKFLOW_NAME.to_string(),
                     input: serde_json::json!({ "request": request.to_json().to_string() }),
-                    blackboard: None,
+                    blackboard: super::context_args::blackboard_of_unknown_input(args),
                     version: None,
                     tenant_id: Some(tenant_id.clone()),
                     security_context_name: Some("aegis-system-agent-runtime".to_string()),

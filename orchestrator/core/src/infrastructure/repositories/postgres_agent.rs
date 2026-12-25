@@ -203,7 +203,8 @@ impl AgentRepository for PostgresAgentRepository {
         let security_policy = serde_json::to_value(&agent.manifest.spec.security)
             .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
 
-        sqlx::query(
+        // The update applies to the saving tenant's own row only (ADR-056).
+        let saved = sqlx::query(
             r#"
             INSERT INTO agents (
                 id, tenant_id, name, version, manifest_yaml, manifest_json,
@@ -212,7 +213,6 @@ impl AgentRepository for PostgresAgentRepository {
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             ON CONFLICT (id) DO UPDATE SET
-                tenant_id = EXCLUDED.tenant_id,
                 name = EXCLUDED.name,
                 version = EXCLUDED.version,
                 manifest_yaml = EXCLUDED.manifest_yaml,
@@ -224,6 +224,7 @@ impl AgentRepository for PostgresAgentRepository {
                 description = EXCLUDED.description,
                 scope = EXCLUDED.scope,
                 updated_at = EXCLUDED.updated_at
+            WHERE agents.tenant_id = EXCLUDED.tenant_id
             "#,
         )
         .bind(agent.id.0)
@@ -243,6 +244,13 @@ impl AgentRepository for PostgresAgentRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| RepositoryError::Database(format!("Failed to save agent: {e}")))?;
+        if saved.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "agent {} is not tenant {}'s; nothing was saved",
+                agent.id.0,
+                tenant_id.as_str()
+            )));
+        }
 
         // Append to agent_versions history (append-only log of all deployed versions)
         sqlx::query(

@@ -43,7 +43,8 @@ pub const SEALED_VALUE_ARGUMENT: &str = "sealed_value";
 /// The refusal of an encrypted value that does not open.
 pub const SEALED_VALUE_UNREADABLE: &str = "The encrypted value could not be read, so nothing was saved. Reload the page and save it again.";
 
-const NO_SUBMISSION_KEY: &str =
+/// Why no encrypted value can be opened or made: the vault's fault, not the caller's.
+pub const NO_SUBMISSION_KEY: &str =
     "The workspace's key for encrypted values could not be read; nothing was saved.";
 
 /// The argument a stored write names its held value by.
@@ -171,7 +172,7 @@ pub fn staging_path(tenant: &TenantId, id: Uuid) -> SecretPath {
 /// Where a workspace keeps the key its secrets' new values are encrypted to:
 /// in its own vault, outside `secrets/` and `host-states/`, so neither store
 /// lists or reads it, and every node reads the same one.
-fn submission_key_path(tenant: &TenantId) -> SecretPath {
+pub(crate) fn submission_key_path(tenant: &TenantId) -> SecretPath {
     SecretPath::for_tenant(tenant.clone(), "kv", "secret-submission-key")
 }
 

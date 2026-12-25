@@ -229,6 +229,17 @@ const HELD_SWEEP_LOOKBACK_HOURS: i64 = PENDING_APPROVAL_TTL_HOURS + 96;
 #[async_trait]
 pub trait ApprovedCallRunner: Send + Sync {
     async fn run_approved_call(&self, request: &ToolApprovalRequest) -> Result<Value, String>;
+
+    /// The person's connections the run of a waiting call may act through,
+    /// for its card to name: those its choice holds for the remote server its
+    /// tool belongs to, empty where that names none or cannot be read. `None`
+    /// for a tool of no remote server.
+    async fn connections_of(
+        &self,
+        _request: &ToolApprovalRequest,
+    ) -> Option<Vec<crate::domain::credential::CredentialBindingId>> {
+        None
+    }
 }
 
 pub struct ToolApprovalService {
@@ -259,6 +270,13 @@ impl ToolApprovalService {
     pub fn with_workload_approvers(mut self, approvers: Arc<dyn WorkloadApprovers>) -> Self {
         self.workload_approvers = Some(approvers);
         self
+    }
+
+    /// Whether `user_sub` is one of the people who answer `tenant`'s cards: a
+    /// team's owner or an admin now, a personal workspace's person. A role
+    /// that cannot be read is none.
+    pub async fn is_approver(&self, tenant: &TenantId, user_sub: &str) -> bool {
+        self.answers_workloads(tenant, user_sub).await
     }
 
     /// Whether `user_sub` answers `tenant`'s workloads' calls.

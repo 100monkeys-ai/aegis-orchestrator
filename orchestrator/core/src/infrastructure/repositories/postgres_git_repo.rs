@@ -255,7 +255,7 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
             .transpose()
             .map_err(|e| RepositoryError::Serialization(format!("sparse_paths: {e}")))?;
 
-        sqlx::query(
+        let saved = sqlx::query(
             r#"
             INSERT INTO git_repo_bindings (
                 id, tenant_id, credential_binding_id, repo_url,
@@ -267,7 +267,6 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
             ON CONFLICT (id) DO UPDATE SET
-                tenant_id                  = EXCLUDED.tenant_id,
                 credential_binding_id      = EXCLUDED.credential_binding_id,
                 repo_url                   = EXCLUDED.repo_url,
                 git_ref_type               = EXCLUDED.git_ref_type,
@@ -292,6 +291,7 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
                         THEN git_repo_bindings.interruptions
                     ELSE 0
                 END
+            WHERE git_repo_bindings.tenant_id = EXCLUDED.tenant_id
             "#,
         )
         .bind(binding.id.0)
@@ -326,6 +326,15 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
                 binding.id
             ))
         })?;
+        // Only the saving tenant's own row is updated (ADR-056;
+        // aegis-architecture ITEM-476).
+        if saved.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "git repository binding {} is not tenant {}'s; nothing was saved",
+                binding.id,
+                binding.tenant_id.as_str()
+            )));
+        }
 
         Ok(())
     }

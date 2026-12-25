@@ -223,12 +223,13 @@ const AGENT_CAPABILITIES: &[&str] = &[
 
 /// Harden an agent container's host config (ITEM-1464): drop every
 /// capability but [`AGENT_CAPABILITIES`], forbid gaining privileges through
-/// setuid binaries, and bound its process count.
+/// setuid binaries, and bound its process count and the size of its log.
 pub(crate) fn apply_container_hardening(host_config: &mut bollard::models::HostConfig) {
     host_config.cap_drop = Some(vec!["ALL".to_string()]);
     host_config.cap_add = Some(AGENT_CAPABILITIES.iter().map(|c| c.to_string()).collect());
     host_config.security_opt = Some(vec!["no-new-privileges".to_string()]);
     host_config.pids_limit = Some(AGENT_PIDS_LIMIT);
+    host_config.log_config = Some(crate::infrastructure::container_step_runner::step_log_config());
 }
 
 /// The agent container's main process. It only keeps the container alive: the
@@ -3054,6 +3055,15 @@ mod tests {
             Some(vec!["no-new-privileges".to_string()])
         );
         assert_eq!(host_config.pids_limit, Some(super::AGENT_PIDS_LIMIT));
+        // Whatever writes to the main process's output, the log has a size.
+        let log = host_config.log_config.expect("a log configuration");
+        assert_eq!(
+            log.config
+                .expect("the log has options")
+                .get("max-size")
+                .map(String::as_str),
+            Some("100m")
+        );
         const { assert!(super::AGENT_PIDS_LIMIT > 0) };
         assert_ne!(host_config.privileged, Some(true));
     }
@@ -3671,6 +3681,125 @@ mod tests {
                 .is_some_and(|o| o.starts_with("addr=10.0.0.5,")),
             "the volume is the orchestrator's NFS export: {mount}"
         );
+    }
+
+    /// A Docker Engine API stand-in that starts a container and keeps each
+    /// request with its body. Its container holds no bootstrap: the check
+    /// for one exits 1. It runs no command.
+    async fn starting_engine(
+        socket: std::path::PathBuf,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>> {
+        use axum::http::{Method, StatusCode, Uri};
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().fallback(
+            move |method: Method, uri: Uri, body: axum::body::Bytes| {
+                let seen = seen.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    seen.lock()
+                        .unwrap()
+                        .push((format!("{method} {path}"), body.to_vec()));
+                    if path.ends_with("/version") {
+                        (StatusCode::OK, "{}")
+                    } else if method == Method::GET && path.contains("/images/") {
+                        (StatusCode::OK, r#"{"Id":"sha256:0","Config":{"User":""}}"#)
+                    } else if path.ends_with("/containers/create") {
+                        (
+                            StatusCode::CREATED,
+                            r#"{"Id":"fake-container","Warnings":[]}"#,
+                        )
+                    } else if path.ends_with("/containers/fake-container/start") {
+                        (StatusCode::NO_CONTENT, "")
+                    } else if path.ends_with("/containers/fake-container/exec") {
+                        (StatusCode::CREATED, r#"{"Id":"fake-exec"}"#)
+                    } else if path.ends_with("/exec/fake-exec/json") {
+                        (StatusCode::OK, r#"{"ExitCode":1}"#)
+                    } else if path.ends_with("/containers/fake-container/archive") {
+                        (StatusCode::OK, "")
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            r#"{"message":"not in the stand-in"}"#,
+                        )
+                    }
+                }
+            },
+        );
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        requests
+    }
+
+    /// AEGIS DEC-44 clause 3: without `bootstrap_path` the orchestrator's own
+    /// `bootstrap.py` is copied into the container and run; with it nothing is
+    /// copied, and the file at that path is run.
+    #[tokio::test]
+    async fn the_bootstrap_is_copied_and_run_unless_the_manifest_names_its_own() {
+        use crate::domain::runtime::{AgentRuntime, TaskInput};
+        const OWN: &str = "print('the orchestrator bootstrap')";
+        for (bootstrap_path, copied, run) in [
+            (None, 1, "/usr/local/bin/aegis-bootstrap"),
+            (
+                Some("/opt/agent/bootstrap.py"),
+                0,
+                "/opt/agent/bootstrap.py",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("engine.sock");
+            let requests = starting_engine(socket.clone()).await;
+            let bootstrap = dir.path().join("bootstrap.py");
+            std::fs::write(&bootstrap, OWN).unwrap();
+            let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
+                bootstrap_script: bootstrap.display().to_string(),
+                socket_path: Some(socket.display().to_string()),
+                network_mode: None,
+                orchestrator_url: "http://127.0.0.1:9".to_string(),
+                nfs_server_host: None,
+                nfs_port: 2049,
+                nfs_mountport: 2049,
+                event_bus: std::sync::Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+                credential_resolver: std::sync::Arc::new(
+                    crate::infrastructure::image_manager::NodeConfigCredentialResolver::new(
+                        Vec::new(),
+                    ),
+                ),
+                fuse_daemon: None,
+                fuse_mount_prefix: "/tmp/aegis-fuse-mounts".to_string(),
+                fuse_mount_client: None,
+            })
+            .await
+            .unwrap();
+            let mut config = sample_runtime_config();
+            config.image = "ghcr.io/example/custom:v1".to_string();
+            config.bootstrap_path = bootstrap_path.map(str::to_string);
+
+            let container = runtime.spawn(config).await.expect("the container starts");
+            let input = TaskInput {
+                prompt: "say hello".to_string(),
+                context: HashMap::new(),
+            };
+            // The stand-in runs no command, so the run itself fails; the
+            // command the engine was asked to run is what is read here.
+            let _ = runtime.execute(&container, input).await;
+
+            let requests = requests.lock().unwrap();
+            let copies: Vec<String> = requests
+                .iter()
+                .filter(|(request, _)| request.ends_with("/archive"))
+                .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+                .collect();
+            assert_eq!(copies.len(), copied, "{bootstrap_path:?}: {copies:?}");
+            assert!(copies.iter().all(|c| c.contains(OWN)), "{copies:?}");
+            let last_command = requests
+                .iter()
+                .rev()
+                .find(|(request, _)| request.ends_with("/containers/fake-container/exec"))
+                .map(|(_, body)| serde_json::from_slice::<serde_json::Value>(body).unwrap())
+                .expect("the bootstrap is run");
+            assert_eq!(last_command["Cmd"], serde_json::json!(["python", run]));
+        }
     }
 
     fn sample_agent_container_body() -> bollard::models::ContainerCreateBody {

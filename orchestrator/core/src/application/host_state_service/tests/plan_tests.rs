@@ -90,6 +90,28 @@ fn off_host(w: &World, n: u128, store: &Arc<InMemoryHostApplyStore>) -> Arc<Host
 }
 
 #[tokio::test]
+async fn an_edge_enrolled_again_is_sent_no_command_until_its_next_approval() {
+    let w = world();
+    let a = host(&w).await;
+    save(&w, &format!("{{ Node: {a} }}"), COMMANDS).await;
+    let store = Arc::new(InMemoryHostApplyStore::default());
+    let me = off_host(&w, 9, &store);
+    let (guard, sent) = fake_hub(&w, a, in_place);
+    me.run(&tenant(), "motd", false, &principal())
+        .await
+        .unwrap();
+
+    w.edges.0.lock()[0].enrolled_at += chrono::Duration::seconds(60);
+    let plan = me.run(&tenant(), "motd", true, &principal()).await.unwrap();
+
+    drop(guard);
+    let sent = sent.await.unwrap();
+    assert!(sent_ids(&sent[0]).contains(&"by-unless"), "the apply");
+    assert!(!sent_ids(&sent[1]).contains(&"by-unless"), "the plan");
+    assert!(not_checked(&plan.hosts[0]).contains(&"by-unless"));
+}
+
+#[tokio::test]
 async fn a_plan_of_a_version_not_approved_sends_no_command_and_names_each() {
     let w = world();
     let a = host(&w).await;

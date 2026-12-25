@@ -123,6 +123,8 @@ mod postgres {
     const MIGRATION_050: &str = include_str!("../../../cli/migrations/050_profile_scoping.sql");
     const MIGRATION_051: &str = include_str!("../../../cli/migrations/051_schedule_run_now.sql");
     const MIGRATION_089: &str = include_str!("../../../cli/migrations/089_profile_bounds.sql");
+    const MIGRATION_144: &str =
+        include_str!("../../../cli/migrations/144_schedule_input_chooser.sql");
 
     /// The two run tables, in the columns migration 048 touches.
     const RUN_TABLES: &str = "
@@ -186,6 +188,7 @@ mod postgres {
         pool.execute(MIGRATION_050).await.expect("migration 050");
         pool.execute(MIGRATION_051).await.expect("migration 051");
         pool.execute(MIGRATION_089).await.expect("migration 089");
+        pool.execute(MIGRATION_144).await.expect("migration 144");
         let once = scheduled_time_nullable(&pool, &schema).await;
         pool.execute(MIGRATION_051)
             .await

@@ -46,11 +46,12 @@ use crate::domain::workload_identity::{
     ALLOWED_ALGORITHMS,
 };
 use crate::domain::workload_identity_exchange::{
-    choose_binding, is_pull_request_ref, machine_subject, parse_exchange_form, run_url,
-    source_snapshot, subject_fingerprint, BindingChoice, ExchangeRefusal, MachineTokenBinding,
-    MachineTokenClaims, RefusalReason, SubjectJtiStore, WorkloadAuditAction, WorkloadAuditLog,
-    WorkloadAuditRow, CLOCK_LEEWAY_SECONDS, MACHINE_TOKEN_AUDIENCE, MACHINE_TOKEN_TRANSIT_KEY,
-    MACHINE_TOKEN_TYP, REPLAY_MARGIN_SECONDS, TOKEN_TYPE_ACCESS_TOKEN,
+    choose_binding, forget_unknown_person, is_pull_request_ref, machine_subject,
+    parse_exchange_form, run_url, source_snapshot, subject_fingerprint, BindingChoice,
+    ExchangeRefusal, MachineTokenBinding, MachineTokenClaims, RefusalReason, SubjectJtiStore,
+    WorkloadAuditAction, WorkloadAuditLog, WorkloadAuditRow, CLOCK_LEEWAY_SECONDS,
+    MACHINE_TOKEN_AUDIENCE, MACHINE_TOKEN_TRANSIT_KEY, MACHINE_TOKEN_TYP, REPLAY_MARGIN_SECONDS,
+    TOKEN_TYPE_ACCESS_TOKEN,
 };
 use crate::infrastructure::rate_limit::exchange_limits::ExchangeRateLimits;
 use crate::infrastructure::workload_identity_jwks::{IssuerKeyCache, KeyLookup};
@@ -101,6 +102,9 @@ pub struct TokenExchangeService {
     signer: NodeTokenIssuer,
     /// The machine token's `iss`: the deployment's API origin.
     token_issuer: String,
+    /// Where this deployment's own people sign in: the only issuers whose
+    /// ids a run's starter is known by (aa ITEM-299).
+    people_issuers: Vec<String>,
     limits: Arc<ExchangeRateLimits>,
 }
 
@@ -124,8 +128,16 @@ impl TokenExchangeService {
             signer: NodeTokenIssuer::new(transit, MACHINE_TOKEN_TRANSIT_KEY.to_string())
                 .with_typ(MACHINE_TOKEN_TYP),
             token_issuer,
+            people_issuers: Vec::new(),
             limits,
         }
+    }
+
+    /// Name a run's starter by the ids of `issuers`, the deployment's own
+    /// sign-in realms. Without any, no run names its person.
+    pub fn with_people_issuers(mut self, issuers: Vec<String>) -> Self {
+        self.people_issuers = issuers;
+        self
     }
 
     /// Answer one exchange request from `client` (the address core trusts).
@@ -349,6 +361,8 @@ impl TokenExchangeService {
             .run_url_template
             .as_deref()
             .and_then(|t| run_url(t, &claims));
+        let mut src = source_snapshot(issuer.spec.kind, &claims, &binding.spec, run);
+        forget_unknown_person(&mut src, &self.people_issuers);
         let machine = MachineTokenClaims {
             iss: self.token_issuer.clone(),
             aud: MACHINE_TOKEN_AUDIENCE.to_string(),
@@ -361,7 +375,7 @@ impl TokenExchangeService {
             jti: issued_jti.clone(),
             iat: issued_at,
             exp: issued_at + i64::from(binding.spec.token_ttl_seconds),
-            src: source_snapshot(issuer.spec.kind, &claims, &binding.spec, run),
+            src,
             src_fp: subject_fingerprint(token),
         };
         let access_token = self
