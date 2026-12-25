@@ -1,7 +1,7 @@
 //! The repository an in-process (libgit2) git call to a remote runs from.
 //!
 //! A fetch or a push of a working tree needs that tree's objects and refs,
-//! and nothing else of it. [`OwnRepository`] is a bare repository in a
+//! and nothing else of it. `OwnRepository` is a bare repository in a
 //! directory of its own that shares them and whose configuration is written
 //! here, so the remote a call reaches is the one its caller names. The git
 //! steps do the same in their script (`git_clone_executor`).
