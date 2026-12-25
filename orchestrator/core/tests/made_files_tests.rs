@@ -357,6 +357,58 @@ async fn without_room_the_file_can_be_fetched_until_the_runs_volume_goes() {
     assert!(matches!(gone, Err(FileOperationsError::NotFound(_))));
 }
 
+/// The place in the person's own files where the copy of [`REPORT`] is.
+fn copy_of(w: &World, run: &Execution) -> PathBuf {
+    let id = run.id.0.simple().to_string();
+    let folder = format!("made/{}-{}", run.started_at.format("%Y-%m-%d"), &id[..8]);
+    w.root
+        .join(format!("hosts/{}/{folder}/Müller 1/report.pdf", w.own))
+}
+
+/// A copy that was stopped when its file had just been created stays empty.
+#[tokio::test]
+async fn an_empty_copy_does_not_pass_for_a_file_that_was_not_empty() {
+    let w = World::with_room_for(1024).await;
+    let (run, volume) = w.run(PDF).await;
+    w.made.keep(&run).await;
+    let copy = copy_of(&w, &run);
+    std::fs::write(&copy, b"").unwrap();
+
+    assert_eq!(w.read(&run).await.unwrap(), PDF);
+    let place = w.place(&run).await;
+    assert!(matches!(place, FilePlace::Temporary { .. }), "{place:?}");
+
+    // Copied again, it is whole.
+    w.made.keep(&run).await;
+    assert_eq!(std::fs::read(&copy).unwrap(), PDF);
+    let place = w.place(&run).await;
+    assert!(matches!(place, FilePlace::Kept { .. }), "{place:?}");
+
+    std::fs::write(&copy, b"").unwrap();
+    w.expire(volume).await;
+    assert_eq!(w.place(&run).await, FilePlace::Gone);
+    let gone = w.read(&run).await;
+    assert!(
+        matches!(gone, Err(FileOperationsError::NotFound(_))),
+        "{gone:?}"
+    );
+}
+
+/// A file the run made empty, and a copy the person has changed since.
+#[tokio::test]
+async fn a_copy_that_is_as_it_should_be_is_the_file_whatever_its_size() {
+    let w = World::with_room_for(1024).await;
+    for (made, now) in [(&b""[..], &b""[..]), (PDF, &b"mine"[..])] {
+        let (run, _) = w.run(made).await;
+        w.made.keep(&run).await;
+        std::fs::write(copy_of(&w, &run), now).unwrap();
+
+        assert_eq!(w.read(&run).await.unwrap(), now);
+        let place = w.place(&run).await;
+        assert!(matches!(place, FilePlace::Kept { .. }), "{place:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_run_nobody_started_leaves_nothing_in_anybodys_files() {
     let w = World::with_room_for(1024).await;

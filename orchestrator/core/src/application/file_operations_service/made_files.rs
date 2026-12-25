@@ -243,21 +243,29 @@ impl FileOperationsService {
 
     /// The kept copy of the file `execution` made at `path` in its container:
     /// the volume, whose it is, and the path in it. `None` for anybody but
-    /// that person.
+    /// that person, and for an empty copy of a file that was not empty: it was
+    /// stopped when its file had just been created (ITEM-468).
     pub(super) async fn kept_file(
         &self,
         execution: &Execution,
         person: Option<&str>,
         path: &str,
     ) -> Result<Option<(Volume, String, String)>, FileOperationsError> {
-        let Some(path) = made_path(execution, path) else {
+        let Some(kept) = made_path(execution, path) else {
             return Ok(None);
         };
         let Some((volume, owner)) = self.chat_attachments_of(execution, person).await? else {
             return Ok(None);
         };
-        match self.fsal.getattr_for_user(&volume, &path).await {
-            Ok(attrs) if attrs.file_type == FileType::File => Ok(Some((volume, owner, path))),
+        match self.fsal.getattr_for_user(&volume, &kept).await {
+            Ok(attrs) if attrs.file_type == FileType::File => {
+                let cut_off = attrs.size == 0
+                    && execution
+                        .produced_files()
+                        .iter()
+                        .any(|file| file.path == path && file.size_bytes > 0);
+                Ok((!cut_off).then_some((volume, owner, kept)))
+            }
             Ok(_) => Ok(None),
             Err(e) if is_missing(&e) => Ok(None),
             Err(e) => Err(e.into()),
