@@ -28,8 +28,10 @@ pub const UNNAMED_CPU_MILLIS: u64 = 1_000;
 /// What a step or service that names no memory counts as, and is limited to.
 pub const UNNAMED_MEMORY_BYTES: u64 = 2 * GIB;
 
-/// How long a state waits for room before it fails.
-pub const WAITS_AT_MOST: Duration = Duration::from_secs(3600);
+/// How long a state waits for room before it fails: long enough for the
+/// pipelines one cut starts to run one after another on the server that can
+/// hold their steps.
+pub const WAITS_AT_MOST: Duration = Duration::from_secs(6 * 3600);
 
 /// The memory a server keeps for production where no operator said what it
 /// lends, out of what is available when its core starts.

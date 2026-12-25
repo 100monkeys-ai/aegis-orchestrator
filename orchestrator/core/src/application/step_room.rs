@@ -106,13 +106,15 @@ pub struct StepRooms {
 }
 
 /// How long a state that has waited `waited` waits before it asks again:
-/// often at first, and seldom enough later that an hour of waiting stays
-/// small in the run's history.
+/// often at first, and seldom enough later that six hours of waiting stay
+/// small in the run's history. Always well within the two minutes after which
+/// a state that has not asked again loses its place.
 fn ask_again_after(waited: Duration) -> Duration {
     Duration::from_secs(match waited.as_secs() {
         0..=59 => 5,
         60..=599 => 15,
-        _ => 30,
+        600..=3599 => 30,
+        _ => 60,
     })
 }
 
@@ -429,7 +431,7 @@ spec:
     }
 
     #[tokio::test]
-    async fn a_step_that_finds_the_server_full_waits_an_hour_and_then_fails() {
+    async fn a_step_that_finds_the_server_full_waits_six_hours_and_then_fails() {
         let (one, service) = rooms(12, 6, 90);
         assert_eq!(service.refuse_start(&workflow()).await, None);
         assert_eq!(
@@ -454,11 +456,20 @@ spec:
             }]
         );
 
-        let (one, service) = rooms(12, 6, 3_600);
-        let RoomAnswer::Refused(sentence) = check(&service).await else {
-            panic!("an hour is the most a step waits");
+        // One cut starts the pipelines of many trees, whose steps run one after
+        // another on the one large server.
+        let (one, service) = rooms(12, 6, 21_599);
+        let RoomAnswer::Waits { ask_again, .. } = check(&service).await else {
+            panic!("it waits for six hours");
         };
-        assert!(sentence.contains("for 60 minutes"), "{sentence}");
+        assert_eq!(ask_again, Duration::from_secs(60));
+        assert!(one.given_back.lock().is_empty(), "it keeps its place");
+
+        let (one, service) = rooms(12, 6, 21_600);
+        let RoomAnswer::Refused(sentence) = check(&service).await else {
+            panic!("six hours is the most a step waits");
+        };
+        assert!(sentence.contains("for 360 minutes"), "{sentence}");
         assert_eq!(*one.given_back.lock(), vec!["CHECK".to_string()]);
     }
 
@@ -478,8 +489,8 @@ spec:
             (
                 12,
                 6,
-                3_600,
-                "That server did not have that much free for 60 minutes; it has 6 GiB and 8 CPUs free now. Run it again later, or ask for less.",
+                21_600,
+                "That server did not have that much free for 360 minutes; it has 6 GiB and 8 CPUs free now. Run it again later, or ask for less.",
             ),
         ] {
             let (_, service) = rooms(lends, taken, waited);
