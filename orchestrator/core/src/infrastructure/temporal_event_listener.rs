@@ -84,6 +84,15 @@ const EVENT_TYPE_WORKFLOW_CONCURRENCY_WAITING: &str = "WorkflowConcurrencyWaitin
 /// associated artifact set or storage location.
 const VALIDATION_FEEDBACK_FILE_NAME: &str = "validation_feedback";
 
+/// Where the end of a run its engine ended stands in the run's events: after
+/// every event the run itself could have sent, and the same each time.
+const ENDED_BY_ENGINE_SEQUENCE: i64 = i32::MAX as i64;
+
+/// Why such a run failed.
+const ENDED_BY_ENGINE: &str =
+    "This run stopped without reporting its end. Some or all of its steps may have \
+     finished. Check them before you run it again.";
+
 /// How long core may take to handle one event from the worker before
 /// `POST /v1/temporal-events` answers 503 so the worker retries: under the
 /// worker's own 30 s publish timeout.
@@ -634,6 +643,44 @@ impl TemporalEventListener {
             .context("Failed to persist execution event")?;
 
         Ok(())
+    }
+
+    /// End the record of a run its workflow engine no longer runs, as the
+    /// run's own failure would. `false` when the record is gone or has ended.
+    pub async fn end_without_engine(&self, execution_id: ExecutionId) -> Result<bool> {
+        let Some(tenant_id) = self
+            .execution_repository
+            .find_tenant_id_by_execution(execution_id)
+            .await
+            .context("Failed to resolve workflow execution tenant")?
+        else {
+            return Ok(false);
+        };
+        let Some(current) = self
+            .execution_repository
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .context("Failed to load workflow execution")?
+        else {
+            return Ok(false);
+        };
+        if matches!(
+            current.status,
+            ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
+        ) {
+            return Ok(false);
+        }
+        self.handle_event(TemporalEventPayload {
+            event_type: "WorkflowExecutionFailed".to_string(),
+            execution_id: execution_id.to_string(),
+            temporal_sequence_number: ENDED_BY_ENGINE_SEQUENCE,
+            workflow_id: Some(current.workflow_id.to_string()),
+            error: Some(ENDED_BY_ENGINE.to_string()),
+            timestamp: Utc::now().to_rfc3339(),
+            ..Default::default()
+        })
+        .await?;
+        Ok(true)
     }
 
     async fn reconcile_terminal_workflow_event(

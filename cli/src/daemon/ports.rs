@@ -111,9 +111,27 @@ impl TemporalRunControl for TemporalGrpcRunControl<'_> {
     }
 }
 
+/// Whether Temporal still runs a run, for the runs it may have ended without
+/// a word.
+pub(crate) struct TemporalRuns {
+    pub(crate) config: NodeConfigManifest,
+}
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::ended_runs::EngineRuns for TemporalRuns {
+    async fn is_open(&self, run: ExecutionId) -> Result<bool> {
+        let control = TemporalGrpcRunControl {
+            config: &self.config,
+        };
+        Ok(control.run(run).await? == TemporalRun::Open)
+    }
+}
+
 /// Reads a DescribeWorkflowExecution answer: an open run (running or
 /// paused) is [`TemporalRun::Open`]; a closed run, or none by that id
-/// (`NOT_FOUND`), is [`TemporalRun::Gone`]; any other error is an error.
+/// (`NOT_FOUND`), is [`TemporalRun::Gone`]; any other error is an error, and
+/// so are a namespace that is not found and an answer without a status, which
+/// say nothing of the run.
 pub(crate) fn temporal_run_from_describe(
     described: std::result::Result<DescribeWorkflowExecutionResponse, tonic::Status>,
 ) -> Result<TemporalRun> {
@@ -123,6 +141,9 @@ pub(crate) fn temporal_run_from_describe(
                 .workflow_execution_info
                 .map(|info| info.status)
                 .unwrap_or_default();
+            if status == WorkflowExecutionStatus::Unspecified as i32 {
+                anyhow::bail!("Temporal described the workflow's run without a status");
+            }
             if status == WorkflowExecutionStatus::Running as i32
                 || status == WorkflowExecutionStatus::Paused as i32
             {
@@ -131,7 +152,12 @@ pub(crate) fn temporal_run_from_describe(
                 Ok(TemporalRun::Gone)
             }
         }
-        Err(status) if status.code() == tonic::Code::NotFound => Ok(TemporalRun::Gone),
+        Err(status)
+            if status.code() == tonic::Code::NotFound
+                && !status.message().to_lowercase().contains("namespace") =>
+        {
+            Ok(TemporalRun::Gone)
+        }
         Err(status) => Err(anyhow::anyhow!(
             "Failed to describe the workflow's Temporal run: {status}"
         )),
@@ -598,6 +624,22 @@ mod tests {
             TemporalRun::Gone
         );
         assert!(temporal_run_from_describe(Err(tonic::Status::unavailable("down"))).is_err());
+        assert!(
+            temporal_run_from_describe(Err(tonic::Status::not_found(
+                "Namespace aegis is not found."
+            )))
+            .is_err(),
+            "a namespace that is not there says nothing of the run"
+        );
+        for unsaid in [
+            DescribeWorkflowExecutionResponse::default(),
+            described(WorkflowExecutionStatus::Unspecified),
+        ] {
+            assert!(
+                temporal_run_from_describe(Ok(unsaid)).is_err(),
+                "an answer without a status says nothing of the run"
+            );
+        }
     }
 
     /// Regression (ITEM-1461, ADR-025/ADR-097): `remove_workflow_execution`

@@ -1,0 +1,106 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # Runs their workflow engine ended without a word
+//!
+//! A run says itself that it ended, and its record follows. A run the engine
+//! ends (at the limit of its history, by its time limit, or because an
+//! operator terminated it) runs no more code, so it says nothing: its record
+//! would stay unfinished, and the room its steps hold on servers would stay
+//! taken. This duty asks the engine about every unfinished run that holds
+//! room or whose steps stopped asking for it, and ends the record of one the
+//! engine no longer runs. What a run's end gives back is given back by that.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use uuid::Uuid;
+
+use crate::domain::execution::ExecutionId;
+use crate::infrastructure::temporal_event_listener::TemporalEventListener;
+
+/// How often the engine is asked. A run is ended when it was gone in two
+/// passes that follow each other, so its own last word has this long to arrive.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(300);
+
+/// How long the engine has to answer for one run.
+const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+
+/// The unfinished runs whose steps hold room on a server, or wait for it and
+/// have stopped asking.
+#[async_trait]
+pub trait RunsWithRoom: Send + Sync {
+    async fn unfinished(&self) -> anyhow::Result<Vec<Uuid>>;
+}
+
+/// Whether the workflow engine still runs a run. An engine that cannot say
+/// is an error, never a run that is gone.
+#[async_trait]
+pub trait EngineRuns: Send + Sync {
+    async fn is_open(&self, run: ExecutionId) -> anyhow::Result<bool>;
+}
+
+pub struct EndedRuns {
+    runs: Arc<dyn RunsWithRoom>,
+    engine: Arc<dyn EngineRuns>,
+    records: Arc<TemporalEventListener>,
+    /// The runs that were gone in the last pass.
+    gone: Mutex<HashSet<Uuid>>,
+}
+
+impl EndedRuns {
+    pub fn new(
+        runs: Arc<dyn RunsWithRoom>,
+        engine: Arc<dyn EngineRuns>,
+        records: Arc<TemporalEventListener>,
+    ) -> Self {
+        Self {
+            runs,
+            engine,
+            records,
+            gone: Mutex::default(),
+        }
+    }
+
+    pub async fn sweep(&self) {
+        let runs = match self.runs.unfinished().await {
+            Ok(runs) => runs,
+            Err(e) => {
+                tracing::warn!(error = %e, "the runs that hold room could not be read");
+                return;
+            }
+        };
+        let before = std::mem::take(&mut *self.gone.lock());
+        let mut gone = HashSet::new();
+        for run in runs {
+            let asked = self.engine.is_open(ExecutionId(run));
+            let Ok(answer) = tokio::time::timeout(ANSWER_WITHIN, asked).await else {
+                // The other runs would wait as long, each for nothing.
+                tracing::warn!(execution_id = %run, "the workflow engine does not answer; its runs are asked for in the next pass");
+                break;
+            };
+            match answer {
+                Ok(true) => {}
+                Ok(false) if !before.contains(&run) => {
+                    gone.insert(run);
+                }
+                Ok(false) => match self.records.end_without_engine(ExecutionId(run)).await {
+                    Ok(true) => {
+                        tracing::warn!(execution_id = %run, "the workflow engine no longer runs this run; its record was ended");
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::error!(execution_id = %run, error = %e, "a run the workflow engine no longer runs could not be ended");
+                        gone.insert(run);
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(execution_id = %run, error = %e, "the workflow engine did not say whether it runs this run");
+                }
+            }
+        }
+        *self.gone.lock() = gone;
+    }
+}

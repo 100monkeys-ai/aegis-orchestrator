@@ -168,9 +168,10 @@ impl ClusterDutyName {
     pub const VAULT_ORPHAN_REPORT: Self = Self("vault-orphan-report");
     pub const WORKLOAD_IDENTITY_JTI_GC: Self = Self("workload-identity-jti-gc");
     pub const LEFT_UPLOAD_CLEANUP: Self = Self("left-upload-cleanup");
+    pub const ENDED_RUNS: Self = Self("ended-runs");
 
     /// Every cluster duty this binary knows (ADR-152 D2.4).
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::VOLUME_TTL_CLEANUP,
         Self::RATE_LIMIT_COUNTER_CLEANUP,
         Self::DISCOVERY_BACKFILL,
@@ -184,6 +185,7 @@ impl ClusterDutyName {
         Self::VAULT_ORPHAN_REPORT,
         Self::WORKLOAD_IDENTITY_JTI_GC,
         Self::LEFT_UPLOAD_CLEANUP,
+        Self::ENDED_RUNS,
     ];
 
     /// A name for a duty the catalogue above does not hold (tests).
@@ -295,6 +297,7 @@ mod tests {
                 "vault-orphan-report",
                 "workload-identity-jti-gc",
                 "left-upload-cleanup",
+                "ended-runs",
             ]
         );
     }

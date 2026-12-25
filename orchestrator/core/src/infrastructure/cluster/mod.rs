@@ -6,6 +6,7 @@ pub mod adoption_repo;
 pub mod call_attestation;
 pub mod cluster_tls;
 pub mod config_repo;
+pub mod ended_runs_repo;
 pub mod enrolment_token_repo;
 pub mod event_relay;
 pub mod grpc_client;

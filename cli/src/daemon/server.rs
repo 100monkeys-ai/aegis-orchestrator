@@ -3659,6 +3659,28 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         state_services.set_service_resources(step_rooms.clone());
         tool_invocation_service_builder =
             tool_invocation_service_builder.with_step_rooms(step_rooms);
+        if temporal_required {
+            use aegis_orchestrator_core::application::ended_runs::{EndedRuns, SWEEP_INTERVAL};
+            let ended = Arc::new(EndedRuns::new(
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::cluster::ended_runs_repo::PgRunsWithRoom::new(
+                        pool.clone(),
+                    ),
+                ),
+                Arc::new(crate::daemon::ports::TemporalRuns {
+                    config: config.clone(),
+                }),
+                temporal_event_listener.clone(),
+            ));
+            duty_runner.register(
+                aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::ENDED_RUNS,
+                aegis_orchestrator_core::application::cluster::DutySchedule::every(SWEEP_INTERVAL),
+                move |_fence| {
+                    let ended = ended.clone();
+                    async move { ended.sweep().await }
+                },
+            );
+        }
     }
     {
         let sweeper = tool_approval_service.clone();

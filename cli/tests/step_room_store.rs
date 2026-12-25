@@ -273,6 +273,55 @@ async fn a_run_that_ended_without_giving_its_room_back_holds_none() {
     db.drop().await;
 }
 
+/// Of the runs on record as unfinished, those are looked at that hold room,
+/// and those whose waiting steps have stopped asking.
+#[tokio::test]
+async fn unfinished_runs_that_hold_room_or_stopped_asking_are_named() {
+    use aegis_orchestrator_core::application::ended_runs::RunsWithRoom;
+    use aegis_orchestrator_core::infrastructure::cluster::ended_runs_repo::PgRunsWithRoom;
+
+    let Some(db) = Db::new().await else { return };
+    let only = db.member(Some(gib(8, 4))).await;
+    let rooms = db.rooms();
+    let named = PgRunsWithRoom::new(db.pool.clone());
+    let (holds, silent, asks) = (db.run().await, db.run().await, db.run().await);
+    let took = rooms.take(&ask(holds, "TEST", gib(8, 4))).await.unwrap();
+    assert_eq!(took.choice, Choice::On(only));
+    for waits in [silent, asks] {
+        rooms.take(&ask(waits, "TEST", gib(8, 4))).await.unwrap();
+    }
+    sqlx::query(
+        "UPDATE step_room SET last_asked_at = now() - interval '6 minutes' WHERE execution_id = $1",
+    )
+    .bind(silent)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let mut found = named.unfinished().await.unwrap();
+    found.sort();
+    let mut expected = vec![holds, silent];
+    expected.sort();
+    assert_eq!(found, expected);
+
+    sqlx::query("UPDATE workflow_executions SET status = 'failed' WHERE id = $1")
+        .bind(holds)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(named.unfinished().await.unwrap(), vec![silent]);
+    assert_eq!(
+        rooms
+            .take(&ask(asks, "TEST", gib(8, 4)))
+            .await
+            .unwrap()
+            .choice,
+        Choice::On(only),
+        "the room of the run that ended is lent again"
+    );
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn a_member_that_drains_or_restarts_gets_no_step_and_one_that_left_does_not_count() {
     let Some(db) = Db::new().await else { return };
