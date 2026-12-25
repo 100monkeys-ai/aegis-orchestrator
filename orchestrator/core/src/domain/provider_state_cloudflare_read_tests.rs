@@ -289,6 +289,80 @@ fn a_worker_route_plans_in_place() {
     );
 }
 
+const ORIGIN_PULLS: &str =
+    "{ id: aop, kind: zone_setting, zone: myzaru.com, setting: tls_client_auth, value: \"on\" }";
+
+/// The setting's read, answering `value`, and what its PATCH answers.
+fn setting_rules(value: &str, patched: Value) -> Value {
+    let path = format!("/zones/{ZONE_ID}/settings/tls_client_auth");
+    json!([
+        zone_rule(),
+        { "path": path, "answer": ok(json!({ "id": "tls_client_auth", "value": value, "editable": true })) },
+        { "method": "PATCH", "path": path, "answer": patched },
+    ])
+}
+
+/// A zone's setting that has the declared value is in place, and an apply
+/// writes nothing.
+#[test]
+fn a_zone_setting_with_its_declared_value_is_in_place() {
+    for check in [true, false] {
+        let ran = run(
+            &code_of(ORIGIN_PULLS, check),
+            setting_rules("on", refused()),
+        );
+        assert_eq!(
+            (ran.status(), ran.diff()),
+            ("ok", "in place"),
+            "{}",
+            ran.out
+        );
+        assert!(!ran.wrote(), "check {check}: wrote {:?}", ran.sent);
+    }
+}
+
+/// A plan names the setting, the value it has and the value it would get, and
+/// writes nothing; an apply sends one PATCH and names the same.
+#[test]
+fn a_zone_setting_says_from_what_to_what_it_changes() {
+    let patched = ok(json!({ "id": "tls_client_auth", "value": "on" }));
+    let plan = run(
+        &code_of(ORIGIN_PULLS, true),
+        setting_rules("off", patched.clone()),
+    );
+    assert_eq!(plan.status(), "changed", "{}", plan.out);
+    assert_eq!(
+        plan.diff(),
+        r#"would set tls_client_auth from "off" to "on""#
+    );
+    assert!(!plan.wrote(), "a plan wrote {:?}", plan.sent);
+
+    let apply = run(&code_of(ORIGIN_PULLS, false), setting_rules("off", patched));
+    assert_eq!(apply.status(), "changed", "{}", apply.out);
+    assert_eq!(apply.diff(), r#"set tls_client_auth from "off" to "on""#);
+    let writes: Vec<_> = apply
+        .sent
+        .iter()
+        .filter(|s| !s.starts_with("GET "))
+        .collect();
+    assert_eq!(
+        writes,
+        [&format!("PATCH /zones/{ZONE_ID}/settings/tls_client_auth")]
+    );
+}
+
+/// A change Cloudflare refuses fails the object with its errors: it is never
+/// answered as set.
+#[test]
+fn a_refused_zone_setting_change_fails_with_cloudflares_errors() {
+    let ran = run(
+        &code_of(ORIGIN_PULLS, false),
+        setting_rules("off", refused()),
+    );
+    assert_eq!(ran.status(), "failed", "{}", ran.out);
+    assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
+}
+
 /// A refused zone lookup fails the object with Cloudflare's errors, not
 /// "no zone".
 #[test]

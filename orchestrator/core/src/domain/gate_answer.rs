@@ -15,6 +15,9 @@
 //! never starts a run as a person and a workload never answers an approval
 //! (`IdentityKind::Workload`), so neither answers a gate, whatever its
 //! subject. A run that records no starter is answered by an operator alone.
+//!
+//! An `aegis:readonly` operator answers no gate at all (AEGIS DEC-73 c14,
+//! CLAUSE-1075: it cannot approve or reject a human-approval request).
 
 use crate::domain::iam::{IdentityKind, UserIdentity};
 
@@ -27,6 +30,17 @@ pub fn may_answer_gate(
     caller: Option<&UserIdentity>,
     operator: bool,
 ) -> bool {
+    // AEGIS DEC-73 c14 (CLAUSE-1075): an `aegis:readonly` operator answers
+    // no gate, as an operator or as the run's starter (ITEM-260).
+    if let Some(UserIdentity {
+        identity_kind: IdentityKind::Operator { aegis_role },
+        ..
+    }) = caller
+    {
+        if !aegis_role.decides_approvals() {
+            return false;
+        }
+    }
     if operator {
         return true;
     }
@@ -75,6 +89,34 @@ mod tests {
     fn nobody_but_an_operator_answers_a_run_with_no_starter() {
         assert!(!may_answer_gate(None, Some(&person("a")), false));
         assert!(!may_answer_gate(Some("a"), None, false));
+    }
+
+    /// AEGIS DEC-73 c14 (CLAUSE-1075): `aegis:readonly` cannot approve or
+    /// reject a human-approval request. A Readonly operator answers no gate,
+    /// whether the answer path judges it an operator or it started the run
+    /// itself; `aegis:operator` and `aegis:admin` still answer any run their
+    /// tenant check admits (aegis-architecture ITEM-260).
+    #[test]
+    fn an_aegis_readonly_operator_answers_no_gate() {
+        use crate::domain::iam::AegisRole;
+        let operator = |role: AegisRole| {
+            let mut identity = person("op");
+            identity.identity_kind = IdentityKind::Operator { aegis_role: role };
+            identity
+        };
+        let readonly = operator(AegisRole::Readonly);
+        assert!(!may_answer_gate(Some("a"), Some(&readonly), true));
+        assert!(!may_answer_gate(None, Some(&readonly), true));
+        assert!(!may_answer_gate(Some("op"), Some(&readonly), false));
+        assert!(!may_answer_gate(Some("op"), Some(&readonly), true));
+        for role in [AegisRole::Admin, AegisRole::Operator] {
+            assert!(may_answer_gate(
+                Some("a"),
+                Some(&operator(role.clone())),
+                true
+            ));
+            assert!(may_answer_gate(None, Some(&operator(role)), true));
+        }
     }
 
     #[test]

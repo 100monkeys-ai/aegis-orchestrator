@@ -31,20 +31,19 @@
 //! - **Layer:** Interface / Presentation Layer
 //! - **Purpose:** Implements internal responsibilities for main
 
-use aegis_orchestrator_core::domain::node_config::{LoggingConfig, OtlpProtocol};
+use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use opentelemetry_otlp::{LogExporter, WithExportConfig, WithHttpConfig, WithTonicConfig};
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use std::path::PathBuf;
-use std::time::Duration;
 use tracing::{info, warn};
 use tracing_subscriber::{filter::FilterExt, layer::SubscriberExt, util::SubscriberInitExt, Layer};
 
 mod auth;
 mod commands;
 mod daemon;
+mod log_export;
 mod low_ports;
 mod output;
 mod util;
@@ -325,14 +324,7 @@ async fn run() -> Result<()> {
         };
 
     // Initialize logging
-    let log_provider = init_logging(
-        &cli.log_level,
-        config
-            .spec
-            .observability
-            .as_ref()
-            .and_then(|o| o.logging.as_ref()),
-    )?;
+    let log_provider = init_logging(&cli.log_level, &config)?;
 
     // Handle daemon mode (background service)
     if cli.daemon {
@@ -499,7 +491,7 @@ async fn run() -> Result<()> {
 }
 
 /// Initialize tracing subscriber for logging
-fn init_logging(level: &str, config: Option<&LoggingConfig>) -> Result<Option<SdkLoggerProvider>> {
+fn init_logging(level: &str, node: &NodeConfigManifest) -> Result<Option<SdkLoggerProvider>> {
     // Each layer carries its own filter, so the database timing layer sees
     // sqlx's TRACE timings that the log output and its export leave out.
     let log_filter = || {
@@ -519,90 +511,13 @@ fn init_logging(level: &str, config: Option<&LoggingConfig>) -> Result<Option<Sd
         .with(fmt_layer.with_filter(log_filter()?))
         .with(daemon::db_timing::db_timing_layer());
 
-    if let Some(cfg) = config {
-        if let Some(endpoint) = &cfg.otlp_endpoint {
-            let exporter = match cfg.otlp_protocol {
-                OtlpProtocol::Grpc => {
-                    let mut exporter_builder = LogExporter::builder()
-                        .with_tonic()
-                        .with_endpoint(endpoint.expose())
-                        .with_timeout(Duration::from_millis(cfg.batch.export_timeout_ms));
-
-                    let mut metadata = tonic::metadata::MetadataMap::new();
-                    for (k, v) in &cfg.otlp_headers {
-                        use std::str::FromStr;
-                        if let (Ok(key), Ok(val)) = (
-                            tonic::metadata::MetadataKey::from_str(k),
-                            tonic::metadata::MetadataValue::from_str(v.expose()),
-                        ) {
-                            metadata.insert(key, val);
-                        }
-                    }
-                    if !metadata.is_empty() {
-                        exporter_builder = exporter_builder.with_metadata(metadata);
-                    }
-
-                    if let Some(ca) = &cfg.tls.ca_cert_path {
-                        let pem = std::fs::read(ca).with_context(|| {
-                            format!(
-                                "Failed to read OTLP gRPC CA certificate from path: {}",
-                                ca.display()
-                            )
-                        })?;
-                        let cert = tonic::transport::Certificate::from_pem(pem);
-                        let tls_config =
-                            tonic::transport::ClientTlsConfig::new().ca_certificate(cert);
-                        exporter_builder = exporter_builder.with_tls_config(tls_config);
-                    }
-
-                    exporter_builder
-                        .build()
-                        .context("Failed to build OTLP gRPC log exporter")?
-                }
-                OtlpProtocol::Http => {
-                    let mut exporter_builder = LogExporter::builder()
-                        .with_http()
-                        .with_endpoint(endpoint.expose())
-                        .with_timeout(Duration::from_millis(cfg.batch.export_timeout_ms));
-
-                    let mut headers = std::collections::HashMap::new();
-                    for (k, v) in &cfg.otlp_headers {
-                        headers.insert(k.clone(), v.expose().to_string());
-                    }
-                    if !headers.is_empty() {
-                        exporter_builder = exporter_builder.with_headers(headers);
-                    }
-
-                    exporter_builder
-                        .build()
-                        .context("Failed to build OTLP HTTP log exporter")?
-                }
-            };
-
-            let batch_config = opentelemetry_sdk::logs::BatchConfigBuilder::default()
-                .with_max_queue_size(cfg.batch.max_queue_size)
-                .with_scheduled_delay(Duration::from_millis(cfg.batch.scheduled_delay_ms))
-                .with_max_export_batch_size(cfg.batch.max_export_batch_size)
-                .build();
-
-            let processor = opentelemetry_sdk::logs::BatchLogProcessor::builder(exporter)
-                .with_batch_config(batch_config)
-                .build();
-
-            let provider = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
-                .with_log_processor(processor)
-                .with_resource(
-                    opentelemetry_sdk::Resource::builder_empty()
-                        .with_attribute(opentelemetry::KeyValue::new(
-                            "service.name",
-                            cfg.service_name
-                                .clone()
-                                .unwrap_or_else(|| "aegis-orchestrator".to_string()),
-                        ))
-                        .build(),
-                )
-                .build();
-
+    let logging = node
+        .spec
+        .observability
+        .as_ref()
+        .and_then(|o| o.logging.as_ref());
+    if let Some(cfg) = logging {
+        if let Some(provider) = log_export::provider(node, cfg)? {
             let otlp_layer =
                 opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&provider);
             let min_level_filter = tracing_subscriber::EnvFilter::new(&cfg.min_level);

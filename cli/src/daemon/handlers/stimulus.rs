@@ -485,6 +485,19 @@ async fn start_registered_delivery(
                 .into_response()
         }
     };
+    // The run acts as the source's owner, so an owner who has left the
+    // source's team starts nothing more in it, as a schedule's fire does
+    // (aegis-architecture ITEM-329). The refusal is not success, so the
+    // delivery's records are released (`settle_delivery`).
+    if let Some(sentence) = sources.owner_left(&registered).await {
+        warn!(source = %source, tenant = %guard.tenant_id, reason = %sentence,
+            "webhook delivery refused: its source's owner may not act in its workspace");
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "source_owner_left", "message": sentence })),
+        )
+            .into_response();
+    }
     let names: std::collections::BTreeMap<String, String> = headers
         .iter()
         .filter_map(|(k, v)| {
@@ -833,6 +846,28 @@ mod unregistered_source_tests {
         assert!(
             once < started,
             "the replay check must come before the workflow starts"
+        );
+    }
+
+    /// aegis-architecture ITEM-329: a delivery to a source in a team's
+    /// workspace whose owner has left the team starts nothing: the owner's
+    /// membership is read after the source and before the workflow starts,
+    /// as a schedule's fire reads it.
+    #[test]
+    fn a_registered_delivery_reads_its_owners_membership_before_it_starts_anything() {
+        let src = include_str!("stimulus.rs");
+        let start = src.find("async fn start_registered_delivery(").unwrap();
+        let body = &src[start..];
+        let read = body
+            .find("sources.get(&guard.tenant_id, source)")
+            .expect("the source is read");
+        let left = body
+            .find("sources.owner_left(&registered)")
+            .expect("the owner's membership is read");
+        let started = body.find(".start_execution_for_tenant(").unwrap();
+        assert!(
+            read < left && left < started,
+            "the owner's membership must be read after the source and before the workflow starts"
         );
     }
 

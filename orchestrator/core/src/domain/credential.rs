@@ -538,6 +538,13 @@ pub trait CredentialBindingRepository: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Every binding shared with `team`, whichever member's tenant holds it,
+    /// without its grants. The default is empty, as for
+    /// [`Self::find_by_tenant`].
+    async fn find_by_team_scope(&self, _team: Uuid) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        Ok(Vec::new())
+    }
+
     /// Every binding, in any tenant, whose provider ends with `suffix`: the
     /// own servers that may share a scope's short id (AEGIS ADR-137 Update
     /// 2026-12-05 N2, N3). The default is empty, as for

@@ -114,8 +114,8 @@ async fn the_platform_cloudflare_registration_maps_every_generated_kind() {
         assert_eq!(cf.spec.problems(), Vec::<String>::new());
         let kinds: Vec<&str> = cf.spec.kinds.iter().map(|k| k.kind.as_str()).collect();
         // Migration 074 seeds the Load Balancing and DNS kinds; 075 adds the
-        // Workers and Pages kinds, so every kind the generator writes is
-        // offered.
+        // Workers and Pages kinds and 130 the zone's settings, so every kind
+        // the generator writes is offered.
         assert_eq!(
             kinds,
             [
@@ -127,7 +127,8 @@ async fn the_platform_cloudflare_registration_maps_every_generated_kind() {
                 "worker_domain",
                 "worker_settings",
                 "pages_project",
-                "pages_domain"
+                "pages_domain",
+                "zone_setting"
             ]
         );
         assert_eq!(kinds, CLOUDFLARE_KINDS);

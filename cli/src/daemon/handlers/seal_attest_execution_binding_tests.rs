@@ -15,7 +15,8 @@
 //! `attest_failure_response`. A container whose `aegis.execution_id` label
 //! names another execution, or that carries none, is refused 403
 //! `WORKLOAD_NOT_OF_EXECUTION`; the claimed execution's own container is
-//! attested; an attestation naming no execution keeps the running check
+//! attested for the person who started that execution and for no one else
+//! (aegis-architecture ITEM-310); an attestation naming no execution keeps the running check
 //! alone; a container that is not running is answered 401 as before.
 
 use std::sync::{Arc, Mutex as StdMutex};
@@ -26,6 +27,7 @@ use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 
 use aegis_orchestrator_core::application::attestation_service::AttestationServiceImpl;
+use aegis_orchestrator_core::domain::agent::AgentId;
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, RealmKind, UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::seal_session::AttestingCredential;
@@ -40,9 +42,10 @@ use aegis_orchestrator_core::infrastructure::seal::session_repository::InMemoryS
 use aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer;
 use aegis_orchestrator_core::infrastructure::security_context::InMemorySecurityContextRepository;
 
+use super::attest_invoke_tests::{own_tenant, start_as, Executions, OneAgent, SOMEONE_ELSE, SUB};
 use super::{resolve_attest_tenant, HttpAttestationRequest};
 
-const CONTAINER: &str = "c0ffee000001";
+const CONTAINER: &str = "c0ffee0000012b7d4e9a1f6c8035d2e7b94f0a6c1d8e3b5729f4a0c6e1d7b382";
 
 // ── E1: the execution id the body names ─────────────────────────────────────
 
@@ -190,8 +193,9 @@ fn signing_pem() -> &'static str {
     include_str!("../../../../orchestrator/core/tests/fixtures/seal-test-rsa.pem")
 }
 
-/// The real attestation service with the daemon's verifier on `socket`.
-async fn service_on(socket: &str) -> AttestationServiceImpl {
+/// The real attestation service with the daemon's verifier on `socket`,
+/// reading `executions`.
+async fn service_on(socket: &str, executions: Arc<Executions>) -> AttestationServiceImpl {
     let contexts = Arc::new(InMemorySecurityContextRepository::new());
     contexts
         .save(SecurityContext {
@@ -214,11 +218,12 @@ async fn service_on(socket: &str) -> AttestationServiceImpl {
     let verifier = BollardContainerVerifier::new(Some(socket)).unwrap();
     AttestationServiceImpl::new(contexts, sessions, issuer)
         .with_container_verifier(Arc::new(verifier))
+        .with_agent_manifest_tools(executions, Arc::new(OneAgent(AgentId::new())))
 }
 
-/// An agent's attestation as the bootstrap sends it: its agent and
-/// execution, and the container it runs in.
-fn attestation(execution_id: Option<&ExecutionId>) -> AttestationRequest {
+/// `caller`'s attestation, naming an agent and its execution, and the
+/// container it runs in.
+fn attestation(caller: &str, execution_id: Option<&ExecutionId>) -> AttestationRequest {
     let key = SigningKey::from_bytes(&[5u8; 32]);
     AttestationRequest {
         workload: None,
@@ -228,26 +233,42 @@ fn attestation(execution_id: Option<&ExecutionId>) -> AttestationRequest {
         public_key_pem: STANDARD.encode(key.verifying_key().as_bytes()),
         security_context: Some("zaru-pro".to_string()),
         principal_subject: None,
-        user_id: None,
+        user_id: Some(caller.to_string()),
         caller_identity_kind: None,
         workload_id: None,
         zaru_tier: Some("pro".to_string()),
-        tenant_id: TenantId::consumer(),
+        tenant_id: own_tenant(),
         realm: RealmKind::Consumer,
         task_summary: None,
         attested_by: AttestingCredential::Interactive,
     }
 }
 
+/// [`attest_by`] the person who started the execution named.
 async fn attest(
+    running: bool,
+    labels: Value,
+    execution_id: Option<&ExecutionId>,
+) -> anyhow::Result<AttestationResponse> {
+    attest_by(SUB, running, labels, execution_id).await
+}
+
+/// `caller`'s attestation in the tenant where `SUB` started the execution
+/// named.
+async fn attest_by(
+    caller: &str,
     running: bool,
     labels: Value,
     execution_id: Option<&ExecutionId>,
 ) -> anyhow::Result<AttestationResponse> {
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = runtime_socket(dir.path(), running, labels);
-    let service = service_on(&socket).await;
-    service.attest(attestation(execution_id)).await
+    let executions = Arc::new(Executions::default());
+    if let Some(id) = execution_id {
+        start_as(&executions, *id, AgentId::new(), SUB);
+    }
+    let service = service_on(&socket, executions).await;
+    service.attest(attestation(caller, execution_id)).await
 }
 
 fn refused(result: anyhow::Result<AttestationResponse>, why: &str) -> anyhow::Error {
@@ -353,6 +374,20 @@ async fn a_container_labelled_with_the_claimed_execution_is_attested() {
     if let Err(e) = attest(true, labels, Some(&claimed)).await {
         panic!("the execution's own container was refused: {e:#}");
     }
+}
+
+/// aegis-architecture ITEM-310: the execution's own container, named by its
+/// id in full, does not stand in for the person who started the execution.
+/// Another person of the same tenant is refused.
+#[tokio::test]
+async fn an_executions_own_container_is_attested_for_its_person_alone() {
+    let claimed = ExecutionId::new();
+    let labels = json!({ "aegis.execution_id": claimed.to_string() });
+    let result = attest_by(SOMEONE_ELSE, true, labels, Some(&claimed)).await;
+    let e = refused(result, "another person was attested as the execution's");
+    let (status, body, log) = answer(&e).await;
+    let detail = [claimed.to_string(), CONTAINER.to_string()];
+    assert_workload_not_of_execution(status, &body, &log, &detail);
 }
 
 /// An attestation naming no execution checks only that the container runs,

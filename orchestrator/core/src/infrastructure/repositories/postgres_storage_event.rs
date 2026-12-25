@@ -65,6 +65,13 @@ impl PostgresStorageEventRepository {
         // Map the nullable UUID to Option<ExecutionId>
         let exec_id: Option<ExecutionId> = execution_id.map(ExecutionId);
 
+        // The transport the operation arrived over, kept in the details
+        // (AEGIS ADR-107 D8). An event stored before it was recorded, or one
+        // that came through no mount, has none.
+        let transport: Option<crate::domain::events::TransportType> = details
+            .get("transport")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+
         // Parse timestamp from details (fallback to row timestamp if missing)
         let parse_timestamp = |key: &str| -> DateTime<Utc> {
             details
@@ -91,6 +98,7 @@ impl PostgresStorageEventRepository {
                     opened_at: parse_timestamp("timestamp"),
                     caller_node_id: None,
                     host_node_id: None,
+                    transport,
                 })
             }
             "FileRead" => {
@@ -118,6 +126,7 @@ impl PostgresStorageEventRepository {
                     read_at: parse_timestamp("timestamp"),
                     caller_node_id: None,
                     host_node_id: None,
+                    transport,
                 })
             }
             "FileWritten" => {
@@ -145,6 +154,7 @@ impl PostgresStorageEventRepository {
                     written_at: parse_timestamp("timestamp"),
                     caller_node_id: None,
                     host_node_id: None,
+                    transport,
                 })
             }
             "FileClosed" => Ok(StorageEvent::FileClosed {
@@ -155,6 +165,7 @@ impl PostgresStorageEventRepository {
                 closed_at: parse_timestamp("timestamp"),
                 caller_node_id: None,
                 host_node_id: None,
+                transport,
             }),
             "DirectoryListed" => {
                 let entry_count = details
@@ -174,6 +185,7 @@ impl PostgresStorageEventRepository {
                     listed_at: parse_timestamp("timestamp"),
                     caller_node_id: None,
                     host_node_id: None,
+                    transport,
                 })
             }
             "FileCreated" => Ok(StorageEvent::FileCreated {
@@ -188,6 +200,7 @@ impl PostgresStorageEventRepository {
                 created_at: parse_timestamp("timestamp"),
                 caller_node_id: None,
                 host_node_id: None,
+                transport,
             }),
             "FileDeleted" => Ok(StorageEvent::FileDeleted {
                 execution_id: exec_id,
@@ -201,12 +214,14 @@ impl PostgresStorageEventRepository {
                 deleted_at: parse_timestamp("timestamp"),
                 caller_node_id: None,
                 host_node_id: None,
+                transport,
             }),
             "PathTraversalBlocked" => Ok(StorageEvent::PathTraversalBlocked {
                 execution_id: exec_id,
                 workflow_execution_id,
                 attempted_path: path,
                 blocked_at: parse_timestamp("timestamp"),
+                transport,
             }),
             "FilesystemPolicyViolation" => {
                 let operation = details
@@ -229,6 +244,7 @@ impl PostgresStorageEventRepository {
                     violated_at: parse_timestamp("timestamp"),
                     caller_node_id: None,
                     host_node_id: None,
+                    transport,
                 })
             }
             "QuotaExceeded" => {
@@ -253,6 +269,7 @@ impl PostgresStorageEventRepository {
                     exceeded_at: parse_timestamp("timestamp"),
                     caller_node_id: None,
                     host_node_id: None,
+                    transport,
                 })
             }
             "UnauthorizedVolumeAccess" => Ok(StorageEvent::UnauthorizedVolumeAccess {
@@ -262,6 +279,7 @@ impl PostgresStorageEventRepository {
                 attempted_at: parse_timestamp("timestamp"),
                 caller_node_id: None,
                 host_node_id: None,
+                transport,
             }),
             _ => {
                 warn!("Unknown storage event type: {}", event_type);
@@ -290,6 +308,7 @@ impl PostgresStorageEventRepository {
                     opened_at,
                     caller_node_id,
                     host_node_id,
+                    transport,
                 } => (
                     "FileOpened",
                     execution_id.map(|e| e.0),
@@ -301,6 +320,7 @@ impl PostgresStorageEventRepository {
                         "timestamp": opened_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
                         "host_node_id": host_node_id,
+                        "transport": transport,
                     }),
                 ),
                 StorageEvent::FileRead {
@@ -315,6 +335,7 @@ impl PostgresStorageEventRepository {
                     read_at,
                     caller_node_id,
                     host_node_id,
+                    transport,
                 } => (
                     "FileRead",
                     execution_id.map(|e| e.0),
@@ -329,6 +350,7 @@ impl PostgresStorageEventRepository {
                         "timestamp": read_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
                         "host_node_id": host_node_id,
+                        "transport": transport,
                     }),
                 ),
                 StorageEvent::FileWritten {
@@ -343,6 +365,7 @@ impl PostgresStorageEventRepository {
                     written_at,
                     caller_node_id,
                     host_node_id,
+                    transport,
                 } => (
                     "FileWritten",
                     execution_id.map(|e| e.0),
@@ -357,6 +380,7 @@ impl PostgresStorageEventRepository {
                         "timestamp": written_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
                         "host_node_id": host_node_id,
+                        "transport": transport,
                     }),
                 ),
                 StorageEvent::FileClosed {
@@ -367,6 +391,7 @@ impl PostgresStorageEventRepository {
                     closed_at,
                     caller_node_id,
                     host_node_id,
+                    transport,
                 } => (
                     "FileClosed",
                     execution_id.map(|e| e.0),
@@ -377,6 +402,7 @@ impl PostgresStorageEventRepository {
                         "timestamp": closed_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
                         "host_node_id": host_node_id,
+                        "transport": transport,
                     }),
                 ),
                 StorageEvent::DirectoryListed {
@@ -389,6 +415,7 @@ impl PostgresStorageEventRepository {
                     listed_at,
                     caller_node_id,
                     host_node_id,
+                    transport,
                 } => (
                     "DirectoryListed",
                     execution_id.map(|e| e.0),
@@ -401,6 +428,7 @@ impl PostgresStorageEventRepository {
                         "timestamp": listed_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
                         "host_node_id": host_node_id,
+                        "transport": transport,
                     }),
                 ),
                 StorageEvent::FileCreated {
@@ -412,6 +440,7 @@ impl PostgresStorageEventRepository {
                     created_at,
                     caller_node_id,
                     host_node_id,
+                    transport,
                 } => (
                     "FileCreated",
                     execution_id.map(|e| e.0),
@@ -423,6 +452,7 @@ impl PostgresStorageEventRepository {
                         "timestamp": created_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
                         "host_node_id": host_node_id,
+                        "transport": transport,
                     }),
                 ),
                 StorageEvent::FileDeleted {
@@ -434,6 +464,7 @@ impl PostgresStorageEventRepository {
                     deleted_at,
                     caller_node_id,
                     host_node_id,
+                    transport,
                 } => (
                     "FileDeleted",
                     execution_id.map(|e| e.0),
@@ -445,6 +476,7 @@ impl PostgresStorageEventRepository {
                         "timestamp": deleted_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
                         "host_node_id": host_node_id,
+                        "transport": transport,
                     }),
                 ),
                 StorageEvent::PathTraversalBlocked {
@@ -452,6 +484,7 @@ impl PostgresStorageEventRepository {
                     workflow_execution_id,
                     attempted_path,
                     blocked_at,
+                    transport,
                 } => (
                     "PathTraversalBlocked",
                     execution_id.map(|e| e.0),
@@ -460,6 +493,7 @@ impl PostgresStorageEventRepository {
                     attempted_path.clone(),
                     serde_json::json!({
                         "timestamp": blocked_at.to_rfc3339(),
+                        "transport": transport,
                     }),
                 ),
                 StorageEvent::FilesystemPolicyViolation {
@@ -472,6 +506,7 @@ impl PostgresStorageEventRepository {
                     violated_at,
                     caller_node_id,
                     host_node_id,
+                    transport,
                 } => (
                     "FilesystemPolicyViolation",
                     execution_id.map(|e| e.0),
@@ -484,6 +519,7 @@ impl PostgresStorageEventRepository {
                         "timestamp": violated_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
                         "host_node_id": host_node_id,
+                        "transport": transport,
                     }),
                 ),
                 StorageEvent::QuotaExceeded {
@@ -496,6 +532,7 @@ impl PostgresStorageEventRepository {
                     exceeded_at,
                     caller_node_id,
                     host_node_id,
+                    transport,
                 } => (
                     "QuotaExceeded",
                     execution_id.map(|e| e.0),
@@ -509,6 +546,7 @@ impl PostgresStorageEventRepository {
                         "timestamp": exceeded_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
                         "host_node_id": host_node_id,
+                        "transport": transport,
                     }),
                 ),
                 StorageEvent::UnauthorizedVolumeAccess {
@@ -518,6 +556,7 @@ impl PostgresStorageEventRepository {
                     attempted_at,
                     caller_node_id,
                     host_node_id,
+                    transport,
                 } => (
                     "UnauthorizedVolumeAccess",
                     execution_id.map(|e| e.0),
@@ -528,6 +567,7 @@ impl PostgresStorageEventRepository {
                         "timestamp": attempted_at.to_rfc3339(),
                         "caller_node_id": caller_node_id,
                         "host_node_id": host_node_id,
+                        "transport": transport,
                     }),
                 ),
             };
@@ -760,6 +800,7 @@ mod tests {
             read_at: chrono::Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         };
 
         // Verify the extraction logic produces the correct pair for the INSERT
@@ -787,6 +828,7 @@ mod tests {
             read_at: chrono::Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         };
 
         let (execution_id_extracted, workflow_execution_id_extracted) = match &agent_event {

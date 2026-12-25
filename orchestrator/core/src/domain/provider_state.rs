@@ -273,7 +273,8 @@ fn generate(
         }
         (
             "cloudflare",
-            "worker_route" | "worker_domain" | "worker_settings" | "pages_project" | "pages_domain",
+            "worker_route" | "worker_domain" | "worker_settings" | "pages_project" | "pages_domain"
+            | "zone_setting",
         ) => Ok(CfObject::from_resource(r, spec)?.code(check)),
         _ => Err(format!(
             "generator {generator:?} does not generate {kind:?}"
@@ -543,10 +544,23 @@ impl ApiObject {
     }
 }
 
-/// A Workers or Pages object a state declares (`worker_route`,
-/// `worker_domain`, `worker_settings`, `pages_project`, `pages_domain`):
-/// read from its collection (every page of it) by the fields that name it,
-/// or, for a Worker's settings, read as one object. Only the declared fields
+/// The settings of a zone a `zone_setting` may declare, each with the values
+/// it takes (Cloudflare's API, "Edit zone setting"). A setting that is not
+/// here is refused, so a state reaches no other path of the zone.
+const ZONE_SETTINGS: &[(&str, &[&str])] = &[
+    ("always_use_https", &["on", "off"]),
+    ("min_tls_version", &["1.0", "1.1", "1.2", "1.3"]),
+    // The encryption mode; `strict` is Full (strict).
+    ("ssl", &["off", "flexible", "full", "strict"]),
+    // Authenticated Origin Pulls for the whole zone.
+    ("tls_client_auth", &["on", "off"]),
+];
+
+/// A Workers or Pages object or a zone's setting a state declares
+/// (`worker_route`, `worker_domain`, `worker_settings`, `pages_project`,
+/// `pages_domain`, `zone_setting`): read from its collection (every page of
+/// it) by the fields that name it, or, for a Worker's settings and a zone's
+/// setting, read as one object. Only the declared fields
 /// are compared; a change sends the declared body with the kind's own
 /// request. A request a kind does not have (creating a Worker's settings,
 /// updating a Pages domain) fails that object rather than being guessed.
@@ -775,7 +789,48 @@ impl CfObject {
                     present,
                 })
             }
-            other => Err(format!("kind {other:?} is not a Workers or Pages object")),
+            "zone_setting" => {
+                let zone = zone_of()?;
+                let setting = str_field(r, "setting").ok_or("needs setting, as tls_client_auth")?;
+                let Some((_, values)) = ZONE_SETTINGS.iter().find(|(s, _)| *s == setting) else {
+                    let known: Vec<&str> = ZONE_SETTINGS.iter().map(|(s, _)| *s).collect();
+                    return Err(format!(
+                        "setting {setting:?} is not one of {}",
+                        known.join(", ")
+                    ));
+                };
+                if !present {
+                    return Err(
+                        "a zone's setting cannot be absent: declare the value it is to have".into(),
+                    );
+                }
+                let value = str_field(r, "value")
+                    .filter(|v| values.contains(v))
+                    .ok_or_else(|| {
+                        format!(
+                            "value of {setting} must be one of {}, as text",
+                            values.join(", ")
+                        )
+                    })?;
+                Ok(Self {
+                    scope: "zone",
+                    account: None,
+                    zone: Some(zone),
+                    list: format!("settings/{setting}"),
+                    single: true,
+                    key: Value::Null,
+                    filter: Value::Null,
+                    id_field: "id",
+                    body: json!({ "value": value }),
+                    create: None,
+                    update: Some(("PATCH", "")),
+                    delete: None,
+                    present,
+                })
+            }
+            other => Err(format!(
+                "kind {other:?} is not a Workers or Pages object or a zone's setting"
+            )),
         }
     }
 
@@ -792,6 +847,8 @@ impl CfObject {
             "zone": self.zone,
             "list": self.list,
             "single": self.single,
+            // A zone's setting by its name: its values are safe to show.
+            "setting": self.list.strip_prefix("settings/"),
             "key": self.key,
             "filter": self.filter,
             "id_field": self.id_field,
@@ -882,9 +939,11 @@ impl CfObject {
   const diffs = Object.keys(want.body).filter((k) => JSON.stringify(project(have[k], want.body[k])) !== JSON.stringify(want.body[k]));
   if (diffs.length === 0) return {{ status: "ok", diff: "in place" }};
   if (!want.update) return {{ status: "failed", diff: diffs.join(", ") + " differs and cannot be updated here; delete and recreate it" }};
-  if (want.check) return {{ status: "changed", diff: "would set " + diffs.join(", ") }};
-  await cloudflare.request({{ method: want.update.method, path: at(want.update.path), body: want.body }});
-  return {{ status: "changed", diff: "set " + diffs.join(", ") }};
+  const change = want.setting ? want.setting + " from " + JSON.stringify(have.value) + " to " + JSON.stringify(want.body.value) : diffs.join(", ");
+  if (want.check) return {{ status: "changed", diff: "would set " + change }};
+  const written = await cloudflare.request({{ method: want.update.method, path: at(want.update.path), body: want.body }});
+  if (written && written.success === false) return {{ status: "failed", diff: ("setting " + change + " failed: " + JSON.stringify(written.errors)).slice(0, 600) }};
+  return {{ status: "changed", diff: "set " + change }};
 }}"#
         )
     }

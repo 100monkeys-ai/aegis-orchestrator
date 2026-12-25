@@ -19,7 +19,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use super::{routed_path, FileOperationsError, FileOperationsService};
+use super::{open_to, routed_path, FileOperationsError, FileOperationsService};
 use crate::application::user_volume_service::{UserVolumeService, CHAT_ATTACHMENTS_VOLUME_NAME};
 use crate::domain::execution::{Execution, ExecutionId, ProducedFile};
 use crate::domain::fsal::FsalError;
@@ -117,7 +117,12 @@ impl MadeFiles {
         anyhow::ensure!(file.size_bytes <= COPY_MAX_BYTES, "it is too large to copy");
         let content = self
             .files
-            .read_file_for_execution(execution.id, tenant_id, &file.path["/workspace/".len()..])
+            .read_file_for_execution(
+                execution.id,
+                tenant_id,
+                Some(owner),
+                &file.path["/workspace/".len()..],
+            )
             .await?;
 
         let tier = match &execution.initiating_user_kind {
@@ -160,12 +165,13 @@ fn is_missing(e: &FsalError) -> bool {
 
 impl FileOperationsService {
     /// Where the file `execution_id` made at `path`, relative to its
-    /// `/workspace`, can be fetched from. An execution of another tenant is
-    /// not found, as a missing one is.
+    /// `/workspace`, can be fetched from by `person`. An execution of another
+    /// tenant is not found, as a missing one is.
     pub async fn place_of_made_file(
         &self,
         execution_id: ExecutionId,
         tenant_id: &TenantId,
+        person: Option<&str>,
         path: &str,
     ) -> Result<FilePlace, FileOperationsError> {
         let execution = self
@@ -176,7 +182,11 @@ impl FileOperationsService {
             .ok_or_else(|| FileOperationsError::NotFound(format!("execution {execution_id}")))?;
         let sanitized = self.sanitize(path)?;
         let container_path = format!("/workspace{sanitized}");
-        if self.kept_file(&execution, &container_path).await?.is_some() {
+        if self
+            .kept_file(&execution, person, &container_path)
+            .await?
+            .is_some()
+        {
             return Ok(FilePlace::Kept {
                 folder: format!("{CHAT_ATTACHMENTS_VOLUME_NAME}/{}", made_folder(&execution)),
             });
@@ -200,7 +210,9 @@ impl FileOperationsService {
             .find_by_id(volume_id)
             .await
             .map_err(|e| FileOperationsError::Repository(e.to_string()))?;
-        let Some(volume) = volume.filter(|volume| &volume.tenant_id == tenant_id) else {
+        let Some(volume) =
+            volume.filter(|volume| &volume.tenant_id == tenant_id && open_to(volume, person))
+        else {
             return Ok(FilePlace::Gone);
         };
         let attributes = self
@@ -217,7 +229,7 @@ impl FileOperationsService {
         match attributes {
             Ok(attrs) if attrs.file_type == FileType::File => Ok(FilePlace::Temporary {
                 until: volume.expires_at,
-                no_room: self.has_no_room(&execution, attrs.size).await?,
+                no_room: self.has_no_room(&execution, person, attrs.size).await?,
             }),
             Ok(_) => Ok(FilePlace::Gone),
             Err(e) => match FileOperationsError::from(e) {
@@ -230,16 +242,18 @@ impl FileOperationsService {
     }
 
     /// The kept copy of the file `execution` made at `path` in its container:
-    /// the volume, whose it is, and the path in it.
+    /// the volume, whose it is, and the path in it. `None` for anybody but
+    /// that person.
     pub(super) async fn kept_file(
         &self,
         execution: &Execution,
+        person: Option<&str>,
         path: &str,
     ) -> Result<Option<(Volume, String, String)>, FileOperationsError> {
         let Some(path) = made_path(execution, path) else {
             return Ok(None);
         };
-        let Some((volume, owner)) = self.chat_attachments_of(execution).await? else {
+        let Some((volume, owner)) = self.chat_attachments_of(execution, person).await? else {
             return Ok(None);
         };
         match self.fsal.getattr_for_user(&volume, &path).await {
@@ -251,14 +265,19 @@ impl FileOperationsService {
     }
 
     /// The `chat-attachments` volume of the person who started `execution`,
-    /// in its tenant, and that person.
+    /// in its tenant, and that person. `None` when `person`, who asks, is
+    /// anybody else: what it holds is that person's alone.
     async fn chat_attachments_of(
         &self,
         execution: &Execution,
+        person: Option<&str>,
     ) -> Result<Option<(Volume, String)>, FileOperationsError> {
         let Some(owner) = &execution.initiating_user_sub else {
             return Ok(None);
         };
+        if person != Some(owner.as_str()) {
+            return Ok(None);
+        }
         let volumes = self
             .fsal
             .volume_repository()
@@ -272,13 +291,14 @@ impl FileOperationsService {
     }
 
     /// Whether the person's storage refuses `size` more bytes. Nothing is
-    /// written.
+    /// written. Told to that person alone.
     async fn has_no_room(
         &self,
         execution: &Execution,
+        person: Option<&str>,
         size: u64,
     ) -> Result<bool, FileOperationsError> {
-        let Some((volume, _)) = self.chat_attachments_of(execution).await? else {
+        let Some((volume, _)) = self.chat_attachments_of(execution, person).await? else {
             return Ok(false);
         };
         // A look, not a write: it neither counts nor records a refusal.

@@ -689,10 +689,19 @@ impl FileOperationsService {
     /// not a file are all answered alike, `no file <path> in volume <id>`,
     /// so the answer never tells that another tenant's volume exists (AEGIS
     /// ADR-035 R5, NOT_FOUND: "existence is not told").
+    ///
+    /// A person's persistent volume is read only by that person (AEGIS
+    /// ADR-079 SD2, DEC-79 CLAUSE-722; aegis-architecture ITEM-330): a
+    /// tenant may hold several people, a team's members among them, so
+    /// `person` is the caller, and another person's volume, or any persistent
+    /// volume with no person, is answered as the missing one above. A volume
+    /// an execution or a workflow owns stays tenant-scoped, as
+    /// [`Self::read_file_for_execution`] is.
     pub async fn read_file_in_volume_for_tenant(
         &self,
         volume_id: &VolumeId,
         tenant_id: &TenantId,
+        person: Option<&str>,
         path: &str,
     ) -> Result<FileContent, FileOperationsError> {
         use crate::domain::volume::VolumeStatus;
@@ -709,6 +718,7 @@ impl FileOperationsService {
         // A run's volume is detached once the run ends and keeps its files
         // until its expiry; one being made, deleted or failed has none.
         if &volume.tenant_id != tenant_id
+            || !open_to(&volume, person)
             || !matches!(
                 volume.status,
                 VolumeStatus::Available | VolumeStatus::Attached | VolumeStatus::Detached
@@ -765,10 +775,15 @@ impl FileOperationsService {
     /// the execution, then as its workflow execution when refused. Another
     /// tenant's execution, a missing execution, a missing volume and another
     /// tenant's volume are all answered as not found, never telling which.
+    ///
+    /// `person` is the caller. The copy kept in the starter's own files, and
+    /// a file on a person's persistent volume, are read for that person alone
+    /// (DEC-79 CLAUSE-722; aegis-architecture ITEM-330).
     pub async fn read_file_for_execution(
         &self,
         execution_id: crate::domain::execution::ExecutionId,
         tenant_id: &crate::domain::tenant::TenantId,
+        person: Option<&str>,
         path: &str,
     ) -> Result<FileContent, FileOperationsError> {
         let no_workspace = || {
@@ -806,12 +821,19 @@ impl FileOperationsService {
             // The copy in the person's own files is what was handed over, and
             // stays when the run's volume is deleted.
             if let Ok(Some((volume, owner, kept))) =
-                self.kept_file(&execution, &container_path).await
+                self.kept_file(&execution, person, &container_path).await
             {
                 return self.read_file(&volume.id, tenant_id, &owner, &kept).await;
             }
             return self
-                .read_in_volume(&execution, tenant_id, volume_id, &path_in_volume, path)
+                .read_in_volume(
+                    &execution,
+                    tenant_id,
+                    person,
+                    volume_id,
+                    &path_in_volume,
+                    path,
+                )
                 .await
                 .map_err(|error| match error {
                     FileOperationsError::NotFound(_) | FileOperationsError::Unauthorized => {
@@ -825,7 +847,7 @@ impl FileOperationsService {
             .workspace_volume(&execution, tenant_id)
             .await?
             .ok_or_else(no_workspace)?;
-        self.read_in_volume(&execution, tenant_id, volume_id, &sanitized, path)
+        self.read_in_volume(&execution, tenant_id, person, volume_id, &sanitized, path)
             .await
             .map_err(|error| match error {
                 FileOperationsError::Unauthorized => no_workspace(),
@@ -891,11 +913,13 @@ impl FileOperationsService {
     /// Read `path_in_volume` from `volume_id` through the FSAL as
     /// `execution`, then as its workflow execution on `UnauthorizedAccess`
     /// (as `FsalOutputReader::read_head` reads a declared output). A volume
-    /// that is missing or of another tenant is not found.
+    /// that is missing, of another tenant or not open to `person` is not
+    /// found.
     async fn read_in_volume(
         &self,
         execution: &crate::domain::execution::Execution,
         tenant_id: &TenantId,
+        person: Option<&str>,
         volume_id: VolumeId,
         path_in_volume: &str,
         requested: &str,
@@ -909,7 +933,7 @@ impl FileOperationsService {
             .await
             .map_err(|e| FileOperationsError::Repository(e.to_string()))?
             .ok_or_else(|| FileOperationsError::NotFound(format!("volume {}", volume_id.0)))?;
-        if &volume.tenant_id != tenant_id {
+        if &volume.tenant_id != tenant_id || !open_to(&volume, person) {
             return Err(FileOperationsError::NotFound(format!(
                 "volume {}",
                 volume_id.0
@@ -974,6 +998,17 @@ impl FileOperationsService {
 // ============================================================================
 // Helpers
 // ============================================================================
+
+/// Whether `person`, somebody of the volume's tenant, may read `volume`: a
+/// person's persistent volume is open to that person alone.
+fn open_to(volume: &crate::domain::volume::Volume, person: Option<&str>) -> bool {
+    match &volume.ownership {
+        crate::domain::volume::VolumeOwnership::Persistent { owner } => {
+            person == Some(owner.as_str())
+        }
+        _ => true,
+    }
+}
 
 fn routed_path(volume: &crate::domain::volume::Volume, path: &str) -> String {
     match &volume.backend {

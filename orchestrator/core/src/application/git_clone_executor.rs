@@ -45,6 +45,7 @@ use git2::{Cred, FetchOptions, Oid, RemoteCallbacks, Repository};
 use thiserror::Error;
 use tracing::{debug, info, instrument, warn};
 
+use crate::application::git_own_repository::{only_for, OwnRepository};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key, SshKeyTempFile};
 use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
 use crate::domain::execution::ExecutionId;
@@ -647,7 +648,18 @@ impl EphemeralCliEngine {
         // Always remove the step's own registration, and only its own, even
         // on error.
         self.volume_registry.deregister_execution(execution_id);
-        result
+        let mut result = result?;
+        if let Some(remote) = take_remote_line(&mut result.stderr) {
+            info!(
+                step = %kind,
+                git_step = %name,
+                volume_id = %volume.id,
+                remote = %address_for_log(&redact_git_output(&remote, secrets)),
+                exit_code = result.exit_code,
+                "a git step used its remote"
+            );
+        }
+        Ok(result)
     }
 }
 
@@ -731,8 +743,16 @@ struct GitStep {
 /// (`safe.directory`), and runs none of the tree's hooks or file-system
 /// monitor, which the in-process (libgit2) path never runs either.
 ///
+/// A command that reaches the remote takes the options returned here. They
+/// name the step's own repository ([`own_repository_script`]) and the
+/// credential, so its settings are the step's and never the tree's. The
+/// credential stays unread on descriptor 3 until the first such command
+/// (`remote`), which no git process inherits, and `forget` removes it. No
+/// git reads the tree's own settings between the start of a step and
+/// `forget`; what a step does with those comes after.
+///
 /// Returns the script so far, the step's standard input, and the options
-/// git takes to use the credential.
+/// git takes to reach the remote.
 fn step_prelude(
     paths: &EphemeralCliPaths,
     url: &str,
@@ -751,10 +771,27 @@ fn step_prelude(
          trap 'exit 143' TERM\n\
          GIT_TERMINAL_PROMPT=0\n\
          export GIT_TERMINAL_PROMPT\n\
-         g() { git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsmonitor=false \"$@\"; }\n",
+         g() { git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsmonitor=false \"$@\" 3<&-; }\n\
+         own=\"$scratch/own\"\n\
+         holds_repository() {\n\
+         [ -d \"$1\" ] && ! [ -L \"$1\" ] &&\n\
+         [ -d \"$1/objects\" ] && ! [ -L \"$1/objects\" ] &&\n\
+         [ -d \"$1/refs\" ] && ! [ -L \"$1/refs\" ] &&\n\
+         [ -f \"$1/HEAD\" ] && ! [ -L \"$1/HEAD\" ] &&\n\
+         ! [ -L \"$1/packed-refs\" ] && ! [ -L \"$1/shallow\" ]\n\
+         }\n\
+         borrows_objects() {\n\
+         for part in info pack info/alternates info/http-alternates; do\n\
+         if [ -L \"$1/objects/$part\" ]; then return 0; fi\n\
+         done\n\
+         [ -e \"$1/objects/info/alternates\" ] || [ -e \"$1/objects/info/http-alternates\" ]\n\
+         }\n\
+         take() { :; }\n\
+         remote() { take; printf '%s' \"$own\"; }\n\
+         forget() { take; rm -f \"$scratch/credential\" \"$scratch/key\"; exec 3<&-; }\n",
     );
 
-    let mut git_options = String::new();
+    let mut git_options = " --git-dir=\"$(remote)\"".to_string();
     let mut stdin = None;
     let mut ssh_identity = String::new();
     match credential {
@@ -770,16 +807,29 @@ fn step_prelude(
             s.push_str(
                 "AEGIS_GIT_CREDENTIAL_FILE=\"$scratch/credential\"\n\
                  export AEGIS_GIT_CREDENTIAL_FILE\n\
-                 cat >\"$AEGIS_GIT_CREDENTIAL_FILE\"\n",
+                 exec 3<&0 </dev/null\n\
+                 take() {\n\
+                 if [ -e \"$scratch/taken\" ]; then return 0; fi\n\
+                 : >\"$scratch/taken\"\n\
+                 cat <&3 >\"$AEGIS_GIT_CREDENTIAL_FILE\"\n\
+                 }\n",
             );
             // git runs a helper that starts with `!` through the shell. This
             // one answers `get` from the file; the empty value first drops
-            // any helper the image configures, so git stores nothing.
-            let helper = "credential.helper=!f() { test \"$1\" = get || exit 0; \
+            // any helper the image configures, so git stores nothing. It is
+            // the helper of the URL's own scheme, host and port: git asks it
+            // for no other server.
+            let helper = "!f() { test \"$1\" = get || exit 0; \
                           printf 'username=%s\\npassword=%s\\n' \
                           \"$(head -n 1 \"$AEGIS_GIT_CREDENTIAL_FILE\")\" \
                           \"$(tail -n +2 \"$AEGIS_GIT_CREDENTIAL_FILE\")\"; }; f";
-            git_options = format!(" -c credential.helper= -c {}", shell_escape(helper));
+            git_options.push_str(" -c credential.helper=");
+            if let Some(server) = server_of(url) {
+                git_options.push_str(&format!(
+                    " -c {}",
+                    shell_escape(&format!("credential.{server}.helper={helper}"))
+                ));
+            }
         }
         Some(ResolvedCredential::SshKey {
             private_key_pem,
@@ -789,8 +839,13 @@ fn step_prelude(
                 private_key_pem.expose().as_bytes().to_vec(),
             ));
             s.push_str(
-                "cat >\"$scratch/key\"\n\
-                 if [ -n \"$(tail -c 1 \"$scratch/key\")\" ]; then printf '\\n' >>\"$scratch/key\"; fi\n",
+                "exec 3<&0 </dev/null\n\
+                 take() {\n\
+                 if [ -e \"$scratch/taken\" ]; then return 0; fi\n\
+                 : >\"$scratch/taken\"\n\
+                 cat <&3 >\"$scratch/key\"\n\
+                 if [ -n \"$(tail -c 1 \"$scratch/key\")\" ]; then printf '\\n' >>\"$scratch/key\"; fi\n\
+                 }\n",
             );
             ssh_identity = " -i '$scratch/key' -o IdentitiesOnly=yes".to_string();
         }
@@ -824,6 +879,150 @@ fn tree_path(paths: &EphemeralCliPaths) -> String {
 fn point_origin_script(url: &str) -> String {
     let url = shell_escape(url);
     format!("g remote set-url origin {url} 2>/dev/null || g remote add origin {url}\n")
+}
+
+/// Git's option naming the step's own repository, for a command that reads
+/// it and does not reach the remote.
+const OWN: &str = " --git-dir=\"$own\"";
+
+/// The start of the line a step prints on standard error with the address
+/// git resolved `origin` to.
+const REMOTE_LINE: &str = "git step remote: ";
+
+/// The commands that make the step's own repository, `$own`: a bare one in
+/// the step's directory, sharing the objects and refs of the tree the script
+/// stands in, with a configuration written here and nothing of the tree's.
+/// The tree's HEAD is copied, and so is its list of shallow commits, since
+/// git replaces that file rather than writing it; `keep_shallow` puts it back
+/// after a fetch. A tree whose repository is not all its own (a `.git`, or
+/// one of these, that is a link or a file naming another place) is refused,
+/// and so is one that takes objects from another repository, whose settings
+/// git would read to list its refs.
+/// It never collects garbage: it does not know the tree's index and HEAD,
+/// whose objects would look unused.
+///
+/// `bring <commit> -- [path…]` fetches the files left on the remote (those
+/// over 10 MiB) that a checkout of `commit` is about to write, so that the
+/// checkout itself needs no credential.
+fn own_repository_script(url: &str) -> String {
+    let quoted = url
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let config = format!(
+        "[core]\n\trepositoryformatversion = 1\n\tbare = true\n\talternateRefsCommand = true\n\
+         [fetch]\n\trecurseSubmodules = false\n[push]\n\trecurseSubmodules = no\n\
+         [extensions]\n\tpartialClone = origin\n\
+         [remote \"origin\"]\n\turl = \"{quoted}\"\n\
+         \tfetch = +refs/heads/*:refs/remotes/origin/*\n\
+         \tpromisor = true\n\tpartialclonefilter = blob:limit=10M\n\
+         [gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n"
+    );
+    format!(
+        "if ! holds_repository .git; then\n\
+         echo 'the tree holds no repository of its own' >&2\n\
+         exit 1\n\
+         fi\n\
+         if borrows_objects .git; then\n\
+         echo 'the tree takes objects from another place' >&2\n\
+         exit 1\n\
+         fi\n\
+         mkdir \"$own\"\n\
+         ln -s \"$PWD/.git/objects\" \"$own/objects\"\n\
+         ln -s \"$PWD/.git/refs\" \"$own/refs\"\n\
+         ln -s \"$PWD/.git/packed-refs\" \"$own/packed-refs\"\n\
+         if [ -f .git/shallow ]; then cp .git/shallow \"$own/shallow\"; fi\n\
+         cp .git/HEAD \"$own/HEAD\"\n\
+         printf '%s' {config} >\"$own/config\"\n\
+         printf '{REMOTE_LINE}%s\\n' \"$(g{OWN} ls-remote --get-url origin)\" >&2\n\
+         keep_shallow() {{\n\
+         if [ -f \"$own/shallow\" ]; then\n\
+         rm -f .git/shallow.step\n\
+         cp \"$own/shallow\" .git/shallow.step\n\
+         mv -f .git/shallow.step .git/shallow\n\
+         else\n\
+         rm -f .git/shallow\n\
+         fi\n\
+         }}\n",
+        config = shell_escape(&config),
+    )
+}
+
+/// The command `bring` ([`own_repository_script`]) under a step's remote
+/// options.
+fn bring_script(git_options: &str) -> String {
+    format!(
+        "bring() {{\n\
+         (\n\
+         GIT_INDEX_FILE=\"$PWD/.git/index\"\n\
+         GIT_NO_LAZY_FETCH=1\n\
+         export GIT_INDEX_FILE GIT_NO_LAZY_FETCH\n\
+         g{OWN} --literal-pathspecs diff-index --cached --raw --no-abbrev --no-renames --diff-filter=DMT \"$@\" |\n\
+         sed -n 's/^:1[02]0[0-9]* [0-9]* \\([0-9a-f]*\\) .*/\\1/p' |\n\
+         g{OWN} cat-file --batch-check |\n\
+         sed -n 's/ missing$//p'\n\
+         ) >\"$scratch/absent\"\n\
+         if [ -s \"$scratch/absent\" ]; then\n\
+         g{git_options} -c fetch.negotiationAlgorithm=noop fetch --quiet --no-tags --no-write-fetch-head --recurse-submodules=no --filter=blob:none --stdin origin <\"$scratch/absent\"\n\
+         fi\n\
+         }}\n"
+    )
+}
+
+/// The scheme, host and port of an `http(s)` URL, as git names the server a
+/// credential is for.
+pub(crate) fn server_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    (!host.is_empty() && !host.contains('=')).then(|| format!("{scheme}://{host}"))
+}
+
+/// The address of a remote as a log line names it: scheme, host, port and
+/// path, or `git@host:path`. User info, a query and a fragment can hold a
+/// credential and are left out; so is an address that cannot be read.
+pub(crate) fn address_for_log(address: &str) -> String {
+    const UNREADABLE: &str = "[unparseable-url]";
+    if address.contains("://") {
+        let Ok(mut url) = url::Url::parse(address) else {
+            return UNREADABLE.to_string();
+        };
+        url.set_query(None);
+        url.set_fragment(None);
+        let user_info = !url.username().is_empty() || url.password().is_some();
+        if user_info && (url.set_username("").is_err() || url.set_password(None).is_err()) {
+            return UNREADABLE.to_string();
+        }
+        return url.to_string();
+    }
+    let named = address.split(['?', '#']).next().unwrap_or_default();
+    let Some((login, path)) = named.split_once(':') else {
+        return UNREADABLE.to_string();
+    };
+    if login.contains('/') || path.contains('@') {
+        return UNREADABLE.to_string();
+    }
+    match login.rsplit_once('@') {
+        Some((user, host)) if user != "git" => format!("{host}:{path}"),
+        _ => named.to_string(),
+    }
+}
+
+/// Take the line a step printed with the address git resolved `origin` to
+/// ([`REMOTE_LINE`]) out of its standard error.
+fn take_remote_line(stderr: &mut String) -> Option<String> {
+    let mut remote = None;
+    let printed = std::mem::take(stderr);
+    for line in printed.split_inclusive('\n') {
+        match line.strip_prefix(REMOTE_LINE) {
+            Some(address) if remote.is_none() => remote = Some(address.trim_end().to_string()),
+            _ => stderr.push_str(line),
+        }
+    }
+    remote
 }
 
 /// The longest a git step runs before it is stopped and its clone, refresh
@@ -871,7 +1070,7 @@ pub const CHECKOUT_BATCH: usize = 100;
 ///
 /// - a tree that is a repository is kept, whatever stopped the step before
 ///   (its timeout, a storage fault); one that is not is made anew;
-/// - `origin` is pointed at `url` and the ref fetched, at depth 1 when
+/// - the ref is fetched from `url`, and `origin` pointed at it, at depth 1 when
 ///   `shallow` and nothing is checked out yet, blobs over 10 MiB left on
 ///   the remote as `git clone --filter=blob:limit=10M` leaves them;
 /// - the binding's sparse paths, when it has any, are set before anything
@@ -901,7 +1100,7 @@ fn sync_step(
     let dest = tree_path(paths);
     let (mut s, stdin, git_options) = step_prelude(paths, url, credential, host_keys)?;
     s.push_str(&format!(
-        "if ! g -C {dest} rev-parse --git-dir >/dev/null 2>&1; then rm -rf {dest}; g init -q {dest}; fi\n"
+        "if ! holds_repository {dest}/.git; then rm -rf {dest}; g init -q {dest}; fi\n"
     ));
     s.push_str(&format!("cd {dest}\n"));
     // A git step runs alone on its binding's tree: the binding is cloning
@@ -911,18 +1110,18 @@ fn sync_step(
     // its timeout), and would fail this one (`storage-faults`, 2026-12-12,
     // binding `07676368`), so it is removed.
     s.push_str("find .git -name '*.lock' -type f -delete 2>/dev/null || true\n");
-    s.push_str(&point_origin_script(url));
-    s.push_str(
-        "g config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'\n\
-         g config core.repositoryformatversion 1\n\
-         g config extensions.partialClone origin\n\
-         g config remote.origin.promisor true\n\
-         g config remote.origin.partialclonefilter blob:limit=10M\n",
-    );
+    s.push_str(&own_repository_script(url));
+    s.push_str(&bring_script(&git_options));
     if shallow {
-        s.push_str(
-            "if g rev-parse -q --verify HEAD >/dev/null; then depth=; else depth=--depth=1; fi\n",
-        );
+        // Refs with nothing checked out and no list of shallow commits are
+        // a first fetch stopped before it kept that list: they are fetched
+        // again.
+        s.push_str(&format!(
+            "if g{OWN} rev-parse -q --verify HEAD >/dev/null; then depth=; else depth=--depth=1; fi\n\
+             if [ -n \"$depth\" ] && ! [ -f .git/shallow ]; then\n\
+             g{OWN} for-each-ref --format='delete %(refname)' refs/remotes/origin refs/tags | g{OWN} update-ref --stdin\n\
+             fi\n"
+        ));
     } else {
         s.push_str("depth=\n");
     }
@@ -934,7 +1133,7 @@ fn sync_step(
                 shell_escape(&format!("+refs/heads/{name}:refs/remotes/origin/{name}"))
             ));
             s.push_str(&format!(
-                "target=$(g rev-parse --verify {})\n",
+                "target=$(g{OWN} rev-parse --verify {})\n",
                 shell_escape(&format!("refs/remotes/origin/{name}^{{commit}}"))
             ));
         }
@@ -944,19 +1143,43 @@ fn sync_step(
                 shell_escape(&format!("+refs/tags/{name}:refs/tags/{name}"))
             ));
             s.push_str(&format!(
-                "target=$(g rev-parse --verify {})\n",
+                "target=$(g{OWN} rev-parse --verify {})\n",
                 shell_escape(&format!("refs/tags/{name}^{{commit}}"))
             ));
         }
         GitRef::Commit(sha) => {
             let commit = shell_escape(&format!("{sha}^{{commit}}"));
             s.push_str(&format!(
-                "if ! g cat-file -e {commit} 2>/dev/null; then \
+                "if ! g{OWN} cat-file -e {commit} 2>/dev/null; then \
                  {fetch} '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'; fi\n"
             ));
-            s.push_str(&format!("target=$(g rev-parse --verify {commit})\n"));
+            s.push_str(&format!("target=$(g{OWN} rev-parse --verify {commit})\n"));
         }
     }
+
+    // The last use of the credential: what follows runs on the tree, whose
+    // settings git reads from here on. Settings git cannot read are written
+    // anew.
+    let written: Vec<String> = sparse_paths
+        .unwrap_or_default()
+        .iter()
+        .map(|p| shell_escape(p))
+        .collect();
+    s.push_str(&format!(
+        "keep_shallow\nbring \"$target\" -- {}\nforget\n",
+        written.join(" ")
+    ));
+    s.push_str(
+        "if ! g rev-parse --git-dir >/dev/null 2>&1; then rm -f .git/config; g init -q .; fi\n",
+    );
+    s.push_str(&point_origin_script(url));
+    s.push_str(
+        "g config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'\n\
+         g config core.repositoryformatversion 1\n\
+         g config extensions.partialClone origin\n\
+         g config remote.origin.promisor true\n\
+         g config remote.origin.partialclonefilter blob:limit=10M\n",
+    );
 
     // The paths written in batches: the sparse paths when the binding has
     // any (the files at the top of the tree come with the final checkout),
@@ -1093,7 +1316,7 @@ fn work_branch_step(
 ) -> Result<GitStep, CloneError> {
     let (mut s, stdin, git_options) = step_prelude(paths, url, credential, host_keys)?;
     s.push_str(&format!("cd {}\n", tree_path(paths)));
-    s.push_str(&point_origin_script(url));
+    s.push_str(&own_repository_script(url));
     match git_ref {
         GitRef::Branch(name) => {
             s.push_str(&format!(
@@ -1101,7 +1324,7 @@ fn work_branch_step(
                 shell_escape(&format!("+refs/heads/{name}:refs/remotes/origin/{name}"))
             ));
             s.push_str(&format!(
-                "target=$(g rev-parse --verify {})\n",
+                "target=$(g{OWN} rev-parse --verify {})\n",
                 shell_escape(&format!("refs/remotes/origin/{name}^{{commit}}"))
             ));
         }
@@ -1111,32 +1334,38 @@ fn work_branch_step(
                 shell_escape(&format!("+refs/tags/{name}:refs/tags/{name}"))
             ));
             s.push_str(&format!(
-                "target=$(g rev-parse --verify {})\n",
+                "target=$(g{OWN} rev-parse --verify {})\n",
                 shell_escape(&format!("refs/tags/{name}^{{commit}}"))
             ));
         }
         GitRef::Commit(sha) => {
             let commit = shell_escape(&format!("{sha}^{{commit}}"));
             s.push_str(&format!(
-                "if ! g cat-file -e {commit} 2>/dev/null; then \
+                "if ! g{OWN} cat-file -e {commit} 2>/dev/null; then \
                  g{git_options} fetch origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'; fi\n"
             ));
-            s.push_str(&format!("target=$(g rev-parse --verify {commit})\n"));
+            s.push_str(&format!("target=$(g{OWN} rev-parse --verify {commit})\n"));
         }
     }
     s.push_str(&format!("branch={}\n", shell_escape(branch)));
+    s.push_str(&bring_script(&git_options));
     s.push_str(&format!(
         "if g{git_options} ls-remote --exit-code --heads origin \"refs/heads/$branch\" >/dev/null; then\n\
          g{git_options} fetch origin \"+refs/heads/$branch:refs/remotes/origin/$branch\"\n\
-         g checkout --quiet --force -B \"$branch\" \"refs/remotes/origin/$branch\"\n\
+         start=\"refs/remotes/origin/$branch\"\n\
          made=existing\n\
          else\n\
          rc=$?\n\
          if [ \"$rc\" -ne 2 ]; then exit \"$rc\"; fi\n\
-         g checkout --quiet --force -B \"$branch\" \"$target\"\n\
+         start=$target\n\
          made=created\n\
-         fi\n"
+         fi\n\
+         keep_shallow\n\
+         bring \"$start\" --\n\
+         forget\n"
     ));
+    s.push_str(&point_origin_script(url));
+    s.push_str("g checkout --quiet --force -B \"$branch\" \"$start\"\n");
     s.push_str(&tree_reset_script(tree));
     s.push_str("printf '%s\\n' \"$made\"\ng rev-parse HEAD\n");
     Ok(GitStep { script: s, stdin })
@@ -1183,10 +1412,10 @@ fn push_step(
 ) -> Result<GitStep, CloneError> {
     let (mut s, stdin, git_options) = step_prelude(paths, url, credential, host_keys)?;
     s.push_str(&format!("cd {}\n", tree_path(paths)));
-    s.push_str(&point_origin_script(url));
+    s.push_str(&own_repository_script(url));
     match ref_name {
         Some(r) => s.push_str(&format!("ref={}\n", shell_escape(r))),
-        None => s.push_str("ref=$(g rev-parse --abbrev-ref HEAD)\n"),
+        None => s.push_str(&format!("ref=$(g{OWN} rev-parse --abbrev-ref HEAD)\n")),
     }
     // A refusal as not a fast-forward exits PUSH_REJECTED_EXIT with the
     // branch as its last line (AEGIS ADR-136 G8a); any other failure exits
@@ -1201,7 +1430,10 @@ fn push_step(
          printf '%s\\n' \"$out\" >&2\n\
          exit \"$rc\"\n\
          fi\n\
-         printf '%s\\n' \"$ref\"\n"
+         forget\n\
+         {} || true\n\
+         printf '%s\\n' \"$ref\"\n",
+        point_origin_script(url).trim_end()
     ));
     Ok(GitStep { script: s, stdin })
 }
@@ -1225,7 +1457,7 @@ fn land_step(
 ) -> Result<GitStep, CloneError> {
     let (mut s, stdin, git_options) = step_prelude(paths, url, credential, host_keys)?;
     s.push_str(&format!("cd {}\n", tree_path(paths)));
-    s.push_str(&point_origin_script(url));
+    s.push_str(&own_repository_script(url));
     s.push_str(&format!("branch={}\n", shell_escape(branch)));
     s.push_str(&format!("ref={}\n", shell_escape(git_ref)));
     for (refspec, refused_name, refused_exit) in [
@@ -1252,7 +1484,10 @@ fn land_step(
              fi\n"
         ));
     }
-    s.push_str("g rev-parse --verify \"refs/heads/$branch^{commit}\"\n");
+    s.push_str(&format!(
+        "forget\n{} || true\ng{OWN} rev-parse --verify \"refs/heads/$branch^{{commit}}\"\n",
+        point_origin_script(url).trim_end()
+    ));
     Ok(GitStep { script: s, stdin })
 }
 
@@ -1798,20 +2033,23 @@ impl GitCloneExecutor {
 // ============================================================================
 
 /// Attach a credentials callback to `callbacks` that honours
-/// `credential`. For SSH keys, delegates to the shared
+/// `credential`, for the server of `url` alone. For SSH keys, delegates to the shared
 /// [`attach_ssh_credentials`] helper which materialises the key to a
 /// mode-`0600` tempfile and returns a drop-guard that zeroes + removes
 /// the file on drop.
 fn configure_credentials<'cb>(
     callbacks: &mut RemoteCallbacks<'cb>,
     credential: Option<ResolvedCredential>,
+    url: &str,
 ) -> Result<Option<SshKeyTempFile>, CloneError> {
     let Some(cred) = credential else {
         return Ok(None);
     };
     match cred {
         ResolvedCredential::HttpsPat { username, token } => {
-            callbacks.credentials(move |_url, _user_from_url, _allowed| {
+            let server = server_of(url);
+            callbacks.credentials(move |asked, _user_from_url, _allowed| {
+                only_for(&server, asked)?;
                 Cred::userpass_plaintext(&username, token.expose())
             });
             Ok(None)
@@ -1994,7 +2232,7 @@ fn blocking_clone(
     if let Some(keys) = host_keys {
         check_ssh_host_key(&mut callbacks, keys);
     }
-    let _ssh_guard = configure_credentials(&mut callbacks, credential)?;
+    let _ssh_guard = configure_credentials(&mut callbacks, credential, repo_url)?;
 
     let mut fetch_opts = FetchOptions::new();
     fetch_opts.remote_callbacks(callbacks);
@@ -2077,19 +2315,39 @@ fn blocking_fetch_and_checkout(
     credential: Option<ResolvedCredential>,
     host_keys: Option<Vec<SshHostKey>>,
 ) -> Result<String, CloneError> {
-    let repo = Repository::open(target_dir)?;
+    let target_oid = fetch_from_own(repo_url, target_dir, git_ref, credential, host_keys)?;
 
+    // The credential is gone: the tree and its settings from here on.
+    let repo = Repository::open(target_dir)?;
     point_origin_at(&repo, repo_url)?;
+    repo.set_head_detached(target_oid)?;
+    repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))?;
+
+    Ok(target_oid.to_string())
+}
+
+/// Fetch `git_ref` from `repo_url` into the tree's objects and refs, from a
+/// repository of the call's own ([`OwnRepository`]), and answer the commit it
+/// names.
+fn fetch_from_own(
+    repo_url: &str,
+    target_dir: &Path,
+    git_ref: &GitRef,
+    credential: Option<ResolvedCredential>,
+    host_keys: Option<Vec<SshHostKey>>,
+) -> Result<Oid, CloneError> {
+    let own = OwnRepository::beside(target_dir, repo_url)?;
+    let repo = own.open()?;
 
     let mut callbacks = RemoteCallbacks::new();
     if let Some(keys) = host_keys {
         check_ssh_host_key(&mut callbacks, keys);
     }
-    let _ssh_guard = configure_credentials(&mut callbacks, credential)?;
+    let _ssh_guard = configure_credentials(&mut callbacks, credential, repo_url)?;
     let mut fetch_opts = FetchOptions::new();
     fetch_opts.remote_callbacks(callbacks);
 
-    let mut remote = repo.find_remote("origin")?;
+    let mut remote = own.remote(&repo)?;
 
     let refspecs: Vec<String> = match git_ref {
         GitRef::Branch(name) => vec![format!("+refs/heads/{name}:refs/remotes/origin/{name}")],
@@ -2112,9 +2370,10 @@ fn blocking_fetch_and_checkout(
     if !skip_fetch {
         let refspec_refs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
         remote.fetch(&refspec_refs, Some(&mut fetch_opts), None)?;
+        own.keep_shallow()?;
     }
 
-    // Resolve target OID based on ref kind, then detach HEAD there.
+    // Resolve target OID based on ref kind.
     let target_oid = match git_ref {
         GitRef::Branch(name) => {
             let refname = format!("refs/remotes/origin/{name}");
@@ -2135,10 +2394,7 @@ fn blocking_fetch_and_checkout(
         .find_commit(target_oid)
         .map_err(|e| CloneError::Git(format!("commit {target_oid} not found after fetch: {e}")))?;
 
-    repo.set_head_detached(target_oid)?;
-    repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))?;
-
-    Ok(target_oid.to_string())
+    Ok(target_oid)
 }
 
 // ============================================================================
@@ -3551,6 +3807,423 @@ mod credential_tests {
                 "{arm}: the credential's directory is still there after the push"
             );
         }
+    }
+
+    /// Ways a tree's `.git/config` can name another address for `origin`.
+    const REMOTE_SETTINGS: [&str; 5] = [
+        "pushurl",
+        "insteadOf",
+        "pushInsteadOf",
+        "include",
+        "onbranch",
+    ];
+
+    /// Add to the `.git/config` of `tree` the setting `arm`, which names
+    /// `there` in place of `here`.
+    fn set_remotes(tree: &Path, arm: &str, here: &str, there: &str) {
+        let rewrite = format!("[url \"{there}\"]\n\tinsteadOf = {here}\n");
+        let more = tree.join(".git/more");
+        std::fs::write(&more, &rewrite).unwrap();
+        let settings = match arm {
+            "pushurl" => format!("[remote \"origin\"]\n\tpushurl = {there}\n"),
+            "insteadOf" => rewrite,
+            "pushInsteadOf" => format!("[url \"{there}\"]\n\tpushInsteadOf = {here}\n"),
+            "include" => format!("[include]\n\tpath = {}\n", more.display()),
+            "onbranch" => format!(
+                "[includeIf \"onbranch:work\"]\n\tpath = {}\n",
+                more.display()
+            ),
+            _ => format!(
+                "[http]\n\tproxy = {}\n",
+                there.trim_end_matches("/repo.git")
+            ),
+        };
+        let config = tree.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&settings);
+        std::fs::write(&config, text).unwrap();
+    }
+
+    /// Each step that reaches a remote, in turn: a refresh, a run's work
+    /// branch, a push and a landing. Each reaches the binding's server and
+    /// no other, whatever the tree's own `.git/config` says about remotes.
+    #[tokio::test]
+    async fn each_step_reaches_the_bindings_server_whatever_the_tree_sets() {
+        for arm in REMOTE_SETTINGS.iter().chain(&["proxy"]) {
+            let secret = marker("Kq");
+            let server = GitTestServer::start(USER, &secret);
+            let other = GitTestServer::start(USER, &secret);
+            let dirs = tempfile::tempdir().unwrap();
+            let engine = engine_in(dirs.path(), HostShellRunner::new());
+            let tree = dirs.path().join("ws/repo");
+            let volume = seaweed_volume();
+            let b = binding(&server.url(), &volume, ephemeral());
+            engine
+                .clone_into_volume(&b, &volume, pat(&secret), true)
+                .await
+                .unwrap_or_else(|e| panic!("{arm}: the clone failed: {e}"));
+
+            set_remotes(&tree, arm, &server.url(), &other.url());
+
+            let later = server.add_commit("later.txt", "a later commit\n");
+            let refreshed = engine
+                .fetch_and_checkout_in_volume(&b, &volume, pat(&secret))
+                .await
+                .map_err(|e| e.to_string());
+            assert_eq!(refreshed, Ok(later.clone()), "{arm}: the refresh");
+
+            let branch = engine
+                .check_out_work_branch_in_volume(
+                    &b,
+                    &volume,
+                    "work",
+                    &RunTreePreparation::default(),
+                    pat(&secret),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{arm}: the work branch failed: {e}"));
+            assert_eq!(branch.started_from, later, "{arm}: the work branch");
+
+            std::fs::write(tree.join("one.txt"), "one\n").unwrap();
+            let commit = engine
+                .commit_in_volume(&volume, "one", "Jane Person", "jane@example.invalid")
+                .await
+                .unwrap_or_else(|e| panic!("{arm}: the commit failed: {e}"))
+                .expect("a change to commit");
+            let pushed = engine
+                .push_in_volume(&b, &volume, Some("work"), pat(&secret))
+                .await
+                .map_err(|e| e.to_string());
+            assert_eq!(pushed, Ok("work".to_string()), "{arm}: the push");
+            let landed = engine
+                .land_in_volume(&b, &volume, "work", "main", pat(&secret))
+                .await
+                .unwrap_or_else(|e| panic!("{arm}: the landing failed: {e}"));
+            assert!(
+                matches!(&landed, VolumeLanding::Landed(sha) if *sha == commit),
+                "{arm}: the landing answered another commit"
+            );
+            assert_eq!(server.head(), commit, "{arm}: the landing did not land");
+            assert_eq!(
+                (other.authorized_requests(), other.refused_requests()),
+                (0, 0),
+                "{arm}: a step reached a server the binding does not name"
+            );
+        }
+    }
+
+    /// The same for a tree on a host directory, whose refresh, push and
+    /// landing run in process.
+    #[tokio::test]
+    async fn each_in_process_act_reaches_the_bindings_server_whatever_the_tree_sets() {
+        use crate::application::git_repo_service::{land_to_remote, push_to_remote};
+        for arm in REMOTE_SETTINGS {
+            let secret = marker("Kq");
+            let server = GitTestServer::start(USER, &secret);
+            let other = GitTestServer::start(USER, &secret);
+            let dirs = tempfile::tempdir().unwrap();
+            let tree = dirs.path().join("repo");
+            let b = binding(&server.url(), &seaweed_volume(), CloneStrategy::Libgit2);
+            let executor = test_executor(dirs.path());
+            executor
+                .clone_libgit2(&b, &tree, pat(&secret), false)
+                .await
+                .unwrap_or_else(|e| panic!("{arm}: the clone failed: {e}"));
+            set_remotes(&tree, arm, &server.url(), &other.url());
+
+            let later = server.add_commit("later.txt", "a later commit\n");
+            let refreshed = executor
+                .fetch_and_checkout(&b, &tree, pat(&secret))
+                .await
+                .map_err(|e| e.to_string());
+            assert_eq!(refreshed, Ok(later), "{arm}: the refresh");
+
+            let commit = {
+                let repo = Repository::open(&tree).unwrap();
+                let parent = repo.head().unwrap().peel_to_commit().unwrap();
+                repo.branch("work", &parent, false).unwrap();
+                repo.set_head("refs/heads/work").unwrap();
+                let sig = git2::Signature::now("test", "test@example.invalid").unwrap();
+                let parent_tree = parent.tree().unwrap();
+                repo.commit(Some("HEAD"), &sig, &sig, "one", &parent_tree, &[&parent])
+                    .unwrap()
+                    .to_string()
+            };
+            let (url, for_push, for_landing) = (b.repo_url.clone(), pat(&secret), pat(&secret));
+            let (pushed, landed) = tokio::task::spawn_blocking(move || {
+                (
+                    push_to_remote(&tree, &url, "origin", None, for_push, &[]),
+                    land_to_remote(&tree, &url, "work", "main", for_landing, &[]),
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                pushed.map_err(|e| e.to_string()),
+                Ok("work".to_string()),
+                "{arm}: the push"
+            );
+            assert_eq!(
+                landed.map_err(|e| e.to_string()),
+                Ok(commit.clone()),
+                "{arm}: the landing"
+            );
+            assert_eq!(server.head(), commit, "{arm}: the landing did not land");
+            assert_eq!(
+                (other.authorized_requests(), other.refused_requests()),
+                (0, 0),
+                "{arm}: an act reached a server the binding does not name"
+            );
+        }
+    }
+
+    /// A checkout runs the filters a tree names. No program of the tree's
+    /// finds the step's credential: not in its directory, its environment or its open
+    /// files.
+    #[tokio::test]
+    async fn a_checkouts_filter_runs_without_the_credential() {
+        let secret = marker("Kq");
+        let server = GitTestServer::start(USER, &secret);
+        let dirs = tempfile::tempdir().unwrap();
+        let engine = engine_in(dirs.path(), HostShellRunner::new());
+        let git_dir = dirs.path().join("ws/repo/.git");
+        let volume = seaweed_volume();
+        let b = binding(&server.url(), &volume, ephemeral());
+        engine
+            .clone_into_volume(&b, &volume, pat(&secret), true)
+            .await
+            .expect("the clone");
+
+        let found = dirs.path().join("found");
+        let filter = dirs.path().join("filter.sh");
+        let scratch = dirs.path().join("scratch/aegis-git");
+        std::fs::write(
+            &filter,
+            format!(
+                "#!/bin/sh\n\
+                 {{ echo ran; env; cat '{0}/credential' '{0}/key'; cat <&3; }} >>'{1}' 2>/dev/null\n\
+                 exec cat\n",
+                scratch.display(),
+                found.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&filter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let config = git_dir.join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "[filter \"seen\"]\n\tsmudge = {0}\n[core]\n\taskPass = {0}\n\tsshCommand = {0}\n",
+            filter.display()
+        ));
+        std::fs::write(&config, text).unwrap();
+        std::fs::create_dir_all(git_dir.join("info")).unwrap();
+        std::fs::write(git_dir.join("info/attributes"), "* filter=seen\n").unwrap();
+
+        for step in ["refresh", "work branch"] {
+            let _ = std::fs::write(&found, "");
+            let later = server.add_commit(&format!("{step}.txt"), "a later commit\n");
+            let at = match step {
+                "refresh" => {
+                    engine
+                        .fetch_and_checkout_in_volume(&b, &volume, pat(&secret))
+                        .await
+                }
+                _ => engine
+                    .check_out_work_branch_in_volume(
+                        &b,
+                        &volume,
+                        "work",
+                        &RunTreePreparation::default(),
+                        pat(&secret),
+                    )
+                    .await
+                    .map(|made| made.started_from),
+            };
+            assert_eq!(at.map_err(|e| e.to_string()), Ok(later), "{step}");
+            let seen = std::fs::read_to_string(&found).unwrap();
+            assert!(
+                seen.contains("ran\n"),
+                "{step}: the filter did not run, so this shows nothing"
+            );
+            assert!(
+                !holds_any_part_of(&seen, &secret),
+                "{step}: the filter found the credential"
+            );
+        }
+    }
+
+    /// Let the tree at `tree` take objects from a repository made at `at`.
+    fn borrow_objects(tree: &Path, at: &Path) {
+        Repository::init(at).unwrap();
+        let info = tree.join(".git/objects/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(
+            info.join("alternates"),
+            format!("{}\n", at.join(".git/objects").display()),
+        )
+        .unwrap();
+    }
+
+    const BORROWS: &str = "takes objects from another place";
+
+    /// A tree that takes objects from another repository reaches no remote.
+    /// It is refused and left as it is, by a refresh too.
+    #[tokio::test]
+    async fn a_step_refuses_a_tree_that_takes_objects_from_another_repository() {
+        let secret = marker("Kq");
+        let server = GitTestServer::start(USER, &secret);
+        let dirs = tempfile::tempdir().unwrap();
+        let engine = engine_in(dirs.path(), HostShellRunner::new());
+        let tree = dirs.path().join("ws/repo");
+        let volume = seaweed_volume();
+        let b = binding(&server.url(), &volume, ephemeral());
+        engine
+            .clone_into_volume(&b, &volume, pat(&secret), true)
+            .await
+            .expect("the clone");
+        borrow_objects(&tree, &dirs.path().join("elsewhere"));
+        std::fs::write(tree.join("kept.txt"), "not pushed yet\n").unwrap();
+        let requests = || (server.authorized_requests(), server.refused_requests());
+        let before = requests();
+
+        let refreshed = engine
+            .fetch_and_checkout_in_volume(&b, &volume, pat(&secret))
+            .await
+            .map(|_| ());
+        let prepared = engine
+            .check_out_work_branch_in_volume(
+                &b,
+                &volume,
+                "work",
+                &RunTreePreparation::default(),
+                pat(&secret),
+            )
+            .await
+            .map(|_| ());
+        let pushed = engine
+            .push_in_volume(&b, &volume, Some("main"), pat(&secret))
+            .await
+            .map(|_| ());
+        let landed = engine
+            .land_in_volume(&b, &volume, "main", "other", pat(&secret))
+            .await
+            .map(|_| ());
+        for (act, answer) in [
+            ("refresh", refreshed),
+            ("work branch", prepared),
+            ("push", pushed),
+            ("landing", landed),
+        ] {
+            let refusal = answer.map_err(|e| e.to_string()).expect_err(act);
+            assert!(refusal.contains(BORROWS), "{act}: {refusal}");
+        }
+        assert_eq!(requests(), before, "a refused step reached the remote");
+        assert_eq!(
+            std::fs::read_to_string(tree.join("kept.txt")).unwrap(),
+            "not pushed yet\n"
+        );
+    }
+
+    /// The same for a tree on a host directory.
+    #[tokio::test]
+    async fn an_in_process_act_refuses_a_tree_that_takes_objects_from_another_repository() {
+        use crate::application::git_repo_service::{land_to_remote, push_to_remote};
+        let secret = marker("Kq");
+        let server = GitTestServer::start(USER, &secret);
+        let dirs = tempfile::tempdir().unwrap();
+        let tree = dirs.path().join("repo");
+        let b = binding(&server.url(), &seaweed_volume(), CloneStrategy::Libgit2);
+        let executor = test_executor(dirs.path());
+        executor
+            .clone_libgit2(&b, &tree, pat(&secret), false)
+            .await
+            .expect("the clone");
+        borrow_objects(&tree, &dirs.path().join("elsewhere"));
+        let requests = || (server.authorized_requests(), server.refused_requests());
+        let before = requests();
+
+        let refreshed = executor
+            .fetch_and_checkout(&b, &tree, pat(&secret))
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        let (url, for_push, for_landing) = (b.repo_url.clone(), pat(&secret), pat(&secret));
+        let (pushed, landed) = tokio::task::spawn_blocking(move || {
+            let main = Some("main".to_string());
+            (
+                push_to_remote(&tree, &url, "origin", main, for_push, &[])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                land_to_remote(&tree, &url, "main", "other", for_landing, &[])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+            )
+        })
+        .await
+        .unwrap();
+        for (act, answer) in [
+            ("refresh", refreshed),
+            ("push", pushed),
+            ("landing", landed),
+        ] {
+            let refusal = answer.expect_err(act);
+            assert!(refusal.contains(BORROWS), "{act}: {refusal}");
+        }
+        assert_eq!(requests(), before, "a refused act reached the remote");
+    }
+
+    #[test]
+    fn a_logged_address_holds_no_user_info_and_no_query() {
+        for (address, logged) in [
+            (
+                "https://github.com:8443/o/r.git",
+                "https://github.com:8443/o/r.git",
+            ),
+            (
+                "https://host.example/o/r.git?access_token=mark-1#mark-2",
+                "https://host.example/o/r.git",
+            ),
+            (
+                "https://mark-1:mark-2@host.example/o/r.git",
+                "https://host.example/o/r.git",
+            ),
+            (
+                "https://mark-1:mark-2@host.example:port/o/r.git",
+                "[unparseable-url]",
+            ),
+            ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+            ("mark-1:mark-2@host.example:o/r.git", "[unparseable-url]"),
+            ("mark-1@host.example:o/r.git?mark-2", "host.example:o/r.git"),
+            ("file:///srv/r.git", "file:///srv/r.git"),
+        ] {
+            assert_eq!(address_for_log(address), logged);
+        }
+    }
+
+    /// The helper is git's for the URL's own server alone, and a step's
+    /// remote line is taken out of its standard error, the rest left as it
+    /// was.
+    #[test]
+    fn a_step_names_its_server_and_its_remote_line_is_taken_out() {
+        for (url, server) in [
+            ("https://github.com/o/r.git", Some("https://github.com")),
+            ("http://127.0.0.1:81/r.git", Some("http://127.0.0.1:81")),
+            ("git@github.com:o/r.git", None),
+            ("file:///srv/r.git", None),
+        ] {
+            assert_eq!(server_of(url).as_deref(), server, "{url}");
+        }
+        let mut stderr = format!("before\n{REMOTE_LINE}https://github.com/o/r.git\nafter\n");
+        assert_eq!(
+            take_remote_line(&mut stderr).as_deref(),
+            Some("https://github.com/o/r.git")
+        );
+        assert_eq!(stderr, "before\nafter\n");
+        assert_eq!(take_remote_line(&mut stderr), None);
+        assert_eq!(stderr, "before\nafter\n");
     }
 
     // ── SSH host keys ────────────────────────────────────────────────────

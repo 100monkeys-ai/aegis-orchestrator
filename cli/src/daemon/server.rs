@@ -108,6 +108,7 @@ async fn connect_temporal_with_retry(
     temporal_namespace: &str,
     temporal_task_queue: &str,
     worker_http_endpoint: &str,
+    worker_signer: &WorkerCallSignerSlot,
     max_retries: i32,
 ) -> Result<Arc<TemporalClient>> {
     let mut retries: i32 = 0;
@@ -123,7 +124,7 @@ async fn connect_temporal_with_retry(
         {
             Ok(client) => {
                 tracing::info!("Temporal Client connected successfully");
-                return Ok(Arc::new(client));
+                return Ok(Arc::new(client.with_worker_signer(worker_signer.clone())));
             }
             Err(e) => {
                 retries += 1;
@@ -154,6 +155,9 @@ use tracing::{debug, error, info, warn};
 use super::{remove_pid_file, write_pid_file};
 use aegis_orchestrator_core::domain::rate_limit::{RateLimitEnforcer, RateLimitPolicyResolver};
 use aegis_orchestrator_core::domain::secrets::SensitiveUrl;
+use aegis_orchestrator_core::infrastructure::seal::worker_calls::{
+    WorkerCallSigner, WorkerCallSignerSlot,
+};
 use aegis_orchestrator_core::presentation::grpc::health::{
     postgres_readiness, service_name, GrpcHealth, ReadinessCheck,
 };
@@ -760,7 +764,7 @@ fn daemon_inner_loop_service(
 /// ADR-072's rate limits when configured, and always the replay-nonce store
 /// AEGIS ADR-035's Amendment "SEAL Replay-Nonce Store" decides: one
 /// in-memory, process-local store per daemon, entries kept for
-/// `SEAL_REPLAY_TTL` (30 s), so an envelope seen once is refused
+/// `SEAL_REPLAY_TTL` (90 s), so an envelope seen once is refused
 /// `ENVELOPE_REPLAYED` if it comes again inside that window.
 pub(crate) fn daemon_seal_middleware(
     rate_limit_enforcer: Option<
@@ -1902,6 +1906,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         max_response_size: None,
                         rate_limit: None,
                         max_concurrent: None,
+                        env_var_denylist: cap.env_var_denylist.clone(),
                     })
                     .collect();
 
@@ -2091,6 +2096,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         temporal_connection_max_retries(temporal_config.max_connection_retries);
     info!(address = %temporal_address, "Initializing Temporal Client");
 
+    // zaru ITEM-1463 (Q-32; ADR-167 D2): every call to the worker's HTTP API
+    // is SEALed. The signer is put in place once the SEAL issuer exists,
+    // below; until then the client sends nothing to the worker.
+    let worker_call_signer = WorkerCallSignerSlot::default();
+
     // Create shared containers for the concrete Temporal client and the workflow engine port.
     let temporal_client_container: Arc<
         tokio::sync::RwLock<
@@ -2115,6 +2125,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             &temporal_namespace,
             &temporal_task_queue,
             &worker_http_endpoint_clone,
+            &worker_call_signer,
             temporal_connection_max_retries,
         )
         .await?;
@@ -2389,6 +2400,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             )
         })?;
     let seal_issuer = Arc::new(seal_issuer);
+    // zaru ITEM-1463: the orchestrator signs its calls to the temporal
+    // worker as role orchestrator for the audience temporal-worker.
+    worker_call_signer.set(WorkerCallSigner::new(seal_issuer.clone()));
     // zaru ITEM-1480 (Q-53; ADR-167 D1): the SEAL issuer key also seals every
     // command sent to an edge daemon, and an enrolling edge pins its keys.
     let edge_command_signer = Arc::new(
@@ -5126,6 +5140,12 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .as_ref()
         .map(|pool| vec![postgres_readiness(pool.clone(), DATABASE_READINESS_TIMEOUT)])
         .unwrap_or_default();
+    // aegis-architecture ITEM-73: the bounds a workflow's workspace volume
+    // keeps, from spec.storage.seaweedfs.
+    let workspace_volume_limits =
+        aegis_orchestrator_core::presentation::grpc::server::WorkspaceVolumeLimits::from_storage(
+            config.spec.storage.as_ref(),
+        );
 
     tokio::spawn(async move {
         tracing::info!(address = %grpc_addr, "Starting gRPC server");
@@ -5151,6 +5171,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 stimulus_service: None,
                 discovery_service: discovery_service.clone(),
                 volume_service: Some(volume_service_for_grpc),
+                workspace_volume_limits,
                 output_handler_service: Some(output_handler_service),
                 fsal: Some(nfs_gateway.fsal().clone()),
                 fuse_mount_client: fuse_mount_client.clone(),
@@ -5482,65 +5503,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 handler = handler.with_edge_services(connect_edge_service, rotate_edge_key_service);
             }
 
-            // Remote storage gRPC handler (ADR-064)
-            // Route through AegisFSAL for path sanitization, volume authorization,
-            // quota enforcement, and audit trail with cross-node provenance.
+            // Remote storage between nodes is not built (ADR-064): the handler
+            // refuses every call.
             use aegis_orchestrator_core::infrastructure::aegis_remote_storage_proto::remote_storage_service_server::RemoteStorageServiceServer;
             use aegis_orchestrator_core::infrastructure::storage::RemoteStorageServiceHandler;
-
-            let health_sweeper_repo = cluster_repo.clone();
-
-            let remote_fsal = {
-                use aegis_orchestrator_core::application::storage_router::StorageRouter;
-                use aegis_orchestrator_core::infrastructure::storage::{
-                    LocalHostStorageProvider, SealStorageProvider,
-                };
-                use parking_lot::RwLock;
-                use std::collections::HashMap;
-
-                let primary_local_path = std::env::temp_dir().join("aegis");
-                let fallback_local_path = std::env::temp_dir();
-                let local_provider = Arc::new(
-                    match LocalHostStorageProvider::new(&primary_local_path) {
-                        Ok(provider) => provider,
-                        Err(primary_error) => {
-                            match LocalHostStorageProvider::new(&fallback_local_path) {
-                                Ok(provider) => provider,
-                                Err(fallback_error) => {
-                                    panic!(
-                                        "Failed to initialize local storage provider: primary path '{}' failed: {}; fallback temp directory '{}' failed: {}. Remediation: ensure the temp directory is writable and has sufficient space.",
-                                        primary_local_path.display(),
-                                        primary_error,
-                                        fallback_local_path.display(),
-                                        fallback_error
-                                    );
-                                }
-                            }
-                        }
-                    },
-                );
-                let seal_provider = Arc::new(SealStorageProvider::new());
-                let storage_router = Arc::new(StorageRouter::new(
-                    storage_provider.clone(),
-                    local_provider,
-                    seal_provider,
-                ));
-                let borrowed_volumes = Arc::new(RwLock::new(HashMap::new()));
-
-                Arc::new(aegis_orchestrator_core::domain::fsal::AegisFSAL::new(
-                    storage_router,
-                    volume_repo.clone(),
-                    borrowed_volumes,
-                    event_publisher.clone(),
-                ))
-            };
-
-            let storage_handler = RemoteStorageServiceHandler::new(
-                remote_fsal,
-                cluster_repo,
-                envelope_verifier,
-                controller_node_id,
-            );
 
             // The cluster server is ready while its database answers: every
             // NodeClusterService RPC reads or writes the cluster tables.
@@ -5557,7 +5523,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             tokio::spawn(async move {
                 tracing::info!(address = %cluster_addr, mtls = cluster_mtls, "Starting cluster gRPC server on port {cluster_grpc_port}");
                 let cluster_server = NodeClusterServiceServer::new(handler);
-                let storage_server = RemoteStorageServiceServer::new(storage_handler);
+                let storage_server = RemoteStorageServiceServer::new(RemoteStorageServiceHandler);
                 let (health, health_server) = GrpcHealth::new(&[
                     service_name(&cluster_server),
                     service_name(&storage_server),
@@ -5590,7 +5556,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 );
                 let sweeper = Arc::new(
                     aegis_orchestrator_core::application::cluster::HealthSweeper::new(
-                        health_sweeper_repo,
+                        cluster_repo,
                         event_bus.clone(),
                         stale_threshold,
                     ),

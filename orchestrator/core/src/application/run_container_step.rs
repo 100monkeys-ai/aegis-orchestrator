@@ -42,8 +42,8 @@ pub struct RunContainerStepInput {
     pub command: Vec<String>,
     pub env: std::collections::HashMap<String, String>,
     pub workdir: Option<String>,
-    pub volumes: Vec<crate::domain::workflow::ContainerVolumeMount>,
-    pub resources: Option<crate::domain::workflow::ContainerResources>,
+    pub volumes: Vec<crate::domain::runtime::ContainerVolumeMount>,
+    pub resources: Option<crate::domain::runtime::ContainerResources>,
     pub registry_credentials: Option<String>,
     /// Maximum number of attempts (1 = no retry).
     pub max_attempts: u32,
@@ -1809,7 +1809,7 @@ impl RunContainerStepUseCase {
             config
                 .resources
                 .take()
-                .unwrap_or(crate::domain::workflow::ContainerResources {
+                .unwrap_or(crate::domain::runtime::ContainerResources {
                     cpu: None,
                     memory: None,
                     timeout: None,
@@ -3635,7 +3635,7 @@ spec:
         use_case.set_run_repositories(Arc::new(OneRepository(volume_id)), registry.clone());
         let mut input = make_input("test");
         input.workflow_execution_id = Some(uuid::Uuid::new_v4());
-        input.volumes = vec![crate::domain::workflow::ContainerVolumeMount {
+        input.volumes = vec![crate::domain::runtime::ContainerVolumeMount {
             name: "repository".to_string(),
             mount_path: "/workspace/app".to_string(),
             read_only: false,
@@ -4042,12 +4042,12 @@ spec:
         let mut input = make_input("smoke");
         input.workflow_execution_id = Some(run);
         input.volumes = vec![
-            crate::domain::workflow::ContainerVolumeMount {
+            crate::domain::runtime::ContainerVolumeMount {
                 name: owned.0.to_string(),
                 mount_path: "/out".to_string(),
                 read_only: false,
             },
-            crate::domain::workflow::ContainerVolumeMount {
+            crate::domain::runtime::ContainerVolumeMount {
                 name: other.0.to_string(),
                 mount_path: "/deps".to_string(),
                 read_only: true,
@@ -4139,7 +4139,7 @@ spec:
             let mut input = make_input(name);
             input.execution_id = ExecutionId(run);
             input.workflow_execution_id = Some(run);
-            input.volumes = vec![crate::domain::workflow::ContainerVolumeMount {
+            input.volumes = vec![crate::domain::runtime::ContainerVolumeMount {
                 name: owned.0.to_string(),
                 mount_path: "/out".to_string(),
                 read_only,

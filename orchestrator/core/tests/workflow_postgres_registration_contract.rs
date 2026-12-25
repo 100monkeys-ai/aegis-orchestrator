@@ -189,6 +189,42 @@ async fn workflow_repository_force_redeploy_keeps_workflow_tables_on_same_id() {
     db.drop().await;
 }
 
+/// ADR-056 clause 1: a read by another tenant's id answers nothing. The owner
+/// makes each read too, so an empty answer is the tenant's and not a missing
+/// row's.
+#[tokio::test]
+async fn a_tenant_reads_no_workflow_of_another_by_its_id() {
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let pool = db.pool.clone();
+    let owner = TenantId::new("test-tenant-owner").unwrap();
+    let other = TenantId::new("test-tenant-other").unwrap();
+    a_tenant(&pool, owner.as_str()).await;
+    a_tenant(&pool, other.as_str()).await;
+    let repo = PostgresWorkflowRepository::new_with_pool(pool.clone());
+    let workflow = build_workflow("only-the-owners");
+    repo.save_for_tenant(&owner, &workflow)
+        .await
+        .expect("save the owner's workflow");
+
+    let mut read = Vec::new();
+    for tenant in [&owner, &other] {
+        read.push((
+            repo.find_by_id_for_tenant(tenant, workflow.id)
+                .await
+                .unwrap()
+                .is_some(),
+            repo.list_all_for_tenant(tenant).await.unwrap().len(),
+        ));
+    }
+    drop(repo);
+    drop(pool);
+    db.drop().await;
+
+    assert_eq!(read, [(true, 1), (false, 0)], "owner, other");
+}
+
 #[tokio::test]
 async fn workflow_repository_force_redeploy_can_clear_description() {
     let Some(db) = TestDb::migrated().await else {

@@ -214,6 +214,9 @@ pub(crate) async fn register_temporal_workflow_handler(
                 }
                 None => {}
             }
+            if let Some((status, body)) = platform_registration_fault(&e) {
+                return Ok((status, Json(body)).into_response());
+            }
             Ok((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
@@ -223,6 +226,21 @@ pub(crate) async fn register_temporal_workflow_handler(
                 .into_response())
         }
     }
+}
+
+/// The answer to a registration that failed for a fault of the platform:
+/// 503, with the sentence that says the workflow is not at fault (zaru
+/// ITEM-1463). `None` for any other failure.
+fn platform_registration_fault(error: &anyhow::Error) -> Option<(StatusCode, serde_json::Value)> {
+    let fault = error
+        .downcast_ref::<aegis_orchestrator_core::application::ports::WorkflowWorkerUnavailable>()?;
+    Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({
+            "error": "workflow_engine_unavailable",
+            "message": fault.to_string(),
+        }),
+    ))
 }
 
 /// The workflow-run routes' own narrow state: the use case that starts a
@@ -868,6 +886,25 @@ mod tests {
     use super::*;
     use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
     use aegis_orchestrator_core::domain::tenant::TenantId;
+
+    /// A workflow that could not be registered for a fault of the platform
+    /// answers 503 with the sentence that says so; any other failure is left
+    /// to the route's 400.
+    #[test]
+    fn a_registration_the_platform_failed_answers_503() {
+        use aegis_orchestrator_core::application::ports::WorkflowWorkerUnavailable;
+        for fault in [
+            WorkflowWorkerUnavailable::NotAdmitted,
+            WorkflowWorkerUnavailable::NotReady,
+        ] {
+            let (status, body) =
+                platform_registration_fault(&fault.into()).expect("a fault of the platform");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"], "workflow_engine_unavailable");
+            assert_eq!(body["message"], fault.to_string());
+        }
+        assert!(platform_registration_fault(&anyhow::anyhow!("a parse error")).is_none());
+    }
 
     /// AEGIS ADR-072 §9 (aegis-architecture ITEM-83): a workflow run an
     /// exhausted window refuses answers 429 with `Retry-After` and the

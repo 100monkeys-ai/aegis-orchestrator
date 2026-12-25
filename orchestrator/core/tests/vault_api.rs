@@ -368,13 +368,14 @@ async fn the_owner_is_answered_only_under_v3s_conditions() {
         }
     }
     let team = h
-        .store(
-            CredentialType::Secret,
-            CredentialScope::Team {
-                team_id: uuid::Uuid::new_v4(),
-            },
-        )
+        .store(CredentialType::Secret, CredentialScope::Personal)
         .await;
+    h.edit(&team, |b| {
+        b.scope = CredentialScope::Team {
+            team_id: uuid::Uuid::new_v4(),
+        }
+    })
+    .await;
     let reach = h
         .store(CredentialType::Secret, CredentialScope::Personal)
         .await;

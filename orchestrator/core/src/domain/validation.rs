@@ -566,7 +566,9 @@ impl GradientValidator for OutputGradientValidator {
 
         // Step 2: JSON Schema validation
         if let (Some(ref schema), Some(ref value)) = (&self.schema, &parsed_value) {
-            let compiled = jsonschema::validator_for(schema)
+            // aegis-architecture ITEM-229: a manifest's schema is the tenant's;
+            // local references only, nothing outside it fetched or read.
+            let compiled = crate::domain::tenant_schema::compile_tenant_schema(schema)
                 .map_err(|e| anyhow::anyhow!("Invalid JSON schema in manifest: {e}"))?;
             if !compiled.is_valid(value) {
                 let errors: Vec<String> =

@@ -1595,6 +1595,13 @@ impl AgentManifest {
         host_paths: &TenantHostPaths,
     ) -> Result<(), String> {
         self.validate()?;
+        // aegis-architecture ITEM-229: a schema that references anything
+        // outside itself is refused when it is written, never stored.
+        if let Some(refusal) = self.spec.input_schema.as_ref().and_then(|schema| {
+            crate::domain::schema_reference::external_reference_refusal("spec.input_schema", schema)
+        }) {
+            return Err(refusal);
+        }
         for volume in &self.spec.volumes {
             volume
                 .admission(tenant_id, host_paths)
@@ -1681,6 +1688,44 @@ mod tests {
                 profile: None,
             },
         }
+    }
+
+    // ── input_schema references at deploy (aegis-architecture ITEM-229) ─────
+
+    fn with_input_schema(schema: serde_json::Value) -> AgentManifest {
+        let mut manifest = make_manifest("schema-agent");
+        manifest.spec.input_schema = Some(schema);
+        manifest
+    }
+
+    /// aegis-architecture ITEM-229: an agent whose input_schema references
+    /// anything outside itself (an http(s) URI, a file, a relative document)
+    /// is refused when it is deployed or updated, so it is never stored; a
+    /// local reference (`#/...`) is admitted. Stored definitions are not
+    /// checked here: the run-time compile refuses those.
+    #[test]
+    fn an_input_schema_reference_outside_the_schema_is_refused_at_deploy() {
+        for schema in [
+            serde_json::json!({ "$ref": "http://169.254.169.254/latest/meta-data" }),
+            serde_json::json!({ "properties": { "x": { "$ref": "file:///etc/node.json#/a" } } }),
+            serde_json::json!({ "allOf": [{ "$ref": "other.json" }] }),
+            serde_json::json!({ "$dynamicRef": "https://example.com/s.json#meta" }),
+        ] {
+            let refused = with_input_schema(schema.clone())
+                .validate_for_tenant(&TenantId::consumer(), &TenantHostPaths::default())
+                .expect_err("a reference outside the schema is refused");
+            assert!(
+                refused.starts_with("spec.input_schema:") && refused.contains("outside the schema"),
+                "{schema}: {refused}"
+            );
+        }
+        with_input_schema(serde_json::json!({
+            "type": "object",
+            "properties": { "goal": { "$ref": "#/$defs/goal" } },
+            "$defs": { "goal": { "type": "string" } }
+        }))
+        .validate_for_tenant(&TenantId::consumer(), &TenantHostPaths::default())
+        .expect("a local reference is admitted");
     }
 
     // ── Volume admission at deploy (zaru ITEM-1521, ITEM-1721) ───────────────

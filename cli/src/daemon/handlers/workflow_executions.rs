@@ -1103,6 +1103,30 @@ mod signal_request_tests {
         assert!(!signal_reaches_run(None, Some(&starter)));
         assert!(signal_reaches_run(None, Some(&operator)));
     }
+
+    /// AEGIS DEC-73 c14 (CLAUSE-1075; aegis-architecture ITEM-260): an
+    /// `aegis:readonly` operator's own session answers no gate over
+    /// `POST /v1/workflows/executions/{id}/signal`, not even of a run it
+    /// started; `aegis:admin` and `aegis:operator` still do.
+    #[test]
+    fn an_aegis_readonly_operator_signals_no_gate() {
+        use super::signal_reaches_run;
+        use aegis_orchestrator_core::domain::iam::AegisRole;
+
+        let operator =
+            |role: AegisRole| identity("operator-sub", IdentityKind::Operator { aegis_role: role });
+        let readonly = operator(AegisRole::Readonly);
+        assert!(!signal_reaches_run(Some("member-a-sub"), Some(&readonly)));
+        assert!(!signal_reaches_run(None, Some(&readonly)));
+        assert!(!signal_reaches_run(Some("operator-sub"), Some(&readonly)));
+        for role in [AegisRole::Admin, AegisRole::Operator] {
+            assert!(signal_reaches_run(
+                Some("member-a-sub"),
+                Some(&operator(role.clone()))
+            ));
+            assert!(signal_reaches_run(None, Some(&operator(role))));
+        }
+    }
 }
 
 /// One page of a workflow run's persisted events, in sequence order, with

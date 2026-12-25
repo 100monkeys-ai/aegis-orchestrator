@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! How a secret's new value travels from a person's browser to the
 //! orchestrator: encrypted to a key only the orchestrator holds, so what
-//! relays the call does not hold the value (AEGIS ADR-166, clause 17). A
-//! relay that is taken over could hand the browser a key of its own.
+//! relays the call does not hold the value (AEGIS ADR-166, clause 17).
 //!
 //! HPKE (RFC 9180), base mode, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and
 //! AES-256-GCM: the suite of ADR-166 R6, which every browser's WebCrypto can

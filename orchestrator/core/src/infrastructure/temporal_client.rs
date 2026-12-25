@@ -60,13 +60,17 @@
 
 use crate::application::ports::{
     ScheduleEnginePort, TemporalScheduleDescription, TemporalScheduleSpec, WorkflowEnginePort,
+    WorkflowWorkerUnavailable,
 };
 use crate::domain::schedule::{Timing, CATCHUP_WINDOW_SECONDS, FIRE_WORKFLOW_TYPE};
 use crate::domain::secrets::SensitiveUrl;
+use crate::infrastructure::seal::worker_calls::WorkerCallSignerSlot;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use reqwest::Client as HttpClient;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tonic::transport::Channel;
 use uuid::Uuid;
@@ -85,6 +89,12 @@ pub struct TemporalClient {
     /// Original Temporal server address (used for diagnostics/reconnection)
     temporal_endpoint: String,
     worker_http_endpoint: String,
+    /// Signs every call to the worker's HTTP API (zaru ITEM-1463).
+    worker_signer: WorkerCallSignerSlot,
+    /// Whether the last registration still found the worker unavailable after
+    /// its last call. The next one then makes one call, so that a node's many
+    /// built-in workflows do not each wait for the same worker.
+    worker_unavailable: Arc<AtomicBool>,
 }
 
 impl TemporalClient {
@@ -120,7 +130,16 @@ impl TemporalClient {
             task_queue: task_queue.to_string(),
             temporal_endpoint: address.to_string(),
             worker_http_endpoint: worker_http_endpoint.to_string(),
+            worker_signer: WorkerCallSignerSlot::default(),
+            worker_unavailable: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Sign the calls to the worker's HTTP API with the signer `signer`
+    /// holds (zaru ITEM-1463). Until it holds one, those calls are refused.
+    pub fn with_worker_signer(mut self, signer: WorkerCallSignerSlot) -> Self {
+        self.worker_signer = signer;
+        self
     }
 
     /// Start a workflow execution using the Generic Interpreter pattern
@@ -317,33 +336,98 @@ impl TemporalClient {
         definition: &crate::application::temporal_mapper::TemporalWorkflowDefinition,
     ) -> Result<()> {
         let url = format!("{}/register-workflow", self.worker_http_endpoint);
+        let body = serde_json::to_vec(definition)
+            .context("Failed to serialize the workflow definition for the Temporal worker")?;
 
-        let response = self
-            .http_client
-            .post(&url)
-            .json(definition)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .context("Failed to send workflow registration request to Temporal worker")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "(no body)".to_string());
-            return Err(registration_failure(status, body));
-        }
-
-        Ok(())
+        let pauses: &[Duration] = if self.worker_unavailable.load(Ordering::Relaxed) {
+            &[]
+        } else {
+            &WORKER_RETRY_PAUSES
+        };
+        let given =
+            give_worker_definition(&self.http_client, &self.worker_signer, &url, &body, pauses)
+                .await;
+        let unavailable = given
+            .as_ref()
+            .is_err_and(|failure| failure.is::<WorkflowWorkerUnavailable>());
+        self.worker_unavailable
+            .store(unavailable, Ordering::Relaxed);
+        given
     }
 }
 
-/// The error of a registration the worker answered without success: its
-/// refusal of the definition, or a failure of its own that another call may
-/// not meet.
+/// How long core waits before each further call to a worker that did not
+/// admit one or could not check it yet.
+const WORKER_RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+/// Gives the worker at `url` the serialized `definition` (zaru ITEM-1463). A
+/// worker that answers [`WorkflowWorkerUnavailable`] has taken nothing, and it
+/// keeps one definition per id, so the call is made again after each of
+/// `pauses`, under a new envelope. Its verdict on the definition is final.
+pub async fn give_worker_definition(
+    http: &HttpClient,
+    signer: &WorkerCallSignerSlot,
+    url: &str,
+    definition: &[u8],
+    pauses: &[Duration],
+) -> Result<()> {
+    let mut pauses = pauses.iter();
+    loop {
+        let response = signed_worker_request(
+            http,
+            signer,
+            reqwest::Method::POST,
+            url,
+            Some(definition.to_vec()),
+        )
+        .await
+        .context("Failed to send workflow registration request to Temporal worker")?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let answer = response
+            .text()
+            .await
+            .unwrap_or_else(|_| "(no body)".to_string());
+        let failure = registration_failure(status, answer.clone());
+        if !failure.is::<WorkflowWorkerUnavailable>() {
+            return Err(failure);
+        }
+        let Some(pause) = pauses.next() else {
+            tracing::error!(
+                %status,
+                %answer,
+                "The Temporal worker took no workflow definition from the orchestrator. On 401, compare the worker's AEGIS_SEAL_ISSUER and AEGIS_SEAL_JWKS_URL with this node's SEAL issuer"
+            );
+            return Err(failure);
+        };
+        tracing::warn!(
+            %status,
+            ?pause,
+            "The Temporal worker took no workflow definition yet; asking again"
+        );
+        tokio::time::sleep(*pause).await;
+    }
+}
+
+/// The error of a registration the worker answered without success: a call
+/// it did not admit or could not check yet, its refusal of the definition, or
+/// a failure of its own that another call may not meet.
 fn registration_failure(status: reqwest::StatusCode, body: String) -> anyhow::Error {
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED => {
+            return WorkflowWorkerUnavailable::NotAdmitted.into();
+        }
+        reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+            return WorkflowWorkerUnavailable::NotReady.into();
+        }
+        _ => {}
+    }
     let passing = matches!(
         status,
         reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -356,6 +440,40 @@ fn registration_failure(status: reqwest::StatusCode, body: String) -> anyhow::Er
         .into();
     }
     anyhow::anyhow!("Failed to register workflow with Temporal worker: {status} - {body}")
+}
+
+/// One call to the temporal worker's HTTP API at `url`, SEALed (zaru
+/// ITEM-1463; Jeshua Q-32; AEGIS ADR-167 D2): the `Seal-Envelope` header is
+/// signed over `method`, the URL's path with its query, and `body` exactly
+/// as it is sent. With no signer in `signer` nothing is sent: the worker
+/// refuses an unsigned call, and core never makes one.
+pub async fn signed_worker_request(
+    http: &HttpClient,
+    signer: &WorkerCallSignerSlot,
+    method: reqwest::Method,
+    url: &str,
+    body: Option<Vec<u8>>,
+) -> Result<reqwest::Response> {
+    let signer = signer.get().ok_or_else(|| {
+        anyhow::anyhow!("the SEAL signer for the Temporal worker is not ready; nothing was sent")
+    })?;
+    let parsed = reqwest::Url::parse(url).context("Invalid Temporal worker URL")?;
+    let path_and_query = match parsed.query() {
+        Some(query) => format!("{}?{query}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+    let body = body.unwrap_or_default();
+    let envelope = signer.envelope(method.as_str(), &path_and_query, &body)?;
+    let mut request = http
+        .request(method, parsed)
+        .header(seal_protocol::HTTP_HEADER, envelope)
+        .timeout(Duration::from_secs(30));
+    if !body.is_empty() {
+        request = request
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+    }
+    Ok(request.send().await?)
 }
 
 #[async_trait]
@@ -610,7 +728,8 @@ mod registration_tests {
 
     /// zaru ITEM-1342: the worker's 4xx is its verdict on the definition. A
     /// 5xx, a timeout (408) and a rate limit (429) are not, and neither is
-    /// an answer that never came.
+    /// an answer that never came. A 401 is no verdict either: the worker did
+    /// not admit the call, and read no definition (zaru ITEM-1463).
     #[test]
     fn only_a_verdict_on_the_definition_is_a_refusal_of_it() {
         for (status, refused) in [
@@ -620,7 +739,7 @@ mod registration_tests {
             (408, false),
             (429, false),
             (500, false),
-            (503, false),
+            (502, false),
         ] {
             let status = reqwest::StatusCode::from_u16(status).unwrap();
             let failure = registration_failure(status, "why".to_string());
@@ -635,6 +754,11 @@ mod registration_tests {
                 failure.to_string(),
                 format!("Failed to register workflow with Temporal worker: {status} - why")
             );
+        }
+        for status in [401, 503] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            let failure = registration_failure(status, "why".to_string());
+            assert!(!failure.is::<WorkflowDefinitionRefused>(), "{status}");
         }
     }
 }

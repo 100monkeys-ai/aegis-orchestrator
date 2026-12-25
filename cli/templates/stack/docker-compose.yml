@@ -104,6 +104,11 @@ services:
       - DATABASE_URL=postgresql://aegis:aegis@postgres:5432/aegis
       - AEGIS_RUNTIME_GRPC_URL=aegis-runtime:50051
       - AEGIS_ORCHESTRATOR_URL=http://aegis-runtime:8088
+      # The worker's HTTP API admits only the runtime's signed calls: the keys
+      # it checks them with, and the issuer they name. A runtime with
+      # spec.workload_identity.api_origin set names that origin instead.
+      - AEGIS_SEAL_JWKS_URL=http://aegis-runtime:8088/v1/seal/jwks
+      - AEGIS_SEAL_ISSUER=aegis-orchestrator
       # The platform listener, where the worker publishes run events with
       # the certificate the runtime writes into its volume.
       - AEGIS_PLATFORM_URL=aegis-runtime:50057

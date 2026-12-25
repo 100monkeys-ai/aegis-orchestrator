@@ -43,6 +43,19 @@ pub struct WorkflowDefinitionRefused {
     pub body: String,
 }
 
+/// The workflow engine's worker took no definition from the orchestrator, for
+/// a reason that is the platform's own and says nothing about the definition
+/// (zaru ITEM-1463). The person who registers a workflow reads the sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum WorkflowWorkerUnavailable {
+    /// The worker did not admit the orchestrator's signed call.
+    #[error("AEGIS could not register the workflow because two of its own parts could not agree. This is not a fault in your workflow. Please try again in a few minutes.")]
+    NotAdmitted,
+    /// The worker cannot check or take a call yet.
+    #[error("AEGIS could not register the workflow because its workflow engine is not ready yet. This is not a fault in your workflow. Please try again in a few minutes.")]
+    NotReady,
+}
+
 #[async_trait]
 pub trait WorkflowEnginePort: Send + Sync {
     async fn register_workflow(
@@ -257,6 +270,10 @@ pub trait SecurityTokenIssuerPort: Send + Sync {
 #[async_trait]
 pub trait ContainerVerificationPort: Send + Sync {
     /// Returns `Ok(())` if the container with the given ID is currently running.
+    ///
+    /// The ID is the container's own, in full or its first 12 characters or
+    /// more, in lower-case hexadecimal. Any other text, a container's name
+    /// included, is answered as a container that cannot be found.
     ///
     /// # Errors
     ///

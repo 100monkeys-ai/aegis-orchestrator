@@ -589,9 +589,8 @@ fn admitted_commands(
 }
 
 /// What `host.facts` says of the controller's keys on this edge (zaru
-/// ITEM-1864): whether it checks seals, which it does unless it was never
-/// given keys, and of the keys it holds the thumbprints and the last time they
-/// came back from the edge's own copy.
+/// ITEM-1864): whether it checks seals, and of the keys it holds the
+/// thumbprints and the last time they came back from the edge's own copy.
 fn add_seal_facts(state_dir: &Path, facts: &mut serde_json::Value) {
     let held = pinned_keys::held(state_dir);
     facts["seals_checked"] = (!matches!(held, Ok(None))).into();
@@ -613,12 +612,10 @@ fn add_seal_facts(state_dir: &Path, facts: &mut serde_json::Value) {
 /// seal, a seal the keys do not verify, one for another edge or command, or
 /// a replay: refused, failing closed.
 ///
-/// An edge the controller gave no keys (it enrolled before they were sent)
-/// has nothing to check a seal with. Refusing would cut it off from the very
-/// release that mends it, so it runs the command as it did before ITEM-1480,
-/// with a warning, until it holds the keys (zaru ITEM-1864). An edge that
-/// lost its keys is not such an edge: [`pinned_keys::held`] restores them from
-/// the edge's own copy, or the command is refused.
+/// An edge takes the controller's keys when it enrols, or else when it first
+/// renews its token, and logs a warning until then (zaru ITEM-1864). For an
+/// edge that lost its keys, [`pinned_keys::held`] restores them from the
+/// edge's own copy, or the command is refused.
 fn verify_controller_seal(
     state_dir: &Path,
     node_id: &str,
@@ -1199,6 +1196,7 @@ mod tests {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             }],
             deny_list: vec![],
             metadata: SecurityContextMetadata {
@@ -1481,12 +1479,11 @@ mod tests {
         serde_json::from_slice(&r.stdout).unwrap()
     }
 
-    /// zaru ITEM-1864: an edge that enrolled before the controller sent its
-    /// keys has none to check a seal with. It runs what it is sent, as it did
-    /// before ITEM-1480, and `host.facts` says so; from the moment it holds
-    /// the keys, it refuses what they do not verify.
+    /// zaru ITEM-1864: `host.facts` says whether this edge holds the
+    /// controller's keys; from the moment it does, it refuses what they do not
+    /// verify.
     #[tokio::test]
-    async fn an_edge_that_was_given_no_keys_runs_commands_and_says_so_until_it_has_them() {
+    async fn host_facts_says_whether_this_edge_holds_the_controllers_keys() {
         let dir = tempfile::tempdir().unwrap();
         let unsealed = probe_command("14800000-0000-0000-0000-000000000009", None);
         let mut sealed = probe_command("14800000-0000-0000-0000-00000000000b", None);
@@ -1495,7 +1492,7 @@ mod tests {
             let r = admit(dir.path(), inv).await;
             assert_eq!(
                 r.error_kind, "policy_violation",
-                "without keys a command reaches the policy check: {}",
+                "the command reaches the policy check: {}",
                 r.error_message
             );
         }
@@ -1511,8 +1508,8 @@ mod tests {
         assert_eq!(says, serde_json::json!(true));
     }
 
-    /// Only an edge with no keys file is one that was given none: a file that
-    /// is empty, damaged or cannot be read refuses every command.
+    /// An edge whose keys file is empty, damaged or cannot be read refuses
+    /// every command.
     #[tokio::test]
     async fn an_edge_whose_keys_cannot_be_read_refuses_every_command() {
         for (n, damage) in [Some(""), Some("{"), None].into_iter().enumerate() {
@@ -1528,9 +1525,9 @@ mod tests {
         }
     }
 
-    /// The way without keys is one way only (zaru ITEM-1864): an edge that
-    /// held the controller's keys and lost the file has them back from its own
-    /// copy, checks seals as before, and `host.facts` shows it.
+    /// zaru ITEM-1864: an edge that held the controller's keys and lost the
+    /// file has them back from its own copy, checks seals as before, and
+    /// `host.facts` shows it.
     #[tokio::test]
     async fn an_edge_that_loses_its_keys_restores_them_from_its_copy() {
         for (n, emptied) in [false, true].into_iter().enumerate() {

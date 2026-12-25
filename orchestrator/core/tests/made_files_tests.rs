@@ -16,8 +16,10 @@ use aegis_orchestrator_core::application::user_volume_service::UserVolumeService
 use aegis_orchestrator_core::application::volume_manager::StandardVolumeService;
 use aegis_orchestrator_core::domain::agent::AgentId;
 use aegis_orchestrator_core::domain::events::StorageEvent;
-use aegis_orchestrator_core::domain::execution::{Execution, ExecutionInput, ProducedFile};
-use aegis_orchestrator_core::domain::fsal::{AegisFSAL, EventPublisher};
+use aegis_orchestrator_core::domain::execution::{
+    Execution, ExecutionId, ExecutionInput, ProducedFile,
+};
+use aegis_orchestrator_core::domain::fsal::{AegisFSAL, EventPublisher, VolumeContextLookup};
 use aegis_orchestrator_core::domain::repository::{ExecutionRepository, VolumeRepository};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::volume::{
@@ -30,6 +32,8 @@ use aegis_orchestrator_core::infrastructure::repositories::{
 use aegis_orchestrator_core::infrastructure::storage::LocalHostStorageProvider;
 
 const PERSON: &str = "u-made-files";
+/// Another person of the same tenant.
+const TEAMMATE: &str = "u-teammate";
 const REPORT: &str = "/workspace/Müller 1/report.pdf";
 /// Bytes no text holds.
 const PDF: &[u8] = b"%PDF-1.7\n\xe2\xe3\xcf\xd3\x00\xff";
@@ -39,6 +43,19 @@ struct NoEvents;
 #[async_trait]
 impl EventPublisher for NoEvents {
     async fn publish_storage_event(&self, _: StorageEvent) {}
+}
+
+/// Every run still holds its registration of a volume, as one not over does.
+struct Registered;
+
+impl VolumeContextLookup for Registered {
+    fn lookup_workflow_execution_id(&self, _: VolumeId) -> Option<uuid::Uuid> {
+        None
+    }
+
+    fn holds_registration(&self, _: VolumeId, _: ExecutionId) -> bool {
+        true
+    }
 }
 
 /// A person whose own `chat-attachments` volume takes `room` bytes.
@@ -61,12 +78,13 @@ impl World {
         let volumes = Arc::new(InMemoryVolumeRepository::new());
         let executions = Arc::new(InMemoryExecutionRepository::new());
         let storage = Arc::new(LocalHostStorageProvider::new(&root).unwrap());
-        let fsal = Arc::new(AegisFSAL::new(
+        let fsal = AegisFSAL::new(
             storage.clone(),
             volumes.clone(),
             Arc::new(parking_lot::RwLock::new(HashMap::new())),
             Arc::new(NoEvents),
-        ));
+        );
+        let fsal = Arc::new(fsal.with_volume_context_lookup(Arc::new(Registered)));
         let files = Arc::new(FileOperationsService::new(
             fsal,
             executions.clone(),
@@ -184,15 +202,27 @@ impl World {
     }
 
     async fn read(&self, run: &Execution) -> Result<Vec<u8>, FileOperationsError> {
+        self.read_as(Some(PERSON), run).await
+    }
+
+    async fn read_as(
+        &self,
+        person: Option<&str>,
+        run: &Execution,
+    ) -> Result<Vec<u8>, FileOperationsError> {
         self.files
-            .read_file_for_execution(run.id, &self.tenant, "Müller 1/report.pdf")
+            .read_file_for_execution(run.id, &self.tenant, person, "Müller 1/report.pdf")
             .await
             .map(|content| content.data)
     }
 
     async fn place(&self, run: &Execution) -> FilePlace {
+        self.place_as(Some(PERSON), run).await
+    }
+
+    async fn place_as(&self, person: Option<&str>, run: &Execution) -> FilePlace {
         self.files
-            .place_of_made_file(run.id, &self.tenant, "Müller 1/report.pdf")
+            .place_of_made_file(run.id, &self.tenant, person, "Müller 1/report.pdf")
             .await
             .unwrap()
     }
@@ -213,6 +243,81 @@ async fn a_file_a_run_made_outlives_the_runs_volume_in_the_persons_own_files() {
     assert_eq!(std::fs::read(w.root.join(copy)).unwrap(), PDF);
     let folder = format!("chat-attachments/{folder}");
     assert_eq!(w.place(&run).await, FilePlace::Kept { folder });
+}
+
+/// The copy is in the starter's own files, so it is read, and told of, for
+/// the starter alone (DEC-79 clause 2). Anybody else is answered from the
+/// run's own volume, and once that is gone there is nothing.
+#[tokio::test]
+async fn the_copy_in_the_starters_own_files_is_answered_to_the_starter_alone() {
+    let w = World::with_room_for(1024).await;
+    let (run, volume) = w.run(PDF).await;
+    w.made.keep(&run).await;
+
+    for person in [Some(TEAMMATE), None] {
+        let place = w.place_as(person, &run).await;
+        assert!(
+            matches!(place, FilePlace::Temporary { no_room: false, .. }),
+            "{person:?}: {place:?}"
+        );
+    }
+
+    w.expire(volume).await;
+    for person in [Some(TEAMMATE), None] {
+        assert_eq!(
+            w.place_as(person, &run).await,
+            FilePlace::Gone,
+            "{person:?}"
+        );
+        let read = w.read_as(person, &run).await;
+        assert!(
+            matches!(read, Err(FileOperationsError::NotFound(_))),
+            "{person:?}: {read:?}"
+        );
+    }
+    assert_eq!(w.read(&run).await.unwrap(), PDF);
+    assert!(matches!(w.place(&run).await, FilePlace::Kept { .. }));
+}
+
+/// That the starter's storage is full is the starter's to know.
+#[tokio::test]
+async fn only_the_starter_is_told_that_their_storage_has_no_room() {
+    let w = World::with_room_for(4).await;
+    let (run, _) = w.run(PDF).await;
+    w.made.keep(&run).await;
+
+    for (person, told) in [(Some(PERSON), true), (Some(TEAMMATE), false), (None, false)] {
+        let place = w.place_as(person, &run).await;
+        assert!(
+            matches!(place, FilePlace::Temporary { no_room, .. } if no_room == told),
+            "{person:?}: {place:?}"
+        );
+    }
+}
+
+/// A run may leave its file on a person's persistent volume that it mounts.
+/// The file is read by that person alone, through the run too.
+#[tokio::test]
+async fn a_runs_file_on_a_persons_persistent_volume_is_read_by_that_person_alone() {
+    let w = World::with_room_for(1024).await;
+    let (run, id) = w.run(PDF).await;
+    let mut volume = w.volumes.find_by_id(id).await.unwrap().unwrap();
+    volume.ownership = VolumeOwnership::persistent(PERSON);
+    w.volumes.save(&volume).await.unwrap();
+
+    assert_eq!(w.read(&run).await.unwrap(), PDF);
+    for person in [Some(TEAMMATE), None] {
+        assert_eq!(
+            w.place_as(person, &run).await,
+            FilePlace::Gone,
+            "{person:?}"
+        );
+        let read = w.read_as(person, &run).await;
+        assert!(
+            matches!(read, Err(FileOperationsError::NotFound(_))),
+            "{person:?}: {read:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -38,7 +38,7 @@ use async_trait::async_trait;
 
 use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use crate::domain::repository::RepositoryError;
-use crate::domain::team::{MembershipRepository, TeamRepository, TeamStatus};
+use crate::domain::team::{MembershipRepository, TeamId, TeamRepository, TeamStatus};
 use crate::domain::tenancy::TenantTier;
 use crate::domain::tenant::TenantId;
 use crate::infrastructure::repositories::BillingRepository;
@@ -76,6 +76,13 @@ pub trait PersonTiers: Send + Sync {
         &self,
         _tenant_id: &TenantId,
     ) -> Result<Option<TenantTier>, PersonTierError> {
+        Ok(None)
+    }
+
+    /// The team's own tier, which what its members share is held to
+    /// (ADR-078 SD5). `None` for no such team, and from a source that knows
+    /// no teams.
+    async fn tier_of_team(&self, _team: uuid::Uuid) -> Result<Option<ZaruTier>, PersonTierError> {
         Ok(None)
     }
 }
@@ -140,6 +147,11 @@ impl PersonTiers for RepositoryPersonTiers {
         )
         .await
         .map(zaru_tier_of)
+    }
+
+    async fn tier_of_team(&self, team: uuid::Uuid) -> Result<Option<ZaruTier>, PersonTierError> {
+        let team = self.team_repo.find_by_id(&TeamId(team)).await?;
+        Ok(team.map(|team| zaru_tier_of(team.tier)))
     }
 
     async fn tier_from_team_owner(

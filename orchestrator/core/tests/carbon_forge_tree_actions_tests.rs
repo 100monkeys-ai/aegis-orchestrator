@@ -90,6 +90,7 @@ fn landing_context() -> SecurityContext {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             })
             .collect(),
         deny_list: vec![],

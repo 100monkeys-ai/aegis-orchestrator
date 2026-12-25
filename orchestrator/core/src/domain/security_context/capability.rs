@@ -133,6 +133,12 @@ pub struct Capability {
     /// capability. `None` means no limit enforced at the capability layer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent: Option<u32>,
+    /// Environment variables a `cmd.run` env addition never sets under this
+    /// capability, on top of [`default_env_var_denylist`]: an exact name, or
+    /// a prefix ending in `*`, compared without case (ADR-040 §Environment
+    /// Variable Scrubbing; zaru ITEM-1482). `None` adds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_var_denylist: Option<Vec<String>>,
 }
 
 impl Capability {
@@ -202,10 +208,10 @@ impl Capability {
                 }
             }
 
-            // The default env_var_denylist applies to every cmd.run, with a
-            // command allowlist or without one: production contexts set none
-            // (zaru ITEM-1482).
-            if let Some(key) = Self::hijacking_env_addition(args.get("env_additions")) {
+            // The default env_var_denylist, and this capability's own entries
+            // on top, apply to every cmd.run, with a command allowlist or
+            // without one: production contexts set none (zaru ITEM-1482).
+            if let Some(key) = self.denied_env_addition(args.get("env_additions")) {
                 return Err(PolicyViolation::CommandNotAllowed {
                     command: format!("{command} (env_additions sets {key})"),
                     allowed_commands: self.command_allowlist.clone().unwrap_or_default(),
@@ -265,11 +271,21 @@ impl Capability {
         Ok(())
     }
 
+    /// The env_var_denylist a `cmd.run` under this capability applies: the
+    /// default one and this capability's own entries (ADR-040; zaru
+    /// ITEM-1482).
+    pub fn effective_env_var_denylist(&self) -> Vec<String> {
+        let mut denylist = default_env_var_denylist();
+        denylist.extend(self.env_var_denylist.iter().flatten().cloned());
+        denylist
+    }
+
     /// The first `env_additions` key that would make an allowed program load
     /// or run something other than itself (a loader, a shell start-up file,
-    /// the search path, a tool's own hook), from an object or from the JSON
-    /// string of one a model sends; `None` when there is none.
-    fn hijacking_env_addition(env: Option<&Value>) -> Option<String> {
+    /// the search path, a tool's own hook), or that this capability's own
+    /// env_var_denylist names, from an object or from the JSON string of one
+    /// a model sends; `None` when there is none.
+    fn denied_env_addition(&self, env: Option<&Value>) -> Option<String> {
         let parsed;
         let map = match env? {
             Value::Object(map) => map,
@@ -279,7 +295,7 @@ impl Capability {
             }
             _ => return None,
         };
-        let denylist = default_env_var_denylist();
+        let denylist = self.effective_env_var_denylist();
         map.keys()
             .find(|key| env_var_denied(&denylist, key))
             .cloned()
@@ -366,6 +382,7 @@ mod tests {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         };
 
         // Allowed: cargo build
@@ -409,6 +426,7 @@ mod tests {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         };
 
         // Relative path resolves under allowed directory
@@ -436,6 +454,7 @@ mod tests {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         };
         assert!(cap_empty
             .allows("fs.read", &json!({"path": "solution.py"}))
@@ -480,6 +499,7 @@ mod tests {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         };
         assert!(cap
             .allows("web.fetch", &json!({"url": "https://example.com/"}))
@@ -634,6 +654,59 @@ mod tests {
             .is_ok());
     }
 
+    /// zaru ITEM-1482, ADR-040 §Environment Variable Scrubbing: a
+    /// capability's own `env_var_denylist` refuses its names (exact, or a
+    /// prefix ending in `*`, without case) on top of the default one, which
+    /// still applies; without one only the default is refused.
+    #[test]
+    fn a_capability_env_var_denylist_refuses_its_own_names_on_top_of_the_default() {
+        let cap = Capability {
+            env_var_denylist: Some(vec!["DEPLOY_KEY".to_string(), "VENDOR_*".to_string()]),
+            ..tool_only("cmd.run")
+        };
+        for key in ["DEPLOY_KEY", "deploy_key", "VENDOR_TOKEN", "LD_PRELOAD"] {
+            let mut env = serde_json::Map::new();
+            env.insert(key.to_string(), json!("x"));
+            assert!(
+                matches!(
+                    cap.allows(
+                        "cmd.run",
+                        &json!({"command": "python run.py", "env_additions": env})
+                    ),
+                    Err(PolicyViolation::CommandNotAllowed { .. })
+                ),
+                "{key} must be refused"
+            );
+        }
+        assert!(cap
+            .allows(
+                "cmd.run",
+                &json!({"command": "python run.py", "env_additions": {"RUST_LOG": "debug"}})
+            )
+            .is_ok());
+        assert!(tool_only("cmd.run")
+            .allows(
+                "cmd.run",
+                &json!({"command": "python run.py", "env_additions": {"DEPLOY_KEY": "x"}})
+            )
+            .is_ok());
+    }
+
+    /// A capability stored or configured before the field existed has no
+    /// `env_var_denylist`: it reads as `None` and is written without one.
+    #[test]
+    fn a_capability_without_an_env_var_denylist_reads_and_writes_as_before() {
+        let cap: Capability = serde_json::from_value(json!({"tool_pattern": "cmd.run"})).unwrap();
+        assert_eq!(cap.env_var_denylist, None);
+        assert!(serde_json::to_value(&cap)
+            .unwrap()
+            .get("env_var_denylist")
+            .is_none());
+        let json = json!({"tool_pattern": "cmd.run", "env_var_denylist": ["DEPLOY_KEY"]});
+        let cap: Capability = serde_json::from_value(json).unwrap();
+        assert_eq!(cap.env_var_denylist, Some(vec!["DEPLOY_KEY".to_string()]));
+    }
+
     fn tool_only(pattern: &str) -> Capability {
         Capability {
             tool_pattern: pattern.to_string(),
@@ -644,6 +717,7 @@ mod tests {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         }
     }
 

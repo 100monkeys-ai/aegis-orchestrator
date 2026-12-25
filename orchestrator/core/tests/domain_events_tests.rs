@@ -152,6 +152,7 @@ fn execution_id_returns_some_for_storage_event() {
         opened_at: Utc::now(),
         caller_node_id: None,
         host_node_id: None,
+        transport: None,
     });
     assert_eq!(event.execution_id(), Some(eid));
 }
@@ -699,6 +700,7 @@ fn storage_event_file_written_serde_roundtrip() {
         written_at: Utc::now(),
         caller_node_id: None,
         host_node_id: None,
+        transport: None,
     };
     let json = serde_json::to_string(&event).unwrap();
     let deser: StorageEvent = serde_json::from_str(&json).unwrap();
@@ -723,6 +725,7 @@ fn storage_event_path_traversal_blocked_serde_roundtrip() {
         workflow_execution_id: None,
         attempted_path: "../../../etc/passwd".to_string(),
         blocked_at: Utc::now(),
+        transport: None,
     };
     let json = serde_json::to_string(&event).unwrap();
     let deser: StorageEvent = serde_json::from_str(&json).unwrap();
@@ -748,6 +751,7 @@ fn storage_event_quota_exceeded_serde_roundtrip() {
         exceeded_at: Utc::now(),
         caller_node_id: None,
         host_node_id: None,
+        transport: None,
     };
     let json = serde_json::to_string(&event).unwrap();
     let deser: StorageEvent = serde_json::from_str(&json).unwrap();

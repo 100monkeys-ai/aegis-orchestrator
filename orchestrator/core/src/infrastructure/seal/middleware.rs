@@ -465,6 +465,7 @@ mod tests {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             }],
             deny_list: vec![],
             metadata: SecurityContextMetadata {
@@ -590,6 +591,7 @@ mod tests {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             }],
             deny_list: vec![],
             metadata: SecurityContextMetadata {
@@ -839,6 +841,129 @@ mod tests {
         assert_ne!(composite_a, composite_b);
         assert!(composite_a.starts_with(tenant_a.as_str()));
         assert!(composite_b.starts_with(tenant_b.as_str()));
+    }
+
+    /// Answers every resource with a policy of no windows.
+    struct AnyPolicy;
+
+    #[async_trait::async_trait]
+    impl RateLimitPolicyResolver for AnyPolicy {
+        async fn resolve_policy(
+            &self,
+            _: &crate::domain::iam::UserIdentity,
+            _: &crate::domain::tenant::TenantId,
+            resource_type: &RateLimitResourceType,
+        ) -> Result<
+            crate::domain::rate_limit::RateLimitPolicy,
+            crate::domain::rate_limit::RateLimitError,
+        > {
+            Ok(crate::domain::rate_limit::RateLimitPolicy {
+                resource_type: resource_type.clone(),
+                windows: Default::default(),
+            })
+        }
+    }
+
+    /// Allows one charge for each scope and refuses the next.
+    #[derive(Default)]
+    struct OneEach(std::sync::Mutex<Vec<RateLimitScope>>);
+
+    #[async_trait::async_trait]
+    impl RateLimitEnforcer for OneEach {
+        async fn check_and_increment(
+            &self,
+            scope: &RateLimitScope,
+            policy: &crate::domain::rate_limit::RateLimitPolicy,
+            _: u64,
+        ) -> Result<
+            crate::domain::rate_limit::RateLimitDecision,
+            crate::domain::rate_limit::RateLimitError,
+        > {
+            let mut charged = self.0.lock().unwrap();
+            let allowed = !charged.contains(scope);
+            charged.push(scope.clone());
+            Ok(crate::domain::rate_limit::RateLimitDecision {
+                allowed,
+                resource_type: policy.resource_type.clone(),
+                scope: scope.clone(),
+                exhausted_bucket: None,
+                retry_after_seconds: None,
+                remaining: Default::default(),
+            })
+        }
+
+        async fn give_back(
+            &self,
+            _: &RateLimitScope,
+            _: &crate::domain::rate_limit::RateLimitPolicy,
+            _: u64,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), crate::domain::rate_limit::RateLimitError> {
+            unimplemented!("not exercised")
+        }
+
+        async fn remaining(
+            &self,
+            _: &RateLimitScope,
+            _: &crate::domain::rate_limit::RateLimitPolicy,
+        ) -> Result<
+            std::collections::HashMap<crate::domain::rate_limit::RateLimitBucket, u64>,
+            crate::domain::rate_limit::RateLimitError,
+        > {
+            unimplemented!("not exercised")
+        }
+
+        async fn record_report(
+            &self,
+            _: &RateLimitScope,
+            _: &[(&crate::domain::rate_limit::RateLimitPolicy, u64)],
+            _: &str,
+        ) -> Result<bool, crate::domain::rate_limit::RateLimitError> {
+            unimplemented!("not exercised")
+        }
+    }
+
+    /// DEC-53 clause 7: a tool call is counted for the session's tenant and
+    /// user, so one tenant's calls leave the same user id of another tenant
+    /// its own count; a session with no user is counted for its agent.
+    #[tokio::test]
+    async fn two_tenants_sharing_a_user_id_are_each_held_to_their_own_count() {
+        let session = |tenant: &str, user: Option<&str>| {
+            let mut session = session_with_context(allow_all_context());
+            session.tenant_id =
+                crate::domain::tenant::TenantId::new(tenant.to_string()).expect("valid slug");
+            session.user_id = user.map(str::to_string);
+            session
+        };
+        let enforcer = OneEach::default();
+        let a = session("tenant-a", Some("shared-user"));
+        let b = session("tenant-b", Some("shared-user"));
+        let no_user = session("tenant-a", None);
+
+        check_rate_limit("tool.run", &enforcer, &a, &AnyPolicy)
+            .await
+            .expect("tenant-a's first call");
+        assert!(
+            matches!(
+                check_rate_limit("tool.run", &enforcer, &a, &AnyPolicy).await,
+                Err(PolicyViolation::RateLimitExceeded { .. })
+            ),
+            "tenant-a's second call"
+        );
+        check_rate_limit("tool.run", &enforcer, &b, &AnyPolicy)
+            .await
+            .expect("tenant-b's first call, after tenant-a used up its own");
+        check_rate_limit("tool.run", &enforcer, &no_user, &AnyPolicy)
+            .await
+            .expect("the first call of a session with no user");
+
+        assert_eq!(
+            enforcer.0.lock().unwrap().last(),
+            Some(&RateLimitScope::User {
+                tenant_id: no_user.tenant_id.clone(),
+                user_id: no_user.agent_id.to_string(),
+            })
+        );
     }
 
     /// Audit 002 §4.16 regression — every casing of every tier value the

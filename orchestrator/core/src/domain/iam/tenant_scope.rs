@@ -176,4 +176,22 @@ impl TenantScope {
                 .as_ref()
                 .is_some_and(|escalation| escalation.aegis_role.changes_scope())
     }
+
+    /// Whether the dispatch answers a human-approval request as an operator
+    /// (a workflow run's Human gate over `aegis.workflow.signal`): an operator
+    /// identity, or an escalation, whose role [`AegisRole::decides_approvals`]
+    /// (`aegis:operator` or `aegis:admin`). An `aegis:readonly` identity or
+    /// escalation is an operator for reads only (AEGIS DEC-73 c14,
+    /// CLAUSE-1075; aegis-architecture ITEM-260).
+    pub fn decides_approvals(&self) -> bool {
+        let by_identity = match &self.identity_kind {
+            IdentityKind::Operator { aegis_role } => aegis_role.decides_approvals(),
+            _ => false,
+        };
+        by_identity
+            || self
+                .operator_escalation
+                .as_ref()
+                .is_some_and(|escalation| escalation.aegis_role.decides_approvals())
+    }
 }

@@ -42,6 +42,8 @@ const BOB: &str = "7a8b0000-bob";
 const CAROL: &str = "9c0d0000-carol";
 /// A plain member who registers the source.
 const DAVE: &str = "1d2e0000-dave";
+/// A former member: her membership is revoked.
+const EVE: &str = "3e4f0000-eve";
 
 fn person(sub: &str) -> UserIdentity {
     UserIdentity {
@@ -233,6 +235,11 @@ fn world(wired: bool) -> World {
         Membership::new_active(team.id, BOB.into(), MembershipRole::Admin),
         Membership::new_active(team.id, CAROL.into(), MembershipRole::Member),
         Membership::new_active(team.id, DAVE.into(), MembershipRole::Member),
+        Membership {
+            status: MembershipStatus::Revoked,
+            revoked_at: Some(chrono::Utc::now()),
+            ..Membership::new_active(team.id, EVE.into(), MembershipRole::Member)
+        },
     ]);
     let secrets = Arc::new(SecretsManager::from_store(
         Arc::new(TestSecretStore::new()),
@@ -352,6 +359,62 @@ async fn the_owner_and_a_teams_owner_or_admin_may_change_the_source() {
     assert!(w.service.get(&w.team, "ci").await.is_err());
 }
 
+/// An update by another person makes them the source's owner, so it makes a
+/// new secret, answered to them once, and the old one no longer verifies
+/// (aegis-architecture ITEM-329).
+#[tokio::test]
+async fn a_source_with_a_new_owner_has_a_new_secret() {
+    let w = world(true);
+    let first = w.daves_source().await;
+
+    let (saved, answered) = w
+        .service
+        .register(&w.team, "ci", spec("ci"), &person(ALICE))
+        .await
+        .expect("the team's owner registers over it");
+
+    assert_eq!(saved.owner.sub, ALICE);
+    let new = answered.expect("the new owner is answered a new secret");
+    assert_ne!(new, first);
+    assert_eq!(w.stored("ci").await.as_deref(), Some(new.as_str()));
+}
+
+/// A source whose owner stays the same keeps its secret when it is updated,
+/// and the answer holds none.
+#[tokio::test]
+async fn a_source_its_own_owner_updates_keeps_its_secret() {
+    let w = world(true);
+    let first = w.daves_source().await;
+
+    let (saved, answered) = w
+        .service
+        .register(&w.team, "ci", spec("another-workflow"), &person(DAVE))
+        .await
+        .expect("Dave updates his own source");
+
+    assert_eq!(saved.spec.workflow, "another-workflow");
+    assert_eq!(answered, None);
+    assert_eq!(w.stored("ci").await.as_deref(), Some(first.as_str()));
+}
+
+/// An update that is refused leaves the owner and the secret as they were.
+#[tokio::test]
+async fn a_refused_update_leaves_the_owner_and_the_secret() {
+    let w = world(true);
+    let first = w.daves_source().await;
+
+    let refused = w
+        .service
+        .register(&w.team, "ci", spec("ci"), &person(CAROL))
+        .await
+        .expect_err("Carol may not register over Dave's source");
+
+    assert!(is_refused(&refused), "{refused:?}");
+    let kept = w.service.get(&w.team, "ci").await.expect("still there");
+    assert_eq!(kept.owner.sub, DAVE);
+    assert_eq!(w.stored("ci").await.as_deref(), Some(first.as_str()));
+}
+
 #[tokio::test]
 async fn unread_memberships_refuse_everyone_but_the_sources_owner() {
     let w = world(false);
@@ -387,4 +450,50 @@ async fn a_person_changes_the_sources_of_their_own_workspace() {
         .delete(&own, "ci", &person(DAVE))
         .await
         .expect("deleted");
+}
+
+/// A delivery runs as the source's owner, so a source in a team's workspace
+/// whose owner has left the team starts nothing more in it, as a schedule's
+/// fire does (aegis-architecture ITEM-329; ADR-139's Update of 2026-12-17,
+/// N26 (b), under Council directives section 487).
+#[tokio::test]
+async fn a_source_whose_owner_left_the_team_may_not_start_runs_in_it() {
+    let w = world(true);
+    w.daves_source().await;
+    w.service
+        .register(&w.team, "left", spec("ci"), &person(EVE))
+        .await
+        .expect("Eve registered it while she was a member");
+
+    let eves = w.service.get(&w.team, "left").await.expect("Eve's source");
+    assert_eq!(
+        w.service.owner_left(&eves).await.as_deref(),
+        Some("the owner is no longer a member of Night Shift")
+    );
+    let daves = w.service.get(&w.team, "ci").await.expect("Dave's source");
+    assert_eq!(w.service.owner_left(&daves).await, None);
+}
+
+/// A node without teams starts a source's runs as before, and a person's
+/// own workspace is no team's, so neither reads a membership.
+#[tokio::test]
+async fn without_teams_or_outside_a_team_a_sources_owner_is_not_checked() {
+    let w = world(false);
+    w.daves_source().await;
+    let daves = w.service.get(&w.team, "ci").await.expect("Dave's source");
+    assert_eq!(w.service.owner_left(&daves).await, None);
+
+    let wired = world(true);
+    let own = TenantId::for_consumer_user(EVE).unwrap();
+    wired
+        .service
+        .register(&own, "ci", spec("ci"), &person(EVE))
+        .await
+        .expect("registered in her own workspace");
+    let source = wired
+        .service
+        .get(&own, "ci")
+        .await
+        .expect("Eve's own source");
+    assert_eq!(wired.service.owner_left(&source).await, None);
 }

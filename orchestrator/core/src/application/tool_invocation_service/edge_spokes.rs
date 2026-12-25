@@ -65,6 +65,32 @@ const NO_EDGE_HOSTS: &str = "Edge hosts and groups are not available on this nod
 const TEAM_ENROLMENT_REFUSED: &str =
     "In a team's workspace only the team's owner or an admin can enrol an edge host.";
 
+/// Why a change to a team's edge estate is refused for this caller
+/// (ADR-111 clause 8; aegis-architecture ITEM-303).
+const TEAM_EDGE_CHANGE_REFUSED: &str =
+    "In a team's workspace only the team's owner or an admin can change its edge hosts, groups, spokes, rings or daemons.";
+
+/// The edge tools that change a workspace's edge estate: every one but the
+/// lists and reads. In a team's workspace each is the team's owner's or an
+/// admin's (aegis-architecture ITEM-303, as ITEM-16, ITEM-183 and ITEM-213
+/// decided for enrolment, host-state secrets and provider registrations).
+/// Enrolment and bootstrap are checked by `may_enrol_in` as before.
+fn changes_the_edge_estate(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "aegis.edge.host.update"
+            | "aegis.edge.host.revoke"
+            | "aegis.edge.group.create"
+            | "aegis.edge.group.update"
+            | "aegis.edge.group.delete"
+            | "aegis.edge.spoke.register"
+            | "aegis.edge.spoke.delete"
+            | "aegis.edge.ring.declare"
+            | "aegis.edge.ring.delete"
+            | DAEMON_RELEASE_TOOL
+    )
+}
+
 fn node_id_arg(args: &Value) -> Result<NodeId, String> {
     let raw = args.get("node_id").and_then(Value::as_str).unwrap_or("");
     NodeId::from_string(raw.trim()).map_err(|_| format!("`node_id` {raw:?} is not a node id."))
@@ -215,7 +241,14 @@ impl ToolInvocationService {
     ) -> Result<ToolInvocationResult, SealSessionError> {
         let tenant = Self::enforce_tenant_arg(args, scope)?;
         let answer = self
-            .edge_spoke_answer(tool_name, args, execution_id, caller_identity, &tenant)
+            .edge_spoke_answer(
+                tool_name,
+                args,
+                execution_id,
+                caller_identity,
+                &tenant,
+                scope,
+            )
             .await;
         Ok(ToolInvocationResult::Direct(match answer {
             Ok(body) => body,
@@ -256,6 +289,51 @@ impl ToolInvocationService {
         }
     }
 
+    /// Whether this call is one of a machine's that a manager of the team
+    /// said yes to (ADR-164 W9). A machine's call of a tool that waits at
+    /// the approval gate takes no standing allow: it is past the gate only
+    /// once a person who is then a manager of the team answers its card.
+    /// The exception is a run whose version declares the tool unattended:
+    /// no card was raised for it, so it is not one.
+    async fn a_manager_answered_edge_change(
+        &self,
+        tool_name: &str,
+        execution_id: crate::domain::execution::ExecutionId,
+        tenant: &TenantId,
+        scope: &TenantScope,
+    ) -> bool {
+        use crate::domain::workflow::StepApproval;
+        if scope.workload.is_none() || !self.tool_router.requires_approval(tool_name) {
+            return false;
+        }
+        self.run_approval_of_agent_call(tenant, execution_id, tool_name)
+            .await
+            .is_none_or(|run| run.approval != StepApproval::Unattended)
+    }
+
+    /// ADR-111 clause 8 (aegis-architecture ITEM-303): in a team's
+    /// workspace only an active owner or admin changes its edge estate, or
+    /// a machine of the team's on the yes of one of its managers. A call
+    /// that names no one is refused.
+    async fn may_change_edges_in(
+        &self,
+        tool_name: &str,
+        execution_id: crate::domain::execution::ExecutionId,
+        caller: Option<&UserIdentity>,
+        tenant: &TenantId,
+        scope: &TenantScope,
+    ) -> Result<(), String> {
+        if self
+            .a_manager_answered_edge_change(tool_name, execution_id, tenant, scope)
+            .await
+        {
+            return Ok(());
+        }
+        self.may_enrol_in(tenant, caller, true)
+            .await
+            .map_err(|_| TEAM_EDGE_CHANGE_REFUSED.to_string())
+    }
+
     async fn edge_spoke_answer(
         &self,
         tool_name: &str,
@@ -263,6 +341,7 @@ impl ToolInvocationService {
         execution_id: crate::domain::execution::ExecutionId,
         caller_identity: Option<&UserIdentity>,
         tenant: &TenantId,
+        scope: &TenantScope,
     ) -> Result<Value, String> {
         let actor = caller_identity
             .map(|i| i.sub.clone())
@@ -288,6 +367,10 @@ impl ToolInvocationService {
                 .as_ref()
                 .ok_or_else(|| NO_HOST_STATES.to_string())
         };
+        if changes_the_edge_estate(tool_name) {
+            self.may_change_edges_in(tool_name, execution_id, caller_identity, tenant, scope)
+                .await?;
+        }
         match tool_name {
             "aegis.edge.spoke.register" => {
                 let mut fields = args.as_object().cloned().unwrap_or_default();

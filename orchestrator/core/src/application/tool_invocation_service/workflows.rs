@@ -1393,7 +1393,9 @@ impl ToolInvocationService {
                     if crate::domain::gate_answer::may_answer_gate(
                         execution.initiating_user_sub.as_deref(),
                         caller_identity,
-                        scope.is_operator(),
+                        // An operator answers by role, identity or
+                        // escalation (DEC-73 c14, ITEM-260).
+                        scope.decides_approvals(),
                     ) => {}
                 Ok(_) => {
                     return Ok(ToolInvocationResult::Direct(serde_json::json!({
@@ -4222,6 +4224,42 @@ mod scope_requester_tests {
             aegis_role: AegisRole::Admin,
         });
         assert!(escalated.is_operator());
+    }
+
+    /// AEGIS DEC-73 c14 (CLAUSE-1075; aegis-architecture ITEM-260): a
+    /// dispatch answers a workflow gate as an operator (`aegis.workflow.signal`)
+    /// only when its operator identity, or the operator escalation its SEAL
+    /// session runs under, carries `aegis:operator` or `aegis:admin`. A
+    /// Readonly identity or a Readonly escalation is no approver, and a plain
+    /// consumer is none.
+    #[test]
+    fn only_an_operator_or_admin_role_decides_an_approval_by_identity_or_escalation() {
+        let tenant = TenantId::system();
+        for (role, may) in [
+            (AegisRole::Admin, true),
+            (AegisRole::Operator, true),
+            (AegisRole::Readonly, false),
+        ] {
+            let scope = TenantScope::new(
+                tenant.clone(),
+                IdentityKind::Operator {
+                    aegis_role: role.clone(),
+                },
+            );
+            assert_eq!(scope.decides_approvals(), may, "an {role:?} operator");
+            let (_, consumer) = consumer();
+            let escalated = consumer.with_operator_escalation(EscalationScope {
+                aegis_role: role.clone(),
+            });
+            assert!(escalated.is_operator());
+            assert_eq!(
+                escalated.decides_approvals(),
+                may,
+                "a key escalated as {role:?}"
+            );
+        }
+        let (_, consumer) = consumer();
+        assert!(!consumer.decides_approvals());
     }
 }
 

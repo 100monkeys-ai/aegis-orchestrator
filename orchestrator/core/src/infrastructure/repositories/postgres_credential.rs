@@ -507,6 +507,18 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         Ok(bindings)
     }
 
+    async fn find_by_team_scope(&self, team: Uuid) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        let rows = sqlx::query(
+            "SELECT * FROM credential_bindings WHERE scope = 'team' AND scope_team_id = $1 \
+             ORDER BY created_at",
+        )
+        .bind(team)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to list the bindings shared with team {team}: {e}"))?;
+        rows.iter().map(hydrate_binding).collect()
+    }
+
     async fn find_by_provider_suffix(
         &self,
         suffix: &str,

@@ -223,7 +223,7 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.git.status", "Shows one of your run's repositories: its work branch, whether the tree is clean or changed, and the commit HEAD is on.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.git.diff", "Shows the changes in one of your run's repositories as a unified diff: unstaged by default, or what is staged.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.git.commit", "Stages every change in one of your run's repositories and commits it on the run's work branch."),
-    BuiltinToolDefinition::new("aegis.git.push", "Pushes the run's work branch of one of your run's repositories to its origin, never with force. Only that branch is pushed."),
+    BuiltinToolDefinition::new("aegis.git.push", "Pushes the run's work branch of one of your run's repositories to its origin, never with force. Only that branch is pushed. Waits for the person's approval before anything is pushed.").requires_approval(),
     BuiltinToolDefinition::new("aegis.git.land", "Lands a workflow run's work branch on its repository's branch as a fast-forward: pushes the work branch to its origin, then the branch, never with force. Answered only for a workflow's own landing step, after the person's approval.").requires_approval(),
     BuiltinToolDefinition::new("aegis.tree.land", "Lands a carbon-forge run's lane on its Carbon Forge tree as one changeset. Answered only for a workflow's own landing step, after the person's approval.").requires_approval(),
     BuiltinToolDefinition::new("aegis.archive.push", "Queues the push of a carbon-deploy run's Carbon Forge tree's git archive to its remote. Answered only for a workflow's own push step, after the person's approval.").requires_approval(),
@@ -4397,7 +4397,8 @@ mod tests {
     /// tools, `mail.send` and `mail.reply` (AEGIS ADR-125's Update of
     /// 2026-10-07 (3) clause 12), `mail.delete` (its Update of 2026-10-08
     /// (4) clause 20), `mail.archive` and `mail.forward` (its Update of
-    /// 2026-10-08 (5) clauses 29 and 35), the four calendar writes (AEGIS ADR-138 K7) and a
+    /// 2026-10-08 (5) clauses 29 and 35), the four calendar writes (AEGIS ADR-138 K7),
+    /// a push, `aegis.git.push` (AEGIS ADR-136 G8), and a
     /// workflow's landing, `aegis.git.land` (AEGIS ADR-141 F8) and
     /// `aegis.tree.land` (AEGIS ADR-147 C5), are gated, and an entry without
     /// the flag does not gate.
@@ -4416,6 +4417,7 @@ mod tests {
                     | "calendar.update"
                     | "calendar.delete"
                     | "calendar.respond"
+                    | "aegis.git.push"
                     | "aegis.git.land"
                     | "aegis.tree.land"
                     | "aegis.archive.push"
@@ -4489,6 +4491,28 @@ mod tests {
                 "{tool} runs with no approval on a node built from config-minimal.yaml"
             );
         }
+    }
+
+    /// Every push waits for its person (AEGIS ADR-136 G8), on a node built
+    /// from the shipped minimal configuration as on any other.
+    #[test]
+    fn a_node_on_the_shipped_minimal_configuration_gates_a_push() {
+        let config = crate::domain::node_config::NodeConfigManifest::from_yaml_str(include_str!(
+            "../../../../cli/templates/config-minimal.yaml"
+        ))
+        .expect("the shipped minimal configuration parses");
+        let mut dispatchers = config.spec.builtin_dispatchers.clone().unwrap_or_default();
+        for builtin in ToolRouter::builtin_dispatchers() {
+            if !dispatchers.iter().any(|d| d.name == builtin.name) {
+                dispatchers.push(builtin);
+            }
+        }
+        let router = ToolRouter::new(dispatchers)
+            .with_tool_capabilities(config.spec.tool_capabilities.as_deref().unwrap_or_default());
+        assert!(
+            router.requires_approval("aegis.git.push"),
+            "a push does not wait for its person on a node built from config-minimal.yaml"
+        );
     }
 
     /// ADR-132's Update (the coordinator's settlement of C1): a tool the

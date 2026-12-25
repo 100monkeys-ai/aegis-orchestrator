@@ -215,6 +215,7 @@ fn plan_context(pattern: &str) -> SecurityContext {
         max_response_size: None,
         rate_limit: None,
         max_concurrent: None,
+        env_var_denylist: None,
     };
     SecurityContext {
         name: "zaru-free".to_string(),

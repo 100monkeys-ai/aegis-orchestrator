@@ -27,9 +27,9 @@
 //! encoded. A relay, which holds no key, answers the document core publishes
 //! (`controller_keys`, zaru ITEM-1864).
 //! `aegis edge enroll` writes it to [`CONTROLLER_KEYS_FILE`] in the
-//! edge's state directory. An edge with no such file runs what it is
-//! sent without checking its seal, and says so, until it is given the keys
-//! (zaru ITEM-1864); [`verify_command`] itself refuses without them.
+//! edge's state directory. An edge with no such file takes the
+//! keys when it next renews its token (zaru ITEM-1864); [`verify_command`]
+//! itself refuses without them.
 //!
 //! **What the edge checks** ([`verify_command`]): the pinned keys are
 //! readable; the envelope carries a seal; it is a JWS of `typ`

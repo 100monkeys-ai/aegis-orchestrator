@@ -71,6 +71,22 @@ pub const ENVIRONMENT_ENTER_TOOL: &str = "aegis.environment.enter";
 /// manifest, and registers it (AEGIS ADR-164, Update of 2026-12-16, item 3).
 pub const REGISTRATION_CONSENT_TOOL: &str = "aegis.workflow.register_unattended";
 
+/// The security context the card of a team's `host-admin` step is stored
+/// under (ADR-111 clause 8; aegis-architecture ITEM-303): the team's owner or
+/// an admin answers it, whoever started the run. It names no context there
+/// is, so nothing runs the card's call but its own run's step.
+pub const TEAM_HOST_ADMIN_STEP_CONTEXT: &str = "aegis-system-team-host-admin-step";
+
+/// The refusal of an answer to a team's `host-admin` step by anyone but the
+/// team's owner or an admin.
+pub const HOST_ADMIN_STEP_IS_A_MANAGERS: &str =
+    "Only the team's owner or an admin answers a step that runs on the team's hosts as host-admin.";
+
+/// The refusal of "always allow" or "always deny" on a team's `host-admin`
+/// step.
+pub const HOST_ADMIN_STEP_IS_EACH_RUN: &str =
+    "this card is one step of one run: approve it or decline it; no standing choice answers it";
+
 /// Whether a person's standing choice may decide calls of `tool_name`. A
 /// registration's consent card is consent to one manifest, and an
 /// environment's review is of one run, so no standing choice answers either
@@ -408,12 +424,21 @@ impl ToolApprovalRequest {
         self.workload_initiator.is_some()
     }
 
+    /// Whether a team's `host-admin` step waits on this request
+    /// ([`TEAM_HOST_ADMIN_STEP_CONTEXT`]).
+    pub fn is_team_host_admin_step(&self) -> bool {
+        self.security_context_name == TEAM_HOST_ADMIN_STEP_CONTEXT
+    }
+
     /// Whether the tenant's approvers read this request and answer it: a
-    /// workload's call, or the review of a run entering a deploy
-    /// environment, whoever started it (Carbon Forge ADR-0217 D3.9), which
-    /// one of them who is the environment's reviewer answers.
+    /// workload's call, a team's `host-admin` step, or the review of a run
+    /// entering a deploy environment, whoever started it (Carbon Forge
+    /// ADR-0217 D3.9), which one of them who is the environment's reviewer
+    /// answers.
     pub fn is_answered_by_approvers(&self) -> bool {
-        self.is_workloads() || self.tool_name == ENVIRONMENT_ENTER_TOOL
+        self.is_workloads()
+            || self.is_team_host_admin_step()
+            || self.tool_name == ENVIRONMENT_ENTER_TOOL
     }
 
     /// Whether `user_sub` in `tenant_id` is this request's user.

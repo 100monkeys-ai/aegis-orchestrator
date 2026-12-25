@@ -24,6 +24,14 @@ const SECRET_FIELD: &str = "secret";
 /// The sentence a caller who may not change a source is refused with.
 pub const NOT_YOURS_REFUSAL: &str = "Only the source's owner, or the team's owner or an admin, can change this webhook source; a delivery it verifies runs as its owner.";
 
+/// The refusal of a delivery to a source whose team is gone.
+pub const WORKSPACE_GONE_REFUSAL: &str =
+    "the workspace this webhook source belongs to no longer exists";
+
+/// The refusal of a delivery while its owner's membership cannot be read.
+pub const MEMBERSHIP_UNREAD_REFUSAL: &str =
+    "the owner's membership of the webhook source's workspace could not be read";
+
 #[derive(Debug, thiserror::Error)]
 pub enum WebhookSourceError {
     #[error("the webhook source is not valid: {}", .0.join("; "))]
@@ -120,10 +128,54 @@ impl WebhookSourceService {
         Err(WebhookSourceError::Forbidden(NOT_YOURS_REFUSAL.to_string()))
     }
 
+    /// Why a delivery to `source` may not start anything now: its workspace
+    /// is a team's and its owner is no longer an active member of that team
+    /// (the sentence a schedule's fire is refused with); `None` while it may.
+    /// A delivery runs as the source's owner, so a person removed from a team
+    /// starts nothing more in it through their sources, as through their
+    /// schedules (aegis-architecture ITEM-329; ADR-139's Update of
+    /// 2026-12-17, N26 (b)). A source outside a team's workspace, and every
+    /// source on a node without teams, may act. A membership or team that
+    /// cannot be read refuses, and so does a team that is gone.
+    pub async fn owner_left(&self, source: &WebhookSource) -> Option<String> {
+        let (teams, memberships) = match (&self.teams, &self.memberships) {
+            (Some(teams), Some(memberships)) => (teams, memberships),
+            _ => return None,
+        };
+        let team = match teams.find_by_tenant_id(&source.tenant_id).await {
+            Ok(Some(team)) => team,
+            Ok(None) => {
+                return crate::domain::team::TeamSlug::parse(source.tenant_id.as_str())
+                    .is_ok()
+                    .then(|| WORKSPACE_GONE_REFUSAL.to_string());
+            }
+            Err(e) => {
+                tracing::error!(source = %source.name, error = %e, "a webhook source's team could not be read");
+                return Some(MEMBERSHIP_UNREAD_REFUSAL.to_string());
+            }
+        };
+        match memberships
+            .is_active_member(&source.owner.sub, &team.id)
+            .await
+        {
+            Ok(true) => None,
+            Ok(false) => Some(crate::application::schedule_service::owner_left_refusal(
+                &team.display_name,
+            )),
+            Err(e) => {
+                tracing::error!(source = %source.name, error = %e, "a webhook source owner's membership could not be read");
+                Some(MEMBERSHIP_UNREAD_REFUSAL.to_string())
+            }
+        }
+    }
+
     /// Register or update `name` for `tenant`, owned by `owner`. A new source
-    /// gets a generated secret, answered here once and never again; an update
-    /// keeps its secret, and is refused unless `owner` may change the
-    /// source as it stands.
+    /// gets a generated secret, answered here once and never again. An update
+    /// is refused unless `owner` may change the source as it stands; it keeps
+    /// the secret of a source `owner` owns already. An update that makes
+    /// `owner` its new owner makes a new secret, answered once as well, and
+    /// the old one stops verifying: whoever holds a source's secret starts
+    /// runs as its owner (aegis-architecture ITEM-329).
     pub async fn register(
         &self,
         tenant: &TenantId,
@@ -141,7 +193,10 @@ impl WebhookSourceService {
         if let Some(source) = &existing {
             self.may_change(tenant, source, owner).await?;
         }
-        let secret = if existing.is_some() {
+        // Stored before the owner changes, so the old secret never verifies a
+        // delivery that runs as the new owner.
+        let keeps_owner = existing.is_some_and(|source| source.owner.sub == projection.sub);
+        let secret = if keeps_owner {
             None
         } else {
             Some(self.store_secret(tenant, name).await?)

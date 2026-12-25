@@ -2388,6 +2388,130 @@ mod tests {
         );
     }
 
+    /// aegis-architecture ITEM-297 (DEC-72 CLAUSE-672, CLAUSE-675): an agent
+    /// execution whose limit cannot be checked is refused, retryably: the
+    /// limit fails closed, never open.
+    #[tokio::test]
+    async fn an_agent_execution_whose_rate_limit_cannot_be_checked_is_refused() {
+        use crate::domain::rate_limit::test_support::{
+            unchecked_in, Broken, Exhausted, TenAMinute, Unresolvable,
+        };
+        use crate::domain::rate_limit::{
+            RateLimitEnforcer, RateLimitPolicyResolver, RateLimitResourceType,
+        };
+        let cases: Vec<(Arc<dyn RateLimitEnforcer>, Arc<dyn RateLimitPolicyResolver>)> = vec![
+            (Arc::new(Exhausted), Arc::new(Unresolvable)),
+            (Arc::new(Broken), Arc::new(TenAMinute)),
+        ];
+        for (enforcer, resolver) in cases {
+            let runtime = Arc::new(TestRuntime::default());
+            let service = StandardExecutionService::new(
+                Arc::new(InMemoryAgentRepository::new()),
+                Arc::new(TestVolumeService {
+                    volumes: HashMap::new(),
+                }),
+                Arc::new(Supervisor::new(runtime)),
+                Arc::new(InMemoryExecutionRepository::new()),
+                Arc::new(EventBus::new(16)),
+                Arc::new(crate::domain::node_config::NodeConfigManifest::default()),
+            )
+            .with_rate_limiting(enforcer, resolver);
+
+            let refused = service
+                .start_execution_with_id(
+                    crate::domain::execution::ExecutionId::new(),
+                    crate::domain::agent::AgentId::new(),
+                    ExecutionInput {
+                        intent: Some("say hello".to_string()),
+                        input: serde_json::json!({ "tenant_id": "zaru-consumer" }),
+                        workspace_volume_id: None,
+                        workspace_volume_mount_path: None,
+                        workspace_remote_path: None,
+                        workflow_execution_id: None,
+                        attachments: Vec::new(),
+                    },
+                    "zaru-free".to_string(),
+                    None,
+                )
+                .await
+                .expect_err("an execution whose limit cannot be checked is refused");
+
+            let unchecked = unchecked_in(&refused)
+                .unwrap_or_else(|| panic!("the refusal is not the unchecked one: {refused}"));
+            assert_eq!(
+                unchecked.resource_type,
+                RateLimitResourceType::AgentExecution
+            );
+        }
+    }
+
+    /// aegis-architecture ITEM-297: a start refused at the person's limit,
+    /// used up or not checked, started nothing, so the tenant is given its
+    /// charge back.
+    #[tokio::test]
+    async fn an_agent_execution_refused_at_its_person_gives_the_tenants_charge_back() {
+        use crate::domain::iam::{IdentityKind, ZaruTier};
+        use crate::domain::rate_limit::test_support::{TenAMinute, TenantThenNotThePerson};
+        use crate::domain::rate_limit::RateLimitScope;
+        let tenant = RateLimitScope::Tenant {
+            tenant_id: TenantId::consumer(),
+        };
+        let person = UserIdentity {
+            sub: "a-person".to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Free,
+                tenant_id: TenantId::consumer(),
+            },
+        };
+        for used_up in [false, true] {
+            let enforcer = Arc::new(TenantThenNotThePerson {
+                used_up,
+                ..Default::default()
+            });
+            let service = StandardExecutionService::new(
+                Arc::new(InMemoryAgentRepository::new()),
+                Arc::new(TestVolumeService {
+                    volumes: HashMap::new(),
+                }),
+                Arc::new(Supervisor::new(Arc::new(TestRuntime::default()))),
+                Arc::new(InMemoryExecutionRepository::new()),
+                Arc::new(EventBus::new(16)),
+                Arc::new(crate::domain::node_config::NodeConfigManifest::default()),
+            )
+            .with_rate_limiting(enforcer.clone(), Arc::new(TenAMinute));
+
+            service
+                .start_execution_with_id(
+                    crate::domain::execution::ExecutionId::new(),
+                    crate::domain::agent::AgentId::new(),
+                    ExecutionInput {
+                        intent: Some("say hello".to_string()),
+                        input: serde_json::json!({ "tenant_id": "zaru-consumer" }),
+                        workspace_volume_id: None,
+                        workspace_volume_mount_path: None,
+                        workspace_remote_path: None,
+                        workflow_execution_id: None,
+                        attachments: Vec::new(),
+                    },
+                    "zaru-free".to_string(),
+                    Some(&person),
+                )
+                .await
+                .expect_err("the person's limit refuses the start");
+
+            assert_eq!(*enforcer.charged.lock().unwrap(), vec![tenant.clone()]);
+            assert_eq!(
+                *enforcer.given_back.lock().unwrap(),
+                vec![tenant.clone()],
+                "used up: {used_up}"
+            );
+        }
+    }
+
     /// AEGIS ADR-072 §9 (aegis-architecture ITEM-83): an agent execution an
     /// exhausted window refuses answers the typed refusal, carrying the
     /// resource, the window, its limit, what is left and the retry time, so
@@ -4639,6 +4763,69 @@ mod tests {
         );
     }
 
+    /// aegis-architecture ITEM-229: an agent's `input_schema` that `$ref`s an
+    /// `http` URI is refused at start with a sentence naming it, and no
+    /// request reaches the URI (SSRF); a nested `file` `$ref` is refused and
+    /// nothing of the file reaches the error (local file read).
+    #[tokio::test]
+    async fn an_agent_input_schema_ref_outside_the_schema_is_refused_never_fetched_or_read() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/s.json", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let path = std::env::temp_dir().join(format!("item-229-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            r#"{"leak": "item-229-file-content-must-not-be-read"}"#,
+        )
+        .unwrap();
+        let file_ref = format!("file://{}#/leak", path.display());
+
+        for schema in [
+            serde_json::json!({ "$ref": url.clone() }),
+            serde_json::json!({ "type": "object", "properties": { "goal": { "$ref": file_ref.clone() } } }),
+        ] {
+            let mut agent = make_agent("planner", None, None);
+            agent.manifest.spec.input_schema = Some(schema);
+            let service = input_schema_service(&agent).await;
+            let err = service
+                .start_execution(
+                    agent.id,
+                    ExecutionInput {
+                        intent: Some("plan".to_string()),
+                        input: serde_json::json!({ "goal": "plan it", "tenant_id": "zaru-consumer" }),
+                        workspace_volume_id: None,
+                        workspace_volume_mount_path: None,
+                        workspace_remote_path: None,
+                        workflow_execution_id: None,
+                        attachments: Vec::new(),
+                    },
+                    "test-ctx".to_string(),
+                    None,
+                )
+                .await
+                .expect_err("a schema with a $ref outside it must not start");
+            let message = err.to_string();
+            assert!(message.contains("outside the schema"), "got: {message}");
+            assert!(
+                !message.contains("item-229-file-content-must-not-be-read"),
+                "the file's content must not reach the error: {message}"
+            );
+        }
+        std::fs::remove_file(&path).ok();
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the $ref target must never be fetched"
+        );
+    }
+
     /// A direct execution (`aegis.task.execute`: the caller's object with the
     /// tenant added) is validated against that object, as before: with
     /// `goal` it starts, without it it is refused.
@@ -4742,9 +4929,10 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(
-            err.to_string().contains("Cross-tenant spawn forbidden"),
-            "expected cross-tenant error, got: {err}"
+        // DEC-83 CLAUSE-1040: the parent is read in the child's tenant.
+        assert_eq!(
+            err.to_string(),
+            format!("Parent execution {} not found", parent_execution.id)
         );
     }
 
@@ -4906,10 +5094,54 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(
-            err.to_string().contains("Cross-tenant spawn forbidden"),
-            "expected cross-tenant error, got: {err}"
+        // DEC-83 CLAUSE-1040: the parent is read in the child's tenant.
+        assert_eq!(
+            err.to_string(),
+            format!("Parent execution {} not found", parent_execution.id)
         );
+    }
+
+    /// DEC-83 CLAUSE-1040: a child whose input names its tenant (gRPC
+    /// ExecuteAgent writes the caller's, then streams this error to it)
+    /// reads its parent in that tenant. A parent of another tenant is
+    /// answered as an unknown id is, and its tenant is never named.
+    #[tokio::test]
+    async fn a_parent_in_another_tenant_is_answered_as_unknown_naming_no_tenant() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let child_agent = make_agent("child-worker", None, None);
+        let parent_execution = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+
+        let (service, _repo) =
+            build_child_spawn_service(&tenant, &parent_agent, &child_agent, &parent_execution)
+                .await;
+
+        let in_other_tenant = || ExecutionInput {
+            intent: Some("child-task".to_string()),
+            input: serde_json::json!({ "tenant_id": "u-xyz789" }),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        };
+        let foreign = service
+            .start_child_execution(child_agent.id, in_other_tenant(), parent_execution.id)
+            .await
+            .unwrap_err()
+            .to_string();
+        let unknown_id = crate::domain::execution::ExecutionId::new();
+        let unknown = service
+            .start_child_execution(child_agent.id, in_other_tenant(), unknown_id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            foreign,
+            format!("Parent execution {} not found", parent_execution.id)
+        );
+        assert_eq!(unknown, format!("Parent execution {unknown_id} not found"));
+        assert!(!foreign.contains("u-abc123"), "{foreign}");
     }
 
     /// A child's input for the security-context tests below.
@@ -10370,6 +10602,75 @@ impl StandardExecutionService {
             .is_some_and(crate::domain::proposed_run::is_proposed))
     }
 
+    /// ADR-072: dual-scope — charge one execution to the person it acts for:
+    /// the caller, or, for a workflow's agent state the Temporal worker
+    /// starts, the workflow's starter (AEGIS ADR-100; ADR-132's Update, G2),
+    /// never the service account (W95). Refused with the limit that is used
+    /// up (ADR-072 §9), or as unchecked when it cannot be checked
+    /// (aegis-architecture ITEM-297).
+    async fn charge_person(
+        &self,
+        enforcer: &Arc<dyn crate::domain::rate_limit::RateLimitEnforcer>,
+        resolver: &Arc<dyn crate::domain::rate_limit::RateLimitPolicyResolver>,
+        identity: Option<&UserIdentity>,
+        tenant_id: &TenantId,
+        agent_id: AgentId,
+        input: &ExecutionInput,
+    ) -> Result<()> {
+        use crate::domain::rate_limit::{
+            RateLimitExceeded, RateLimitResourceType, RateLimitScope, RateLimitUnchecked,
+        };
+
+        let acting_sub = self
+            .acting_user_sub(identity, tenant_id, input.workflow_execution_id)
+            .await?;
+        let Some(person) = rate_limited_person(identity, acting_sub.as_deref(), tenant_id) else {
+            return Ok(());
+        };
+        let scope = RateLimitScope::User {
+            tenant_id: tenant_id.clone(),
+            user_id: person.sub.clone(),
+        };
+        let resource_type = RateLimitResourceType::AgentExecution;
+        let policy = match resolver
+            .resolve_policy(&person, tenant_id, &resource_type)
+            .await
+        {
+            Ok(policy) => policy,
+            Err(e) => {
+                tracing::warn!(
+                    user_id = %person.sub,
+                    error = %e,
+                    "User-scoped rate limit policy resolution failed: the execution is refused (aegis-architecture ITEM-297)"
+                );
+                return Err(RateLimitUnchecked::new(resource_type, scope).into());
+            }
+        };
+        match enforcer.check_and_increment(&scope, &policy, 1).await {
+            Ok(decision) if !decision.allowed => {
+                tracing::warn!(
+                    user_id = %person.sub,
+                    tenant_id = %tenant_id.as_str(),
+                    agent_id = %agent_id,
+                    bucket = ?decision.exhausted_bucket,
+                    "User-scoped rate limit exceeded for AgentExecution"
+                );
+                // ADR-072 §9: the refusal carries its limit, so a transport
+                // answers 429 with it rather than reading this sentence.
+                Err(RateLimitExceeded::from_decision(&decision, &policy).into())
+            }
+            Ok(_) => Ok(()),
+            Err(e) => {
+                tracing::warn!(
+                    user_id = %person.sub,
+                    error = %e,
+                    "User-scoped rate limit enforcement error: the execution is refused (aegis-architecture ITEM-297)"
+                );
+                Err(RateLimitUnchecked::new(resource_type, scope.clone()).into())
+            }
+        }
+    }
+
     /// Shared implementation for `start_execution` and `start_execution_with_id`.
     /// When `imported_id` is `Some`, the execution re-uses a pre-assigned identity
     /// (cluster forwarding). When `None`, a fresh ID is generated locally.
@@ -10403,6 +10704,8 @@ impl StandardExecutionService {
                 RateLimitExceeded, RateLimitResourceType, RateLimitScope,
             };
 
+            let mut charge =
+                crate::application::start_workflow_execution::StartCharge::through(enforcer);
             let scope = RateLimitScope::Tenant {
                 tenant_id: tenant_id.clone(),
             };
@@ -10444,73 +10747,40 @@ impl StandardExecutionService {
                         tracing::warn!(
                             tenant_id = %tenant_id.as_str(),
                             error = %e,
-                            "Rate limit enforcement error (allowing execution)"
+                            "Rate limit enforcement error: the execution is refused (aegis-architecture ITEM-297)"
                         );
+                        return Err(crate::domain::rate_limit::RateLimitUnchecked::new(
+                            resource_type.clone(),
+                            scope.clone(),
+                        )
+                        .into());
                     }
-                    Ok(_) => {} // allowed
+                    Ok(_) => charge.add(scope.clone(), policy.clone()),
                 },
                 Err(e) => {
                     tracing::warn!(
                         tenant_id = %tenant_id.as_str(),
                         error = %e,
-                        "Rate limit policy resolution failed (allowing execution)"
+                        "Rate limit policy resolution failed: the execution is refused (aegis-architecture ITEM-297)"
                     );
+                    return Err(crate::domain::rate_limit::RateLimitUnchecked::new(
+                        resource_type.clone(),
+                        scope.clone(),
+                    )
+                    .into());
                 }
             }
 
-            // ADR-072: dual-scope — the user scope is charged to the person the
-            // execution acts for: the caller, or, for a workflow's agent state
-            // the Temporal worker starts, the workflow's starter (AEGIS ADR-100;
-            // ADR-132's Update, G2), never the service account (W95).
-            let acting_sub = self
-                .acting_user_sub(identity, &tenant_id, input.workflow_execution_id)
-                .await?;
-            let charged = rate_limited_person(identity, acting_sub.as_deref(), &tenant_id);
-            if let Some(id) = charged.as_ref() {
-                let user_scope = RateLimitScope::User {
-                    tenant_id: tenant_id.clone(),
-                    user_id: id.sub.clone(),
-                };
-                let resource_type = RateLimitResourceType::AgentExecution;
-
-                match resolver
-                    .resolve_policy(id, &tenant_id, &resource_type)
-                    .await
-                {
-                    Ok(policy) => {
-                        match enforcer.check_and_increment(&user_scope, &policy, 1).await {
-                            Ok(decision) if !decision.allowed => {
-                                tracing::warn!(
-                                    user_id = %id.sub,
-                                    tenant_id = %tenant_id.as_str(),
-                                    agent_id = %agent_id,
-                                    bucket = ?decision.exhausted_bucket,
-                                    "User-scoped rate limit exceeded for AgentExecution"
-                                );
-                                // ADR-072 §9: the refusal carries its limit, so a transport
-                                // answers 429 with it rather than reading this sentence.
-                                let refused = RateLimitExceeded::from_decision(&decision, &policy);
-                                return Err(refused.into());
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    user_id = %id.sub,
-                                    error = %e,
-                                    "User-scoped rate limit enforcement error (allowing execution)"
-                                );
-                            }
-                            Ok(_) => {} // allowed
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            user_id = %id.sub,
-                            error = %e,
-                            "User-scoped rate limit policy resolution failed (allowing execution)"
-                        );
-                    }
-                }
+            // A start refused at its person started nothing, so the tenant is
+            // given its charge back (aegis-architecture ITEM-297).
+            if let Err(refused) = self
+                .charge_person(enforcer, resolver, identity, &tenant_id, agent_id, &input)
+                .await
+            {
+                charge.settle().await;
+                return Err(refused);
             }
+            charge.keep();
         }
 
         // 1. Fetch Agent
@@ -10691,9 +10961,14 @@ impl StandardExecutionService {
         // agent is checked against the state's own input (`input_schema_instance`);
         // any other caller's `input.input` is checked as given.
         if let Some(schema) = &agent.manifest.spec.input_schema {
-            let compiled = jsonschema::validator_for(schema).map_err(|e| {
-                ExecutionError::InvalidExecutionInput(format!("Agent input_schema is invalid: {e}"))
-            })?;
+            // aegis-architecture ITEM-229: local references only, nothing
+            // outside the schema fetched or read.
+            let compiled =
+                crate::domain::tenant_schema::compile_tenant_schema(schema).map_err(|e| {
+                    ExecutionError::InvalidExecutionInput(format!(
+                        "Agent input_schema is invalid: {e}"
+                    ))
+                })?;
             let schema_input = Self::without_caller_outputs(&input.input);
             let instance = Self::input_schema_instance(&schema_input)?;
             if let SchemaInstance::WorkflowState(serde_json::Value::String(_)) = &instance {
@@ -11495,7 +11770,7 @@ impl StandardExecutionService {
         // run's and whose path is its record's own (AEGIS ITEM-176), is
         // registered with the NFS gateway so fs.* tools can access it.
         // This volume already exists — we only need to register it, not create it.
-        // We also persist a Volume record to the DB so AegisFSAL::authorize() finds it
+        // We also persist a Volume record to the DB so AegisFSAL::authorize_inner finds it
         // on any replica (HA correctness — the NFS registry is in-memory/node-local).
         if let Some(workspace) = &workflow_workspace {
             let vol_id = workspace.volume_id;
@@ -12049,16 +12324,6 @@ impl ExecutionService for StandardExecutionService {
         mut input: ExecutionInput,
         parent_execution_id: ExecutionId,
     ) -> Result<ExecutionId> {
-        // 1. Fetch parent to validate hierarchy depth and build child hierarchy.
-        // Uses find_by_id_unscoped because the parent_execution_id is an orchestrator-provisioned
-        // ID (trusted internal reference); the returned execution carries its own tenant_id.
-        let parent = self
-            .repository
-            .find_by_id_unscoped(parent_execution_id)
-            .await?
-            .ok_or_else(|| anyhow!("Parent execution {parent_execution_id} not found"))?;
-        let parent_tenant_id = Self::resolve_tenant_from_input(&parent.input)?;
-
         // Cross-tenant spawn check (ADR-056 Phase 3): child executions must
         // belong to the same tenant as their parent. Per ADR-097, child
         // executions inherit the parent's per-user tenant when not explicitly
@@ -12071,14 +12336,42 @@ impl ExecutionService for StandardExecutionService {
             .and_then(|v| v.as_str())
             .or_else(|| input.input.get("tenant").and_then(|v| v.as_str()))
             .map(str::to_owned);
+        let child_tenant_id = child_explicit_tenant
+            .map(|child_str| {
+                TenantId::from_string(&child_str)
+                    .map_err(|e| anyhow!("Invalid child tenant '{child_str}': {e}"))
+            })
+            .transpose()?;
 
-        if let Some(child_str) = child_explicit_tenant {
-            let child_tenant_id = TenantId::from_string(&child_str)
-                .map_err(|e| anyhow!("Invalid child tenant '{child_str}': {e}"))?;
-            if parent_tenant_id != child_tenant_id {
+        // 1. Fetch parent to validate hierarchy depth and build child hierarchy.
+        // A child whose input names its tenant (a start from a request: gRPC
+        // ExecuteAgent writes the caller's) reads its parent in that tenant,
+        // so another tenant's parent is answered as an unknown one and its
+        // tenant is never named (DEC-83 CLAUSE-1040: an unscoped lookup never
+        // takes an id from a request). With none named, the id is an
+        // orchestrator-provisioned one (a judge's or a swarm child's parent),
+        // read unscoped; the returned execution carries its own tenant_id.
+        let parent = match &child_tenant_id {
+            Some(tenant) => {
+                self.repository
+                    .find_by_id_for_tenant(tenant, parent_execution_id)
+                    .await?
+            }
+            None => {
+                self.repository
+                    .find_by_id_unscoped(parent_execution_id)
+                    .await?
+            }
+        }
+        .ok_or_else(|| anyhow!("Parent execution {parent_execution_id} not found"))?;
+        let parent_tenant_id = Self::resolve_tenant_from_input(&parent.input)?;
+
+        // The parent was read in the child's tenant; an input naming another
+        // tenant than its record's is still refused, naming only the child's.
+        if let Some(child_tenant_id) = &child_tenant_id {
+            if &parent_tenant_id != child_tenant_id {
                 return Err(anyhow!(
-                    "Cross-tenant spawn forbidden: parent tenant '{}' != child tenant '{}'",
-                    parent_tenant_id.as_str(),
+                    "Cross-tenant spawn forbidden: the parent execution is not in tenant '{}'",
                     child_tenant_id.as_str()
                 ));
             }

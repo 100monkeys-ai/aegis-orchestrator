@@ -273,6 +273,46 @@ async fn a_key_is_held_for_24_hours() {
     assert_eq!(f.workflows.started.lock().await.len(), 2);
 }
 
+/// A receipts store that cannot be reached.
+struct NoReceipts;
+
+#[async_trait]
+impl StimulusReceipts for NoReceipts {
+    async fn reserve(&self, _: &ReceiptKey, _: StimulusId) -> anyhow::Result<Reservation> {
+        anyhow::bail!("connection refused")
+    }
+
+    async fn complete(&self, _: &ReceiptKey, _: &str, _: &str) -> anyhow::Result<()> {
+        anyhow::bail!("connection refused")
+    }
+
+    async fn release(&self, _: &ReceiptKey) -> anyhow::Result<()> {
+        anyhow::bail!("connection refused")
+    }
+}
+
+/// A stimulus whose key cannot be checked is refused, to be sent again, and
+/// starts nothing: it is never let through unchecked (ADR-068).
+#[tokio::test]
+async fn a_stimulus_whose_key_cannot_be_checked_is_refused_and_starts_nothing() {
+    let workflows = Arc::new(Workflows::default());
+    let router = StimulusRouter::new(
+        Arc::new(NoReceipts),
+        workflows.clone(),
+        Arc::new(Ephemeral::default()),
+        None,
+    );
+    let refused = router
+        .route(&tenant("acme"), &person(), stimulus("k1"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.error),
+        (503, "receipts_unavailable")
+    );
+    assert!(workflows.started.lock().await.is_empty());
+}
+
 /// A key held by a stimulus that is still starting answers 409, and starts
 /// nothing.
 #[tokio::test]

@@ -331,6 +331,67 @@ mod tests {
         }
     }
 
+    /// ADR-076 §5: a promotion moves the one workflow. Its id stays, and it
+    /// belongs to the system tenant from then on.
+    #[tokio::test]
+    async fn a_promoted_workflow_keeps_its_id() {
+        let tenant_id = TenantId::from_realm_slug("test-tenant").unwrap();
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let workflow = make_test_workflow("test-wf", WorkflowScope::Tenant, &tenant_id);
+        let wf_id = workflow.id;
+        repo.save_for_tenant(&tenant_id, &workflow).await.unwrap();
+
+        WorkflowScopeService::new(repo.clone(), test_event_bus())
+            .change_scope(
+                wf_id,
+                WorkflowScope::Global,
+                &operator_requester(&tenant_id),
+            )
+            .await
+            .unwrap();
+
+        let global = repo.list_global().await.unwrap();
+        assert_eq!(global.len(), 1);
+        assert_eq!(global[0].id, wf_id);
+        assert!(global[0].tenant_id.is_system());
+    }
+
+    /// ADR-076 §5: a name and version already global is not taken over, and
+    /// neither workflow changes.
+    #[tokio::test]
+    async fn a_promotion_onto_a_taken_name_and_version_is_refused() {
+        let tenant_id = TenantId::from_realm_slug("test-tenant").unwrap();
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let taken = make_test_workflow("test-wf", WorkflowScope::Global, &TenantId::system());
+        repo.save_for_tenant(&TenantId::system(), &taken)
+            .await
+            .unwrap();
+        let workflow = make_test_workflow("test-wf", WorkflowScope::Tenant, &tenant_id);
+        repo.save_for_tenant(&tenant_id, &workflow).await.unwrap();
+
+        let refused = WorkflowScopeService::new(repo.clone(), test_event_bus())
+            .change_scope(
+                workflow.id,
+                WorkflowScope::Global,
+                &operator_requester(&tenant_id),
+            )
+            .await;
+
+        assert!(
+            matches!(
+                &refused,
+                Err(ScopeChangeError::NameCollision { existing_id, .. }) if *existing_id == taken.id
+            ),
+            "{refused:?}"
+        );
+        let own = repo
+            .find_by_id_for_tenant(&tenant_id, workflow.id)
+            .await
+            .unwrap()
+            .expect("the workflow is still its tenant's");
+        assert_eq!(own.scope.as_db_str(), "tenant");
+    }
+
     #[tokio::test]
     async fn unprivileged_user_cannot_promote_tenant_to_global() {
         let tenant_id = TenantId::from_realm_slug("test-tenant").unwrap();

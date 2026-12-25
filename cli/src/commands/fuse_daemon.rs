@@ -179,6 +179,45 @@ fn mount_key(execution_id: &str, volume_id: &str) -> String {
     format!("{execution_id}/{volume_id}")
 }
 
+/// The host directory a mount request is mounted on (zaru ITEM-1801).
+///
+/// An empty `requested` takes [`default_mountpoint`]. Any other must be one
+/// directory directly under `prefix`: absolute, a single normal last
+/// component, absent or a real directory, never a symlink or a file. A
+/// caller that reaches the daemon therefore cannot mount a volume's content
+/// over a directory elsewhere on the host, such as a script directory a
+/// systemd unit executes. Core never sends one: it lets the daemon decide.
+fn confine_mountpoint(
+    prefix: &str,
+    requested: &str,
+    execution_id: &str,
+    volume_id: &str,
+) -> Result<String, String> {
+    if requested.is_empty() {
+        return Ok(default_mountpoint(prefix, execution_id, volume_id));
+    }
+    let refusal = || format!("mount_point {requested} is not a directory directly under {prefix}");
+    let path = Path::new(requested);
+    if !path.is_absolute()
+        || requested.ends_with('/')
+        || path.components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        })
+        || path.parent() != Some(Path::new(prefix))
+    {
+        return Err(refusal());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(requested.to_string()),
+        Ok(_) => Err(refusal()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(requested.to_string()),
+        Err(e) => Err(format!("mount_point {requested} could not be read: {e}")),
+    }
+}
+
 #[tonic::async_trait]
 impl FuseMountService for FuseMountServiceImpl {
     async fn mount(
@@ -202,11 +241,13 @@ impl FuseMountService for FuseMountServiceImpl {
             )
         };
 
-        let mountpoint = if req.mount_point.is_empty() {
-            default_mountpoint(&self.mount_prefix, &req.execution_id, &req.volume_id)
-        } else {
-            req.mount_point.clone()
-        };
+        let mountpoint = confine_mountpoint(
+            &self.mount_prefix,
+            &req.mount_point,
+            &req.execution_id,
+            &req.volume_id,
+        )
+        .map_err(Status::invalid_argument)?;
 
         let context = FuseVolumeContext {
             execution_id: aegis_orchestrator_core::domain::execution::ExecutionId(execution_id),
@@ -578,8 +619,8 @@ pub async fn handle_command(command: FuseDaemonCommand, _output: OutputFormat) -
 #[cfg(test)]
 mod tests {
     use super::{
-        default_mountpoint, mount_key, reap_orphaned_mount_dirs, shutdown_lazy_unmount,
-        MountHandleMap, MountsInProgress,
+        confine_mountpoint, default_mountpoint, mount_key, reap_orphaned_mount_dirs,
+        shutdown_lazy_unmount, MountHandleMap, MountsInProgress,
     };
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
@@ -723,6 +764,58 @@ mod tests {
                 std::path::Path::new(path).parent(),
                 Some(std::path::Path::new("/run/aegis/fuse")),
                 "the orphan reaper reads only the prefix's own directories"
+            );
+        }
+    }
+
+    /// zaru ITEM-1801: a mount request's `mount_point` is confined to the
+    /// prefix. An empty one takes the default; any other must be one fresh
+    /// or real directory directly under the prefix. A path elsewhere on the
+    /// host (the daemon user's scripts, which a systemd unit executes), a
+    /// `..`, a deeper path, the prefix itself, a relative path, a symlink
+    /// and a file are refused, so no caller mounts a volume over them.
+    #[test]
+    fn a_requested_mount_point_outside_the_prefix_is_refused() {
+        let prefix = mount_prefix();
+        let root = prefix.path().to_str().expect("a UTF-8 prefix").to_string();
+        let volume = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let execution = "11111111-2222-3333-4444-555555555555";
+
+        assert_eq!(
+            confine_mountpoint(&root, "", execution, volume),
+            Ok(default_mountpoint(&root, execution, volume))
+        );
+        let fresh = format!("{root}/{volume}");
+        assert_eq!(
+            confine_mountpoint(&root, &fresh, execution, volume),
+            Ok(fresh.clone())
+        );
+        std::fs::create_dir(&fresh).expect("an existing mount directory");
+        assert_eq!(
+            confine_mountpoint(&root, &fresh, execution, volume),
+            Ok(fresh.clone())
+        );
+
+        let outside = tempfile::tempdir().expect("a directory outside the prefix");
+        let outside_path = outside.path().to_str().expect("UTF-8").to_string();
+        let link = format!("{root}/linked");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("a symlink under the prefix");
+        let file = format!("{root}/a-file");
+        std::fs::write(&file, b"").expect("a file under the prefix");
+        for refused in [
+            "/home/aegis/aegis-platform-deployment/scripts".to_string(),
+            outside_path,
+            format!("{root}/../escaped"),
+            format!("{root}/{volume}/nested"),
+            root.clone(),
+            format!("{root}/"),
+            "relative/mount".to_string(),
+            link,
+            file,
+        ] {
+            assert!(
+                confine_mountpoint(&root, &refused, execution, volume).is_err(),
+                "admitted mount point {refused}"
             );
         }
     }

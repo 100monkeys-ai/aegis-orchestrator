@@ -151,6 +151,9 @@ pub struct AegisRuntimeService {
     discovery_service: Option<Arc<dyn DiscoveryService>>,
     /// BC-7: Volume lifecycle service for workspace volume provisioning (ADR-032/087).
     volume_service: Option<Arc<dyn VolumeService>>,
+    /// The bounds a workspace volume the worker asks for must keep
+    /// (aegis-architecture ITEM-73).
+    workspace_volume_limits: WorkspaceVolumeLimits,
     /// ADR-103: Output handler service for post-execution egress dispatch.
     output_handler_service:
         Option<Arc<dyn crate::application::output_handler_service::OutputHandlerService>>,
@@ -257,6 +260,7 @@ impl AegisRuntimeService {
             agent_service: None,
             discovery_service: None,
             volume_service: None,
+            workspace_volume_limits: WorkspaceVolumeLimits::default(),
             output_handler_service: None,
             fuse_mount_client: None,
         }
@@ -336,6 +340,13 @@ impl AegisRuntimeService {
     /// Set the volume lifecycle service for workspace volume provisioning (ADR-032/087).
     pub fn with_volume_service(mut self, svc: Arc<dyn VolumeService>) -> Self {
         self.volume_service = Some(svc);
+        self
+    }
+
+    /// Bound the workspace volumes `CreateWorkspaceVolume` creates by the
+    /// node's limits (aegis-architecture ITEM-73).
+    pub fn with_workspace_volume_limits(mut self, limits: WorkspaceVolumeLimits) -> Self {
+        self.workspace_volume_limits = limits;
         self
     }
 
@@ -809,6 +820,10 @@ impl AegisRuntime for AegisRuntimeService {
                     }
                 }
                 Err(e) => {
+                    if let Some(status) = unchecked_start(&e) {
+                        let _ = tx_clone.send(Err(status)).await;
+                        return;
+                    }
                     let _ = tx_clone
                         .send(Ok(ExecutionEvent {
                             event: Some(execution_event::Event::ExecutionFailed(ExecutionFailed {
@@ -1186,7 +1201,8 @@ impl AegisRuntime for AegisRuntimeService {
         use crate::application::run_container_step::RunContainerStepInput;
         use crate::domain::agent::ImagePullPolicy;
         use crate::domain::execution::ExecutionId;
-        use crate::domain::workflow::{ContainerResources, ContainerVolumeMount, StateName};
+        use crate::domain::runtime::{ContainerResources, ContainerVolumeMount};
+        use crate::domain::workflow::StateName;
         use std::collections::HashMap;
 
         let execution_id = ExecutionId::from_string(&req.execution_id)
@@ -1711,6 +1727,12 @@ impl AegisRuntime for AegisRuntimeService {
         } else {
             req.size_limit_mb
         };
+        // aegis-architecture ITEM-73: the size and TTL a workflow manifest
+        // asks for are bounded by the node, refused above it before anything
+        // is created.
+        self.workspace_volume_limits
+            .check(ttl_hours, size_limit_mb)
+            .map_err(Status::invalid_argument)?;
 
         let Some(ref volume_service) = self.volume_service else {
             return Err(Status::unimplemented(
@@ -2342,6 +2364,16 @@ fn persisted_execution_to_proto(execution: &Execution) -> Option<ExecutionEvent>
     }
 }
 
+/// A start refused because its rate limit could not be checked, as ABORTED:
+/// no run was made, and the worker tries again (aegis-architecture ITEM-297;
+/// Jeshua, Q-23). No transport failure carries that code, so the worker does
+/// not take one for it. `None` for any other error, which ends the step.
+fn unchecked_start(e: &anyhow::Error) -> Option<Status> {
+    e.chain()
+        .find_map(|cause| cause.downcast_ref::<crate::domain::rate_limit::RateLimitUnchecked>())
+        .map(|refused| Status::aborted(refused.to_string()))
+}
+
 fn is_terminal_proto_event(event: &ExecutionEvent) -> bool {
     matches!(
         event.event,
@@ -2371,6 +2403,57 @@ async fn send_persisted_terminal_event(
     }
 }
 
+/// The bounds a workspace volume the worker asks for must keep
+/// (aegis-architecture ITEM-73): its size at most
+/// `spec.storage.seaweedfs.max_size_limit_mb` and its TTL at most
+/// `spec.storage.seaweedfs.max_ttl_hours`. A node with no SeaweedFS block
+/// keeps those keys' defaults, 10000 MB and 24 hours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceVolumeLimits {
+    pub max_size_limit_mb: u64,
+    pub max_ttl_hours: u32,
+}
+
+impl Default for WorkspaceVolumeLimits {
+    fn default() -> Self {
+        Self::from_storage(None)
+    }
+}
+
+impl WorkspaceVolumeLimits {
+    /// The limits `spec.storage` sets: its SeaweedFS block's, or that
+    /// block's defaults without one.
+    pub fn from_storage(storage: Option<&crate::domain::node_config::StorageConfig>) -> Self {
+        let seaweedfs = storage
+            .and_then(|storage| storage.seaweedfs.clone())
+            .unwrap_or_default();
+        Self {
+            max_size_limit_mb: seaweedfs.max_size_limit_mb,
+            max_ttl_hours: seaweedfs.max_ttl_hours,
+        }
+    }
+
+    /// Why a workspace volume of `ttl_hours` and `size_limit_mb` is refused,
+    /// if it is.
+    pub fn check(&self, ttl_hours: u32, size_limit_mb: u64) -> Result<(), String> {
+        if size_limit_mb > self.max_size_limit_mb {
+            return Err(format!(
+                "size_limit_mb {size_limit_mb} is above this node's maximum of {} MB \
+                 (spec.storage.seaweedfs.max_size_limit_mb)",
+                self.max_size_limit_mb
+            ));
+        }
+        if ttl_hours > self.max_ttl_hours {
+            return Err(format!(
+                "ttl_hours {ttl_hours} is above this node's maximum of {} hours \
+                 (spec.storage.seaweedfs.max_ttl_hours)",
+                self.max_ttl_hours
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct GrpcServerConfig {
     pub addr: std::net::SocketAddr,
@@ -2393,6 +2476,8 @@ pub struct GrpcServerConfig {
     pub stimulus_service: Option<Arc<dyn StimulusService>>,
     pub discovery_service: Option<Arc<dyn DiscoveryService>>,
     pub volume_service: Option<Arc<dyn VolumeService>>,
+    /// The bounds `CreateWorkspaceVolume` keeps (aegis-architecture ITEM-73).
+    pub workspace_volume_limits: WorkspaceVolumeLimits,
     /// Optional output handler service for post-execution egress dispatch (ADR-103).
     pub output_handler_service:
         Option<Arc<dyn crate::application::output_handler_service::OutputHandlerService>>,
@@ -2474,6 +2559,7 @@ pub async fn serve_grpc_server(
     if let Some(volume_service) = config.volume_service {
         service = service.with_volume_service(volume_service);
     }
+    service = service.with_workspace_volume_limits(config.workspace_volume_limits);
 
     if let Some(output_handler) = config.output_handler_service {
         service = service.with_output_handler_service(output_handler);
@@ -3073,6 +3159,29 @@ mod tests {
     use std::sync::Mutex;
     use tokio::time::{timeout, Duration};
     use tokio_stream::StreamExt;
+
+    /// The worker takes a failed-execution event as the step's result and
+    /// ABORTED as a start to try again (Jeshua, Q-23).
+    #[test]
+    fn a_start_whose_limit_was_not_checked_is_aborted_and_any_other_is_not() {
+        use crate::domain::rate_limit::{
+            RateLimitResourceType, RateLimitScope, RateLimitUnchecked,
+        };
+        let unchecked: anyhow::Error = RateLimitUnchecked::new(
+            RateLimitResourceType::AgentExecution,
+            RateLimitScope::Tenant {
+                tenant_id: TenantId::system(),
+            },
+        )
+        .into();
+        let status = unchecked_start(&unchecked.context("starting")).expect("a status");
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert_eq!(
+            status.message(),
+            "This could not be started just now. Try again in a moment."
+        );
+        assert!(unchecked_start(&anyhow!("the agent is paused")).is_none());
+    }
 
     struct TestExecutionService {
         execution_id: ExecutionId,
@@ -3833,6 +3942,7 @@ mod tests {
                 .expect("bind an ephemeral loopback port");
             let addr = listener.local_addr().expect("local_addr");
             let config = GrpcServerConfig {
+                workspace_volume_limits: WorkspaceVolumeLimits::default(),
                 addr,
                 execution_service,
                 validation_service,
@@ -4063,6 +4173,7 @@ mod tests {
             .expect("bind an ephemeral loopback port");
         let addr = listener.local_addr().expect("local_addr");
         let config = GrpcServerConfig {
+            workspace_volume_limits: WorkspaceVolumeLimits::default(),
             addr,
             execution_service,
             validation_service,
@@ -4165,6 +4276,7 @@ mod tests {
         let validation_service = test_validation_service(execution_service.clone());
 
         let config = GrpcServerConfig {
+            workspace_volume_limits: WorkspaceVolumeLimits::default(),
             addr: "127.0.0.1:0".parse().unwrap(),
             execution_service,
             validation_service,
@@ -4554,6 +4666,7 @@ mod tests {
         // Constructing GrpcServerConfig with fsal: None must compile and the field
         // must be accessible. This proves the field exists on the struct.
         let config = GrpcServerConfig {
+            workspace_volume_limits: WorkspaceVolumeLimits::default(),
             addr: "127.0.0.1:0".parse().unwrap(),
             execution_service,
             validation_service,
@@ -5227,6 +5340,108 @@ mod tests {
             assert!(response.get_ref().destroyed);
         }
 
+        /// A workspace volume request from the worker for `tenant-b`, with the
+        /// given TTL and size, against a service whose volume service refuses
+        /// every creation (so a request the bounds admit answers Internal).
+        async fn create_code(
+            service: &AegisRuntimeService,
+            ttl_hours: u32,
+            size_limit_mb: u64,
+        ) -> Option<tonic::Code> {
+            let result = service
+                .create_workspace_volume(with_token(CreateWorkspaceVolumeRequest {
+                    workflow_execution_id: uuid::Uuid::new_v4().to_string(),
+                    tenant_id: "tenant-b".to_string(),
+                    ttl_hours,
+                    size_limit_mb,
+                }))
+                .await;
+            code(&result)
+        }
+
+        /// aegis-architecture ITEM-73: the worker's workspace volume is bounded
+        /// by the node. A size above `spec.storage.seaweedfs.max_size_limit_mb`
+        /// (10000 MB by default) is refused InvalidArgument before anything is
+        /// created; it used to be passed to the volume service at any size.
+        #[tokio::test]
+        async fn a_workspace_volume_above_the_nodes_size_limit_is_refused() {
+            let service = service(
+                worker_service_account(),
+                Some(workspace_volume(uuid::Uuid::new_v4())),
+            );
+            assert_eq!(
+                create_code(&service, 1, 10_001).await,
+                Some(tonic::Code::InvalidArgument),
+                "a 10001 MB workspace volume on a node whose maximum is 10000 MB"
+            );
+        }
+
+        /// aegis-architecture ITEM-73: a TTL above the node's
+        /// `spec.storage.seaweedfs.max_ttl_hours` (24 hours by default, the
+        /// longest built-in TTL) is refused InvalidArgument before anything is
+        /// created; any TTL used to be accepted.
+        #[tokio::test]
+        async fn a_workspace_volume_above_the_nodes_ttl_limit_is_refused() {
+            let service = service(
+                worker_service_account(),
+                Some(workspace_volume(uuid::Uuid::new_v4())),
+            );
+            assert_eq!(
+                create_code(&service, 25, 0).await,
+                Some(tonic::Code::InvalidArgument),
+                "a 25-hour workspace volume on a node whose maximum is 24 hours"
+            );
+        }
+
+        /// aegis-architecture ITEM-73: the maxima themselves are admitted and
+        /// reach the volume service.
+        #[tokio::test]
+        async fn a_workspace_volume_at_the_nodes_limits_reaches_the_volume_service() {
+            let service = service(
+                worker_service_account(),
+                Some(workspace_volume(uuid::Uuid::new_v4())),
+            );
+            assert_eq!(
+                create_code(&service, 24, 10_000).await,
+                Some(tonic::Code::Internal),
+                "the stub volume service refuses the creation the bounds admit"
+            );
+        }
+
+        /// aegis-architecture ITEM-73: the bounds are the ones the node
+        /// configures, and a node without a SeaweedFS block keeps that block's
+        /// defaults.
+        #[tokio::test]
+        async fn a_workspace_volume_is_bounded_by_the_limits_the_node_configures() {
+            let service = service(
+                worker_service_account(),
+                Some(workspace_volume(uuid::Uuid::new_v4())),
+            )
+            .with_workspace_volume_limits(WorkspaceVolumeLimits {
+                max_size_limit_mb: 100,
+                max_ttl_hours: 2,
+            });
+            assert_eq!(
+                create_code(&service, 2, 100).await,
+                Some(tonic::Code::Internal)
+            );
+            assert_eq!(
+                create_code(&service, 3, 100).await,
+                Some(tonic::Code::InvalidArgument)
+            );
+            assert_eq!(
+                create_code(&service, 2, 101).await,
+                Some(tonic::Code::InvalidArgument)
+            );
+            assert_eq!(
+                WorkspaceVolumeLimits::from_storage(None),
+                WorkspaceVolumeLimits {
+                    max_size_limit_mb: 10_000,
+                    max_ttl_hours: 24,
+                }
+            );
+        }
+
         #[tokio::test]
         async fn a_user_stopping_state_services_is_refused() {
             let service = service(consumer_user(), None);
@@ -5771,6 +5986,7 @@ mod tests {
                 .expect("bind an ephemeral loopback port");
             let addr = listener.local_addr().expect("local_addr");
             let config = GrpcServerConfig {
+                workspace_volume_limits: WorkspaceVolumeLimits::default(),
                 addr,
                 execution_service,
                 validation_service,

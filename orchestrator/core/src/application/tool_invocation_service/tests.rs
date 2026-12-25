@@ -2983,6 +2983,7 @@ async fn workflow_run_tool_forwards_blackboard() {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         }],
         deny_list: vec![],
         metadata: crate::domain::security_context::SecurityContextMetadata {
@@ -3450,6 +3451,7 @@ async fn a_tool_no_builtin_serves_answers_not_found_and_never_a_success() {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             },
             Capability {
                 tool_pattern: "test_tool_remote".to_string(),
@@ -3460,6 +3462,7 @@ async fn a_tool_no_builtin_serves_answers_not_found_and_never_a_success() {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             },
         ],
         deny_list: vec![],
@@ -3602,6 +3605,7 @@ async fn get_available_tools_for_context_filters_disallowed_tools() {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             }],
             deny_list: vec!["cmd.run".to_string()],
             metadata: crate::domain::security_context::SecurityContextMetadata {
@@ -3683,6 +3687,7 @@ async fn get_available_tools_for_context_hides_destructive_workflow_tools_for_lo
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             }],
             deny_list: vec!["aegis.workflow.archive".to_string()],
             metadata: crate::domain::security_context::SecurityContextMetadata {
@@ -3740,6 +3745,7 @@ async fn invoke_tool_internal_blocks_destructive_workflow_tools_for_low_trust_ti
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         }],
         deny_list: vec!["aegis.workflow.archive".to_string()],
         metadata: crate::domain::security_context::SecurityContextMetadata {
@@ -4227,6 +4233,7 @@ fn workflow_start_service(
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         }],
         deny_list: vec![],
         metadata: crate::domain::security_context::SecurityContextMetadata {
@@ -4394,6 +4401,7 @@ async fn workflow_run_with_version_passes_version_through() {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         }],
         deny_list: vec![],
         metadata: crate::domain::security_context::SecurityContextMetadata {
@@ -4858,6 +4866,7 @@ async fn tool_invocation_propagates_initiating_user_sub_to_child_execution() {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         }],
         deny_list: vec![],
         metadata: crate::domain::security_context::SecurityContextMetadata {
@@ -9099,6 +9108,7 @@ async fn call_render(
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         }],
         deny_list: vec![],
         metadata: crate::domain::security_context::SecurityContextMetadata {

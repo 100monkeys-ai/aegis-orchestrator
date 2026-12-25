@@ -11,9 +11,9 @@ use axum::response::IntoResponse;
 use axum::Json;
 
 use aegis_orchestrator_core::application::attestation_service::ContextNotEntitled;
-use aegis_orchestrator_core::application::execution::ExecutionService;
 use aegis_orchestrator_core::application::ports::ContainerNotOfExecution;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, RealmKind, UserIdentity, ZaruTier};
+use aegis_orchestrator_core::domain::repository::{ExecutionRepository, OperatorRead};
 use aegis_orchestrator_core::domain::shared_kernel::ExecutionId;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::tenant_middleware::{
@@ -67,11 +67,12 @@ pub(crate) struct SealToolsQuery {
 pub(crate) enum AttestTenantError {
     /// No authenticated identity was available to derive a tenant from.
     Unauthenticated,
-    /// The caller supplied an explicit `tenant_id` (or an `execution_id`
-    /// belonging to another tenant) that does not match its identity, and
-    /// the caller is not allowed to delegate.
+    /// The caller supplied an explicit `tenant_id` that does not match its
+    /// identity, and the caller is not allowed to delegate.
     TenantMismatch { expected: String, got: String },
-    /// The execution referenced by `request.execution_id` could not be loaded.
+    /// The execution referenced by `request.execution_id` could not be
+    /// loaded, or belongs to a tenant the caller does not attest in: the
+    /// same answer either way, naming no tenant (DEC-83 CLAUSE-1040).
     ExecutionNotFound,
     /// `request.execution_id` is present and non-empty but is not an
     /// execution id (AEGIS ADR-035 Updates, volume 2, the Update of
@@ -144,6 +145,82 @@ fn identity_tenant(identity: &UserIdentity) -> TenantId {
     }
 }
 
+/// How `/v1/seal/attest` reads a body's `execution_id` (DEC-83 CLAUSE-1040:
+/// an unscoped lookup never takes an id from a request).
+#[derive(Debug)]
+pub(crate) enum ExecutionLookup {
+    /// In this tenant only: another tenant's execution is not found.
+    InTenant(TenantId),
+    /// An operator's read in whatever tenant holds it, through the audited
+    /// operator lookup (`find_by_id_for_operator`, AEGIS DEC-83 c7, ITEM-219).
+    Operator(OperatorRead),
+    /// No read: the execution is answered as not found.
+    Refused,
+}
+
+/// The read [`attest_seal_handler`] makes of a body's `execution_id`:
+/// - an escalated key, in its home tenant (AEGIS ADR-129 D7, the escalation
+///   changes the role, not the person's reach);
+/// - an operator identity, through the audited operator lookup (ADR-097);
+/// - a service account, in the tenant it delegates to (ADR-100):
+///   `delegation`, the `X-Tenant-Id` header, else the body's `tenant_id`; its
+///   own tenant (`system`) with none; nothing when it names no tenant slug;
+/// - any other identity, in `acting` (the team the request switched to) or
+///   its own tenant, whatever the request names;
+/// - no caller, nothing (it is refused before any read).
+pub(crate) fn execution_lookup(
+    caller: Option<&AttestCaller>,
+    acting: Option<&TenantId>,
+    delegation: Option<&str>,
+) -> ExecutionLookup {
+    let Some(caller) = caller else {
+        return ExecutionLookup::Refused;
+    };
+    if let Some((_, home_tenant)) = &caller.escalation {
+        return match TenantId::from_realm_slug(home_tenant) {
+            Ok(home) => ExecutionLookup::InTenant(home),
+            Err(_) => ExecutionLookup::Refused,
+        };
+    }
+    if let Some(operator) = OperatorRead::of_identity(Some(&caller.identity)) {
+        return ExecutionLookup::Operator(operator);
+    }
+    if let IdentityKind::ServiceAccount { .. } = caller.identity.identity_kind {
+        return match delegation.filter(|slug| !slug.is_empty()) {
+            Some(slug) => match TenantId::from_realm_slug(slug) {
+                Ok(delegated) => ExecutionLookup::InTenant(delegated),
+                Err(_) => ExecutionLookup::Refused,
+            },
+            None => ExecutionLookup::InTenant(TenantId::system()),
+        };
+    }
+    ExecutionLookup::InTenant(
+        acting
+            .cloned()
+            .unwrap_or_else(|| identity_tenant(&caller.identity)),
+    )
+}
+
+/// The tenant of execution `id` as `lookup` reads it; `Err` when it is not
+/// found there, or the read fails, or there is no read.
+pub(crate) async fn execution_tenant(
+    executions: &dyn ExecutionRepository,
+    lookup: &ExecutionLookup,
+    id: ExecutionId,
+) -> Result<TenantId, ()> {
+    let read = match lookup {
+        ExecutionLookup::InTenant(tenant) => executions.find_by_id_for_tenant(tenant, id).await,
+        ExecutionLookup::Operator(operator) => {
+            executions.find_by_id_for_operator(operator, id).await
+        }
+        ExecutionLookup::Refused => return Err(()),
+    };
+    match read {
+        Ok(Some(execution)) => Ok(execution.tenant_id),
+        _ => Err(()),
+    }
+}
+
 /// Resolve the canonical [`TenantId`] for an attestation request given the
 /// authenticated caller identity. This is the post-fix replacement for the
 /// pre-`397ef55` `TenantId::consumer()` fallback that caused the cross-tenant
@@ -161,8 +238,10 @@ fn identity_tenant(identity: &UserIdentity) -> TenantId {
 ///      never a fall-through to the branches below.
 ///    - Load the execution; verify its tenant matches the identity's tenant
 ///      OR the caller may delegate (operator / service account).
-///    - Mismatch → [`AttestTenantError::TenantMismatch`].
-///    - Lookup failure → [`AttestTenantError::ExecutionNotFound`].
+///    - Mismatch, or lookup failure → [`AttestTenantError::ExecutionNotFound`]:
+///      another tenant's execution is answered as an unknown one, so the
+///      answer tells neither that it exists nor whose it is (DEC-83
+///      CLAUSE-1040). Which tenants differed goes only to the log.
 /// 3. `request.tenant_id` present:
 ///    - If caller may delegate → honor the explicit slug.
 ///    - Otherwise → must equal identity's canonical tenant; mismatch is
@@ -233,17 +312,14 @@ where
         }
         tracing::warn!(
             target: "aegis::seal::attest",
-            variant = "TenantMismatch",
+            variant = "ExecutionNotFound",
             branch = "execution_id",
             identity_tenant = %canonical.as_str(),
             execution_tenant = %exec_tenant.as_str(),
             identity_sub = %identity.sub,
-            "tenant resolution rejected: execution belongs to a different tenant and caller cannot delegate"
+            "tenant resolution rejected: execution belongs to a different tenant and caller cannot delegate; answered as not found"
         );
-        return Err(AttestTenantError::TenantMismatch {
-            expected: canonical.as_str().to_string(),
-            got: exec_tenant.as_str().to_string(),
-        });
+        return Err(AttestTenantError::ExecutionNotFound);
     }
 
     // (3) explicit tenant_id branch.
@@ -710,6 +786,9 @@ pub(crate) async fn attest_team_tenant(
 /// caller (AEGIS ADR-035 — Updates, S1): the escalation's `consumer_sub`,
 /// which equals the key's `user_id` (ADR-129 D10), or the identity's `sub`.
 /// The body never names it.
+///
+/// `lookup_execution_tenant` reads the body's `execution_id`; the route
+/// reads it as [`execution_lookup`] says.
 pub(crate) async fn attest_binding<F, Fut>(
     lookup_execution_tenant: F,
     caller: Option<&AttestCaller>,
@@ -733,6 +812,27 @@ where
             );
             AttestTenantError::Unauthenticated
         })?;
+        // AEGIS ADR-129 D7: the escalation changes the role, not the
+        // person's reach. An execution the body names is the session's only
+        // when it is in the home tenant the session is pinned to; any other
+        // is answered as an unknown one (DEC-83 CLAUSE-1040).
+        if let Some(named) = request.execution_id.as_deref().filter(|s| !s.is_empty()) {
+            let exec_id = ExecutionId::from_string(named)
+                .map_err(|_| AttestTenantError::InvalidExecutionId)?;
+            match lookup_execution_tenant(exec_id).await {
+                Ok(exec_tenant) if exec_tenant == tenant_id => {}
+                _ => {
+                    tracing::warn!(
+                        target: "aegis::seal::attest",
+                        variant = "ExecutionNotFound",
+                        branch = "escalation",
+                        home_tenant = %tenant_id.as_str(),
+                        "escalated attestation rejected: the named execution is not in the key's home tenant"
+                    );
+                    return Err(AttestTenantError::ExecutionNotFound);
+                }
+            }
+        }
         return Ok(AttestBinding {
             tenant_id,
             realm: RealmKind::System,
@@ -865,14 +965,17 @@ pub(crate) async fn attest_seal_handler(
         Err(refusal) => return refusal.into_response(),
     };
 
+    // DEC-83 CLAUSE-1040: the body's execution id is read in the caller's
+    // own tenant, an operator's through the audited operator lookup; never
+    // unscoped.
+    let delegation = headers
+        .get(crate::daemon::handlers::TENANT_DELEGATION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .or(request.tenant_id.as_deref());
+    let read = execution_lookup(caller.as_ref(), acting.as_ref(), delegation);
     let lookup = |exec_id: ExecutionId| {
-        let svc = state.execution_service.clone();
-        async move {
-            svc.get_execution_unscoped(exec_id)
-                .await
-                .map(|e| e.tenant_id)
-                .map_err(|_| ())
-        }
+        let executions = state.execution_repo.clone();
+        async move { execution_tenant(executions.as_ref(), &read, exec_id).await }
     };
     let binding = match attest_binding(lookup, caller.as_ref(), acting.as_ref(), &request).await {
         Ok(b) => b,
@@ -1717,7 +1820,7 @@ mod attest_tenant_resolution_tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, AttestTenantError::TenantMismatch { .. }));
+        assert_eq!(err, AttestTenantError::ExecutionNotFound);
     }
 
     #[tokio::test]
@@ -1729,6 +1832,36 @@ mod attest_tenant_resolution_tests {
             .await
             .unwrap_err();
         assert_eq!(err, AttestTenantError::ExecutionNotFound);
+    }
+
+    /// DEC-83 CLAUSE-1040: a body's execution id is never an oracle. Another
+    /// tenant's execution is answered as an unknown one, the same status and
+    /// the same words, and the answer names no tenant.
+    #[tokio::test]
+    async fn another_tenants_execution_is_answered_as_unknown_naming_no_tenant() {
+        let identity = consumer_identity("user-alpha");
+        let victim_tenant = TenantId::for_consumer_user("user-victim").unwrap();
+        let mut request = req();
+        request.execution_id = Some(uuid::Uuid::new_v4().to_string());
+        let foreign = resolve_attest_tenant(
+            lookup_returning(victim_tenant.clone()),
+            Some(&identity),
+            None,
+            &request,
+        )
+        .await
+        .unwrap_err();
+        let unknown = resolve_attest_tenant(lookup_missing(), Some(&identity), None, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(foreign, unknown);
+        assert_eq!(foreign.http_status(), unknown.http_status());
+        assert_eq!(foreign.message(), unknown.message());
+        assert!(
+            !foreign.message().contains(victim_tenant.as_str()),
+            "the answer names the execution's tenant: {}",
+            foreign.message()
+        );
     }
 
     #[tokio::test]
@@ -1994,6 +2127,159 @@ mod operator_escalation_attest_tests {
             .is_err(),
             "whatever the body claims, a consumer key gets no operator context"
         );
+    }
+
+    fn escalated_caller() -> AttestCaller {
+        AttestCaller {
+            identity: UserIdentity {
+                sub: CONSUMER_SUB.to_string(),
+                realm_slug: "aegis-system".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::Operator {
+                    aegis_role: AegisRole::Operator,
+                },
+            },
+            escalation: Some((escalation(AegisRole::Operator), home().as_str().to_string())),
+            key_workspace: None,
+        }
+    }
+
+    /// AEGIS ADR-129 D7 ("the escalation changes the role, not the person's
+    /// reach") and DEC-83 CLAUSE-1040: an escalated key's session is pinned
+    /// to its home tenant, so an execution the body names outside it is
+    /// refused as an unknown one, never bound to the session.
+    #[tokio::test]
+    async fn escalated_key_refuses_an_execution_outside_its_home_tenant() {
+        let mut body = req("aegis-system-operator");
+        body.execution_id = Some(uuid::Uuid::new_v4().to_string());
+        let elsewhere = TenantId::for_consumer_user("7c3d0000-someoneelse").unwrap();
+        let err = attest_binding(
+            move |_: ExecutionId| async move { Ok::<TenantId, ()>(elsewhere) },
+            Some(&escalated_caller()),
+            None,
+            &body,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, AttestTenantError::ExecutionNotFound);
+
+        let unknown = attest_binding(no_lookup(), Some(&escalated_caller()), None, &body)
+            .await
+            .unwrap_err();
+        assert_eq!(unknown, AttestTenantError::ExecutionNotFound);
+
+        let own = attest_binding(
+            move |_: ExecutionId| async move { Ok::<TenantId, ()>(home()) },
+            Some(&escalated_caller()),
+            None,
+            &body,
+        )
+        .await
+        .expect("an execution in the home tenant attests");
+        assert_eq!(own.tenant_id, home());
+
+        body.execution_id = Some("not-an-id".to_string());
+        let malformed = attest_binding(no_lookup(), Some(&escalated_caller()), None, &body)
+            .await
+            .unwrap_err();
+        assert_eq!(malformed, AttestTenantError::InvalidExecutionId);
+    }
+
+    /// DEC-83 CLAUSE-1040: the route reads a body's execution id in the
+    /// caller's own tenant: an escalated key's home, the team it switched
+    /// to, or its identity's own, whatever the request names. An operator
+    /// reads through the audited operator lookup (ITEM-219's
+    /// `find_by_id_for_operator`), never unscoped; no caller reads nothing.
+    #[test]
+    fn a_body_execution_is_read_in_the_callers_own_tenant() {
+        let in_tenant = |lookup: ExecutionLookup| match lookup {
+            ExecutionLookup::InTenant(tenant) => Some(tenant),
+            _ => None,
+        };
+        assert_eq!(
+            in_tenant(execution_lookup(Some(&escalated_caller()), None, None)),
+            Some(home())
+        );
+        let consumer = AttestCaller {
+            identity: UserIdentity {
+                sub: CONSUMER_SUB.to_string(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Pro,
+                    tenant_id: home(),
+                },
+            },
+            escalation: None,
+            key_workspace: None,
+        };
+        assert_eq!(
+            in_tenant(execution_lookup(Some(&consumer), None, None)),
+            Some(home())
+        );
+        let team = TenantId::for_consumer_user("7c3d0000-team").unwrap();
+        assert_eq!(
+            in_tenant(execution_lookup(Some(&consumer), Some(&team), None)),
+            Some(team.clone())
+        );
+        // A consumer delegates nothing: a named tenant changes no read.
+        assert_eq!(
+            in_tenant(execution_lookup(Some(&consumer), None, Some(team.as_str()))),
+            Some(home())
+        );
+        let operator = AttestCaller {
+            escalation: None,
+            ..escalated_caller()
+        };
+        match execution_lookup(Some(&operator), None, Some(team.as_str())) {
+            ExecutionLookup::Operator(read) => {
+                assert_eq!(read.operator(), format!("operator:{CONSUMER_SUB}"))
+            }
+            other => panic!("an operator reads through the audited lookup, not {other:?}"),
+        }
+        assert!(matches!(
+            execution_lookup(None, None, None),
+            ExecutionLookup::Refused
+        ));
+    }
+
+    /// ADR-100 and DEC-83 CLAUSE-1040: a service account reads a body's
+    /// execution only in the tenant it delegates to (`X-Tenant-Id`, else the
+    /// body's `tenant_id`), so an execution of any other tenant is answered
+    /// as unknown; with no delegation it reads in its own tenant, `system`;
+    /// a delegation that is no tenant slug reads nothing.
+    #[test]
+    fn a_service_account_reads_only_in_the_tenant_it_delegates_to() {
+        let service_account = AttestCaller {
+            identity: UserIdentity {
+                sub: "svc-1".to_string(),
+                realm_slug: "aegis-system".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ServiceAccount {
+                    client_id: "aegis-sdk".to_string(),
+                },
+            },
+            escalation: None,
+            key_workspace: None,
+        };
+        match execution_lookup(Some(&service_account), None, Some(home().as_str())) {
+            ExecutionLookup::InTenant(tenant) => assert_eq!(tenant, home()),
+            other => panic!("a delegated read is a read in that tenant, not {other:?}"),
+        }
+        match execution_lookup(Some(&service_account), None, None) {
+            ExecutionLookup::InTenant(tenant) => assert_eq!(tenant, TenantId::system()),
+            other => panic!("an undelegated read is in the account's own tenant, not {other:?}"),
+        }
+        assert!(matches!(
+            execution_lookup(Some(&service_account), None, Some("not a slug!")),
+            ExecutionLookup::Refused
+        ));
     }
 }
 

@@ -134,9 +134,7 @@ pub async fn run(args: EnrollArgs, output: OutputFormat) -> anyhow::Result<()> {
         run_attest_and_challenge(&claims.cep, &node_id, &signing_key, enrollment_jwt).await?;
 
     // zaru ITEM-1480, ITEM-1864: the edge has the controller's keys before it
-    // has a token, or it is not enrolled. The daemon runs commands without
-    // checking their seal only on an edge that never had keys, and no edge
-    // enrolled here may become one.
+    // has a token, or it is not enrolled.
     let controller_keys = outcome.controller_keys.as_deref().context(
         "the controller sent no command keys, so this edge could not check who sealed a \
          command; it is not enrolled. Enrol it again with a new token",

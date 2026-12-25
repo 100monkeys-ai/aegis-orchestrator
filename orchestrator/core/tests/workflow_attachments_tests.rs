@@ -58,6 +58,7 @@ use aegis_orchestrator_core::domain::repository::{
 };
 use aegis_orchestrator_core::domain::runtime::{
     ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
+    ContainerVolumeMount,
 };
 use aegis_orchestrator_core::domain::security_context::{
     Capability, SecurityContext, SecurityContextMetadata, SecurityContextRepository,
@@ -65,9 +66,7 @@ use aegis_orchestrator_core::domain::security_context::{
 use aegis_orchestrator_core::domain::shared_kernel::VolumeId;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::volume::{StorageClass, VolumeOwnership, VolumeStatus};
-use aegis_orchestrator_core::domain::workflow::{
-    ContainerVolumeMount, StateName, WorkflowExecution,
-};
+use aegis_orchestrator_core::domain::workflow::{StateName, WorkflowExecution};
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
 use aegis_orchestrator_core::infrastructure::repositories::{
     InMemoryAgentRepository, InMemoryExecutionRepository, InMemoryVolumeRepository,
@@ -782,6 +781,7 @@ fn security_context() -> SecurityContext {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         }],
         deny_list: vec![],
         metadata: SecurityContextMetadata {

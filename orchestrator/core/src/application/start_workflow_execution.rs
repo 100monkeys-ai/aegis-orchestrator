@@ -807,19 +807,32 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
 /// abandoned does. The per-minute window is not given back, so a caller
 /// cannot repeat a failing start without end.
 #[derive(Default)]
-struct StartCharge {
+pub(crate) struct StartCharge {
     enforcer: Option<Arc<dyn RateLimitEnforcer>>,
     charges: Vec<(RateLimitScope, RateLimitPolicy, chrono::DateTime<Utc>)>,
 }
 
 impl StartCharge {
+    /// No charge yet; what is added is given back through `enforcer`.
+    pub(crate) fn through(enforcer: &Arc<dyn RateLimitEnforcer>) -> Self {
+        Self {
+            enforcer: Some(enforcer.clone()),
+            charges: Vec::new(),
+        }
+    }
+
+    /// `enforcer` has just charged one start to `scope` under `policy`.
+    pub(crate) fn add(&mut self, scope: RateLimitScope, policy: RateLimitPolicy) {
+        self.charges.push((scope, policy, Utc::now()));
+    }
+
     /// The run exists: it costs what was charged.
-    fn keep(&mut self) {
+    pub(crate) fn keep(&mut self) {
         self.charges.clear();
     }
 
     /// Give back every charge no run stands for.
-    async fn settle(mut self) {
+    pub(crate) async fn settle(mut self) {
         let charges = std::mem::take(&mut self.charges);
         if charges.is_empty() {
             return;
@@ -839,7 +852,7 @@ impl StartCharge {
                 tracing::error!(
                     scope = ?scope,
                     error = %e,
-                    "A workflow start that started nothing was charged, and the charge could not be given back"
+                    "A start that started nothing was charged, and the charge could not be given back"
                 );
             }
         }
@@ -863,8 +876,10 @@ impl Drop for StartCharge {
 
 impl StandardStartWorkflowExecutionUseCase {
     /// Charge one run to `tenant_id`, then to the person starting it, or
-    /// refuse it with the limit that is used up (ADR-072 §9). A refusal by
-    /// the second gives the first back.
+    /// refuse it with the limit that is used up (ADR-072 §9), or as unchecked
+    /// when a policy does not resolve or the counter store fails
+    /// (aegis-architecture ITEM-297). A refusal by the second gives the
+    /// first back.
     async fn charge_start(
         &self,
         tenant_id: &TenantId,
@@ -930,9 +945,14 @@ impl StandardStartWorkflowExecutionUseCase {
                     tracing::warn!(
                         scope = ?scope,
                         error = %e,
-                        "Rate limit policy resolution failed (allowing workflow execution)"
+                        "Rate limit policy resolution failed: the workflow execution is refused (aegis-architecture ITEM-297)"
                     );
-                    continue;
+                    charge.settle().await;
+                    return Err(crate::domain::rate_limit::RateLimitUnchecked::new(
+                        resource_type.clone(),
+                        scope,
+                    )
+                    .into());
                 }
             };
             let checked = enforcer.check_and_increment(&scope, &policy, 1).await;
@@ -954,8 +974,14 @@ impl StandardStartWorkflowExecutionUseCase {
                     tracing::warn!(
                         scope = ?scope,
                         error = %e,
-                        "Rate limit enforcement error (allowing workflow execution)"
+                        "Rate limit enforcement error: the workflow execution is refused (aegis-architecture ITEM-297)"
                     );
+                    charge.settle().await;
+                    return Err(crate::domain::rate_limit::RateLimitUnchecked::new(
+                        resource_type.clone(),
+                        scope,
+                    )
+                    .into());
                 }
             }
         }
@@ -1043,14 +1069,17 @@ impl StandardStartWorkflowExecutionUseCase {
 
         // Step 1.5: Validate request input against workflow's declared input_schema (ADR-092 D7)
         if let Some(schema) = &workflow.metadata.input_schema {
-            let compiled = jsonschema::validator_for(schema).map_err(|e| {
-                anyhow::anyhow!(
-                    "{}",
-                    crate::domain::execution::ExecutionError::InvalidExecutionInput(format!(
-                        "Workflow input_schema is invalid: {e}"
-                    ))
-                )
-            })?;
+            // aegis-architecture ITEM-229: local references only, nothing
+            // outside the schema fetched or read.
+            let compiled =
+                crate::domain::tenant_schema::compile_tenant_schema(schema).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{}",
+                        crate::domain::execution::ExecutionError::InvalidExecutionInput(format!(
+                            "Workflow input_schema is invalid: {e}"
+                        ))
+                    )
+                })?;
             let errors: Vec<String> = compiled
                 .iter_errors(&input_without_contexts)
                 .map(|e| e.to_string())
@@ -2121,6 +2150,71 @@ mod tests {
         assert!(engine.calls().is_empty(), "a refused run started");
     }
 
+    /// aegis-architecture ITEM-297 (DEC-72 CLAUSE-672, CLAUSE-675): a run
+    /// whose limit cannot be checked, because the policy does not resolve or
+    /// the counter store fails, is refused, retryably, and nothing starts:
+    /// the limit fails closed, never open.
+    #[tokio::test]
+    async fn a_workflow_run_whose_rate_limit_cannot_be_checked_is_refused() {
+        use crate::domain::rate_limit::test_support::{
+            unchecked_in, Broken, Exhausted, TenAMinute, Unresolvable,
+        };
+        use crate::domain::rate_limit::{
+            RateLimitEnforcer, RateLimitPolicyResolver, RateLimitResourceType,
+        };
+        let cases: Vec<(Arc<dyn RateLimitEnforcer>, Arc<dyn RateLimitPolicyResolver>)> = vec![
+            (Arc::new(Exhausted), Arc::new(Unresolvable)),
+            (Arc::new(Broken), Arc::new(TenAMinute)),
+        ];
+        for (enforcer, resolver) in cases {
+            let workflow = build_test_workflow("unchecked");
+            let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+            workflow_repo
+                .save_for_tenant(&TenantId::consumer(), &workflow)
+                .await
+                .unwrap();
+            let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-503"));
+            let service = StandardStartWorkflowExecutionUseCase::new(
+                workflow_repo,
+                Arc::new(InMemoryWorkflowExecutionRepository::new()),
+                Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+                Arc::new(EventBus::new(32)),
+            )
+            .with_rate_limiting(enforcer, resolver);
+
+            let refused = service
+                .start_execution_for_tenant(
+                    &TenantId::consumer(),
+                    StartWorkflowExecutionRequest {
+                        workload_initiator: None,
+                        seal_attestation: None,
+                        workflow_id: workflow.metadata.name.clone(),
+                        input: json!({}),
+                        blackboard: None,
+                        version: None,
+                        tenant_id: Some(TenantId::consumer()),
+                        security_context_name: None,
+                        intent: None,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("a run whose limit cannot be checked is refused");
+
+            let unchecked = unchecked_in(&refused)
+                .unwrap_or_else(|| panic!("the refusal is not the unchecked one: {refused}"));
+            assert_eq!(
+                unchecked.resource_type,
+                RateLimitResourceType::WorkflowExecution
+            );
+            assert!(unchecked.retry_after_seconds > 0);
+            assert!(
+                engine.calls().is_empty(),
+                "a run whose limit was not checked started"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn start_execution_wraps_scalar_input_seeds_blackboard_and_publishes_event() {
         let workflow = build_test_workflow("build-and-test");
@@ -2753,6 +2847,121 @@ mod tests {
 
         assert_eq!(result.status, "running");
         assert_eq!(engine.calls().len(), 1);
+    }
+
+    // =========================================================================
+    // aegis-architecture ITEM-229: an input_schema `$ref` outside the schema
+    // is refused, never fetched and never read
+    // =========================================================================
+
+    /// A listener on 127.0.0.1 that counts the connections made to it and
+    /// closes each at once, so a fetch of a `$ref` naming it is counted and
+    /// fails instead of hanging.
+    fn counting_listener() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/s.json", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (url, hits)
+    }
+
+    async fn start_with_schema(name: &str, schema: serde_json::Value) -> String {
+        let workflow = build_workflow_with_schema(name, schema);
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let engine = Arc::new(RecordingWorkflowEngine::new("should-not-be-called"));
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            Arc::new(InMemoryWorkflowExecutionRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            Arc::new(EventBus::new(8)),
+        );
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+        let err = service
+            .start_execution(StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
+                workflow_id: workflow.metadata.name.clone(),
+                input: json!({ "x": "anything" }),
+                blackboard: None,
+                version: None,
+                tenant_id: Some(TenantId::consumer()),
+                security_context_name: None,
+                intent: None,
+            })
+            .await
+            .expect_err("a schema with a $ref outside it must not start");
+        assert!(
+            engine.calls().is_empty(),
+            "Temporal must not be called when the schema is refused"
+        );
+        err.to_string()
+    }
+
+    /// An `http` `$ref` is refused with a sentence naming it, and the
+    /// orchestrator makes no request to it (SSRF).
+    #[tokio::test]
+    async fn an_input_schema_http_ref_is_refused_and_never_fetched() {
+        let (url, hits) = counting_listener();
+        let message = start_with_schema("schema-http-ref", json!({ "$ref": url.clone() })).await;
+        assert!(
+            message.contains("outside the schema") && message.contains(&url),
+            "got: {message}"
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the $ref target must never be fetched"
+        );
+    }
+
+    /// A `file` `$ref`, nested under `properties`, is refused, and nothing of
+    /// the file reaches the error (local file read).
+    #[tokio::test]
+    async fn an_input_schema_file_ref_is_refused_and_never_read() {
+        let path = std::env::temp_dir().join(format!("item-229-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            r#"{"leak": "item-229-file-content-must-not-be-read"}"#,
+        )
+        .unwrap();
+        let reference = format!("file://{}#/leak", path.display());
+        let message = start_with_schema(
+            "schema-file-ref",
+            json!({ "type": "object", "properties": { "x": { "$ref": reference } } }),
+        )
+        .await;
+        std::fs::remove_file(&path).ok();
+        assert!(message.contains("outside the schema"), "got: {message}");
+        assert!(
+            !message.contains("item-229-file-content-must-not-be-read"),
+            "the file's content must not reach the error: {message}"
+        );
+    }
+
+    /// A local reference (`#/$defs/...`) still compiles and validates.
+    #[tokio::test]
+    async fn an_input_schema_local_ref_still_validates() {
+        let schema = json!({
+            "type": "object",
+            "required": ["branch"],
+            "properties": { "branch": { "$ref": "#/$defs/name" } },
+            "$defs": { "name": { "type": "string" } }
+        });
+        let message = start_with_schema("schema-local-ref", schema).await;
+        assert!(
+            message.contains("Input validation failed"),
+            "a local $ref is resolved and the input checked against it: {message}"
+        );
     }
 
     // ── ADR-097 footgun #4 regression test ────────────────────────────────

@@ -63,6 +63,7 @@ fn written(step: ExecutionId, volume_id: VolumeId) -> StorageEvent {
         written_at: chrono::Utc::now(),
         caller_node_id: None,
         host_node_id: None,
+        transport: None,
     }
 }
 

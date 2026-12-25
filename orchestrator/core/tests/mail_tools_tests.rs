@@ -433,6 +433,7 @@ fn security_context() -> SecurityContext {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             },
         ],
         deny_list: vec![],

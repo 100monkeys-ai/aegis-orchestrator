@@ -36,6 +36,7 @@
 //! | the same: a refused grant refuses the run with Carbon Forge's sentence | `a_refused_grant_refuses_the_workload_started_run_with_carbon_forges_sentence` |
 //! | the same: a run naming no dispatched pipeline run is refused before any grant | `a_workload_started_run_naming_no_dispatched_pipeline_run_is_refused_before_any_grant` |
 //! | the same, X4: the granted token revokes itself at the run's end | `a_workload_started_runs_token_revokes_itself_at_the_end` |
+//! | ADR-167 D12, Update of 2026-12-22 (CLAUSE-1199): an attestation sent to `tokens.mint_execution` with a person's binding names no `pipeline_run` | `a_person_binding_mint_attestation_names_no_pipeline_run` |
 
 mod carbon_forge_support;
 
@@ -1602,6 +1603,37 @@ async fn a_run_of_another_pipeline_is_attested_with_its_own_workflow_name() {
         ),
         (Some(dispatched.as_str()), Some(sha256.as_str())),
         "the run of another pipeline is not attested with its own workflow: {claims}"
+    );
+}
+
+/// ADR-167 D12, Update of 2026-12-22 (CLAUSE-1199; aegis-architecture
+/// ITEM-275): only a workload-started run's mint attestation, the assertion
+/// of its grant at Carbon Forge's token endpoint, names `pipeline_run`. An
+/// attestation sent to `tokens.mint_execution` with a person's binding names
+/// none: not for a run Carbon Forge dispatched as a pipeline run, whose input
+/// carries `carbon_pipeline.run_id`, and not for a plain run on a lane.
+#[tokio::test]
+async fn a_person_binding_mint_attestation_names_no_pipeline_run() {
+    let pipeline = start_lane_pipeline(pipeline_workflow("ci", &"a".repeat(64)), "ci").await;
+    run_of(&pipeline);
+    let claims = attested(&the_mint(&pipeline));
+    assert!(
+        claims.get("pipeline_run").is_none(),
+        "a pipeline run minted for with a person's binding is attested naming a pipeline_run: {claims}"
+    );
+
+    let plain = start_naming(
+        workflow(),
+        json!({ "workspace": WORKSPACE, "path": TREE_PATH, "lane": LANE }),
+        README_BEFORE,
+        |_| {},
+    )
+    .await;
+    run_of(&plain);
+    let claims = attested(&the_mint(&plain));
+    assert!(
+        claims.get("pipeline_run").is_none(),
+        "a run on a lane minted for with a person's binding is attested naming a pipeline_run: {claims}"
     );
 }
 

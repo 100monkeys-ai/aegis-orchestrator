@@ -55,8 +55,8 @@ use crate::daemon::handlers::cortex::{
 };
 use crate::daemon::handlers::credentials::{
     credentials_api_keys_router, credentials_by_id_router, credentials_calendars_router,
-    credentials_mailboxes_router, credentials_oauth_providers_router, device_poll_handler,
-    get_secret_handler, list_credentials_handler, oauth_callback_handler, oauth_initiate_handler,
+    credentials_mailboxes_router, credentials_oauth_providers_router, get_secret_handler,
+    list_credentials_handler, oauth_callback_handler, oauth_initiate_handler,
     secrets_by_path_router, secrets_list_router, CredentialsApiKeysState, CredentialsByIdState,
     CredentialsCalendarsState, CredentialsMailboxesState, CredentialsOAuthProvidersState,
     SecretsByPathState, SecretsListState,
@@ -317,10 +317,6 @@ pub(crate) fn create_router(
         .route(
             "/v1/credentials/oauth/callback",
             get(oauth_callback_handler),
-        )
-        .route(
-            "/v1/credentials/oauth/device/poll",
-            post(device_poll_handler),
         )
         // BC-11 Secrets admin (ADR-034)
         .route("/v1/secrets/{path}", get(get_secret_handler))
@@ -862,6 +858,34 @@ mod tests {
         ] {
             assert!(src.contains(path), "{path} is not routed");
         }
+    }
+
+    /// aegis-architecture ITEM-153: no route exchanges a device code. The
+    /// device poll never started a device authorization: it took the device
+    /// code as an authorization-code flow's state and sent the provider the
+    /// literal code `device_flow`, so it could complete nothing and only
+    /// consume a pending flow's state. The browser flow (initiate, callback)
+    /// is what connects an account.
+    #[test]
+    fn no_route_polls_a_device_flow() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            !src.contains("/v1/credentials/oauth/device/poll"),
+            "the device poll is still routed"
+        );
+        for path in [
+            "\"/v1/credentials/oauth/initiate\"",
+            "\"/v1/credentials/oauth/callback\"",
+        ] {
+            assert!(src.contains(path), "{path} is not routed");
+        }
+        let credentials = include_str!("handlers/credentials.rs");
+        let credentials = &credentials[..credentials.find("#[cfg(test)]").unwrap()];
+        assert!(
+            !credentials.contains("\"device_flow\""),
+            "a literal authorization code is still sent to a provider"
+        );
     }
 
     /// POST /v1/stimuli is the stimulus router (ADR-021): it is routed to

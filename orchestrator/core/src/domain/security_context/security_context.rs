@@ -248,6 +248,17 @@ impl SecurityContext {
         })
     }
 
+    /// The env_var_denylist entries of every capability admitting `cmd.run`,
+    /// which a dispatch scrubs on top of the default one (ADR-040
+    /// §Environment Variable Scrubbing; zaru ITEM-1482).
+    pub fn cmd_run_env_var_denylist(&self) -> Vec<String> {
+        self.capabilities
+            .iter()
+            .filter(|capability| capability.matches_tool_name("cmd.run"))
+            .flat_map(|capability| capability.env_var_denylist.iter().flatten().cloned())
+            .collect()
+    }
+
     /// Evaluate whether a tool call is permitted by this `SecurityContext`.
     ///
     /// Applies the three-step policy algorithm:
@@ -591,6 +602,40 @@ mod tests {
         }
     }
 
+    /// zaru ITEM-1482, ADR-040 §Environment Variable Scrubbing: the context's
+    /// `cmd.run` env_var_denylist is the entries of every capability that
+    /// admits `cmd.run`; another tool's capability adds none.
+    #[test]
+    fn cmd_run_env_var_denylist_gathers_the_cmd_run_capabilities_entries() {
+        let cap = |pattern: &str, denylist: Option<Vec<&str>>| Capability {
+            tool_pattern: pattern.to_string(),
+            path_allowlist: None,
+            command_allowlist: None,
+            subcommand_allowlist: None,
+            domain_allowlist: None,
+            max_response_size: None,
+            rate_limit: None,
+            max_concurrent: None,
+            env_var_denylist: denylist.map(|names| names.into_iter().map(str::to_string).collect()),
+        };
+        let ctx = SecurityContext {
+            name: "test-ctx".to_string(),
+            description: String::new(),
+            capabilities: vec![
+                cap("cmd.run", Some(vec!["DEPLOY_KEY"])),
+                cap("cmd.*", Some(vec!["VENDOR_*"])),
+                cap("fs.read", Some(vec!["FS_ONLY"])),
+                cap("*", None),
+            ],
+            deny_list: vec![],
+            metadata: test_metadata(),
+        };
+        assert_eq!(
+            ctx.cmd_run_env_var_denylist(),
+            vec!["DEPLOY_KEY".to_string(), "VENDOR_*".to_string()]
+        );
+    }
+
     #[test]
     fn test_security_context_evaluate_allowlist() {
         let ctx = SecurityContext {
@@ -605,6 +650,7 @@ mod tests {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             }],
             deny_list: vec![],
             metadata: test_metadata(),
@@ -640,6 +686,7 @@ mod tests {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             }],
             // Although fs.* is allowed, fs.delete is explicitly denied
             deny_list: vec!["fs.delete".to_string()],
@@ -759,6 +806,7 @@ mod tests {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             }],
             deny_list: vec!["fs.delete".to_string()],
             metadata: test_metadata(),
@@ -782,6 +830,7 @@ mod tests {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         };
         let ctx = SecurityContext {
             name: "zaru-test".to_string(),
@@ -961,6 +1010,7 @@ mod tests {
                     max_response_size: None,
                     rate_limit: None,
                     max_concurrent: None,
+                    env_var_denylist: None,
                 })
                 .collect(),
             deny_list: vec![],

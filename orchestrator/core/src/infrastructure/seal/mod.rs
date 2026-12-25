@@ -46,6 +46,7 @@ pub mod policy_engine;
 pub mod service;
 pub mod session_repository;
 pub mod signature;
+pub mod worker_calls;
 
 pub use attestation::{AttestationRequest, AttestationResponse, AttestationService};
 pub use envelope::{AudienceClaim, ContextClaims, SealEnvelope};

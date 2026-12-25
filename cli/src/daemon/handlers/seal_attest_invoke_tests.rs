@@ -69,8 +69,8 @@ use super::{attest_binding, attestation_request, AttestCaller, HttpAttestationRe
 use crate::daemon::api_key_identity::resolve_api_key;
 use crate::daemon::api_key_identity::test_keys::{key_row, KeyTable};
 
-const SUB: &str = "5e6f0000-key-owner";
-const SOMEONE_ELSE: &str = "7a8b0000-someone-else";
+pub(super) const SUB: &str = "5e6f0000-key-owner";
+pub(super) const SOMEONE_ELSE: &str = "7a8b0000-someone-else";
 const KEY: &str = "aegis_attest-identity-key";
 
 fn no_lookup() -> impl FnOnce(
@@ -203,6 +203,7 @@ fn zaru_pro_allowing(patterns: &[&str]) -> SecurityContext {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             })
             .collect(),
         deny_list: vec![],
@@ -218,7 +219,7 @@ fn zaru_pro_allowing(patterns: &[&str]) -> SecurityContext {
 /// tenant; every one ends `failed` at once, so a `goal-judge` run is a judge
 /// fault (ADR-131 U11) and an evaluation decides without waiting.
 #[derive(Default)]
-struct Executions {
+pub(super) struct Executions {
     started: StdMutex<HashMap<ExecutionId, Execution>>,
 }
 
@@ -331,7 +332,7 @@ impl ExecutionService for Executions {
 }
 
 /// Every agent name, `goal-judge` among them, resolves to one agent.
-struct OneAgent(AgentId);
+pub(super) struct OneAgent(pub(super) AgentId);
 
 #[async_trait]
 impl AgentLifecycleService for OneAgent {
@@ -756,8 +757,127 @@ impl Mcp {
     }
 }
 
-fn own_tenant() -> TenantId {
+pub(super) fn own_tenant() -> TenantId {
     TenantId::for_consumer_user(SUB).unwrap()
+}
+
+/// An execution of the caller's own tenant that `initiator` started.
+fn started_by(executions: &Executions, agent: AgentId, initiator: &str) -> ExecutionId {
+    let id = ExecutionId::new();
+    start_as(executions, id, agent, initiator);
+    id
+}
+
+/// The execution `id` of the caller's own tenant, started by `initiator`.
+pub(super) fn start_as(executions: &Executions, id: ExecutionId, agent: AgentId, initiator: &str) {
+    let mut execution = Execution::new_with_id(
+        id,
+        agent,
+        ExecutionInput {
+            intent: None,
+            input: json!({}),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: vec![],
+        },
+        5,
+        "zaru-pro".to_string(),
+    );
+    execution.tenant_id = own_tenant();
+    execution.initiating_user_sub = Some(initiator.to_string());
+    executions.started.lock().unwrap().insert(id, execution);
+}
+
+/// aegis-architecture ITEM-310 (DEC-35 CLAUSE-1055, CLAUSE-1056; DEC-132
+/// CLAUSE-1129, CLAUSE-1130): a session bound to an execution acts as that
+/// execution's person, so an attestation naming an execution, here with no
+/// container, binds the session only for that person. A teammate's
+/// run is refused, for a plain caller and for an escalated key alike, with
+/// the route's 403 for a workload not of the execution; the run's own
+/// person is attested.
+#[tokio::test]
+async fn an_execution_is_bound_only_for_its_person_without_its_containers_proof() {
+    let contexts = Arc::new(InMemorySecurityContextRepository::new());
+    contexts.save(zaru_pro()).await.unwrap();
+    let sessions = Arc::new(InMemorySealSessionRepository::new());
+    let issuer = Arc::new(
+        SecurityTokenIssuer::new(SEAL_SIGNING_PEM, "aegis-orchestrator", &Default::default())
+            .unwrap(),
+    );
+    let agent = AgentId::new();
+    let executions = Arc::new(Executions::default());
+    let attestation = AttestationServiceImpl::new(contexts, sessions, issuer)
+        .with_agent_manifest_tools(executions.clone(), Arc::new(OneAgent(agent)));
+    let teammates_run = started_by(&executions, agent, SOMEONE_ELSE);
+    let own_run = started_by(&executions, agent, SUB);
+    let key = SigningKey::from_bytes(&[42u8; 32]);
+    let public_key = STANDARD.encode(key.verifying_key().as_bytes());
+    let in_own_tenant = || |_: SharedExecutionId| async { Ok::<TenantId, ()>(own_tenant()) };
+    let naming = |run: ExecutionId| {
+        mcp_body(
+            &public_key,
+            json!({ "agent_id": agent.0.to_string(), "execution_id": run.to_string() }),
+        )
+    };
+    let escalated = AttestCaller {
+        identity: UserIdentity {
+            sub: SUB.to_string(),
+            realm_slug: "aegis-system".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::Operator {
+                aegis_role: aegis_orchestrator_core::domain::iam::AegisRole::Operator,
+            },
+        },
+        escalation: Some((
+            aegis_orchestrator_core::domain::operator_escalation::OperatorEscalation {
+                id: uuid::Uuid::new_v4(),
+                api_key_id: uuid::Uuid::new_v4(),
+                consumer_sub: SUB.to_string(),
+                system_sub: "system-sub".to_string(),
+                aegis_role: aegis_orchestrator_core::domain::iam::AegisRole::Operator,
+                code_id: uuid::Uuid::new_v4(),
+                started_at: chrono::Utc::now(),
+                expires_at: chrono::Utc::now() + chrono::Duration::seconds(1800),
+                ended_at: None,
+                end_reason: None,
+            },
+            own_tenant().as_str().to_string(),
+        )),
+        key_workspace: None,
+    };
+
+    for (who, caller) in [
+        ("a plain caller", jwt_caller(SUB)),
+        ("an escalated key", escalated),
+    ] {
+        let request = naming(teammates_run);
+        let binding = attest_binding(in_own_tenant(), Some(&caller), None, &request)
+            .await
+            .expect("the tenant matches; the binding is made");
+        let refused = attestation
+            .attest_with_escalation(attestation_request(&request, &binding), binding.escalation)
+            .await
+            .expect_err(who);
+        assert!(
+            refused
+                .downcast_ref::<aegis_orchestrator_core::application::ports::ContainerNotOfExecution>()
+                .is_some(),
+            "{who}: refused for another reason: {refused}"
+        );
+    }
+
+    let request = naming(own_run);
+    let binding = attest_binding(in_own_tenant(), Some(&jwt_caller(SUB)), None, &request)
+        .await
+        .expect("binding");
+    attestation
+        .attest_with_escalation(attestation_request(&request, &binding), binding.escalation)
+        .await
+        .expect("the run's own person is attested");
 }
 
 /// A storage backend path, as `fsal.rs` 372-380 routes a host volume's file.

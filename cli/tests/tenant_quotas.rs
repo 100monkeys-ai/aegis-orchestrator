@@ -212,6 +212,70 @@ async fn a_free_persons_tenant_may_not_add_a_sixth_agent_but_may_update_and_over
     db.drop().await;
 }
 
+/// ADR-056 clause 1: a read by another tenant's id answers nothing. Each read
+/// is made by the owner too, so an empty answer is the tenant's and not a
+/// missing row's.
+#[tokio::test]
+async fn a_tenant_reads_no_agent_or_execution_of_another_by_its_id() {
+    let Some(db) = Db::new().await else { return };
+    let daemon = daemon(&db.pool);
+    let owner = TenantId::for_consumer_user("3f9b2c1d-5e6a-4b7c-8d9e-0f1a2b3c4d5e").unwrap();
+    let other = TenantId::for_consumer_user("c4d5e6f7-0819-4a2b-9c3d-4e5f60718293").unwrap();
+    insert_tenant(&db.pool, &owner).await;
+    insert_tenant(&db.pool, &other).await;
+    let agent = deploy(&daemon, &owner, "worker", "1.0.0", false)
+        .await
+        .unwrap();
+    start_running(&daemon, &owner, agent).await;
+    let execution = daemon
+        .executions
+        .find_recent_for_tenant(&owner, 10, 0)
+        .await
+        .unwrap()[0]
+        .id;
+
+    let mut agents = Vec::new();
+    let mut executions = Vec::new();
+    for tenant in [&owner, &other] {
+        agents.push((
+            daemon
+                .agents
+                .find_by_id_for_tenant(tenant, agent)
+                .await
+                .unwrap()
+                .is_some(),
+            daemon
+                .agents
+                .list_all_for_tenant(tenant)
+                .await
+                .unwrap()
+                .len(),
+        ));
+        executions.push((
+            daemon
+                .executions
+                .find_by_id_for_tenant(tenant, execution)
+                .await
+                .unwrap()
+                .is_some(),
+            daemon
+                .executions
+                .find_by_agent_for_tenant(tenant, agent, 10, 0)
+                .await
+                .unwrap()
+                .len(),
+        ));
+    }
+    db.drop().await;
+
+    assert_eq!(agents, [(true, 1), (false, 0)], "agents: owner, other");
+    assert_eq!(
+        executions,
+        [(true, 1), (false, 0)],
+        "executions: owner, other"
+    );
+}
+
 #[tokio::test]
 async fn a_free_persons_tenant_may_not_run_a_third_execution_at_once() {
     let Some(db) = Db::new().await else { return };

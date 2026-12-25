@@ -192,6 +192,53 @@ impl std::fmt::Display for RateLimitExceeded {
 
 impl std::error::Error for RateLimitExceeded {}
 
+/// A start or a call refused because its rate limit could not be checked:
+/// the policy did not resolve, or the counter store failed
+/// (aegis-architecture ITEM-297). A limit DEC-72 CLAUSE-675 places at a start
+/// or a call fails closed there, never open, since CLAUSE-672 lets nothing
+/// through an exhausted window and an unchecked one may be exhausted. The
+/// refusal is retryable: REST answers it 503 with `Retry-After`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitUnchecked {
+    pub resource_type: RateLimitResourceType,
+    pub scope: RateLimitScope,
+    /// Seconds after which the start or the call may be tried again.
+    pub retry_after_seconds: u64,
+}
+
+/// How long a refusal of an unchecked limit asks the caller to wait.
+pub const RATE_LIMIT_UNCHECKED_RETRY_SECONDS: u64 = 5;
+
+impl RateLimitUnchecked {
+    pub fn new(resource_type: RateLimitResourceType, scope: RateLimitScope) -> Self {
+        Self {
+            resource_type,
+            scope,
+            retry_after_seconds: RATE_LIMIT_UNCHECKED_RETRY_SECONDS,
+        }
+    }
+
+    /// The resource's name in an answer, as [`RateLimitExceeded::resource_name`].
+    pub fn resource_name(&self) -> &'static str {
+        match &self.resource_type {
+            RateLimitResourceType::SealToolCall { .. } => "seal_tool_call",
+            RateLimitResourceType::AgentExecution => "agent_execution",
+            RateLimitResourceType::WorkflowExecution => "workflow_execution",
+            RateLimitResourceType::LlmCall => "llm_call",
+            RateLimitResourceType::LlmToken => "llm_token",
+        }
+    }
+}
+
+impl std::fmt::Display for RateLimitUnchecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Read by a person (Jeshua, Q-23): whose limit it was is in the log.
+        f.write_str("This could not be started just now. Try again in a moment.")
+    }
+}
+
+impl std::error::Error for RateLimitUnchecked {}
+
 /// Source of a resolved rate limit policy (for audit/debug).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RateLimitPolicySource {
@@ -587,6 +634,146 @@ pub(crate) mod test_support {
         e.chain()
             .find_map(|cause| cause.downcast_ref::<RateLimitExceeded>())
     }
+
+    /// A resolver that cannot resolve any policy (aegis-architecture
+    /// ITEM-297).
+    pub(crate) struct Unresolvable;
+
+    #[async_trait]
+    impl RateLimitPolicyResolver for Unresolvable {
+        async fn resolve_policy(
+            &self,
+            _identity: &UserIdentity,
+            _tenant_id: &TenantId,
+            _resource_type: &RateLimitResourceType,
+        ) -> Result<RateLimitPolicy, RateLimitError> {
+            Err(RateLimitError::PolicyResolutionFailed(
+                "the overrides could not be read".to_string(),
+            ))
+        }
+    }
+
+    /// An enforcer whose counter store fails every check (aegis-architecture
+    /// ITEM-297).
+    pub(crate) struct Broken;
+
+    #[async_trait]
+    impl RateLimitEnforcer for Broken {
+        async fn check_and_increment(
+            &self,
+            _scope: &RateLimitScope,
+            _policy: &RateLimitPolicy,
+            _cost: u64,
+        ) -> Result<RateLimitDecision, RateLimitError> {
+            Err(RateLimitError::StorageError(
+                "the pool timed out".to_string(),
+            ))
+        }
+
+        async fn give_back(
+            &self,
+            _scope: &RateLimitScope,
+            _policy: &RateLimitPolicy,
+            _cost: u64,
+            _charged_at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), RateLimitError> {
+            Err(RateLimitError::StorageError(
+                "the pool timed out".to_string(),
+            ))
+        }
+
+        async fn remaining(
+            &self,
+            _scope: &RateLimitScope,
+            _policy: &RateLimitPolicy,
+        ) -> Result<HashMap<RateLimitBucket, u64>, RateLimitError> {
+            Err(RateLimitError::StorageError(
+                "the pool timed out".to_string(),
+            ))
+        }
+
+        async fn record_report(
+            &self,
+            _scope: &RateLimitScope,
+            _charges: &[(&RateLimitPolicy, u64)],
+            _idempotency_key: &str,
+        ) -> Result<bool, RateLimitError> {
+            Err(RateLimitError::StorageError(
+                "the pool timed out".to_string(),
+            ))
+        }
+    }
+
+    /// An enforcer that charges the tenant and then refuses the person: the
+    /// person's limit is used up, or cannot be checked. It keeps what was
+    /// charged and what was given back.
+    #[derive(Default)]
+    pub(crate) struct TenantThenNotThePerson {
+        pub(crate) used_up: bool,
+        pub(crate) charged: std::sync::Mutex<Vec<RateLimitScope>>,
+        pub(crate) given_back: std::sync::Mutex<Vec<RateLimitScope>>,
+    }
+
+    #[async_trait]
+    impl RateLimitEnforcer for TenantThenNotThePerson {
+        async fn check_and_increment(
+            &self,
+            scope: &RateLimitScope,
+            policy: &RateLimitPolicy,
+            cost: u64,
+        ) -> Result<RateLimitDecision, RateLimitError> {
+            if matches!(scope, RateLimitScope::User { .. }) {
+                return if self.used_up {
+                    Exhausted.check_and_increment(scope, policy, cost).await
+                } else {
+                    Broken.check_and_increment(scope, policy, cost).await
+                };
+            }
+            self.charged.lock().unwrap().push(scope.clone());
+            Ok(RateLimitDecision {
+                allowed: true,
+                resource_type: policy.resource_type.clone(),
+                scope: scope.clone(),
+                exhausted_bucket: None,
+                retry_after_seconds: None,
+                remaining: HashMap::new(),
+            })
+        }
+
+        async fn give_back(
+            &self,
+            scope: &RateLimitScope,
+            _policy: &RateLimitPolicy,
+            _cost: u64,
+            _charged_at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), RateLimitError> {
+            self.given_back.lock().unwrap().push(scope.clone());
+            Ok(())
+        }
+
+        async fn remaining(
+            &self,
+            _scope: &RateLimitScope,
+            _policy: &RateLimitPolicy,
+        ) -> Result<HashMap<RateLimitBucket, u64>, RateLimitError> {
+            Ok(HashMap::new())
+        }
+
+        async fn record_report(
+            &self,
+            _scope: &RateLimitScope,
+            _charges: &[(&RateLimitPolicy, u64)],
+            _idempotency_key: &str,
+        ) -> Result<bool, RateLimitError> {
+            Ok(false)
+        }
+    }
+
+    /// The unchecked refusal in `e`'s chain, if the start answered one.
+    pub(crate) fn unchecked_in(e: &anyhow::Error) -> Option<&RateLimitUnchecked> {
+        e.chain()
+            .find_map(|cause| cause.downcast_ref::<RateLimitUnchecked>())
+    }
 }
 
 #[cfg(test)]
@@ -600,6 +787,23 @@ mod tests {
         assert_eq!(RateLimitBucket::Daily.window_seconds(), 86_400);
         assert_eq!(RateLimitBucket::Weekly.window_seconds(), 604_800);
         assert_eq!(RateLimitBucket::Monthly.window_seconds(), 2_592_000);
+    }
+
+    /// The sentence a person reads (Jeshua, Q-23): it names no resource, no
+    /// tenant and no person. Those are in the log and the refusal's fields.
+    #[test]
+    fn an_unchecked_start_says_to_try_again_and_names_nobody() {
+        let refused = RateLimitUnchecked::new(
+            RateLimitResourceType::AgentExecution,
+            RateLimitScope::Tenant {
+                tenant_id: TenantId::system(),
+            },
+        );
+        assert_eq!(
+            refused.to_string(),
+            "This could not be started just now. Try again in a moment."
+        );
+        assert_eq!(refused.resource_name(), "agent_execution");
     }
 
     #[test]

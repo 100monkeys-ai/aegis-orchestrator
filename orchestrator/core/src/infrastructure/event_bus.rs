@@ -684,7 +684,8 @@ impl DomainEvent {
                 | DriftEvent::StripeCustomerMissing { detected_at, .. }
                 | DriftEvent::StripeSubscriptionMissing { detected_at, .. }
                 | DriftEvent::OrphanSubscription { detected_at, .. }
-                | DriftEvent::DuplicateStripeCustomer { detected_at, .. } => *detected_at,
+                | DriftEvent::DuplicateStripeCustomer { detected_at, .. }
+                | DriftEvent::TeamMembershipsSyncFailed { detected_at, .. } => *detected_at,
             },
             DomainEvent::Goal(event) => match event {
                 GoalEvent::GoalEvaluated { evaluated_at, .. } => *evaluated_at,
@@ -952,6 +953,9 @@ impl DomainEvent {
                 DriftEvent::StripeSubscriptionMissing { .. } => "drift_stripe_subscription_missing",
                 DriftEvent::OrphanSubscription { .. } => "drift_orphan_subscription",
                 DriftEvent::DuplicateStripeCustomer { .. } => "drift_duplicate_stripe_customer",
+                DriftEvent::TeamMembershipsSyncFailed { .. } => {
+                    "drift_team_memberships_sync_failed"
+                }
             },
             DomainEvent::Goal(event) => match event {
                 GoalEvent::GoalEvaluated { .. } => "goal_evaluated",
@@ -2129,6 +2133,7 @@ mod tests {
             opened_at: Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         });
 
         let received = receiver.recv().await.unwrap();

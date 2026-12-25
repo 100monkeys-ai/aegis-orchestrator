@@ -26,7 +26,6 @@
 //! | `POST /v1/credentials/oauth/initiate` | ConsumerUser \| TenantUser | `CredentialCreate` |
 //! | `GET /v1/credentials/oauth/callback` | ConsumerUser \| TenantUser, the flow's owner in its tenant (ITEM-72) | `CredentialCreate` |
 //! | `GET /v1/credentials/oauth/providers` | ConsumerUser \| TenantUser | `CredentialList` |
-//! | `POST /v1/credentials/oauth/device/poll` | ConsumerUser \| TenantUser | `CredentialCreate` |
 //! | `/v1/secrets/*` | Operator \| Admin | — |
 //!
 //! A person's token must carry the scope named; without it the route answers
@@ -189,7 +188,8 @@ fn credential_actor(
 /// gateway could not be reached; 422 `not_a_remote_server_binding` for an
 /// introspection of a binding that is not to a remote server; 403
 /// `tier_limit` for a credential or connection the person's tier does not
-/// allow (ADR-078 SD5).
+/// allow (ADR-078 SD5); 403 `scope_not_held` for one shared with a team the
+/// person does not manage (ADR-158 R14).
 fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
     if let Some(refusal) =
         e.downcast_ref::<aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal>()
@@ -222,6 +222,10 @@ fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
         CredentialError::TierLimit(_) => (
             StatusCode::FORBIDDEN,
             json!({"error": "tier_limit", "message": message}),
+        ),
+        CredentialError::ScopeNotHeld => (
+            StatusCode::FORBIDDEN,
+            json!({"error": "scope_not_held", "message": message}),
         ),
         _ => return None,
     };
@@ -548,12 +552,6 @@ pub(crate) struct OAuthInitiateRequest {
 pub(crate) struct OAuthCallbackQuery {
     pub(crate) state: String,
     pub(crate) code: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct DevicePollRequest {
-    pub(crate) device_code: String,
-    pub(crate) provider: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1410,17 +1408,15 @@ pub(crate) async fn create_mailbox_handler(
                 Json(json!({"error": format!("Invalid mailbox settings: {detail}")})),
             )
                 .into_response(),
-            // ADR-078 SD5: the person's tier holds no more credentials.
-            Some(refusal @ CredentialError::TierLimit(_)) => (
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": "tier_limit", "message": refusal.to_string()})),
-            )
-                .into_response(),
-            _ => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response(),
+            // ADR-078 SD5 and ADR-158 R14: past the tier, or a team the person
+            // does not manage.
+            _ => reach_refusal(&e).unwrap_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }),
         },
     }
 }
@@ -1541,17 +1537,15 @@ pub(crate) async fn create_calendar_handler(
                 Json(json!({"error": format!("Invalid calendar settings: {detail}")})),
             )
                 .into_response(),
-            // ADR-078 SD5: the person's tier holds no more credentials.
-            Some(refusal @ CredentialError::TierLimit(_)) => (
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": "tier_limit", "message": refusal.to_string()})),
-            )
-                .into_response(),
-            _ => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response(),
+            // ADR-078 SD5 and ADR-158 R14: past the tier, or a team the person
+            // does not manage.
+            _ => reach_refusal(&e).unwrap_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }),
         },
     }
 }
@@ -2181,11 +2175,13 @@ pub(crate) async fn add_grant_handler(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => reach_refusal(&e).unwrap_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }),
     }
 }
 
@@ -2436,112 +2432,6 @@ fn oauth_callback_answer(result: anyhow::Result<CredentialBindingId>) -> Respons
                 }
             }
         },
-    }
-}
-
-/// `POST /v1/credentials/oauth/device/poll` — poll for device-flow token completion.
-///
-/// Returns `202 Accepted` while the device flow is still pending, `200 OK`
-/// with `binding_id` when it completes. The `device_code` is used as the
-/// state token for the pending-state lookup.
-pub(crate) async fn device_poll_handler(
-    State(state): State<Arc<AppState>>,
-    request: axum::extract::Request,
-) -> Response {
-    let (user_id, tenant_id) =
-        match require_credential_scope(request.extensions(), ApiScope::CredentialCreate) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-
-    let body = match axum::body::to_bytes(request.into_body(), 1024 * 64).await {
-        Ok(b) => b,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "Invalid request body"})),
-            )
-                .into_response();
-        }
-    };
-
-    let payload: DevicePollRequest = match serde_json::from_slice(&body) {
-        Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("Invalid JSON: {e}")})),
-            )
-                .into_response();
-        }
-    };
-
-    let svc = match &state.credential_service {
-        Some(s) => s.clone(),
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "Credential service not configured"})),
-            )
-                .into_response();
-        }
-    };
-
-    // Use the device_code as the state token for the pending-flow lookup.
-    // Only the person who started the flow, in its tenant, completes it
-    // (ITEM-72): a device code alone no longer completes another person's
-    // binding.
-    device_poll_answer(
-        svc.complete_oauth_connection(&user_id, &tenant_id, &payload.device_code, "device_flow")
-            .await,
-        &payload.provider,
-    )
-}
-
-/// The device poll's answer for what `complete_oauth_connection` returned:
-/// 200 complete, 403 `oauth_state_not_owned` for a flow another person (or
-/// tenant) started (ITEM-72), 202 pending while the provider has not
-/// completed it, else 500.
-pub(crate) fn device_poll_answer(
-    result: anyhow::Result<CredentialBindingId>,
-    provider: &str,
-) -> Response {
-    match result {
-        Ok(binding_id) => (
-            StatusCode::OK,
-            Json(json!({
-                "status": "complete",
-                "binding_id": binding_id.to_string(),
-            })),
-        )
-            .into_response(),
-        Err(e) => {
-            if let Some(CredentialError::OAuthStateNotOwned) = e.downcast_ref::<CredentialError>() {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({
-                        "error": "oauth_state_not_owned",
-                        "message": e.to_string(),
-                    })),
-                )
-                    .into_response();
-            }
-            let msg = e.to_string();
-            if msg.contains("invalid or expired") || msg.contains("not found") {
-                // Device flow is still pending — state row not yet populated by the provider.
-                (
-                    StatusCode::ACCEPTED,
-                    Json(json!({"status": "pending", "provider": provider})),
-                )
-                    .into_response()
-            } else {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": msg})),
-                )
-                    .into_response()
-            }
-        }
     }
 }
 
@@ -2993,6 +2883,7 @@ mod tests {
         let memberships = Arc::new(InMemoryMemberships::default());
         if let CredentialScope::Team { team_id } = scope {
             for (user, role) in [
+                (OWNER, MembershipRole::Owner),
                 ("team-member-sub", MembershipRole::Member),
                 ("team-admin-sub", MembershipRole::Admin),
             ] {
@@ -4600,26 +4491,6 @@ mod oauth_callback_answer_tests {
         let response = super::oauth_callback(None, &axum::http::Extensions::new(), &query).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
-
-    /// ITEM-72: a device poll for a flow another person started is refused
-    /// 403 `oauth_state_not_owned`; a flow not yet completed by the
-    /// provider still answers 202 pending.
-    #[tokio::test]
-    async fn a_device_poll_for_another_persons_flow_answers_403() {
-        let response =
-            super::device_poll_answer(Err(CredentialError::OAuthStateNotOwned.into()), "google");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("body");
-        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-        assert_eq!(body["error"], "oauth_state_not_owned");
-        let pending = super::device_poll_answer(
-            Err(anyhow::anyhow!("OAuth state invalid or expired")),
-            "google",
-        );
-        assert_eq!(pending.status(), StatusCode::ACCEPTED);
-    }
 }
 
 #[cfg(test)]
@@ -4700,14 +4571,15 @@ mod vault_value_route_tests {
     async fn vault(audit: InMemoryVaultAuditSink) -> Vault {
         let bindings = Arc::new(InMemoryBindings::default());
         let memberships = Arc::new(InMemoryMemberships::default());
-        memberships
-            .save(&Membership::new_active(
-                TeamId(TEAM),
-                MEMBER.into(),
-                MembershipRole::Member,
-            ))
-            .await
-            .expect("seed membership");
+        for (user, role) in [
+            (OWNER, MembershipRole::Owner),
+            (MEMBER, MembershipRole::Member),
+        ] {
+            memberships
+                .save(&Membership::new_active(TeamId(TEAM), user.into(), role))
+                .await
+                .expect("seed membership");
+        }
         let event_bus = Arc::new(EventBus::new(16));
         let service = Arc::new(
             StandardCredentialManagementService::new(

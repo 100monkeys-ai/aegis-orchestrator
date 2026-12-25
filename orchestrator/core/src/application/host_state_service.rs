@@ -1780,8 +1780,15 @@ impl HostStateService {
 
 /// What a hub needs to reach `spoke`: its address, user, pinned host key,
 /// and the private key read for this run. Sent only inside the sealed
-/// command to the hub, which holds the key in memory for the session.
+/// command to the hub, which holds the key in memory for the session. A
+/// value that is not a private key is left out; the hub then answers that the
+/// spoke's SSH key is not one.
 pub fn spoke_access(spoke: &Spoke, private_key: &str) -> Value {
+    let private_key = if is_private_key(private_key) {
+        private_key
+    } else {
+        ""
+    };
     serde_json::json!({
         "id": spoke.id.to_string(),
         "name": spoke.name,
@@ -1792,6 +1799,15 @@ pub fn spoke_access(spoke: &Spoke, private_key: &str) -> Value {
         "private_key": private_key,
         "daemon": spoke.daemon.map(|d| d.to_string()),
     })
+}
+
+/// Whether `value` has the form of a private key a hub can read: PEM, or
+/// PuTTY's own.
+fn is_private_key(value: &str) -> bool {
+    value.starts_with("PuTTY-User-Key-File-")
+        || value.lines().any(|line| {
+            line.trim_start().starts_with("-----BEGIN ") && line.contains(" PRIVATE KEY-----")
+        })
 }
 
 /// The inner envelope for `principal`: no user token, and the
@@ -1963,7 +1979,10 @@ mod tests {
     use crate::infrastructure::edge::EdgeConnectionRegistry;
     use std::collections::HashMap;
 
-    const KEY_MARKER: &str = "Mk7-spoke-private-key-marker";
+    mod key_tests;
+
+    const KEY_MARKER: &str =
+        "-----BEGIN RSA PRIVATE KEY----- Mk7-spoke-key-marker -----END RSA PRIVATE KEY-----";
     const HOST_KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIazEu89wgQZ4bqs3d63QSMzYVa0MuJ2e2gKTKqu+UUO";
 

@@ -49,7 +49,8 @@ pub async fn try_invoke_builtin(
     mail: Option<MailCall<'_>>,
     calendar: Option<CalendarCall<'_>>,
     // The security context the call was admitted under: a `web.fetch`
-    // admits every redirect hop by it (zaru ITEM-1520).
+    // admits every redirect hop by it (zaru ITEM-1520), and a `cmd.run`
+    // scrubs its env_var_denylist (zaru ITEM-1482).
     web_policy: Option<&crate::domain::security_context::SecurityContext>,
 ) -> Result<BuiltinToolResult, SealSessionError> {
     if builtin_calendar::is_calendar_tool(tool_name) {
@@ -77,7 +78,10 @@ pub async fn try_invoke_builtin(
     }
 
     if tool_name == "cmd.run" {
-        return builtin_dispatch::invoke_cmd_run(args, execution_id)
+        let context_denylist = web_policy
+            .map(|context| context.cmd_run_env_var_denylist())
+            .unwrap_or_default();
+        return builtin_dispatch::invoke_cmd_run(args, execution_id, &context_denylist)
             .map(BuiltinToolResult::Handled);
     }
 

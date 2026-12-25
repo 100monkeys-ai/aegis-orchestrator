@@ -483,6 +483,12 @@ async fn ready_binding(fx: &Fixture, owner: &str, label: &str) -> (GitRepoBindin
     (binding, workdir)
 }
 
+/// Bind `binding` to the repository at `url`, where its pushes go.
+async fn bind_to(fx: &Fixture, binding: &mut GitRepoBinding, url: &str) {
+    binding.repo_url = aegis_orchestrator_core::domain::secrets::SensitiveUrl::new(url.to_string());
+    fx.binding_repo.save(binding).await.unwrap();
+}
+
 // ===========================================================================
 // Tests — commit
 // ===========================================================================
@@ -585,7 +591,7 @@ async fn push_to_local_bare_remote_succeeds() {
     let tenant = TenantId::consumer();
     let events = captured_events(&fx.event_bus);
 
-    let (binding, workdir) = ready_binding(&fx, "alice", "canvas-push").await;
+    let (mut binding, workdir) = ready_binding(&fx, "alice", "canvas-push").await;
 
     // Build a local bare remote from the working repo's first commit,
     // then wire it as `origin` on the workdir so `git push` has a
@@ -594,6 +600,7 @@ async fn push_to_local_bare_remote_succeeds() {
     let src_url = format!("file://{}", workdir.display());
     clone_as_bare(&src_url, &bare_dir);
     let bare_url = format!("file://{}", bare_dir.display());
+    bind_to(&fx, &mut binding, &bare_url).await;
 
     let repo = git2::Repository::open(&workdir).unwrap();
     // Remove pre-existing `origin` if any (none expected, but be defensive).
@@ -669,7 +676,7 @@ async fn push_with_detached_head_reports_which_error() {
     let fx = build_fixture();
     let tenant = TenantId::consumer();
 
-    let (binding, workdir) = ready_binding(&fx, "alice", "canvas-detached").await;
+    let (mut binding, workdir) = ready_binding(&fx, "alice", "canvas-detached").await;
 
     // A real local bare remote, so any failure is about HEAD rather than
     // about the remote being unreachable.
@@ -677,6 +684,7 @@ async fn push_with_detached_head_reports_which_error() {
     let src_url = format!("file://{}", workdir.display());
     clone_as_bare(&src_url, &bare_dir);
     let bare_url = format!("file://{}", bare_dir.display());
+    bind_to(&fx, &mut binding, &bare_url).await;
 
     let repo = git2::Repository::open(&workdir).unwrap();
     let _ = repo.remote_delete("origin");
@@ -739,13 +747,14 @@ async fn push_with_a_non_utf8_ref_name_reports_git_failed_not_no_head_branch() {
     let fx = build_fixture();
     let tenant = TenantId::consumer();
 
-    let (binding, workdir) = ready_binding(&fx, "alice", "canvas-bad-refname").await;
+    let (mut binding, workdir) = ready_binding(&fx, "alice", "canvas-bad-refname").await;
 
     // A real reachable remote, so a failure cannot be about the remote.
     let bare_dir = fx._tmp.path().join("badref-fixture.git");
     let src_url = format!("file://{}", workdir.display());
     clone_as_bare(&src_url, &bare_dir);
     let bare_url = format!("file://{}", bare_dir.display());
+    bind_to(&fx, &mut binding, &bare_url).await;
     let head_oid = {
         let repo = git2::Repository::open(&workdir).unwrap();
         let _ = repo.remote_delete("origin");
@@ -804,11 +813,12 @@ async fn push_with_bad_remote_fails_cleanly() {
     let fx = build_fixture();
     let tenant = TenantId::consumer();
 
-    let (binding, workdir) = ready_binding(&fx, "alice", "canvas-bad-remote").await;
+    let (mut binding, workdir) = ready_binding(&fx, "alice", "canvas-bad-remote").await;
     // Wire `origin` to a non-existent path — libgit2 refuses to resolve.
     let repo = git2::Repository::open(&workdir).unwrap();
-    repo.remote("origin", "file:///aegis/does/not/exist/for/b2/tests.git")
-        .unwrap();
+    let url = "file:///aegis/does/not/exist/for/b2/tests.git";
+    repo.remote("origin", url).unwrap();
+    bind_to(&fx, &mut binding, url).await;
 
     let res = fx
         .service

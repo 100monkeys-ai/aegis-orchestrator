@@ -332,6 +332,14 @@ impl AegisRole {
         matches!(self, AegisRole::Admin | AegisRole::Operator)
     }
 
+    /// Whether this role approves or rejects a human-approval request (a
+    /// tool approval, a workflow run's Human gate): `aegis:operator` and
+    /// `aegis:admin`, never `aegis:readonly` (AEGIS DEC-73 c14,
+    /// CLAUSE-1075; aegis-architecture ITEM-260).
+    pub fn decides_approvals(&self) -> bool {
+        matches!(self, AegisRole::Admin | AegisRole::Operator)
+    }
+
     /// Convert to the canonical claim string representation.
     pub fn as_claim_str(&self) -> &'static str {
         match self {

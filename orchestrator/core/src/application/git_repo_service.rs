@@ -48,10 +48,11 @@ use chrono::Utc;
 
 use crate::application::credential_service::{CredentialError, CredentialManagementService};
 use crate::application::git_clone_executor::{
-    clone_credential, credential_secrets, redact_git_output, strip_remote_user_info, CloneError,
-    GitCloneExecutor, ResolvedCredential, WorkBranchCheckout, GIT_STEP_KILL_AFTER,
+    clone_credential, credential_secrets, redact_git_output, server_of, strip_remote_user_info,
+    CloneError, GitCloneExecutor, ResolvedCredential, WorkBranchCheckout, GIT_STEP_KILL_AFTER,
     GIT_STEP_TIMEOUT, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
 };
+use crate::application::git_own_repository::{only_for, OwnRepository};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key};
 use crate::application::person_tier::PersonTiers;
 use crate::application::user_volume_service::{
@@ -1577,10 +1578,10 @@ impl GitRepoService {
         self.refuse_if_held(&binding, acting_run)?;
 
         let tree = self.resolve_tree(&binding).await?;
-        // A push from a volume goes only where the binding's credential
-        // belongs: origin, pointed at the binding's URL (AEGIS ADR-136
-        // G11a).
-        if matches!(tree, Tree::Volume(_)) && remote.is_some_and(|r| r != "origin") {
+        // A push goes only where the binding's credential belongs: origin,
+        // the binding's URL (AEGIS ADR-136 G11a; DEC-136 CLAUSE-1136), from
+        // a volume and from a host directory alike.
+        if remote.is_some_and(|r| r != "origin") {
             return Err(GitRepoError::GitFailed(
                 PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN.to_string(),
             ));
@@ -2880,18 +2881,21 @@ fn status_word(status: &GitRepoStatus) -> &'static str {
     }
 }
 
-/// Attach `credential` to `callbacks`, as a push does. The guard of an SSH
-/// key must outlive the git call.
+/// Attach `credential` to `callbacks` for the server of `url` alone. The
+/// guard of an SSH key must outlive the git call.
 fn attach_credential(
     callbacks: &mut git2::RemoteCallbacks<'_>,
     credential: Option<&ResolvedCredential>,
+    url: &str,
 ) -> Result<Option<crate::application::git_ssh_key::SshKeyTempFile>, GitRepoError> {
     match credential {
         None => Ok(None),
         Some(ResolvedCredential::HttpsPat { username, token }) => {
             let username = username.clone();
             let token = token.clone();
-            callbacks.credentials(move |_url, _user_from_url, _allowed| {
+            let server = server_of(url);
+            callbacks.credentials(move |asked, _user_from_url, _allowed| {
+                only_for(&server, asked)?;
                 git2::Cred::userpass_plaintext(&username, token.expose())
             });
             Ok(None)
@@ -2910,8 +2914,8 @@ fn attach_credential(
 }
 
 /// The work-branch checkout on a host directory, by libgit2 (AEGIS ADR-136
-/// G5a): `origin` pointed at the binding's URL, the ref fetched; the
-/// remote's copy of `branch` checked out when the remote lists it, else
+/// G5a): the ref fetched from the binding's URL ([`OwnRepository`]), then
+/// `origin` pointed at it; the remote's copy of `branch` checked out when the remote lists it, else
 /// `branch` created from the ref; then, in the same pass, the tree reset as
 /// `tree` says and its tracked test files listed, as the volume's git step
 /// does (AEGIS ADR-141's Update of 2026-10-14, R1 and R5). An error's text
@@ -2934,17 +2938,14 @@ fn work_branch_in_dir(
         if let Some(keys) = keys.clone() {
             check_ssh_host_key(&mut callbacks, keys);
         }
-        let guard = attach_credential(&mut callbacks, credential.as_ref())?;
+        let guard = attach_credential(&mut callbacks, credential.as_ref(), &url)?;
         Ok((callbacks, guard))
     };
 
-    let repo = git2::Repository::open(target_dir).map_err(git)?;
-    if repo.find_remote("origin").is_ok() {
-        repo.remote_set_url("origin", &url).map_err(git)?;
-    } else {
-        repo.remote("origin", &url).map_err(git)?;
-    }
-    let mut remote = repo.find_remote("origin").map_err(git)?;
+    let own = OwnRepository::beside(target_dir, &url)
+        .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+    let own_repo = own.open().map_err(git)?;
+    let mut remote = own.remote(&own_repo).map_err(git)?;
 
     // Does the remote have the branch? (`ls-remote`)
     let branch_ref = format!("refs/heads/{branch}");
@@ -2976,6 +2977,16 @@ fn work_branch_in_dir(
         remote
             .fetch(&specs, Some(&mut fetch_opts), None)
             .map_err(git)?;
+    }
+    own.keep_shallow()
+        .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+
+    // Nothing reaches the remote from here on: the tree and its settings.
+    let repo = git2::Repository::open(target_dir).map_err(git)?;
+    if repo.find_remote("origin").is_ok() {
+        repo.remote_set_url("origin", &url).map_err(git)?;
+    } else {
+        repo.remote("origin", &url).map_err(git)?;
     }
 
     let start = if on_remote {
@@ -3473,13 +3484,15 @@ fn binding_host_keys(repo_url: &str, lines: &[String]) -> Result<Vec<SshHostKey>
     Ok(keys)
 }
 
-/// Push the working tree at `target_dir` to `remote_name` for the binding
-/// whose repository URL is `repo_url`, authenticating with `credential`.
+/// Push the working tree at `target_dir` to `repo_url`, its binding's
+/// repository, authenticating with `credential`. `remote_name` can only be
+/// `origin`.
 ///
 /// The credential is the one the binding names or, failing that, the user
-/// info of its URL, as for a clone. User info is taken off the remote's URL
-/// in `.git/config`, and the remote still points where it did. An error's
-/// text holds no part of the credential.
+/// info of its URL, as for a clone. The push runs from a repository of its
+/// own ([`OwnRepository`]); afterwards user info is taken off the URL of the
+/// tree's `origin` in `.git/config`. An error's text holds no part of the
+/// credential.
 pub(crate) fn push_to_remote(
     target_dir: &std::path::Path,
     repo_url: &SensitiveUrl,
@@ -3488,35 +3501,34 @@ pub(crate) fn push_to_remote(
     credential: Option<ResolvedCredential>,
     ssh_host_keys: &[crate::domain::git_host_keys::SshHostKey],
 ) -> Result<String, GitRepoError> {
-    let (_, credential) = clone_credential(repo_url.expose(), credential);
+    let (url, credential) = clone_credential(repo_url.expose(), credential);
     let secrets = credential_secrets(credential.as_ref());
     let pushed = (|| {
-        let repo = git2::Repository::open(target_dir)
-            .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
-        strip_remote_user_info(&repo, remote_name)
-            .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
-        // The push goes where the tree's remote points. The binding's keys
-        // are for the binding's host; a remote on another host is checked
-        // against that host's published keys, or refused.
-        let remote_url = repo
-            .find_remote(remote_name)
-            .map_err(|e| GitRepoError::GitFailed(e.to_string()))?
-            .url()
-            .map_err(|e| GitRepoError::GitFailed(e.to_string()))?
-            .to_string();
-        let same_host = ssh_remote(&remote_url).map(|(host, _)| host)
-            == ssh_remote(repo_url.expose()).map(|(host, _)| host);
-        let keys = host_keys_for(&remote_url, if same_host { ssh_host_keys } else { &[] })
-            .map_err(GitRepoError::GitFailed)?;
-        blocking_push(target_dir, remote_name, ref_name, credential, keys)
+        if remote_name != "origin" {
+            return Err(GitRepoError::GitFailed(
+                PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN.to_string(),
+            ));
+        }
+        let keys = host_keys_for(&url, ssh_host_keys).map_err(GitRepoError::GitFailed)?;
+        blocking_push(target_dir, &url, ref_name, credential, keys)
     })();
+    forget_remote_user_info(target_dir);
     pushed.map_err(|e| match e {
         GitRepoError::GitFailed(m) => GitRepoError::GitFailed(redact_git_output(&m, &secrets)),
         other => other,
     })
 }
 
-/// Blocking libgit2 push against `target_dir`.
+/// Take user info off the URL of the tree's `origin`, once a push is over.
+fn forget_remote_user_info(target_dir: &std::path::Path) {
+    let stripped =
+        git2::Repository::open(target_dir).and_then(|repo| strip_remote_user_info(&repo, "origin"));
+    if let Err(e) = stripped {
+        warn!(error = %e.message(), "the tree's remote could not be rewritten");
+    }
+}
+
+/// Blocking libgit2 push of `target_dir` to `url`.
 ///
 /// Resolves `ref_name` to the shorthand of HEAD when `None`; a reference name
 /// that is not valid UTF-8 returns [`GitRepoError::GitFailed`]. Credentials map the
@@ -3528,13 +3540,16 @@ pub(crate) fn push_to_remote(
 /// [`GitRepoEvent::PushCompleted`] with the actual ref that was pushed.
 fn blocking_push(
     target_dir: &std::path::Path,
-    remote_name: &str,
+    url: &str,
     ref_name: Option<String>,
     credential: Option<ResolvedCredential>,
     ssh_host_keys: Option<Vec<crate::domain::git_host_keys::SshHostKey>>,
 ) -> Result<String, GitRepoError> {
-    let repo =
-        git2::Repository::open(target_dir).map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+    let own = OwnRepository::beside(target_dir, url)
+        .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+    let repo = own
+        .open()
+        .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
 
     // Resolve the ref to push: explicit value wins, else the shorthand of
     // whatever HEAD resolves to.
@@ -3562,8 +3577,8 @@ fn blocking_push(
     drop(repo);
 
     match blocking_push_refs(
-        target_dir,
-        remote_name,
+        &own,
+        url,
         &[(resolved_ref.clone(), resolved_ref.clone())],
         credential,
         ssh_host_keys,
@@ -3584,23 +3599,25 @@ enum Pushed {
     RefusedAt(usize),
 }
 
-/// Blocking libgit2 pushes against `target_dir`, in order, each of
+/// Blocking libgit2 pushes from `own` to its `url`, in order, each of
 /// `refs/heads/<source>` to `refs/heads/<destination>`, never with force,
 /// one connection's credentials for all. A push the remote refuses as not a
 /// fast-forward stops the sequence and answers its index (AEGIS ADR-136
 /// G8a, ADR-141 F8); any other refusal is a git failure.
 fn blocking_push_refs(
-    target_dir: &std::path::Path,
-    remote_name: &str,
+    own: &OwnRepository,
+    url: &str,
     refs: &[(String, String)],
     credential: Option<ResolvedCredential>,
     ssh_host_keys: Option<Vec<crate::domain::git_host_keys::SshHostKey>>,
 ) -> Result<Pushed, GitRepoError> {
-    use git2::{PushOptions, RemoteCallbacks, Repository};
+    use git2::{PushOptions, RemoteCallbacks};
 
-    let repo = Repository::open(target_dir).map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
-    let mut remote = repo
-        .find_remote(remote_name)
+    let repo = own
+        .open()
+        .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+    let mut remote = own
+        .remote(&repo)
         .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
 
     let mut callbacks = RemoteCallbacks::new();
@@ -3614,9 +3631,13 @@ fn blocking_push_refs(
     let _ssh_guard = if let Some(cred) = credential {
         match cred {
             ResolvedCredential::HttpsPat { username, token } => {
-                callbacks.credentials(move |_url: &str, _user_from_url: Option<&str>, _allowed| {
-                    git2::Cred::userpass_plaintext(&username, token.expose())
-                });
+                let server = server_of(url);
+                callbacks.credentials(
+                    move |asked: &str, _user_from_url: Option<&str>, _allowed| {
+                        only_for(&server, asked)?;
+                        git2::Cred::userpass_plaintext(&username, token.expose())
+                    },
+                );
                 None
             }
             ResolvedCredential::SshKey {
@@ -3687,31 +3708,21 @@ pub(crate) fn land_to_remote(
     credential: Option<ResolvedCredential>,
     ssh_host_keys: &[crate::domain::git_host_keys::SshHostKey],
 ) -> Result<String, GitRepoError> {
-    let (_, credential) = clone_credential(repo_url.expose(), credential);
+    let (url, credential) = clone_credential(repo_url.expose(), credential);
     let secrets = credential_secrets(credential.as_ref());
     let landed = (|| {
-        let repo = git2::Repository::open(target_dir)
+        let own = OwnRepository::beside(target_dir, &url)
             .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
-        strip_remote_user_info(&repo, "origin")
-            .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
-        let commit_sha = repo
+        let commit_sha = own
+            .open()
+            .map_err(|e| GitRepoError::GitFailed(e.to_string()))?
             .refname_to_id(&format!("refs/heads/{branch}"))
             .map_err(|e| GitRepoError::GitFailed(e.to_string()))?
             .to_string();
-        let remote_url = repo
-            .find_remote("origin")
-            .map_err(|e| GitRepoError::GitFailed(e.to_string()))?
-            .url()
-            .map_err(|e| GitRepoError::GitFailed(e.to_string()))?
-            .to_string();
-        drop(repo);
-        let same_host = ssh_remote(&remote_url).map(|(host, _)| host)
-            == ssh_remote(repo_url.expose()).map(|(host, _)| host);
-        let keys = host_keys_for(&remote_url, if same_host { ssh_host_keys } else { &[] })
-            .map_err(GitRepoError::GitFailed)?;
+        let keys = host_keys_for(&url, ssh_host_keys).map_err(GitRepoError::GitFailed)?;
         match blocking_push_refs(
-            target_dir,
-            "origin",
+            &own,
+            &url,
             &[
                 (branch.to_string(), branch.to_string()),
                 (branch.to_string(), git_ref.to_string()),
@@ -3728,6 +3739,7 @@ pub(crate) fn land_to_remote(
             }),
         }
     })();
+    forget_remote_user_info(target_dir);
     landed.map_err(|e| match e {
         GitRepoError::GitFailed(m) => GitRepoError::GitFailed(redact_git_output(&m, &secrets)),
         other => other,
@@ -4063,8 +4075,7 @@ mod tests {
         // SSH remote pointing at a deliberately-unreachable address.
         // libgit2 must reach the credentials callback (proving the
         // SSH code path executes) and then fail on transport.
-        repo.remote("origin", "ssh://git@127.0.0.1:1/does-not-exist/repo.git")
-            .expect("set origin");
+        let url = "ssh://git@127.0.0.1:1/does-not-exist/repo.git";
 
         // A syntactically-valid-ish OpenSSH key header. libgit2 will
         // reject it, but only after traversing the SSH credentials
@@ -4081,7 +4092,7 @@ mod tests {
 
         let res = blocking_push(
             workdir,
-            "origin",
+            url,
             Some("main".to_string()),
             Some(credential),
             None,

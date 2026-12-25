@@ -8,6 +8,7 @@
 //! rootful engine and another tenant's build (D1, D2), and reads the build
 //! file: every `FROM` names an image by digest, a stage built earlier in the
 //! same file, or `scratch` (D4), and no `RUN` names the host's network (D5).
+//! The file is written in one plain form, `check_build_file`.
 //! The output is the image's content address on
 //! the build host, or under a publish binding its registry reference by
 //! digest (D6).
@@ -139,13 +140,47 @@ pub async fn admit_local_image(
     }
 }
 
+/// Whether `part` is a letter or a digit, then letters, digits, `.`, `_`
+/// and `-`.
+fn is_name_part(part: &str) -> bool {
+    part.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Whether `name` is an image's name in a registry: `[host[:port]/]path`,
+/// with `:tag` after a host. A host with a port has a dot in it or is
+/// `localhost`, so that no other kind of source reads as one.
+fn is_registry_name(name: &str) -> bool {
+    let (host, path) = match name.split_once('/') {
+        Some((host, path)) => (Some(host), path),
+        None => (None, name),
+    };
+    let hosted = match host.map(|host| host.split_once(':').unwrap_or((host, "443"))) {
+        Some((host_name, port)) => {
+            let ported = host.is_some_and(|host| host.contains(':'));
+            is_name_part(host_name)
+                && (!ported || host_name.contains('.') || host_name == "localhost")
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => true,
+    };
+    let (path, tagged) = match path.split_once(':') {
+        Some((path, tag)) => (path, host.is_some() && is_name_part(tag)),
+        None => (path, true),
+    };
+    hosted && tagged && path.split('/').all(is_name_part)
+}
+
 /// Whether `reference` names an image by digest: a registry reference
 /// ending `@sha256:<64 hex>`, or a content address on the build host,
 /// `sha256:<64 hex>`, as an earlier state's output is with no binding (D6).
 fn is_digest_reference(reference: &str) -> bool {
     let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
     match reference.rsplit_once("@sha256:") {
-        Some((name, digest)) => !name.is_empty() && hex(digest),
+        Some((name, digest)) => is_registry_name(name) && hex(digest),
         None => reference.strip_prefix("sha256:").is_some_and(hex),
     }
 }
@@ -175,6 +210,228 @@ fn substitute(text: &str, args: &HashMap<String, Option<String>>) -> Option<Stri
     }
     out.push_str(rest);
     Some(out)
+}
+
+/// The instructions an `image.build` state's build file is written in.
+const INSTRUCTIONS: [&str; 17] = [
+    "ADD",
+    "ARG",
+    "CMD",
+    "COPY",
+    "ENTRYPOINT",
+    "ENV",
+    "EXPOSE",
+    "FROM",
+    "HEALTHCHECK",
+    "LABEL",
+    "MAINTAINER",
+    "RUN",
+    "SHELL",
+    "STOPSIGNAL",
+    "USER",
+    "VOLUME",
+    "WORKDIR",
+];
+
+/// The `ARG`s the engine gives values of its own.
+const PLATFORM_ARGS: [&str; 8] = [
+    "BUILDARCH",
+    "BUILDOS",
+    "BUILDPLATFORM",
+    "BUILDVARIANT",
+    "TARGETARCH",
+    "TARGETOS",
+    "TARGETPLATFORM",
+    "TARGETVARIANT",
+];
+
+/// The build file `path` is named plainly: `Ok`, or the sentence the state
+/// is refused with. A plain name is letters, digits, `.`, `_`, `-` and `/`,
+/// and its last part is neither `null` nor ends in `.in`.
+pub fn check_build_file_name(path: &str) -> Result<(), String> {
+    let plain = path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
+    let name = path.rsplit('/').next().unwrap_or_default();
+    if plain && name != "null" && !name.to_ascii_lowercase().ends_with(".in") {
+        return Ok(());
+    }
+    Err(format!(
+        "file '{path}' is not a name an image.build state's build file may have: letters, digits, '.', '_', '-' and '/', not ending in .in and not null."
+    ))
+}
+
+/// Whether `declared`, a word of an `ARG` before the first `FROM`, is a name
+/// alone or a name and a value, the value bare or in one pair of double
+/// quotes.
+fn is_plain_arg(declared: &str) -> bool {
+    let (name, value) = declared.split_once('=').unwrap_or((declared, ""));
+    let value = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value);
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !value.contains(['"', '\'', '\\'])
+}
+
+/// Whether `flag`, of a `RUN`, is a `--network`, which `check_run_networks`
+/// reads, or a `--mount` of a cache at an absolute path with no other option.
+fn is_plain_run_flag(flag: &str) -> bool {
+    let Some(mount) = flag.strip_prefix("--mount=") else {
+        return flag.starts_with("--network=");
+    };
+    let mut options: Vec<&str> = mount.split(',').collect();
+    options.sort_unstable();
+    let [target, "type=cache"] = options.as_slice() else {
+        return false;
+    };
+    target.strip_prefix("target=/").is_some_and(|path| {
+        path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        })
+    })
+}
+
+/// Whether `name`, a stage's, is lowercase letters, digits, `.`, `_` and `-`.
+fn is_plain_stage(name: &str) -> bool {
+    name.chars()
+        .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-'))
+}
+
+/// The build file `path`, whose text is `text`, is written in the plain form
+/// the checks below read: `Ok`, or the sentence the state is refused with,
+/// naming the line.
+///
+/// - Its only blanks are spaces, tabs and line feeds, and it has no other
+///   control character and no byte order mark.
+/// - A continued line has a blank before its backslash, and the next line is
+///   neither empty nor a comment. The backslash is the only escape character.
+/// - Every instruction is one of `INSTRUCTIONS`, with no here-document, and
+///   its flags have no quote and no backslash.
+/// - A `RUN` has no flag but `--network` and a `--mount` of
+///   `type=cache,target=<absolute path>`.
+/// - Before the first `FROM` there are only `ARG`s, each name declared once
+///   and none of `PLATFORM_ARGS`.
+/// - A `FROM` is an image, or an image, `AS` and a name in lowercase, after
+///   its flags.
+pub fn check_build_file(path: &str, text: &str) -> Result<(), String> {
+    let refused = |line: usize, why: &str| Err(format!("{path}, line {line}: {why}"));
+    for (index, line) in text.split('\n').enumerate() {
+        let odd = |c: char| {
+            c == '\u{feff}' || (c != ' ' && c != '\t' && (c.is_whitespace() || c.is_control()))
+        };
+        if let Some(c) = line.chars().find(|c| odd(*c)) {
+            let why = format!(
+                "the character U+{:04X} is not one a build file may have; its blanks are spaces and tabs, and its lines end in a line feed alone.",
+                u32::from(c)
+            );
+            return refused(index + 1, &why);
+        }
+    }
+
+    let mut continued = false;
+    for (index, line) in text.lines().map(str::trim).enumerate() {
+        let comment = line.strip_prefix('#');
+        if continued && (line.is_empty() || comment.is_some()) {
+            return refused(
+                index + 1,
+                "an empty line or a comment stands inside a continued instruction; put it before the instruction.",
+            );
+        }
+        if let Some(comment) = comment {
+            let directive: String = comment.split_whitespace().collect();
+            let directive = directive.to_ascii_lowercase();
+            if directive.starts_with("escape=") && directive != "escape=\\" {
+                return refused(
+                    index + 1,
+                    "it sets an escape character other than a backslash, which an image.build state does not read.",
+                );
+            }
+            continue;
+        }
+        let body = line.strip_suffix('\\');
+        continued = body.is_some();
+        if body.is_some_and(|body| !body.is_empty() && !body.ends_with([' ', '\t'])) {
+            return refused(
+                index + 1,
+                "a continued line has a space before its backslash.",
+            );
+        }
+    }
+
+    let mut args: HashSet<String> = HashSet::new();
+    let mut begun = false;
+    for (line, instruction) in instructions(text) {
+        let mut words = instruction.split_whitespace();
+        let keyword = words.next().unwrap_or_default().to_ascii_uppercase();
+        if !INSTRUCTIONS.contains(&keyword.as_str()) {
+            let why = format!(
+                "{keyword} is not an instruction an image.build state's build file may have."
+            );
+            return refused(line, &why);
+        }
+        if instruction.contains("<<") {
+            return refused(
+                line,
+                "a here-document is not read; write the file in the build context and COPY it.",
+            );
+        }
+        let mut flags = words.clone().take_while(|word| word.starts_with("--"));
+        if let Some(flag) = flags.find(|flag| flag.contains(['"', '\'', '\\'])) {
+            let why = format!("{flag} has a quote or a backslash in a flag.");
+            return refused(line, &why);
+        }
+        match keyword.as_str() {
+            "FROM" => {
+                begun = true;
+                let operands: Vec<&str> = words.skip_while(|w| w.starts_with("--")).collect();
+                let plain = match operands.as_slice() {
+                    [_] => true,
+                    [_, word, name] => word.eq_ignore_ascii_case("AS") && is_plain_stage(name),
+                    _ => false,
+                };
+                if !plain {
+                    let why = format!(
+                        "{instruction} is neither FROM <image> nor FROM <image> AS <name in lowercase>."
+                    );
+                    return refused(line, &why);
+                }
+            }
+            "ARG" if !begun => {
+                for declared in words {
+                    let name = declared.split('=').next().unwrap_or_default();
+                    if !is_plain_arg(declared)
+                        || PLATFORM_ARGS.contains(&name)
+                        || !args.insert(name.to_string())
+                    {
+                        let why = format!(
+                            "ARG {declared} is not read: before the first FROM a name is declared once, with a value that has no blank, inner quote or backslash, and is none the engine sets."
+                        );
+                        return refused(line, &why);
+                    }
+                }
+            }
+            _ if !begun => {
+                let why = format!("{keyword} stands before the first FROM.");
+                return refused(line, &why);
+            }
+            "RUN" => {
+                let mut flags = words.take_while(|word| word.starts_with("--"));
+                if let Some(flag) = flags.find(|flag| !is_plain_run_flag(flag)) {
+                    let why = format!(
+                        "{flag} is not a flag an image.build state's RUN may have: --network, or --mount=type=cache,target=<absolute path>."
+                    );
+                    return refused(line, &why);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The build file's instructions, each with the line it starts on: line
@@ -213,50 +470,40 @@ fn instructions(text: &str) -> Vec<(usize, String)> {
 }
 
 /// The images `instruction` reads files from beside its stage's own: the
-/// `--from` of a `COPY`, and the `from` of each `--mount` of a `RUN`. The
-/// engine fetches one it does not have, as it does a `FROM`'s.
+/// `--from` of a `COPY`. The engine fetches one it does not have, as it does
+/// a `FROM`'s.
 fn images_read(instruction: &str) -> Vec<String> {
     let mut words = instruction.split_whitespace().peekable();
     words.next_if(|word| word.eq_ignore_ascii_case("ONBUILD"));
-    let keyword = words.next().unwrap_or_default().to_ascii_uppercase();
+    if !words
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("COPY"))
+    {
+        return Vec::new();
+    }
     let flags = words.take_while(|word| word.starts_with("--"));
     // The engine reads a flag's variables, quotes and escapes first.
-    let flags = flags.map(|flag| flag.replace(['"', '\'', '\\'], ""));
-    match keyword.as_str() {
-        "COPY" => flags
-            .filter_map(|flag| match flag.split_once('=') {
-                Some(("--from", image)) => Some(image.to_string()),
-                Some((name, _)) if !name.contains('$') => None,
-                _ => flag.contains('$').then_some(flag),
-            })
-            .collect(),
-        "RUN" => flags
-            .filter_map(|flag| flag.strip_prefix("--mount=").map(str::to_string))
-            .flat_map(|mount| {
-                // Any of its options may come from a variable.
-                if mount.contains('$') {
-                    return vec![mount];
-                }
-                mount
-                    .split(',')
-                    .filter_map(|option| option.strip_prefix("from=").map(str::to_string))
-                    .collect::<Vec<_>>()
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
+    flags
+        .map(|flag| flag.replace(['"', '\'', '\\'], ""))
+        .filter_map(|flag| match flag.split_once('=') {
+            Some(("--from", image)) => Some(image.to_string()),
+            Some((name, _)) if !name.contains('$') => None,
+            _ => flag.contains('$').then_some(flag),
+        })
+        .collect()
 }
 
 /// Every image the build file `path`, whose text is `text`, fetches is
 /// pinned (D4): `Ok`, or the sentence the state is refused with, naming the
 /// line. A `FROM` names an image by digest, a stage built earlier in the
-/// same file, or `scratch`; a `COPY --from` or a `RUN --mount` with `from`
-/// names an image by digest or an earlier stage, by name or number, and
-/// never through a variable; a mount names no variable at all.
+/// same file, or `scratch`, and never a stage through a variable; a
+/// `COPY --from` names an image by digest or an earlier stage, by name or
+/// number, and never through a variable.
 ///
 /// An `ARG` in a `FROM` is read with the value the build uses: the state's
 /// `build_args`, else the `ARG`'s default. One with neither is unknown, and
-/// an unknown image is not pinned.
+/// an unknown image is not pinned. Only an `ARG` before the first `FROM`
+/// has a value there.
 pub fn check_pinned_from(
     path: &str,
     text: &str,
@@ -273,6 +520,9 @@ pub fn check_pinned_from(
             continue;
         };
         if keyword.eq_ignore_ascii_case("ARG") {
+            if begun > 0 {
+                continue;
+            }
             for declared in words {
                 let (name, default) = match declared.split_once('=') {
                     Some((name, value)) => (name, Some(value.trim_matches('"').to_string())),
@@ -304,11 +554,11 @@ pub fn check_pinned_from(
                 "{path}, line {line}: {instruction} names neither an image by digest, a stage built earlier in the file nor scratch, so the build would fetch a moving reference."
             )
         };
-        let operands: Vec<&str> = words.filter(|w| !w.starts_with("--")).collect();
+        let operands: Vec<&str> = words.skip_while(|w| w.starts_with("--")).collect();
         let image = operands.first().copied().ok_or_else(refused)?;
         let resolved = substitute(image, &args).ok_or_else(refused)?;
         let pinned = resolved.eq_ignore_ascii_case("scratch")
-            || stages.contains(&resolved.to_ascii_lowercase())
+            || (!image.contains('$') && stages.contains(&resolved.to_ascii_lowercase()))
             || is_digest_reference(&resolved);
         if !pinned {
             return Err(refused());
@@ -411,8 +661,16 @@ pub fn check_remote_add(path: &str, text: &str) -> Result<(), String> {
             continue;
         }
         let operands: Vec<&str> = words.skip_while(|word| word.starts_with("--")).collect();
-        let mut operands = serde_json::from_str::<Vec<String>>(&operands.join(" "))
-            .unwrap_or_else(|_| operands.iter().map(|word| word.to_string()).collect());
+        let written = operands.join(" ");
+        let mut operands = match serde_json::from_str::<Vec<String>>(&written) {
+            Ok(operands) => operands,
+            Err(_) if written.starts_with('[') => {
+                return Err(format!(
+                    "{path}, line {line}: ADD {written} is not a list of strings in JSON."
+                ));
+            }
+            Err(_) => operands.iter().map(|word| word.to_string()).collect(),
+        };
         // The last operand is where the sources are put.
         operands.pop();
         if let Some(source) = operands.iter().find(|source| may_be_remote(source)) {
@@ -566,16 +824,63 @@ mod tests {
     }
 
     #[test]
-    fn an_image_a_copy_or_a_mount_names_by_tag_is_refused_with_its_line() {
+    fn a_run_mounts_a_cache_at_an_absolute_path_and_nothing_else() {
+        for (mount, admitted) in [
+            ("type=cache,target=/root/.cache/pip", true),
+            ("target=/c,type=cache", true),
+            ("type=cache", false),
+            ("type=cache,target=c", false),
+            ("type=cache,target=/", false),
+            ("type=cache,target=/c/../d", false),
+            ("type=cache,target=/$C", false),
+            ("type=cache,target=/c,id=c", false),
+            ("type=cache,target=/c,from=uv", false),
+            ("type=cache,type=bind,target=/c", false),
+            ("type=tmpfs,target=/t", false),
+            ("type=bind,from=uv:latest,target=/uv", false),
+            ("${UV}", false),
+            ("", false),
+        ] {
+            let file = format!("FROM scratch\nRUN --network=none --mount={mount} true\n");
+            let checked = check_build_file("Dockerfile", &file);
+            assert_eq!(checked.is_ok(), admitted, "{mount}: {checked:?}");
+            if let Err(refusal) = checked {
+                assert!(refusal.contains("line 2"), "{mount}: {refusal}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_by_digest_is_named_as_a_registry_names_it() {
+        for (name, admitted) in [
+            ("alpine", true),
+            ("library/alpine", true),
+            ("registry.example/a/b:1.2-slim", true),
+            ("registry.example:5000/a", true),
+            ("localhost:5000/a", true),
+            ("a:1", false),
+            ("a:5000/b", false),
+            ("a:b/c", false),
+            ("a:/b", false),
+            ("/a", false),
+            ("./a", false),
+            ("registry.example//a", false),
+            ("", false),
+        ] {
+            let file = format!("FROM {name}@sha256:{DIGEST}\n");
+            let checked = check_pinned_from("Dockerfile", &file, &no_args());
+            assert_eq!(checked.is_ok(), admitted, "{name}: {checked:?}");
+        }
+    }
+
+    #[test]
+    fn an_image_a_copy_names_by_tag_is_refused_with_its_line() {
         for instruction in [
             "COPY --from=registry.example/uv:latest /uv /bin/uv",
             "copy --chown=1:1 --from=registry.example/uv:latest /uv /bin/uv",
             "COPY --from=registry.example/uv@sha256:abc /uv /bin/uv",
             "COPY \\\n  --from=uv:latest /uv /bin/uv",
             "ONBUILD COPY --from=uv:latest /uv /bin/uv",
-            "RUN --mount=type=bind,from=uv:latest,target=/uv /uv/uv --version",
-            "RUN --mount=target=/c,type=cache,from=uv --network=none true",
-            "RUN --mount=type=tmpfs,target=/t --mount=type=bind,from=uv,target=/u true",
             // Neither a later stage, this one, nor one there is not.
             "COPY --from=later /x /x",
             "COPY --from=app /x /x",
@@ -583,9 +888,6 @@ mod tests {
             // A variable may be set where this check does not read it.
             "COPY --from=$UV /uv /bin/uv",
             "COPY --fr${X}=uv:latest /uv /bin/uv",
-            "RUN --mount=type=bind,from=${UV},target=/uv true",
-            "RUN --mount=${UV} true",
-            "RUN --mount=type=bind,\"from=uv:latest\",target=/uv true",
         ] {
             let file = format!(
                 "FROM scratch AS base\nFROM scratch AS app\n{instruction}\nFROM scratch AS later\n"
@@ -600,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_or_a_mount_from_a_digest_or_an_earlier_stage_is_admitted() {
+    fn a_copy_from_a_digest_or_an_earlier_stage_is_admitted() {
         let file = format!(
             "FROM scratch AS Base\n\
              FROM scratch\n\
@@ -608,10 +910,7 @@ mod tests {
              COPY --from=base /x /x\n\
              COPY --chown=1:1 --from=1 /x /x\n\
              COPY --from=registry.example/uv@sha256:{DIGEST} /uv /bin/uv\n\
-             COPY from=x.txt /x\n\
-             RUN --mount=type=bind,from=base,target=/b true\n\
-             RUN --mount=type=bind,from=registry.example/uv@sha256:{DIGEST},target=/uv true\n\
-             RUN --mount=type=cache,target=/c echo --mount=from=uv:latest\n"
+             COPY from=x.txt /x\n"
         );
         assert_eq!(check_pinned_from("Dockerfile", &file, &no_args()), Ok(()));
     }
@@ -644,6 +943,42 @@ mod tests {
         let refusal = check_pinned_from("Dockerfile", "ARG BASE\nFROM ${BASE}\n", &no_args())
             .expect_err("an unknown image is not pinned");
         assert!(refusal.contains("line 2"), "{refusal}");
+    }
+
+    #[test]
+    fn an_arg_of_a_stage_gives_a_later_from_no_value() {
+        let file = format!(
+            "ARG BASE=localhost/app:latest\nFROM scratch\nARG BASE=registry.example/x@sha256:{DIGEST}\nFROM ${{BASE}}\n"
+        );
+        let refusal = check_pinned_from("Dockerfile", &file, &no_args())
+            .expect_err("the value is the one declared before the first FROM");
+        assert!(refusal.contains("line 4"), "{refusal}");
+    }
+
+    #[test]
+    fn an_add_whose_list_is_not_json_is_refused_with_its_line() {
+        let file = "FROM scratch\nADD [\"\\ud800\", \"/x\"]\n";
+        let refusal =
+            check_remote_add("Dockerfile", file).expect_err("the list is no JSON the check reads");
+        assert!(refusal.contains("line 2"), "{refusal}");
+    }
+
+    /// The images this repository publishes are written in the form an
+    /// `image.build` state reads.
+    #[test]
+    fn the_repositorys_own_build_files_are_written_plainly() {
+        for text in [
+            include_str!("../../../../docker/Dockerfile"),
+            include_str!("../../../../docker/Dockerfile.builder"),
+            include_str!("../../../../docker/Dockerfile.document-renderer"),
+            include_str!("../../../../docker/Dockerfile.git"),
+            include_str!("../../../../docker/Dockerfile.model-whisper"),
+            include_str!("../../../../docker/Dockerfile.pgbouncer"),
+            include_str!("../../../../docker/Dockerfile.runtime"),
+            include_str!("../../../../docker/Dockerfile.runtime-slim"),
+        ] {
+            assert_eq!(check_build_file("Dockerfile", text), Ok(()));
+        }
     }
 
     #[test]

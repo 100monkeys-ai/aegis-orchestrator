@@ -430,6 +430,10 @@ pub enum CredentialError {
     /// started.
     #[error("tier_limit: {0}")]
     TierLimit(String),
+    /// A credential to be shared with a team its person does not manage
+    /// (ADR-158 R14). Nothing was stored.
+    #[error("Only an owner or admin of a team may share a credential with it.")]
+    ScopeNotHeld,
 }
 
 /// What a person's tier lets them hold (ADR-078 SD5). `None` is unlimited.
@@ -444,9 +448,9 @@ pub struct CredentialTierLimits {
 }
 
 /// ADR-078 SD5's table: Free 3 credentials and 1 connection, to GitHub or
-/// Google; Pro 25 and 5; Business 100 and 10; Enterprise unlimited. The
-/// record counts Business's 100 per team; a person's own credentials are
-/// held to the same number.
+/// Google; Pro 25 and 5; Business 100 and 10; Enterprise unlimited. What a
+/// team's members share with it is held to the same numbers of the team's
+/// own tier, counted apart from any person's own.
 pub fn credential_tier_limits(tier: &ZaruTier) -> CredentialTierLimits {
     match tier {
         ZaruTier::Free => CredentialTierLimits {
@@ -470,6 +474,11 @@ pub fn credential_tier_limits(tier: &ZaruTier) -> CredentialTierLimits {
             connection_providers: None,
         },
     }
+}
+
+/// Whether `binding` is shared with a team, whose count it takes from.
+fn shared_with_a_team(binding: &UserCredentialBinding) -> bool {
+    matches!(binding.scope, CredentialScope::Team { .. })
 }
 
 /// Whether `binding` takes one of its person's credentials under ADR-078
@@ -496,6 +505,16 @@ fn may_connect(limits: &CredentialTierLimits, provider: &CredentialProvider) -> 
         Some(allowed) => allowed
             .iter()
             .any(|p| p.eq_ignore_ascii_case(provider.as_str())),
+    }
+}
+
+/// A tier refusal as an own server answers it. A tier that cannot be read is
+/// the vault being unavailable.
+fn own_server_tier_refusal(e: anyhow::Error) -> crate::domain::own_mcp::OwnMcpRefusal {
+    use crate::domain::own_mcp::OwnMcpRefusal;
+    match e.downcast::<CredentialError>() {
+        Ok(CredentialError::TierLimit(sentence)) => OwnMcpRefusal::TierLimit(sentence),
+        _ => OwnMcpRefusal::Unavailable,
     }
 }
 
@@ -2638,7 +2657,10 @@ impl StandardCredentialManagementService {
         let limits = credential_tier_limits(&tier);
         let held = self.repo.find_by_owner(tenant_id, owner_user_id).await?;
         let Some(provider) = connection_to else {
-            let count = held.iter().filter(|b| holds_a_credential(b)).count();
+            let count = held
+                .iter()
+                .filter(|b| holds_a_credential(b) && !shared_with_a_team(b))
+                .count();
             if let Some(limit) = limits.credentials.filter(|limit| count >= *limit) {
                 return tier_refusal(format!(
                     "the {tier:?} plan holds at most {limit} credentials; revoke one or upgrade to store another"
@@ -2659,6 +2681,91 @@ impl StandardCredentialManagementService {
             ));
         }
         Ok(())
+    }
+
+    /// Whether the person of `tenant_id` is on Free: they use their own
+    /// credentials, and neither grant nor share one (ADR-078, Update of
+    /// 2026-12-22, SD5; Q-8).
+    async fn is_free_person(&self, tenant_id: &TenantId) -> anyhow::Result<bool> {
+        let Some(tiers) = self.person_tiers.as_deref() else {
+            return Ok(false);
+        };
+        Ok(tier_of_personal_tenant(tiers, tenant_id).await? == Some(ZaruTier::Free))
+    }
+
+    /// The tier of the team a credential is shared with; `None` on a node
+    /// with no tier source, which limits nothing. A team with no tier is an
+    /// error, never a guess.
+    async fn tier_of_shared(&self, team_id: uuid::Uuid) -> anyhow::Result<Option<ZaruTier>> {
+        let Some(tiers) = self.person_tiers.as_deref() else {
+            return Ok(None);
+        };
+        tiers
+            .tier_of_team(team_id)
+            .await?
+            .map(Some)
+            .ok_or_else(|| anyhow!("team {team_id} has no tier to hold its credentials to"))
+    }
+
+    /// Refuse a Free person any scope but personal.
+    async fn refuse_sharing_on_free(
+        &self,
+        tenant_id: &TenantId,
+        scope: &CredentialScope,
+    ) -> anyhow::Result<()> {
+        if *scope != CredentialScope::Personal && self.is_free_person(tenant_id).await? {
+            return tier_refusal(
+                "the Free plan shares no credential; keep it personal or upgrade to share it"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Hold a credential that `owner_user_id` is to keep at `scope` to the
+    /// tier it counts against: a person's own to theirs, one shared with a
+    /// team to the team's, over every member's tenant (Q-9).
+    async fn hold_scope_to_tier(
+        &self,
+        owner_user_id: &str,
+        tenant_id: &TenantId,
+        scope: &CredentialScope,
+    ) -> anyhow::Result<()> {
+        self.refuse_sharing_on_free(tenant_id, scope).await?;
+        let CredentialScope::Team { team_id } = scope else {
+            return self.hold_to_tier(owner_user_id, tenant_id, None).await;
+        };
+        let Some(tier) = self.tier_of_shared(*team_id).await? else {
+            return Ok(());
+        };
+        let shared = self.repo.find_by_team_scope(*team_id).await?;
+        let count = shared.iter().filter(|b| holds_a_credential(b)).count();
+        match credential_tier_limits(&tier).credentials {
+            Some(limit) if count >= limit => tier_refusal(format!(
+                "a {tier:?} team shares at most {limit} credentials; revoke one to share another"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Hold a new credential to `scope` and to its tier, before anything of
+    /// it is written.
+    async fn hold_new_credential(
+        &self,
+        owner_user_id: &str,
+        tenant_id: &TenantId,
+        scope: &CredentialScope,
+    ) -> anyhow::Result<()> {
+        let owner = CredentialActor::User {
+            user_id: owner_user_id.to_string(),
+            tenant_id: tenant_id.clone(),
+        };
+        // Who manages the team first: anyone else learns nothing of it.
+        self.may_hold_scope(&owner, scope, tenant_id)
+            .await
+            .map_err(|_| CredentialError::ScopeNotHeld)?;
+        self.hold_scope_to_tier(owner_user_id, tenant_id, scope)
+            .await
     }
 
     /// AEGIS ADR-137 R10 (own-servers-antifragile (e)): the standing
@@ -3657,7 +3764,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
         // stored for a former name is stored for its server.
         let provider = self.current_provider(provider);
         // ADR-078 SD5: the person's tier caps how many credentials they hold.
-        self.hold_to_tier(&owner_user_id, &tenant_id, None).await?;
+        self.hold_new_credential(&owner_user_id, &tenant_id, &scope)
+            .await?;
         // A remote server's token is grounded before anything is written:
         // a token whose reach is unknown is never stored (ADR-132 (7a) S2).
         let reach = self
@@ -3754,12 +3862,9 @@ impl CredentialManagementService for StandardCredentialManagementService {
         // ADR-078 SD5: an own server is one of its person's credentials,
         // held to their tier before it is checked, dialled or stored. A tier
         // that cannot be read is the vault being unavailable.
-        self.hold_to_tier(&owner_user_id, &tenant_id, None)
+        self.hold_scope_to_tier(&owner_user_id, &tenant_id, &scope)
             .await
-            .map_err(|e| match e.downcast::<CredentialError>() {
-                Ok(CredentialError::TierLimit(sentence)) => OwnMcpRefusal::TierLimit(sentence),
-                _ => OwnMcpRefusal::Unavailable,
-            })?;
+            .map_err(own_server_tier_refusal)?;
 
         let reserved = self.reserved_own_names();
         let prepared = prepare_own_mcp(
@@ -3881,6 +3986,18 @@ impl CredentialManagementService for StandardCredentialManagementService {
         if scope != binding.scope {
             self.may_hold_scope(actor, &scope, &binding.tenant_id)
                 .await?;
+            // Into a team, or out of one, the binding is counted anew. Between
+            // personal and tenant its person's count already holds it, and
+            // only a Free person's sharing is refused.
+            let held =
+                if shared_with_a_team(&binding) || matches!(scope, CredentialScope::Team { .. }) {
+                    self.hold_scope_to_tier(&binding.owner_user_id, &binding.tenant_id, &scope)
+                        .await
+                } else {
+                    self.refuse_sharing_on_free(&binding.tenant_id, &scope)
+                        .await
+                };
+            held.map_err(own_server_tier_refusal)?;
         }
 
         let reserved = self.reserved_own_names();
@@ -4019,7 +4136,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
         } = cmd;
         // ADR-078 SD5: a mailbox is one of its person's credentials, held to
         // their tier before anything is checked, dialled or stored.
-        self.hold_to_tier(&owner_user_id, &tenant_id, None).await?;
+        self.hold_new_credential(&owner_user_id, &tenant_id, &scope)
+            .await?;
         settings
             .validate()
             .map_err(CredentialError::InvalidMailboxSettings)?;
@@ -4115,7 +4233,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
         // ADR-078 SD5: a calendar account is one of its person's
         // credentials, held to their tier before anything is checked,
         // dialled or stored.
-        self.hold_to_tier(&owner_user_id, &tenant_id, None).await?;
+        self.hold_new_credential(&owner_user_id, &tenant_id, &scope)
+            .await?;
         let url = url.trim().to_string();
         let username = username.trim().to_string();
         if username.is_empty() {
@@ -4743,6 +4862,21 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .load_for(actor, binding_id, BindingAccess::Manage)
             .await?;
 
+        if let CredentialScope::Team { team_id } = &binding.scope {
+            // Shared with a team: the team's tier, whoever stored it.
+            if self.tier_of_shared(*team_id).await? == Some(ZaruTier::Free) {
+                tier_refusal(
+                    "a Free team grants its shared credentials to no agent or workflow; upgrade the team to grant one"
+                        .to_string(),
+                )?;
+            }
+        } else if self.is_free_person(&binding.tenant_id).await? {
+            tier_refusal(
+                "the Free plan uses your credentials for you and grants them to no agent or workflow; upgrade to grant one"
+                    .to_string(),
+            )?;
+        }
+
         let grant_id = binding.add_grant(target.clone(), granted_by.clone());
         self.repo.save(&binding).await?;
 
@@ -5354,7 +5488,9 @@ mod tier_limit_tests {
     };
     use crate::domain::iam::ZaruTier;
     use crate::domain::own_mcp::OwnMcpRefusal;
+    use crate::domain::repository::RepositoryError;
     use crate::domain::secrets::{DomainDynamicSecret, SecretStore, SecretsError};
+    use crate::domain::team::{Membership, MembershipRole};
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -5368,6 +5504,54 @@ mod tier_limit_tests {
     impl PersonTiers for Tier {
         async fn tier_of(&self, _: &str) -> Result<ZaruTier, PersonTierError> {
             Ok(self.0.clone())
+        }
+        /// Every team is a Business team, whatever its members' tier.
+        async fn tier_of_team(&self, _: uuid::Uuid) -> Result<Option<ZaruTier>, PersonTierError> {
+            Ok(Some(ZaruTier::Business))
+        }
+    }
+
+    /// `PERSON` is an admin of the team `TEAM` and of no other.
+    const TEAM: uuid::Uuid = uuid::Uuid::from_u128(0x7ea3);
+
+    struct Members;
+
+    #[async_trait]
+    impl MembershipRepository for Members {
+        async fn save(&self, _: &Membership) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+        async fn find_by_team(&self, team: &TeamId) -> Result<Vec<Membership>, RepositoryError> {
+            Ok(if team.0 == TEAM {
+                vec![Membership::new_active(
+                    *team,
+                    PERSON.to_string(),
+                    MembershipRole::Admin,
+                )]
+            } else {
+                Vec::new()
+            })
+        }
+        async fn find_by_user(&self, _: &str) -> Result<Vec<Membership>, RepositoryError> {
+            Ok(Vec::new())
+        }
+        async fn find_active_for_user(&self, _: &str) -> Result<Vec<Membership>, RepositoryError> {
+            Ok(Vec::new())
+        }
+        async fn find_active_team_tenants_for_user(
+            &self,
+            _: &str,
+        ) -> Result<Vec<String>, RepositoryError> {
+            Ok(Vec::new())
+        }
+        async fn is_active_member(&self, _: &str, _: &TeamId) -> Result<bool, RepositoryError> {
+            Ok(false)
+        }
+        async fn count_active(&self, _: &TeamId) -> Result<u32, RepositoryError> {
+            Ok(0)
+        }
+        async fn revoke(&self, _: &TeamId, _: &str) -> Result<(), RepositoryError> {
+            Ok(())
         }
     }
 
@@ -5406,6 +5590,14 @@ mod tier_limit_tests {
                 .filter(|b| &b.tenant_id == tenant_id && b.owner_user_id == owner_user_id)
                 .cloned()
                 .collect())
+        }
+        async fn find_by_team_scope(
+            &self,
+            team: uuid::Uuid,
+        ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+            let shared = CredentialScope::Team { team_id: team };
+            let all = self.0.lock().unwrap();
+            Ok(all.iter().filter(|b| b.scope == shared).cloned().collect())
         }
         async fn find_active_grants_for_target(
             &self,
@@ -5548,11 +5740,20 @@ mod tier_limit_tests {
         }
         StandardCredentialManagementService::new(bindings, secrets, event_bus, Arc::new(registry))
             .with_person_tiers(Arc::new(Tier(tier)))
+            .with_membership_repo(Arc::new(Members))
     }
 
     async fn store(
         service: &StandardCredentialManagementService,
         n: usize,
+    ) -> anyhow::Result<CredentialBindingId> {
+        store_at(service, n, CredentialScope::Personal).await
+    }
+
+    async fn store_at(
+        service: &StandardCredentialManagementService,
+        n: usize,
+        scope: CredentialScope,
     ) -> anyhow::Result<CredentialBindingId> {
         service
             .store_api_key(StoreApiKeyCommand {
@@ -5560,7 +5761,7 @@ mod tier_limit_tests {
                 tenant_id: tenant(),
                 provider: CredentialProvider::new("openai"),
                 label: format!("key {n}"),
-                scope: CredentialScope::Personal,
+                scope,
                 api_key_value: SensitiveString::new(format!("sk-test-{n}")),
                 credential_type: CredentialType::Secret,
             })
@@ -5717,6 +5918,177 @@ mod tier_limit_tests {
             .expect_err("a fourth credential on Free was stored as a calendar");
         assert!(is_tier_limit(&refused), "not the tier refusal: {refused}");
         assert_eq!(bindings.0.lock().unwrap().len(), 3, "the fourth was stored");
+    }
+
+    /// On Free a person uses their own credential and grants it to nothing
+    /// (Q-8); on Pro they grant it.
+    #[tokio::test]
+    async fn a_free_person_grants_nothing_and_a_pro_person_does() {
+        for (tier, granted) in [(ZaruTier::Free, false), (ZaruTier::Pro, true)] {
+            for target in [
+                GrantTarget::AllAgents,
+                GrantTarget::Agent {
+                    agent_id: crate::domain::agent::AgentId::new(),
+                },
+            ] {
+                let bindings = Arc::new(Bindings::default());
+                let service = service(tier.clone(), bindings.clone());
+                let id = store(&service, 1).await.expect("a first credential");
+                let actor = CredentialActor::User {
+                    user_id: PERSON.to_string(),
+                    tenant_id: tenant(),
+                };
+                let answer = service
+                    .add_grant(&actor, &id, target, PERSON.to_string())
+                    .await;
+                match answer {
+                    Ok(_) => assert!(granted, "a grant on {tier:?} was made"),
+                    Err(e) => {
+                        assert!(!granted, "{tier:?}: {e}");
+                        assert!(is_tier_limit(&e), "not the tier refusal: {e}");
+                    }
+                }
+                let kept = bindings.0.lock().unwrap()[0].grants.len();
+                assert_eq!(kept, usize::from(granted), "{tier:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_free_person_shares_no_credential_with_a_team() {
+        let bindings = Arc::new(Bindings::default());
+        let service = service(ZaruTier::Free, bindings.clone());
+        let refused = store_at(&service, 1, CredentialScope::Team { team_id: TEAM })
+            .await
+            .expect_err("a team credential on Free was stored");
+        assert!(is_tier_limit(&refused), "not the tier refusal: {refused}");
+        assert!(bindings.0.lock().unwrap().is_empty());
+    }
+
+    /// A Business team shares 100 credentials, whoever of its members holds
+    /// them and in whichever tenant; its members' personal ones are counted
+    /// apart from these (Q-9).
+    #[tokio::test]
+    async fn a_business_teams_hundred_and_first_shared_credential_is_refused() {
+        let bindings = Arc::new(Bindings::default());
+        let service = service(ZaruTier::Business, bindings.clone());
+        let team = CredentialScope::Team { team_id: TEAM };
+        let id = store_at(&service, 1, team.clone())
+            .await
+            .expect("a team's first shared credential");
+        {
+            let mut all = bindings.0.lock().unwrap();
+            let first = all.iter().find(|b| b.id == id).cloned().unwrap();
+            for n in 0..99 {
+                let mut other = first.clone();
+                other.id = CredentialBindingId::new();
+                if n % 2 == 0 {
+                    other.owner_user_id = "another-member".to_string();
+                    other.tenant_id = TenantId::consumer();
+                }
+                all.push(other);
+            }
+        }
+        let refused = store_at(&service, 101, team)
+            .await
+            .expect_err("a team's 101st shared credential was stored");
+        assert!(is_tier_limit(&refused), "not the tier refusal: {refused}");
+        assert_eq!(bindings.0.lock().unwrap().len(), 100);
+
+        for n in 1..=100 {
+            store(&service, n)
+                .await
+                .expect("a member's own hundred are counted apart from the team's");
+        }
+        let own = store(&service, 101)
+            .await
+            .expect_err("a member's 101st personal credential was stored");
+        assert!(is_tier_limit(&own), "not the tier refusal: {own}");
+    }
+
+    /// Only who manages a team shares a credential with it, so no one else
+    /// spends the team's count.
+    #[tokio::test]
+    async fn a_credential_is_shared_only_with_a_team_the_person_manages() {
+        let bindings = Arc::new(Bindings::default());
+        let service = service(ZaruTier::Business, bindings.clone());
+        let other = CredentialScope::Team {
+            team_id: uuid::Uuid::from_u128(0xbeef),
+        };
+        let refused = store_at(&service, 1, other)
+            .await
+            .expect_err("a credential was shared with a team the person does not manage");
+        assert!(
+            matches!(
+                refused.downcast_ref::<CredentialError>(),
+                Some(CredentialError::ScopeNotHeld)
+            ),
+            "not the scope refusal: {refused}"
+        );
+        assert!(bindings.0.lock().unwrap().is_empty());
+    }
+
+    /// Who does not manage a team is told only that, never its tier or that
+    /// its hundred is full.
+    #[tokio::test]
+    async fn a_full_team_the_person_does_not_manage_answers_only_who_may_share() {
+        let bindings = Arc::new(Bindings::default());
+        let service = service(ZaruTier::Business, bindings.clone());
+        let id = store(&service, 1).await.expect("a first credential");
+        let other = CredentialScope::Team {
+            team_id: uuid::Uuid::from_u128(0xbeef),
+        };
+        {
+            let mut all = bindings.0.lock().unwrap();
+            let first = all.iter().find(|b| b.id == id).cloned().unwrap();
+            for _ in 0..100 {
+                let mut shared = first.clone();
+                shared.id = CredentialBindingId::new();
+                shared.owner_user_id = "another-member".to_string();
+                shared.tenant_id = TenantId::consumer();
+                shared.scope = other.clone();
+                all.push(shared);
+            }
+        }
+        let refused = store_at(&service, 2, other)
+            .await
+            .expect_err("a credential was shared with a team the person does not manage");
+        assert!(
+            matches!(
+                refused.downcast_ref::<CredentialError>(),
+                Some(CredentialError::ScopeNotHeld)
+            ),
+            "not the scope refusal: {refused}"
+        );
+        assert_eq!(bindings.0.lock().unwrap().len(), 101);
+    }
+
+    /// A credential shared with a team is granted under the team's tier,
+    /// whatever the tier of the person who stored it, who may have left.
+    #[tokio::test]
+    async fn a_teams_admin_grants_a_shared_credential_whose_owner_is_on_free() {
+        let bindings = Arc::new(Bindings::default());
+        let id = store(&service(ZaruTier::Pro, bindings.clone()), 1)
+            .await
+            .expect("a first credential");
+        {
+            let mut all = bindings.0.lock().unwrap();
+            all[0].owner_user_id = "5a5a5a5a-0000-4000-8000-00000000000d".to_string();
+            all[0].tenant_id =
+                TenantId::for_consumer_user(&all[0].owner_user_id).expect("the owner's own tenant");
+            all[0].scope = CredentialScope::Team { team_id: TEAM };
+        }
+        // Every person is on Free here, and the team is a Business team.
+        let service = service(ZaruTier::Free, bindings.clone());
+        let admin = CredentialActor::User {
+            user_id: PERSON.to_string(),
+            tenant_id: tenant(),
+        };
+        service
+            .add_grant(&admin, &id, GrantTarget::AllAgents, PERSON.to_string())
+            .await
+            .expect("the team's admin grants a credential shared with a Business team");
+        assert_eq!(bindings.0.lock().unwrap()[0].grants.len(), 1);
     }
 
     #[tokio::test]

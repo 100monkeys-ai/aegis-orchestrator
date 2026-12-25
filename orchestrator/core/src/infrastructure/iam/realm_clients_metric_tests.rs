@@ -1,8 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! A realm that people sign in to and whose settings name none of its own
-//! clients is a metric, not only a log line: `spec.iam.realms` is each
-//! process's own, and one without the list takes any client's token.
+//! clients is a metric, not only a log line.
 
 use std::sync::Arc;
 

@@ -79,7 +79,8 @@ pub(crate) async fn list_webhook_sources_handler(
     Ok(Json(json!(list.iter().map(view).collect::<Vec<_>>())))
 }
 
-/// Register or update a source. A new source's secret is in the answer, once.
+/// Register or update a source. The secret of a new source, or of one whose
+/// owner the caller becomes, is in the answer, once.
 pub(crate) async fn register_webhook_source_handler(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<TenantId>,

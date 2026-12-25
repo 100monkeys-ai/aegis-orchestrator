@@ -37,7 +37,8 @@ use serde_json::json;
 
 const ALICE: &str = "5e6f0000-alice";
 const BOB: &str = "7a8b0000-bob";
-const KEY_MARKER: &str = "Mk7-spoke-private-key-marker";
+const KEY_MARKER: &str =
+    "-----BEGIN RSA PRIVATE KEY----- Mk7-spoke-key-marker -----END RSA PRIVATE KEY-----";
 const TOKEN_MARKER: &str = "Mk7-enrollment-token-marker";
 const HOST_KEY: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIazEu89wgQZ4bqs3d63QSMzYVa0MuJ2e2gKTKqu+UUO";
@@ -937,6 +938,605 @@ fn approvals() -> Arc<crate::application::tool_approval_service::ToolApprovalSer
     )
 }
 
+// ─── aegis-architecture ITEM-303: a team's host-admin steps ──────────────
+
+/// Who manages the team, as its approvers read it: the people named, or a
+/// store that does not answer.
+struct TeamRoles(parking_lot::Mutex<Option<Vec<&'static str>>>);
+
+#[async_trait]
+impl crate::application::workload_identity_service::TeamManagers for TeamRoles {
+    async fn manages(&self, _: &TenantId, user_sub: &str) -> anyhow::Result<bool> {
+        match self.0.lock().as_ref() {
+            Some(managers) => Ok(managers.contains(&user_sub)),
+            None => anyhow::bail!("the team's members could not be read"),
+        }
+    }
+}
+
+/// The plan every person is on, or a store that does not answer.
+struct PersonsPlan(Option<ZaruTier>);
+
+#[async_trait]
+impl crate::application::person_tier::PersonTiers for PersonsPlan {
+    async fn tier_of(
+        &self,
+        _: &str,
+    ) -> Result<ZaruTier, crate::application::person_tier::PersonTierError> {
+        self.0.clone().ok_or_else(|| {
+            crate::application::person_tier::PersonTierError::Repository("no answer".to_string())
+        })
+    }
+}
+
+/// The team's world with `ALICE` and `BOB` its managers, everyone on the Pro
+/// plan, one host of the team's, and `CAROL` always allowing fleet commands
+/// of her own.
+async fn team_fleet_step_world() -> (
+    World,
+    TenantId,
+    Arc<crate::application::tool_approval_service::ToolApprovalService>,
+    Arc<TeamRoles>,
+    NodeId,
+) {
+    use crate::domain::tool_approval::{
+        ToolApprovalPolicy, ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository,
+    };
+    let (mut w, team) = team_world();
+    let store = Arc::new(
+        crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository::new(),
+    );
+    store
+        .insert_policy(&ToolApprovalPolicy {
+            id: ToolApprovalPolicyId::new(),
+            tenant_id: team.clone(),
+            user_sub: CAROL.to_string(),
+            tool_name: "aegis.edge.fleet.invoke".to_string(),
+            binding_id: None,
+            profile_id: None,
+            effect: ToolApprovalPolicyEffect::Allow,
+            created_at: chrono::Utc::now(),
+            created_by: CAROL.to_string(),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    let roles = Arc::new(TeamRoles(parking_lot::Mutex::new(Some(vec![ALICE, BOB]))));
+    let gate = Arc::new(
+        crate::application::tool_approval_service::ToolApprovalService::new(
+            store,
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+        )
+        .with_workload_approvers(Arc::new(
+            crate::application::workload_identity_service::RegistryApprovers {
+                managers: roles.clone(),
+            },
+        )),
+    );
+    w.service = w.service.with_tool_approvals(gate.clone());
+    w.service = w
+        .service
+        .with_person_tiers(Arc::new(PersonsPlan(Some(ZaruTier::Pro))));
+    let host = edge(&team, &["host.facts"]);
+    w.edges.upsert(&host).await.unwrap();
+    (w, team, gate, roles, host.node_id)
+}
+
+/// A running workflow run in the team's workspace whose person is `sub`, on
+/// the Pro plan, started by `workload` when given.
+async fn team_fleet_step_run(
+    w: &World,
+    team: &TenantId,
+    sub: &str,
+    workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+) -> WorkflowExecution {
+    let own = ExecutionId(run_of(w, ALICE).await);
+    let mut run = w
+        .runs
+        .find_by_id_for_tenant(&tenant(ALICE), own)
+        .await
+        .unwrap()
+        .unwrap();
+    run.id = ExecutionId::new();
+    run.tenant_id = team.clone();
+    run.initiating_user_sub = Some(sub.to_string());
+    run.workload_initiator = workload;
+    run.security_context_name = "zaru-pro".to_string();
+    w.runs.save_for_tenant(team, &run).await.unwrap();
+    run
+}
+
+/// A fleet step's arguments for `host`, naming `context` when given.
+fn fleet_step(host: NodeId, context: Option<&str>) -> String {
+    let mut args = json!({
+        "target": format!("{{\"Node\":\"{host}\"}}"),
+        "tool": "host.facts",
+    });
+    if let Some(context) = context {
+        args["security_context"] = json!(context);
+    }
+    args.to_string()
+}
+
+/// The card the step of `run` waits on.
+async fn fleet_step_card(
+    w: &World,
+    tenant: &TenantId,
+    run: uuid::Uuid,
+    args: &str,
+) -> crate::domain::tool_approval::ToolApprovalId {
+    let held = w
+        .service
+        .run_host_action(tenant, run, None, "edge_fleet_invoke", args)
+        .await;
+    let card = held.result["approval_pending"]["approval_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{:?} {}", held.sentence, held.result));
+    crate::domain::tool_approval::ToolApprovalId::from_string(card).unwrap()
+}
+
+/// ADR-111 clause 8: a member may start a fleet step under `host-admin`, or
+/// under any context but their own plan's, on the team's hosts; it waits,
+/// and the team's owner or an admin answers it, each time. The member's own
+/// answer and their standing allow do not.
+#[tokio::test]
+async fn a_members_host_admin_step_in_a_team_is_answered_by_a_manager() {
+    use crate::domain::tool_approval::{RequestPage, ToolApprovalDecision};
+    for context in [None, Some("host-admin"), Some("our-own-admin")] {
+        let (w, team, gate, _roles, host) = team_fleet_step_world().await;
+        let (guard, seen) = hub(&w, host, facts);
+        let run = team_fleet_step_run(&w, &team, CAROL, None).await.id.0;
+        let card = fleet_step_card(&w, &team, run, &fleet_step(host, context)).await;
+
+        for answer in [
+            ToolApprovalDecision::Once,
+            ToolApprovalDecision::Always,
+            ToolApprovalDecision::Deny,
+        ] {
+            let refused = gate
+                .decide_acknowledging(card, &team, CAROL, answer, true, &w.service)
+                .await;
+            let sentence = refused.map(|_| ()).unwrap_err().to_string();
+            assert!(sentence.contains("owner or an admin"), "{sentence}");
+        }
+        let listed = gate
+            .page_for_user(&team, BOB, None, RequestPage::ALL)
+            .await
+            .unwrap();
+        let shown = listed.iter().find(|r| r.id == card).expect("BOB sees it");
+        assert_eq!(
+            shown.arguments["security_context"],
+            context.unwrap_or("host-admin"),
+            "the card names the context"
+        );
+        for answer in [
+            ToolApprovalDecision::Always,
+            ToolApprovalDecision::AlwaysDeny,
+        ] {
+            let standing = gate
+                .decide_acknowledging(card, &team, BOB, answer, true, &w.service)
+                .await;
+            assert!(standing.is_err(), "a standing answer was taken");
+        }
+        assert!(gate.list_policies(&team, BOB).await.unwrap().is_empty());
+
+        let ran = gate
+            .decide(card, &team, BOB, ToolApprovalDecision::Once, &w.service)
+            .await
+            .unwrap();
+        assert_eq!(ran.decided_by.as_deref(), Some(BOB));
+        assert_eq!(ran.error, None);
+        assert_eq!(ran.result.unwrap_or_default()["ok"], true);
+        let outcome = w
+            .service
+            .run_host_action(
+                &team,
+                run,
+                None,
+                "host_action_outcome",
+                &json!({ "approval_id": card.to_string() }).to_string(),
+            )
+            .await;
+        assert!(outcome.ok, "{:?} {}", outcome.sentence, outcome.result);
+        drop(guard);
+        let sent = seen.await.unwrap();
+        assert_eq!(sent.len(), 1, "sent once, on the yes");
+        assert_eq!(sent[0].1, context.unwrap_or("host-admin"));
+    }
+}
+
+/// An owner or admin answers the card of a step they started. The role is
+/// the one they hold when they answer: lost by then, or not readable, the
+/// answer is refused and nothing is sent.
+#[tokio::test]
+async fn a_managers_own_host_admin_step_reads_their_role_when_they_answer() {
+    use crate::domain::tool_approval::ToolApprovalDecision;
+    let (w, team, gate, roles, host) = team_fleet_step_world().await;
+    let (guard, seen) = hub(&w, host, facts);
+    let run = team_fleet_step_run(&w, &team, ALICE, None).await.id.0;
+    let card = fleet_step_card(&w, &team, run, &fleet_step(host, None)).await;
+    for now in [Some(vec![BOB]), None] {
+        *roles.0.lock() = now;
+        let refused = gate
+            .decide(card, &team, ALICE, ToolApprovalDecision::Once, &w.service)
+            .await;
+        let sentence = refused.map(|_| ()).unwrap_err().to_string();
+        assert!(sentence.contains("owner or an admin"), "{sentence}");
+    }
+    *roles.0.lock() = Some(vec![ALICE]);
+    let ran = gate
+        .decide(card, &team, ALICE, ToolApprovalDecision::Once, &w.service)
+        .await
+        .unwrap();
+    assert_eq!(ran.result.unwrap_or_default()["ok"], true);
+    drop(guard);
+    assert_eq!(seen.await.unwrap().len(), 1, "sent once, on the last yes");
+}
+
+/// The starter's plan is the one they are on, whatever context their run
+/// was recorded under (a run they started from a chat, a tool, a schedule):
+/// a member answers their own step under it.
+#[tokio::test]
+async fn a_members_step_under_their_own_plan_is_theirs_however_the_run_started() {
+    use crate::domain::tool_approval::ToolApprovalDecision;
+    for recorded in ["zaru-pro", "zaru-free", "aegis-system-agent-runtime"] {
+        let (w, team, gate, _roles, host) = team_fleet_step_world().await;
+        let (guard, seen) = hub(&w, host, facts);
+        let mut run = team_fleet_step_run(&w, &team, CAROL, None).await;
+        run.security_context_name = recorded.to_string();
+        w.runs.save_for_tenant(&team, &run).await.unwrap();
+        let args = fleet_step(host, Some("zaru-pro"));
+        let card = fleet_step_card(&w, &team, run.id.0, &args).await;
+        let ran = gate
+            .decide(card, &team, CAROL, ToolApprovalDecision::Once, &w.service)
+            .await
+            .unwrap_or_else(|e| panic!("recorded under {recorded}: {e}"));
+        assert_eq!(ran.result.unwrap_or_default()["ok"], true, "{recorded}");
+        drop(guard);
+        assert_eq!(seen.await.unwrap().len(), 1, "{recorded}");
+    }
+}
+
+/// Temporal, accepting every start.
+struct AcceptingEngine;
+
+#[async_trait]
+impl crate::application::ports::WorkflowEnginePort for AcceptingEngine {
+    async fn register_workflow(
+        &self,
+        _: &crate::application::temporal_mapper::TemporalWorkflowDefinition,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn start_workflow(
+        &self,
+        _: crate::application::ports::StartWorkflowParams<'_>,
+    ) -> anyhow::Result<String> {
+        Ok("temporal-run-1".to_string())
+    }
+}
+
+/// The real start of workflow runs, recording into `w`'s runs, with the
+/// team's workflow `team-facts` registered.
+async fn facts_workflow_start(
+    w: &World,
+    team: &TenantId,
+) -> Arc<dyn crate::application::start_workflow_execution::StartWorkflowExecutionUseCase> {
+    let mut workflow = WorkflowParser::parse_yaml(
+        r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: team-facts
+  version: "1.0.0"
+spec:
+  initial_state: ROLL
+  states:
+    ROLL:
+      kind: Action
+      action: edge_fleet_invoke
+      args:
+        target: "{{input.target}}"
+        tool: host.facts
+      transitions: []
+"#,
+    )
+    .unwrap();
+    workflow.tenant_id = team.clone();
+    let workflows = Arc::new(InMemoryWorkflowRepository::new());
+    workflows.save_for_tenant(team, &workflow).await.unwrap();
+    let engine: Arc<dyn crate::application::ports::WorkflowEnginePort> = Arc::new(AcceptingEngine);
+    Arc::new(
+        crate::application::start_workflow_execution::StandardStartWorkflowExecutionUseCase::new(
+            workflows,
+            w.runs.clone(),
+            Arc::new(RwLock::new(Some(engine))),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(32)),
+        ),
+    )
+}
+
+/// In `run`, `CAROL` is refused as the one to answer a step under
+/// `host-admin`, and answers the step under their own plan, which runs.
+async fn carol_answers_their_own_step(
+    w: &World,
+    team: &TenantId,
+    gate: &crate::application::tool_approval_service::ToolApprovalService,
+    host: NodeId,
+    run: uuid::Uuid,
+) {
+    use crate::domain::tool_approval::ToolApprovalDecision;
+    let (guard, seen) = hub(w, host, facts);
+    let managers = fleet_step_card(w, team, run, &fleet_step(host, Some("host-admin"))).await;
+    let refused = gate
+        .decide(
+            managers,
+            team,
+            CAROL,
+            ToolApprovalDecision::Once,
+            &w.service,
+        )
+        .await;
+    let sentence = refused.map(|_| ()).unwrap_err().to_string();
+    assert!(sentence.contains("owner or an admin"), "{sentence}");
+
+    let card = fleet_step_card(w, team, run, &fleet_step(host, Some("zaru-pro"))).await;
+    let ran = gate
+        .decide(card, team, CAROL, ToolApprovalDecision::Once, &w.service)
+        .await
+        .unwrap();
+    assert_eq!(ran.result.unwrap_or_default()["ok"], true);
+    drop(guard);
+    let sent = seen.await.unwrap();
+    assert_eq!(sent.len(), 1, "only the step under their own plan is sent");
+    assert_eq!(sent[0].1, "zaru-pro");
+}
+
+/// The same for a run that `aegis.workflow.run` itself started and recorded.
+#[tokio::test]
+async fn a_members_step_in_a_run_they_started_with_the_tool_is_theirs_to_answer() {
+    use crate::application::tool_invocation_service::approval_gate_tests::security_context;
+    let (mut w, team, gate, _roles, host) = team_fleet_step_world().await;
+    let start = facts_workflow_start(&w, &team).await;
+    w.service = w.service.with_workflow_execution(start);
+    let person = identity(CAROL);
+    let scope = TenantScope::new(team.clone(), identity(CAROL).identity_kind);
+    let context = security_context("aegis.workflow.run");
+    let mut args = json!({ "name": "team-facts", "input": {} });
+    let answer = match w
+        .service
+        .invoke_aegis_workflow_run_tool(&mut args, &context, Some(&person), &scope)
+        .await
+    {
+        Ok(ToolInvocationResult::Direct(answer)) => answer,
+        other => panic!("aegis.workflow.run answered {other:?}"),
+    };
+    let run = answer["execution_id"]
+        .as_str()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .unwrap_or_else(|| panic!("no run started: {answer}"));
+    carol_answers_their_own_step(&w, &team, &gate, host, run).await;
+}
+
+/// The same for a run that the member's schedule started.
+#[tokio::test]
+async fn a_members_step_in_a_run_their_schedule_started_is_theirs_to_answer() {
+    use crate::application::schedule_service::{ScheduledRunPort, ServiceRunStarter};
+    use crate::domain::schedule::{
+        Schedule, ScheduleId, ScheduleOwner, ScheduleState, TargetKind, Timing,
+    };
+    let (w, team, gate, _roles, host) = team_fleet_step_world().await;
+    let start = facts_workflow_start(&w, &team).await;
+    let agent = test_agent_with_tools(&[]);
+    let execution = Execution::new_with_id(
+        ExecutionId::new(),
+        agent.id,
+        ExecutionInput {
+            intent: None,
+            input: json!({}),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        },
+        5,
+        "zaru-pro".to_string(),
+    );
+    let starter = ServiceRunStarter::new(
+        Arc::new(LogsTestExecutionService { execution }),
+        Arc::new(FilteringAgentLifecycleService { agent, owner: None }),
+        Some(start),
+        Some(w.runs.clone()),
+    );
+    let owner = ScheduleOwner::from_identity(&identity(CAROL)).unwrap();
+    let person = owner.to_identity(&team, ZaruTier::Pro).unwrap();
+    let now = chrono::Utc::now();
+    let schedule = Schedule {
+        id: ScheduleId::new(),
+        tenant_id: team.clone(),
+        owner,
+        name: "team facts".to_string(),
+        target_kind: TargetKind::Workflow,
+        target: "team-facts".to_string(),
+        target_version: None,
+        intent: None,
+        input: json!({}),
+        attachments: Vec::new(),
+        repositories: None,
+        contexts: None,
+        profile_id: None,
+        profile_bounds: Vec::new(),
+        timing: Timing::Once { at: now },
+        state: ScheduleState::Active,
+        paused_reason: None,
+        temporal_schedule_id: "schedule-team-facts".to_string(),
+        created_at: now,
+        updated_at: now,
+        deleted_at: None,
+    };
+    let run = starter.start(&schedule, &person).await.unwrap();
+    carol_answers_their_own_step(&w, &team, &gate, host, run.0).await;
+}
+
+/// A step under a platform context, or under another plan's, is a manager's
+/// to answer, also when its run is recorded under that same context; and so
+/// is any step when its starter's plan cannot be read.
+#[tokio::test]
+async fn a_step_under_any_context_but_its_starters_plan_asks_a_manager() {
+    use crate::domain::tool_approval::ToolApprovalDecision;
+    for (context, plan) in [
+        ("aegis-system-operator", Some(ZaruTier::Pro)),
+        ("aegis-system-agent-runtime", Some(ZaruTier::Pro)),
+        ("zaru-enterprise", Some(ZaruTier::Pro)),
+        ("zaru-pro", None),
+    ] {
+        let (mut w, team, gate, _roles, host) = team_fleet_step_world().await;
+        w.service = w.service.with_person_tiers(Arc::new(PersonsPlan(plan)));
+        let (guard, seen) = hub(&w, host, facts);
+        let mut run = team_fleet_step_run(&w, &team, CAROL, None).await;
+        run.security_context_name = context.to_string();
+        w.runs.save_for_tenant(&team, &run).await.unwrap();
+        let args = fleet_step(host, Some(context));
+        let card = fleet_step_card(&w, &team, run.id.0, &args).await;
+        let refused = gate
+            .decide(card, &team, CAROL, ToolApprovalDecision::Once, &w.service)
+            .await;
+        assert!(refused.is_err(), "{context}: the member answered it");
+        gate.decide(card, &team, BOB, ToolApprovalDecision::Once, &w.service)
+            .await
+            .unwrap();
+        drop(guard);
+        assert_eq!(seen.await.unwrap().len(), 1, "{context}");
+    }
+}
+
+/// A card stored as its starter's own to answer runs no such step: the run
+/// asks again.
+#[tokio::test]
+async fn a_host_admin_step_stored_as_its_starters_own_is_not_run_in_a_team() {
+    use crate::domain::tool_approval::{RequestPage, ToolApprovalStatus};
+    let (w, team, gate, _roles, host) = team_fleet_step_world().await;
+    let (guard, seen) = hub(&w, host, facts);
+    let run = team_fleet_step_run(&w, &team, CAROL, None).await.id.0;
+    fleet_step_card(&w, &team, run, &fleet_step(host, None)).await;
+    let mut request = gate
+        .list_all(None, RequestPage::ALL)
+        .await
+        .unwrap()
+        .remove(0);
+    request.security_context_name = "aegis-system-operator".to_string();
+    request.status = ToolApprovalStatus::ApprovedOnce;
+    request.decided_by = Some(CAROL.to_string());
+    let answer = w
+        .service
+        .workflow_host_action_on_approval(&request)
+        .await
+        .expect("a workflow's own step")
+        .expect("an answer");
+    assert_eq!(answer["ok"], false, "{answer}");
+    let sentence = answer["sentence"].as_str().unwrap_or_default();
+    assert!(sentence.contains("owner or an admin"), "{answer}");
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
+}
+
+/// What stays as it was: a member answers their own step under their plan's
+/// context, a person their own `host-admin` step in their own workspace, and
+/// the team's managers a machine's.
+#[tokio::test]
+async fn other_fleet_steps_are_answered_as_before() {
+    use crate::domain::tool_approval::ToolApprovalDecision;
+    let (w, team, gate, _roles, host) = team_fleet_step_world().await;
+    let own_workspace = tenant(CAROL);
+    let own = edge(&own_workspace, &["host.facts"]);
+    w.edges.upsert(&own).await.unwrap();
+    let (guard, seen) = hub(&w, host, facts);
+    let (own_guard, own_seen) = hub(&w, own.node_id, facts);
+
+    let ordinary = team_fleet_step_run(&w, &team, CAROL, None).await.id.0;
+    let personal = run_of(&w, CAROL).await;
+    let workload = super::super::approval_gate_tests::harness_workload();
+    let subject = workload.subject(&team);
+    let machines = team_fleet_step_run(&w, &team, &subject, Some(workload)).await;
+    for (workspace, run, args, who) in [
+        (&team, ordinary, fleet_step(host, Some("zaru-pro")), CAROL),
+        (
+            &own_workspace,
+            personal,
+            fleet_step(own.node_id, None),
+            CAROL,
+        ),
+        (&team, machines.id.0, fleet_step(host, None), BOB),
+    ] {
+        let card = fleet_step_card(&w, workspace, run, &args).await;
+        let ran = gate
+            .decide(card, workspace, who, ToolApprovalDecision::Once, &w.service)
+            .await
+            .unwrap();
+        assert_eq!(ran.result.unwrap_or_default()["ok"], true, "{args}");
+    }
+    drop(guard);
+    drop(own_guard);
+    assert_eq!(seen.await.unwrap().len(), 2);
+    assert_eq!(own_seen.await.unwrap().len(), 1);
+}
+
+/// A version declaring the step unattended was registered by one of the
+/// team's managers, who consented to every run of it (ADR-164, Update of
+/// 2026-12-16, item 3): a member's run of it asks no one.
+#[tokio::test]
+async fn an_unattended_host_admin_step_runs_on_its_registration() {
+    let (mut w, team, gate, _roles, host) = team_fleet_step_world().await;
+    // The version names its host itself: the run chooses nothing.
+    let version = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: nightly-facts
+  version: "1.0.0"
+spec:
+  initial_state: ROLL
+  states:
+    ROLL:
+      kind: Action
+      action: edge_fleet_invoke
+      approval: unattended
+      args:
+        target: '{"Node":"HOST"}'
+        tool: host.facts
+      transitions: []
+"#
+    .replace("HOST", &host.to_string());
+    let mut workflow = WorkflowParser::parse_yaml(&version).unwrap();
+    workflow.tenant_id = team.clone();
+    let mut run = team_fleet_step_run(&w, &team, CAROL, None).await;
+    run.workflow_id = workflow.id;
+    w.runs.save_for_tenant(&team, &run).await.unwrap();
+    let workflows = InMemoryWorkflowRepository::new();
+    workflows.save_for_tenant(&team, &workflow).await.unwrap();
+    w.service = w.service.with_workflow_repository(Arc::new(workflows));
+    let (guard, seen) = hub(&w, host, facts);
+
+    let answer = w
+        .service
+        .run_host_action(
+            &team,
+            run.id.0,
+            Some("ROLL"),
+            "edge_fleet_invoke",
+            &fleet_step(host, None),
+        )
+        .await;
+    assert!(answer.ok, "{:?} {}", answer.sentence, answer.result);
+    let stored = gate
+        .list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap();
+    assert!(stored[0].admitted_by.is_some(), "the version admitted it");
+    drop(guard);
+    assert_eq!(seen.await.unwrap().len(), 1);
+}
+
 /// ADR-157 D6, Placement: a workflow's step that would act on the host of
 /// the node running it is refused before the gate, with the reason and a
 /// `placement_refused` answer the worker re-places the step on; nothing
@@ -1243,6 +1843,156 @@ async fn a_gated_host_action_answers_pending_at_once_and_runs_as_the_run_once_ap
     assert_eq!(sent[0].2["spoke"]["daemon"], member.node_id.to_string());
 }
 
+/// A running workflow run in the team's workspace whose person is `sub`,
+/// started by `workload` when given.
+async fn team_run_of(
+    w: &World,
+    team: &TenantId,
+    sub: &str,
+    workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+) -> uuid::Uuid {
+    let own = ExecutionId(run_of(w, ALICE).await);
+    let mut run = w
+        .runs
+        .find_by_id_for_tenant(&tenant(ALICE), own)
+        .await
+        .unwrap()
+        .unwrap();
+    run.id = ExecutionId::new();
+    run.tenant_id = team.clone();
+    run.initiating_user_sub = Some(sub.to_string());
+    run.workload_initiator = workload;
+    w.runs.save_for_tenant(team, &run).await.unwrap();
+    run.id.0
+}
+
+/// The team's world with an approval store, a hub holding a spoke for a
+/// second host, and the arguments of a step releasing that host's daemon.
+async fn team_release_world() -> (
+    World,
+    TenantId,
+    Arc<crate::application::tool_approval_service::ToolApprovalService>,
+    NodeId,
+    String,
+) {
+    let gate = approvals();
+    let (w, team) = team_world_with(Some(gate.clone()));
+    let hub_edge = edge(&team, &[SSH_HUB_CAPABILITY]);
+    let member = edge(&team, &[]);
+    w.edges.upsert(&hub_edge).await.unwrap();
+    w.edges.upsert(&member).await.unwrap();
+    let mut entry = registration("member-1", hub_edge.node_id);
+    entry["daemon"] = json!(member.node_id.to_string());
+    let registered = call_in_team(&w, ALICE, &team, "aegis.edge.spoke.register", entry).await;
+    assert!(registered.get("error").is_none(), "{registered}");
+    w.host_states
+        .put_secret(
+            &team,
+            "ssh/member-1",
+            [("private_key".to_string(), KEY_MARKER.to_string())].into(),
+        )
+        .await
+        .unwrap();
+    let args = json!({
+        "target": format!("{{\"Node\":\"{}\"}}", member.node_id),
+        "url": "https://releases.example/aegis-x86_64",
+        "sha256": SHA,
+    })
+    .to_string();
+    (w, team, gate, hub_edge.node_id, args)
+}
+
+/// ADR-111 clause 8: in a team's workspace a workflow's daemon release step
+/// is its owner's or an admin's, as the tool is. A plain member's run is
+/// refused before anyone is asked; the owner's, an admin's, and a
+/// workload's, whose card the team's managers answer, wait at the gate.
+#[tokio::test]
+async fn a_daemon_release_step_in_a_team_is_its_owners_or_an_admins() {
+    let (w, team, gate, hub_node, args) = team_release_world().await;
+    let (guard, seen) = hub(&w, hub_node, installed);
+
+    let run = team_run_of(&w, &team, CAROL, None).await;
+    let refused = w
+        .service
+        .run_host_action(&team, run, None, "edge_daemon_release", &args)
+        .await;
+    assert!(!refused.ok);
+    let sentence = refused.sentence.clone().unwrap_or_default();
+    assert!(
+        sentence.contains("owner or an admin"),
+        "{sentence} {}",
+        refused.result
+    );
+    assert!(refused.result.get("approval_pending").is_none());
+    assert!(
+        gate.list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no person was asked"
+    );
+
+    let workload = super::super::approval_gate_tests::harness_workload();
+    let subject = workload.subject(&team);
+    for (who, workload) in [
+        (ALICE, None),
+        (BOB, None),
+        (subject.as_str(), Some(workload)),
+    ] {
+        let run = team_run_of(&w, &team, who, workload).await;
+        let answer = w
+            .service
+            .run_host_action(&team, run, None, "edge_daemon_release", &args)
+            .await;
+        assert!(
+            answer.result["approval_pending"]["approval_id"].is_string(),
+            "{who}: {:?} {}",
+            answer.sentence,
+            answer.result
+        );
+    }
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the hub");
+}
+
+/// The role is read again when the step runs on its approval: a request
+/// whose person is a plain member of the team by then releases nothing.
+#[tokio::test]
+async fn an_approved_daemon_release_step_reads_the_role_again() {
+    let (w, team, gate, hub_node, args) = team_release_world().await;
+    let (guard, seen) = hub(&w, hub_node, installed);
+    let run = team_run_of(&w, &team, ALICE, None).await;
+    let pending = w
+        .service
+        .run_host_action(&team, run, None, "edge_daemon_release", &args)
+        .await;
+    assert!(
+        pending.result.get("approval_pending").is_some(),
+        "{:?} {}",
+        pending.sentence,
+        pending.result
+    );
+    let mut request = gate
+        .list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap()
+        .remove(0);
+    request.execution_id = ExecutionId(team_run_of(&w, &team, CAROL, None).await);
+    request.user_sub = CAROL.to_string();
+
+    let answer = w
+        .service
+        .workflow_host_action_on_approval(&request)
+        .await
+        .expect("a workflow's own step")
+        .expect("an answer");
+    assert_eq!(answer["ok"], false, "{answer}");
+    let sentence = answer["sentence"].as_str().unwrap_or_default();
+    assert!(sentence.contains("owner or an admin"), "{answer}");
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the hub");
+}
+
 /// A workflow's gated host action on a node with no approval store has no
 /// person to ask, so it is refused and nothing reaches the host.
 #[tokio::test]
@@ -1276,6 +2026,149 @@ async fn a_gated_host_action_on_a_node_with_no_approval_store_is_refused() {
         sentence.contains("no approval store"),
         "the refusal says why: {sentence}"
     );
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
+}
+
+/// A step applying the team's host state `motd` in a workflow run of the
+/// team's whose person is `sub`, started by a workload when `workload`:
+/// the run and the step's answer.
+async fn apply_step_in_team(
+    w: &World,
+    team: &TenantId,
+    sub: &str,
+    workload: bool,
+) -> (ExecutionId, super::super::host_states::HostActionAnswer) {
+    let own = ExecutionId(run_of(w, ALICE).await);
+    let mut run = w
+        .runs
+        .find_by_id_for_tenant(&tenant(ALICE), own)
+        .await
+        .unwrap()
+        .unwrap();
+    run.id = ExecutionId::new();
+    run.tenant_id = team.clone();
+    run.initiating_user_sub = Some(sub.to_string());
+    run.workload_initiator = workload.then(super::super::approval_gate_tests::harness_workload);
+    w.runs.save_for_tenant(team, &run).await.unwrap();
+    let args = json!({ "name": "motd" }).to_string();
+    let answer = w
+        .service
+        .run_host_action(team, run.id.0, None, "host_state_apply", &args)
+        .await;
+    (run.id, answer)
+}
+
+/// The team's world with an approval store and the host state `motd` of
+/// one of the team's hosts, whose node is the last value.
+async fn team_with_a_host_state() -> (
+    World,
+    TenantId,
+    Arc<crate::application::tool_approval_service::ToolApprovalService>,
+    NodeId,
+) {
+    let gate = approvals();
+    let (mut w, team) = team_world();
+    w.service = w.service.with_tool_approvals(gate.clone());
+    let host = edge(&team, &[]);
+    w.edges.upsert(&host).await.unwrap();
+    let manifest = format!(
+        "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: motd }}\nspec:\n  \
+         target: {{ Node: {} }}\n  resources:\n    \
+         - {{ id: motd, kind: file, path: /etc/motd, content: hi }}\n",
+        host.node_id
+    );
+    let owner = identity(ALICE);
+    let scope = TenantScope::new(team.clone(), identity(ALICE).identity_kind);
+    let mut args = json!({ "manifest_yaml": manifest });
+    let saved = w
+        .service
+        .invoke_aegis_host_state_tool(
+            "aegis.host_state.create",
+            &mut args,
+            ExecutionId::new(),
+            Some(&owner),
+            &scope,
+        )
+        .await;
+    match saved {
+        Ok(ToolInvocationResult::Direct(v)) => assert_eq!(v["host_state"]["version"], 1, "{v}"),
+        other => panic!("the host state was not saved: {other:?}"),
+    }
+    (w, team, gate, host.node_id)
+}
+
+/// ADR-111 clause 8: in a team's workspace a workflow's step applying a
+/// host state is its owner's or an admin's, as the tool is. A plain
+/// member's run is refused before anyone is asked; the owner's, an
+/// admin's, and a workload's, whose card the team's managers answer, wait
+/// at the gate.
+#[tokio::test]
+async fn a_host_state_apply_step_in_a_team_is_its_owners_or_an_admins() {
+    let (w, team, gate, node) = team_with_a_host_state().await;
+    let (guard, seen) = hub(&w, node, installed);
+
+    let (_, refused) = apply_step_in_team(&w, &team, CAROL, false).await;
+    assert!(!refused.ok);
+    let sentence = refused.sentence.clone().unwrap_or_default();
+    assert!(
+        sentence.contains("owner or an admin"),
+        "{sentence} {}",
+        refused.result
+    );
+    assert!(
+        gate.list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no person was asked"
+    );
+
+    let subject = super::super::approval_gate_tests::harness_workload().subject(&team);
+    for (who, workload) in [(ALICE, false), (BOB, false), (subject.as_str(), true)] {
+        let (_, answer) = apply_step_in_team(&w, &team, who, workload).await;
+        assert!(
+            answer.result["approval_pending"]["approval_id"].is_string(),
+            "{who}: {:?} {}",
+            answer.sentence,
+            answer.result
+        );
+    }
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
+}
+
+/// The role is read again when the step runs on its approval: a request
+/// whose person is a plain member of the team by then applies nothing.
+#[tokio::test]
+async fn an_approved_host_state_apply_step_reads_the_role_again() {
+    let (w, team, gate, node) = team_with_a_host_state().await;
+    let (guard, seen) = hub(&w, node, installed);
+    let (_, pending) = apply_step_in_team(&w, &team, ALICE, false).await;
+    assert!(
+        pending.result.get("approval_pending").is_some(),
+        "{:?} {}",
+        pending.sentence,
+        pending.result
+    );
+    let mut request = gate
+        .list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap()
+        .remove(0);
+    let (run, _) = apply_step_in_team(&w, &team, CAROL, false).await;
+    request.execution_id = run;
+    request.user_sub = CAROL.to_string();
+
+    let answer = w
+        .service
+        .workflow_host_action_on_approval(&request)
+        .await
+        .expect("a workflow's own step")
+        .expect("an answer");
+    assert_eq!(answer["ok"], false, "{answer}");
+    let sentence = answer["sentence"].as_str().unwrap_or_default();
+    assert!(sentence.contains("owner or an admin"), "{answer}");
     drop(guard);
     assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
 }
@@ -1920,6 +2813,13 @@ impl crate::domain::team::MembershipRepository for TeamMembers {
 
 /// The world with one team wired in, and the team's tenant.
 fn team_world() -> (World, TenantId) {
+    team_world_with(None)
+}
+
+/// The team's world, with the approval gate `approvals` when given.
+fn team_world_with(
+    approvals: Option<Arc<crate::application::tool_approval_service::ToolApprovalService>>,
+) -> (World, TenantId) {
     use crate::domain::team::{Membership, MembershipRole, Team};
     let team = Team::provision(
         "Infrastructure".into(),
@@ -1933,7 +2833,7 @@ fn team_world() -> (World, TenantId) {
         Membership::new_active(team.id, BOB.into(), MembershipRole::Admin),
         Membership::new_active(team.id, CAROL.into(), MembershipRole::Member),
     ]);
-    let mut w = world();
+    let mut w = world_with(None, approvals);
     w.service = w
         .service
         .with_teams(Arc::new(OneTeam(vec![team])), Arc::new(members));
@@ -1951,6 +2851,331 @@ async fn call_in_team(w: &World, sub: &str, team: &TenantId, tool: &str, mut arg
     {
         Ok(ToolInvocationResult::Direct(v)) => v,
         other => panic!("{tool} answered {other:?}"),
+    }
+}
+
+/// `tool` of the host-state family called by `sub` acting in the team's
+/// workspace.
+async fn host_state_in_team(
+    w: &World,
+    sub: &str,
+    team: &TenantId,
+    tool: &str,
+    mut args: Value,
+) -> Value {
+    let id = identity(sub);
+    let scope = TenantScope::new(team.clone(), identity(sub).identity_kind);
+    match w
+        .service
+        .invoke_aegis_host_state_tool(tool, &mut args, ExecutionId::new(), Some(&id), &scope)
+        .await
+    {
+        Ok(ToolInvocationResult::Direct(v)) => v,
+        other => panic!("{tool} answered {other:?}"),
+    }
+}
+
+/// aegis-architecture ITEM-312 (ADR-111 clause 8, as ITEM-16, ITEM-183,
+/// ITEM-213 and ITEM-303 read it): in a team's workspace only the team's
+/// owner or an admin changes its host states. A plain member's create,
+/// update, apply and archive are each refused with the owner-or-admin
+/// sentence before anything is read or changed; the owner's and an admin's
+/// are not refused; a member still lists the team's host states.
+#[tokio::test]
+async fn only_a_teams_owner_or_admin_changes_the_teams_host_states() {
+    let (w, team) = team_world();
+    let changes = [
+        (
+            "aegis.host_state.create",
+            json!({ "manifest_yaml": "not: a host state" }),
+        ),
+        (
+            "aegis.host_state.update",
+            json!({ "name": "web", "manifest_yaml": "not: a host state" }),
+        ),
+        ("aegis.host_state.apply", json!({ "name": "web" })),
+        ("aegis.host_state.archive", json!({ "name": "web" })),
+    ];
+    for (tool, args) in changes.clone() {
+        let refused = host_state_in_team(&w, CAROL, &team, tool, args).await;
+        let sentence = refused["error"].as_str().unwrap_or_default();
+        assert!(sentence.contains("owner or an admin"), "{tool}: {refused}");
+    }
+    for who in [ALICE, BOB] {
+        for (tool, args) in changes.clone() {
+            let answered = host_state_in_team(&w, who, &team, tool, args).await;
+            let sentence = answered["error"].as_str().unwrap_or_default();
+            assert!(
+                !sentence.contains("owner or an admin"),
+                "{who}, {tool}: {answered}"
+            );
+        }
+    }
+    let listed = host_state_in_team(&w, CAROL, &team, "aegis.host_state.list", json!({})).await;
+    assert!(listed.get("error").is_none(), "{listed}");
+}
+
+/// The team's world, where `BOB` alone answers its machines' cards, and an
+/// execution a machine of the team started: its agent and its id. With
+/// `unattended`, a run of the team's whose version declares a host state's apply
+/// unattended.
+async fn team_with_a_host_state_machine(
+    unattended: bool,
+) -> (
+    World,
+    TenantId,
+    Arc<crate::application::tool_approval_service::ToolApprovalService>,
+    (AgentId, ExecutionId),
+) {
+    use super::super::approval_gate_tests::{harness_workload, security_context, FakeTeamManagers};
+    let (mut w, team) = team_world();
+    let managers = Arc::new(FakeTeamManagers::default());
+    managers.set(&team, BOB);
+    let gate = Arc::new(
+        crate::application::tool_approval_service::ToolApprovalService::new(
+            Arc::new(
+                crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository::new(),
+            ),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+        )
+        .with_workload_approvers(Arc::new(
+            crate::application::workload_identity_service::RegistryApprovers { managers },
+        )),
+    );
+    let mut started_by = None;
+    if unattended {
+        let mut workflow = WorkflowParser::parse_yaml(
+            r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: nightly
+  version: "1.0.0"
+spec:
+  initial_state: PLAN
+  approvals:
+    - tool_pattern: "aegis.host_state.apply"
+      approval: unattended
+  states:
+    PLAN:
+      kind: Action
+      action: host_state_plan
+      args:
+        name: web
+      transitions: []
+"#,
+        )
+        .unwrap();
+        workflow.tenant_id = team.clone();
+        let own = ExecutionId(run_of(&w, ALICE).await);
+        let mut run = w
+            .runs
+            .find_by_id_for_tenant(&tenant(ALICE), own)
+            .await
+            .unwrap()
+            .unwrap();
+        run.id = ExecutionId::new();
+        run.tenant_id = team.clone();
+        run.workflow_id = workflow.id;
+        w.runs.save_for_tenant(&team, &run).await.unwrap();
+        let workflows = InMemoryWorkflowRepository::new();
+        workflows.save_for_tenant(&team, &workflow).await.unwrap();
+        w.service = w.service.with_workflow_repository(Arc::new(workflows));
+        started_by = Some(run.id.0);
+    }
+    let machine = harness_workload();
+    let agent = AgentId::new();
+    let mut execution = Execution::new_with_id(
+        ExecutionId::new(),
+        agent,
+        ExecutionInput {
+            intent: None,
+            input: json!({}),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: started_by,
+            attachments: Vec::new(),
+        },
+        5,
+        "gate-test-context".to_string(),
+    );
+    execution.tenant_id = team.clone();
+    execution.initiating_user_sub = Some(machine.subject(&team));
+    execution.workload_initiator = Some(machine);
+    let id = execution.id;
+    let contexts =
+        crate::infrastructure::security_context::InMemorySecurityContextRepository::new();
+    contexts.save(security_context("aegis.*")).await.unwrap();
+    w.service.security_context_repo = Arc::new(contexts);
+    w.service.execution_service = Arc::new(LogsTestExecutionService { execution });
+    w.service = w.service.with_tool_approvals(gate.clone());
+    (w, team, gate, (agent, id))
+}
+
+/// `tool` called by the machine's execution, through the whole pipeline.
+async fn machine_calls_host_state(
+    w: &World,
+    team: &TenantId,
+    (agent, execution): (AgentId, ExecutionId),
+    tool: &str,
+    args: Value,
+) -> Value {
+    match w
+        .service
+        .invoke_tool_internal(
+            &agent,
+            execution,
+            team.clone(),
+            1,
+            vec![],
+            tool.to_string(),
+            args,
+        )
+        .await
+    {
+        Ok(ToolInvocationResult::Direct(v)) => v,
+        other => panic!("{tool} answered {other:?}"),
+    }
+}
+
+/// A machine of the team has no role in it. Its apply of a host state waits
+/// for a card the team's managers alone answer, and runs on a manager's yes
+/// (ADR-164 W9).
+#[tokio::test]
+async fn a_machines_host_state_apply_in_a_team_runs_on_a_managers_yes() {
+    use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId};
+    let (w, team, gate, machine) = team_with_a_host_state_machine(false).await;
+    let host = edge(&team, &[]);
+    w.edges.upsert(&host).await.unwrap();
+    let manifest = format!(
+        "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: motd }}\nspec:\n  \
+         target: {{ Node: {} }}\n  resources:\n    \
+         - {{ id: motd, kind: file, path: /etc/motd, content: hi }}\n",
+        host.node_id
+    );
+    let saved = host_state_in_team(
+        &w,
+        ALICE,
+        &team,
+        "aegis.host_state.create",
+        json!({ "manifest_yaml": manifest }),
+    )
+    .await;
+    assert_eq!(saved["host_state"]["version"], 1, "{saved}");
+    let (guard, seen) = hub(&w, host.node_id, |_, args| {
+        let motd = json!({ "id": "motd", "kind": "file", "status": "changed", "diff": "" });
+        json!({ "check": args["check"], "changed": 1, "failed": 0, "resources": [motd] })
+    });
+
+    let held = machine_calls_host_state(
+        &w,
+        &team,
+        machine,
+        "aegis.host_state.apply",
+        json!({ "name": "motd" }),
+    )
+    .await;
+    assert_eq!(held["status"], "approval_pending", "{held}");
+    let card = ToolApprovalId::from_string(held["approval_id"].as_str().unwrap()).unwrap();
+    let refused = gate
+        .decide(card, &team, CAROL, ToolApprovalDecision::Once, &w.service)
+        .await;
+    assert!(refused.is_err(), "a plain member answered: {refused:?}");
+
+    let ran = gate
+        .decide(card, &team, BOB, ToolApprovalDecision::Once, &w.service)
+        .await
+        .unwrap();
+    assert_eq!(ran.error, None);
+    let result = ran.result.unwrap_or_default();
+    assert_eq!(result["failed_hosts"], 0, "{result}");
+    drop(guard);
+    assert_eq!(seen.await.unwrap().len(), 1, "applied once, on the yes");
+}
+
+/// A machine's change that waits for no card has no one to say yes to it:
+/// it is refused, the sentence naming who may do it, and nothing changes.
+#[tokio::test]
+async fn a_machines_host_state_change_that_waits_for_no_card_is_refused_in_a_team() {
+    let (w, team, gate, machine) = team_with_a_host_state_machine(false).await;
+    for (tool, args) in [
+        (
+            "aegis.host_state.create",
+            json!({ "manifest_yaml": "not: a host state" }),
+        ),
+        (
+            "aegis.host_state.update",
+            json!({ "name": "web", "manifest_yaml": "not: a host state" }),
+        ),
+        ("aegis.host_state.archive", json!({ "name": "web" })),
+    ] {
+        let refused = machine_calls_host_state(&w, &team, machine, tool, args).await;
+        let sentence = refused["error"].as_str().unwrap_or_default();
+        assert!(sentence.contains("owner or an admin"), "{tool}: {refused}");
+    }
+    assert!(
+        gate.list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no card was raised"
+    );
+}
+
+/// A version declaring the apply unattended raises no card, so the call of
+/// a machine's run is refused as one that waits for none.
+#[tokio::test]
+async fn a_machines_unattended_host_state_apply_is_refused_in_a_team() {
+    let (w, team, _gate, machine) = team_with_a_host_state_machine(true).await;
+    let manifest = format!(
+        "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: motd }}\nspec:\n  \
+         target: {{ Node: {ENROLLED} }}\n  resources:\n    \
+         - {{ id: motd, kind: file, path: /etc/motd, content: hi }}\n"
+    );
+    let saved = host_state_in_team(
+        &w,
+        ALICE,
+        &team,
+        "aegis.host_state.create",
+        json!({ "manifest_yaml": manifest }),
+    )
+    .await;
+    assert_eq!(saved["host_state"]["version"], 1, "{saved}");
+    let refused = machine_calls_host_state(
+        &w,
+        &team,
+        machine,
+        "aegis.host_state.apply",
+        json!({ "name": "motd" }),
+    )
+    .await;
+    let sentence = refused["error"].as_str().unwrap_or_default();
+    assert!(sentence.contains("owner or an admin"), "{refused}");
+}
+
+/// A call that names no one, person or machine, changes no host state of a
+/// team's.
+#[tokio::test]
+async fn a_host_state_change_with_no_identity_is_refused_in_a_team() {
+    let (w, team) = team_world();
+    let scope = TenantScope::new(team, identity(ALICE).identity_kind);
+    for tool in [
+        "aegis.host_state.create",
+        "aegis.host_state.update",
+        "aegis.host_state.apply",
+        "aegis.host_state.archive",
+    ] {
+        let mut args = json!({});
+        let answer = w
+            .service
+            .invoke_aegis_host_state_tool(tool, &mut args, ExecutionId::new(), None, &scope)
+            .await;
+        let refused = match answer {
+            Ok(ToolInvocationResult::Direct(v)) => v,
+            other => panic!("{tool} answered {other:?}"),
+        };
+        let sentence = refused["error"].as_str().unwrap_or_default();
+        assert!(sentence.contains("owner or an admin"), "{tool}: {refused}");
     }
 }
 
@@ -1986,6 +3211,343 @@ async fn only_a_teams_owner_or_admin_is_issued_an_enrolment_token_in_the_team() 
         assert_eq!(issued["token"], TOKEN_MARKER, "{who}: {issued}");
     }
     assert_eq!(w.issuer.tenants(), vec![team.clone(), team]);
+}
+
+/// aegis-architecture ITEM-303 (ADR-111 clause 8, as ITEM-16, ITEM-183 and
+/// ITEM-213 read it): in a team's workspace only the team's owner or an
+/// admin changes its edge estate. A plain member's revoke, host change,
+/// group, spoke and ring changes and daemon release are refused, each
+/// before anything changes; the owner's and an admin's revoke pass; a
+/// member still lists the team's spokes and rings.
+#[tokio::test]
+async fn only_a_teams_owner_or_admin_changes_the_teams_edges() {
+    let (w, team) = team_world();
+    let hosts: Vec<EdgeDaemon> = (0..2).map(|_| edge(&team, &[])).collect();
+    for host in &hosts {
+        w.edges.upsert(host).await.unwrap();
+    }
+    let node = hosts[0].node_id.to_string();
+    for (tool, args) in [
+        ("aegis.edge.host.revoke", json!({ "node_id": node })),
+        (
+            "aegis.edge.host.update",
+            json!({ "node_id": node, "display_name": "renamed" }),
+        ),
+        (
+            "aegis.edge.group.create",
+            json!({ "name": "all", "selector": {} }),
+        ),
+        (
+            "aegis.edge.group.update",
+            json!({ "group_id": uuid::Uuid::new_v4().to_string() }),
+        ),
+        (
+            "aegis.edge.group.delete",
+            json!({ "group_id": uuid::Uuid::new_v4().to_string() }),
+        ),
+        ("aegis.edge.spoke.register", json!({})),
+        ("aegis.edge.spoke.delete", json!({ "spoke_id": node })),
+        ("aegis.edge.ring.declare", json!({})),
+        (
+            "aegis.edge.ring.delete",
+            json!({ "ring_id": uuid::Uuid::new_v4().to_string() }),
+        ),
+        ("aegis.edge.daemon.release", json!({ "release": release() })),
+    ] {
+        let refused = call_in_team(&w, CAROL, &team, tool, args).await;
+        let sentence = refused["error"].as_str().unwrap_or_default();
+        assert!(sentence.contains("owner or an admin"), "{tool}: {refused}");
+    }
+    for (who, host) in [(ALICE, &hosts[0]), (BOB, &hosts[1])] {
+        let revoked = call_in_team(
+            &w,
+            who,
+            &team,
+            "aegis.edge.host.revoke",
+            json!({ "node_id": host.node_id.to_string() }),
+        )
+        .await;
+        assert_eq!(
+            revoked["revoked"],
+            host.node_id.to_string(),
+            "{who}: {revoked}"
+        );
+    }
+    for tool in ["aegis.edge.spoke.list", "aegis.edge.ring.list"] {
+        let listed = call_in_team(&w, CAROL, &team, tool, json!({})).await;
+        assert!(listed.get("error").is_none(), "{tool}: {listed}");
+    }
+}
+
+/// The team's world, where `BOB` alone answers its machines' cards, and an
+/// execution a machine of the team started: its agent and its id. With
+/// `unattended`, a run of the team's whose version declares daemon release
+/// unattended.
+async fn team_with_a_machine(
+    unattended: bool,
+) -> (
+    World,
+    TenantId,
+    Arc<crate::application::tool_approval_service::ToolApprovalService>,
+    (AgentId, ExecutionId),
+) {
+    use super::super::approval_gate_tests::{harness_workload, security_context, FakeTeamManagers};
+    let (mut w, team) = team_world();
+    let managers = Arc::new(FakeTeamManagers::default());
+    managers.set(&team, BOB);
+    let gate = Arc::new(
+        crate::application::tool_approval_service::ToolApprovalService::new(
+            Arc::new(
+                crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository::new(),
+            ),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+        )
+        .with_workload_approvers(Arc::new(
+            crate::application::workload_identity_service::RegistryApprovers { managers },
+        )),
+    );
+    let mut started_by = None;
+    if unattended {
+        let mut workflow = WorkflowParser::parse_yaml(
+            r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: nightly
+  version: "1.0.0"
+spec:
+  initial_state: PLAN
+  approvals:
+    - tool_pattern: "aegis.edge.daemon.release"
+      approval: unattended
+  states:
+    PLAN:
+      kind: Action
+      action: host_state_plan
+      args:
+        name: web
+      transitions: []
+"#,
+        )
+        .unwrap();
+        workflow.tenant_id = team.clone();
+        let own = ExecutionId(run_of(&w, ALICE).await);
+        let mut run = w
+            .runs
+            .find_by_id_for_tenant(&tenant(ALICE), own)
+            .await
+            .unwrap()
+            .unwrap();
+        run.id = ExecutionId::new();
+        run.tenant_id = team.clone();
+        run.workflow_id = workflow.id;
+        w.runs.save_for_tenant(&team, &run).await.unwrap();
+        let workflows = InMemoryWorkflowRepository::new();
+        workflows.save_for_tenant(&team, &workflow).await.unwrap();
+        w.service = w.service.with_workflow_repository(Arc::new(workflows));
+        started_by = Some(run.id.0);
+    }
+    let machine = harness_workload();
+    let agent = AgentId::new();
+    let mut execution = Execution::new_with_id(
+        ExecutionId::new(),
+        agent,
+        ExecutionInput {
+            intent: None,
+            input: json!({}),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: started_by,
+            attachments: Vec::new(),
+        },
+        5,
+        "gate-test-context".to_string(),
+    );
+    execution.tenant_id = team.clone();
+    execution.initiating_user_sub = Some(machine.subject(&team));
+    execution.workload_initiator = Some(machine);
+    let id = execution.id;
+    let contexts =
+        crate::infrastructure::security_context::InMemorySecurityContextRepository::new();
+    contexts.save(security_context("aegis.*")).await.unwrap();
+    w.service.security_context_repo = Arc::new(contexts);
+    w.service.execution_service = Arc::new(LogsTestExecutionService { execution });
+    w.service = w.service.with_tool_approvals(gate.clone());
+    (w, team, gate, (agent, id))
+}
+
+/// `tool` called by the machine's execution, through the whole pipeline.
+async fn machine_calls(
+    w: &World,
+    team: &TenantId,
+    (agent, execution): (AgentId, ExecutionId),
+    tool: &str,
+    args: Value,
+) -> Value {
+    match w
+        .service
+        .invoke_tool_internal(
+            &agent,
+            execution,
+            team.clone(),
+            1,
+            vec![],
+            tool.to_string(),
+            args,
+        )
+        .await
+    {
+        Ok(ToolInvocationResult::Direct(v)) => v,
+        other => panic!("{tool} answered {other:?}"),
+    }
+}
+
+/// A machine of the team has no role in it. Its daemon release waits for a
+/// card the team's managers alone answer, and runs on a manager's yes
+/// (ADR-164 W9).
+#[tokio::test]
+async fn a_machines_daemon_release_in_a_team_runs_on_a_managers_yes() {
+    use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId};
+    let (w, team, gate, machine) = team_with_a_machine(false).await;
+    let hub_edge = edge(&team, &[SSH_HUB_CAPABILITY]);
+    let member = edge(&team, &[]);
+    w.edges.upsert(&hub_edge).await.unwrap();
+    w.edges.upsert(&member).await.unwrap();
+    let mut entry = registration("member-1", hub_edge.node_id);
+    entry["daemon"] = json!(member.node_id.to_string());
+    let registered = call_in_team(&w, ALICE, &team, "aegis.edge.spoke.register", entry).await;
+    assert!(registered.get("error").is_none(), "{registered}");
+    w.host_states
+        .put_secret(
+            &team,
+            "ssh/member-1",
+            [("private_key".to_string(), KEY_MARKER.to_string())].into(),
+        )
+        .await
+        .unwrap();
+    let (guard, seen) = hub(&w, hub_edge.node_id, installed);
+
+    let held = machine_calls(
+        &w,
+        &team,
+        machine,
+        "aegis.edge.daemon.release",
+        json!({ "target": { "Node": member.node_id.to_string() }, "release": release() }),
+    )
+    .await;
+    assert_eq!(held["status"], "approval_pending", "{held}");
+    let card = ToolApprovalId::from_string(held["approval_id"].as_str().unwrap()).unwrap();
+    let refused = gate
+        .decide(card, &team, CAROL, ToolApprovalDecision::Once, &w.service)
+        .await;
+    assert!(refused.is_err(), "a plain member answered: {refused:?}");
+
+    let ran = gate
+        .decide(card, &team, BOB, ToolApprovalDecision::Once, &w.service)
+        .await
+        .unwrap();
+    assert_eq!(ran.error, None);
+    let result = ran.result.unwrap_or_default();
+    assert_eq!(result["failed_hosts"], 0, "{result}");
+    drop(guard);
+    assert_eq!(seen.await.unwrap().len(), 1, "released once, on the yes");
+}
+
+/// A machine's change that waits for no card has no one to say yes to it:
+/// it is refused, the sentence naming who may do it, and nothing changes.
+#[tokio::test]
+async fn a_machines_edge_change_that_waits_for_no_card_is_refused_in_a_team() {
+    let (w, team, gate, machine) = team_with_a_machine(false).await;
+    let host = edge(&team, &[SSH_HUB_CAPABILITY]);
+    w.edges.upsert(&host).await.unwrap();
+    let node = host.node_id.to_string();
+    let other = uuid::Uuid::new_v4().to_string();
+    for (tool, args) in [
+        ("aegis.edge.host.revoke", json!({ "node_id": node })),
+        (
+            "aegis.edge.host.update",
+            json!({ "node_id": node, "name": "renamed" }),
+        ),
+        (
+            "aegis.edge.group.create",
+            json!({ "name": "all", "selector": { "tags": [] } }),
+        ),
+        (
+            "aegis.edge.group.update",
+            json!({ "group_id": other, "name": "x" }),
+        ),
+        ("aegis.edge.group.delete", json!({ "group_id": other })),
+        (
+            "aegis.edge.spoke.register",
+            registration("member-1", host.node_id),
+        ),
+        ("aegis.edge.spoke.delete", json!({ "spoke_id": other })),
+        (
+            "aegis.edge.ring.declare",
+            json!({ "name": "hubs", "members": [node] }),
+        ),
+        ("aegis.edge.ring.delete", json!({ "ring_id": other })),
+    ] {
+        let refused = machine_calls(&w, &team, machine, tool, args).await;
+        let sentence = refused["error"].as_str().unwrap_or_default();
+        assert!(sentence.contains("owner or an admin"), "{tool}: {refused}");
+    }
+    assert!(w.edges.get(&host.node_id).await.unwrap().is_some());
+    assert!(
+        gate.list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no card was raised"
+    );
+}
+
+/// A version declaring the release unattended raises no card, so the call
+/// of a machine's run is refused as one that waits for none.
+#[tokio::test]
+async fn a_machines_unattended_daemon_release_is_refused_in_a_team() {
+    let (w, team, _gate, machine) = team_with_a_machine(true).await;
+    let refused = machine_calls(
+        &w,
+        &team,
+        machine,
+        "aegis.edge.daemon.release",
+        json!({ "target": { "Node": ENROLLED }, "release": release() }),
+    )
+    .await;
+    let sentence = refused["error"].as_str().unwrap_or_default();
+    assert!(sentence.contains("owner or an admin"), "{refused}");
+}
+
+/// A call that names no one, person or machine, changes nothing in a team.
+#[tokio::test]
+async fn an_edge_change_with_no_identity_is_refused_in_a_team() {
+    let (w, team) = team_world();
+    let scope = TenantScope::new(team, identity(ALICE).identity_kind);
+    for tool in [
+        "aegis.edge.host.revoke",
+        "aegis.edge.host.update",
+        "aegis.edge.group.create",
+        "aegis.edge.group.update",
+        "aegis.edge.group.delete",
+        "aegis.edge.spoke.register",
+        "aegis.edge.spoke.delete",
+        "aegis.edge.ring.declare",
+        "aegis.edge.ring.delete",
+        "aegis.edge.daemon.release",
+    ] {
+        let mut args = json!({});
+        let answer = w
+            .service
+            .invoke_aegis_edge_spoke_tool(tool, &mut args, ExecutionId::new(), None, &scope)
+            .await;
+        let refused = match answer {
+            Ok(ToolInvocationResult::Direct(v)) => v,
+            other => panic!("{tool} answered {other:?}"),
+        };
+        let sentence = refused["error"].as_str().unwrap_or_default();
+        assert!(sentence.contains("owner or an admin"), "{tool}: {refused}");
+    }
 }
 
 /// A bootstrap issues an enrolment token too: a plain member is refused it

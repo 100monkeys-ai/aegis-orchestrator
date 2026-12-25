@@ -247,8 +247,7 @@ pub struct StandardIamService {
 }
 
 /// 1 for a realm people sign in to whose settings name none of its own
-/// clients, so that this node takes any client's token as the person's own
-/// session; 0 for one that names them. Set once, at start.
+/// clients; 0 for one that names them. Set once, at start.
 pub const REALM_TAKES_ANY_CLIENT_METRIC: &str = "aegis_iam_realm_takes_any_client";
 
 /// Report whether `realm`, one that people sign in to, names its `own`
@@ -263,7 +262,7 @@ fn report_first_party_clients(realm: &IdentityRealm, own: &[String]) {
     if any {
         tracing::error!(
             realm = %realm.realm_slug,
-            "spec.iam.realms names no first_party_clients for this realm: this node takes a token of ANY client registered there as the person's own session. Name the realm's own clients"
+            "spec.iam.realms names no first_party_clients for this realm. Name the realm's own clients."
         );
     }
 }

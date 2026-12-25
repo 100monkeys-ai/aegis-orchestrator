@@ -38,7 +38,7 @@ use aegis_orchestrator_core::domain::execution::{
 };
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::rate_limit::{
-    tier_defaults, RateLimitEnforcer, RateLimitPolicy, RateLimitPolicyResolver,
+    tier_defaults, RateLimitBucket, RateLimitEnforcer, RateLimitPolicy, RateLimitPolicyResolver,
     RateLimitResourceType, RateLimitScope,
 };
 use aegis_orchestrator_core::domain::repository::{AgentVersion, WorkflowRepository};
@@ -249,6 +249,60 @@ async fn a_pro_subscribers_dispatched_model_call_after_600_today_is_allowed() {
         decision.allowed,
         "Rate limit exceeded for LLM calls{retry_hint}"
     );
+}
+
+/// The limit of a person's model calls in a day, as the resolver answers it.
+async fn daily_model_calls(pool: &PgPool, identity: &UserIdentity, tenant: &TenantId) -> u64 {
+    resolver(pool)
+        .resolve_policy(identity, tenant, &RateLimitResourceType::LlmCall)
+        .await
+        .expect("resolve the policy")
+        .windows[&RateLimitBucket::Daily]
+        .limit
+}
+
+/// ADR-072 §4: the user's override, else the tenant's, else the tier's
+/// default, each read as the one above it is removed.
+#[tokio::test]
+async fn a_users_override_beats_the_tenants_which_beats_the_tiers_default() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (sub, tenant) = subscriber();
+    subscribed(&db.pool, &sub, &tenant, "pro").await;
+    let identity = consumer(&sub, &tenant, ZaruTier::Pro);
+    sqlx::query(
+        "INSERT INTO rate_limit_overrides (tenant_id, user_id, resource_type, bucket, limit_value) \
+         VALUES ($1, NULL, 'llm_call', 'daily', 20), (NULL, $2, 'llm_call', 'daily', 7)",
+    )
+    .bind(tenant.as_str())
+    .bind(&sub)
+    .execute(&db.pool)
+    .await
+    .expect("store both overrides");
+
+    let with_both = daily_model_calls(&db.pool, &identity, &tenant).await;
+    sqlx::query("DELETE FROM rate_limit_overrides WHERE user_id = $1")
+        .bind(&sub)
+        .execute(&db.pool)
+        .await
+        .expect("remove the user's override");
+    let with_the_tenants = daily_model_calls(&db.pool, &identity, &tenant).await;
+    sqlx::query("DELETE FROM rate_limit_overrides WHERE tenant_id = $1")
+        .bind(tenant.as_str())
+        .execute(&db.pool)
+        .await
+        .expect("remove the tenant's override");
+    let with_none = daily_model_calls(&db.pool, &identity, &tenant).await;
+    db.remove().await;
+
+    let default = tier_defaults(&ZaruTier::Pro)
+        .into_iter()
+        .find(|policy| policy.resource_type == RateLimitResourceType::LlmCall)
+        .expect("Pro has a default for model calls")
+        .windows[&RateLimitBucket::Daily]
+        .limit;
+    assert_eq!((with_both, with_the_tenants, with_none), (7, 20, default));
 }
 
 /// Every schedule start of this test is refused only by a call it makes.

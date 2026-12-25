@@ -1168,6 +1168,7 @@ mod tests {
             opened_at: Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         });
 
         let mut saw_live_storage = false;
@@ -1382,6 +1383,7 @@ mod tests {
             opened_at: Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         });
         event_bus.publish_drift_event(crate::domain::events::DriftEvent::OrphanSubscription {
             tenant_id: tenant_b.clone(),
@@ -1408,6 +1410,7 @@ mod tests {
             opened_at: Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         });
 
         let mut own = false;
@@ -1491,6 +1494,7 @@ mod tests {
             violated_at: Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         });
 
         let next = timeout(Duration::from_secs(2), stream.next())
@@ -1634,6 +1638,7 @@ mod tests {
             violated_at: Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         });
         event_bus.publish_storage_event(StorageEvent::FileOpened {
             execution_id: None,
@@ -1644,6 +1649,7 @@ mod tests {
             opened_at: Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         });
 
         // Then publish one event that DOES belong to tenant-A's execution; the
@@ -1658,6 +1664,7 @@ mod tests {
             opened_at: Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         });
 
         let next = timeout(Duration::from_secs(2), stream.next())

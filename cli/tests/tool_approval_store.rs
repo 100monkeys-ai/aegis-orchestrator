@@ -1972,6 +1972,39 @@ async fn a_persons_listing_decrypts_only_what_it_shows() {
     db.remove().await;
 }
 
+/// ADR-111 clause 8 (aegis-architecture ITEM-303): the card of a team's
+/// `host-admin` step reaches the team's approvers' list, whoever started the
+/// run, and no other member's.
+#[tokio::test]
+async fn a_teams_host_admin_step_reaches_the_approvers_list() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = repo(&db.pool);
+    let mut step = request_in(None);
+    step.tool_name = "aegis.edge.fleet.invoke".to_string();
+    step.security_context_name = "aegis-system-team-host-admin-step".to_string();
+    repo.insert_request(&step).await.unwrap();
+    for (workloads, expected) in [(true, vec![step.id]), (false, Vec::new())] {
+        let listed: Vec<_> = repo
+            .list_requests_for_user(
+                &tenant(),
+                "another-member",
+                workloads,
+                None,
+                aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+                aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(listed, expected, "approver: {workloads}");
+    }
+    db.remove().await;
+}
+
 /// AEGIS ADR-164 W9 (migration 095): a workload's request keeps the
 /// workload that made it, read back by id; the tenant's approvers' list
 /// holds it beside their own requests, and no other list does; a person's

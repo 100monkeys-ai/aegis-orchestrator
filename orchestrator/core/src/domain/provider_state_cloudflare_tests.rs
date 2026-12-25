@@ -195,6 +195,72 @@ fn a_value_never_escapes_its_literal() {
     );
 }
 
+const ZONE_SETTINGS_STATE: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: zone-settings }
+spec:
+  provider: cloudflare
+  resources:
+    - { id: origin-pulls, kind: zone_setting, zone: myzaru.com, setting: tls_client_auth, value: "on" }
+    - { id: encryption, kind: zone_setting, zone: myzaru.com, setting: ssl, value: strict }
+"#;
+
+/// A zone's setting is one object of its zone, read and patched: it is never
+/// created or deleted, and it needs no account.
+#[test]
+fn a_zone_setting_is_patched_in_its_zone() {
+    let m = parse(ZONE_SETTINGS_STATE).expect("valid");
+    let all = wants(&m, true);
+    for (i, setting, value) in [(0, "tls_client_auth", "on"), (1, "ssl", "strict")] {
+        let w = &all[i].1;
+        assert_eq!(w["scope"], "zone");
+        assert_eq!(w["zone"], "myzaru.com");
+        assert_eq!(w["account"], Value::Null);
+        assert_eq!(w["single"], true);
+        assert_eq!(w["list"], format!("settings/{setting}"));
+        assert_eq!(w["body"], json!({ "value": value }));
+        assert_eq!(w["create"], Value::Null);
+        assert_eq!(w["update"], json!({ "method": "PATCH", "path": "" }));
+        assert_eq!(w["delete"], Value::Null);
+    }
+}
+
+/// Only a listed setting with one of its own values is taken, so a state
+/// cannot reach any other path of the zone.
+#[test]
+fn bad_zone_settings_are_refused_with_every_problem() {
+    let bad = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: bad-settings }
+spec:
+  provider: cloudflare
+  resources:
+    - { id: a, kind: zone_setting, setting: ssl, value: strict }
+    - { id: b, kind: zone_setting, zone: myzaru.com, value: "on" }
+    - { id: c, kind: zone_setting, zone: myzaru.com, setting: development_mode, value: "on" }
+    - { id: d, kind: zone_setting, zone: myzaru.com, setting: "../dns_records", value: "on" }
+    - { id: e, kind: zone_setting, zone: myzaru.com, setting: ssl, value: "on" }
+    - { id: f, kind: zone_setting, zone: myzaru.com, setting: tls_client_auth, value: true }
+    - { id: g, kind: zone_setting, zone: myzaru.com, setting: tls_client_auth }
+    - { id: h, kind: zone_setting, zone: myzaru.com, setting: ssl, state: absent }
+"#;
+    let p = parse(bad).unwrap_err();
+    for needle in [
+        "[0] (zone_setting): needs zone",
+        "[1] (zone_setting): needs setting",
+        "[2] (zone_setting): setting \"development_mode\" is not one of",
+        "[3] (zone_setting): setting \"../dns_records\" is not one of",
+        "[4] (zone_setting): value of ssl must be one of off, flexible, full, strict",
+        "[5] (zone_setting): value of tls_client_auth must be one of on, off",
+        "[6] (zone_setting): value of tls_client_auth must be one of on, off",
+        "[7] (zone_setting): a zone's setting cannot be absent",
+    ] {
+        assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
+    }
+}
+
 #[test]
 fn bad_workers_and_pages_resources_are_refused_with_every_problem() {
     let bad = r#"

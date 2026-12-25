@@ -304,10 +304,13 @@ fn read_whole_number(
 pub fn invoke_cmd_run(
     args: &Value,
     _execution_id: ExecutionId,
+    context_denylist: &[String],
 ) -> Result<ToolInvocationResult, SealSessionError> {
     // Never an empty denylist: the default env_var_denylist always applies
-    // (zaru ITEM-1482).
-    let action = DispatchEncoder::encode(args, &default_env_var_denylist())?;
+    // (zaru ITEM-1482), and the context's own entries on top (ADR-040).
+    let mut denylist = default_env_var_denylist();
+    denylist.extend_from_slice(context_denylist);
+    let action = DispatchEncoder::encode(args, &denylist)?;
     Ok(ToolInvocationResult::DispatchRequired(action))
 }
 
@@ -560,6 +563,7 @@ mod tests {
                 }
             }),
             ExecutionId::new(),
+            &[],
         )
         .expect("cmd.run call must encode");
         let ToolInvocationResult::DispatchRequired(DispatchAction::Exec { env_additions, .. }) =
@@ -579,6 +583,42 @@ mod tests {
         );
     }
 
+    /// zaru ITEM-1482, ADR-040 §Environment Variable Scrubbing:
+    /// `invoke_cmd_run` drops the names of the context's env_var_denylist on
+    /// top of the default one.
+    #[test]
+    fn invoke_cmd_run_drops_the_context_env_var_denylist_names() {
+        let result = invoke_cmd_run(
+            &json!({
+                "command": "python run.py",
+                "env_additions": {
+                    "DEPLOY_KEY": "x",
+                    "VENDOR_TOKEN": "x",
+                    "LD_PRELOAD": "/tmp/x.so",
+                    "INTENT_INPUTS": "{}"
+                }
+            }),
+            ExecutionId::new(),
+            &["DEPLOY_KEY".to_string(), "VENDOR_*".to_string()],
+        )
+        .expect("cmd.run call must encode");
+        let ToolInvocationResult::DispatchRequired(DispatchAction::Exec { env_additions, .. }) =
+            result
+        else {
+            panic!("expected an exec dispatch");
+        };
+        for key in ["DEPLOY_KEY", "VENDOR_TOKEN", "LD_PRELOAD"] {
+            assert!(
+                !env_additions.contains_key(key),
+                "{key} was forwarded: {env_additions:?}"
+            );
+        }
+        assert_eq!(
+            env_additions.get("INTENT_INPUTS").map(String::as_str),
+            Some("{}")
+        );
+    }
+
     /// The inner loop classifies `MalformedPayload` as recoverable and feeds
     /// `Tool execution error: {e}` back to the model; the text it shows names
     /// the field and what was received.
@@ -587,6 +627,7 @@ mod tests {
         let err = match invoke_cmd_run(
             &json!({"command": "env", "env_additions": "INTENT_INPUTS=x"}),
             ExecutionId::new(),
+            &[],
         ) {
             Err(e) => e,
             Ok(_) => panic!("expected a refusal"),

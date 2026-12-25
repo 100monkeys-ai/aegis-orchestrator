@@ -17,11 +17,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use aegis_orchestrator_core::domain::events::RateLimitEvent;
 use aegis_orchestrator_core::domain::rate_limit::{
-    RateLimitBucket, RateLimitPolicy, RateLimitResourceType, RateLimitScope, RateLimitWindow,
+    RateLimitBucket, RateLimitEnforcer, RateLimitPolicy, RateLimitResourceType, RateLimitScope,
+    RateLimitWindow,
 };
 use aegis_orchestrator_core::domain::tenant::TenantId;
-use aegis_orchestrator_core::infrastructure::rate_limit::PostgresWindowEnforcer;
+use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus, EventReceiver};
+use aegis_orchestrator_core::infrastructure::rate_limit::{
+    CompositeRateLimitEnforcer, GovernorBurstEnforcer, PostgresWindowEnforcer,
+};
 use chrono::{Duration, Utc};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use uuid::Uuid;
@@ -135,6 +140,147 @@ async fn window_opened(pool: &PgPool, bucket: &str, ago: Duration) {
     .execute(pool)
     .await
     .expect("store a charge");
+}
+
+/// The daemon's enforcer, burst first and then the stored windows, and what
+/// it publishes.
+fn enforcer_with_events(pool: &PgPool) -> (CompositeRateLimitEnforcer, EventReceiver) {
+    let bus = Arc::new(EventBus::new(16));
+    let events = bus.subscribe();
+    let enforcer = CompositeRateLimitEnforcer::new(
+        Arc::new(GovernorBurstEnforcer::new()),
+        Arc::new(PostgresWindowEnforcer::new(pool.clone())),
+    )
+    .with_event_bus(bus);
+    (enforcer, events)
+}
+
+/// The rate-limit events published so far.
+fn published(events: &mut EventReceiver) -> Vec<RateLimitEvent> {
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let DomainEvent::RateLimit(event) = event {
+            seen.push(event);
+        }
+    }
+    seen
+}
+
+#[tokio::test]
+async fn the_second_tool_call_in_a_minute_of_one_is_refused_and_published() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (enforcer, mut events) = enforcer_with_events(&db.pool);
+    let mut policy = policy(&[(RateLimitBucket::PerMinute, 1)]);
+    policy.resource_type = RateLimitResourceType::SealToolCall {
+        tool_pattern: "web.search".into(),
+    };
+
+    let first = enforcer
+        .check_and_increment(&scope(), &policy, 1)
+        .await
+        .expect("check the first call");
+    assert!(first.allowed, "the first call of a minute of one");
+    published(&mut events);
+
+    let second = enforcer
+        .check_and_increment(&scope(), &policy, 1)
+        .await
+        .expect("check the second call");
+    let seen = published(&mut events);
+    db.remove().await;
+
+    assert!(!second.allowed, "the second call of a minute of one");
+    assert_eq!(second.exhausted_bucket, Some(RateLimitBucket::PerMinute));
+    match seen.as_slice() {
+        [RateLimitEvent::Exceeded {
+            user_id,
+            resource_type,
+            bucket,
+            limit,
+            ..
+        }] => {
+            assert_eq!(user_id.as_deref(), Some("person-1"));
+            assert!(resource_type.contains("web.search"), "{resource_type}");
+            assert_eq!((bucket.as_str(), *limit), ("PerMinute", 1));
+        }
+        other => panic!("one refusal must be published, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_second_run_in_a_day_of_one_is_refused_and_published() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (enforcer, mut events) = enforcer_with_events(&db.pool);
+    // The hour has room: the day alone refuses.
+    let policy = policy(&[(RateLimitBucket::Hourly, 100), (RateLimitBucket::Daily, 1)]);
+
+    let first = enforcer
+        .check_and_increment(&scope(), &policy, 1)
+        .await
+        .expect("check the first run");
+    assert!(first.allowed, "the first run of a day of one");
+    published(&mut events);
+
+    let second = enforcer
+        .check_and_increment(&scope(), &policy, 1)
+        .await
+        .expect("check the second run");
+    let seen = published(&mut events);
+    db.remove().await;
+
+    assert!(!second.allowed, "the second run of a day of one");
+    assert_eq!(second.exhausted_bucket, Some(RateLimitBucket::Daily));
+    match seen.as_slice() {
+        [RateLimitEvent::Exceeded { bucket, limit, .. }] => {
+            assert_eq!((bucket.as_str(), *limit), ("Daily", 1));
+        }
+        other => panic!("one refusal must be published, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_fourth_charge_in_a_day_of_five_publishes_a_warning() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (enforcer, mut events) = enforcer_with_events(&db.pool);
+    let policy = policy(&[(RateLimitBucket::Daily, 5)]);
+
+    for _ in 1..=3 {
+        enforcer
+            .check_and_increment(&scope(), &policy, 1)
+            .await
+            .expect("check a charge");
+    }
+    let below = published(&mut events);
+    let fourth = enforcer
+        .check_and_increment(&scope(), &policy, 1)
+        .await
+        .expect("check the fourth charge");
+    let at = published(&mut events);
+    db.remove().await;
+
+    assert!(below.is_empty(), "nothing is told below 80%: {below:?}");
+    assert!(fourth.allowed, "a warning refuses nothing");
+    match at.as_slice() {
+        [RateLimitEvent::Warning {
+            bucket,
+            limit,
+            current,
+            threshold_percent,
+            ..
+        }] => {
+            assert_eq!(
+                (bucket.as_str(), *limit, *current, *threshold_percent),
+                ("Daily", 5, 4, 80)
+            );
+        }
+        other => panic!("one warning must be published at 80%, got {other:?}"),
+    }
 }
 
 #[tokio::test]

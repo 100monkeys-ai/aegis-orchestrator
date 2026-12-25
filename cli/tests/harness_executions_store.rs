@@ -197,6 +197,7 @@ async fn a_harness_childs_storage_events_are_kept_under_it() {
         attempted_at: at(1),
         caller_node_id: None,
         host_node_id: None,
+        transport: None,
     };
     events.save_for_harness(&event).await.unwrap();
     let owner: (Option<Uuid>, Option<Uuid>) =

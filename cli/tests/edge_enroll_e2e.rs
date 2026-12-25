@@ -652,8 +652,7 @@ async fn enroll_keeps_the_controller_keys_twice() {
 }
 
 /// zaru ITEM-1864: an enrolment that is given no keys, or no document an edge
-/// can pin, fails before the edge has a token, so no edge enrolled from here
-/// on runs commands without checking their seal.
+/// can pin, fails before the edge has a token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enroll_without_controller_keys_fails_and_leaves_no_token() {
     for keys in ["", "<html>", r#"{"iss":"https://c.example","keys":[]}"#] {

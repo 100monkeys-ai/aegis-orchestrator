@@ -2577,16 +2577,26 @@ impl InnerLoopService {
                         Err(e) => {
                             tracing::warn!(
                                 error = %e,
-                                "Rate limit enforcement error for LlmCall (allowing call)"
+                                "Rate limit enforcement error for LlmCall: the call is refused (aegis-architecture ITEM-297)"
                             );
+                            return Err(crate::domain::rate_limit::RateLimitUnchecked::new(
+                                resource_type.clone(),
+                                scope.clone(),
+                            )
+                            .into());
                         }
                         Ok(_) => {} // allowed
                     },
                     Err(e) => {
                         tracing::warn!(
                             error = %e,
-                            "Rate limit policy resolution failed for LlmCall (allowing call)"
+                            "Rate limit policy resolution failed for LlmCall: the call is refused (aegis-architecture ITEM-297)"
                         );
+                        return Err(crate::domain::rate_limit::RateLimitUnchecked::new(
+                            resource_type.clone(),
+                            scope.clone(),
+                        )
+                        .into());
                     }
                 }
             }

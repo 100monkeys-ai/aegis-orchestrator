@@ -132,6 +132,22 @@ pub enum ImageManagementEvent {
     },
 }
 
+/// The transport frontend an FSAL operation arrived over (AEGIS ADR-107,
+/// Implementation Layer 1). It is an observability annotation on a
+/// [`StorageEvent`]: no authorization or policy logic branches on it. An
+/// event carries `None` when the operation came through no mount (a tool, a
+/// person's own operation, a cross-node call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportType {
+    /// The NFS server gateway (ADR-036).
+    Nfs,
+    /// The FUSE daemon (ADR-107).
+    Fuse,
+    /// The FUSE logic behind `virtiofsd` (ADR-107 D7).
+    VirtioFs,
+}
+
 /// File-level audit events published by the NFS Server Gateway FSAL (ADR-036).
 ///
 /// These complement [`VolumeEvent`] (which tracks volume lifecycle) by recording
@@ -160,6 +176,9 @@ pub enum StorageEvent {
         caller_node_id: Option<NodeId>,
         /// Node that executed the storage operation (`None` for local operations).
         host_node_id: Option<NodeId>,
+        /// The transport the operation arrived over (see [`TransportType`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<TransportType>,
     },
     FileRead {
         execution_id: Option<ExecutionId>,
@@ -179,6 +198,9 @@ pub enum StorageEvent {
         caller_node_id: Option<NodeId>,
         /// Node that executed the storage operation (`None` for local operations).
         host_node_id: Option<NodeId>,
+        /// The transport the operation arrived over (see [`TransportType`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<TransportType>,
     },
     FileWritten {
         execution_id: Option<ExecutionId>,
@@ -199,6 +221,9 @@ pub enum StorageEvent {
         caller_node_id: Option<NodeId>,
         /// Node that executed the storage operation (`None` for local operations).
         host_node_id: Option<NodeId>,
+        /// The transport the operation arrived over (see [`TransportType`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<TransportType>,
     },
     FileClosed {
         execution_id: Option<ExecutionId>,
@@ -210,6 +235,9 @@ pub enum StorageEvent {
         caller_node_id: Option<NodeId>,
         /// Node that executed the storage operation (`None` for local operations).
         host_node_id: Option<NodeId>,
+        /// The transport the operation arrived over (see [`TransportType`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<TransportType>,
     },
     DirectoryListed {
         execution_id: Option<ExecutionId>,
@@ -227,6 +255,9 @@ pub enum StorageEvent {
         caller_node_id: Option<NodeId>,
         /// Node that executed the storage operation (`None` for local operations).
         host_node_id: Option<NodeId>,
+        /// The transport the operation arrived over (see [`TransportType`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<TransportType>,
     },
     FileCreated {
         execution_id: Option<ExecutionId>,
@@ -243,6 +274,9 @@ pub enum StorageEvent {
         caller_node_id: Option<NodeId>,
         /// Node that executed the storage operation (`None` for local operations).
         host_node_id: Option<NodeId>,
+        /// The transport the operation arrived over (see [`TransportType`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<TransportType>,
     },
     FileDeleted {
         execution_id: Option<ExecutionId>,
@@ -260,12 +294,18 @@ pub enum StorageEvent {
         caller_node_id: Option<NodeId>,
         /// Node that executed the storage operation (`None` for local operations).
         host_node_id: Option<NodeId>,
+        /// The transport the operation arrived over (see [`TransportType`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<TransportType>,
     },
     PathTraversalBlocked {
         execution_id: Option<ExecutionId>,
         workflow_execution_id: Option<uuid::Uuid>,
         attempted_path: String,
         blocked_at: DateTime<Utc>,
+        /// The transport the operation arrived over (see [`TransportType`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<TransportType>,
     },
     FilesystemPolicyViolation {
         execution_id: Option<ExecutionId>,
@@ -279,6 +319,9 @@ pub enum StorageEvent {
         caller_node_id: Option<NodeId>,
         /// Node that executed the storage operation (`None` for local operations).
         host_node_id: Option<NodeId>,
+        /// The transport the operation arrived over (see [`TransportType`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<TransportType>,
     },
     QuotaExceeded {
         execution_id: Option<ExecutionId>,
@@ -297,6 +340,9 @@ pub enum StorageEvent {
         caller_node_id: Option<NodeId>,
         /// Node that executed the storage operation (`None` for local operations).
         host_node_id: Option<NodeId>,
+        /// The transport the operation arrived over (see [`TransportType`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<TransportType>,
     },
     UnauthorizedVolumeAccess {
         execution_id: Option<ExecutionId>,
@@ -307,6 +353,9 @@ pub enum StorageEvent {
         caller_node_id: Option<NodeId>,
         /// Node that executed the storage operation (`None` for local operations).
         host_node_id: Option<NodeId>,
+        /// The transport the operation arrived over (see [`TransportType`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<TransportType>,
     },
 }
 
@@ -325,6 +374,24 @@ impl StorageEvent {
             | StorageEvent::FilesystemPolicyViolation { execution_id, .. }
             | StorageEvent::QuotaExceeded { execution_id, .. }
             | StorageEvent::UnauthorizedVolumeAccess { execution_id, .. } => *execution_id,
+        }
+    }
+
+    /// The transport frontend the operation arrived over, when it came
+    /// through a mount.
+    pub fn transport(&self) -> Option<TransportType> {
+        match self {
+            StorageEvent::FileOpened { transport, .. }
+            | StorageEvent::FileRead { transport, .. }
+            | StorageEvent::FileWritten { transport, .. }
+            | StorageEvent::FileClosed { transport, .. }
+            | StorageEvent::DirectoryListed { transport, .. }
+            | StorageEvent::FileCreated { transport, .. }
+            | StorageEvent::FileDeleted { transport, .. }
+            | StorageEvent::PathTraversalBlocked { transport, .. }
+            | StorageEvent::FilesystemPolicyViolation { transport, .. }
+            | StorageEvent::QuotaExceeded { transport, .. }
+            | StorageEvent::UnauthorizedVolumeAccess { transport, .. } => *transport,
         }
     }
 }
@@ -1713,6 +1780,16 @@ pub enum DriftEvent {
         matches: Vec<String>,
         detected_at: DateTime<Utc>,
     },
+    /// A user's `team_memberships` claim could not be written after
+    /// `attempts` tries (zaru ITEM-1500): until it is, the user's tokens
+    /// may still name a team they left or one that was suspended, and the
+    /// MCP gate admits team context on the claim alone (DEC-115 clause 2).
+    TeamMembershipsSyncFailed {
+        user_sub: String,
+        attempts: u32,
+        error: String,
+        detected_at: DateTime<Utc>,
+    },
 }
 
 /// Rate limit enforcement events (ADR-072).
@@ -1962,6 +2039,7 @@ mod tests {
             opened_at: Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         };
         let json = serde_json::to_string(&event).unwrap();
         let deserialized: StorageEvent = serde_json::from_str(&json).unwrap();
@@ -1991,6 +2069,7 @@ mod tests {
             exceeded_at: Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         };
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains("QuotaExceeded"));

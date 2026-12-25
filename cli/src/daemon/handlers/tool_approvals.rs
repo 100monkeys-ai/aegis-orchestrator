@@ -1246,6 +1246,27 @@ mod tests {
         assert!(f.runner.ran.lock().unwrap().is_empty(), "deny runs nothing");
     }
 
+    /// AEGIS DEC-73 c14 (CLAUSE-1075; aegis-architecture ITEM-260): an
+    /// `aegis:readonly` operator's own session holding
+    /// `tool_approval:decide` neither approves nor rejects a tool approval
+    /// (403), and nothing runs; the request's own user still answers.
+    #[tokio::test]
+    async fn an_aegis_readonly_operator_decides_no_tool_approval() {
+        let f = fixture(&[
+            ("owner", owner(), SCOPES),
+            ("ro", operator(AegisRole::Readonly), SCOPES),
+        ])
+        .await;
+        let id = pending(&f.service, json!({"mailbox": "b-1"})).await;
+        for decision in ["once", "always", "deny", "always_deny"] {
+            let (status, body) = decide(&f, "ro", id, decision).await;
+            assert_eq!(status, 403, "readonly {decision}: {body}");
+        }
+        assert!(f.runner.ran.lock().unwrap().is_empty(), "nothing ran");
+        let (status, body) = decide(&f, "owner", id, "once").await;
+        assert_eq!(status, 200, "{body}");
+    }
+
     #[tokio::test]
     async fn the_scopes_are_required() {
         let f = fixture(&[

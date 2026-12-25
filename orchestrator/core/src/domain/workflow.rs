@@ -2158,9 +2158,9 @@ impl StateOutcome {
 
 // ─── CI/CD Container Value Objects (ADR-050) ─────────────────────────────────
 
-// ContainerVolumeMount and ContainerResources are owned by BC-2 (Execution/Runtime)
-// and re-exported here for backward compatibility with existing consumers.
-pub use crate::domain::runtime::{ContainerResources, ContainerVolumeMount};
+// ContainerVolumeMount and ContainerResources are owned by BC-2
+// (Execution/Runtime): what needs them imports them from there (ADR-070 §2).
+use crate::domain::runtime::{ContainerResources, ContainerVolumeMount};
 
 /// Retry configuration for a ContainerRun step
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]

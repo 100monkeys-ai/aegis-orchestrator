@@ -205,6 +205,18 @@ impl StandardRegisterWorkflowUseCase {
         // acknowledged (AEGIS ADR-164, Update of 2026-12-16, item 3).
         check_registration_consent(workflow, consent)?;
 
+        // aegis-architecture ITEM-229: a schema that references anything
+        // outside itself is refused when it is registered, never stored or
+        // sent to the worker.
+        if let Some(refusal) = workflow.metadata.input_schema.as_ref().and_then(|schema| {
+            crate::domain::schema_reference::external_reference_refusal(
+                "metadata.input_schema",
+                schema,
+            )
+        }) {
+            anyhow::bail!("{refusal}");
+        }
+
         // A model step's `model:<class>/<name>` image becomes the registry's
         // pinned image before anything is stored or sent to the worker, so
         // the step container and its ContainerRunStarted event name the
@@ -524,7 +536,14 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
             .await?
             .register_workflow(&temporal_definition)
             .await
-            .context("Failed to register workflow with Temporal server")?;
+            .map_err(|e| {
+                // The platform's own fault is told in its own sentence.
+                if e.is::<crate::application::ports::WorkflowWorkerUnavailable>() {
+                    e
+                } else {
+                    e.context("Failed to register workflow with Temporal server")
+                }
+            })?;
 
         // Step 4: Persist workflow to repository
         self.workflow_repository
@@ -961,6 +980,47 @@ spec:
         ) -> Result<String> {
             Ok("unused".to_string())
         }
+    }
+
+    /// The engine's worker does not admit the orchestrator's calls.
+    struct NotAdmittingEngine;
+
+    #[async_trait]
+    impl WorkflowEnginePort for NotAdmittingEngine {
+        async fn register_workflow(&self, _definition: &TemporalWorkflowDefinition) -> Result<()> {
+            Err(crate::application::ports::WorkflowWorkerUnavailable::NotAdmitted.into())
+        }
+
+        async fn start_workflow(
+            &self,
+            _params: crate::application::ports::StartWorkflowParams<'_>,
+        ) -> Result<String> {
+            Ok("unused".to_string())
+        }
+    }
+
+    /// Whoever registers a workflow reads the error's own sentence, so it is
+    /// the one that says whose fault it is, and no wrapping hides it.
+    #[tokio::test]
+    async fn a_worker_that_admits_no_call_is_told_as_the_platforms_fault() {
+        let service = StandardRegisterWorkflowUseCase::new(
+            Arc::new(InMemoryWorkflowRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(Some(
+                Arc::new(NotAdmittingEngine) as Arc<dyn WorkflowEnginePort>
+            ))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+
+        let err = service
+            .register_workflow(VALID_WORKFLOW_YAML, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("This is not a fault in your workflow."),
+            "{err}"
+        );
     }
 
     /// The engine's worker reads every definition and refuses it.
@@ -2202,6 +2262,72 @@ spec:
         }
     }
 
+    /// `VALID_WORKFLOW_YAML` with `input_schema` in its metadata.
+    fn workflow_yaml_with_input_schema(schema: &str) -> String {
+        VALID_WORKFLOW_YAML.replace(
+            "  version: \"1.2.3\"\n",
+            &format!("  version: \"1.2.3\"\n  input_schema: {schema}\n"),
+        )
+    }
+
+    /// aegis-architecture ITEM-229: a workflow whose input_schema references
+    /// anything outside itself is refused at registration, before anything
+    /// is sent to the worker or stored; a local reference registers.
+    #[tokio::test]
+    async fn an_input_schema_reference_outside_the_schema_is_refused_at_registration() {
+        for schema in [
+            r#"{"$ref": "http://169.254.169.254/latest/meta-data"}"#,
+            r#"{"properties": {"x": {"$ref": "file:///etc/node.json#/a"}}}"#,
+        ] {
+            let engine = Arc::new(RecordingEngine::new());
+            let repo = Arc::new(InMemoryWorkflowRepository::new());
+            let service = StandardRegisterWorkflowUseCase::new(
+                repo.clone(),
+                Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+                Arc::new(EventBus::new(8)),
+                test_agent_service(),
+            );
+            let message = service
+                .register_workflow(&workflow_yaml_with_input_schema(schema), false)
+                .await
+                .expect_err("a reference outside the schema is refused")
+                .to_string();
+            assert!(
+                message.contains("metadata.input_schema") && message.contains("outside the schema"),
+                "{schema}: {message}"
+            );
+            assert!(
+                engine.calls().is_empty(),
+                "{schema}: nothing is sent to the worker"
+            );
+            assert!(
+                repo.find_by_name_visible(&TenantId::consumer(), "registration-test-workflow")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{schema}: nothing is stored"
+            );
+        }
+
+        let engine = Arc::new(RecordingEngine::new());
+        let service = StandardRegisterWorkflowUseCase::new(
+            Arc::new(InMemoryWorkflowRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+        service
+            .register_workflow(
+                &workflow_yaml_with_input_schema(
+                    r##"{"type": "object", "properties": {"b": {"$ref": "#/$defs/b"}}, "$defs": {"b": {"type": "string"}}}"##,
+                ),
+                false,
+            )
+            .await
+            .expect("a local reference registers");
+        assert_eq!(engine.calls().len(), 1);
+    }
+
     /// ADR-143 I5: a node with no image generation alias refuses a workflow
     /// with `image_generate`, before anything is sent or stored.
     #[tokio::test]
@@ -2391,6 +2517,90 @@ spec:
             .unwrap()
             .unwrap();
         assert_eq!(unchanged.source, VALID_WORKFLOW_YAML);
+    }
+
+    /// D2 on PostgreSQL, through the registration itself: the first dispatch
+    /// stores one row holding the spec's exact bytes and their sha256, the
+    /// same bytes again store no other, and other bytes under that version
+    /// are refused as a conflict and change nothing.
+    #[tokio::test]
+    async fn on_postgres_the_same_bytes_register_once_and_other_bytes_are_refused() {
+        use crate::infrastructure::repositories::postgres_workflow::PostgresWorkflowRepository;
+        use crate::infrastructure::repositories::test_db::TestDb;
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let engine = Arc::new(RecordingEngine::new());
+        let service = StandardRegisterWorkflowUseCase::new(
+            Arc::new(PostgresWorkflowRepository::new_with_pool(db.pool.clone())),
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+        let tenant = TenantId::consumer();
+        let version = sha256_hex(VALID_WORKFLOW_YAML);
+
+        let first = service
+            .register_ephemeral(
+                &tenant,
+                &sender("person-1"),
+                VALID_WORKFLOW_YAML,
+                EPHEMERAL_NAME,
+                &version,
+            )
+            .await
+            .unwrap();
+        let again = service
+            .register_ephemeral(
+                &tenant,
+                &sender("person-2"),
+                VALID_WORKFLOW_YAML,
+                EPHEMERAL_NAME,
+                &version,
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, first, "the same bytes register nothing new");
+
+        let given = engine.calls().len();
+        let refused = service
+            .register_ephemeral(
+                &tenant,
+                &sender("person-1"),
+                &format!("{VALID_WORKFLOW_YAML}# another line\n"),
+                EPHEMERAL_NAME,
+                &version,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            EphemeralRefusal::Conflict {
+                name: EPHEMERAL_NAME.to_string(),
+                version: version.clone(),
+            }
+        );
+        assert_eq!(
+            engine.calls().len(),
+            given,
+            "the worker is given no refused spec"
+        );
+
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT yaml_source, content_sha256, registered_by FROM workflows WHERE ephemeral",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![(
+                VALID_WORKFLOW_YAML.to_string(),
+                version,
+                "person-1".to_string()
+            )]
+        );
+        db.drop().await;
     }
 
     /// D5, D6: a named read never sees an ephemeral version; a read by its

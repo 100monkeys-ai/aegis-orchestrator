@@ -23,8 +23,17 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
-/// TTL for SEAL replay nonces — matches the envelope freshness window.
-pub const SEAL_REPLAY_TTL: Duration = Duration::from_secs(30);
+/// How far an envelope's timestamp may be from the receiver's clock,
+/// either side (SEAL spec §9.1).
+pub const SEAL_FRESHNESS_WINDOW: Duration = Duration::from_secs(30);
+
+/// How long a SEAL replay nonce is remembered from its receipt: an envelope
+/// may be stamped up to [`SEAL_FRESHNESS_WINDOW`] ahead of the receiver's
+/// clock and stays fresh until the window passes its own timestamp, so up
+/// to twice the window after its receipt. A third window is margin, for what
+/// the signed whole second leaves open and for the time between the check of
+/// an envelope's age and this record (zaru ITEM-1529).
+pub const SEAL_REPLAY_TTL: Duration = Duration::from_secs(90);
 
 /// Outcome of recording a nonce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +253,21 @@ mod tests {
         assert_eq!(store.record_now("sig-a"), NonceOutcome::Fresh);
         sleep(Duration::from_millis(75));
         assert_eq!(store.record_now("sig-a"), NonceOutcome::Fresh);
+    }
+
+    /// zaru ITEM-1529: a nonce is remembered from its receipt for as long as
+    /// its envelope can still be fresh. An envelope stamped 30 s ahead of
+    /// the receiver's clock is admitted at once and stays within the window
+    /// until 60 s after its receipt, so its nonce must outlive that, and the
+    /// two seconds a copy can gain by naming another part of the signed second
+    /// (its fraction, a leap second).
+    #[test]
+    fn a_nonce_outlives_the_window_of_an_envelope_stamped_ahead() {
+        assert!(
+            SEAL_REPLAY_TTL > 2 * SEAL_FRESHNESS_WINDOW + Duration::from_secs(2),
+            "a nonce lives {SEAL_REPLAY_TTL:?}; an envelope stamped ahead stays fresh for {:?} after its receipt",
+            2 * SEAL_FRESHNESS_WINDOW
+        );
     }
 
     /// aegis-architecture ITEM-14: a forgotten nonce is fresh again, and a

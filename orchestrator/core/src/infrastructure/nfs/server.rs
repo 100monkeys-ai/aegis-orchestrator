@@ -71,7 +71,7 @@ pub struct NfsVolumeContext {
     pub execution_id: ExecutionId,
     pub volume_id: VolumeId,
     /// Workflow execution ID when this volume is owned by a workflow execution.
-    /// Used by FSAL `authorize()` to match `VolumeOwnership::WorkflowExecution`
+    /// Used by FSAL `authorize_inner` to match `VolumeOwnership::WorkflowExecution`
     /// without mutating DB ownership on every ContainerRun step.
     pub workflow_execution_id: Option<uuid::Uuid>,
     pub container_uid: u32,
@@ -304,7 +304,9 @@ impl AegisFsalAdapter {
         volume_registry: Arc<RwLock<HashMap<VolumeId, NfsVolumeContext>>>,
     ) -> Self {
         Self {
-            fsal,
+            // The adapter's view of the FSAL: every storage event of an
+            // operation that arrives here names NFS (AEGIS ADR-107 D8).
+            fsal: Arc::new(fsal.for_transport(crate::domain::events::TransportType::Nfs)),
             volume_registry,
             handle_table: Arc::new(FileHandleTable::new()),
             signer: HandleSigner::new(),

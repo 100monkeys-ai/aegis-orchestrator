@@ -30,7 +30,8 @@ use async_trait::async_trait;
 use crate::application::run_container_step::StepNetworks;
 use crate::domain::image_build::check_remote_add;
 use crate::domain::image_build::{
-    admit_build, check_pinned_from, check_run_networks, BuildOutput, EngineMode,
+    admit_build, check_build_file, check_build_file_name, check_pinned_from, check_run_networks,
+    BuildOutput, EngineMode,
 };
 use crate::domain::network_policy::NetworkPolicy;
 use crate::domain::node_config::ImageBuildsConfig;
@@ -491,6 +492,16 @@ impl RunImageBuildUseCase {
             Ok(file) => file,
             Err(sentence) => return refused(sentence),
         };
+        let resolved = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .into_owned();
+        for name in [&input.file, &resolved] {
+            if let Err(sentence) = check_build_file_name(name) {
+                return refused(sentence);
+            }
+        }
         if let Some(link) = link_leaving(&context_dir) {
             let shown = link
                 .strip_prefix(&root)
@@ -506,6 +517,9 @@ impl RunImageBuildUseCase {
             Ok(text) => text,
             Err(e) => return refused(format!("file '{}' could not be read: {e}", input.file)),
         };
+        if let Err(sentence) = check_build_file(&input.file, &text) {
+            return refused(sentence);
+        }
         if let Err(sentence) = check_pinned_from(&input.file, &text, &input.build_args) {
             return refused(sentence);
         }
@@ -950,6 +964,88 @@ mod tests {
         }
         assert!(fixture.engine.builds.lock().unwrap().is_empty());
         assert!(fixture.networks.placed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_build_file_not_written_plainly_is_refused_with_its_line_before_the_build() {
+        for (text, line) in [
+            ("FROM scratch\nRUN echo one \\\n# note\n  two\n", 3),
+            ("FROM scratch\nRUN echo one \\\n\n  two\n", 3),
+            ("FROM scratch\nRUN echo o\\\nne\n", 2),
+            ("FROM scratch\nRUN echo one\\\n  two\n", 2),
+            ("FROM scratch\nRUN cat <<EOF\nEOF\n", 2),
+            ("FROM scratch\r\nRUN true\r\n", 1),
+            ("\u{feff}FROM scratch\n", 1),
+            ("FROM scratch\nRUN\u{a0}true\n", 2),
+            ("FROM scratch\nRUN\u{b}true\n", 2),
+            ("FROM scratch\n# Escape = `\nRUN true\n", 2),
+            ("FROM scratch\nRUN --mount=\"type=cache\" true\n", 2),
+            ("FROM scratch\nCOPY --chown=1\\:1 main.txt /\n", 2),
+            ("FROM scratch\nONBUILD WORKDIR /app\n", 2),
+            ("FROM scratch\nNOTE one\n", 2),
+            ("FROM scratch AS Base\n", 1),
+            ("FROM scratch base\n", 1),
+            ("FROM scratch --x AS base\nFROM scratch\n", 1),
+            ("ARG TARGETARCH=amd64\nFROM scratch\n", 1),
+            ("ARG BASE=app\nFROM scratch AS app\nFROM $BASE\n", 3),
+            ("FROM scratch\nRUN --other=1 true\n", 2),
+            ("ARG A=1 A=2\nFROM scratch\n", 1),
+            ("ARG A='1'\nFROM scratch\n", 1),
+            ("ARG A=\"1 B=2\"\nFROM scratch\n", 1),
+            ("RUN true\nFROM scratch\n", 1),
+        ] {
+            let fixture = Fixture::new(text, Engine::new(EngineMode::Rootless, Engine::built()));
+            let output = fixture.use_case().run(input()).await;
+            assert!(
+                refusal(&output).starts_with(&format!("deploy/Dockerfile, line {line}:")),
+                "{text:?}: {output:?}"
+            );
+            assert!(fixture.engine.builds.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_build_file_written_plainly_is_built() {
+        let text = format!(
+            "# syntax=docker/dockerfile:1\n\n\
+             ARG BASE=\"alpine@sha256:{DIGEST}\"\n\
+             from ${{BASE}} as base\n\
+             \tRUN\t--network=none echo \"a \\\\ b\" \\ \t\n\t&& true\n\
+             ENV A='1'\n\
+             # caf\u{e9}\n\
+             COPY --chown=1:1 \\\n  main.txt /app/\n\
+             ARG A='2'\n\
+             FROM base\n"
+        );
+        let fixture = Fixture::new(&text, Engine::new(EngineMode::Rootless, Engine::built()));
+        let output = fixture.use_case().run(input()).await;
+        assert!(
+            matches!(&output.outcome, ImageBuildOutcome::Built { .. }),
+            "{output:?}"
+        );
+        assert_eq!(fixture.engine.builds.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_build_file_not_named_plainly_is_refused_before_the_build() {
+        let fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let deploy = fixture.dir.path().join("deploy");
+        for name in ["app.in", "null", "[\"Dockerfile\"]", "app file"] {
+            std::fs::write(deploy.join(name), pinned()).unwrap();
+        }
+        // The name read is the file's own, past any link.
+        std::os::unix::fs::symlink("app.in", deploy.join("linked")).unwrap();
+        for name in ["app.in", "null", "[\"Dockerfile\"]", "app file", "linked"] {
+            let mut named = input();
+            named.file = format!("deploy/{name}");
+            let output = fixture.use_case().run(named).await;
+            assert!(refusal(&output).contains("name"), "{name}: {output:?}");
+        }
+        assert!(fixture.engine.builds.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

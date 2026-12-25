@@ -236,7 +236,7 @@ async fn a_produced_file_on_a_workflows_workspace_volume_is_read_whole() {
 
     let result = w
         .service
-        .read_file_for_execution(execution, &own, "report.pdf")
+        .read_file_for_execution(execution, &own, None, "report.pdf")
         .await;
     println!("(a) workflow workspace volume: {}", describe(&result));
     let content =
@@ -284,7 +284,7 @@ async fn a_produced_file_on_a_manifest_volume_is_read_from_that_volume() {
 
     let result = w
         .service
-        .read_file_for_execution(ExecutionId(execution_id), &own, "data/out.pdf")
+        .read_file_for_execution(ExecutionId(execution_id), &own, None, "data/out.pdf")
         .await;
     println!(
         "(b) manifest volume at /workspace/data: {}",
@@ -327,7 +327,7 @@ async fn a_produced_file_on_another_tenants_volume_answers_not_found() {
 
     let foreign = w
         .service
-        .read_file_for_execution(ExecutionId(execution_id), &own, "x.pdf")
+        .read_file_for_execution(ExecutionId(execution_id), &own, None, "x.pdf")
         .await;
     println!("(c) another tenant's volume: {}", describe(&foreign));
 
@@ -342,7 +342,7 @@ async fn a_produced_file_on_another_tenants_volume_answers_not_found() {
         .unwrap();
     let missing = w
         .service
-        .read_file_for_execution(missing_exec.id, &own, "x.pdf")
+        .read_file_for_execution(missing_exec.id, &own, None, "x.pdf")
         .await;
     println!("(c) a volume that does not exist: {}", describe(&missing));
 
@@ -393,12 +393,12 @@ async fn another_tenants_execution_answers_as_a_missing_one() {
 
     let foreign = w
         .service
-        .read_file_for_execution(ExecutionId(execution_id), &own, "output.md")
+        .read_file_for_execution(ExecutionId(execution_id), &own, None, "output.md")
         .await;
     let missing_id = uuid::Uuid::new_v4();
     let missing = w
         .service
-        .read_file_for_execution(ExecutionId(missing_id), &own, "output.md")
+        .read_file_for_execution(ExecutionId(missing_id), &own, None, "output.md")
         .await;
     println!(
         "(d) another tenant's execution: {}; no such execution: {}",
@@ -457,7 +457,7 @@ async fn a_plain_path_reads_the_volume_mounted_at_workspace_not_the_first_found(
 
         let result = w
             .service
-            .read_file_for_execution(ExecutionId(execution_id), &own, "notes.md")
+            .read_file_for_execution(ExecutionId(execution_id), &own, None, "notes.md")
             .await;
         let answer = describe(&result);
         if !matches!(&result, Ok(content) if content.data == b"the workspace volume") {
@@ -506,7 +506,7 @@ async fn a_plain_path_reads_the_volume_mounted_at_workspace_not_the_first_found(
     w.executions.save_for_tenant(&own, &exec).await.unwrap();
     let result = w
         .service
-        .read_file_for_execution(ExecutionId(execution_id), &own, "notes.md")
+        .read_file_for_execution(ExecutionId(execution_id), &own, None, "notes.md")
         .await;
     println!("(e) a workflow step's plain path: {}", describe(&result));
     if !matches!(&result, Ok(content) if content.data == b"the workflow's workspace") {

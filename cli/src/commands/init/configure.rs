@@ -1983,6 +1983,22 @@ mod tests {
         assert_eq!(mounting, vec!["temporal-worker", "aegis-runtime"]);
         assert!(compose["volumes"]["aegis-platform-temporal-worker"].is_mapping());
 
+        // The worker admits the runtime's calls by the runtime's SEAL keys and
+        // issuer (zaru ITEM-1463). The issuer is the one a runtime with no
+        // public API origin names, and the rendered configuration sets none.
+        assert!(doc["spec"]["workload_identity"].is_null());
+        for variable in [
+            "AEGIS_SEAL_JWKS_URL=http://aegis-runtime:8088/v1/seal/jwks",
+            "AEGIS_SEAL_ISSUER=aegis-orchestrator",
+        ] {
+            assert!(
+                compose["services"]["temporal-worker"]["environment"]
+                    .as_sequence()
+                    .is_some_and(|env| env.iter().any(|v| v.as_str() == Some(variable))),
+                "the worker is given {variable}"
+            );
+        }
+
         // The worker reaches the listener on the runtime's platform port and
         // reads its certificate where the volume is mounted.
         let worker_env: Vec<&str> = compose["services"]["temporal-worker"]["environment"]

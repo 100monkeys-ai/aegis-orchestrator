@@ -27,6 +27,7 @@ use sha2::Sha256;
 
 use crate::application::billing_service::{BillingService, BillingServiceError};
 use crate::application::effective_tier_service::EffectiveTierService;
+use crate::domain::events::DriftEvent;
 use crate::domain::repository::{RepositoryError, TenantRepository};
 use crate::domain::secrets::{SensitiveBytes, SensitiveString};
 use crate::domain::team::{
@@ -294,6 +295,10 @@ impl TeamMembershipsSyncPort for KeycloakTeamMembershipsSyncPort {
 // Standard Implementation
 // ============================================================================
 
+/// How many times a `team_memberships` claim write is tried before its
+/// failure is reported (zaru ITEM-1500).
+const TEAM_MEMBERSHIPS_SYNC_ATTEMPTS: u32 = 3;
+
 /// Production implementation of [`TeamService`].
 pub struct StandardTeamService {
     team_repo: Arc<dyn TeamRepository>,
@@ -347,36 +352,69 @@ impl StandardTeamService {
 
     /// Recompute the user's active team-tenant list from the membership
     /// repository and stamp it via [`TeamMembershipsSyncPort`]. No-op when
-    /// the port is not wired. Failures are logged but never abort the
-    /// caller's workflow — the backfill loop heals divergence on next
-    /// startup.
+    /// the port is not wired. A failed read or write is tried again, up to
+    /// [`TEAM_MEMBERSHIPS_SYNC_ATTEMPTS`] times; when every attempt fails,
+    /// the failure is reported as a drift event an operator is alerted by
+    /// ([`Self::report_claim_sync_failure`]), not only logged: until the
+    /// claim is written, the user's tokens may still name a team they left,
+    /// which the MCP gate trusts alone (zaru ITEM-1500, DEC-115 clause 2).
+    /// It never aborts the caller's workflow: the database holds the truth,
+    /// and the backfill loop heals the claim on next startup.
     async fn sync_team_memberships(&self, user_id: &str) {
         let Some(port) = &self.team_memberships_sync else {
             return;
         };
-        let tenants = match self
+        let mut last_error = String::new();
+        for attempt in 1..=TEAM_MEMBERSHIPS_SYNC_ATTEMPTS {
+            match self.write_team_memberships(port.as_ref(), user_id).await {
+                Ok(()) => return,
+                Err(e) => {
+                    tracing::warn!(error = %e, user_id, attempt, "team_memberships sync failed");
+                    last_error = e;
+                }
+            }
+            if attempt < TEAM_MEMBERSHIPS_SYNC_ATTEMPTS {
+                let backoff = std::time::Duration::from_millis(100 * u64::from(attempt));
+                tokio::time::sleep(backoff).await;
+            }
+        }
+        self.report_claim_sync_failure(user_id, TEAM_MEMBERSHIPS_SYNC_ATTEMPTS, last_error);
+    }
+
+    /// One read of the user's active team tenants and one write of the
+    /// claim; the error names the step that failed.
+    async fn write_team_memberships(
+        &self,
+        port: &dyn TeamMembershipsSyncPort,
+        user_id: &str,
+    ) -> Result<(), String> {
+        let tenants = self
             .membership_repo
             .find_active_team_tenants_for_user(user_id)
             .await
-        {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    user_id,
-                    "find_active_team_tenants_for_user failed; skipping team_memberships sync"
-                );
-                return;
-            }
-        };
-        if let Err(e) = port.set_team_memberships(user_id, &tenants).await {
-            tracing::warn!(
-                error = %e,
-                user_id,
-                tenant_count = tenants.len(),
-                "team_memberships Keycloak stamp failed (MCP middleware may fail-closed until next sync)"
-            );
-        }
+            .map_err(|e| format!("find_active_team_tenants_for_user: {e}"))?;
+        port.set_team_memberships(user_id, &tenants)
+            .await
+            .map_err(|e| format!("team_memberships Keycloak stamp: {e}"))
+    }
+
+    /// A claim write for `user_id` that did not succeed: an error log and
+    /// [`DriftEvent::TeamMembershipsSyncFailed`] on the event bus, which
+    /// drift observers route to alerting (zaru ITEM-1500).
+    fn report_claim_sync_failure(&self, user_id: &str, attempts: u32, error: String) {
+        tracing::error!(
+            error = %error,
+            user_id,
+            attempts,
+            "team_memberships claim not written; the user's tokens may still name a team they left"
+        );
+        self.event_bus
+            .publish_drift_event(DriftEvent::TeamMembershipsSyncFailed {
+                user_sub: user_id.to_string(),
+                attempts,
+                error,
+                detected_at: Utc::now(),
+            });
     }
 
     /// Compute `HMAC-SHA256(key, team_id || ':' || invitee_email)`, returning
@@ -649,6 +687,11 @@ impl TeamService for StandardTeamService {
                     team_id = %invitation.team_id,
                     "effective tier recompute failed on accept_invitation"
                 );
+                self.report_claim_sync_failure(
+                    &cmd.authenticated_user_id,
+                    1,
+                    format!("effective tier recompute: {e}"),
+                );
             }
         }
 
@@ -740,6 +783,11 @@ impl TeamService for StandardTeamService {
                     user_id = %user_id,
                     team_id = %team_id,
                     "effective tier recompute failed on revoke_membership"
+                );
+                self.report_claim_sync_failure(
+                    &user_id,
+                    1,
+                    format!("effective tier recompute: {e}"),
                 );
             }
         }
@@ -1572,6 +1620,139 @@ mod tests {
         assert!(
             stamps_for_user2[0].is_empty(),
             "victim had only this one membership; claim must be empty"
+        );
+    }
+
+    /// A `team_memberships` sync port whose next `fail_next` writes fail, as
+    /// an unreachable Keycloak would; every write that succeeds is recorded
+    /// (zaru ITEM-1500).
+    #[derive(Default)]
+    struct FlakyMembershipsSync {
+        fail_next: std::sync::atomic::AtomicUsize,
+        attempts: std::sync::atomic::AtomicUsize,
+        written: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    #[async_trait]
+    impl TeamMembershipsSyncPort for FlakyMembershipsSync {
+        async fn set_team_memberships(
+            &self,
+            user_id: &str,
+            tenants: &[String],
+        ) -> Result<(), TeamServiceError> {
+            use std::sync::atomic::Ordering;
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self
+                .fail_next
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(TeamServiceError::Repository(RepositoryError::Unknown(
+                    "keycloak unreachable".to_string(),
+                )));
+            }
+            self.written
+                .lock()
+                .unwrap()
+                .push((user_id.to_string(), tenants.to_vec()));
+            Ok(())
+        }
+    }
+
+    /// A team with user-1 as owner and user-2 as an accepted member, on a
+    /// service whose claim writes go to `sync` and whose events to `bus`.
+    async fn team_with_member(
+        sync: Arc<FlakyMembershipsSync>,
+        bus: Arc<EventBus>,
+    ) -> (StandardTeamService, Team) {
+        let svc = StandardTeamService::new(
+            Arc::new(MemTeamRepo::default()),
+            Arc::new(MemMembershipRepo::default()),
+            Arc::new(StatefulInvitationRepo::default()),
+            Arc::new(MemTenantRepo::default()),
+            Arc::new(NoopBilling),
+            bus,
+            Some(b"test-key-32-bytes-long-xxxxxxxxxx".to_vec().into()),
+            None,
+            Some(sync),
+        );
+        let team = svc
+            .provision_team(cmd(TenantTier::Business))
+            .await
+            .expect("provision must succeed");
+        let issued = svc
+            .invite_member(InviteMemberCommand {
+                team_id: team.id,
+                invitee_email: "member@example.com".to_string(),
+                invited_by_user_id: "user-1".to_string(),
+            })
+            .await
+            .expect("invite must succeed");
+        svc.accept_invitation(AcceptInvitationCommand {
+            token: issued.raw_token,
+            authenticated_email: "member@example.com".to_string(),
+            authenticated_email_verified: true,
+            authenticated_user_id: "user-2".to_string(),
+        })
+        .await
+        .expect("accept must succeed");
+        (svc, team)
+    }
+
+    /// zaru ITEM-1500: a claim write that fails is retried, so a revoked
+    /// member's `team_memberships` drops the team although Keycloak refused
+    /// the first two writes. Before, one failure was logged and the claim
+    /// kept naming the team until a backfill.
+    #[tokio::test]
+    async fn a_failed_team_memberships_write_is_retried_on_revoke() {
+        let sync = Arc::new(FlakyMembershipsSync::default());
+        let (svc, team) =
+            team_with_member(sync.clone(), Arc::new(EventBus::with_default_capacity())).await;
+        sync.written.lock().unwrap().clear();
+        sync.fail_next.store(2, std::sync::atomic::Ordering::SeqCst);
+
+        svc.revoke_membership(team.id, "user-2".to_string(), "user-1".to_string())
+            .await
+            .expect("revoke must succeed");
+
+        let written = sync.written.lock().unwrap().clone();
+        assert_eq!(
+            written,
+            vec![("user-2".to_string(), Vec::<String>::new())],
+            "the revoked member's claim is written, empty, after the failed attempts"
+        );
+    }
+
+    /// zaru ITEM-1500: a claim write that keeps failing does not end in a log
+    /// line alone: the service raises a drift event an operator is alerted
+    /// by, naming the user. The membership itself stays revoked.
+    #[tokio::test]
+    async fn a_team_memberships_write_that_keeps_failing_raises_a_drift_event() {
+        let sync = Arc::new(FlakyMembershipsSync::default());
+        let bus = Arc::new(EventBus::with_default_capacity());
+        let (svc, team) = team_with_member(sync.clone(), bus.clone()).await;
+        let mut events = bus.subscribe();
+        sync.fail_next
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+
+        svc.revoke_membership(team.id, "user-2".to_string(), "user-1".to_string())
+            .await
+            .expect("the revocation stands although the claim write failed");
+
+        let mut drift = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let crate::infrastructure::event_bus::DomainEvent::Drift(d) = event {
+                drift.push(format!("{d:?}"));
+            }
+        }
+        assert_eq!(
+            drift.len(),
+            1,
+            "one drift event for the failed claim write: {drift:?}"
+        );
+        assert!(
+            drift[0].contains("user-2"),
+            "the event names the user: {drift:?}"
         );
     }
 

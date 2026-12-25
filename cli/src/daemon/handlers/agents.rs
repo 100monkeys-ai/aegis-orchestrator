@@ -422,11 +422,32 @@ async fn pinned_version_refusal(
 /// §9): `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` and
 /// `X-RateLimit-Reset` (the window's close, in Unix seconds), as the SEAL
 /// REST path answers them, and a body naming the resource, the window and
-/// the retry time. `None` when `e` is not such a refusal.
+/// the retry time. A start whose limit could not be checked is 503 with
+/// `Retry-After` (aegis-architecture ITEM-297). `None` when `e` is neither.
 pub(super) fn rate_limit_refusal(
     e: &anyhow::Error,
 ) -> Option<(StatusCode, HeaderMap, serde_json::Value)> {
-    use aegis_orchestrator_core::domain::rate_limit::RateLimitExceeded;
+    use aegis_orchestrator_core::domain::rate_limit::{RateLimitExceeded, RateLimitUnchecked};
+    if let Some(unchecked) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<RateLimitUnchecked>())
+    {
+        let mut headers = HeaderMap::new();
+        if let Ok(value) =
+            axum::http::HeaderValue::from_str(&unchecked.retry_after_seconds.to_string())
+        {
+            headers.insert("retry-after", value);
+        }
+        return Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            headers,
+            serde_json::json!({
+                "error": unchecked.to_string(),
+                "resource": unchecked.resource_name(),
+                "retry_after_seconds": unchecked.retry_after_seconds,
+            }),
+        ));
+    }
     let refused = e
         .chain()
         .find_map(|cause| cause.downcast_ref::<RateLimitExceeded>())?;

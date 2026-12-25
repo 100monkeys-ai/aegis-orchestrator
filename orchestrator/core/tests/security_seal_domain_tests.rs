@@ -50,6 +50,7 @@ fn fs_read_capability() -> Capability {
         max_response_size: None,
         rate_limit: None,
         max_concurrent: None,
+        env_var_denylist: None,
     }
 }
 
@@ -63,6 +64,7 @@ fn fs_wildcard_capability() -> Capability {
         max_response_size: None,
         rate_limit: None,
         max_concurrent: None,
+        env_var_denylist: None,
     }
 }
 
@@ -76,6 +78,7 @@ fn wildcard_capability() -> Capability {
         max_response_size: None,
         rate_limit: None,
         max_concurrent: None,
+        env_var_denylist: None,
     }
 }
 
@@ -89,6 +92,7 @@ fn web_capability_with_domains(domains: Vec<&str>) -> Capability {
         max_response_size: None,
         rate_limit: None,
         max_concurrent: None,
+        env_var_denylist: None,
     }
 }
 
@@ -359,6 +363,7 @@ fn capability_allows_when_no_path_constraint() {
         max_response_size: None,
         rate_limit: None,
         max_concurrent: None,
+        env_var_denylist: None,
     };
     // No path_allowlist means no path restriction
     assert!(cap
@@ -381,6 +386,7 @@ fn capability_allows_whitelisted_command() {
         max_response_size: None,
         rate_limit: None,
         max_concurrent: None,
+        env_var_denylist: None,
     };
     assert!(cap
         .allows("cmd.run", &json!({"command": "cargo build --release"}))
@@ -401,6 +407,7 @@ fn capability_rejects_non_whitelisted_command() {
         max_response_size: None,
         rate_limit: None,
         max_concurrent: None,
+        env_var_denylist: None,
     };
     let err = cap
         .allows("cmd.run", &json!({"command": "rm -rf /"}))
@@ -906,6 +913,7 @@ fn capability_serialization_roundtrip() {
         max_response_size: Some(1_048_576),
         rate_limit: None,
         max_concurrent: None,
+        env_var_denylist: None,
     };
 
     let json = serde_json::to_string(&cap).expect("serialize Capability");

@@ -522,8 +522,8 @@ pub(crate) struct ExecutionFileQuery {
 /// or, with `?volume_id=<id>`, from that volume of the caller's tenant, the
 /// execution id then not read. The path segment is normalized: a `/workspace/`
 /// prefix is stripped if present. With `?place=true` the answer is where the
-/// execution's file can be fetched from: `kept` in the person's own files,
-/// `temporary` until its run's volume is deleted, or `gone`.
+/// caller can fetch the execution's file from: `kept` in their own files, when
+/// they started it, `temporary` until its run's volume is deleted, or `gone`.
 pub(crate) async fn get_execution_file_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
@@ -532,12 +532,14 @@ pub(crate) async fn get_execution_file_handler(
     Query(query): Query<ExecutionFileQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, axum::Json<serde_json::Value>)> {
     scope_guard.require("execution:read")?;
-    let tenant_id = tenant_id_from_identity(identity.as_ref().map(|identity| &identity.0));
+    let identity = identity.as_ref().map(|identity| &identity.0);
+    let tenant_id = tenant_id_from_identity(identity);
+    let person = identity.map(|identity| identity.sub.as_str());
     if query.place {
         let path = below_workspace(&file_path);
         return state
             .file_operations_service
-            .place_of_made_file(ExecutionId(execution_id), &tenant_id, path)
+            .place_of_made_file(ExecutionId(execution_id), &tenant_id, person, path)
             .await
             .map(|place| axum::Json(place).into_response())
             .map_err(execution_file_error);
@@ -545,6 +547,7 @@ pub(crate) async fn get_execution_file_handler(
     execution_file(
         state.file_operations_service.as_ref(),
         &tenant_id,
+        person,
         ExecutionId(execution_id),
         &file_path,
         query.volume_id.map(VolumeId),
@@ -578,6 +581,7 @@ fn execution_file_error(e: FileOperationsError) -> (StatusCode, axum::Json<serde
 async fn execution_file(
     file_operations: &FileOperationsService,
     tenant_id: &TenantId,
+    person: Option<&str>,
     execution_id: ExecutionId,
     file_path: &str,
     volume_id: Option<VolumeId>,
@@ -587,12 +591,12 @@ async fn execution_file(
     let read = match volume_id {
         Some(volume_id) => {
             file_operations
-                .read_file_in_volume_for_tenant(&volume_id, tenant_id, normalized)
+                .read_file_in_volume_for_tenant(&volume_id, tenant_id, person, normalized)
                 .await
         }
         None => {
             file_operations
-                .read_file_for_execution(execution_id, tenant_id, normalized)
+                .read_file_for_execution(execution_id, tenant_id, person, normalized)
                 .await
         }
     };
@@ -746,9 +750,16 @@ mod file_volume_tests {
     async fn the_route_answers_the_bytes_of_the_volume_it_names() {
         let tenant = TenantId::for_consumer_user("image-person").expect("tenant");
         let (_root, files, volume) = person_volume(&tenant).await;
-        let response = execution_file(&files, &tenant, ExecutionId(volume.0), PATH, Some(volume))
-            .await
-            .expect("the file is answered");
+        let response = execution_file(
+            &files,
+            &tenant,
+            Some("image-person"),
+            ExecutionId(volume.0),
+            PATH,
+            Some(volume),
+        )
+        .await
+        .expect("the file is answered");
         let headers = response.headers().clone();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -779,7 +790,16 @@ mod file_volume_tests {
             let files = &files;
             let caller = &caller;
             async move {
-                match execution_file(files, caller, ExecutionId::new(), PATH, Some(volume)).await {
+                match execution_file(
+                    files,
+                    caller,
+                    Some("intruder"),
+                    ExecutionId::new(),
+                    PATH,
+                    Some(volume),
+                )
+                .await
+                {
                     Ok(_) => panic!("another tenant's file was answered"),
                     Err((status, axum::Json(body))) => (status, body),
                 }
@@ -798,6 +818,52 @@ mod file_volume_tests {
             absent,
             serde_json::json!({"error": format!("not found: no file {PATH} in volume {missing}")})
         );
+    }
+
+    /// aegis-architecture ITEM-330 (DEC-79 CLAUSE-722): in a tenant several
+    /// people share, the route answers another member's volume, or a caller
+    /// with no person, as a missing one (404, no byte of the file); its
+    /// owner still gets the bytes.
+    #[tokio::test]
+    async fn the_route_answers_another_members_volume_as_missing() {
+        let team = TenantId::from_realm_slug("t-shared-team").expect("tenant");
+        let (_root, files, volume) = person_volume(&team).await;
+        for person in [Some("teammate"), None] {
+            match execution_file(
+                &files,
+                &team,
+                person,
+                ExecutionId::new(),
+                PATH,
+                Some(volume),
+            )
+            .await
+            {
+                Ok(_) => panic!("{person:?} was answered another member's file"),
+                Err((status, axum::Json(body))) => {
+                    assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{person:?}");
+                    assert_eq!(
+                        body,
+                        serde_json::json!({"error": format!("not found: no file {PATH} in volume {volume}")}),
+                        "{person:?}"
+                    );
+                }
+            }
+        }
+        let owned = execution_file(
+            &files,
+            &team,
+            Some("image-person"),
+            ExecutionId::new(),
+            PATH,
+            Some(volume),
+        )
+        .await
+        .expect("the owner's file is answered");
+        let body = axum::body::to_bytes(owned.into_body(), usize::MAX)
+            .await
+            .expect("the body");
+        assert_eq!(body.as_ref(), JPEG);
     }
 }
 

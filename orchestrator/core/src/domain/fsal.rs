@@ -23,12 +23,12 @@
 
 use crate::domain::{
     cluster::NodeId,
-    events::StorageEvent,
+    events::{StorageEvent, TransportType},
     execution::ExecutionId,
     path_sanitizer::{PathSanitizer, PathSanitizerError},
     policy::FilesystemPolicy,
     repository::VolumeRepository,
-    storage::{DirEntry, FileAttributes, FileHandle, OpenMode, StorageError, StorageProvider},
+    storage::{DirEntry, FileAttributes, OpenMode, StorageError, StorageProvider},
     volume::{Volume, VolumeId, VolumeStatus},
     volume_usage::VolumeUsageLedger,
     write_back::{Gate, WriteBack},
@@ -355,19 +355,6 @@ impl AegisFileHandle {
     }
 }
 
-/// Parameters for cross-node (SEAL) read and write operations on the FSAL.
-///
-/// Groups the provenance metadata required by [`AegisFSAL::read_for_node`] and
-/// [`AegisFSAL::write_for_node`] to keep those signatures within Clippy's
-/// function-argument-count limit.
-pub struct NodeStorageRequest<'a> {
-    pub execution_id: ExecutionId,
-    pub volume_id: VolumeId,
-    pub path: &'a str,
-    pub caller_node_id: Option<NodeId>,
-    pub host_node_id: Option<NodeId>,
-}
-
 /// Parameters for [`AegisFSAL::rename`].
 ///
 /// Groups the provenance metadata and path parameters to keep the function
@@ -431,7 +418,7 @@ pub struct AegisFSAL {
     /// Event publisher (injected, not owned)
     event_publisher: Arc<dyn EventPublisher>,
     /// Optional volume context lookup for resolving `VolumeOwnership::WorkflowExecution`.
-    /// When set, `authorize()` can match a requesting execution against the
+    /// When set, `authorize_inner` can match a requesting execution against the
     /// workflow_execution_id in the NFS volume registry, avoiding DB ownership
     /// mutations on every ContainerRun step.
     volume_context_lookup: Option<Arc<dyn VolumeContextLookup>>,
@@ -449,6 +436,10 @@ pub struct AegisFSAL {
     /// Updates, storage step 4): a SeaweedFS volume's new files go there
     /// while this host holds the volume's lease.
     write_back: Arc<std::sync::OnceLock<Arc<WriteBack>>>,
+    /// The transport frontend this view of the FSAL serves, recorded on
+    /// every [`StorageEvent`] it publishes (AEGIS ADR-107 D8); `None` for
+    /// the FSAL itself, which tools and a person's own operations use.
+    transport: Option<TransportType>,
 }
 
 /// Event publisher trait (abstraction for event bus)
@@ -459,7 +450,7 @@ pub trait EventPublisher: Send + Sync {
 
 /// Domain-layer abstraction for querying the NFS volume registry.
 ///
-/// Used by `AegisFSAL::authorize()` to resolve `VolumeOwnership::WorkflowExecution`
+/// Used by `AegisFSAL::authorize_inner` to resolve `VolumeOwnership::WorkflowExecution`
 /// and `VolumeOwnership::Persistent` without the domain layer depending on the
 /// application layer (`NfsVolumeRegistry`). The application layer provides the
 /// concrete implementation.
@@ -549,6 +540,29 @@ impl AegisFSAL {
             authorized: Arc::new(RwLock::new(HashMap::new())),
             usage: Arc::new(VolumeUsageLedger::default()),
             write_back: Arc::new(std::sync::OnceLock::new()),
+            transport: None,
+        }
+    }
+
+    /// This FSAL as one transport frontend sees it: the same storage,
+    /// registrations, authorizations, usage counts and write-back queues,
+    /// with every [`StorageEvent`] of an operation through the view
+    /// recording `transport` (AEGIS ADR-107 D8; DEC-107 CLAUSE-883).
+    /// Authorization and policy are the same on every view. A frontend
+    /// takes its view once the FSAL is fully built.
+    pub fn for_transport(&self, transport: TransportType) -> Self {
+        Self {
+            storage_provider: self.storage_provider.clone(),
+            volume_repository: self.volume_repository.clone(),
+            borrowed_volumes: self.borrowed_volumes.clone(),
+            path_sanitizer: PathSanitizer::new(),
+            event_publisher: self.event_publisher.clone(),
+            volume_context_lookup: self.volume_context_lookup.clone(),
+            authorization_ttl: self.authorization_ttl,
+            authorized: self.authorized.clone(),
+            usage: self.usage.clone(),
+            write_back: self.write_back.clone(),
+            transport: Some(transport),
         }
     }
 
@@ -728,17 +742,8 @@ impl AegisFSAL {
         .await
     }
 
-    /// Validate that an execution owns the volume (agent execution path).
-    async fn authorize(
-        &self,
-        execution_id: ExecutionId,
-        volume_id: VolumeId,
-    ) -> Result<Volume, FsalError> {
-        self.authorize_inner(Some(execution_id), None, volume_id)
-            .await
-    }
-
-    /// Core volume authorization logic shared by `authorize` and `authorize_handle`.
+    /// Core volume authorization: the execution, or the workflow execution,
+    /// owns the volume or holds a registration of it.
     async fn authorize_inner(
         &self,
         execution_id: Option<ExecutionId>,
@@ -759,6 +764,7 @@ impl AegisFSAL {
                         attempted_at: Utc::now(),
                         caller_node_id: None,
                         host_node_id: None,
+                        transport: self.transport,
                     })
                     .await;
 
@@ -891,6 +897,7 @@ impl AegisFSAL {
                     attempted_at: Utc::now(),
                     caller_node_id: None,
                     host_node_id: None,
+                    transport: self.transport,
                 })
                 .await;
 
@@ -1001,6 +1008,7 @@ impl AegisFSAL {
                     exceeded_at: Utc::now(),
                     caller_node_id: None,
                     host_node_id: None,
+                    transport: self.transport,
                 })
                 .await;
             return Err(FsalError::QuotaExceeded {
@@ -1118,6 +1126,7 @@ impl AegisFSAL {
                 read_at: Utc::now(),
                 caller_node_id: None,
                 host_node_id: None,
+                transport: self.transport,
             })
             .await;
 
@@ -1178,6 +1187,7 @@ impl AegisFSAL {
                 listed_at: Utc::now(),
                 caller_node_id: None,
                 host_node_id: None,
+                transport: self.transport,
             })
             .await;
 
@@ -1230,6 +1240,7 @@ impl AegisFSAL {
                 created_at: Utc::now(),
                 caller_node_id: None,
                 host_node_id: None,
+                transport: self.transport,
             })
             .await;
 
@@ -1313,6 +1324,7 @@ impl AegisFSAL {
                 written_at: Utc::now(),
                 caller_node_id: None,
                 host_node_id: None,
+                transport: self.transport,
             })
             .await;
 
@@ -1377,6 +1389,7 @@ impl AegisFSAL {
                 deleted_at: Utc::now(),
                 caller_node_id: None,
                 host_node_id: None,
+                transport: self.transport,
             })
             .await;
 
@@ -1448,6 +1461,7 @@ impl AegisFSAL {
                 created_at: Utc::now(),
                 caller_node_id: None,
                 host_node_id: None,
+                transport: self.transport,
             })
             .await;
 
@@ -1510,6 +1524,7 @@ impl AegisFSAL {
                 violated_at: Utc::now(),
                 caller_node_id: ctx.caller_node_id,
                 host_node_id: ctx.host_node_id,
+                transport: self.transport,
             })
             .await;
     }
@@ -1623,6 +1638,7 @@ impl AegisFSAL {
                 read_at: Utc::now(),
                 caller_node_id: None,
                 host_node_id: None,
+                transport: self.transport,
             })
             .await;
 
@@ -1701,6 +1717,7 @@ impl AegisFSAL {
                     exceeded_at: Utc::now(),
                     caller_node_id: None,
                     host_node_id: None,
+                    transport: self.transport,
                 })
                 .await;
 
@@ -1757,6 +1774,7 @@ impl AegisFSAL {
                 written_at: Utc::now(),
                 caller_node_id: None,
                 host_node_id: None,
+                transport: self.transport,
             })
             .await;
 
@@ -1825,6 +1843,7 @@ impl AegisFSAL {
                         exceeded_at: Utc::now(),
                         caller_node_id: None,
                         host_node_id: None,
+                        transport: self.transport,
                     })
                     .await;
                 return Err(FsalError::QuotaExceeded {
@@ -2092,6 +2111,7 @@ impl AegisFSAL {
                     created_at: Utc::now(),
                     caller_node_id,
                     host_node_id,
+                    transport: self.transport,
                 })
                 .await;
         }
@@ -2136,41 +2156,6 @@ impl AegisFSAL {
         attrs.gid = container_gid;
 
         Ok(attrs)
-    }
-
-    /// The storage path a quota or a usage of `path` in the handle's volume
-    /// reaches: the volume's own root for `/`, else the path under it, both
-    /// resolved by the volume's record after the handle's execution is
-    /// authorized and the path sanitized (zaru ITEM-1470, ADR-064 §3).
-    async fn quota_path(&self, handle: &AegisFileHandle, path: &str) -> Result<String, FsalError> {
-        let volume = self.authorize_handle(handle).await?;
-        let canonical = self.path_sanitizer.canonicalize(path, Some("/"))?;
-        let canonical = canonical.to_string_lossy();
-        Ok(if canonical == "/" {
-            self.routed_usage_path(&volume)
-        } else {
-            self.routed_storage_path(&volume, &canonical)
-        })
-    }
-
-    /// Set the quota of `path` in the handle's volume, `/` for the whole
-    /// volume (zaru ITEM-1470).
-    pub async fn set_quota(
-        &self,
-        handle: &AegisFileHandle,
-        path: &str,
-        bytes: u64,
-    ) -> Result<(), FsalError> {
-        let full_path = self.quota_path(handle, path).await?;
-        self.storage_provider.set_quota(&full_path, bytes).await?;
-        Ok(())
-    }
-
-    /// The bytes `path` in the handle's volume uses, `/` for the whole
-    /// volume (zaru ITEM-1470).
-    pub async fn get_usage(&self, handle: &AegisFileHandle, path: &str) -> Result<u64, FsalError> {
-        let full_path = self.quota_path(handle, path).await?;
-        Ok(self.storage_provider.get_usage(&full_path).await?)
     }
 
     /// List directory contents (readdir)
@@ -2251,6 +2236,7 @@ impl AegisFSAL {
                 listed_at: Utc::now(),
                 caller_node_id,
                 host_node_id,
+                transport: self.transport,
             })
             .await;
 
@@ -2342,6 +2328,7 @@ impl AegisFSAL {
                 created_at: Utc::now(),
                 caller_node_id,
                 host_node_id,
+                transport: self.transport,
             })
             .await;
 
@@ -2432,6 +2419,7 @@ impl AegisFSAL {
                 deleted_at: Utc::now(),
                 caller_node_id,
                 host_node_id,
+                transport: self.transport,
             })
             .await;
 
@@ -2517,6 +2505,7 @@ impl AegisFSAL {
                 deleted_at: Utc::now(),
                 caller_node_id,
                 host_node_id,
+                transport: self.transport,
             })
             .await;
 
@@ -2631,213 +2620,7 @@ impl AegisFSAL {
                 created_at: Utc::now(),
                 caller_node_id,
                 host_node_id,
-            })
-            .await;
-
-        Ok(())
-    }
-
-    // ── Node-to-node FSAL methods (ADR-064 remote volume support) ────────
-
-    /// Open a file with path sanitization, volume authorization, and event
-    /// emission for cross-node (SEAL) operations.
-    pub async fn open_file_for_node(
-        &self,
-        execution_id: ExecutionId,
-        volume_id: VolumeId,
-        path: &str,
-        mode: OpenMode,
-        caller_node_id: Option<NodeId>,
-        host_node_id: Option<NodeId>,
-    ) -> Result<FileHandle, FsalError> {
-        // 1. Authorize
-        let volume = self.authorize(execution_id, volume_id).await?;
-
-        // 2. Sanitize path
-        let canonical = self.path_sanitizer.canonicalize(path, Some("/"))?;
-        let path_string = canonical.to_str().unwrap().to_string();
-
-        // 3. Route to storage backend
-        let storage_path = self.routed_storage_path(&volume, &path_string);
-        let handle = self.storage_provider.open_file(&storage_path, mode).await?;
-
-        // 4. Emit event
-        self.event_publisher
-            .publish_storage_event(StorageEvent::FileOpened {
-                execution_id: Some(execution_id),
-                workflow_execution_id: None,
-                volume_id,
-                path: path_string,
-                open_mode: format!("{mode:?}"),
-                opened_at: Utc::now(),
-                caller_node_id,
-                host_node_id,
-            })
-            .await;
-
-        Ok(handle)
-    }
-
-    /// Read from an open file handle with event emission for cross-node
-    /// (SEAL) operations.
-    ///
-    /// Unlike [`Self::read`], this operates on an already-open
-    /// [`FileHandle`] rather than opening/closing per call.
-    pub async fn read_for_node(
-        &self,
-        handle: &FileHandle,
-        req: NodeStorageRequest<'_>,
-        offset: u64,
-        length: usize,
-    ) -> Result<Vec<u8>, FsalError> {
-        let NodeStorageRequest {
-            execution_id,
-            volume_id,
-            path,
-            caller_node_id,
-            host_node_id,
-        } = req;
-        let start = std::time::Instant::now();
-
-        let data = self
-            .storage_provider
-            .read_at(handle, offset, length)
-            .await?;
-
-        let duration_ms = start.elapsed().as_millis() as u64;
-        self.event_publisher
-            .publish_storage_event(StorageEvent::FileRead {
-                execution_id: Some(execution_id),
-                workflow_execution_id: None,
-                user_id: None,
-                volume_id,
-                path: path.to_string(),
-                offset,
-                bytes_read: data.len() as u64,
-                duration_ms,
-                read_at: Utc::now(),
-                caller_node_id,
-                host_node_id,
-            })
-            .await;
-
-        Ok(data)
-    }
-
-    /// Write to an open file handle with quota enforcement and event
-    /// emission for cross-node (SEAL) operations.
-    ///
-    /// Unlike [`Self::write`], this operates on an already-open
-    /// [`FileHandle`] rather than opening/closing per call.
-    pub async fn write_for_node(
-        &self,
-        handle: &FileHandle,
-        req: NodeStorageRequest<'_>,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<usize, FsalError> {
-        let NodeStorageRequest {
-            execution_id,
-            volume_id,
-            path,
-            caller_node_id,
-            host_node_id,
-        } = req;
-        let start = std::time::Instant::now();
-
-        // Quota enforcement
-        let volume = self.authorize(execution_id, volume_id).await?;
-        let usage_path = self.routed_usage_path(&volume);
-        let current_usage = self
-            .usage
-            .usage(&self.storage_provider, &usage_path)
-            .await?;
-        let canonical = self.path_sanitizer.canonicalize(path, Some("/"))?;
-        let full_path = self.routed_storage_path(&volume, canonical.to_str().unwrap());
-        let size_before = self
-            .usage
-            .size_before(&self.storage_provider, &usage_path, &full_path)
-            .await;
-        let end = offset.saturating_add(data.len() as u64);
-        let requested_bytes = match size_before {
-            Some(size) => end.saturating_sub(size),
-            None => data.len() as u64,
-        };
-        let projected_usage = current_usage.saturating_add(requested_bytes);
-
-        // A write that adds no bytes (an overwrite inside the file) is never
-        // refused, even on a volume already over its quota.
-        if requested_bytes > 0 && projected_usage > volume.size_limit_bytes {
-            let available_bytes = volume.size_limit_bytes.saturating_sub(current_usage);
-            self.event_publisher
-                .publish_storage_event(StorageEvent::QuotaExceeded {
-                    execution_id: Some(execution_id),
-                    workflow_execution_id: None,
-                    user_id: None,
-                    volume_id,
-                    requested_bytes,
-                    available_bytes,
-                    exceeded_at: Utc::now(),
-                    caller_node_id,
-                    host_node_id,
-                })
-                .await;
-            return Err(FsalError::QuotaExceeded {
-                requested_bytes,
-                available_bytes,
-            });
-        }
-
-        let bytes_written = self.storage_provider.write_at(handle, offset, data).await?;
-        self.usage.record_write(
-            &usage_path,
-            &full_path,
-            size_before,
-            offset.saturating_add(bytes_written as u64),
-        );
-
-        let duration_ms = start.elapsed().as_millis() as u64;
-        self.event_publisher
-            .publish_storage_event(StorageEvent::FileWritten {
-                execution_id: Some(execution_id),
-                workflow_execution_id: None,
-                user_id: None,
-                volume_id,
-                path: path.to_string(),
-                offset,
-                bytes_written: bytes_written as u64,
-                duration_ms,
-                written_at: Utc::now(),
-                caller_node_id,
-                host_node_id,
-            })
-            .await;
-
-        Ok(bytes_written)
-    }
-
-    /// Close a file handle with event emission for cross-node (SEAL)
-    /// operations.
-    pub async fn close_for_node(
-        &self,
-        handle: &FileHandle,
-        execution_id: ExecutionId,
-        volume_id: VolumeId,
-        path: &str,
-        caller_node_id: Option<NodeId>,
-        host_node_id: Option<NodeId>,
-    ) -> Result<(), FsalError> {
-        self.storage_provider.close_file(handle).await?;
-
-        self.event_publisher
-            .publish_storage_event(StorageEvent::FileClosed {
-                execution_id: Some(execution_id),
-                workflow_execution_id: None,
-                volume_id,
-                path: path.to_string(),
-                closed_at: Utc::now(),
-                caller_node_id,
-                host_node_id,
+                transport: self.transport,
             })
             .await;
 
@@ -3165,13 +2948,15 @@ mod tests {
             .with_volume_context_lookup(Arc::new(registry));
 
         for (name, execution_id) in [("coder", coder), ("judge", judge)] {
-            let result = fsal.authorize(execution_id, vol.id).await;
+            let result = fsal.authorize_inner(Some(execution_id), None, vol.id).await;
             assert!(
                 result.is_ok(),
                 "the {name}, holding a registration of the persistent volume, was refused: {result:?}"
             );
         }
-        let result = fsal.authorize(ExecutionId::new(), vol.id).await;
+        let result = fsal
+            .authorize_inner(Some(ExecutionId::new()), None, vol.id)
+            .await;
         assert!(
             matches!(result, Err(FsalError::UnauthorizedAccess { .. })),
             "an execution holding no registration of the persistent volume was admitted: {result:?}"
@@ -3248,7 +3033,7 @@ mod tests {
         // Any execution_id should be authorized as long as the volume context
         // lookup returns a matching workflow_execution_id.
         let exec_id = ExecutionId::new();
-        let result = fsal.authorize(exec_id, vol_id).await;
+        let result = fsal.authorize_inner(Some(exec_id), None, vol_id).await;
         assert!(
             result.is_ok(),
             "execution should be authorized for WorkflowExecution volume \
@@ -3286,7 +3071,7 @@ mod tests {
         .with_volume_context_lookup(lookup);
 
         let exec_id = ExecutionId::new();
-        let result = fsal.authorize(exec_id, vol_id).await;
+        let result = fsal.authorize_inner(Some(exec_id), None, vol_id).await;
         assert!(
             matches!(result, Err(FsalError::UnauthorizedAccess { .. })),
             "mismatched workflow_execution_id should deny access: {:?}",
@@ -3318,7 +3103,7 @@ mod tests {
         );
 
         let exec_id = ExecutionId::new();
-        let result = fsal.authorize(exec_id, vol_id).await;
+        let result = fsal.authorize_inner(Some(exec_id), None, vol_id).await;
         assert!(
             matches!(result, Err(FsalError::UnauthorizedAccess { .. })),
             "should deny without volume context lookup: {:?}",
@@ -3327,8 +3112,8 @@ mod tests {
     }
 
     /// Regression: getattr with workflow_execution_id set should authorize
-    /// against a WorkflowExecution-owned volume via authorize_inner, not
-    /// via the agent-only authorize() path that always passes None.
+    /// against a WorkflowExecution-owned volume: it passes the workflow
+    /// execution on to authorize_inner, never None.
     /// This was the root cause of the FUSE daemon failing to access
     /// workflow-owned volumes through the FsalService gRPC RPCs.
     #[tokio::test]
@@ -4978,6 +4763,137 @@ mod manifest_policy_tests {
     }
 }
 
+/// An execution's operations on a volume it owns.
+#[cfg(test)]
+mod execution_volume_tests {
+    use super::tests::{make_available_persistent_volume, NoopStorage};
+    use super::*;
+    use crate::domain::volume::VolumeOwnership;
+    use crate::infrastructure::repositories::InMemoryVolumeRepository;
+
+    /// Every storage event the FSAL publishes, in order.
+    #[derive(Default)]
+    struct CapturingPublisher(parking_lot::Mutex<Vec<StorageEvent>>);
+
+    #[async_trait]
+    impl EventPublisher for CapturingPublisher {
+        async fn publish_storage_event(&self, event: StorageEvent) {
+            self.0.lock().push(event);
+        }
+    }
+
+    /// A volume the execution owns, and the FSAL that serves it.
+    async fn owned_by(
+        execution_id: ExecutionId,
+        publisher: Arc<CapturingPublisher>,
+    ) -> (VolumeId, AegisFSAL) {
+        let mut volume = make_available_persistent_volume("alice");
+        volume.ownership = VolumeOwnership::Execution { execution_id };
+        let repo = Arc::new(InMemoryVolumeRepository::new());
+        repo.save(&volume).await.unwrap();
+        let fsal = AegisFSAL::new(
+            Arc::new(NoopStorage),
+            repo,
+            Arc::new(RwLock::new(HashMap::new())),
+            publisher,
+        );
+        (volume.id, fsal)
+    }
+
+    /// A path that climbs out of the volume is refused by the path
+    /// sanitizer, and no directory is recorded as made (Gap 059-1).
+    #[tokio::test]
+    async fn an_executions_traversal_is_refused() {
+        let execution_id = ExecutionId::new();
+        let publisher = Arc::new(CapturingPublisher::default());
+        let (volume_id, fsal) = owned_by(execution_id, publisher.clone()).await;
+
+        let refused = fsal
+            .create_directory(
+                execution_id,
+                volume_id,
+                "/../../../etc/passwd",
+                &FsalAccessPolicy::default(),
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(FsalError::PathSanitization(_))),
+            "{refused:?}"
+        );
+        assert!(publisher.0.lock().is_empty());
+    }
+
+    /// A directory an execution makes is recorded once, and names no node:
+    /// the operation is local (Gap 059-3).
+    #[tokio::test]
+    async fn an_executions_mkdir_is_recorded_as_a_local_operation() {
+        let execution_id = ExecutionId::new();
+        let publisher = Arc::new(CapturingPublisher::default());
+        let (volume_id, fsal) = owned_by(execution_id, publisher.clone()).await;
+
+        fsal.create_directory(
+            execution_id,
+            volume_id,
+            "/workspace/testdir",
+            &FsalAccessPolicy::default(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let events = publisher.0.lock().clone();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            matches!(
+                &events[0],
+                StorageEvent::FileCreated {
+                    caller_node_id: None,
+                    host_node_id: None,
+                    ..
+                }
+            ),
+            "{events:?}"
+        );
+    }
+
+    /// A read outside the execution's policy is refused, and the refusal is
+    /// recorded with its operation and path.
+    #[tokio::test]
+    async fn a_read_outside_the_policy_is_refused_and_recorded() {
+        let execution_id = ExecutionId::new();
+        let publisher = Arc::new(CapturingPublisher::default());
+        let (volume_id, fsal) = owned_by(execution_id, publisher.clone()).await;
+        let policy = FsalAccessPolicy {
+            read: vec!["/allowed/**".to_string()],
+            write: vec!["/allowed/**".to_string()],
+        };
+
+        let handle = AegisFileHandle::new(execution_id, volume_id, "/forbidden/secret.txt");
+        let refused = fsal
+            .read(&handle, "/forbidden/secret.txt", &policy, 0, 64)
+            .await;
+        assert!(
+            matches!(refused, Err(FsalError::PolicyViolation(_))),
+            "{refused:?}"
+        );
+
+        let events = publisher.0.lock().clone();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                StorageEvent::FilesystemPolicyViolation { operation, path, .. }
+                    if operation == "read" && path == "/forbidden/secret.txt"
+            )),
+            "{events:?}"
+        );
+    }
+}
+
 /// A person's operations on their own volume (ITEM-177).
 #[cfg(test)]
 mod person_volume_tests {
@@ -5275,5 +5191,178 @@ mod person_volume_tests {
             }
             other => panic!("a refused write emitted {other:?}"),
         }
+    }
+}
+
+/// Storage events record the transport an operation arrived over (AEGIS
+/// ADR-107 D8 and Implementation Layer 1; DEC-107 CLAUSE-883;
+/// aegis-architecture ITEM-10).
+#[cfg(test)]
+mod transport_tests {
+    use super::tests::{make_available_persistent_volume, NoopStorage};
+    use super::*;
+    use crate::domain::events::{StorageEvent, TransportType};
+    use crate::infrastructure::repositories::InMemoryVolumeRepository;
+    use std::sync::Arc;
+
+    /// Every storage event the FSAL publishes, in order.
+    #[derive(Default)]
+    struct CapturingPublisher(parking_lot::Mutex<Vec<StorageEvent>>);
+
+    #[async_trait::async_trait]
+    impl EventPublisher for CapturingPublisher {
+        async fn publish_storage_event(&self, event: StorageEvent) {
+            self.0.lock().push(event);
+        }
+    }
+
+    /// A frontend's view of the FSAL names its transport on every event of
+    /// an operation that arrived through it, taken or refused. The FSAL
+    /// itself, which tools and a person's own operations use, names none.
+    /// The policy and its refusals are the same on every view.
+    #[tokio::test]
+    async fn an_operation_is_audited_with_the_transport_it_arrived_over() {
+        use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
+        use parking_lot::RwLock;
+        use std::collections::HashMap;
+
+        let volume = make_available_persistent_volume("alice");
+        let repo = Arc::new(InMemoryVolumeRepository::new());
+        repo.save(&volume).await.unwrap();
+        let execution = ExecutionId::new();
+        let policy = FsalAccessPolicy {
+            read: vec!["/data/**".to_string()],
+            write: Vec::new(),
+        };
+        let registry = NfsVolumeRegistry::new();
+        registry.register(VolumeRegistration {
+            volume_id: volume.id,
+            execution_id: execution,
+            workflow_execution_id: None,
+            run_repository: None,
+            container_uid: 1000,
+            container_gid: 1000,
+            policy: policy.clone(),
+            mount_point: std::path::PathBuf::from("/workspace"),
+            remote_path: String::new(),
+        });
+        let publisher = Arc::new(CapturingPublisher::default());
+        let fsal = AegisFSAL::new(
+            Arc::new(NoopStorage),
+            repo as Arc<dyn crate::domain::repository::VolumeRepository>,
+            Arc::new(RwLock::new(HashMap::new())),
+            publisher.clone(),
+        )
+        .with_volume_context_lookup(Arc::new(registry));
+        let fuse = fsal.for_transport(TransportType::Fuse);
+        let nfs = fsal.for_transport(TransportType::Nfs);
+
+        let inside = AegisFileHandle::new(execution, volume.id, "/data/a.txt");
+        let outside = AegisFileHandle::new(execution, volume.id, "/secret/b.txt");
+        let escape = AegisFileHandle::new(execution, volume.id, "/../../etc/passwd");
+
+        // Over FUSE: a read inside the policy is taken; a read outside it, a
+        // write the policy names no path for, and a traversal are refused.
+        fuse.read(&inside, "/data/a.txt", &policy, 0, 16)
+            .await
+            .expect("a read inside the policy was refused over FUSE");
+        let refused = fuse.read(&outside, "/secret/b.txt", &policy, 0, 16).await;
+        assert!(
+            matches!(refused, Err(FsalError::PolicyViolation(_))),
+            "a read outside the policy was taken over FUSE: {refused:?}"
+        );
+        let refused = fuse.write(&inside, "/data/a.txt", &policy, 0, b"no").await;
+        assert!(
+            matches!(refused, Err(FsalError::PolicyViolation(_))),
+            "a write the policy names no path for was taken over FUSE: {refused:?}"
+        );
+        let refused = fuse
+            .read(&escape, "/../../etc/passwd", &policy, 0, 16)
+            .await;
+        assert!(refused.is_err(), "a traversal was taken over FUSE");
+
+        // The same read over NFS, and through the FSAL with no transport.
+        nfs.read(&inside, "/data/a.txt", &policy, 0, 16)
+            .await
+            .expect("a read inside the policy was refused over NFS");
+        fsal.read(&inside, "/data/a.txt", &policy, 0, 16)
+            .await
+            .expect("a read inside the policy was refused");
+
+        let events = publisher.0.lock().clone();
+        let seen: Vec<(&str, Option<TransportType>)> = events
+            .iter()
+            .map(|event| {
+                let kind = match event {
+                    StorageEvent::FileRead { .. } => "read",
+                    StorageEvent::FilesystemPolicyViolation { .. } => "refused",
+                    _ => "other",
+                };
+                (kind, event.transport())
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("read", Some(TransportType::Fuse)),
+                ("refused", Some(TransportType::Fuse)),
+                ("refused", Some(TransportType::Fuse)),
+                ("read", Some(TransportType::Nfs)),
+                ("read", None),
+            ],
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                &events[1],
+                StorageEvent::FilesystemPolicyViolation {
+                    operation,
+                    path,
+                    transport: Some(TransportType::Fuse),
+                    ..
+                } if operation == "read" && path == "/secret/b.txt"
+            ),
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                &events[2],
+                StorageEvent::FilesystemPolicyViolation { operation, .. } if operation == "write"
+            ),
+            "{events:?}"
+        );
+    }
+
+    /// The transport is part of the serialized event, and an event written
+    /// before the field existed reads back with none.
+    #[test]
+    fn the_transport_is_serialized_with_the_event_and_optional_in_it() {
+        let event = StorageEvent::FileClosed {
+            execution_id: Some(ExecutionId::new()),
+            workflow_execution_id: None,
+            volume_id: VolumeId::new(),
+            path: "/data/a.txt".to_string(),
+            closed_at: chrono::Utc::now(),
+            caller_node_id: None,
+            host_node_id: None,
+            transport: Some(TransportType::Fuse),
+        };
+        let mut json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["FileClosed"]["transport"], "fuse", "{json}");
+        let read: StorageEvent = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(read.transport(), Some(TransportType::Fuse));
+
+        json["FileClosed"]
+            .as_object_mut()
+            .unwrap()
+            .remove("transport");
+        let older: StorageEvent = serde_json::from_value(json).unwrap();
+        assert_eq!(older.transport(), None);
+
+        assert_eq!(serde_json::to_value(TransportType::Nfs).unwrap(), "nfs");
+        assert_eq!(
+            serde_json::to_value(TransportType::VirtioFs).unwrap(),
+            "virtio_fs"
+        );
     }
 }

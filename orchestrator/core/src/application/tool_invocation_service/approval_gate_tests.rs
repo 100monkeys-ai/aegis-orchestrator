@@ -300,6 +300,7 @@ pub(super) fn security_context(tool_pattern: &str) -> SecurityContext {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         }],
         deny_list: vec![],
         metadata: crate::domain::security_context::SecurityContextMetadata {
@@ -1885,6 +1886,7 @@ mod profiles {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             })
             .collect();
         context

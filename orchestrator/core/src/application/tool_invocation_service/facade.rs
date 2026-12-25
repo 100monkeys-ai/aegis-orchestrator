@@ -411,6 +411,7 @@ impl ToolInvocationService {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         });
         std::borrow::Cow::Owned(admitted)
     }
@@ -4753,6 +4754,7 @@ impl ToolInvocationService {
                         crate::application::tools::builtin_execution_file::invoke_execution_file_tool(
                             svc,
                             &tenant_id,
+                            caller_identity.map(|identity| identity.sub.as_str()),
                             args,
                         )
                         .await,

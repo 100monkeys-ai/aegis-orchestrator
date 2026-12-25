@@ -66,7 +66,7 @@ pub struct VolumeRegistration {
     pub volume_id: VolumeId,
     pub execution_id: ExecutionId,
     /// Workflow execution ID when this volume is owned by a workflow execution.
-    /// Propagated to `NfsVolumeContext` so FSAL `authorize()` can match
+    /// Propagated to `NfsVolumeContext` so FSAL `authorize_inner` can match
     /// `VolumeOwnership::WorkflowExecution` without mutating DB ownership.
     pub workflow_execution_id: Option<uuid::Uuid>,
     pub container_uid: u32,

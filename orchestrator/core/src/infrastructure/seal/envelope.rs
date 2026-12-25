@@ -33,6 +33,7 @@ use serde_json::Value;
 
 use crate::domain::seal_session::{EnvelopeVerifier, SealSessionError};
 use crate::domain::secrets::SensitiveString;
+use crate::infrastructure::seal::nonce_store::SEAL_FRESHNESS_WINDOW;
 
 /// The outer SEAL wrapper applied to every MCP message from an agent container.
 ///
@@ -193,10 +194,12 @@ impl SealEnvelope {
             )));
         }
         let timestamp = parse_iso8601_timestamp(&self.timestamp)?;
-        let age_seconds = (Utc::now() - timestamp).num_seconds().abs();
-        if age_seconds > 30 {
+        // To the millisecond: whole seconds admitted an envelope up to
+        // 30.999 s off (zaru ITEM-1529).
+        let age_ms = (Utc::now() - timestamp).num_milliseconds().unsigned_abs();
+        if u128::from(age_ms) > SEAL_FRESHNESS_WINDOW.as_millis() {
             return Err(SealSessionError::ReplayProtectionFailed(format!(
-                "envelope timestamp is outside the 30 second freshness window ({age_seconds}s)"
+                "envelope timestamp is outside the 30 second freshness window ({age_ms} ms)"
             )));
         }
         // The token is part of the bytes the agent signed; the signature is
@@ -407,6 +410,104 @@ mod tests {
             envelope.verify_signature(verifying_key2.as_bytes()),
             Err(SealSessionError::SignatureVerificationFailed(_))
         ));
+    }
+
+    /// An envelope signed over a timestamp `offset_ms` from now.
+    fn envelope_at(offset_ms: i64) -> (SealEnvelope, SigningKey) {
+        let signing_key = SigningKey::from_bytes(&[4u8; 32]);
+        let payload_json = json!({"method": "tools/call", "params": {"name": "fs.read"}});
+        let timestamp = (Utc::now() + chrono::Duration::milliseconds(offset_ms))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let signature = signing_key.sign(
+            &canonical_message(
+                "test.jwt",
+                &payload_json,
+                parse_iso8601_timestamp(&timestamp).unwrap(),
+            )
+            .unwrap(),
+        );
+        let envelope = SealEnvelope {
+            protocol: "seal/v1".to_string(),
+            security_token: "test.jwt".into(),
+            signature: STANDARD.encode(signature.to_bytes()),
+            payload: payload_json,
+            timestamp,
+        };
+        (envelope, signing_key)
+    }
+
+    /// zaru ITEM-1529: the freshness window is 30 s to the millisecond. A
+    /// correctly signed envelope 30.5 s from now, either side, is refused
+    /// for its age; whole seconds admitted one up to 30.999 s off. One 29.5 s
+    /// off is still admitted.
+    #[test]
+    fn an_envelope_just_past_30_seconds_is_refused_for_its_age() {
+        for offset_ms in [-30_500, 30_500] {
+            let (envelope, key) = envelope_at(offset_ms);
+            assert!(
+                matches!(
+                    envelope.verify_signature(key.verifying_key().as_bytes()),
+                    Err(SealSessionError::ReplayProtectionFailed(_))
+                ),
+                "{offset_ms} ms was admitted"
+            );
+        }
+        for offset_ms in [-29_500, 29_500] {
+            let (envelope, key) = envelope_at(offset_ms);
+            assert!(
+                envelope
+                    .verify_signature(key.verifying_key().as_bytes())
+                    .is_ok(),
+                "{offset_ms} ms was refused"
+            );
+        }
+    }
+
+    /// The nonce is the signature as it is written, so one signature has one
+    /// spelling: a copy that names another part of the signed second carries
+    /// the same nonce, and one that spells the signature another way (other
+    /// spare bits in its last character, no padding) is refused.
+    #[test]
+    fn a_copy_of_an_envelope_has_no_other_nonce() {
+        let (envelope, key) = envelope_at(0);
+        let public_key = key.verifying_key();
+        let copy_with = |signature: String, timestamp: String| SealEnvelope {
+            protocol: envelope.protocol.clone(),
+            security_token: "test.jwt".into(),
+            signature,
+            payload: envelope.payload.clone(),
+            timestamp,
+        };
+
+        let second = parse_iso8601_timestamp(&envelope.timestamp)
+            .unwrap()
+            .timestamp();
+        let copy = copy_with(
+            envelope.signature.clone(),
+            DateTime::from_timestamp(second, 999_000_000)
+                .unwrap()
+                .to_rfc3339_opts(SecondsFormat::Millis, true),
+        );
+        assert!(copy.verify_signature(public_key.as_bytes()).is_ok());
+        assert_eq!(copy.replay_nonce(), envelope.replay_nonce());
+
+        // 64 bytes: the last of 86 characters carries two bits of them and
+        // four spare ones, which the canonical spelling leaves zero.
+        let (body, last) = envelope.signature.trim_end_matches('=').split_at(85);
+        let spare_bits_set = match last {
+            "A" => "B",
+            "Q" => "R",
+            "g" => "h",
+            "w" => "x",
+            other => panic!("not a canonical last character: {other}"),
+        };
+        for respelled in [format!("{body}{spare_bits_set}=="), format!("{body}{last}")] {
+            let copy = copy_with(respelled.clone(), envelope.timestamp.clone());
+            assert!(
+                copy.verify_signature(public_key.as_bytes()).is_err(),
+                "{respelled} was admitted"
+            );
+        }
     }
 
     /// The SEAL v1 vectors every implementation is tested against

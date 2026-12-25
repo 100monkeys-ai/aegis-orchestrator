@@ -642,7 +642,8 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
             "SELECT {READ_COLUMNS} FROM tool_approval_requests \
              WHERE tenant_id = $1 \
              AND (user_sub = $2 \
-             OR ($7 AND (workload_initiator IS NOT NULL OR tool_name = $8))) \
+             OR ($7 AND (workload_initiator IS NOT NULL OR tool_name = $8 \
+             OR security_context_name = $9))) \
              AND ($3::TEXT IS NULL OR status = $3) \
              AND ($4::TIMESTAMPTZ IS NULL OR (created_at, id) < ($4, $5)) \
              ORDER BY created_at DESC, id DESC LIMIT $6"
@@ -655,6 +656,7 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         .bind(limit)
         .bind(workloads)
         .bind(crate::domain::tool_approval::ENVIRONMENT_ENTER_TOOL)
+        .bind(crate::domain::tool_approval::TEAM_HOST_ADMIN_STEP_CONTEXT)
         .fetch_all(&self.pool)
         .await?;
         let stored = rows.iter().map(hydrate_request).collect::<Result<_, _>>()?;

@@ -23,8 +23,8 @@
 //! Such an argument must visibly pass through the redaction seam in
 //! `aegis_orchestrator_core::domain::secrets`: its expression contains
 //! `SensitiveUrl`, `.redacted()` (a method only `SensitiveUrl` has),
-//! `redact_url(` or `sanitize_url(`. Anything else is reported, every
-//! offending site in one run.
+//! `redact_url(`, `sanitize_url(` or `address_for_log(`. Anything else is
+//! reported, every offending site in one run.
 //!
 //! A second rule covers what a derived `Debug` prints. A struct or enum that
 //! derives `Debug` prints every field, so a `{:?}`, a `?value` field, an
@@ -218,6 +218,7 @@ const REDACTION_MARKERS: &[&str] = &[
     ".redacted()",
     "redact_url(",
     "sanitize_url(",
+    "address_for_log(",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -783,6 +784,7 @@ fn checker_catches_every_form_of_a_raw_connection_string() {
             error!("connect to {dsn} failed");
             info_span!("s", target_endpoint = ?cfg.endpoint);
             let r = fetch().with_context(|| format!("Failed to fetch {url}"));
+            info!(remote = %address_for_log(&url), url = %url, "a call");
         }
         #[instrument(skip(self), fields(repo = %binding.repo_url))]
         async fn g(&self, binding: &B) {}
@@ -796,7 +798,7 @@ fn checker_catches_every_form_of_a_raw_connection_string() {
     scan_source("orchestrator/core/src/example.rs", raw, &mut scan);
     assert_eq!(
         scan.violations.len(),
-        9,
+        10,
         "every raw form must be reported once:\n{}",
         scan.violations.join("\n")
     );
@@ -806,6 +808,7 @@ fn checker_catches_every_form_of_a_raw_connection_string() {
             info!(url = %url.redacted(), "Initializing");
             tracing::warn!(url = %SensitiveUrl::new(raw.clone()), "x");
             info!("Fetch: {}", sanitize_url(&url));
+            info!(remote = %address_for_log(&self.url), "a call");
             info!(host = %host, port = port, "no connection string here");
             let s = format!("{url}/models");
             let r = fetch().with_context(|| format!("Failed: {}", sanitize_url(&url)));
@@ -1267,7 +1270,8 @@ fn no_output_site_renders_a_raw_connection_string() {
         scan.violations.is_empty(),
         "{} output site(s) render a raw connection string, which can carry a credential. \
          Hold the value in `SensitiveUrl` (aegis_orchestrator_core::domain::secrets) and render \
-         it with `%url` via `.redacted()`, or pass it through `sanitize_url`:\n{}",
+         it with `%url` via `.redacted()`, or pass it through `sanitize_url` or \
+         `address_for_log`:\n{}",
         scan.violations.len(),
         scan.violations.join("\n")
     );

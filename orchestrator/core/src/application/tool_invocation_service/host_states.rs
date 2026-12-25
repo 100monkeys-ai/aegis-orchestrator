@@ -12,6 +12,27 @@ use crate::domain::iam::{TenantScope, UserIdentity};
 use crate::domain::provider_registration::{ProviderCall, ToolConverge, ToolStep};
 use serde_json::json;
 
+/// Why a change to a team's host states is refused for this caller
+/// (ADR-111 clause 8; aegis-architecture ITEM-312).
+const TEAM_HOST_STATE_CHANGE_REFUSED: &str =
+    "In a team's workspace only the team's owner or an admin can create, update, apply or archive its host states.";
+
+/// The host-state tools that change a workspace's host states or its hosts:
+/// in a team's workspace each is the team's owner's or an admin's
+/// (aegis-architecture ITEM-312, as ITEM-16, ITEM-183, ITEM-213 and
+/// ITEM-303 decided for enrolment, host-state secrets, provider
+/// registrations and the edge estate). List, get, validate and plan stay
+/// open to members.
+fn changes_host_states(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "aegis.host_state.create"
+            | "aegis.host_state.update"
+            | "aegis.host_state.apply"
+            | "aegis.host_state.archive"
+    )
+}
+
 pub(super) const HOST_STATE_TOOLS: [&str; 8] = [
     "aegis.host_state.create",
     "aegis.host_state.update",
@@ -157,12 +178,79 @@ impl ToolInvocationService {
     ) -> Result<ToolInvocationResult, SealSessionError> {
         let tenant = Self::enforce_tenant_arg(args, scope)?;
         let answer = self
-            .host_state_answer(tool_name, args, execution_id, caller_identity, &tenant)
+            .host_state_answer(
+                tool_name,
+                args,
+                execution_id,
+                caller_identity,
+                &tenant,
+                scope,
+            )
             .await;
         Ok(ToolInvocationResult::Direct(match answer {
             Ok(body) => body,
             Err(sentence) => json!({ "tool": tool_name, "error": sentence }),
         }))
+    }
+
+    /// Whether this call is one of a machine's that a manager of the team
+    /// said yes to (ADR-164 W9). A machine's call of a tool that waits at
+    /// the approval gate takes no standing allow: it is past the gate only
+    /// once a person who is then a manager of the team answers its card.
+    /// The exception is a run whose version declares the tool unattended:
+    /// no card was raised for it, so it is not one.
+    async fn a_manager_answered_host_state_change(
+        &self,
+        tool_name: &str,
+        execution_id: crate::domain::execution::ExecutionId,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        scope: &TenantScope,
+    ) -> bool {
+        use crate::domain::workflow::StepApproval;
+        if scope.workload.is_none() || !self.tool_router.requires_approval(tool_name) {
+            return false;
+        }
+        self.run_approval_of_agent_call(tenant, execution_id, tool_name)
+            .await
+            .is_none_or(|run| run.approval != StepApproval::Unattended)
+    }
+
+    /// ADR-111 clause 8 (aegis-architecture ITEM-312): in a team's
+    /// workspace only an active owner or admin changes its host states, or
+    /// a machine of the team's on the yes of one of its managers. A call
+    /// that names no one is refused.
+    async fn may_change_host_states_in(
+        &self,
+        tool_name: &str,
+        execution_id: crate::domain::execution::ExecutionId,
+        caller: Option<&UserIdentity>,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        scope: &TenantScope,
+    ) -> Result<(), String> {
+        if !tenant.is_team()
+            || self
+                .a_manager_answered_host_state_change(tool_name, execution_id, tenant, scope)
+                .await
+        {
+            return Ok(());
+        }
+        let holds = match caller {
+            None => false,
+            Some(person) => {
+                crate::application::registration_authority::holds_registration_authority(
+                    self.team_repo.as_deref(),
+                    self.membership_repo.as_deref(),
+                    &person.sub,
+                    tenant,
+                )
+                .await
+            }
+        };
+        if holds {
+            Ok(())
+        } else {
+            Err(TEAM_HOST_STATE_CHANGE_REFUSED.to_string())
+        }
     }
 
     async fn host_state_answer(
@@ -172,10 +260,15 @@ impl ToolInvocationService {
         execution_id: crate::domain::execution::ExecutionId,
         caller_identity: Option<&UserIdentity>,
         tenant: &crate::domain::shared_kernel::TenantId,
+        scope: &TenantScope,
     ) -> Result<Value, String> {
         if tool_name == "aegis.host_state.validate" {
             let problems = HostStateService::validate(text_arg(args, "manifest_yaml")?);
             return Ok(json!({ "valid": problems.is_empty(), "problems": problems }));
+        }
+        if changes_host_states(tool_name) {
+            self.may_change_host_states_in(tool_name, execution_id, caller_identity, tenant, scope)
+                .await?;
         }
         let service = self
             .host_state_service
@@ -340,6 +433,11 @@ fn environment_answer(
     }
 }
 
+/// Why a daemon release step is refused in a team's workspace (ADR-111
+/// clause 8).
+const TEAM_DAEMON_RELEASE_REFUSED: &str =
+    "In a team's workspace only a run of the team's owner or an admin can release an edge daemon.";
+
 /// The changing host actions and the tool each waits at the approval gate
 /// as, so a person's "always allow" for that tool lets their deploys run.
 const HOST_ACTION_GATE_TOOLS: [(&str, &str); 3] = [
@@ -350,6 +448,11 @@ const HOST_ACTION_GATE_TOOLS: [(&str, &str); 3] = [
         super::edge_spokes::DAEMON_RELEASE_TOOL,
     ),
 ];
+
+/// Why a step applying a host state is refused in a team's workspace
+/// (ADR-111 clause 8).
+const TEAM_HOST_STATE_STEP_REFUSED: &str =
+    "In a team's workspace only a run of the team's owner or an admin can apply a host state.";
 
 fn host_action_gate_tool(action: &str) -> Option<&'static str> {
     HOST_ACTION_GATE_TOOLS
@@ -369,6 +472,21 @@ fn awaiting_approval(approval_id: &str, tool: &str) -> HostActionAnswer {
         )),
     }
 }
+
+/// A team's `host-admin` step waiting for the team's owner or an admin.
+fn awaiting_manager(approval_id: &str, tool: &str) -> HostActionAnswer {
+    HostActionAnswer {
+        sentence: Some(format!(
+            "{tool} waits for the team's owner or an admin to answer approval {approval_id}"
+        )),
+        ..awaiting_approval(approval_id, tool)
+    }
+}
+
+/// Why a team's `host-admin` step approved on a card that was its starter's
+/// own to answer is not run.
+const HOST_ADMIN_STEP_ASKS_A_MANAGER: &str =
+    "The team's owner or an admin answers this step, and its card asked its starter; run it again.";
 
 fn not_approved(status: crate::domain::tool_approval::ToolApprovalStatus) -> String {
     format!("approval request {}; nothing was changed", status.as_str())
@@ -403,6 +521,14 @@ fn arg_json(args: &serde_json::Map<String, Value>, key: &str) -> Option<Value> {
             .or_else(|| Some(Value::String(s.clone()))),
         other => Some(other.clone()),
     }
+}
+
+/// The security context a fleet step's command runs under on each host: the
+/// one it names, else `host-admin`.
+fn fleet_step_context(args: &serde_json::Map<String, Value>) -> &str {
+    args.get("security_context")
+        .and_then(Value::as_str)
+        .unwrap_or(crate::domain::host_state::DEFAULT_HOST_CONTEXT)
 }
 
 fn arg_u64(args: &serde_json::Map<String, Value>, key: &str, default: u64) -> u64 {
@@ -618,12 +744,12 @@ impl ToolInvocationService {
         }
         // The run's person: who the run acts for, attested to the edges (D12)
         // and the one whose approval a changing action waits for.
-        let person = match self.workflow_execution_repo.as_ref() {
+        let execution = match self.workflow_execution_repo.as_ref() {
             Some(executions) => match executions
                 .find_by_id_for_tenant(tenant, crate::domain::execution::ExecutionId(run))
                 .await
             {
-                Ok(Some(execution)) => execution.initiating_user_sub.clone().unwrap_or_default(),
+                Ok(Some(execution)) => execution,
                 Ok(None) => return HostActionAnswer::refused(format!("no workflow run {run}")),
                 Err(e) => return HostActionAnswer::refused(e.to_string()),
             },
@@ -631,6 +757,7 @@ impl ToolInvocationService {
                 return HostActionAnswer::refused("the workflow execution store is not configured")
             }
         };
+        let person = execution.initiating_user_sub.clone().unwrap_or_default();
         let principal = HostStatePrincipal::Attested {
             principal: if person.is_empty() {
                 format!("workflow_run:{run}")
@@ -645,10 +772,16 @@ impl ToolInvocationService {
         if action == HOST_ACTION_OUTCOME {
             return self.host_action_outcome(tenant, run, &person, &args).await;
         }
+        if let Some(refused) = self.refuse_team_release(tenant, action, &execution).await {
+            return refused;
+        }
         // ADR-157 D6, Placement: a step that would act on this node's own
         // host is refused before any person is asked; the worker places it
         // on another member.
         if let Some(refused) = self.host_action_placement(tenant, action, &args).await {
+            return refused;
+        }
+        if let Some(refused) = self.refuse_team_apply(tenant, run, action, &person).await {
             return refused;
         }
         // A changing action waits at the approval gate as the tool it is,
@@ -668,6 +801,33 @@ impl ToolInvocationService {
             &principal,
         )
         .await
+    }
+
+    /// ADR-111 clause 8: in a team's workspace a daemon release step is the
+    /// owner's or an admin's, as the tool is, whichever person's run it is
+    /// in. The refusal of any other person's, or `None` when it may go on. A
+    /// workload's run has no person: its team's managers answer its card or
+    /// registered its version to run unattended (ADR-164 W9).
+    async fn refuse_team_release(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        action: &str,
+        execution: &crate::domain::workflow::WorkflowExecution,
+    ) -> Option<HostActionAnswer> {
+        if action != "edge_daemon_release"
+            || !tenant.is_team()
+            || execution.workload_initiator.is_some()
+        {
+            return None;
+        }
+        let holds = crate::application::registration_authority::holds_registration_authority(
+            self.team_repo.as_deref(),
+            self.membership_repo.as_deref(),
+            execution.initiating_user_sub.as_deref().unwrap_or_default(),
+            tenant,
+        )
+        .await;
+        (!holds).then(|| HostActionAnswer::refused(TEAM_DAEMON_RELEASE_REFUSED))
     }
 
     /// The refusal of a step whose run is not `tenant`'s workflow run, or
@@ -692,6 +852,39 @@ impl ToolInvocationService {
         }
     }
 
+    /// ADR-111 clause 8: in a team's workspace a step applying a host state
+    /// is the owner's or an admin's, as the tool is. The refusal of a run of
+    /// anyone else's, or `None` when it may go on. A workload's run has no
+    /// person: its team's managers answer its card or registered its version
+    /// to run unattended (ADR-164 W9).
+    async fn refuse_team_apply(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+        action: &str,
+        person: &str,
+    ) -> Option<HostActionAnswer> {
+        if action != "host_state_apply" || !tenant.is_team() {
+            return None;
+        }
+        let run = crate::domain::execution::ExecutionId(run);
+        let holds = crate::application::registration_authority::holds_registration_authority(
+            self.team_repo.as_deref(),
+            self.membership_repo.as_deref(),
+            person,
+            tenant,
+        )
+        .await;
+        if holds {
+            return None;
+        }
+        match self.workload_of_run(tenant, run).await {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(HostActionAnswer::refused(TEAM_HOST_STATE_STEP_REFUSED)),
+            Err(sentence) => Some(HostActionAnswer::refused(sentence)),
+        }
+    }
+
     /// A changing host action at the approval gate (ADR-126 D2): run at once
     /// when the tool is not gated or the person's standing choice allows it;
     /// refused when the tool is gated and the node has no approval store; refused on their standing denial; else
@@ -712,9 +905,17 @@ impl ToolInvocationService {
         use crate::application::tool_approval_service::{GateOutcome, GatedCall};
         use crate::domain::tool_approval::ToolApprovalStatus;
 
+        let managers = self
+            .is_team_host_admin_step(tenant, execution, action, args)
+            .await;
+        let gated = managers || self.tool_router.requires_approval(tool);
         let outcome = match &self.tool_approval_service {
-            Some(approvals) if self.tool_router.requires_approval(tool) => {
+            Some(approvals) if gated => {
                 let mut arguments = Value::Object(args.clone());
+                // Its card names the context, given or not.
+                if managers {
+                    arguments["security_context"] = json!(fleet_step_context(args));
+                }
                 // A step that names its tree's file or sets `vars` makes the
                 // version it applies, so its card shows those instead.
                 if action == "host_state_apply"
@@ -749,7 +950,11 @@ impl ToolInvocationService {
                         agent_id: crate::domain::agent::AgentId(uuid::Uuid::nil()),
                         tool_name: tool,
                         arguments: &arguments,
-                        security_context_name: super::storage::LANDING_SECURITY_CONTEXT,
+                        security_context_name: if managers {
+                            crate::domain::tool_approval::TEAM_HOST_ADMIN_STEP_CONTEXT
+                        } else {
+                            super::storage::LANDING_SECURITY_CONTEXT
+                        },
                         conversation_id: None,
                         profile_id,
                         contexts: None,
@@ -765,7 +970,7 @@ impl ToolInvocationService {
                     Err(e) => return HostActionAnswer::refused(e.to_string()),
                 }
             }
-            None if self.tool_router.requires_approval(tool) => {
+            None if gated => {
                 return HostActionAnswer::refused(
                     crate::application::tool_approval_service::no_approval_store(tool),
                 )
@@ -796,6 +1001,7 @@ impl ToolInvocationService {
             }
             Some(GateOutcome::Pending { result }) => {
                 match result.get("approval_id").and_then(Value::as_str) {
+                    Some(approval_id) if managers => awaiting_manager(approval_id, tool),
                     Some(approval_id) => awaiting_approval(approval_id, tool),
                     None => HostActionAnswer::refused("the approval gate answered no approval id"),
                 }
@@ -841,6 +1047,9 @@ impl ToolInvocationService {
             return consent_card_outcome(&approval_id.to_string(), request);
         }
         match request.status {
+            ToolApprovalStatus::Pending if request.is_team_host_admin_step() => {
+                awaiting_manager(&approval_id.to_string(), &request.tool_name)
+            }
             ToolApprovalStatus::Pending => {
                 awaiting_approval(&approval_id.to_string(), &request.tool_name)
             }
@@ -862,6 +1071,46 @@ impl ToolInvocationService {
             },
             status => HostActionAnswer::refused(not_approved(status)),
         }
+    }
+
+    /// Whether the team's owner or an admin answers this step of a run
+    /// (ADR-111 clause 8; aegis-architecture ITEM-303): a fleet step in a
+    /// team's workspace under `host-admin`, or under any context but its
+    /// starter's plan's, which their own fleet call carries: the plan they are
+    /// on now, never the context the run is recorded under. What a context
+    /// allows is written on each host and not known here, so a name of the
+    /// team's own counts as `host-admin` does. A workload's run asks the same
+    /// people already (ADR-164 W9). A run or a plan that cannot be read is
+    /// asked of them.
+    async fn is_team_host_admin_step(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        execution: crate::domain::execution::ExecutionId,
+        action: &str,
+        args: &serde_json::Map<String, Value>,
+    ) -> bool {
+        if !tenant.is_team() || action != "edge_fleet_invoke" {
+            return false;
+        }
+        let found = match self.workflow_execution_repo.as_ref() {
+            Some(runs) => runs
+                .find_by_id_for_tenant(tenant, execution)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let Some(found) = found else {
+            return true;
+        };
+        if found.workload_initiator.is_some() {
+            return false;
+        }
+        let plan = match (&self.person_tiers, &found.initiating_user_sub) {
+            (Some(tiers), Some(person)) => tiers.tier_of(person).await.ok(),
+            _ => None,
+        };
+        plan.is_none_or(|plan| fleet_step_context(args) != plan.to_security_context_name())
     }
 
     /// ADR-157 D6, Placement: the refusal of a host-state apply or a fleet
@@ -926,12 +1175,40 @@ impl ToolInvocationService {
         if execution.initiating_user_sub.as_deref() != Some(request.user_sub.as_str()) {
             return None;
         }
+        let step = request.arguments.as_object()?;
+        if !request.is_team_host_admin_step()
+            && self
+                .is_team_host_admin_step(&request.tenant_id, request.execution_id, action, step)
+                .await
+        {
+            let refused = HostActionAnswer::refused(HOST_ADMIN_STEP_ASKS_A_MANAGER);
+            return Some(Ok(refused.to_value()));
+        }
+        // The role is the person's now, not when the step was stored.
+        if let Some(refused) = self
+            .refuse_team_release(&request.tenant_id, action, &execution)
+            .await
+        {
+            return Some(Ok(refused.to_value()));
+        }
         let args = request.arguments.as_object()?.clone();
         let principal = HostStatePrincipal::Attested {
             principal: request.user_sub.clone(),
             via: "workflow_run",
             reference: request.execution_id.0.to_string(),
         };
+        // The role is the person's now, not when the step was stored.
+        if let Some(refused) = self
+            .refuse_team_apply(
+                &request.tenant_id,
+                request.execution_id.0,
+                action,
+                &request.user_sub,
+            )
+            .await
+        {
+            return Some(Ok(refused.to_value()));
+        }
         let answer = self
             .host_action_now(
                 &request.tenant_id,
@@ -1029,10 +1306,7 @@ impl ToolInvocationService {
                         Err(sentence) => return HostActionAnswer::refused(sentence),
                     };
                 }
-                let context = args
-                    .get("security_context")
-                    .and_then(Value::as_str)
-                    .unwrap_or(crate::domain::host_state::DEFAULT_HOST_CONTEXT);
+                let context = fleet_step_context(args);
                 let mode = match args.get("mode").and_then(Value::as_str) {
                     Some("parallel") => crate::domain::edge_fleet::FleetMode::Parallel,
                     _ => crate::domain::edge_fleet::FleetMode::Sequential,

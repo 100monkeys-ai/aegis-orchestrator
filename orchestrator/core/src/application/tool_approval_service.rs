@@ -102,7 +102,8 @@ pub enum ToolApprovalError {
     EachCall(String),
     /// An answer to an environment's review by someone who is not its
     /// reviewer, or may not review their own run (Carbon Forge ADR-0217
-    /// D3.9); nothing was decided.
+    /// D3.9), or to a team's `host-admin` step by someone who is not the
+    /// team's owner or an admin; nothing was decided.
     #[error("{0}")]
     NotReviewer(String),
     #[error("approval store: {0}")]
@@ -621,6 +622,21 @@ impl ToolApprovalService {
                 user_sub,
             ) {
                 return Err(ToolApprovalError::NotReviewer(refusal));
+            }
+        }
+        // ADR-111 clause 8: a team's `host-admin` step runs on the yes of a
+        // person who is the team's owner or an admin now, each time. A role
+        // that cannot be read is none.
+        if request.is_team_host_admin_step() {
+            if !self.answers_workloads(tenant_id, user_sub).await {
+                return Err(ToolApprovalError::NotReviewer(
+                    crate::domain::tool_approval::HOST_ADMIN_STEP_IS_A_MANAGERS.to_string(),
+                ));
+            }
+            if decision.policy_effect().is_some() {
+                return Err(ToolApprovalError::EachCall(
+                    crate::domain::tool_approval::HOST_ADMIN_STEP_IS_EACH_RUN.to_string(),
+                ));
             }
         }
         // AEGIS ADR-164, Update of 2026-12-16, items 3 and 4: a workload's

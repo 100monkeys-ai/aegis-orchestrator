@@ -318,7 +318,11 @@ impl FuseFsalDaemon {
     /// Create a new FUSE daemon backed by the given FSAL instance (in-process).
     pub fn new(fsal: Arc<AegisFSAL>) -> Self {
         Self {
-            backend: Arc::new(DirectFsalBackend(fsal)),
+            // The daemon's view of the FSAL: every storage event of an
+            // operation that arrives here names FUSE (AEGIS ADR-107 D8).
+            backend: Arc::new(DirectFsalBackend(Arc::new(
+                fsal.for_transport(crate::domain::events::TransportType::Fuse),
+            ))),
             degraded_registry: new_degraded_mount_registry(),
         }
     }

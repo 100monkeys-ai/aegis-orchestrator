@@ -226,10 +226,13 @@ pub(crate) fn refuse_system_context_unless_platform(
     caller: &IdentityKind,
 ) -> std::result::Result<(), ContextRefusal> {
     if ctx.starts_with("aegis-system-")
-        && !matches!(
-            caller,
-            IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. }
-        )
+        && !match caller {
+            // DEC-97 c4 / DEC-73 c14 (aa ITEM-260): an operator whose role
+            // writes platform definitions, never `aegis:readonly`.
+            IdentityKind::Operator { aegis_role } => aegis_role.changes_scope(),
+            IdentityKind::ServiceAccount { .. } => true,
+            _ => false,
+        }
     {
         return Err(ContextRefusal::Forbidden(
             SYSTEM_CONTEXT_REFUSAL.to_string(),
@@ -1648,6 +1651,44 @@ spec:
             refuse_system_context_unless_platform("aegis-system-operator", &kind)
                 .expect("operators and service accounts may");
         }
+    }
+
+    /// AEGIS ADR-102 D3 with DEC-97 c4 / DEC-73 c14 (aa ITEM-260): naming an
+    /// `aegis-system-*` context is a platform write, so an `aegis:readonly`
+    /// operator is refused it, by the gate and by a deploy; `aegis:operator`
+    /// and `aegis:admin` still may.
+    #[tokio::test]
+    async fn an_aegis_readonly_operator_names_no_system_context() {
+        use crate::domain::iam::AegisRole;
+        let readonly = IdentityKind::Operator {
+            aegis_role: AegisRole::Readonly,
+        };
+        assert!(
+            refuse_system_context_unless_platform("aegis-system-operator", &readonly).is_err(),
+            "a readonly operator named a system context"
+        );
+        refuse_system_context_unless_platform("zaru-free", &readonly)
+            .expect("a non-system context is not this gate's");
+        for role in [AegisRole::Admin, AegisRole::Operator] {
+            refuse_system_context_unless_platform(
+                "aegis-system-operator",
+                &IdentityKind::Operator { aegis_role: role },
+            )
+            .expect("an operator or an admin may");
+        }
+
+        let svc = service_with_contexts(&["aegis-system-agent-runtime"]).await;
+        let err = svc
+            .deploy_agent_for_tenant(
+                &TenantId::system(),
+                manifest_in("aegis-system-agent-runtime"),
+                false,
+                AgentScope::Tenant,
+                Some(&identity(readonly)),
+            )
+            .await
+            .expect_err("a readonly operator deployed into a system context");
+        assert!(err.to_string().starts_with("Forbidden"), "{err}");
     }
 
     /// ITEM-178: a tenant may not register an agent under a built-in's name

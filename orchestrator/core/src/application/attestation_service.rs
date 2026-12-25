@@ -220,6 +220,40 @@ impl AttestationService for AttestationServiceImpl {
 }
 
 impl AttestationServiceImpl {
+    /// aegis-architecture ITEM-310: an attestation naming `claimed` is
+    /// admitted only when the session's user, the caller's own subject
+    /// (DEC-35 CLAUSE-1055), is the person who started that execution, read
+    /// in the session's tenant. A container never stands in for that person:
+    /// its id is the caller's own statement. Anything this cannot tell (no execution service, no user, no such execution there)
+    /// refuses. A refusal is answered as a container of another execution
+    /// is: 403 `WORKLOAD_NOT_OF_EXECUTION`, naming no id.
+    async fn require_the_executions_person(
+        &self,
+        request: &AttestationRequest,
+        claimed: ExecutionId,
+    ) -> Result<()> {
+        let refused = || {
+            anyhow::Error::new(ContainerNotOfExecution {
+                container_id: request.container_id.clone().unwrap_or_default(),
+                claimed: claimed.to_string(),
+                found: None,
+            })
+        };
+        let Some(executions) = &self.execution_service else {
+            return Err(refused());
+        };
+        let Some(caller) = request.user_id.as_deref().filter(|s| !s.is_empty()) else {
+            return Err(refused());
+        };
+        match executions
+            .get_execution_for_tenant(&request.tenant_id, claimed)
+            .await
+        {
+            Ok(execution) if execution.initiating_user_sub.as_deref() == Some(caller) => Ok(()),
+            _ => Err(refused()),
+        }
+    }
+
     async fn attest_inner(
         &self,
         request: AttestationRequest,
@@ -227,7 +261,19 @@ impl AttestationServiceImpl {
     ) -> Result<AttestationResponse> {
         let (agent_id, execution_id) = self.resolve_ids(&request)?;
 
-        // 1. Verify the requesting container is running (ADR-035 §4.1) and,
+        // 1. aegis-architecture ITEM-310: a session bound to a named
+        // execution acts as that execution's person (DEC-132 CLAUSE-1129) and
+        // with that run's chosen bindings (CLAUSE-1130), and the session's
+        // user is the caller's own subject (DEC-35 CLAUSE-1055). So the
+        // execution is bound only for its own person, on every branch, an
+        // escalated key's included, and whatever container is named. It is
+        // asked first: the runtime is asked nothing for anyone else.
+        if let Some(claimed) = claimed_execution(&request) {
+            self.require_the_executions_person(&request, claimed)
+                .await?;
+        }
+
+        // 1a. Verify the requesting container is running (ADR-035 §4.1) and,
         // when the attestation names an execution, that it is that
         // execution's own container (ADR-035 Updates, volume 2, the Update of
         // 2026-10-21, E2 and E3). A container of another execution keeps its
@@ -350,8 +396,10 @@ impl AttestationServiceImpl {
                 request.execution_id.as_deref(),
                 uuid::Uuid::parse_str(request.execution_id.as_deref().unwrap_or("")),
             ) {
+                // In the session's tenant, which the route proved the named
+                // execution is in (DEC-83 CLAUSE-1040): never unscoped.
                 match exec_svc
-                    .get_execution_unscoped(ExecutionId(exec_uuid))
+                    .get_execution_for_tenant(&request.tenant_id, ExecutionId(exec_uuid))
                     .await
                 {
                     Ok(execution) => {
@@ -605,6 +653,7 @@ mod tests {
                 max_response_size: None,
                 rate_limit: None,
                 max_concurrent: None,
+                env_var_denylist: None,
             }],
             deny_list: vec![],
             metadata: SecurityContextMetadata {

@@ -22,6 +22,7 @@
 //! | Commit, and the clean tree | `the_run_commits_on_the_binding_it_holds_and_a_clean_tree_answers_its_sentence` |
 //! | Status | `status_answers_the_work_branch_clean_or_changed_and_its_head` |
 //! | Push, and the credential | `the_run_pushes_only_its_work_branch_and_no_part_of_the_token_is_anywhere` |
+//! | A push waits for its person | `a_push_waits_for_its_person_and_the_remote_does_not_change` |
 //! | A non-fast-forward | `a_push_the_remote_refuses_as_not_a_fast_forward_answers_its_sentence_and_pushes_nothing` |
 //! | The person as author (G5d) | `a_commit_inside_a_run_started_by_a_person_with_a_name_and_email_is_authored_as_them` |
 //! | No person's name, as before (G5d) | `a_run_started_with_no_identity_commits_as_before` |
@@ -45,6 +46,7 @@ use crate::application::git_clone_executor::{
 use crate::application::git_repo_service::{GitRepoService, PersonProfiles, RunRepositories};
 use crate::application::git_test_server::{holds_any_part_of, GitTestServer, HostShellRunner};
 use crate::application::nfs_gateway::NfsVolumeRegistry;
+use crate::application::tool_approval_service::ToolApprovalService;
 use crate::application::tool_invocation_service::{ToolInvocationResult, ToolInvocationService};
 use crate::application::user_volume_service::UserVolumeService;
 use crate::application::volume_manager::VolumeService;
@@ -62,10 +64,14 @@ use crate::domain::seal_session::{CallerAnswer, SealSessionError};
 use crate::domain::security_context::repository::SecurityContextRepository;
 use crate::domain::security_context::SecurityContext;
 use crate::domain::shared_kernel::{TenantId, VolumeId};
+use crate::domain::tool_approval::{
+    ToolApprovalPolicy, ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository,
+};
 use crate::domain::volume::{
     AccessMode, FilerEndpoint, StorageClass, Volume, VolumeBackend, VolumeMount, VolumeOwnership,
 };
 use crate::infrastructure::event_bus::{DomainEvent, EventBus, EventReceiver};
+use crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository;
 use crate::infrastructure::repositories::InMemoryVolumeRepository;
 use crate::infrastructure::seal::middleware::SealMiddleware;
 use crate::infrastructure::seal::session_repository::InMemorySealSessionRepository;
@@ -565,6 +571,41 @@ async fn the_run_pushes_only_its_work_branch_and_no_part_of_the_token_is_anywher
 }
 
 #[tokio::test]
+async fn a_push_waits_for_its_person_and_the_remote_does_not_change() {
+    let secret = token();
+    let server = GitTestServer::start(GIT_USER, &secret);
+    let mut harness = Harness::new(Some((&server, &secret))).await;
+    // A person who has made no standing choice.
+    let approvals = ToolApprovalService::new(
+        Arc::new(InMemoryToolApprovalRepository::new()),
+        Arc::new(EventBus::new(64)),
+    );
+    harness.service = harness.service.with_tool_approvals(Arc::new(approvals));
+    std::fs::write(harness.tree().join("CHANGE.md"), "a change\n").unwrap();
+    harness
+        .call(
+            "aegis.git.commit",
+            json!({"repository": LABEL, "message": "the run's change"}),
+        )
+        .await
+        .expect("the run's commit");
+    let before = remote_heads(&server, &secret);
+    let pushed = harness
+        .call("aegis.git.push", json!({"repository": LABEL}))
+        .await;
+    assert_eq!(
+        direct(&pushed)["status"],
+        json!("approval_pending"),
+        "the push did not wait: {pushed:?}"
+    );
+    assert_eq!(
+        remote_heads(&server, &secret),
+        before,
+        "the remote changed before the person answered"
+    );
+}
+
+#[tokio::test]
 async fn a_push_the_remote_refuses_as_not_a_fast_forward_answers_its_sentence_and_pushes_nothing() {
     for host in [false, true] {
         refused_push_on(host).await;
@@ -865,6 +906,24 @@ impl Harness {
             .save(security_context())
             .await
             .unwrap();
+        // `USER` allows every push, so a test that pushes is not asked.
+        let choices = Arc::new(InMemoryToolApprovalRepository::new());
+        choices
+            .insert_policy(&ToolApprovalPolicy {
+                id: ToolApprovalPolicyId::new(),
+                tenant_id: tenant.clone(),
+                user_sub: USER.to_string(),
+                tool_name: "aegis.git.push".to_string(),
+                binding_id: None,
+                profile_id: None,
+                effect: ToolApprovalPolicyEffect::Allow,
+                created_at: chrono::Utc::now(),
+                created_by: USER.to_string(),
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+        let approvals = ToolApprovalService::new(choices, Arc::new(EventBus::new(64)));
         let service = ToolInvocationService::new(
             Arc::new(InMemorySealSessionRepository::new()),
             security_context_repo,
@@ -878,7 +937,8 @@ impl Harness {
             event_bus,
             None,
         )
-        .with_git_repo_service(git_repos);
+        .with_git_repo_service(git_repos)
+        .with_tool_approvals(Arc::new(approvals));
 
         Self {
             service,
@@ -1084,6 +1144,7 @@ fn security_context() -> SecurityContext {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         }],
         deny_list: vec![],
         metadata: crate::domain::security_context::SecurityContextMetadata {

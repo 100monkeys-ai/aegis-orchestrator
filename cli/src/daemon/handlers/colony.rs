@@ -303,6 +303,14 @@ async fn resolve_active_team(
 }
 
 /// Look up the caller's role within the given team.
+/// Whether a member may read or replace the team realm's SAML identity
+/// provider: its active Owner only, as the endpoint map says. The provider
+/// decides who signs in to `team-{slug}`, which ADR-111 does not give an
+/// Admin (aegis-architecture ITEM-331).
+fn may_configure_saml(role: MembershipRole, status: MembershipStatus) -> bool {
+    role == MembershipRole::Owner && status == MembershipStatus::Active
+}
+
 async fn caller_role(
     state: &AppState,
     team_id: TeamId,
@@ -1093,7 +1101,7 @@ pub(crate) async fn get_saml_config(
             .into_response();
     }
     match caller_role(&state, team.id, &identity.sub).await {
-        Ok(Some((role, MembershipStatus::Active))) if role.can_manage_membership() => {}
+        Ok(Some((role, status))) if may_configure_saml(role, status) => {}
         _ => {
             return (
                 StatusCode::FORBIDDEN,
@@ -1180,7 +1188,7 @@ pub(crate) async fn set_saml_config(
             .into_response();
     }
     match caller_role(&state, team.id, &identity.sub).await {
-        Ok(Some((role, MembershipStatus::Active))) if role.can_manage_membership() => {}
+        Ok(Some((role, status))) if may_configure_saml(role, status) => {}
         _ => {
             return (
                 StatusCode::FORBIDDEN,
@@ -1655,5 +1663,54 @@ mod tests {
             team_kind_for(&TenantId::from_string("acme-corp").unwrap()),
             TenantKind::Enterprise
         );
+    }
+
+    /// aegis-architecture ITEM-331: only the team's active Owner reads or
+    /// replaces its SAML identity provider, as the endpoint map says; an
+    /// Admin manages members and invitations, not who signs in to the realm.
+    #[test]
+    fn only_the_active_owner_configures_saml() {
+        assert!(may_configure_saml(
+            MembershipRole::Owner,
+            MembershipStatus::Active
+        ));
+        assert!(!may_configure_saml(
+            MembershipRole::Admin,
+            MembershipStatus::Active
+        ));
+        assert!(!may_configure_saml(
+            MembershipRole::Member,
+            MembershipStatus::Active
+        ));
+        assert!(!may_configure_saml(
+            MembershipRole::Owner,
+            MembershipStatus::Revoked
+        ));
+    }
+
+    /// aegis-architecture ITEM-331: both SAML handlers gate on
+    /// [`may_configure_saml`], not on membership management.
+    #[test]
+    fn both_saml_handlers_gate_on_the_owner() {
+        let src = include_str!("colony.rs");
+        for handler in [
+            "pub(crate) async fn get_saml_config(",
+            "pub(crate) async fn set_saml_config(",
+        ] {
+            let start = src.find(handler).unwrap();
+            let body = &src[start..];
+            let end = body[1..]
+                .find("pub(crate) async fn ")
+                .map_or(body.len(), |e| e + 1);
+            let body = &body[..end];
+            assert!(
+                body.contains("may_configure_saml(role, status)"),
+                "{handler} must gate on may_configure_saml"
+            );
+            assert!(
+                !body.contains("role.can_manage_membership()"),
+                "{handler} must not admit every member manager"
+            );
+        }
     }
 }

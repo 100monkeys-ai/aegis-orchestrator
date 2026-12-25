@@ -247,7 +247,7 @@ pub struct ExecutionInput {
     /// Workflow execution UUID that owns the workspace volume. When set,
     /// `persist_external_volume` uses `VolumeOwnership::WorkflowExecution` instead
     /// of `VolumeOwnership::Execution`, and the NFS volume registration carries
-    /// this ID so FSAL `authorize()` can match it without DB ownership mutations.
+    /// this ID so FSAL `authorize_inner` can match it without DB ownership mutations.
     pub workflow_execution_id: Option<uuid::Uuid>,
     /// Structured references to files attached at dispatch time (ADR-113).
     /// Each ref points to a file in a tenant-scoped volume that the agent may

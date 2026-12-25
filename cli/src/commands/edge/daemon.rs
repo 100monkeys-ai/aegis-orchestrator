@@ -179,6 +179,7 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
                             max_response_size: None,
                             rate_limit: None,
                             max_concurrent: None,
+                            env_var_denylist: cap.env_var_denylist.clone(),
                         })
                         .collect(),
                     deny_list: def.deny_list.clone(),

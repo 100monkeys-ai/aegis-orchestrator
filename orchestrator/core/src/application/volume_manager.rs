@@ -174,7 +174,7 @@ pub trait VolumeService: Send + Sync {
     ///
     /// Used when a volume has already been provisioned externally (e.g. by the
     /// workflow orchestrator via Temporal) and only needs to be recorded in the
-    /// DB so that `AegisFSAL::authorize()` can find it on any replica
+    /// DB so that `AegisFSAL::authorize_inner` can find it on any replica
     /// (HA correctness).
     ///
     /// The `remote_path` is the storage-relative path (e.g.

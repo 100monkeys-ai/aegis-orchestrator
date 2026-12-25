@@ -1177,6 +1177,12 @@ pub struct SeaweedFSConfig {
     #[serde(default = "default_max_size_limit_mb")]
     pub max_size_limit_mb: u64,
 
+    /// The longest TTL a workflow's workspace volume may ask for (hours),
+    /// checked by `CreateWorkspaceVolume` (aegis-architecture ITEM-73).
+    /// Default: 24, the longest built-in TTL
+    #[serde(default = "default_max_ttl_hours")]
+    pub max_ttl_hours: u32,
+
     /// Garbage collection interval (minutes)
     /// Default: 60
     #[serde(default = "default_gc_interval_minutes")]
@@ -1200,6 +1206,7 @@ impl Default for SeaweedFSConfig {
             default_ttl_hours: default_ttl_hours(),
             default_size_limit_mb: default_size_limit_mb(),
             max_size_limit_mb: default_max_size_limit_mb(),
+            max_ttl_hours: default_max_ttl_hours(),
             gc_interval_minutes: default_gc_interval_minutes(),
             s3_endpoint: None,
             s3_region: default_s3_region(),
@@ -2040,6 +2047,10 @@ pub struct CapabilityDefinition {
     /// Max response size in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_response_size: Option<u64>,
+    /// Environment variables a `cmd.run` env addition never sets, on top of
+    /// the default denylist (ADR-040; zaru ITEM-1482).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_var_denylist: Option<Vec<String>>,
 }
 
 /// YAML-serializable rate limit for a capability definition.
@@ -3046,6 +3057,10 @@ fn default_size_limit_mb() -> u64 {
 
 fn default_max_size_limit_mb() -> u64 {
     10000
+}
+
+fn default_max_ttl_hours() -> u32 {
+    24
 }
 
 fn default_gc_interval_minutes() -> u32 {
@@ -4466,6 +4481,16 @@ path: "/metrics"
         assert!(is_loopback_bind(&cfg.bind_address));
     }
 
+    /// ADR-058: metrics are served on 127.0.0.1:9091 unless the file says
+    /// otherwise.
+    #[test]
+    fn metrics_are_served_on_loopback_port_9091_by_default() {
+        let cfg: MetricsConfig = serde_yaml::from_str("{}").expect("yaml parses");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.bind_address, "127.0.0.1");
+        assert_eq!(cfg.port, 9091);
+    }
+
     fn manifest_with_network(bind: &str, tls: Option<TlsConfig>) -> NodeConfigManifest {
         manifest_with_network_full(bind, tls, false)
     }
@@ -4601,6 +4626,84 @@ path: "/metrics"
         assert!(
             net.allow_insecure_bind,
             "AEGIS_NETWORK_ALLOW_INSECURE_BIND=true must flip the serde default"
+        );
+    }
+
+    /// ADR-057: each log export setting has a variable of its own, which wins
+    /// over the file and changes nothing else.
+    #[test]
+    fn apply_env_overrides_sets_each_log_export_setting_from_its_variable() {
+        let logging = |variable: &str, value: &str| {
+            std::env::set_var(variable, value);
+            let mut manifest = manifest_with_network("127.0.0.1", None);
+            manifest.spec.observability = Some(ObservabilityConfig {
+                logging: Some(LoggingConfig {
+                    otlp_endpoint: Some(SensitiveUrl::new("http://from-the-file:4317")),
+                    min_level: "error".to_string(),
+                    service_name: Some("from-the-file".to_string()),
+                    ..Default::default()
+                }),
+                metrics: None,
+                tracing: None,
+            });
+            manifest.apply_env_overrides();
+            std::env::remove_var(variable);
+            let logging = manifest.spec.observability.and_then(|o| o.logging).unwrap();
+            let headers: Vec<String> = logging
+                .otlp_headers
+                .iter()
+                .map(|(name, value)| format!("{name}={}", value.expose()))
+                .collect();
+            (
+                logging.otlp_endpoint.unwrap().expose().to_string(),
+                logging.otlp_protocol,
+                headers.join(","),
+                logging.min_level,
+                logging.service_name.unwrap(),
+            )
+        };
+        let expected = |endpoint: &str, protocol, headers: &str, level: &str, service: &str| {
+            (
+                endpoint.to_string(),
+                protocol,
+                headers.to_string(),
+                level.to_string(),
+                service.to_string(),
+            )
+        };
+        let (file, name) = ("http://from-the-file:4317", "from-the-file");
+
+        assert_eq!(
+            logging("AEGIS_OTLP_ENDPOINT", "http://collector:4318"),
+            expected(
+                "http://collector:4318",
+                OtlpProtocol::Grpc,
+                "",
+                "error",
+                name
+            )
+        );
+        assert_eq!(
+            logging("AEGIS_OTLP_PROTOCOL", "HTTP"),
+            expected(file, OtlpProtocol::Http, "", "error", name)
+        );
+        assert_eq!(
+            logging("AEGIS_OTLP_HEADERS", "x-key=one, x-team = two"),
+            expected(
+                file,
+                OtlpProtocol::Grpc,
+                "x-key=one,x-team=two",
+                "error",
+                name
+            )
+        );
+        assert_eq!(
+            logging("AEGIS_OTLP_LOG_LEVEL", "debug"),
+            expected(file, OtlpProtocol::Grpc, "", "debug", name)
+        );
+        assert_eq!(
+            logging("AEGIS_OTLP_SERVICE_NAME", "aegis-canary"),
+            expected(file, OtlpProtocol::Grpc, "", "error", "aegis-canary")
         );
     }
 

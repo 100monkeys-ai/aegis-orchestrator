@@ -65,6 +65,7 @@ fn read_by(user: &str, volume_id: VolumeId) -> StorageEvent {
         read_at: chrono::Utc::now(),
         caller_node_id: None,
         host_node_id: None,
+        transport: None,
     }
 }
 
@@ -132,6 +133,7 @@ async fn a_persons_write_delete_move_and_refused_write_are_stored_under_the_pers
             written_at: now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         },
         StorageEvent::FileCreated {
             execution_id: None,
@@ -142,6 +144,7 @@ async fn a_persons_write_delete_move_and_refused_write_are_stored_under_the_pers
             created_at: now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         },
         StorageEvent::FileDeleted {
             execution_id: None,
@@ -152,6 +155,7 @@ async fn a_persons_write_delete_move_and_refused_write_are_stored_under_the_pers
             deleted_at: now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         },
         StorageEvent::QuotaExceeded {
             execution_id: None,
@@ -163,6 +167,7 @@ async fn a_persons_write_delete_move_and_refused_write_are_stored_under_the_pers
             exceeded_at: now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         },
     ] {
         repository
@@ -229,6 +234,66 @@ async fn a_person_is_one_owner_among_four() {
     assert!(
         insert(Some("alice"), None).execute(&pool).await.is_ok(),
         "an event owned by a person alone was refused"
+    );
+    db.drop().await;
+}
+
+/// An event's transport is stored with it and read back (AEGIS ADR-107 D8;
+/// DEC-107 CLAUSE-883; aegis-architecture ITEM-10), and an event that names
+/// none reads back with none.
+#[tokio::test]
+async fn an_events_transport_is_stored_and_read_back() {
+    use aegis_orchestrator_core::domain::events::TransportType;
+
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let pool = db.pool.clone();
+    let volume_id = a_volume(&pool).await;
+    let repository = PostgresStorageEventRepository::new(pool.clone());
+    let read_over = |transport: Option<TransportType>| StorageEvent::FileRead {
+        execution_id: None,
+        workflow_execution_id: None,
+        user_id: Some("alice".to_string()),
+        volume_id,
+        path: "/notes/a.txt".to_string(),
+        offset: 0,
+        bytes_read: 16,
+        duration_ms: 1,
+        read_at: chrono::Utc::now(),
+        caller_node_id: None,
+        host_node_id: None,
+        transport,
+    };
+
+    for transport in [Some(TransportType::Fuse), Some(TransportType::Nfs), None] {
+        repository
+            .save(&read_over(transport))
+            .await
+            .expect("the event is stored");
+    }
+
+    let stored: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT operation_details->>'transport' FROM storage_events WHERE volume_id = $1 \
+         ORDER BY operation_details->>'transport' NULLS LAST",
+    )
+    .bind(volume_id.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        vec![Some("fuse".to_string()), Some("nfs".to_string()), None]
+    );
+
+    let events = repository.find_by_volume(volume_id, None).await.unwrap();
+    let mut transports: Vec<Option<TransportType>> =
+        events.iter().map(StorageEvent::transport).collect();
+    transports.sort_by_key(|transport| format!("{transport:?}"));
+    assert_eq!(
+        transports,
+        vec![None, Some(TransportType::Fuse), Some(TransportType::Nfs)],
+        "{events:?}"
     );
     db.drop().await;
 }

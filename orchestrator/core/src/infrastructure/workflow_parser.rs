@@ -268,9 +268,9 @@ pub enum StateKindYaml {
         #[serde(default)]
         workdir: Option<String>,
         #[serde(default)]
-        volumes: Vec<crate::domain::workflow::ContainerVolumeMount>,
+        volumes: Vec<crate::domain::runtime::ContainerVolumeMount>,
         #[serde(default)]
-        resources: Option<crate::domain::workflow::ContainerResources>,
+        resources: Option<crate::domain::runtime::ContainerResources>,
         #[serde(default)]
         registry_credentials: Option<String>,
         #[serde(default)]

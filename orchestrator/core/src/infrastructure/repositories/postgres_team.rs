@@ -333,14 +333,16 @@ impl MembershipRepository for PgMembershipRepository {
         user_id: &str,
     ) -> Result<Vec<String>, RepositoryError> {
         // JOIN teams ↔ team_memberships and project the t-{uuid} tenant slug
-        // for every active membership. This is the source list for the
-        // `team_memberships` Keycloak attribute / JWT claim consumed by the
-        // upstream MCP middleware.
+        // for every active membership in a team that is not suspended. This
+        // is the source list for the `team_memberships` Keycloak attribute /
+        // JWT claim consumed by the upstream MCP middleware, which admits a
+        // team context on the claim alone (DEC-115 CLAUSE-925, CLAUSE-926;
+        // zaru ITEM-1500): a suspended team's tenant is never named in it.
         let rows = sqlx::query(
             "SELECT t.tenant_id AS tenant_id \
              FROM team_memberships m \
              JOIN teams t ON t.id = m.team_id \
-             WHERE m.user_id = $1 AND m.status = 'active'",
+             WHERE m.user_id = $1 AND m.status = 'active' AND t.status = 'active'",
         )
         .bind(user_id)
         .fetch_all(&self.pool)

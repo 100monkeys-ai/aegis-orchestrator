@@ -107,6 +107,11 @@ impl PersonTiers for CachedPersonTiers {
     ) -> Result<Option<crate::domain::tenancy::TenantTier>, PersonTierError> {
         self.inner.tier_from_team_owner(tenant_id).await
     }
+
+    /// Read each time, as [`Self::tier_from_team_owner`] is.
+    async fn tier_of_team(&self, team: uuid::Uuid) -> Result<Option<ZaruTier>, PersonTierError> {
+        self.inner.tier_of_team(team).await
+    }
 }
 
 /// A team a person was found to be an active member of.

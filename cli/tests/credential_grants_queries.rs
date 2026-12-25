@@ -297,6 +297,41 @@ async fn a_persons_bindings_are_listed_with_their_grants_in_two_statements() {
     );
 }
 
+/// A team's shared bindings are found in every tenant that holds one, and
+/// no personal or other team's binding with them (aa ITEM-103).
+#[tokio::test]
+async fn a_teams_shared_bindings_are_found_across_tenants() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repository = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let team_id = uuid::Uuid::new_v4();
+    let mut shared = Vec::new();
+    for (sub, scope) in [
+        (OWNER, CredentialScope::Team { team_id }),
+        ("another-sub", CredentialScope::Team { team_id }),
+        (OWNER, CredentialScope::Personal),
+        (
+            OWNER,
+            CredentialScope::Team {
+                team_id: uuid::Uuid::new_v4(),
+            },
+        ),
+    ] {
+        let mut b = binding(&TenantId::for_consumer_user(sub).unwrap(), "shared");
+        b.owner_user_id = sub.to_string();
+        b.scope = scope.clone();
+        repository.save(&b).await.expect("save a binding");
+        if scope == (CredentialScope::Team { team_id }) {
+            shared.push(b.id);
+        }
+    }
+    let found = repository.find_by_team_scope(team_id).await.unwrap();
+    db.remove().await;
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().all(|b| shared.contains(&b.id)));
+}
+
 /// A person with no bindings is answered in one statement.
 #[tokio::test]
 async fn no_bindings_take_one_statement() {

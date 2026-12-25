@@ -76,9 +76,14 @@ enum Source {
 /// { "execution_id": "<uuid>", "path": "output.md" }
 /// { "volume_id": "<uuid>", "path": "generated/<batch>/1.jpg" }
 /// ```
+///
+/// `person` is the caller: a file in a person's persistent volume, the kept
+/// copy of what a run made among them, is read only by that person
+/// (aegis-architecture ITEM-330).
 pub async fn invoke_execution_file_tool(
     file_ops: &Arc<FileOperationsService>,
     tenant_id: &TenantId,
+    person: Option<&str>,
     args: &Value,
 ) -> Result<ToolInvocationResult, SealSessionError> {
     let execution_id = optional_uuid(args, "execution_id")?.map(ExecutionId);
@@ -115,12 +120,12 @@ pub async fn invoke_execution_file_tool(
     let read = match &source {
         Source::Execution(execution_id) => {
             file_ops
-                .read_file_for_execution(*execution_id, tenant_id, path)
+                .read_file_for_execution(*execution_id, tenant_id, person, path)
                 .await
         }
         Source::Volume { volume_id, .. } => {
             file_ops
-                .read_file_in_volume_for_tenant(volume_id, tenant_id, path)
+                .read_file_in_volume_for_tenant(volume_id, tenant_id, person, path)
                 .await
         }
     };
@@ -382,8 +387,11 @@ mod tests {
         }
     }
 
-    async fn call(files: &Files, tenant: &TenantId, args: Value) -> Value {
-        match invoke_execution_file_tool(&files.service, tenant, &args)
+    /// The person every volume `person_volume` makes belongs to.
+    const OWNER: &str = "image-person";
+
+    async fn call(files: &Files, tenant: &TenantId, person: Option<&str>, args: Value) -> Value {
+        match invoke_execution_file_tool(&files.service, tenant, person, &args)
             .await
             .expect("the tool answers")
         {
@@ -416,6 +424,7 @@ mod tests {
         let text = call(
             &files,
             &tenant,
+            Some(OWNER),
             json!({"execution_id": batch.to_string(), "volume_id": volume.to_string(), "path": caption}),
         )
         .await;
@@ -427,6 +436,7 @@ mod tests {
         let picture = call(
             &files,
             &tenant,
+            Some(OWNER),
             json!({"volume_id": volume.to_string(), "path": image}),
         )
         .await;
@@ -456,8 +466,8 @@ mod tests {
         let missing = VolumeId::new();
 
         let answer = |volume: VolumeId| json!({"volume_id": volume.to_string(), "path": path});
-        let refused = call(&files, &caller, answer(foreign)).await;
-        let absent = call(&files, &caller, answer(missing)).await;
+        let refused = call(&files, &caller, Some("intruder"), answer(foreign)).await;
+        let absent = call(&files, &caller, Some("intruder"), answer(missing)).await;
         println!("another tenant's volume: {refused}");
         println!("a volume that does not exist: {absent}");
 
@@ -472,7 +482,43 @@ mod tests {
         assert_eq!(absent, not_found(missing));
 
         // The owner reads it, so the refusal is the tenant's and not the path's.
-        let owned = call(&files, &owner, answer(foreign)).await;
+        let owned = call(&files, &owner, Some(OWNER), answer(foreign)).await;
         assert_eq!(owned["status"], "success", "answer: {owned}");
+    }
+
+    /// aegis-architecture ITEM-330 (DEC-79 CLAUSE-722): a team's members
+    /// share one tenant, and one member's persistent volume is never
+    /// another's to read. Called as another member, or as nobody, a file in
+    /// it is answered exactly as a volume that does not exist; its owner
+    /// still reads it.
+    #[tokio::test]
+    async fn a_volume_of_another_member_of_the_tenant_is_answered_as_one_that_does_not_exist() {
+        let files = files();
+        let team = TenantId::from_realm_slug("t-shared-team").expect("tenant");
+        let path = "generated/batch/caption.txt";
+        let theirs = files
+            .person_volume(&team, &[(path, b"another member's words")])
+            .await;
+        let missing = VolumeId::new();
+        let answer = |volume: VolumeId| json!({"volume_id": volume.to_string(), "path": path});
+        let not_found = |volume: VolumeId| {
+            json!({
+                "status": "error",
+                "error": "not_found",
+                "message": format!("no file {path} in volume {volume}"),
+            })
+        };
+
+        for person in [Some("teammate"), None] {
+            let refused = call(&files, &team, person, answer(theirs)).await;
+            println!("{person:?} reading another member's volume: {refused}");
+            assert_eq!(refused, not_found(theirs), "{person:?}");
+        }
+        let absent = call(&files, &team, Some("teammate"), answer(missing)).await;
+        assert_eq!(absent, not_found(missing));
+
+        let owned = call(&files, &team, Some(OWNER), answer(theirs)).await;
+        assert_eq!(owned["status"], "success", "answer: {owned}");
+        assert_eq!(owned["content"], "another member's words");
     }
 }

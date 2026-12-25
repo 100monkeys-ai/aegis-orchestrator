@@ -207,6 +207,7 @@ mod tests {
             opened_at: Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         };
 
         event_bus.publish_storage_event(event.clone());
@@ -329,6 +330,7 @@ mod tests {
             written_at: Utc::now(),
             caller_node_id: None,
             host_node_id: None,
+            transport: None,
         }
     }
 

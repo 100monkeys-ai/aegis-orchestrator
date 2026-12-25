@@ -144,6 +144,7 @@ pub fn storage_violation_event_view(event: &StorageEvent) -> StorageViolationVie
             attempted_path,
             blocked_at,
             workflow_execution_id: _,
+            transport: _,
         } => StorageViolationView {
             category: "path_traversal_blocked".to_string(),
             execution_id: execution_id

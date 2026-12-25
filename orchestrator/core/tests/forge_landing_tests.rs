@@ -565,6 +565,7 @@ fn landing_context() -> SecurityContext {
             max_response_size: None,
             rate_limit: None,
             max_concurrent: None,
+            env_var_denylist: None,
         }],
         deny_list: vec![],
         metadata: SecurityContextMetadata {
@@ -766,6 +767,13 @@ impl Fixture {
     /// directory (libgit2), its repositories prepared as a start prepares
     /// them.
     async fn host_run(&self) -> Run {
+        let (id, tree) = self.host_binding().await;
+        self.prepared(id, tree).await
+    }
+
+    /// A binding of `main` on a host directory (libgit2), ready and held by
+    /// no run.
+    async fn host_binding(&self) -> (GitRepoBindingId, PathBuf) {
         let tree = self
             .dirs
             .path()
@@ -806,7 +814,7 @@ impl Fixture {
         binding.complete_clone(git(&self.bare, &["rev-parse", "refs/heads/main"]), 0);
         let id = binding.id;
         self.bindings.save(&binding).await.unwrap();
-        self.prepared(id, tree).await
+        (id, tree)
     }
 
     async fn prepared(&self, binding: GitRepoBindingId, tree: PathBuf) -> Run {
@@ -991,6 +999,146 @@ async fn an_approved_landings_stored_call_is_dispatched_to_its_builtin_and_lands
     assert_eq!(heads(&fx.bare).get("refs/heads/main"), Some(&sha));
     assert!(is_ancestor(&fx.bare, &run.started_from, "refs/heads/main"));
     assert_eq!(fx.landed_rows().len(), 1, "one landing row");
+}
+
+// ===========================================================================
+// DEC-136 CLAUSE-1136: a host tree's push and
+// landing go only to the binding's URL, with the binding's credential
+// ===========================================================================
+
+/// An empty bare repository beside the fixture's: another host, as far as
+/// the binding is concerned.
+fn elsewhere(fx: &Fixture) -> PathBuf {
+    let other = fx
+        .dirs
+        .path()
+        .join(format!("elsewhere-{}.git", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "--bare", "--initial-branch=main"]);
+    other
+}
+
+#[tokio::test]
+async fn a_host_trees_landing_goes_to_the_bindings_url_not_a_rewritten_origin() {
+    let fx = fixture().await;
+    let run = fx.host_run().await;
+    let sha = fx.change(&run);
+    let other = elsewhere(&fx);
+    git(
+        &run.tree,
+        &["remote", "set-url", "origin", other.to_str().unwrap()],
+    );
+
+    let landed = fx
+        .git_repos
+        .land_for_run(run.id, &run.binding, &fx.tenant, PERSON, &run.branch)
+        .await;
+
+    assert!(
+        heads(&other).is_empty(),
+        "the rewritten origin received a push"
+    );
+    assert_eq!(landed.map(|l| l.commit_sha).ok(), Some(sha.clone()));
+    assert_eq!(heads(&fx.bare).get("refs/heads/main"), Some(&sha));
+}
+
+#[tokio::test]
+async fn a_host_trees_push_goes_to_the_bindings_url_not_a_rewritten_origin() {
+    let fx = fixture().await;
+    let run = fx.host_run().await;
+    let sha = fx.change(&run);
+    let other = elsewhere(&fx);
+    git(
+        &run.tree,
+        &["remote", "set-url", "origin", other.to_str().unwrap()],
+    );
+
+    let pushed = fx
+        .git_repos
+        .push_for_run(run.id, &run.binding, &fx.tenant, PERSON, &run.branch)
+        .await;
+
+    assert!(
+        heads(&other).is_empty(),
+        "the rewritten origin received a push"
+    );
+    assert!(pushed.is_ok(), "{pushed:?}");
+    assert_eq!(
+        heads(&fx.bare).get(&format!("refs/heads/{}", run.branch)),
+        Some(&sha)
+    );
+}
+
+#[tokio::test]
+async fn a_host_trees_push_to_any_remote_but_origin_is_refused_before_it_is_sent() {
+    let fx = fixture().await;
+    let (binding, tree) = fx.host_binding().await;
+    let other = elsewhere(&fx);
+    git(
+        &tree,
+        &["remote", "add", "elsewhere", other.to_str().unwrap()],
+    );
+
+    let refused = fx
+        .git_repos
+        .push(
+            &binding,
+            &fx.tenant,
+            PERSON,
+            Some("elsewhere"),
+            Some("main"),
+        )
+        .await;
+
+    assert!(refused.is_err(), "a push to another remote was not refused");
+    assert!(heads(&other).is_empty(), "the other remote received a push");
+}
+
+/// The preparation of a run on a host directory, its push and its landing
+/// reach the binding's repository whatever other address the tree's
+/// `.git/config` names for it.
+#[tokio::test]
+async fn a_host_trees_run_reaches_the_bindings_repository_whatever_the_tree_sets() {
+    for setting in ["insteadOf", "pushInsteadOf", "pushurl"] {
+        let fx = fixture().await;
+        let (binding, tree) = fx.host_binding().await;
+        let other = elsewhere(&fx);
+        git(
+            &fx.seed,
+            &["push", other.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        let before = heads(&other);
+        let (here, there) = (
+            format!("file://{}", fx.bare.display()),
+            format!("file://{}", other.display()),
+        );
+        if setting == "pushurl" {
+            git(&tree, &["config", "remote.origin.pushurl", &there]);
+        } else {
+            git(&tree, &["config", &format!("url.{there}.{setting}"), &here]);
+        }
+        let moved = fx.remote_moves("main");
+
+        let run = fx.prepared(binding, tree).await;
+        assert_eq!(run.started_from, moved, "{setting}: the preparation");
+        let sha = fx.change(&run);
+        let pushed = fx
+            .git_repos
+            .push_for_run(run.id, &run.binding, &fx.tenant, PERSON, &run.branch)
+            .await;
+        assert!(pushed.is_ok(), "{setting}: {pushed:?}");
+        let landed = fx
+            .git_repos
+            .land_for_run(run.id, &run.binding, &fx.tenant, PERSON, &run.branch)
+            .await;
+        assert_eq!(
+            landed.map(|l| l.commit_sha).ok(),
+            Some(sha.clone()),
+            "{setting}: the landing"
+        );
+        assert_eq!(heads(&fx.bare).get("refs/heads/main"), Some(&sha));
+        assert_eq!(heads(&other), before, "{setting}: the other repository");
+    }
 }
 
 // ===========================================================================
