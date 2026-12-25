@@ -73,6 +73,22 @@ pub struct KeycloakAdminConfig {
 /// user to finish before it gives up.
 const USER_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a client session Keycloak held is taken as still held before it
+/// is asked again.
+const CLIENT_SESSION_KEPT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long after Keycloak last held a client session it stays held while
+/// Keycloak does not answer at all.
+const CLIENT_SESSION_CARRIED: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// How long Keycloak has to say whether it holds a client session.
+const CLIENT_SESSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// (realm, user id, `clientId`, session id) -> when Keycloak said it held
+/// that session.
+type HeldClientSessions =
+    std::collections::HashMap<(String, String, String, String), std::time::Instant>;
+
 /// (realm, user id) -> the lock writes to that user take.
 type UserWriteLocks =
     std::collections::HashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>;
@@ -91,6 +107,13 @@ pub struct KeycloakAdminClient {
     /// lock nobody holds or waits for are dropped as new ones are added.
     user_writes: std::sync::Mutex<UserWriteLocks>,
     user_write_wait: std::time::Duration,
+    /// Client sessions Keycloak held when last asked, for
+    /// `client_session_carried`; not asked about again for
+    /// `client_session_kept`. An answer that it holds one no more removes it.
+    client_sessions: std::sync::Mutex<HeldClientSessions>,
+    client_session_kept: std::time::Duration,
+    client_session_carried: std::time::Duration,
+    client_session_wait: std::time::Duration,
 }
 
 struct CachedToken {
@@ -133,6 +156,20 @@ pub enum KeycloakAdminError {
     InvalidIdpConfig(String),
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
+}
+
+impl KeycloakAdminError {
+    /// Whether Keycloak gave no answer at all: no connection, none in time,
+    /// or a server error in its place. Any other error is an answer.
+    fn is_no_answer(&self) -> bool {
+        match self {
+            Self::Http(e) => e.is_connect() || e.is_timeout() || e.is_request(),
+            Self::TokenError { status, .. } | Self::RealmError { status, .. } => {
+                (500..600).contains(status)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The fields of an RFC 6749 §5.2 error response. Any other field in the
@@ -344,6 +381,10 @@ impl KeycloakAdminClient {
             cached_token: RwLock::new(None),
             user_writes: std::sync::Mutex::new(std::collections::HashMap::new()),
             user_write_wait: USER_WRITE_WAIT,
+            client_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            client_session_kept: CLIENT_SESSION_KEPT,
+            client_session_carried: CLIENT_SESSION_CARRIED,
+            client_session_wait: CLIENT_SESSION_WAIT,
         }
     }
 
@@ -648,6 +689,162 @@ impl KeycloakAdminClient {
             }
         }
         Ok(false)
+    }
+
+    /// Whether the realm holds the session `session_id` (a token's `sid`) as
+    /// this person's, with this client (by `clientId`) signed in on it,
+    /// online or offline.
+    ///
+    /// Keycloak answers for a person's own sessions, so this binds a token's
+    /// person, client and session to one another by what Keycloak itself
+    /// recorded at the sign-in. It takes one request for an online session
+    /// and three for an offline one; a session that is held is then kept for
+    /// a minute, so a sign-out is seen within that time.
+    ///
+    /// While Keycloak does not answer at all (no connection, no answer in
+    /// time, a 5xx), a session it held within the last half hour stays held,
+    /// until `token_ends` at the latest: whose session it is never changes.
+    /// An answer that is not understood is an error, never "held".
+    pub async fn holds_client_session(
+        &self,
+        realm: &str,
+        user_id: &str,
+        client_id: &str,
+        session_id: &str,
+        token_ends: DateTime<Utc>,
+    ) -> Result<bool, KeycloakAdminError> {
+        // A realm's user ids are UUIDs: anything else names no user, and is
+        // not made part of a URL.
+        if uuid::Uuid::parse_str(user_id).is_err() {
+            return Ok(false);
+        }
+        let key = (
+            realm.to_string(),
+            user_id.to_string(),
+            client_id.to_string(),
+            session_id.to_string(),
+        );
+        if self
+            .client_session_last_held(&key)
+            .is_some_and(|age| age < self.client_session_kept)
+        {
+            return Ok(true);
+        }
+        let asked = tokio::time::timeout(
+            self.client_session_wait,
+            self.ask_client_session(realm, user_id, client_id, session_id),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(KeycloakAdminError::RealmError {
+                status: 504,
+                body: "no answer in time".to_string(),
+            })
+        });
+        match asked {
+            Ok(true) => {
+                self.client_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key, std::time::Instant::now());
+                Ok(true)
+            }
+            Ok(false) => {
+                self.client_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                Ok(false)
+            }
+            // Looked up again: another call may have been told "no" since.
+            Err(e)
+                if e.is_no_answer()
+                    && Utc::now() < token_ends
+                    && self.client_session_last_held(&key).is_some() =>
+            {
+                metrics::counter!("aegis_connection_session_carried_total").increment(1);
+                tracing::warn!(
+                    realm,
+                    error = %e,
+                    "Keycloak does not answer; a client session it held lately stays held"
+                );
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// How long ago Keycloak last held this client session, when that is
+    /// within `client_session_carried`.
+    fn client_session_last_held(
+        &self,
+        key: &(String, String, String, String),
+    ) -> Option<std::time::Duration> {
+        let mut held = self
+            .client_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.retain(|_, at| at.elapsed() < self.client_session_carried);
+        held.get(key).map(|at| at.elapsed())
+    }
+
+    /// Ask Keycloak whether it holds the session.
+    async fn ask_client_session(
+        &self,
+        realm: &str,
+        user_id: &str,
+        client_id: &str,
+        session_id: &str,
+    ) -> Result<bool, KeycloakAdminError> {
+        let names_it = |session: &serde_json::Value| {
+            session.get("id").and_then(|id| id.as_str()) == Some(session_id)
+                && session
+                    .get("clients")
+                    .and_then(|clients| clients.as_object())
+                    .is_some_and(|clients| clients.values().any(|c| c.as_str() == Some(client_id)))
+        };
+        let online = self
+            .realm_list(realm, &format!("/users/{user_id}/sessions"))
+            .await?;
+        if online.iter().any(names_it) {
+            return Ok(true);
+        }
+        let query: String = url::form_urlencoded::byte_serialize(client_id.as_bytes()).collect();
+        let clients = self
+            .realm_list(realm, &format!("/clients?clientId={query}"))
+            .await?;
+        let Some(internal_id) = clients
+            .iter()
+            .find(|c| c.get("clientId").and_then(|id| id.as_str()) == Some(client_id))
+            .and_then(|c| c.get("id")?.as_str())
+        else {
+            return Ok(false);
+        };
+        let offline = self
+            .realm_list(
+                realm,
+                &format!("/users/{user_id}/offline-sessions/{internal_id}"),
+            )
+            .await?;
+        Ok(offline.iter().any(names_it))
+    }
+
+    /// A list under `/admin/realms/{realm}`; what the realm does not have
+    /// (404) lists nothing.
+    async fn realm_list(
+        &self,
+        realm: &str,
+        path: &str,
+    ) -> Result<Vec<serde_json::Value>, KeycloakAdminError> {
+        match self.realm_get(realm, path).await {
+            Ok(serde_json::Value::Array(all)) => Ok(all),
+            Ok(_) => Err(KeycloakAdminError::RealmError {
+                status: 200,
+                body: format!("{path} answered no list"),
+            }),
+            Err(KeycloakAdminError::RealmError { status: 404, .. }) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Delete a client (by internal id).
@@ -1390,6 +1587,10 @@ impl KeycloakAdminClient {
 #[cfg(test)]
 #[path = "keycloak_live_tests.rs"]
 mod live_tests;
+
+#[cfg(test)]
+#[path = "keycloak_client_session_tests.rs"]
+mod client_session_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

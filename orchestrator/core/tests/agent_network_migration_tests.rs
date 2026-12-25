@@ -217,6 +217,12 @@ fn an_unlisted_webhook_gains_no_rule() {
             "{network}: the refused webhook is not reported: {:?}",
             done.unmapped
         );
+        // The report says only that it is refused.
+        assert!(
+            !done.unmapped.iter().any(|line| line.contains("before")),
+            "{network}: the report speaks of an earlier time: {:?}",
+            done.unmapped
+        );
     }
 }
 

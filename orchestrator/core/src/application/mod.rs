@@ -102,6 +102,7 @@ pub mod script_service;
 pub mod start_workflow_execution;
 pub mod state_services;
 pub mod step_files;
+pub mod step_room;
 pub mod stimulus;
 pub mod stimulus_router;
 pub mod storage_event_persister;

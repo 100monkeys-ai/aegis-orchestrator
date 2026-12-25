@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::domain::execution::AttachmentRef;
+use crate::domain::execution::{attachments_named_apart, AttachmentRef};
 
 /// The mark a workflow's `input_schema` sets on an input that names one of
 /// the run's attached files (AEGIS ADR-143 S7b): `x-aegis-attachment-name:
@@ -62,9 +62,13 @@ fn fill_attachment_names(
 /// when its card is raised.
 const CONSENT_CARD_RAISED: &str = "This workflow runs calls unattended, so registering it needs its person's consent: a card is waiting for them, and approving it registers this manifest.";
 
-/// An agent's registration of a manifest declaring `unattended` on a node
-/// with no approval gate to raise its card on.
-const NO_CONSENT_CARD: &str = "this node has no approval gate to ask the person on, so a manifest that declares approval: unattended is registered with aegis workflow deploy or the REST API";
+/// The same answer for a manifest that declares no `unattended` and has a
+/// step given a secret and open to any public host.
+const WARNING_CARD_RAISED: &str = "This workflow gives a secret to a step that may reach any host, so registering it needs its person's word: a card is waiting for them, and approving it registers this manifest.";
+
+/// An agent's registration of a manifest that needs a person's consent on a
+/// node with no approval gate to raise its card on.
+const NO_CONSENT_CARD: &str = "this node has no approval gate to ask the person on, so a manifest that declares approval: unattended, or gives a secret to a step that may reach any host, is registered with aegis workflow deploy or the REST API";
 
 impl ToolInvocationService {
     /// An agent's registration of a manifest that declares `approval:
@@ -72,8 +76,9 @@ impl ToolInvocationService {
     /// 2026-12-16, item 3): it raises a card to the person, carrying the
     /// workflow, its version, what it runs unattended, each warning and the
     /// manifest's digest. Approving the card registers that manifest. The
-    /// answer is the tool's result body; `None` for a manifest that declares
-    /// no `unattended`, which registers as before.
+    /// answer is the tool's result body. A manifest with a warning to
+    /// acknowledge raises the same card (AEGIS ADR-169, Update of 2026-12-24,
+    /// item 7). `None` for a manifest with neither, which registers as before.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn registration_consent_card(
         &self,
@@ -91,12 +96,15 @@ impl ToolInvocationService {
     ) -> Option<Value> {
         use crate::application::tool_approval_service::{GateOutcome, GatedCall};
         use crate::domain::tool_approval::{ApprovalContract, REGISTRATION_CONSENT_TOOL};
-        use crate::domain::workflow::{
-            check_registration_consent, RegistrationConsent, RegistrationRefusal,
-        };
         use sha2::{Digest, Sha256};
 
-        if !workflow.declares_unattended() {
+        let unattended = workflow.declares_unattended();
+        let warnings: Vec<String> = workflow
+            .registration_warnings()
+            .into_iter()
+            .map(|warning| warning.sentence)
+            .collect();
+        if !unattended && warnings.is_empty() {
             return None;
         }
         let refused = |error: String| {
@@ -109,18 +117,6 @@ impl ToolInvocationService {
         };
         let Some(approvals) = self.tool_approval_service.as_ref() else {
             return refused(NO_CONSENT_CARD.to_string());
-        };
-        let warnings: Vec<String> = match check_registration_consent(
-            workflow,
-            &RegistrationConsent {
-                authority: true,
-                acknowledged_warnings: Vec::new(),
-            },
-        ) {
-            Err(RegistrationRefusal::Unacknowledged(warnings)) => {
-                warnings.into_iter().map(|w| w.sentence).collect()
-            }
-            _ => Vec::new(),
         };
         let arguments = serde_json::json!({
             "workflow": workflow.metadata.name,
@@ -172,7 +168,7 @@ impl ToolInvocationService {
                 "status": "approval_pending",
                 "approval_id": result.get("approval_id").cloned().unwrap_or(Value::Null),
                 "summary": result.get("summary").cloned().unwrap_or(Value::Null),
-                "message": CONSENT_CARD_RAISED,
+                "message": if unattended { CONSENT_CARD_RAISED } else { WARNING_CARD_RAISED },
             })),
             // No standing choice answers the card, so the gate always holds it.
             Ok(_) => refused(NO_CONSENT_CARD.to_string()),
@@ -181,8 +177,9 @@ impl ToolInvocationService {
     }
 
     /// Register the manifest a person's approved consent card showed:
-    /// exactly that manifest, by its digest, in the card's workspace, and
-    /// only on the approval of someone holding that workspace's authority.
+    /// exactly that manifest, by its digest, in the card's workspace, and,
+    /// where it declares `unattended`, only on the approval of someone
+    /// holding that workspace's authority.
     pub(super) async fn register_on_consent(
         &self,
         request: &crate::domain::tool_approval::ToolApprovalRequest,
@@ -201,13 +198,14 @@ impl ToolInvocationService {
             return Err("the manifest is not the one the card showed".to_string());
         }
         let workflow = WorkflowParser::parse_yaml(yaml).map_err(|e| e.to_string())?;
-        if !crate::application::registration_authority::holds_registration_authority(
-            self.team_repo.as_deref(),
-            self.membership_repo.as_deref(),
-            &request.user_sub,
-            &request.tenant_id,
-        )
-        .await
+        if workflow.declares_unattended()
+            && !crate::application::registration_authority::holds_registration_authority(
+                self.team_repo.as_deref(),
+                self.membership_repo.as_deref(),
+                &request.user_sub,
+                &request.tenant_id,
+            )
+            .await
         {
             return Err(UNATTENDED_NEEDS_AUTHORITY.to_string());
         }
@@ -218,9 +216,9 @@ impl ToolInvocationService {
         let consent = RegistrationConsent {
             authority: true,
             acknowledged_warnings: workflow
-                .unattended_warned_tools()
+                .registration_warnings()
                 .into_iter()
-                .map(str::to_string)
+                .map(|warning| warning.tool)
                 .collect(),
         };
         let registered = register
@@ -529,8 +527,9 @@ impl ToolInvocationService {
         // conversation the run was started from, only as the facade wrote it.
         super::context_args::carry_conversation(args, &mut input);
         // AEGIS ADR-143 S3: the attachments ride in the run's
-        // `input.attachments`, as `aegis.execute.intent` places them.
-        let attachments = super::attachment_args::parse_attachments(args)?;
+        // `input.attachments`, as `aegis.execute.intent` places them, each
+        // under the name its steps find it at (S4a).
+        let attachments = attachments_named_apart(super::attachment_args::parse_attachments(args)?);
         if !attachments.is_empty() {
             let attachments_json = serde_json::to_value(&attachments).map_err(|e| {
                 SealSessionError::InternalError(format!(
@@ -826,6 +825,7 @@ impl ToolInvocationService {
                         "status": format!("{:?}", execution.status).to_lowercase(),
                         "current_state": execution.current_state.as_str(),
                         "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                        "waiting_for_room": self.waiting_for_room(&tenant_id, execution_id.0).await,
                         "input": execution.input,
                         "blackboard": execution.blackboard.data(),
                         "state_outputs": execution.state_outputs,
@@ -864,6 +864,9 @@ impl ToolInvocationService {
                 let mut payload = payload;
                 if let Some(tool) = payload.get_mut("tool") {
                     *tool = serde_json::Value::String("aegis.workflow.status".to_string());
+                }
+                if let Some(repo) = &self.workflow_execution_repo {
+                    super::run_steps::add_steps(repo.as_ref(), &mut payload).await;
                 }
                 ToolInvocationResult::Direct(payload)
             }
@@ -1000,6 +1003,7 @@ impl ToolInvocationService {
                             "status": status_str,
                             "current_state": execution.current_state.as_str(),
                             "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                            "waiting_for_room": self.waiting_for_room(&tenant_id, execution_id.0).await,
                             "timed_out": true,
                             "message": format!("Workflow execution still {} after {}s timeout", status_str, timeout),
                         })));
@@ -1925,7 +1929,7 @@ impl ToolInvocationService {
                 manifest_yaml,
                 force,
                 crate::domain::workflow::WorkflowScope::Tenant,
-                // A manifest declaring no `unattended` needs no consent.
+                // A manifest that needs consent raised its card above.
                 &crate::domain::workflow::RegistrationConsent::default(),
             )
             .await
@@ -2183,19 +2187,12 @@ impl ToolInvocationService {
                 )
             })?;
 
-        let criteria = if task_context.is_empty() {
-            "Evaluate this workflow manifest for correctness, transition safety, DDD alignment, and production readiness. Thresholded validator states must use explicit score-based routing: require `score_below` for low-score outcomes, and reject any state that mixes `on_success` with `score_*` transitions."
-                .to_string()
-        } else {
-            format!(
-                "Task Context:\n{task_context}\n\nEvaluate this workflow manifest for correctness, transition safety, DDD alignment, and production readiness. Thresholded validator states must use explicit score-based routing: require `score_below` for low-score outcomes, and reject any state that mixes `on_success` with `score_*` transitions."
-            )
-        };
-
-        let semantic_request = ValidationRequest {
-            content: manifest_yaml.to_string(),
-            criteria,
-            context: Some(serde_json::json!({
+        // The judges are told what the manifest's author was asked for apart
+        // from what they score it for (zaru ITEM-2065).
+        let semantic_request = crate::application::validation_service::workflow_manifest_judging(
+            manifest_yaml,
+            task_context,
+            serde_json::json!({
                 "validation_context": "workflow_create",
                 "workflow_name": workflow.metadata.name,
                 "state_count": workflow.spec.states.len(),
@@ -2203,8 +2200,8 @@ impl ToolInvocationService {
                 "task_context": task_context,
                 "iteration_number": request.iteration_number,
                 "tool_audit_history": request.tool_audit_history,
-            })),
-        };
+            }),
+        );
 
         let agent_id = request
             .agent_id
@@ -2288,6 +2285,9 @@ impl ToolInvocationService {
                         "min_confidence": min_confidence
                     },
                     "strategy": semantic_consensus.strategy,
+                    // Each judge's reasoning, signals and execution: a score
+                    // alone tells nobody what to change (zaru ITEM-2065).
+                    "judges": crate::application::validation_service::judges_own_verdicts(&semantic_consensus),
                 },
                 "deployed": false
             }));
@@ -2320,7 +2320,7 @@ impl ToolInvocationService {
                 manifest_yaml,
                 force,
                 crate::domain::workflow::WorkflowScope::Tenant,
-                // A manifest declaring no `unattended` needs no consent.
+                // A manifest that needs consent raised its card above.
                 &crate::domain::workflow::RegistrationConsent::default(),
             )
             .await
@@ -3498,6 +3498,36 @@ mod workflow_run_tests {
                     .unwrap(),
             )
         }
+    }
+
+    /// zaru ITEM-1982: a run's status answers its steps, and a run that has
+    /// entered no state yet answers none of them.
+    #[tokio::test]
+    async fn a_runs_status_answers_its_steps() {
+        use crate::domain::repository::WorkflowExecutionRepository;
+
+        let workflow = WorkflowParser::parse_yaml(TRANSCRIBE_AUDIO).unwrap();
+        let run = crate::domain::workflow::WorkflowExecution::new(
+            &workflow,
+            ExecutionId::new(),
+            json!({}),
+            "zaru-free".to_string(),
+        );
+        let runs = crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new();
+        runs.save_for_tenant(&TenantId::for_consumer_user(OWNER).unwrap(), &run)
+            .await
+            .unwrap();
+        let service = harness()
+            .service
+            .with_workflow_execution_repo(Arc::new(runs));
+
+        let mut args = json!({ "execution_id": run.id.to_string() });
+        let answer = service
+            .invoke_aegis_workflow_status_tool(&mut args, &scope(OWNER))
+            .await
+            .unwrap();
+        let answer = direct(answer);
+        assert_eq!(answer["execution"]["steps"], json!([]), "{answer}");
     }
 
     /// A global built-in workflow, `transcribe-audio` as its template

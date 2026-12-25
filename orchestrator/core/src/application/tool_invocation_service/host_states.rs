@@ -25,6 +25,21 @@ pub(super) const HOST_STATE_TOOLS: [&str; 8] = [
 
 const NO_HOST_STATES: &str = "Host state is not available on this node.";
 
+/// The answer of a step that ran `run`, whose `result` says it. A run fails a
+/// step that answers a sentence, so only a run that failed answers one; a run
+/// that left a host out says so in its result's `summary`.
+fn host_state_answer(
+    run: &crate::application::host_state_service::HostStateRun,
+    result: Value,
+) -> HostActionAnswer {
+    let ok = run.failed_hosts == 0;
+    HostActionAnswer {
+        ok,
+        result,
+        sentence: run.summary.clone().filter(|_| !ok),
+    }
+}
+
 fn view(s: &crate::domain::host_state::HostState) -> Value {
     json!({
         "name": s.name,
@@ -227,6 +242,7 @@ impl ToolInvocationService {
                     )
                     .await
                     .map_err(apply_refusal)?;
+                let run = service.told(tenant, run).await;
                 serde_json::to_value(run).map_err(|e| e.to_string())
             }
             other => Err(format!("unknown tool {other}")),
@@ -277,6 +293,12 @@ const HOST_ACTION_OUTCOME: &str = "host_action_outcome";
 /// The internal action by which a run enters the deploy environment its
 /// state names (Carbon Forge ADR-0217 D3.9); a workflow never names it.
 const ENVIRONMENT_ENTER: &str = "environment_enter";
+
+/// The internal actions by which a run's state takes room on a server before
+/// it starts its containers, and gives it back when it has ended (AEGIS
+/// ADR-152, Update `steps-by-size-2026-12-23`); a workflow never names them.
+const STEP_ROOM_TAKE: &str = "step_room_take";
+const STEP_ROOM_GIVE_BACK: &str = "step_room_give_back";
 
 /// How long a run waits before it asks again while another of its states
 /// raises its environment's review.
@@ -405,6 +427,10 @@ impl ToolInvocationService {
         action: &str,
         args_json: &str,
     ) -> HostActionAnswer {
+        // Before every refusal of a host action: taking room acts on no host.
+        if action == STEP_ROOM_TAKE || action == STEP_ROOM_GIVE_BACK {
+            return self.step_room(tenant, run, state, action, args_json).await;
+        }
         let args: serde_json::Map<String, Value> = match serde_json::from_str(args_json) {
             Ok(Value::Object(m)) => m,
             _ => return HostActionAnswer::refused("the action's arguments are not a JSON object"),
@@ -425,6 +451,95 @@ impl ToolInvocationService {
                 self.host_action_of_step(tenant, run, action, args),
             )
             .await
+    }
+
+    /// Give states room on servers through `rooms` (AEGIS ADR-152, Update
+    /// `steps-by-size-2026-12-23`).
+    pub fn with_step_rooms(mut self, rooms: Arc<crate::application::step_room::StepRooms>) -> Self {
+        self.step_rooms = Some(rooms);
+        self
+    }
+
+    /// The answer of a [`STEP_ROOM_TAKE`] or [`STEP_ROOM_GIVE_BACK`]. `ok`
+    /// lets the state start, on the member `node_id` names where one is
+    /// named; `wait_seconds` says when to ask again, and the sentence what
+    /// the state waits for; a sentence alone refuses the state.
+    async fn step_room(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+        state: Option<&str>,
+        action: &str,
+        args_json: &str,
+    ) -> HostActionAnswer {
+        use crate::application::step_room::RoomAnswer;
+        let ok = HostActionAnswer {
+            ok: true,
+            ..Default::default()
+        };
+        let Some(state) = state else {
+            return HostActionAnswer::refused("a step takes room by its state's name");
+        };
+        // A node with no database places nothing: its steps run as they come.
+        let Some(rooms) = self.step_rooms.as_ref() else {
+            return ok;
+        };
+        if action == STEP_ROOM_GIVE_BACK {
+            rooms.give_back(tenant, run, state).await;
+            return ok;
+        }
+        let args: Value = serde_json::from_str(args_json).unwrap_or_default();
+        let only = match args.get("only_node") {
+            None => None,
+            Some(named) => match named.as_str().map(uuid::Uuid::parse_str) {
+                Some(Ok(id)) => Some(crate::domain::cluster::NodeId(id)),
+                _ => return HostActionAnswer::refused("`only_node` is not a node's id"),
+            },
+        };
+        match rooms.take(tenant, run, state, only).await {
+            RoomAnswer::NotNeeded | RoomAnswer::Here => ok,
+            RoomAnswer::On(node) => HostActionAnswer {
+                result: json!({ "node_id": node.0 }),
+                ..ok
+            },
+            RoomAnswer::Waits {
+                ask_again,
+                sentence,
+            } => HostActionAnswer {
+                ok: false,
+                result: json!({ "wait_seconds": ask_again.as_secs() }),
+                sentence: Some(sentence),
+            },
+            RoomAnswer::Refused(sentence) => HostActionAnswer::refused(sentence),
+        }
+    }
+
+    /// The states of `run` that have no room on a server yet, as a run's
+    /// status answers them. A state waits as a whole, so `step`, which names
+    /// one of its containers, is null.
+    pub async fn waiting_for_room(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+    ) -> Vec<Value> {
+        let Some(rooms) = self.step_rooms.as_ref() else {
+            return Vec::new();
+        };
+        rooms
+            .waiting(tenant, run)
+            .await
+            .iter()
+            .map(|waiting| {
+                json!({
+                    "state": waiting.state,
+                    "step": null,
+                    "memory_bytes": waiting.room.memory_bytes,
+                    "cpu_millis": waiting.room.cpu_millis,
+                    "since": waiting.since.to_rfc3339(),
+                    "sentence": crate::domain::step_room::waiting_sentence(waiting),
+                })
+            })
+            .collect()
     }
 
     /// Enter deploy environments through `gate` (Carbon Forge ADR-0217
@@ -614,11 +729,17 @@ impl ToolInvocationService {
                 }
                 // The run's profile (AEGIS ADR-140 D9; Updates, 2026-12-13,
                 // D-b revised item 1 (f)).
-                let profile_id = self.profile_of_run(tenant, execution).await;
+                let profile_id = match self.profile_of_run(tenant, execution).await {
+                    Ok(profile_id) => profile_id,
+                    Err(sentence) => return HostActionAnswer::refused(sentence),
+                };
                 // AEGIS ADR-164 P4: a step of a run a workload started follows
                 // its manifest version; under `ask` its card goes to the
                 // workspace's approvers (Update of 2026-12-16, item 3).
-                let workload = self.workload_of_run(tenant, execution).await;
+                let workload = match self.workload_of_run(tenant, execution).await {
+                    Ok(workload) => workload,
+                    Err(sentence) => return HostActionAnswer::refused(sentence),
+                };
                 match approvals
                     .gate(GatedCall {
                         workload: workload.as_ref(),
@@ -880,11 +1001,10 @@ impl ToolInvocationService {
                     .run_pinned(tenant, name, plan, principal, pin.as_ref())
                     .await
                 {
-                    Ok(r) => HostActionAnswer {
-                        ok: r.failed_hosts == 0,
-                        result: serde_json::to_value(&r).unwrap_or(Value::Null),
-                        sentence: None,
-                    },
+                    Ok(r) => {
+                        let r = service.told(tenant, r).await;
+                        host_state_answer(&r, serde_json::to_value(&r).unwrap_or(Value::Null))
+                    }
                     Err(e) => HostActionAnswer::refused(apply_refusal(e)),
                 }
             }
@@ -1027,15 +1147,12 @@ impl ToolInvocationService {
             .await
         {
             Ok(r) => {
+                let r = service.told(tenant, r).await;
                 let mut result = serde_json::to_value(&r).unwrap_or(Value::Null);
                 if let Value::Object(fields) = &mut result {
                     fields.insert("source".to_string(), source);
                 }
-                HostActionAnswer {
-                    ok: r.failed_hosts == 0,
-                    result,
-                    sentence: None,
-                }
+                host_state_answer(&r, result)
             }
             Err(e) => HostActionAnswer {
                 ok: false,
@@ -1672,12 +1789,20 @@ fn workflow_create_answer(answer: Value) -> HostActionAnswer {
         })
         .or_else(|| {
             semantic.get("score").map(|score| {
-                format!(
+                let verdict = format!(
                     "its judges scored it {score} with confidence {}, below min_score {} or min_confidence {}",
                     semantic["confidence"],
                     semantic["thresholds"]["min_score"],
                     semantic["thresholds"]["min_confidence"],
-                )
+                );
+                // Each judge's own reason, and the execution that gave it:
+                // a score alone tells nobody what to change.
+                let reasons = semantic["judges"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(judge_reason);
+                std::iter::once(verdict).chain(reasons).collect::<Vec<_>>().join("; ")
             })
         })
         .or_else(|| {
@@ -1696,6 +1821,42 @@ fn workflow_create_answer(answer: Value) -> HostActionAnswer {
         result: answer,
         sentence: Some(format!("not created: {sentence}")),
     }
+}
+
+/// The most characters of one judge's reasoning a refusal's sentence carries:
+/// the bound a dispatch's sentence has. A person reads the sentence on a
+/// card; the whole reasoning stays in the answer's
+/// `semantic_validation.judges`.
+const JUDGE_REASONING_CHARS: usize = crate::application::goal_service::DISPATCH_SENTENCE_CHARS;
+
+/// `reasoning` within [`JUDGE_REASONING_CHARS`], saying how much was cut and
+/// where the whole of it is.
+fn bounded_reasoning(reasoning: &str) -> String {
+    let length = reasoning.chars().count();
+    if length <= JUDGE_REASONING_CHARS {
+        return reasoning.to_string();
+    }
+    let kept: String = reasoning.chars().take(JUDGE_REASONING_CHARS).collect();
+    format!(
+        "{kept}… ({} more characters cut; semantic_validation.judges has it whole)",
+        length - JUDGE_REASONING_CHARS
+    )
+}
+
+/// One judge's reason in a refusal's sentence, naming the judge's execution
+/// where its verdict names one; none for a judge that gave no reasoning. The
+/// reasoning is cut to [`JUDGE_REASONING_CHARS`].
+fn judge_reason(judge: &Value) -> Option<String> {
+    let reasoning = judge["reasoning"].as_str().map(str::trim)?;
+    if reasoning.is_empty() {
+        return None;
+    }
+    let reasoning = bounded_reasoning(reasoning);
+    let score = &judge["score"];
+    Some(match judge["execution_id"].as_str() {
+        Some(execution) => format!("judge execution {execution} scored it {score}: {reasoning}"),
+        None => format!("a judge scored it {score}: {reasoning}"),
+    })
 }
 
 /// The outcome of a create run's consent card, read while the run waits on
@@ -2093,5 +2254,74 @@ mod host_action_tests {
                  0.8 or min_confidence 0.7"
             )
         );
+    }
+
+    /// The same answer also gives each judge's own reason and the execution
+    /// that gave it, and passes over a judge that gave none: a score alone
+    /// tells nobody what to change (zaru ITEM-2065).
+    #[test]
+    fn judges_that_scored_it_below_the_thresholds_are_answered_with_their_reasons() {
+        let answer = workflow_create_answer(serde_json::json!({
+            "tool": "aegis.workflow.create",
+            "deterministic_validation": {"passed": true},
+            "semantic_validation": {
+                "passed": false,
+                "judged": true,
+                "score": 0.5,
+                "confidence": 0.75,
+                "thresholds": {"min_score": 0.8, "min_confidence": 0.7},
+                "strategy": "weighted_average",
+                "judges": [
+                    {
+                        "score": 0.2,
+                        "reasoning": " COPY is unreachable. ",
+                        "execution_id": "3f3594b1-c370-4af3-a9de-b713441d3107",
+                    },
+                    {"score": 0.8, "reasoning": "It is sound.", "execution_id": null},
+                    {"score": 0.5, "reasoning": ""},
+                ],
+            },
+            "deployed": false
+        }));
+        assert!(!answer.ok);
+        assert_eq!(
+            answer.sentence.as_deref(),
+            Some(
+                "not created: its judges scored it 0.5 with confidence 0.75, below min_score \
+                 0.8 or min_confidence 0.7; judge execution \
+                 3f3594b1-c370-4af3-a9de-b713441d3107 scored it 0.2: COPY is unreachable.; a \
+                 judge scored it 0.8: It is sound."
+            )
+        );
+    }
+
+    /// A judge's reasoning is cut to the bound of a dispatch's sentence, and
+    /// the sentence says how much was cut: no text of no upper length goes
+    /// onto a card (zaru ITEM-2065).
+    #[test]
+    fn a_judges_long_reasoning_is_cut_and_the_sentence_says_how_much() {
+        let bound = crate::application::goal_service::DISPATCH_SENTENCE_CHARS;
+        let answer = workflow_create_answer(serde_json::json!({
+            "semantic_validation": {
+                "passed": false,
+                "judged": true,
+                "score": 0.5,
+                "confidence": 0.75,
+                "thresholds": {"min_score": 0.8, "min_confidence": 0.7},
+                "judges": [
+                    {"score": 0.2, "reasoning": "é".repeat(bound + 40)},
+                    {"score": 0.3, "reasoning": "e".repeat(bound)},
+                ],
+            },
+            "deployed": false
+        }));
+        let sentence = answer.sentence.unwrap();
+        let cut = format!(
+            "a judge scored it 0.2: {}… (40 more characters cut; \
+             semantic_validation.judges has it whole); a judge scored it 0.3: {}",
+            "é".repeat(bound),
+            "e".repeat(bound)
+        );
+        assert!(sentence.ends_with(&cut), "{sentence}");
     }
 }

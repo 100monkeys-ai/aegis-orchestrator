@@ -48,6 +48,9 @@ pub fn init_metrics(
     // Register intent pipeline metric descriptors (ADR-087 §Observability)
     register_intent_pipeline_metrics();
 
+    // Whether the engine sees the volumes of the containers started here.
+    crate::infrastructure::step_volumes::register_volume_check_metrics();
+
     // Register relay-coordinator metric descriptors (ADR-117 §Observability,
     // ADR-058 cardinality rules). The relay-coordinator runs in-process with
     // the orchestrator daemon and shares this exporter — there is no

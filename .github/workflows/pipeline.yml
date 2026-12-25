@@ -462,9 +462,34 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push to GHCR
+        id: push-runtime
         run: |
           podman push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          podman push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${GITHUB_SHA::7}
+          podman push --digestfile "${RUNNER_TEMP}/runtime.digest" \
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${GITHUB_SHA::7}
+          digest="$(cat "${RUNNER_TEMP}/runtime.digest")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "hex=${digest#sha256:}" >> "$GITHUB_OUTPUT"
+
+      # What was published for this commit, for Carbon Forge to read by the
+      # artifacts' names: a deploy from Carbon names a cut and runs this digest
+      # (zaru ITEM-2018). The first says which image and digest, the second is
+      # found by the commit. A second attempt of the run may give both again.
+      - name: Record the published digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-image.aegis-runtime.sha256-${{ steps.push-runtime.outputs.hex }}
+          path: ${{ runner.temp }}/runtime.digest
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Record the commit it was published for
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-image.commit-${{ github.sha }}
+          path: ${{ runner.temp }}/runtime.digest
+          if-no-files-found: error
+          overwrite: true
 
       # The document renderer's runtime image (docker/Dockerfile.document-renderer),
       # the image the built-in aegis-document-renderer-agent runs in. Its version

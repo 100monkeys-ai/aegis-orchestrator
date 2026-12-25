@@ -175,6 +175,13 @@ impl NodeMembership {
         state
     }
 
+    /// Fenced by a peer or superseded: this process holds nothing until it
+    /// starts again, whatever the database does.
+    pub fn fenced_for_good(&self) -> bool {
+        let inner = self.lock();
+        inner.fenced_by_peer || inner.superseded
+    }
+
     /// Follow the state as it changes (a duty runner stops when it leaves
     /// `Active`).
     pub fn subscribe(&self) -> watch::Receiver<MemberState> {

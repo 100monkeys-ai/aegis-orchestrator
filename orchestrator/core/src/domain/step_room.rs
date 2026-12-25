@@ -1,0 +1,648 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # The room servers have for steps (AEGIS ADR-152, Update `steps-by-size-2026-12-23`)
+//!
+//! A member lends an amount of CPU and memory to workflow steps, beside
+//! whatever else it runs. A container state runs, with its services, on a
+//! member whose lent amounts cover what the state asks for, less what the
+//! states already there asked for. A state no member could hold is refused;
+//! one that only finds the members busy waits.
+//!
+//! What a member lends and what is taken of it are kept in one place, the
+//! [`StepRoomRepository`]; anything that wants to know how much room a
+//! server has for steps reads it there.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use uuid::Uuid;
+
+use crate::domain::cluster::NodeId;
+use crate::domain::runtime::ContainerResources;
+use crate::domain::tenant::TenantId;
+use crate::domain::workflow::{StateKind, Workflow, WorkflowState};
+
+/// What a step or service that names no CPU counts as, and is limited to.
+pub const UNNAMED_CPU_MILLIS: u64 = 1_000;
+
+/// What a step or service that names no memory counts as, and is limited to.
+pub const UNNAMED_MEMORY_BYTES: u64 = 2 * GIB;
+
+/// How long a state waits for room before it fails.
+pub const WAITS_AT_MOST: Duration = Duration::from_secs(3600);
+
+/// The memory a server keeps for production where no operator said what it
+/// lends, out of what is available when its core starts.
+pub const KEPT_MEMORY_BYTES: u64 = 2 * GIB;
+
+/// The CPU it keeps then.
+pub const KEPT_CPU_MILLIS: u64 = 1_000;
+
+const GIB: u64 = 1_073_741_824;
+const MIB: u64 = 1_048_576;
+
+/// What core reads of its own machine when it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Machine {
+    pub total: Room,
+    /// What the kernel says new work could use.
+    pub available_memory_bytes: u64,
+}
+
+impl Machine {
+    /// What it lends to steps when no operator said: the memory available now
+    /// less [`KEPT_MEMORY_BYTES`], and never more than half of all it has,
+    /// since the rest of production may start after core; every CPU but
+    /// [`KEPT_CPU_MILLIS`]. Nothing when either leaves nothing.
+    pub fn lends(&self) -> Room {
+        let lent = Room {
+            cpu_millis: self.total.cpu_millis.saturating_sub(KEPT_CPU_MILLIS),
+            memory_bytes: self
+                .available_memory_bytes
+                .saturating_sub(KEPT_MEMORY_BYTES)
+                .min(self.total.memory_bytes / 2),
+        };
+        if lent.cpu_millis == 0 || lent.memory_bytes == 0 {
+            return Room::default();
+        }
+        lent
+    }
+}
+
+/// An amount of CPU and memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Room {
+    pub cpu_millis: u64,
+    pub memory_bytes: u64,
+}
+
+impl Room {
+    /// What a container with `resources` may use: what it names, and the
+    /// unnamed amounts for what it does not.
+    pub fn of(resources: Option<&ContainerResources>) -> Self {
+        let named_cpu = resources.and_then(|r| r.cpu).filter(|cpu| *cpu > 0);
+        let named_memory = resources
+            .and_then(|r| r.memory.as_deref())
+            .and_then(memory_bytes);
+        Self {
+            cpu_millis: named_cpu.map_or(UNNAMED_CPU_MILLIS, u64::from),
+            memory_bytes: named_memory.unwrap_or(UNNAMED_MEMORY_BYTES),
+        }
+    }
+
+    /// Whether `ask` fits in this amount.
+    pub fn holds(&self, ask: &Room) -> bool {
+        self.cpu_millis >= ask.cpu_millis && self.memory_bytes >= ask.memory_bytes
+    }
+
+    pub fn plus(self, other: Room) -> Room {
+        Room {
+            cpu_millis: self.cpu_millis.saturating_add(other.cpu_millis),
+            memory_bytes: self.memory_bytes.saturating_add(other.memory_bytes),
+        }
+    }
+
+    pub fn less(self, other: Room) -> Room {
+        Room {
+            cpu_millis: self.cpu_millis.saturating_sub(other.cpu_millis),
+            memory_bytes: self.memory_bytes.saturating_sub(other.memory_bytes),
+        }
+    }
+}
+
+impl std::fmt::Display for Room {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let decimal = |n: u64, unit: u64| {
+            let tenths = n.saturating_mul(10) / unit;
+            if tenths.is_multiple_of(10) {
+                (tenths / 10).to_string()
+            } else {
+                format!("{}.{}", tenths / 10, tenths % 10)
+            }
+        };
+        if self.memory_bytes >= GIB {
+            write!(f, "{} GiB", decimal(self.memory_bytes, GIB))?;
+        } else {
+            write!(f, "{} MiB", self.memory_bytes / MIB)?;
+        }
+        let cpus = decimal(self.cpu_millis, 1_000);
+        let noun = if cpus == "1" { "CPU" } else { "CPUs" };
+        write!(f, " and {cpus} {noun}")
+    }
+}
+
+/// The bytes a memory limit names (`"512Mi"`, `"2g"`, `"1073741824"`);
+/// `None` when it names no positive amount.
+pub fn memory_bytes(text: &str) -> Option<u64> {
+    let text = text.trim().to_lowercase();
+    let units: [(&str, u64); 9] = [
+        ("gi", GIB),
+        ("mi", MIB),
+        ("ki", 1_024),
+        ("gb", GIB),
+        ("mb", MIB),
+        ("kb", 1_024),
+        ("g", GIB),
+        ("m", MIB),
+        ("k", 1_024),
+    ];
+    let (number, unit) = units
+        .iter()
+        .find_map(|(suffix, unit)| text.strip_suffix(suffix).map(|n| (n, *unit)))
+        .unwrap_or((text.as_str(), 1));
+    number
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .filter(|bytes| *bytes > 0)
+}
+
+/// What `state` asks for: its step, or its parallel steps together, and its
+/// services. `None` for a state that runs no container step.
+pub fn asked_by(state: &WorkflowState) -> Option<Room> {
+    let steps = match &state.kind {
+        StateKind::ContainerRun { resources, .. } => Room::of(resources.as_ref()),
+        StateKind::ParallelContainerRun { steps, .. } => {
+            steps.iter().fold(Room::default(), |sum, step| {
+                sum.plus(Room::of(step.resources.as_ref()))
+            })
+        }
+        _ => return None,
+    };
+    Some(state.services.iter().fold(steps, |sum, service| {
+        sum.plus(Room::of(service.resources.as_ref()))
+    }))
+}
+
+/// A server as a state looking for room sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Member {
+    pub node_id: NodeId,
+    /// What it lends to steps when no step is there.
+    pub lends: Room,
+    /// What the states already there asked for.
+    pub taken: Room,
+    /// Whether it takes a step now. A member that is draining, or whose lease
+    /// ran out a moment ago, does not, and still counts for what the largest
+    /// server could hold: a core that restarts comes back.
+    pub takes_steps: bool,
+}
+
+/// A state that waited before this one asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ahead {
+    pub ask: Room,
+    pub only: Option<NodeId>,
+}
+
+/// Every server and every earlier waiter, read together.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Servers {
+    pub members: Vec<Member>,
+    pub ahead: Vec<Ahead>,
+    /// Whether a live member has not said what it lends yet, as while the
+    /// members of a cluster are updated one after another. Nothing is then
+    /// called too large for every server.
+    pub one_is_silent: bool,
+}
+
+/// Where a state goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    On(NodeId),
+    /// Some server could hold it, and none has the room now. `most_free` is
+    /// the roomiest server's.
+    Full {
+        most_free: Room,
+    },
+    /// No server could hold it even with nothing else there. `most` is the
+    /// most one lends.
+    TooLarge {
+        most: Option<Room>,
+    },
+}
+
+fn by_room(room: &Room) -> (u64, u64) {
+    (room.memory_bytes, room.cpu_millis)
+}
+
+impl Servers {
+    fn admitted(&self, only: Option<NodeId>) -> impl Iterator<Item = &Member> {
+        self.members
+            .iter()
+            .filter(move |m| only.is_none_or(|node| node == m.node_id))
+    }
+
+    /// The most one server lends, when none could hold `ask`.
+    pub fn too_large(&self, ask: &Room, only: Option<NodeId>) -> Option<Choice> {
+        if self.one_is_silent || self.admitted(only).any(|m| m.lends.holds(ask)) {
+            return None;
+        }
+        Some(Choice::TooLarge {
+            most: self.admitted(only).map(|m| m.lends).max_by_key(by_room),
+        })
+    }
+
+    /// The server `ask` goes to: of those with room for it, the one with the
+    /// most memory left. Room an earlier waiter could take is not given to
+    /// this one, so that small states never keep a large one waiting.
+    pub fn choose(&self, ask: &Room, only: Option<NodeId>) -> Choice {
+        if let Some(too_large) = self.too_large(ask, only) {
+            return too_large;
+        }
+        let free = |member: &Member| {
+            let left = member.lends.less(member.taken);
+            self.ahead
+                .iter()
+                .filter(|a| a.only.is_none_or(|node| node == member.node_id))
+                .filter(|a| member.lends.holds(&a.ask))
+                .fold(left, |left, a| left.less(a.ask))
+        };
+        let open: Vec<(NodeId, Room)> = self
+            .admitted(only)
+            .filter(|m| m.takes_steps)
+            .map(|m| (m.node_id, free(m)))
+            .collect();
+        open.iter()
+            .filter(|(_, free)| free.holds(ask))
+            .max_by(|(a, x), (b, y)| by_room(x).cmp(&by_room(y)).then(b.0.cmp(&a.0)))
+            .map_or_else(
+                || Choice::Full {
+                    most_free: open
+                        .iter()
+                        .map(|(_, free)| *free)
+                        .max_by_key(by_room)
+                        .unwrap_or_default(),
+                },
+                |(node, _)| Choice::On(*node),
+            )
+    }
+}
+
+/// The refusal of a state no server could hold.
+pub fn too_large_sentence(state: &str, ask: &Room, services: usize, most: Option<Room>) -> String {
+    let asks = asks_sentence(state, ask, services);
+    match most {
+        Some(most) => format!(
+            "{asks}. The most a server here lends to one step is {most}. Ask for less, or ask an operator for a larger server."
+        ),
+        None => format!("{asks}. No server here lends room to steps; ask an operator."),
+    }
+}
+
+/// What a waiting state waits for.
+pub fn full_sentence(state: &str, ask: &Room, services: usize, most_free: Room) -> String {
+    format!(
+        "{}. It waits: the most a server has free now is {most_free}.",
+        asks_sentence(state, ask, services)
+    )
+}
+
+/// A state that waits, as its run's status tells it.
+pub fn waiting_sentence(waiting: &Waiting) -> String {
+    format!(
+        "Step {} waits for a server with {} free.",
+        waiting.state, waiting.room
+    )
+}
+
+/// The failure of a state that waited as long as one may.
+pub fn waited_sentence(state: &str, ask: &Room, services: usize, most_free: Room) -> String {
+    format!(
+        "{}. No server had that much free for {} minutes; the most free now is {most_free}. Run it again later, or ask for less.",
+        asks_sentence(state, ask, services),
+        WAITS_AT_MOST.as_secs() / 60
+    )
+}
+
+/// Why a state whose image only one server has does not start there: `choice`
+/// is what it found on that server, and `waits` whether it asks again.
+pub fn one_server_sentence(
+    state: &str,
+    ask: &Room,
+    services: usize,
+    choice: &Choice,
+    waits: bool,
+) -> String {
+    let why = match choice {
+        Choice::Full { most_free } if waits => {
+            format!("It waits: that server has {most_free} free now.")
+        }
+        Choice::Full { most_free } => format!(
+            "That server did not have that much free for {} minutes; it has {most_free} free now. Run it again later, or ask for less.",
+            WAITS_AT_MOST.as_secs() / 60
+        ),
+        Choice::TooLarge { most: Some(most) } => format!(
+            "That server lends at most {most} to one step. Ask for less, or ask an operator for more room there."
+        ),
+        Choice::TooLarge { most: None } | Choice::On(_) => {
+            "That server takes no steps now; ask an operator.".to_string()
+        }
+    };
+    format!(
+        "{}. It uses an image its run built, which only one server has. {why}",
+        asks_sentence(state, ask, services)
+    )
+}
+
+fn asks_sentence(state: &str, ask: &Room, services: usize) -> String {
+    match services {
+        0 => format!("Step {state} asks for {ask}"),
+        1 => format!("Step {state} asks for {ask}, its service included"),
+        n => format!("Step {state} asks for {ask}, its {n} services included"),
+    }
+}
+
+/// The limits a container with `resources` runs under: its own, and the
+/// unnamed amounts for what it does not name.
+pub fn limits_of(resources: Option<&ContainerResources>) -> ContainerResources {
+    let room = Room::of(resources);
+    ContainerResources {
+        cpu: Some(u32::try_from(room.cpu_millis).unwrap_or(u32::MAX)),
+        memory: Some(
+            resources
+                .and_then(|r| r.memory.clone())
+                .filter(|named| memory_bytes(named).is_some())
+                .unwrap_or_else(|| format!("{}Gi", UNNAMED_MEMORY_BYTES / GIB)),
+        ),
+        timeout: resources.and_then(|r| r.timeout),
+    }
+}
+
+/// The first state of `workflow`, by name, that no server could hold, as the
+/// sentence its run is refused with.
+pub fn workflow_refusal(workflow: &Workflow, servers: &Servers) -> Option<String> {
+    let mut states: Vec<_> = workflow.spec.states.iter().collect();
+    states.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+    states.into_iter().find_map(|(name, state)| {
+        let ask = asked_by(state)?;
+        match servers.too_large(&ask, None)? {
+            Choice::TooLarge { most } => Some(too_large_sentence(
+                name.as_str(),
+                &ask,
+                state.services.len(),
+                most,
+            )),
+            _ => None,
+        }
+    })
+}
+
+/// One state of one run asking for room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepAsk {
+    pub tenant_id: TenantId,
+    pub run: Uuid,
+    pub state: String,
+    pub room: Room,
+    /// The one server it may run on, because its image exists only there
+    /// (ADR-174 D6).
+    pub only: Option<NodeId>,
+}
+
+/// What an ask found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Found {
+    pub choice: Choice,
+    /// How long the state has waited, by the store's clock.
+    pub waited: Duration,
+}
+
+/// A state that has no room yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    pub state: String,
+    pub room: Room,
+    /// When it first asked.
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+
+/// What each member lends and what is taken of it.
+#[async_trait]
+pub trait StepRoomRepository: Send + Sync {
+    /// `node` lends `room` from now on.
+    async fn lend(&self, node: NodeId, room: Room) -> anyhow::Result<()>;
+    /// Every server a step could go to.
+    async fn servers(&self) -> anyhow::Result<Servers>;
+    /// Take room for `ask`, or a place among the waiting. Two asks are never
+    /// given the same room, whichever members they come through. Asked again
+    /// by a state that has its room, the answer is the same server while it
+    /// takes steps.
+    async fn take(&self, ask: &StepAsk) -> anyhow::Result<Found>;
+    /// Give back what a state took, or its place among the waiting.
+    async fn give_back(&self, tenant: &TenantId, run: Uuid, state: &str) -> anyhow::Result<()>;
+    /// The states of `run` that wait now, the longest first.
+    async fn waiting(&self, tenant: &TenantId, run: Uuid) -> anyhow::Result<Vec<Waiting>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn room(gib: u64, cpus: u64) -> Room {
+        Room {
+            cpu_millis: cpus * 1_000,
+            memory_bytes: gib * GIB,
+        }
+    }
+
+    fn member(n: u128, lends: Room, taken: Room) -> Member {
+        Member {
+            node_id: NodeId(Uuid::from_u128(n)),
+            lends,
+            taken,
+            takes_steps: true,
+        }
+    }
+
+    fn servers(members: Vec<Member>) -> Servers {
+        Servers {
+            members,
+            ..Default::default()
+        }
+    }
+
+    const NOTHING: Room = Room {
+        cpu_millis: 0,
+        memory_bytes: 0,
+    };
+
+    #[test]
+    fn a_step_never_goes_to_a_server_that_lends_less_than_it_asks_for() {
+        let small = member(1, room(3, 1), NOTHING);
+        let large = member(2, room(20, 6), room(16, 5));
+        let both = servers(vec![small, large]);
+        assert_eq!(both.choose(&room(4, 1), None), Choice::On(large.node_id));
+        assert_eq!(
+            both.choose(&room(8, 4), None),
+            Choice::Full {
+                most_free: room(4, 1)
+            },
+            "the small server is idle and still not chosen"
+        );
+        assert_eq!(
+            both.choose(&room(2, 2), None),
+            Choice::Full {
+                most_free: room(4, 1)
+            },
+            "CPU counts as memory does"
+        );
+    }
+
+    #[test]
+    fn of_the_servers_with_room_the_one_with_the_most_memory_left_takes_it() {
+        let busy = member(1, room(20, 8), room(14, 2));
+        let idle = member(2, room(8, 4), NOTHING);
+        assert_eq!(
+            servers(vec![busy, idle]).choose(&room(2, 1), None),
+            Choice::On(idle.node_id)
+        );
+    }
+
+    #[test]
+    fn a_step_too_large_for_every_server_is_said_to_be_with_the_numbers() {
+        let here = servers(vec![
+            member(1, room(3, 1), NOTHING),
+            member(2, room(12, 6), room(12, 6)),
+        ]);
+        let ask = room(16, 8);
+        let Choice::TooLarge { most } = here.choose(&ask, None) else {
+            panic!("16 GiB fits no server here");
+        };
+        assert_eq!(
+            too_large_sentence("CHECK", &ask, 0, most),
+            "Step CHECK asks for 16 GiB and 8 CPUs. The most a server here lends to one step is 12 GiB and 6 CPUs. Ask for less, or ask an operator for a larger server."
+        );
+    }
+
+    #[test]
+    fn a_large_server_that_restarts_makes_a_step_wait_and_refuses_nothing() {
+        let mut large = member(2, room(20, 8), NOTHING);
+        large.takes_steps = false;
+        let here = servers(vec![member(1, room(3, 1), NOTHING), large]);
+        assert!(matches!(
+            here.choose(&room(16, 8), None),
+            Choice::Full { .. }
+        ));
+    }
+
+    #[test]
+    fn nothing_is_too_large_while_a_member_has_not_said_what_it_lends() {
+        let here = Servers {
+            one_is_silent: true,
+            ..servers(vec![member(1, room(3, 1), NOTHING)])
+        };
+        assert!(matches!(
+            here.choose(&room(16, 8), None),
+            Choice::Full { .. }
+        ));
+        assert!(matches!(here.choose(&room(2, 1), None), Choice::On(_)));
+    }
+
+    #[test]
+    fn small_steps_leave_the_room_an_earlier_large_one_waits_for() {
+        let small = member(1, room(3, 2), NOTHING);
+        let large = member(2, room(20, 8), room(8, 2));
+        let here = Servers {
+            ahead: vec![Ahead {
+                ask: room(16, 4),
+                only: None,
+            }],
+            ..servers(vec![small, large])
+        };
+        assert_eq!(here.choose(&room(2, 1), None), Choice::On(small.node_id));
+        assert!(
+            matches!(here.choose(&room(4, 1), None), Choice::Full { .. }),
+            "the large server's free room is the earlier step's"
+        );
+    }
+
+    #[test]
+    fn a_step_whose_image_is_on_one_server_waits_for_that_server_alone() {
+        let full = member(1, room(8, 4), room(8, 4));
+        let idle = member(2, room(20, 8), NOTHING);
+        let here = servers(vec![full, idle]);
+        assert!(matches!(
+            here.choose(&room(4, 1), Some(full.node_id)),
+            Choice::Full { .. }
+        ));
+        assert_eq!(
+            here.choose(&room(10, 1), Some(full.node_id)),
+            Choice::TooLarge {
+                most: Some(room(8, 4))
+            },
+            "refused by that server's amounts alone"
+        );
+    }
+
+    #[test]
+    fn what_names_no_size_counts_as_one_cpu_and_two_gib() {
+        assert_eq!(Room::of(None), room(2, 1));
+        let half = ContainerResources {
+            cpu: Some(500),
+            memory: None,
+            timeout: None,
+        };
+        assert_eq!(
+            Room::of(Some(&half)),
+            Room {
+                cpu_millis: 500,
+                memory_bytes: 2 * GIB
+            }
+        );
+    }
+
+    #[test]
+    fn a_memory_limit_is_read_in_every_form_the_engine_takes() {
+        for (text, bytes) in [
+            ("512Mi", 512 * MIB),
+            ("2g", 2 * GIB),
+            ("2GB", 2 * GIB),
+            ("1024k", MIB),
+            ("1073741824", GIB),
+        ] {
+            assert_eq!(memory_bytes(text), Some(bytes), "{text}");
+        }
+        for none in ["", "lots", "0", "-1g"] {
+            assert_eq!(memory_bytes(none), None, "{none:?}");
+        }
+    }
+
+    /// Nobody has to remember a line for production to be safe.
+    #[test]
+    fn a_server_nobody_described_keeps_a_reserve_for_production() {
+        let machine = |total: Room, available_gib: u64| Machine {
+            total,
+            available_memory_bytes: available_gib * GIB,
+        };
+        assert_eq!(
+            machine(room(7, 2), 5).lends(),
+            room(3, 1),
+            "what is free now less 2 GiB, and all CPUs but one"
+        );
+        assert_eq!(
+            machine(room(32, 8), 30).lends(),
+            room(16, 7),
+            "never more than half: at core's start, production may not be up yet"
+        );
+        assert!(!machine(room(7, 2), 5).lends().holds(&room(8, 1)));
+        assert_eq!(machine(room(7, 2), 2).lends(), NOTHING);
+        assert_eq!(machine(room(16, 1), 15).lends(), NOTHING, "no CPU to spare");
+    }
+
+    #[test]
+    fn an_amount_is_written_as_a_person_reads_it() {
+        assert_eq!(room(1, 1).to_string(), "1 GiB and 1 CPU");
+        let odd = Room {
+            cpu_millis: 1_500,
+            memory_bytes: GIB + GIB / 2,
+        };
+        assert_eq!(odd.to_string(), "1.5 GiB and 1.5 CPUs");
+        let little = Room {
+            cpu_millis: 500,
+            memory_bytes: 512 * MIB,
+        };
+        assert_eq!(little.to_string(), "512 MiB and 0.5 CPUs");
+    }
+}

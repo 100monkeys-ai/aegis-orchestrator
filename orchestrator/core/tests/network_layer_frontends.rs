@@ -19,6 +19,7 @@
 //! | D6 peers | `a_step_reaches_its_peer_service_and_another_step_without_the_rule_is_refused` |
 //! | D7 DNS | `run_dns_answers_admitted_names_with_the_nal_and_others_nxdomain`, `denied_names_are_counted_always_and_recorded_rate_limited` |
 //! | D7 private answers | `a_name_resolving_to_a_private_address_is_refused` |
+//! | D7 what a wildcard may not reach | `a_step_open_to_any_host_reaches_no_internal_host_and_no_address_of_the_operators_own` |
 //! | HTTP by Host | `plain_http_is_routed_by_host` |
 //! | D11 events | `an_admitted_connection_records_allowed_then_closed_with_its_bytes` |
 //! | ADR-174 D5 builds | `an_image_builds_run_containers_reach_an_allowed_host_and_are_refused_a_disallowed_one` |
@@ -288,6 +289,82 @@ async fn a_name_outside_the_policy_no_sni_and_ech_are_denied_and_never_dialled()
         assert_eq!(run.events.denials().last().unwrap().2, reason);
     }
     assert!(run.dialer.dialled.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_step_open_to_any_host_reaches_no_internal_host_and_no_address_of_the_operators_own() {
+    let own: IpAddr = "93.184.215.20".parse().unwrap();
+    let private: IpAddr = "10.0.0.5".parse().unwrap();
+    let events = Arc::new(Events::default());
+    let dialer = Arc::new(Loopback::default());
+    let nal = RunNal::new(
+        NAL,
+        Arc::new(Names(HashMap::from([
+            ("example.org".to_string(), vec![PUBLIC]),
+            ("own.example.org".to_string(), vec![own]),
+            ("registry.internal".to_string(), vec![private]),
+        ]))),
+        dialer.clone(),
+        InternalHosts::new(["registry.internal"]).with_own_addresses([own]),
+        events.clone(),
+    );
+    for (source, yaml) in [
+        (STEP, "egress:\n  - host: \"*\"\n    ports: [443]\n"),
+        (
+            OTHER_STEP,
+            "egress:\n  - host: own.example.org\n    ports: [443]\n    protocol: tls\n  - host: registry.internal\n    ports: [443]\n    protocol: tls\n",
+        ),
+    ] {
+        nal.bind_container(
+            source,
+            ContainerBinding {
+                policy: policy(yaml),
+                context: context("RESEARCH"),
+                peers: HashMap::new(),
+            },
+        );
+    }
+    let run = Run {
+        nal,
+        events,
+        dialer,
+    };
+    for (host, reason) in [
+        ("own.example.org", DenyReason::OwnAddress),
+        ("registry.internal", DenyReason::PrivateAddress),
+    ] {
+        let (mut client, task) = connect(&run, STEP, 443, Frontend::Tls);
+        client
+            .write_all(&client_hello_record(Some(host), false))
+            .await
+            .unwrap();
+        assert!(read_all(&mut client).await.is_empty(), "{host}");
+        task.await.unwrap();
+        assert_eq!(run.events.denials().last().unwrap().2, reason, "{host}");
+    }
+    assert!(run.dialer.dialled.lock().unwrap().is_empty());
+
+    for (source, host, address) in [
+        (STEP, "example.org", PUBLIC),
+        (OTHER_STEP, "own.example.org", own),
+        (OTHER_STEP, "registry.internal", private),
+    ] {
+        let received = upstream(&run, 443, None).await;
+        let (mut client, task) = connect(&run, source, 443, Frontend::Tls);
+        client
+            .write_all(&client_hello_record(Some(host), false))
+            .await
+            .unwrap();
+        received.await.unwrap();
+        assert!(read_all(&mut client).await.starts_with(b"echo:"), "{host}");
+        drop(client);
+        task.await.unwrap();
+        assert_eq!(
+            run.dialer.dialled.lock().unwrap().last(),
+            Some(&SocketAddr::new(address, 443)),
+            "{host}"
+        );
+    }
 }
 
 #[tokio::test]

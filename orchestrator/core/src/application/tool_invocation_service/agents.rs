@@ -2204,6 +2204,9 @@ spec:
                             config.entrypoint, config.command, config.image, config.network_mode
                         ));
                     }
+                    if !config.env.is_empty() {
+                        complaints.push(format!("{name}: the check was given an environment"));
+                    }
                 }
             }
         }

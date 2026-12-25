@@ -252,6 +252,22 @@ pub fn is_aegis_tool(tool: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty())
 }
 
+/// The tools an active operator escalation adds beside an API key's profile
+/// (AEGIS ADR-140, Update of 2026-12-24): those the operator's context
+/// admits and no other context does. A closed list, so a change to a
+/// context's configuration never adds to it; every other tool stays the
+/// profile's.
+pub const ESCALATION_TOOLS: &[&str] = &[
+    "aegis.system.config",
+    "aegis.system.info",
+    "aegis.task.remove",
+];
+
+/// Whether an active operator escalation adds `tool` beside a profile.
+pub fn added_by_escalation(tool: &str) -> bool {
+    ESCALATION_TOOLS.contains(&tool)
+}
+
 /// The profile an [`AegisAccess`] names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AegisAccessProfile {
@@ -344,6 +360,32 @@ mod tests {
         assert_eq!(preset_of("aegis.host_state.apply"), Some("infrastructure"));
         assert_eq!(preset_of("aegis.secret.write"), Some("secrets"));
         assert_eq!(preset_of("aegis.secret.reveal"), None);
+    }
+
+    /// The tools an escalation adds are built-in tools no preset holds, and
+    /// every operator-only one is among them.
+    #[test]
+    fn an_escalation_adds_every_operator_only_tool_and_no_preset_member() {
+        let catalogue: Vec<String> = ToolRouter::builtin_dispatchers()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        for tool in ESCALATION_TOOLS {
+            assert!(
+                catalogue.iter().any(|name| name == tool),
+                "{tool} is not a built-in tool"
+            );
+            assert_eq!(preset_of(tool), None, "{tool} is in a preset");
+        }
+        let left_out: Vec<&String> = catalogue
+            .iter()
+            .filter(|tool| ToolRouter::builtin_is_operator_only(tool))
+            .filter(|tool| !added_by_escalation(tool))
+            .collect();
+        assert!(
+            left_out.is_empty(),
+            "operator-only tools an escalation does not add: {left_out:?}"
+        );
     }
 
     /// No preset holds a reveal, a delete or removal, the land or push

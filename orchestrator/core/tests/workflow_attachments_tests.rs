@@ -10,9 +10,12 @@
 //! | Scenario | Test |
 //! |---|---|
 //! | S3: the run's input carries them | `workflow_run_places_attachments_in_the_runs_input` |
+//! | S4a: the run's input names each apart | `workflow_run_names_two_attachments_of_one_name_apart` |
 //! | S4: the copy at each name, read-only | `a_step_naming_attachments_mounts_the_runs_files_read_only_at_their_names` |
 //! | S4: the copy's volume | `the_steps_copy_is_a_volume_owned_by_the_workflow_execution_and_read_only_on_the_mount` |
 //! | S4: another person's volume | `an_attachment_in_a_volume_not_the_runs_persons_is_refused_before_any_container` |
+//! | S4a: two files of one name | `two_attachments_of_one_name_reach_the_step_under_two_names` |
+//! | S4a: how a later file is named | `a_later_attachment_of_a_name_takes_the_next_free_number` |
 //! | S4: a run with none | `a_step_naming_attachments_in_a_run_carrying_none_is_refused_before_any_container` |
 //! | `attachments` is never a declared volume | `a_container_step_may_name_attachments_beside_declared_volumes` |
 
@@ -113,8 +116,9 @@ impl StartWorkflowExecutionUseCase for RecordingStart {
     }
 }
 
-#[tokio::test]
-async fn workflow_run_places_attachments_in_the_runs_input() {
+/// Runs a workflow by `aegis.workflow.run` with `attachments` and answers
+/// the input the run was started with.
+async fn input_started_with(attachments: Value) -> Value {
     let agent = agent();
     let agent_id = agent.id;
     let mut execution = Execution::new_with_id(
@@ -168,14 +172,6 @@ async fn workflow_run_places_attachments_in_the_runs_input() {
     )
     .with_workflow_execution(start.clone());
 
-    let volume_id = uuid::Uuid::new_v4().to_string();
-    let attachment = json!({
-        "volume_id": volume_id,
-        "path": "uploads/clip.wav",
-        "name": "recording.wav",
-        "mime_type": "audio/x-wav",
-        "size": RECORDING.len(),
-    });
     let answer = match service
         .invoke_tool_internal(
             &agent_id,
@@ -187,7 +183,7 @@ async fn workflow_run_places_attachments_in_the_runs_input() {
             json!({
                 "name": "transcribe-audio",
                 "input": { "language": "en" },
-                "attachments": [attachment.clone()],
+                "attachments": attachments,
             }),
         )
         .await
@@ -199,13 +195,52 @@ async fn workflow_run_places_attachments_in_the_runs_input() {
 
     let requests = start.requests.lock().unwrap();
     assert_eq!(requests.len(), 1, "the workflow was not started once");
+    requests[0].input.clone()
+}
+
+#[tokio::test]
+async fn workflow_run_places_attachments_in_the_runs_input() {
+    let attachment = json!({
+        "volume_id": uuid::Uuid::new_v4().to_string(),
+        "path": "uploads/clip.wav",
+        "name": "recording.wav",
+        "mime_type": "audio/x-wav",
+        "size": RECORDING.len(),
+    });
+    let input = input_started_with(json!([attachment.clone()])).await;
     assert_eq!(
-        requests[0].input["attachments"],
+        input["attachments"],
         json!([attachment]),
-        "the run's input does not carry the attachments: {}",
-        requests[0].input
+        "the run's input does not carry the attachments: {input}"
     );
-    assert_eq!(requests[0].input["language"], json!("en"));
+    assert_eq!(input["language"], json!("en"));
+}
+
+/// AEGIS ADR-143 S4a: the run's input names each file as its step finds it.
+#[tokio::test]
+async fn workflow_run_names_two_attachments_of_one_name_apart() {
+    let attached = |path: &str, name: &str| {
+        json!({
+            "volume_id": "6c1f0b52-8a3e-4d7b-9f21-0e5d4c3b2a19",
+            "path": path,
+            "name": name,
+            "mime_type": "image/png",
+            "size": 4,
+        })
+    };
+    let input = input_started_with(json!([
+        attached("a/image.png", "image.png"),
+        attached("b/image.png", "image.png"),
+    ]))
+    .await;
+    assert_eq!(
+        input["attachments"],
+        json!([
+            attached("a/image.png", "image.png"),
+            attached("b/image.png", "image (2).png"),
+        ]),
+        "the run's input does not name its two files apart: {input}"
+    );
 }
 
 // ===========================================================================
@@ -448,6 +483,17 @@ spec:
         }
     }
 
+    /// Runs one step of `run` and answers the files it was handed, by name.
+    async fn files_handed(&self, run: uuid::Uuid) -> HashMap<String, Vec<u8>> {
+        self.use_case
+            .run(self.input(run, true))
+            .await
+            .unwrap_or_else(|e| panic!("the step was not run: {e}"));
+        let mut seen = std::mem::take(&mut *self.runner.seen.lock().unwrap());
+        assert_eq!(seen.len(), 1, "the step did not run once");
+        seen.remove(0).files.remove(0)
+    }
+
     fn runs(&self) -> usize {
         self.runner.seen.lock().unwrap().len()
     }
@@ -584,6 +630,57 @@ async fn an_attachment_in_a_volume_not_the_runs_persons_is_refused_before_any_co
     assert_eq!(sentence, "this attachment is not yours");
     assert_eq!(s.runs(), 0, "a container was started");
     assert_eq!(s.copies_of(run).await, 0, "a copy was made");
+}
+
+/// AEGIS ADR-143 S4a (zaru ITEM-2046): a browser names every pasted
+/// screenshot `image.png`. A step's copy holds one file at a name, so the
+/// second copy replaced the first without a word.
+#[tokio::test]
+async fn two_attachments_of_one_name_reach_the_step_under_two_names() {
+    let s = steps().await;
+    let name = "image.png";
+    let first = s.upload(PERSON, "a/image.png", name, RECORDING).await;
+    let second = s.upload(PERSON, "b/image.png", name, NOTES).await;
+    let run = s.run(json!({ "attachments": [first, second] })).await;
+
+    assert_eq!(
+        s.files_handed(run).await,
+        HashMap::from([
+            ("image.png".to_string(), RECORDING.to_vec()),
+            ("image (2).png".to_string(), NOTES.to_vec()),
+        ]),
+        "the step was not handed both files, each with its own bytes"
+    );
+}
+
+/// AEGIS ADR-143 S4a: the number goes before the ending, and a name some
+/// attached file came with is never given to another.
+#[tokio::test]
+async fn a_later_attachment_of_a_name_takes_the_next_free_number() {
+    let s = steps().await;
+    let names = [
+        ("image.png", "image.png"),
+        ("image.png", "image (3).png"),
+        ("image (2).png", "image (2).png"),
+        ("image.png", "image (4).png"),
+        ("a.tar.gz", "a.tar.gz"),
+        ("a.tar.gz", "a.tar (2).gz"),
+        ("notes", "notes"),
+        ("notes", "notes (2)"),
+        (".env", ".env"),
+        (".env", ".env (2)"),
+    ];
+    let mut attachments = Vec::new();
+    let mut expected = HashMap::new();
+    for (at, (attached, handed)) in names.into_iter().enumerate() {
+        let data = format!("file {at}").into_bytes();
+        let path = format!("{at}.bin");
+        attachments.push(s.upload(PERSON, &path, attached, &data).await);
+        expected.insert(handed.to_string(), data);
+    }
+    let run = s.run(json!({ "attachments": attachments })).await;
+
+    assert_eq!(s.files_handed(run).await, expected);
 }
 
 #[tokio::test]

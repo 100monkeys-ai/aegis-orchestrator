@@ -1,0 +1,342 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # The room servers have for steps, in PostgreSQL (migration 128)
+//!
+//! What each node lends (`step_room_lent`) and what is taken of it
+//! (`step_room`), for AEGIS ADR-152, Update `steps-by-size-2026-12-23`. Asks
+//! are answered one at a time under one advisory lock of their transaction,
+//! so two members never give the same room away; it works through PgBouncer
+//! in transaction pooling mode. All times are the database's.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sqlx::postgres::{PgConnection, PgPool};
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::domain::cluster::NodeId;
+use crate::domain::step_room::{
+    Ahead, Choice, Found, Machine, Member, Room, Servers, StepAsk, StepRoomRepository, Waiting,
+};
+use crate::domain::tenant::TenantId;
+
+/// Held by the transaction that gives room out.
+pub const LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended('aegis.step_room', 0))";
+
+/// What a node lends, kept at its newest value.
+pub const LEND_SQL: &str = r#"
+INSERT INTO step_room_lent (node_id, cpu_millis, memory_bytes)
+VALUES ($1, $2, $3)
+ON CONFLICT (node_id) DO UPDATE SET
+    cpu_millis   = EXCLUDED.cpu_millis,
+    memory_bytes = EXCLUDED.memory_bytes,
+    lent_at      = now()
+"#;
+
+/// Every node a step could go to, with what is taken of it. With `$1` set,
+/// that node alone: a node outside a cluster has no row in `cluster_nodes`.
+/// A node whose lease ran out less than ten minutes ago still counts, as one
+/// that takes no step now. A live worker that has not said what it lends is
+/// answered with no amounts. A controller and the relay run no steps.
+pub const MEMBERS_SQL: &str = r#"
+WITH nodes AS (
+    SELECT $1::uuid AS node_id, true AS takes_steps
+    WHERE $1::uuid IS NOT NULL
+    UNION ALL
+    SELECT n.node_id,
+           n.status = 'active' AND n.lease_expires_at > now() AS takes_steps
+    FROM cluster_nodes n
+    WHERE $1::uuid IS NULL
+      AND n.lease_expires_at > now() - interval '10 minutes'
+      AND n.role IN ('worker', 'hybrid')
+), taken AS (
+    SELECT r.node_id,
+           sum(r.cpu_millis)::bigint   AS cpu_millis,
+           sum(r.memory_bytes)::bigint AS memory_bytes
+    FROM step_room r
+    JOIN workflow_executions w ON w.id = r.execution_id
+    WHERE r.node_id IS NOT NULL
+      AND w.status IN ('pending', 'running')
+    GROUP BY r.node_id
+)
+SELECT nodes.node_id, nodes.takes_steps,
+       l.cpu_millis                  AS lent_cpu_millis,
+       l.memory_bytes                AS lent_memory_bytes,
+       COALESCE(t.cpu_millis, 0)     AS taken_cpu_millis,
+       COALESCE(t.memory_bytes, 0)   AS taken_memory_bytes
+FROM nodes
+LEFT JOIN step_room_lent l ON l.node_id = nodes.node_id
+LEFT JOIN taken t ON t.node_id = nodes.node_id
+ORDER BY nodes.node_id
+"#;
+
+/// Ask, or ask again: the first ask's time is kept.
+pub const ASK_SQL: &str = r#"
+INSERT INTO step_room (
+    execution_id, state_name, tenant_id, cpu_millis, memory_bytes, only_node_id
+)
+SELECT $1::uuid, $2::text, $3::text, $4::bigint, $5::bigint, $6::uuid
+FROM workflow_executions w
+WHERE w.id = $1 AND w.tenant_id = $3
+ON CONFLICT (execution_id, state_name) DO UPDATE SET
+    cpu_millis    = EXCLUDED.cpu_millis,
+    memory_bytes  = EXCLUDED.memory_bytes,
+    only_node_id  = EXCLUDED.only_node_id,
+    last_asked_at = now()
+RETURNING node_id, EXTRACT(EPOCH FROM now() - asked_at)::float8 AS waited
+"#;
+
+/// The states of unfinished runs that wait since before this one and asked
+/// again a moment ago.
+pub const AHEAD_SQL: &str = r#"
+SELECT r.cpu_millis, r.memory_bytes, r.only_node_id
+FROM step_room r
+JOIN workflow_executions w ON w.id = r.execution_id
+JOIN step_room mine ON mine.execution_id = $1 AND mine.state_name = $2
+WHERE r.node_id IS NULL
+  AND w.status IN ('pending', 'running')
+  AND r.last_asked_at > now() - interval '2 minutes'
+  AND (r.asked_at, r.execution_id, r.state_name)
+      < (mine.asked_at, mine.execution_id, mine.state_name)
+"#;
+
+/// The state has its room on `$3`, or none.
+pub const SETTLE_SQL: &str = r#"
+UPDATE step_room SET node_id = $3
+WHERE execution_id = $1 AND state_name = $2
+"#;
+
+pub const GIVE_BACK_SQL: &str = r#"
+DELETE FROM step_room
+WHERE execution_id = $1 AND state_name = $2 AND tenant_id = $3
+"#;
+
+/// The states of a run that have no room yet.
+pub const WAITING_SQL: &str = r#"
+SELECT state_name, cpu_millis, memory_bytes, asked_at
+FROM step_room
+WHERE execution_id = $1 AND tenant_id = $2 AND node_id IS NULL
+ORDER BY asked_at, state_name
+"#;
+
+/// Every statement of this module, for the `pg_strict` regression test.
+pub const STATEMENTS: [(&str, &str); 8] = [
+    ("lock", LOCK_SQL),
+    ("lend", LEND_SQL),
+    ("members", MEMBERS_SQL),
+    ("ask", ASK_SQL),
+    ("ahead", AHEAD_SQL),
+    ("settle", SETTLE_SQL),
+    ("give_back", GIVE_BACK_SQL),
+    ("waiting", WAITING_SQL),
+];
+
+fn stored(amount: u64) -> i64 {
+    i64::try_from(amount).unwrap_or(i64::MAX)
+}
+
+fn room(cpu_millis: i64, memory_bytes: i64) -> Room {
+    Room {
+        cpu_millis: cpu_millis.max(0) as u64,
+        memory_bytes: memory_bytes.max(0) as u64,
+    }
+}
+
+pub struct PgStepRoomRepository {
+    pool: PgPool,
+    /// The one node there is, when this node is in no cluster.
+    alone: Option<NodeId>,
+}
+
+impl PgStepRoomRepository {
+    /// The room of the cluster's members, or of `alone` when the node is in
+    /// no cluster.
+    pub fn new(pool: PgPool, alone: Option<NodeId>) -> Self {
+        Self { pool, alone }
+    }
+
+    async fn read_servers(&self, connection: &mut PgConnection) -> anyhow::Result<Servers> {
+        let rows = sqlx::query(MEMBERS_SQL)
+            .bind(self.alone.map(|node| node.0))
+            .fetch_all(connection)
+            .await?;
+        let mut servers = Servers::default();
+        for row in rows {
+            let takes_steps: bool = row.try_get("takes_steps")?;
+            let lent_cpu: Option<i64> = row.try_get("lent_cpu_millis")?;
+            let lent_memory: Option<i64> = row.try_get("lent_memory_bytes")?;
+            let (Some(cpu), Some(memory)) = (lent_cpu, lent_memory) else {
+                servers.one_is_silent |= takes_steps;
+                continue;
+            };
+            servers.members.push(Member {
+                node_id: NodeId(row.try_get("node_id")?),
+                lends: room(cpu, memory),
+                taken: room(
+                    row.try_get("taken_cpu_millis")?,
+                    row.try_get("taken_memory_bytes")?,
+                ),
+                takes_steps,
+            });
+        }
+        Ok(servers)
+    }
+}
+
+#[async_trait]
+impl StepRoomRepository for PgStepRoomRepository {
+    async fn lend(&self, node: NodeId, room: Room) -> anyhow::Result<()> {
+        sqlx::query(LEND_SQL)
+            .bind(node.0)
+            .bind(stored(room.cpu_millis))
+            .bind(stored(room.memory_bytes))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn servers(&self) -> anyhow::Result<Servers> {
+        let mut connection = self.pool.acquire().await?;
+        self.read_servers(&mut connection).await
+    }
+
+    async fn take(&self, ask: &StepAsk) -> anyhow::Result<Found> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(LOCK_SQL).execute(&mut *tx).await?;
+        let mine = sqlx::query(ASK_SQL)
+            .bind(ask.run)
+            .bind(&ask.state)
+            .bind(ask.tenant_id.as_str())
+            .bind(stored(ask.room.cpu_millis))
+            .bind(stored(ask.room.memory_bytes))
+            .bind(ask.only.map(|node| node.0))
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("workflow execution {} has no record", ask.run))?;
+        let waited: f64 = mine.try_get("waited")?;
+        let waited = Duration::from_secs_f64(waited.max(0.0));
+        let has: Option<Uuid> = mine.try_get("node_id")?;
+
+        let mut servers = self.read_servers(&mut tx).await?;
+        if let Some(member) = servers
+            .members
+            .iter()
+            .find(|m| Some(m.node_id.0) == has && m.takes_steps)
+        {
+            let choice = Choice::On(member.node_id);
+            tx.commit().await?;
+            return Ok(Found { choice, waited });
+        }
+        if has.is_some() {
+            // Its server left: it asks as any other, and is not among the
+            // ones that took room.
+            sqlx::query(SETTLE_SQL)
+                .bind(ask.run)
+                .bind(&ask.state)
+                .bind(None::<Uuid>)
+                .execute(&mut *tx)
+                .await?;
+        }
+        servers.ahead = sqlx::query(AHEAD_SQL)
+            .bind(ask.run)
+            .bind(&ask.state)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let only: Option<Uuid> = row.try_get("only_node_id")?;
+                Ok(Ahead {
+                    ask: room(row.try_get("cpu_millis")?, row.try_get("memory_bytes")?),
+                    only: only.map(NodeId),
+                })
+            })
+            .collect::<Result<_, sqlx::Error>>()?;
+        let choice = servers.choose(&ask.room, ask.only);
+        if let Choice::On(node) = choice {
+            sqlx::query(SETTLE_SQL)
+                .bind(ask.run)
+                .bind(&ask.state)
+                .bind(node.0)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(Found { choice, waited })
+    }
+
+    async fn give_back(&self, tenant: &TenantId, run: Uuid, state: &str) -> anyhow::Result<()> {
+        sqlx::query(GIVE_BACK_SQL)
+            .bind(run)
+            .bind(state)
+            .bind(tenant.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn waiting(&self, tenant: &TenantId, run: Uuid) -> anyhow::Result<Vec<Waiting>> {
+        let rows = sqlx::query(WAITING_SQL)
+            .bind(run)
+            .bind(tenant.as_str())
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(Waiting {
+                    state: row.try_get("state_name")?,
+                    room: room(row.try_get("cpu_millis")?, row.try_get("memory_bytes")?),
+                    since: row.try_get("asked_at")?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// What this machine has: its CPUs and memory as its container engine reports
+/// them, and what its kernel says is available now. `None` when either does
+/// not say.
+pub async fn read_machine(docker: &bollard::Docker) -> Option<Machine> {
+    let info = match docker.info().await {
+        Ok(info) => info,
+        Err(e) => {
+            tracing::error!(error = %e, "The container engine does not say what this machine has");
+            return None;
+        }
+    };
+    // A container reads its host's figures here.
+    let available = tokio::fs::read_to_string("/proc/meminfo")
+        .await
+        .ok()
+        .as_deref()
+        .and_then(available_memory);
+    let positive = |figure: Option<i64>| figure.and_then(|n| u64::try_from(n).ok());
+    Some(Machine {
+        total: Room {
+            cpu_millis: positive(info.ncpu)?.saturating_mul(1_000),
+            memory_bytes: positive(info.mem_total)?,
+        },
+        available_memory_bytes: available?,
+    })
+}
+
+/// `MemAvailable` of `/proc/meminfo`, in bytes.
+fn available_memory(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    kib.checked_mul(1_024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::available_memory;
+
+    #[test]
+    fn the_memory_the_kernel_calls_available_is_read_in_bytes() {
+        let text = "MemTotal:        7930000 kB\nMemFree:          300000 kB\nMemAvailable:    2097152 kB\n";
+        assert_eq!(available_memory(text), Some(2 * 1_073_741_824));
+        assert_eq!(available_memory("MemTotal: 7930000 kB\n"), None);
+    }
+}

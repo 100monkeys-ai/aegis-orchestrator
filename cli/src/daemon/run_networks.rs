@@ -42,7 +42,7 @@ use aegis_orchestrator_core::infrastructure::network_layer::{
 use anyhow::{anyhow, Context, Result};
 use bollard::Docker;
 use sqlx::{PgPool, Row};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// The image a sidecar runs when the node names none: the orchestrator's
 /// own published image at this build's version.
@@ -210,7 +210,8 @@ pub async fn run_network_layer(
         attachment,
         pool,
         Arc::new(SystemResolver),
-        InternalHosts::new(&config.internal_hosts),
+        InternalHosts::new(&config.internal_hosts)
+            .with_own_addresses(config.own_addresses.iter().copied()),
         Arc::new(LoggedNetworkEvents),
     )))
 }
@@ -263,6 +264,21 @@ pub async fn wire(
     let presets = PresetCatalog::with_operator(&config.presets)
         .map_err(|e| anyhow!("spec.network_layer.presets: {e}"))?;
     let ceilings = ceilings_of(contexts);
+    if config.own_addresses.is_empty() {
+        let mut open: Vec<&str> = ceilings
+            .iter()
+            .filter(|(_, ceiling)| ceiling.allow_any_public_host)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        open.sort_unstable();
+        if !open.is_empty() {
+            error!(
+                contexts = ?open,
+                "allow_any_public_host is not in force: spec.network_layer.own_addresses names \
+                 no address, so every step open to any public host is refused"
+            );
+        }
+    }
     if let Some(pool) = db {
         report_unknown_grant_contexts(pool, &ceilings).await?;
     }

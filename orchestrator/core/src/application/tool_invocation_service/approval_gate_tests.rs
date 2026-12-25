@@ -35,6 +35,10 @@ use std::sync::Mutex as StdMutex;
 
 const GATED_TOOL: &str = "aegis.task.execute";
 pub(super) const USER: &str = "user-1";
+/// An execution whose record cannot be read: every read of it fails, as a
+/// store that errs does (aegis-architecture ITEM-316).
+pub(super) const UNREADABLE_EXECUTION: ExecutionId =
+    ExecutionId(uuid::Uuid::from_u128(0x0316_0000_dead));
 /// The profile `Harness::profiled_execution`'s record carries.
 pub(super) const RUN_PROFILE: &str = "0b5e1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e";
 /// The profile bounding `RUN_PROFILE` on `Harness::chained_execution`'s
@@ -122,10 +126,20 @@ impl ExecutionService for RecordingExecutionService {
     }
 
     async fn get_execution_unscoped(&self, id: ExecutionId) -> Result<Execution> {
+        if id == UNREADABLE_EXECUTION {
+            anyhow::bail!("the execution store is unavailable");
+        }
         self.executions
             .get(&id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("execution not found"))
+    }
+
+    async fn find_execution_unscoped(&self, id: ExecutionId) -> Result<Option<Execution>> {
+        if id == UNREADABLE_EXECUTION {
+            anyhow::bail!("the execution store is unavailable");
+        }
+        Ok(self.executions.get(&id).cloned())
     }
 
     async fn get_iterations_for_tenant(

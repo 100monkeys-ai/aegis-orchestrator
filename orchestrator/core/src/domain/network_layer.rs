@@ -7,10 +7,12 @@
 //! interface, and every connection out goes through it, under the policy
 //! the manifest declares, deny by default, and is recorded as an event.
 //!
-//! Each run has two such networks (ADR-169, Update of 2026-12-19, item 1):
-//! the step network, for its agent, step and git containers, and the
-//! service network, for its services. A step shares no network with a
-//! service, so its only way to a peer is the network layer's peer rule.
+//! Each run has two kinds of such networks (ADR-169, Update of 2026-12-19,
+//! item 1): the step network, for its agent, step and git containers, and
+//! its service networks, one for each service running at once (Update of
+//! 2026-12-23, services separated). A step shares no network with a service,
+//! nor a service with another, so the only way to a peer is the network
+//! layer's peer rule.
 //!
 //! This module holds the run networks a container runtime creates for a
 //! run, the subnets they are made in, and the runtime's port to them.
@@ -20,20 +22,23 @@ use std::net::Ipv4Addr;
 
 use parking_lot::Mutex;
 
-/// Which of a run's two networks.
+/// Which of a run's networks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RunNetworkKind {
     /// The run's agent, step and git containers, and the network layer.
     Steps,
-    /// The run's services, and the network layer.
+    /// The run's first service, and the network layer.
     Services,
+    /// The run's `n`th service network, from 2 on: one service, and the
+    /// network layer.
+    FurtherServices(u32),
 }
 
 impl RunNetworkKind {
     fn prefix(self) -> &'static str {
         match self {
             RunNetworkKind::Steps => "aegis-run",
-            RunNetworkKind::Services => "aegis-svc",
+            RunNetworkKind::Services | RunNetworkKind::FurtherServices(_) => "aegis-svc",
         }
     }
 }
@@ -41,8 +46,9 @@ impl RunNetworkKind {
 /// One network of one run: internal, with no route off the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunNetwork {
-    /// The network's name on the container runtime: `aegis-run-<execution>`
-    /// or `aegis-svc-<execution>`.
+    /// The network's name on the container runtime: `aegis-run-<execution>`,
+    /// `aegis-svc-<execution>`, or `aegis-svc-<execution>-<n>` for a further
+    /// service network.
     pub name: String,
     /// The execution the network belongs to.
     pub execution_id: uuid::Uuid,
@@ -60,7 +66,11 @@ impl RunNetwork {
 
     /// The runtime name of `kind`'s network of `execution_id`.
     pub fn name_of(kind: RunNetworkKind, execution_id: uuid::Uuid) -> String {
-        format!("{}-{}", kind.prefix(), execution_id.simple())
+        let name = format!("{}-{}", kind.prefix(), execution_id.simple());
+        match kind {
+            RunNetworkKind::FurtherServices(n) => format!("{name}-{n}"),
+            RunNetworkKind::Steps | RunNetworkKind::Services => name,
+        }
     }
 }
 
@@ -163,6 +173,11 @@ impl SubnetPool {
             block_prefix: RUN_SUBNET_PREFIX,
             in_use: Mutex::new(BTreeSet::new()),
         })
+    }
+
+    /// The addresses the node's run networks are made in.
+    pub fn range(&self) -> Subnet {
+        self.pool
     }
 
     fn blocks(&self) -> u32 {

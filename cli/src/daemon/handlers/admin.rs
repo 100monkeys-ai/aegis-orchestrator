@@ -243,6 +243,56 @@ pub(crate) async fn list_rate_limit_overrides_handler(
     }
 }
 
+/// Why core could not apply this override, naming what it takes; `None` when
+/// it can. The table holds any text, and a resource or window no limiter asks
+/// for limits nothing. A tool call is limited under the tool's own name, so a
+/// pattern is no resource either. A negative limit would be read as a number
+/// too large to reach.
+fn override_refusal(req: &CreateOverrideRequest) -> Option<String> {
+    let resources = [
+        RateLimitResourceType::AgentExecution,
+        RateLimitResourceType::WorkflowExecution,
+        RateLimitResourceType::LlmCall,
+        RateLimitResourceType::LlmToken,
+    ]
+    .map(|resource| resource_type_to_db_str(&resource));
+    let names_a_tool = req
+        .resource_type
+        .strip_prefix("seal_tool:")
+        .is_some_and(|tool| {
+            !tool.is_empty() && !tool.contains(|c: char| c == '*' || c.is_whitespace())
+        });
+    if !names_a_tool && !resources.contains(&req.resource_type) {
+        return Some(format!(
+            "Unknown resource_type `{}`. Use one of {}, or seal_tool: followed by one tool's full name, for example seal_tool:web.search.",
+            req.resource_type,
+            resources.join(", ")
+        ));
+    }
+
+    let windows: Vec<String> = std::iter::once(&RateLimitBucket::PerMinute)
+        .chain(&STORED_BUCKETS)
+        .map(bucket_to_str)
+        .collect();
+    if !windows.contains(&req.bucket) {
+        return Some(format!(
+            "Unknown bucket `{}`. Use one of {}.",
+            req.bucket,
+            windows.join(", ")
+        ));
+    }
+
+    if req.limit_value < 0 {
+        return Some(format!(
+            "limit_value is {}; it must be 0 or more.",
+            req.limit_value
+        ));
+    }
+    req.burst_value
+        .filter(|burst| *burst < 0)
+        .map(|burst| format!("burst_value is {burst}; it must be 0 or more."))
+}
+
 pub(crate) async fn upsert_rate_limit_override_handler(
     State(state): State<AdminRateLimitState>,
     identity: Option<Extension<UserIdentity>>,
@@ -269,6 +319,14 @@ pub(crate) async fn upsert_rate_limit_override_handler(
             Json(
                 serde_json::json!({"error": "Exactly one of tenant_id or user_id must be provided"}),
             ),
+        )
+            .into_response();
+    }
+
+    if let Some(reason) = override_refusal(&payload) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": reason })),
         )
             .into_response();
     }
@@ -920,6 +978,55 @@ mod tests {
             "an unauthenticated request reached rate-limit administration:\n{}",
             failures.join("\n")
         );
+    }
+
+    /// An override core could not apply is refused before the store, in a
+    /// sentence that names what core takes (aegis-architecture ITEM-321).
+    #[tokio::test]
+    async fn an_override_core_cannot_apply_is_refused_and_the_valid_ones_are_named() {
+        const RESOURCES: &str = "agent_execution, workflow_execution, llm_call, llm_token";
+        const WINDOWS: &str = "per_minute, hourly, daily, weekly, monthly";
+        let callers = [("admin-token", operator(AegisRole::Admin))];
+        let cases = [
+            ("api_requests", "daily", 5, None, 400, RESOURCES),
+            ("seal_tool:", "daily", 5, None, 400, RESOURCES),
+            ("seal_tool:fs_*", "per_minute", 5, None, 400, "full name"),
+            ("agent_execution", "60s", 5, None, 400, WINDOWS),
+            ("agent_execution", "daily", -1, None, 400, "0 or more"),
+            (
+                "agent_execution",
+                "per_minute",
+                5,
+                Some(-1),
+                400,
+                "0 or more",
+            ),
+            ("agent_execution", "daily", 0, None, 200, ""),
+            ("seal_tool:web.search", "hourly", 5, None, 200, ""),
+        ];
+        for (resource, bucket, limit, burst, want, named) in cases {
+            let store = Arc::new(RecordingStore::default());
+            let base = serve(store.clone(), Some(provider(&callers))).await;
+            let body = Some(serde_json::json!({
+                "tenant_id": "acme",
+                "resource_type": resource,
+                "bucket": bucket,
+                "limit_value": limit,
+                "burst_value": burst,
+            }));
+            let (status, answer) = send(
+                &base,
+                &reqwest::Method::POST,
+                "/v1/admin/rate-limits/overrides",
+                &body,
+                Some("admin-token"),
+            )
+            .await;
+            let case = format!("{resource} {bucket} {limit} {burst:?}");
+            assert_eq!(status, want, "{case}");
+            assert_eq!(store.calls(), usize::from(want == 200), "{case}");
+            assert!(format!("{answer:?}").contains(named), "{case}: {answer:?}");
+        }
     }
 
     #[tokio::test]

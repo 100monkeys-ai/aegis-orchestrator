@@ -197,6 +197,17 @@ pub trait ExecutionService: Send + Sync {
     /// [`ExecutionService::get_execution_for_tenant`] instead.
     async fn get_execution_unscoped(&self, id: ExecutionId) -> Result<Execution>;
 
+    /// [`Self::get_execution_unscoped`], telling a run with no record
+    /// (`Ok(None)`) from a read that failed (`Err`), so a caller that gates
+    /// on the record refuses on a failed read instead of reading it as "no
+    /// run" (aegis-architecture ITEM-316). The same trust rules apply. The
+    /// default cannot tell the two apart and answers `Ok(None)` for any
+    /// failure, as callers read it before; a service that can tell them
+    /// apart overrides it.
+    async fn find_execution_unscoped(&self, id: ExecutionId) -> Result<Option<Execution>> {
+        Ok(self.get_execution_unscoped(id).await.ok())
+    }
+
     /// Return all [`Iteration`]s for a given tenant + execution in order.
     ///
     /// # Errors
@@ -11965,6 +11976,10 @@ impl ExecutionService for StandardExecutionService {
             .find_by_id_unscoped(id)
             .await?
             .ok_or_else(|| anyhow!("Execution not found"))
+    }
+
+    async fn find_execution_unscoped(&self, id: ExecutionId) -> Result<Option<Execution>> {
+        Ok(self.repository.find_by_id_unscoped(id).await?)
     }
 
     async fn get_iterations_for_tenant(

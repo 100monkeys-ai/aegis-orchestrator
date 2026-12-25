@@ -2997,7 +2997,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         HarnessService::new(HarnessServiceDeps {
             harnesses: harness_repo.clone(),
             roots: Arc::new(RecordedHarnessRoots {
-                harnesses: harness_repo,
+                harnesses: harness_repo.clone(),
                 executions: execution_repo.clone(),
                 workflow_executions: workflow_execution_repo.clone(),
                 tenant_contexts: db_pool.as_ref().map(daemon_tenant_run_contexts),
@@ -3245,6 +3245,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_agent_repository(agent_repo.clone())
         .with_global_scope_audit(global_scope_audit.clone())
         .with_workflow_execution_repo(workflow_execution_repo.clone())
+        .with_harness_children(harness_repo.clone())
         .with_workflow_execution(start_workflow_execution_use_case.clone())
         .with_generated_manifests_root(generated_artifacts_root.clone())
         .with_node_config_path(config_path.clone())
@@ -3601,6 +3602,50 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     run_container_step_use_case.set_state_environments(environment_gate.clone());
     tool_invocation_service_builder =
         tool_invocation_service_builder.with_environment_gate(environment_gate);
+    // AEGIS ADR-152, Update `steps-by-size-2026-12-23`: this node says what
+    // it lends to steps, and a state runs on a server that has the room. A
+    // node with no database places nothing.
+    if let Some(pool) = db_pool.as_ref() {
+        use aegis_orchestrator_core::application::step_room::{RecordedStates, StepRooms};
+        use aegis_orchestrator_core::domain::cluster::NodeId;
+        use aegis_orchestrator_core::domain::step_room::Room;
+        use aegis_orchestrator_core::infrastructure::cluster::step_room_repo;
+
+        let member = joined_cluster
+            .as_ref()
+            .map(|joined| joined.membership.process().node_id);
+        let node = member.unwrap_or_else(|| {
+            NodeId(uuid::Uuid::parse_str(&config.spec.node.id).unwrap_or_default())
+        });
+        let step_rooms = Arc::new(StepRooms::new(
+            Arc::new(step_room_repo::PgStepRoomRepository::new(
+                pool.clone(),
+                member.is_none().then_some(node),
+            )),
+            Arc::new(RecordedStates {
+                executions: workflow_execution_repo.clone(),
+                workflows: workflow_repo.clone(),
+            }),
+            member.is_none(),
+        ));
+        let named = config.spec.node.resources.as_ref().map(|r| Room {
+            cpu_millis: u64::from(r.cpu_cores) * 1_000,
+            memory_bytes: u64::from(r.memory_gb) * 1_073_741_824,
+        });
+        let machine = step_room_repo::read_machine(
+            &connect_container_runtime(config.spec.runtime.container_socket_path.as_deref())
+                .context("Failed to connect container runtime to read what this node has")?,
+        )
+        .await;
+        step_rooms
+            .lend(node, named, machine)
+            .await
+            .context("Failed to record what this node lends to steps")?;
+        start_workflow_execution_use_case.set_step_rooms(step_rooms.clone());
+        state_services.set_service_resources(step_rooms.clone());
+        tool_invocation_service_builder =
+            tool_invocation_service_builder.with_step_rooms(step_rooms);
+    }
     {
         let sweeper = tool_approval_service.clone();
         duty_runner.register(
@@ -4587,6 +4632,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ),
         };
 
+    // Who had each edge enrollment token issued, in admin_audit_log.
+    let enrollment_issues = db_pool.as_ref().map(|pool| {
+        Arc::new(
+            aegis_orchestrator_core::infrastructure::edge::PgEnrollmentIssueLog::new(pool.clone()),
+        ) as Arc<dyn aegis_orchestrator_core::domain::edge_enrollment::EnrollmentIssueLog>
+    });
+
     // ADR-117 §F: assemble the `/v1/edge/*` REST surface from the edge
     // components built above (one EdgeConnectionRegistry per process). Its
     // action routes run through the tool-invocation service's SEAL
@@ -4605,6 +4657,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     host_states: host_state_service.clone(),
                     provider_states: provider_state_service.clone(),
                     sealed: Some(tool_invocation_service.clone()),
+                    enrollment_issues: enrollment_issues.clone(),
                     // aegis-architecture ITEM-183: a team's host state
                     // secret is written by its owner or an admin, audited.
                     vault_audit: vault_audit.clone(),
@@ -4653,6 +4706,36 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         db_pool.clone(),
         crate::daemon::handlers::health::DATABASE_PROBE_TTL,
     ));
+    let run_host = {
+        use aegis_orchestrator_core::infrastructure::aegis_runtime_proto::FuseHealthRequest;
+        use aegis_orchestrator_core::presentation::grpc::health::readiness_check;
+
+        let docker =
+            connect_container_runtime(config.spec.runtime.container_socket_path.as_deref())
+                .context("Failed to connect container runtime for the host's check")?;
+        let podman = readiness_check(move || {
+            let docker = docker.clone();
+            async move { docker.ping().await.is_ok() }
+        });
+        // A daemon with a degraded mount says so, and no agent starts on it.
+        // One too old for the question is asked nothing more before a mount.
+        let fuse = fuse_mount_client.clone().map(|client| {
+            readiness_check(move || {
+                let mut client = client.clone();
+                async move {
+                    match client.health(FuseHealthRequest {}).await {
+                        Ok(answer) => answer.into_inner().healthy,
+                        Err(status) => matches!(
+                            status.code(),
+                            tonic::Code::Unimplemented | tonic::Code::NotFound
+                        ),
+                    }
+                }
+            })
+        });
+        Arc::new(crate::daemon::run_host::RunHost::new(podman, fuse))
+    };
+    run_host.clone().spawn();
     let app_state = AppState {
         step_files: Some(step_files.clone()),
         db_pool: db_pool.clone(),
@@ -4683,7 +4766,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         event_bus: event_bus.clone(),
         inner_loop_service: inner_loop_service.clone(),
         llm_registry,
-        temporal_event_listener,
         register_workflow_use_case: register_workflow_use_case.clone(),
         start_workflow_execution_use_case,
         workflow_repo: workflow_repo.clone(),
@@ -4782,7 +4864,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         person_tiers: person_tiers.clone(),
         config: config.clone(),
         start_time: std::time::Instant::now(),
-        database_readiness,
+        database_readiness: database_readiness.clone(),
         daemon_release: Arc::new(
             crate::daemon::handlers::daemon_release::SelfRelease::running(),
         ),
@@ -5332,7 +5414,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         _ => auth,
                     }
                 });
-                handler = handler.with_issue_enrollment_token(local_signer, cluster_grpc_auth);
+                handler = handler.with_issue_enrollment_token(
+                    local_signer,
+                    cluster_grpc_auth,
+                    enrollment_issues.clone(),
+                );
             }
 
             // ADR-117 §B/§C: wire ConnectEdge / RotateEdgeKey into the cluster
@@ -5679,6 +5765,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     ),
                 );
                 prober.clone().spawn();
+                // ADR-152 D9.2: /health/ready fails for this node's own fault.
+                database_readiness.compare_with(prober.clone());
+                database_readiness.runs_on(run_host.clone());
 
                 // ADR-152 D3: this process's relayed-category events carry
                 // its origin, and every live peer's are republished here.

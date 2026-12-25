@@ -212,9 +212,47 @@ fn instructions(text: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// Every `FROM` of the build file `path`, whose text is `text`, names an
-/// image by digest, a stage built earlier in the same file, or `scratch`
-/// (D4): `Ok`, or the sentence the state is refused with, naming the line.
+/// The images `instruction` reads files from beside its stage's own: the
+/// `--from` of a `COPY`, and the `from` of each `--mount` of a `RUN`. The
+/// engine fetches one it does not have, as it does a `FROM`'s.
+fn images_read(instruction: &str) -> Vec<String> {
+    let mut words = instruction.split_whitespace().peekable();
+    words.next_if(|word| word.eq_ignore_ascii_case("ONBUILD"));
+    let keyword = words.next().unwrap_or_default().to_ascii_uppercase();
+    let flags = words.take_while(|word| word.starts_with("--"));
+    // The engine reads a flag's variables, quotes and escapes first.
+    let flags = flags.map(|flag| flag.replace(['"', '\'', '\\'], ""));
+    match keyword.as_str() {
+        "COPY" => flags
+            .filter_map(|flag| match flag.split_once('=') {
+                Some(("--from", image)) => Some(image.to_string()),
+                Some((name, _)) if !name.contains('$') => None,
+                _ => flag.contains('$').then_some(flag),
+            })
+            .collect(),
+        "RUN" => flags
+            .filter_map(|flag| flag.strip_prefix("--mount=").map(str::to_string))
+            .flat_map(|mount| {
+                // Any of its options may come from a variable.
+                if mount.contains('$') {
+                    return vec![mount];
+                }
+                mount
+                    .split(',')
+                    .filter_map(|option| option.strip_prefix("from=").map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Every image the build file `path`, whose text is `text`, fetches is
+/// pinned (D4): `Ok`, or the sentence the state is refused with, naming the
+/// line. A `FROM` names an image by digest, a stage built earlier in the
+/// same file, or `scratch`; a `COPY --from` or a `RUN --mount` with `from`
+/// names an image by digest or an earlier stage, by name or number, and
+/// never through a variable; a mount names no variable at all.
 ///
 /// An `ARG` in a `FROM` is read with the value the build uses: the state's
 /// `build_args`, else the `ARG`'s default. One with neither is unknown, and
@@ -226,6 +264,9 @@ pub fn check_pinned_from(
 ) -> Result<(), String> {
     let mut args: HashMap<String, Option<String>> = HashMap::new();
     let mut stages: HashSet<String> = HashSet::new();
+    // The stage being read, by name once it has one, and those begun so far.
+    let mut current: Option<String> = None;
+    let mut begun = 0usize;
     for (line, instruction) in instructions(text) {
         let mut words = instruction.split_whitespace();
         let Some(keyword) = words.next() else {
@@ -243,8 +284,21 @@ pub fn check_pinned_from(
             continue;
         }
         if !keyword.eq_ignore_ascii_case("FROM") {
+            for image in images_read(&instruction) {
+                let earlier = match image.parse::<usize>() {
+                    Ok(number) => number + 1 < begun,
+                    Err(_) => stages.contains(&image.to_ascii_lowercase()),
+                };
+                if !earlier && !is_digest_reference(&image) {
+                    return Err(format!(
+                        "{path}, line {line}: {instruction} reads files from {image}, which is neither an image by digest nor a stage built earlier in the file, so the build would fetch a moving reference."
+                    ));
+                }
+            }
             continue;
         }
+        stages.extend(current.take());
+        begun += 1;
         let refused = || {
             format!(
                 "{path}, line {line}: {instruction} names neither an image by digest, a stage built earlier in the file nor scratch, so the build would fetch a moving reference."
@@ -261,7 +315,7 @@ pub fn check_pinned_from(
         }
         if let [_, keyword, name] = operands.as_slice() {
             if keyword.eq_ignore_ascii_case("AS") {
-                stages.insert(name.to_ascii_lowercase());
+                current = Some(name.to_ascii_lowercase());
             }
         }
     }
@@ -317,6 +371,54 @@ pub fn check_run_networks(path: &str, text: &str) -> Result<(), String> {
                     "{path}, line {line}: {flag} is not a network an image.build state's RUN may name: it has the network its state declares, or --network=none."
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// What the source of an `ADD` that the engine fetches begins with.
+const REMOTE_SOURCES: [&str; 5] = ["http://", "https://", "git://", "git@", "ssh://"];
+
+/// Whether `source`, a source of an `ADD`, is one the engine fetches, or may
+/// be once its variables are read: `$URL` names anything, `dist/$NAME` only
+/// a file of the context.
+fn may_be_remote(source: &str) -> bool {
+    let source: String = source
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '\\'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let known = source.split('$').next().unwrap_or_default();
+    REMOTE_SOURCES.iter().any(|remote| {
+        source.starts_with(remote) || (known.len() < source.len() && remote.starts_with(known))
+    })
+}
+
+/// No `ADD` of the build file `path`, whose text is `text`, names a source
+/// the engine fetches (AEGIS ADR-174 D5, Update of 2026-12-23): `Ok`, or the
+/// sentence the state is refused with, naming the line.
+///
+/// A remote file is fetched in a `RUN`, under the `network` the state
+/// declares.
+pub fn check_remote_add(path: &str, text: &str) -> Result<(), String> {
+    for (line, instruction) in instructions(text) {
+        let mut words = instruction.split_whitespace().peekable();
+        words.next_if(|word| word.eq_ignore_ascii_case("ONBUILD"));
+        if !words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("ADD"))
+        {
+            continue;
+        }
+        let operands: Vec<&str> = words.skip_while(|word| word.starts_with("--")).collect();
+        let mut operands = serde_json::from_str::<Vec<String>>(&operands.join(" "))
+            .unwrap_or_else(|_| operands.iter().map(|word| word.to_string()).collect());
+        // The last operand is where the sources are put.
+        operands.pop();
+        if let Some(source) = operands.iter().find(|source| may_be_remote(source)) {
+            return Err(format!(
+                "{path}, line {line}: ADD {source} names a remote source; fetch it in a RUN and check its sha256 there, or COPY it from the build context."
+            ));
         }
     }
     Ok(())
@@ -464,6 +566,57 @@ mod tests {
     }
 
     #[test]
+    fn an_image_a_copy_or_a_mount_names_by_tag_is_refused_with_its_line() {
+        for instruction in [
+            "COPY --from=registry.example/uv:latest /uv /bin/uv",
+            "copy --chown=1:1 --from=registry.example/uv:latest /uv /bin/uv",
+            "COPY --from=registry.example/uv@sha256:abc /uv /bin/uv",
+            "COPY \\\n  --from=uv:latest /uv /bin/uv",
+            "ONBUILD COPY --from=uv:latest /uv /bin/uv",
+            "RUN --mount=type=bind,from=uv:latest,target=/uv /uv/uv --version",
+            "RUN --mount=target=/c,type=cache,from=uv --network=none true",
+            "RUN --mount=type=tmpfs,target=/t --mount=type=bind,from=uv,target=/u true",
+            // Neither a later stage, this one, nor one there is not.
+            "COPY --from=later /x /x",
+            "COPY --from=app /x /x",
+            "COPY --from=1 /x /x",
+            // A variable may be set where this check does not read it.
+            "COPY --from=$UV /uv /bin/uv",
+            "COPY --fr${X}=uv:latest /uv /bin/uv",
+            "RUN --mount=type=bind,from=${UV},target=/uv true",
+            "RUN --mount=${UV} true",
+            "RUN --mount=type=bind,\"from=uv:latest\",target=/uv true",
+        ] {
+            let file = format!(
+                "FROM scratch AS base\nFROM scratch AS app\n{instruction}\nFROM scratch AS later\n"
+            );
+            let refusal = check_pinned_from("deploy/Dockerfile", &file, &no_args())
+                .expect_err("the build would fetch a moving reference");
+            assert!(
+                refusal.contains("deploy/Dockerfile, line 3"),
+                "{instruction}: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_or_a_mount_from_a_digest_or_an_earlier_stage_is_admitted() {
+        let file = format!(
+            "FROM scratch AS Base\n\
+             FROM scratch\n\
+             FROM scratch AS app\n\
+             COPY --from=base /x /x\n\
+             COPY --chown=1:1 --from=1 /x /x\n\
+             COPY --from=registry.example/uv@sha256:{DIGEST} /uv /bin/uv\n\
+             COPY from=x.txt /x\n\
+             RUN --mount=type=bind,from=base,target=/b true\n\
+             RUN --mount=type=bind,from=registry.example/uv@sha256:{DIGEST},target=/uv true\n\
+             RUN --mount=type=cache,target=/c echo --mount=from=uv:latest\n"
+        );
+        assert_eq!(check_pinned_from("Dockerfile", &file, &no_args()), Ok(()));
+    }
+
+    #[test]
     fn a_from_naming_a_stage_not_yet_built_is_refused() {
         let file = format!("FROM later\nFROM registry.example/x@sha256:{DIGEST} AS later\n");
         let refusal = check_pinned_from("Dockerfile", &file, &no_args())
@@ -491,6 +644,65 @@ mod tests {
         let refusal = check_pinned_from("Dockerfile", "ARG BASE\nFROM ${BASE}\n", &no_args())
             .expect_err("an unknown image is not pinned");
         assert!(refusal.contains("line 2"), "{refusal}");
+    }
+
+    #[test]
+    fn an_add_the_engine_would_fetch_is_refused_with_its_line() {
+        for add in [
+            "ADD https://example.org/tool.tar.gz /tmp/",
+            "add http://example.org/tool.tar.gz /tmp/",
+            "ADD --checksum=sha256:abc --chown=1:1 https://example.org/x /tmp/x",
+            "ADD https://github.com/acme/tool.git#v1 /src",
+            "ADD git@github.com:acme/tool.git /src",
+            "ADD local.txt https://example.org/x /tmp/",
+            "ADD [\"https://example.org/a b\", \"/tmp/x\"]",
+            "ADD \"https://example.org/x\" /tmp/x",
+            "ADD \\\n  https://example.org/x /tmp/x",
+            "ONBUILD ADD https://example.org/x /tmp/x",
+            // A variable the engine reads may name any of these.
+            "ADD ${MODEL_URL} /tmp/model.bin",
+            "ADD http${S}://example.org/x /tmp/x",
+        ] {
+            let file = format!("FROM scratch\n{add}\n");
+            let refusal = check_remote_add("deploy/Dockerfile", &file)
+                .expect_err("a remote source is refused");
+            assert!(
+                refusal.contains("deploy/Dockerfile, line 2"),
+                "{add}: {refusal}"
+            );
+            assert!(refusal.contains("RUN"), "{add}: {refusal}");
+        }
+    }
+
+    #[test]
+    fn an_add_from_the_build_context_is_admitted() {
+        let file = "FROM scratch\n\
+                    ADD app.tar.gz /app\n\
+                    ADD --chown=1:1 dist/${VERSION}.tar app-$VERSION.tar /app/\n\
+                    ADD app.txt $HOME\n\
+                    ADD [\"a b.txt\", \"/app/\"]\n\
+                    COPY app.txt /app/\n\
+                    RUN curl -fsSLo /tmp/x https://example.org/x\n";
+        assert_eq!(check_remote_add("Dockerfile", file), Ok(()));
+    }
+
+    /// The images this repository publishes are built as `image.build` states
+    /// too, so each fetches inside a `RUN`, checked by its sha256.
+    #[test]
+    fn the_repositorys_own_images_fetch_nothing_through_an_add() {
+        for (path, text) in [
+            (
+                "docker/Dockerfile.document-renderer",
+                include_str!("../../../../docker/Dockerfile.document-renderer"),
+            ),
+            (
+                "docker/Dockerfile.model-whisper",
+                include_str!("../../../../docker/Dockerfile.model-whisper"),
+            ),
+        ] {
+            assert_eq!(check_remote_add(path, text), Ok(()));
+            assert_eq!(text.matches("| sha256sum -c -").count(), 2, "{path}");
+        }
     }
 
     #[test]

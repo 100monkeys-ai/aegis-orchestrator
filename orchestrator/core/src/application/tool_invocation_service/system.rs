@@ -17,6 +17,31 @@ impl ToolInvocationService {
         })))
     }
 
+    /// `aegis.tools.list` and `aegis.tools.search`: the tools a call of this
+    /// dispatch is admitted to. Under an operator escalation those are the
+    /// operator context's with the person's plan context's (Zaru ADR-0069
+    /// D7), the plan being the one an escalated session, which records no
+    /// tier, is evaluated against.
+    pub(super) async fn invoke_aegis_tools_discovery(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        security_context: &crate::domain::security_context::SecurityContext,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let mut admitting = security_context.clone();
+        if scope.is_escalated() {
+            if let Some(plan) = self.escalated_plan(None).await? {
+                admitting.capabilities.extend(plan.capabilities);
+            }
+        }
+        if tool_name == "aegis.tools.list" {
+            self.invoke_aegis_tools_list(args, &admitting).await
+        } else {
+            self.invoke_aegis_tools_search(args, &admitting).await
+        }
+    }
+
     pub(super) async fn invoke_aegis_tools_list(
         &self,
         args: &Value,

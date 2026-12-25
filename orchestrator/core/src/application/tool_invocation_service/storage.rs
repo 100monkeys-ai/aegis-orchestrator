@@ -62,6 +62,10 @@ fn commit_author(identity: Option<&UserIdentity>) -> (String, String) {
 
 type ToolResult = Result<ToolInvocationResult, SealSessionError>;
 
+/// The refusal of a run whose record could not be read (aegis-architecture
+/// ITEM-316): never read as "no run".
+const RUN_RECORD_UNREADABLE: &str = "the run's record could not be read";
+
 /// A git call made inside a run (AEGIS ADR-136 G7a).
 struct RunGitCall {
     run: uuid::Uuid,
@@ -637,7 +641,7 @@ impl ToolInvocationService {
         };
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
         let owner = user_sub(caller);
-        if let Some(run) = self.run_of_git_call(execution_id).await {
+        if let Some(run) = self.run_of_git_call(execution_id).await? {
             let (label, bid, branch) = self.run_repository(&run, args, &tenant_id, &owner).await?;
             let tree = svc
                 .status_for_run(run.run, &bid, &tenant_id, &owner)
@@ -718,7 +722,7 @@ impl ToolInvocationService {
         };
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
         let owner = user_sub(caller);
-        if let Some(run) = self.run_of_git_call(execution_id).await {
+        if let Some(run) = self.run_of_git_call(execution_id).await? {
             let (label, bid, branch) = self.run_repository(&run, args, &tenant_id, &owner).await?;
             let message = require_str(args, "message")?;
             // The run's person, as stored in its entry when its repositories
@@ -791,7 +795,7 @@ impl ToolInvocationService {
         };
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
         let owner = user_sub(caller);
-        if let Some(run) = self.run_of_git_call(execution_id).await {
+        if let Some(run) = self.run_of_git_call(execution_id).await? {
             // Only the work branch goes, to origin: no ref or remote is read
             // (AEGIS ADR-136 G8, G7a).
             let (label, bid, branch) = self.run_repository(&run, args, &tenant_id, &owner).await?;
@@ -845,7 +849,7 @@ impl ToolInvocationService {
             .get("staged")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if let Some(run) = self.run_of_git_call(execution_id).await {
+        if let Some(run) = self.run_of_git_call(execution_id).await? {
             let (_, bid, _) = self.run_repository(&run, args, &tenant_id, &owner).await?;
             let diff_text = svc
                 .diff_for_run(run.run, &bid, &tenant_id, &owner, staged)
@@ -868,16 +872,15 @@ impl ToolInvocationService {
     /// (AEGIS ADR-136 G7, G7a): the run (its root's workflow execution, or
     /// its root agent execution), the calling agent, and the repositories
     /// the run was given. A call with no execution record is the
-    /// companion's, outside any run.
+    /// companion's, outside any run. A record that cannot be read refuses
+    /// the call; it is never the companion's (aegis-architecture ITEM-316).
     async fn run_of_git_call(
         &self,
         execution_id: crate::domain::execution::ExecutionId,
-    ) -> Option<RunGitCall> {
-        let execution = self
-            .execution_service
-            .get_execution_unscoped(execution_id)
-            .await
-            .ok()?;
+    ) -> Result<Option<RunGitCall>, SealSessionError> {
+        let Some(execution) = self.execution_record(execution_id).await? else {
+            return Ok(None);
+        };
         let root_id = execution
             .hierarchy
             .path
@@ -887,10 +890,7 @@ impl ToolInvocationService {
         let root = if root_id == execution.id {
             None
         } else {
-            self.execution_service
-                .get_execution_unscoped(root_id)
-                .await
-                .ok()
+            self.execution_record(root_id).await?
         };
         let run = {
             let root = root.as_ref().unwrap_or(&execution);
@@ -902,11 +902,11 @@ impl ToolInvocationService {
             .get(crate::domain::git_repo::REPOSITORIES_INPUT_KEY)
             .and_then(|value| crate::domain::git_repo::parse_run_repositories(value).ok())
             .unwrap_or_default();
-        Some(RunGitCall {
+        Ok(Some(RunGitCall {
             run,
             agent_id: execution.agent_id,
             entries,
-        })
+        }))
     }
 
     /// The binding the run mounted at the label `repository` names, with the
@@ -1658,11 +1658,23 @@ impl ToolInvocationService {
         use crate::application::tool_approval_service::RunApproval;
         use crate::domain::workflow::StepApproval;
 
-        let execution = self
+        let execution = match self
             .execution_service
-            .get_execution_unscoped(execution_id)
+            .find_execution_unscoped(execution_id)
             .await
-            .ok()?;
+        {
+            Ok(Some(execution)) => execution,
+            Ok(None) => return None,
+            // A record that cannot be read is asked of its person, with no
+            // standing choice applied (aegis-architecture ITEM-316).
+            Err(_) => {
+                return Some(RunApproval {
+                    approval: StepApproval::Ask,
+                    workflow_id: String::new(),
+                    version: String::new(),
+                })
+            }
+        };
         let run = crate::domain::execution::ExecutionId(execution.input.workflow_execution_id?);
         let mut approval = RunApproval {
             approval: StepApproval::Ask,
@@ -1701,46 +1713,59 @@ impl ToolInvocationService {
         Some(approval)
     }
 
+    /// The profile a run's gated step is held to: a workflow run's record's,
+    /// else an agent execution's. A record that cannot be read is refused
+    /// with the sentence, never read as no profile (aegis-architecture
+    /// ITEM-316).
     pub(super) async fn profile_of_run(
         &self,
         tenant_id: &crate::domain::tenant::TenantId,
         execution_id: crate::domain::execution::ExecutionId,
-    ) -> Option<uuid::Uuid> {
+    ) -> Result<Option<uuid::Uuid>, String> {
         if let Some(runs) = self.workflow_execution_repo.as_ref() {
-            if let Ok(Some(run)) = runs.find_by_id_for_tenant(tenant_id, execution_id).await {
-                return run
-                    .input
-                    .get(crate::domain::execution::PROFILE_INPUT_KEY)
-                    .and_then(|value| crate::domain::execution::read_profile_value(value).ok());
+            match runs.find_by_id_for_tenant(tenant_id, execution_id).await {
+                Ok(Some(run)) => {
+                    return Ok(run
+                        .input
+                        .get(crate::domain::execution::PROFILE_INPUT_KEY)
+                        .and_then(|value| {
+                            crate::domain::execution::read_profile_value(value).ok()
+                        }))
+                }
+                Ok(None) => {}
+                Err(e) => return Err(format!("{RUN_RECORD_UNREADABLE}: {e}")),
             }
         }
-        self.execution_service
-            .get_execution_unscoped(execution_id)
+        Ok(self
+            .execution_record(execution_id)
             .await
-            .ok()
-            .and_then(|execution| execution.input.profile())
+            .map_err(|e| e.to_string())?
+            .and_then(|execution| execution.input.profile()))
     }
 
     /// The workload that started a run (AEGIS ADR-164 W9): a workflow run's
     /// record's, else an agent execution's; none for a run no workload
-    /// started, or whose record cannot be read. Its gated steps follow its
-    /// manifest version; under `ask` the workspace's approvers answer them
-    /// (AEGIS ADR-164, Update of 2026-12-16, item 3).
+    /// started. A record that cannot be read is refused with the sentence
+    /// (aegis-architecture ITEM-316). Its gated steps follow its manifest
+    /// version; under `ask` the workspace's approvers answer them (AEGIS
+    /// ADR-164, Update of 2026-12-16, item 3).
     pub(super) async fn workload_of_run(
         &self,
         tenant_id: &crate::domain::tenant::TenantId,
         execution_id: crate::domain::execution::ExecutionId,
-    ) -> Option<crate::domain::workload_identity_exchange::WorkloadInitiator> {
+    ) -> Result<Option<crate::domain::workload_identity_exchange::WorkloadInitiator>, String> {
         if let Some(runs) = self.workflow_execution_repo.as_ref() {
-            if let Ok(Some(run)) = runs.find_by_id_for_tenant(tenant_id, execution_id).await {
-                return run.workload_initiator;
+            match runs.find_by_id_for_tenant(tenant_id, execution_id).await {
+                Ok(Some(run)) => return Ok(run.workload_initiator),
+                Ok(None) => {}
+                Err(e) => return Err(format!("{RUN_RECORD_UNREADABLE}: {e}")),
             }
         }
-        self.execution_service
-            .get_execution_unscoped(execution_id)
+        Ok(self
+            .execution_record(execution_id)
             .await
-            .ok()
-            .and_then(|execution| execution.workload_initiator)
+            .map_err(|e| e.to_string())?
+            .and_then(|execution| execution.workload_initiator))
     }
 
     pub(super) async fn land_at_gate<F, Fut>(
@@ -1759,7 +1784,10 @@ impl ToolInvocationService {
         use crate::application::tool_approval_service::{GateOutcome, GatedCall};
         use crate::domain::tool_approval::ToolApprovalStatus;
 
-        let workload = self.workload_of_run(tenant_id, execution_id).await;
+        let workload = self
+            .workload_of_run(tenant_id, execution_id)
+            .await
+            .map_err(RepositoryActionError::Failed)?;
         let outcome = match &self.tool_approval_service {
             // A gated landing with no approval store has no one to ask: it
             // is refused, never run (security-audits/017).
@@ -1783,7 +1811,10 @@ impl ToolInvocationService {
                         conversation_id: None,
                         // The run's profile (AEGIS ADR-140 D9; Updates,
                         // 2026-12-13, D-b revised item 1 (f)).
-                        profile_id: self.profile_of_run(tenant_id, execution_id).await,
+                        profile_id: self
+                            .profile_of_run(tenant_id, execution_id)
+                            .await
+                            .map_err(RepositoryActionError::Failed)?,
                         contexts: None,
                         contract: self.tool_router.approval_contract(tool),
                         profile_bounds: &[],

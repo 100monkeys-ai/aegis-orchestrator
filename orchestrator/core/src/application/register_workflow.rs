@@ -455,6 +455,9 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
         // Step 1: Parse YAML → Workflow domain aggregate
         let mut workflow = WorkflowParser::parse_yaml(yaml_manifest)
             .map_err(|e| anyhow::anyhow!("Failed to parse workflow YAML manifest: {e}"))?;
+        // Read from the manifest as written, as the warnings are: the check
+        // below refuses unless the consent acknowledged every one of them.
+        let acknowledged_open_secrets = workflow.open_secret_variables();
         self.check_manifest(&mut workflow, consent)?;
 
         // Set scope and tenant_id on the aggregate before any persistence or
@@ -525,7 +528,7 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
 
         // Step 4: Persist workflow to repository
         self.workflow_repository
-            .save_for_tenant(tenant_id, &workflow)
+            .save_registered_for_tenant(tenant_id, &workflow, &acknowledged_open_secrets)
             .await
             .context("Failed to persist workflow to repository")?;
 
@@ -1254,6 +1257,8 @@ spec:
     /// row first, otherwise the global `aegis-system` row of the name.
     struct TenantThenGlobalRepo {
         inner: InMemoryWorkflowRepository,
+        /// What each registration stored as acknowledged.
+        acknowledged: Mutex<Vec<Vec<String>>>,
     }
 
     #[async_trait]
@@ -1264,6 +1269,19 @@ spec:
             workflow: &Workflow,
         ) -> Result<(), RepositoryError> {
             self.inner.save_for_tenant(tenant_id, workflow).await
+        }
+
+        async fn save_registered_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            workflow: &Workflow,
+            acknowledged_open_secrets: &[String],
+        ) -> Result<(), RepositoryError> {
+            self.acknowledged
+                .lock()
+                .unwrap()
+                .push(acknowledged_open_secrets.to_vec());
+            self.save_for_tenant(tenant_id, workflow).await
         }
 
         async fn find_by_id_for_tenant(
@@ -1370,6 +1388,7 @@ spec:
         let tenant = TenantId::from_string("tenant-a").unwrap();
         let repo = Arc::new(TenantThenGlobalRepo {
             inner: InMemoryWorkflowRepository::new(),
+            acknowledged: Mutex::default(),
         });
         let mut global = WorkflowParser::parse_yaml(VALID_WORKFLOW_YAML).expect("global parses");
         global.scope = WorkflowScope::Global;
@@ -1408,6 +1427,64 @@ spec:
             "the worker was asked to write over the global workflow"
         );
         assert_eq!(calls[0].tenant_id, tenant.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_registration_stores_the_open_steps_secrets_it_acknowledged() {
+        let repo = Arc::new(TenantThenGlobalRepo {
+            inner: InMemoryWorkflowRepository::new(),
+            acknowledged: Mutex::default(),
+        });
+        let service = StandardRegisterWorkflowUseCase::new(
+            repo.clone(),
+            Arc::new(tokio::sync::RwLock::new(Some(
+                Arc::new(RecordingEngine::new()) as Arc<dyn WorkflowEnginePort>,
+            ))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+        let manifest = |env: &str| {
+            format!(
+                r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: research
+  version: "1.0.0"
+spec:
+  initial_state: FETCH
+  states:
+    FETCH:
+      kind: ContainerRun
+      name: fetch
+      image: "docker.io/library/alpine:3.20"
+      command: ["true"]
+      env: {env}
+      network: {{egress: [{{host: "*", ports: [443]}}]}}
+      transitions: []
+"#
+            )
+        };
+        let consent = RegistrationConsent {
+            authority: false,
+            acknowledged_warnings: vec!["network:FETCH".to_string()],
+        };
+        // The second registers the version again by force, with no secret.
+        for env in ["{TOKEN: \"((secret.search#key))\"}", "{QUERY: rust}"] {
+            service
+                .register_workflow_for_tenant(
+                    &TenantId::consumer(),
+                    &manifest(env),
+                    true,
+                    WorkflowScope::Tenant,
+                    &consent,
+                )
+                .await
+                .expect("the workflow registers");
+        }
+        assert_eq!(
+            *repo.acknowledged.lock().unwrap(),
+            [vec!["FETCH/TOKEN".to_string()], vec![]]
+        );
     }
 
     #[tokio::test]

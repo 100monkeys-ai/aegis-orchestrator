@@ -11,7 +11,8 @@
 //! | D1 rule 5, unknown fields | `an_unknown_field_is_refused` |
 //! | D1 rule 2, IP literals | `an_ip_literal_is_refused_with_its_sentence` |
 //! | D1 rule 3, wildcards | `a_bad_wildcard_is_refused_with_its_sentence`, `a_wildcard_covers_exactly_one_leading_label` |
-//! | D1 rule 3, bare `*` | `a_bare_star_is_refused_and_any_public_host_needs_ports` |
+//! | D1 rule 3, bare `*` | `a_bare_star_is_any_public_host_and_takes_ports_alone` |
+//! | D1 rule 3, what a manifest may open | `a_manifests_wildcard_needs_two_labels_after_the_star`, `a_manifest_opens_any_public_host_on_443_and_80_only` |
 //! | D1 rule 4, protocols | `a_host_rule_names_one_of_four_protocols` |
 //! | D1 rule 5, `paths` | `paths_without_tls_terminate_are_refused` |
 //! | D3 terminate is http only | `tls_terminate_is_for_http_only` |
@@ -145,17 +146,69 @@ fn a_wildcard_covers_exactly_one_leading_label() {
 }
 
 #[test]
-fn a_bare_star_is_refused_and_any_public_host_needs_ports() {
-    let e = refused("egress:\n  - host: \"*\"\n    ports: [443]\n    protocol: tls\n");
-    assert!(
-        e.contains("write any_public_host: true with explicit ports"),
-        "{e}"
-    );
+fn a_bare_star_is_any_public_host_and_takes_ports_alone() {
+    let star = read("egress:\n  - host: \"*\"\n    ports: [443, 80]\n").unwrap();
+    let any = read("egress:\n  - any_public_host: true\n    ports: [443, 80]\n").unwrap();
+    assert_eq!(star, any);
+    assert_eq!(star.egress[0].target, EgressTarget::AnyPublicHost);
+    for more in [
+        "protocol: tls",
+        "tls: terminate",
+        "paths: [\"/v1/\"]",
+        "inject: {header: Authorization, secret: \"((secret.key#value))\"}",
+    ] {
+        let e = refused(&format!(
+            "egress:\n  - host: \"*\"\n    ports: [443]\n    {more}\n"
+        ));
+        assert!(e.contains("takes ports and nothing else"), "{more}: {e}");
+    }
+    let e = refused("egress:\n  - host: \"*\"\n");
+    assert!(e.contains("name its ports"), "{e}");
     let e = refused("egress:\n  - any_public_host: true\n");
     assert!(e.contains("name its ports"), "{e}");
     let policy = read("egress:\n  - any_public_host: true\n    ports: [443, 22]\n").unwrap();
     assert_eq!(policy.egress[0].target, EgressTarget::AnyPublicHost);
     assert_eq!(policy.egress[0].ports, vec![22, 443]);
+}
+
+/// Asked of a manifest when it is registered, never of a policy being read:
+/// a stored one, and a context's `max_egress`, still load.
+#[test]
+fn a_manifests_wildcard_needs_two_labels_after_the_star() {
+    let of = |host: &str| {
+        read(&format!(
+            "egress:\n  - host: \"{host}\"\n    ports: [443]\n    protocol: tls\n"
+        ))
+        .unwrap()
+        .registration_refusal()
+    };
+    for host in ["*.com", "*.localhost"] {
+        let e = of(host).unwrap_or_else(|| panic!("{host} was admitted"));
+        assert!(e.contains(host), "{e}");
+        assert!(e.contains("at least two labels after the star"), "{e}");
+        assert!(e.contains("write host: \"*\""), "{e}");
+    }
+    assert_eq!(of("*.example.com"), None);
+    assert_eq!(of("example.com"), None);
+}
+
+#[test]
+fn a_manifest_opens_any_public_host_on_443_and_80_only() {
+    let of = |ports: &str| {
+        read(&format!(
+            "egress:\n  - any_public_host: true\n    ports: {ports}\n"
+        ))
+        .unwrap()
+        .registration_refusal()
+    };
+    for ports in ["[22]", "[443, 5432]"] {
+        let e = of(ports).unwrap_or_else(|| panic!("{ports} was admitted"));
+        assert!(e.contains("443 and 80"), "{e}");
+        assert!(e.contains("a rule that names its host"), "{e}");
+    }
+    for ports in ["[443]", "[80]", "[443, 80]"] {
+        assert_eq!(of(ports), None, "{ports}");
+    }
 }
 
 #[test]

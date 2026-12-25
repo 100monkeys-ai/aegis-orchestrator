@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use tokio::time::Instant;
 
 use crate::application::cluster::membership::NodeMembership;
 use crate::domain::cluster::NodeId;
@@ -86,6 +87,9 @@ pub struct PeerProber {
     interval: Duration,
     failures_to_suspect: u32,
     view: Mutex<HashMap<NodeId, PeerView>>,
+    /// The first and the last of the unbroken run of rounds in which this
+    /// node's lease had run out while a peer that answered held its own.
+    cut_off: Mutex<Option<(Instant, Instant)>>,
 }
 
 impl PeerProber {
@@ -103,6 +107,7 @@ impl PeerProber {
             interval,
             failures_to_suspect: failures_to_suspect.max(1),
             view: Mutex::new(HashMap::new()),
+            cut_off: Mutex::new(None),
         }
     }
 
@@ -171,6 +176,51 @@ impl PeerProber {
                 }
             }
         }
+        // A peer that is not fenced has renewed within its lease, so the
+        // database answers it.
+        let a_peer_renews = view.values().any(|peer| {
+            peer.consecutive_failures == 0
+                && peer
+                    .last_answer
+                    .as_ref()
+                    .is_some_and(|answer| answer.state != MemberState::Fenced)
+        });
+        drop(view);
+        self.note_cut_off(a_peer_renews && self.membership.state() == MemberState::Fenced);
+    }
+
+    fn note_cut_off(&self, cut_off: bool) {
+        let mut run = self.cut_off.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        *run = cut_off.then(|| (run.map_or(now, |(first, _)| first), now));
+    }
+
+    /// Why this node, and not every node, should get no requests, or `None`
+    /// (ADR-152 D6, D9.2):
+    ///
+    /// - `fenced`: a peer fenced it or a newer process replaced it;
+    /// - `draining`: it is stopping;
+    /// - `database_unreachable_from_this_node`: its lease has run out, and
+    ///   for a whole lease more its rounds found a peer that still renews.
+    ///
+    /// When the database is away for everybody, every node's lease runs out
+    /// and no peer renews, so no node is unfit and the balancer keeps them
+    /// all. The second lease covers the seconds by which one node loses or
+    /// regains the database before another. A node that hears no peer cannot
+    /// tell the two apart and does not judge itself.
+    pub fn unfit(&self) -> Option<&'static str> {
+        if self.membership.fenced_for_good() {
+            return Some("fenced");
+        }
+        match self.membership.state() {
+            MemberState::Draining => Some("draining"),
+            MemberState::Active => None,
+            MemberState::Fenced => {
+                let run = *self.cut_off.lock().unwrap_or_else(|p| p.into_inner());
+                run.filter(|(first, last)| *last - *first >= self.membership.timing().ttl)
+                    .map(|_| "database_unreachable_from_this_node")
+            }
+        }
     }
 
     /// The peers this node would judge dead: their lease has run out by the
@@ -236,6 +286,7 @@ mod tests {
     use crate::application::cluster::membership::tests::{join_request, FakeLeases};
     use crate::application::cluster::membership::LeaseTiming;
     use crate::domain::cluster_membership::{LeaseSuperseded, NodeJoin};
+    use std::sync::atomic::Ordering;
 
     /// Peers with leases as the test sets them.
     struct Leases(Mutex<Vec<NodeLease>>);
@@ -257,10 +308,11 @@ mod tests {
         }
     }
 
-    /// Peers that answer unless they are down.
+    /// Peers that answer unless they are down, in the state the test sets.
     struct Wire {
         down: Mutex<Vec<String>>,
         ids: HashMap<String, NodeId>,
+        state: Mutex<MemberState>,
     }
 
     #[async_trait::async_trait]
@@ -272,7 +324,7 @@ mod tests {
             Ok(ProbeAnswer {
                 node_id: self.ids[address],
                 incarnation: NodeIncarnation(1),
-                state: MemberState::Active,
+                state: *self.state.lock().unwrap(),
                 last_renewed_at: None,
             })
         }
@@ -297,13 +349,16 @@ mod tests {
     }
 
     async fn setup() -> (PeerProber, Arc<Leases>, Arc<Wire>, NodeId, NodeId) {
-        let me = NodeMembership::join(
-            Arc::new(FakeLeases::default()),
-            join_request(NodeId::new()),
-            LeaseTiming::default(),
-        )
-        .await
-        .unwrap();
+        setup_on(Arc::new(FakeLeases::default())).await
+    }
+
+    /// This node's own leases are `mine`.
+    async fn setup_on(
+        mine: Arc<FakeLeases>,
+    ) -> (PeerProber, Arc<Leases>, Arc<Wire>, NodeId, NodeId) {
+        let me = NodeMembership::join(mine, join_request(NodeId::new()), LeaseTiming::default())
+            .await
+            .unwrap();
         let (b, c) = (NodeId::new(), NodeId::new());
         let leases = Arc::new(Leases(Mutex::new(vec![
             lease(me.process().node_id, "a:50056", true),
@@ -313,6 +368,7 @@ mod tests {
         let wire = Arc::new(Wire {
             down: Mutex::new(vec![]),
             ids: HashMap::from([("b:50056".to_string(), b), ("c:50056".to_string(), c)]),
+            state: Mutex::new(MemberState::Active),
         });
         let prober = PeerProber::new(
             me,
@@ -372,6 +428,96 @@ mod tests {
             prober.probe_round().await;
         }
         assert!(prober.suspects().is_empty());
+    }
+
+    /// `seconds` seconds, one renewal attempt and one probe round in each.
+    async fn live(prober: &PeerProber, seconds: u32) {
+        for _ in 0..seconds {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            prober.membership.renew_once().await;
+            prober.probe_round().await;
+        }
+    }
+
+    /// This node cannot reach the database and its peers can: the fault is
+    /// its own, and it is over with the first renewal (ADR-152 D6, D9.2).
+    #[tokio::test(start_paused = true)]
+    async fn a_node_cut_off_from_the_database_alone_is_unfit_until_it_renews() {
+        let mine = Arc::new(FakeLeases::default());
+        let (prober, ..) = setup_on(mine.clone()).await;
+        live(&prober, 5).await;
+        assert_eq!(prober.unfit(), None, "a healthy node");
+
+        mine.unreachable.store(true, Ordering::SeqCst);
+        live(&prober, 13).await;
+        assert_eq!(prober.unfit(), None, "its lease still lives");
+        live(&prober, 27).await;
+        assert_eq!(prober.unfit(), Some("database_unreachable_from_this_node"));
+
+        mine.unreachable.store(false, Ordering::SeqCst);
+        prober.membership.renew_once().await;
+        assert_eq!(prober.unfit(), None, "it renewed");
+    }
+
+    /// The database is away for everybody: every node is fenced, and none is
+    /// unfit, or the balancer would lose them all at once (ADR-152 D9.2).
+    #[tokio::test(start_paused = true)]
+    async fn a_database_away_for_every_node_makes_none_unfit() {
+        let mine = Arc::new(FakeLeases::default());
+        let (prober, _, wire, ..) = setup_on(mine.clone()).await;
+        mine.unreachable.store(true, Ordering::SeqCst);
+        // The peers' leases run out a few seconds after this one's.
+        live(&prober, 19).await;
+        *wire.state.lock().unwrap() = MemberState::Fenced;
+        live(&prober, 300).await;
+        assert_eq!(prober.membership.state(), MemberState::Fenced);
+        assert_eq!(prober.unfit(), None);
+
+        // And one peer comes back a few seconds before this node.
+        *wire.state.lock().unwrap() = MemberState::Active;
+        live(&prober, 5).await;
+        assert_eq!(prober.unfit(), None, "a head start is no fault of its own");
+    }
+
+    /// Nobody answers: this node cannot tell its own fault from a shared one.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_hears_no_peer_does_not_judge_itself() {
+        let mine = Arc::new(FakeLeases::default());
+        let (prober, _, wire, ..) = setup_on(mine.clone()).await;
+        live(&prober, 1).await;
+        wire.down
+            .lock()
+            .unwrap()
+            .extend(["b:50056".to_string(), "c:50056".to_string()]);
+        mine.unreachable.store(true, Ordering::SeqCst);
+        live(&prober, 120).await;
+        assert_eq!(prober.unfit(), None);
+    }
+
+    /// Probing that stalls for a while proves nothing about that while.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_prober_counts_only_the_rounds_it_made() {
+        let mine = Arc::new(FakeLeases::default());
+        let (prober, _, wire, ..) = setup_on(mine.clone()).await;
+        mine.unreachable.store(true, Ordering::SeqCst);
+        live(&prober, 17).await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(prober.unfit(), None, "no round was made in that minute");
+        *wire.state.lock().unwrap() = MemberState::Fenced;
+        live(&prober, 1).await;
+        assert_eq!(prober.unfit(), None);
+    }
+
+    /// Fenced by a peer or replaced by a newer process: this one holds
+    /// nothing until it starts again. Draining: it takes no new work.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_fenced_for_good_or_draining_is_unfit() {
+        let (prober, ..) = setup().await;
+        let me = prober.membership.clone();
+        me.start_drain();
+        assert_eq!(prober.unfit(), Some("draining"));
+        assert!(me.fence(me.incarnation(), "test"));
+        assert_eq!(prober.unfit(), Some("fenced"));
     }
 
     #[tokio::test]

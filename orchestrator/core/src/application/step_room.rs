@@ -1,0 +1,541 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! # Which server a workflow state's containers run on
+//!
+//! AEGIS ADR-152, Update `steps-by-size-2026-12-23`. The run's worker asks
+//! [`StepRooms::take`] before it starts a container state, and
+//! [`StepRooms::give_back`] when the state has ended. Every call answers at
+//! once; a state that finds the servers full is told when to ask again, so
+//! the wait is the workflow's and survives a restart of any core.
+//!
+//! What a state asks for is read from its run's own manifest, never from the
+//! worker.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use uuid::Uuid;
+
+use crate::domain::cluster::NodeId;
+use crate::domain::execution::ExecutionId;
+use crate::domain::repository::{WorkflowExecutionRepository, WorkflowRepository};
+use crate::domain::runtime::ContainerResources;
+use crate::domain::step_room::{
+    asked_by, full_sentence, one_server_sentence, too_large_sentence, waited_sentence,
+    workflow_refusal, Choice, Machine, Room, StepAsk, StepRoomRepository, Waiting, WAITS_AT_MOST,
+};
+use crate::domain::tenant::TenantId;
+use crate::domain::workflow::{StateName, Workflow, WorkflowState};
+
+/// A state of a run, as the run's registered manifest declares it.
+#[async_trait]
+pub trait DeclaredStates: Send + Sync {
+    async fn state(
+        &self,
+        tenant: &TenantId,
+        run: Uuid,
+        state: &str,
+    ) -> Result<WorkflowState, String>;
+}
+
+/// [`DeclaredStates`] of the recorded runs.
+pub struct RecordedStates {
+    pub executions: Arc<dyn WorkflowExecutionRepository>,
+    pub workflows: Arc<dyn WorkflowRepository>,
+}
+
+#[async_trait]
+impl DeclaredStates for RecordedStates {
+    async fn state(
+        &self,
+        tenant: &TenantId,
+        run: Uuid,
+        state: &str,
+    ) -> Result<WorkflowState, String> {
+        let execution = self
+            .executions
+            .find_by_id_for_tenant(tenant, ExecutionId(run))
+            .await
+            .map_err(|e| unread("the state's run", e))?
+            .ok_or_else(|| format!("no workflow run {run}"))?;
+        let workflow = self
+            .workflows
+            .find_by_id_visible(tenant, execution.workflow_id)
+            .await
+            .map_err(|e| unread("the run's workflow", e))?
+            .ok_or_else(|| {
+                "the run's workflow was not found, so its state was not run".to_string()
+            })?;
+        StateName::new(state)
+            .ok()
+            .and_then(|name| workflow.spec.states.get(&name).cloned())
+            .ok_or_else(|| format!("the run's workflow has no state {state:?}"))
+    }
+}
+
+fn unread(what: &str, e: impl std::fmt::Display) -> String {
+    tracing::warn!(error = %e, what, "a state's room could not be decided");
+    format!("{what} could not be read, so the state was not run")
+}
+
+/// Where a state stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomAnswer {
+    /// It runs no container, so it needs no room.
+    NotNeeded,
+    /// It has its room on the only node there is.
+    Here,
+    /// It has its room on this member of the cluster.
+    On(NodeId),
+    /// It waits; the caller asks again after `ask_again`.
+    Waits {
+        ask_again: Duration,
+        sentence: String,
+    },
+    Refused(String),
+}
+
+/// Gives workflow states room on servers.
+pub struct StepRooms {
+    rooms: Arc<dyn StepRoomRepository>,
+    states: Arc<dyn DeclaredStates>,
+    /// Whether this node is in no cluster, so that every step runs on it.
+    alone: bool,
+}
+
+/// How long a state that has waited `waited` waits before it asks again:
+/// often at first, and seldom enough later that an hour of waiting stays
+/// small in the run's history.
+fn ask_again_after(waited: Duration) -> Duration {
+    Duration::from_secs(match waited.as_secs() {
+        0..=59 => 5,
+        60..=599 => 15,
+        _ => 30,
+    })
+}
+
+impl StepRooms {
+    pub fn new(
+        rooms: Arc<dyn StepRoomRepository>,
+        states: Arc<dyn DeclaredStates>,
+        alone: bool,
+    ) -> Self {
+        Self {
+            rooms,
+            states,
+            alone,
+        }
+    }
+
+    /// `node` lends steps what `spec.node.resources` names. Where an operator
+    /// named nothing, it lends what `machine` has beside a reserve for
+    /// production ([`Machine::lends`]), and nothing when the machine could
+    /// not be read. Either way the log says what.
+    pub async fn lend(
+        &self,
+        node: NodeId,
+        named: Option<Room>,
+        machine: Option<Machine>,
+    ) -> anyhow::Result<()> {
+        let lent = match (named, machine) {
+            (Some(named), _) => {
+                tracing::info!(%node, "This node lends {named} to workflow steps, as spec.node.resources says");
+                named
+            }
+            (None, Some(machine)) => {
+                let lent = machine.lends();
+                tracing::warn!(
+                    %node,
+                    machine = %machine.total,
+                    available_memory_bytes = machine.available_memory_bytes,
+                    "This node lends {lent} to workflow steps and keeps the rest for production: spec.node.resources is not set, so it was read from the machine"
+                );
+                lent
+            }
+            (None, None) => {
+                tracing::error!(
+                    %node,
+                    "This node lends nothing to workflow steps: spec.node.resources is not set and the machine could not be read"
+                );
+                Room::default()
+            }
+        };
+        self.rooms.lend(node, lent).await
+    }
+
+    /// Why a run of `workflow` is not started: one of its states asks for
+    /// more than any server lends. A run is not refused because the servers
+    /// could not be read; each of its states asks again.
+    pub async fn refuse_start(&self, workflow: &Workflow) -> Option<String> {
+        match self.rooms.servers().await {
+            Ok(servers) => workflow_refusal(workflow, &servers),
+            Err(e) => {
+                tracing::warn!(error = %e, "the servers' room could not be read at a run's start");
+                None
+            }
+        }
+    }
+
+    /// Take room for `state` of `run`, on `only` when it is named.
+    pub async fn take(
+        &self,
+        tenant: &TenantId,
+        run: Uuid,
+        state: &str,
+        only: Option<NodeId>,
+    ) -> RoomAnswer {
+        let declared = match self.states.state(tenant, run, state).await {
+            Ok(declared) => declared,
+            Err(sentence) => return RoomAnswer::Refused(sentence),
+        };
+        let Some(room) = asked_by(&declared) else {
+            return RoomAnswer::NotNeeded;
+        };
+        let services = declared.services.len();
+        let ask = StepAsk {
+            tenant_id: tenant.clone(),
+            run,
+            state: state.to_string(),
+            room,
+            only,
+        };
+        let found = match self.rooms.take(&ask).await {
+            Ok(found) => found,
+            Err(e) => return RoomAnswer::Refused(unread("the servers' room", e)),
+        };
+        let waits = matches!(found.choice, Choice::Full { .. }) && found.waited < WAITS_AT_MOST;
+        let sentence = match found.choice {
+            Choice::On(_) if self.alone => return RoomAnswer::Here,
+            Choice::On(node) => return RoomAnswer::On(node),
+            _ if only.is_some() => {
+                one_server_sentence(state, &room, services, &found.choice, waits)
+            }
+            Choice::Full { most_free } if waits => full_sentence(state, &room, services, most_free),
+            Choice::Full { most_free } => waited_sentence(state, &room, services, most_free),
+            Choice::TooLarge { most } => too_large_sentence(state, &room, services, most),
+        };
+        if waits {
+            return RoomAnswer::Waits {
+                ask_again: ask_again_after(found.waited),
+                sentence,
+            };
+        }
+        self.give_back(tenant, run, state).await;
+        RoomAnswer::Refused(sentence)
+    }
+
+    /// The state has ended, or asks no more. A row that could not be removed
+    /// counts for nothing once its run has ended.
+    pub async fn give_back(&self, tenant: &TenantId, run: Uuid, state: &str) {
+        if let Err(e) = self.rooms.give_back(tenant, run, state).await {
+            tracing::warn!(execution_id = %run, state, error = %e, "a state's room was not given back");
+        }
+    }
+}
+
+impl StepRooms {
+    /// What the states of `run` that have no room yet wait for.
+    pub async fn waiting(&self, tenant: &TenantId, run: Uuid) -> Vec<Waiting> {
+        match self.rooms.waiting(tenant, run).await {
+            Ok(waiting) => waiting,
+            Err(e) => {
+                tracing::warn!(execution_id = %run, error = %e, "a run's waiting states could not be read");
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// What each service of a state may use, by the service's name.
+#[async_trait]
+impl crate::application::state_services::ServiceResources for StepRooms {
+    async fn of_state(
+        &self,
+        tenant: &TenantId,
+        run: Uuid,
+        state: &StateName,
+    ) -> Result<HashMap<String, ContainerResources>, String> {
+        let declared = self.states.state(tenant, run, state.as_str()).await?;
+        Ok(declared
+            .services
+            .into_iter()
+            .filter_map(|service| Some((service.name, service.resources?)))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::step_room::{Found, Machine, Member, Servers, Waiting};
+    use crate::infrastructure::workflow_parser::WorkflowParser;
+    use parking_lot::Mutex;
+
+    const WORKFLOW: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: sized
+  version: "1.0.0"
+spec:
+  initial_state: CHECK
+  states:
+    CHECK:
+      kind: ContainerRun
+      name: check
+      image: "docker.io/library/rust:1"
+      command: ["cargo", "test"]
+      resources: { cpu: 4000, memory: "8Gi" }
+      services:
+        - name: postgres
+          image: "docker.io/library/postgres:17"
+          ports: [5432]
+          resources: { cpu: 500, memory: "1Gi" }
+        - name: redis
+          image: "docker.io/library/redis:7"
+          ports: [6379]
+      transitions:
+        - { condition: always, target: DONE }
+    DONE:
+      kind: ContainerRun
+      name: done
+      image: "docker.io/library/busybox:1"
+      command: ["true"]
+      transitions: []
+"#;
+
+    const GIB: u64 = 1_073_741_824;
+
+    fn workflow() -> Workflow {
+        WorkflowParser::parse_yaml(WORKFLOW).expect("the workflow parses")
+    }
+
+    struct Manifest(Workflow);
+
+    #[async_trait]
+    impl DeclaredStates for Manifest {
+        async fn state(&self, _: &TenantId, _: Uuid, state: &str) -> Result<WorkflowState, String> {
+            self.0
+                .spec
+                .states
+                .iter()
+                .find(|(name, _)| name.as_str() == state)
+                .map(|(_, declared)| declared.clone())
+                .ok_or_else(|| format!("no state {state}"))
+        }
+    }
+
+    /// One server, and a wait of a given length.
+    struct OneServer {
+        servers: Servers,
+        waited: Duration,
+        asked: Mutex<Vec<Room>>,
+        lent: Mutex<Vec<Room>>,
+        given_back: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl StepRoomRepository for OneServer {
+        async fn lend(&self, _: NodeId, room: Room) -> anyhow::Result<()> {
+            self.lent.lock().push(room);
+            Ok(())
+        }
+        async fn servers(&self) -> anyhow::Result<Servers> {
+            Ok(self.servers.clone())
+        }
+        async fn take(&self, ask: &StepAsk) -> anyhow::Result<Found> {
+            self.asked.lock().push(ask.room);
+            Ok(Found {
+                choice: self.servers.choose(&ask.room, ask.only),
+                waited: self.waited,
+            })
+        }
+        async fn give_back(&self, _: &TenantId, _: Uuid, state: &str) -> anyhow::Result<()> {
+            self.given_back.lock().push(state.to_string());
+            Ok(())
+        }
+        async fn waiting(&self, _: &TenantId, _: Uuid) -> anyhow::Result<Vec<Waiting>> {
+            Ok(vec![Waiting {
+                state: "CHECK".to_string(),
+                room: Room {
+                    cpu_millis: 1_000,
+                    memory_bytes: GIB,
+                },
+                since: chrono::DateTime::UNIX_EPOCH,
+            }])
+        }
+    }
+
+    fn rooms(lends_gib: u64, taken_gib: u64, waited: u64) -> (Arc<OneServer>, StepRooms) {
+        let room = |gib: u64, cpu_millis| Room {
+            cpu_millis,
+            memory_bytes: gib * GIB,
+        };
+        let one = Arc::new(OneServer {
+            servers: Servers {
+                members: vec![Member {
+                    node_id: NodeId(Uuid::from_u128(7)),
+                    lends: room(lends_gib, 8_000),
+                    taken: room(taken_gib, 0),
+                    takes_steps: true,
+                }],
+                ..Default::default()
+            },
+            waited: Duration::from_secs(waited),
+            asked: Mutex::default(),
+            lent: Mutex::default(),
+            given_back: Mutex::default(),
+        });
+        let service = StepRooms::new(one.clone(), Arc::new(Manifest(workflow())), false);
+        (one, service)
+    }
+
+    async fn check(service: &StepRooms) -> RoomAnswer {
+        service
+            .take(&TenantId::consumer(), Uuid::from_u128(1), "CHECK", None)
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_step_asks_for_itself_and_its_services_together() {
+        let (one, service) = rooms(12, 0, 0);
+        assert_eq!(
+            check(&service).await,
+            RoomAnswer::On(NodeId(Uuid::from_u128(7)))
+        );
+        assert_eq!(
+            *one.asked.lock(),
+            vec![Room {
+                cpu_millis: 5_500,
+                memory_bytes: 11 * GIB
+            }],
+            "8 GiB for the step, 1 for postgres, 2 for redis, which names no size"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_step_that_fits_nowhere_is_refused_at_once_with_the_numbers() {
+        let (one, service) = rooms(4, 0, 0);
+        let said = "Step CHECK asks for 11 GiB and 5.5 CPUs, its 2 services included. The most a server here lends to one step is 4 GiB and 8 CPUs. Ask for less, or ask an operator for a larger server.";
+        assert_eq!(check(&service).await, RoomAnswer::Refused(said.to_string()));
+        assert_eq!(*one.given_back.lock(), vec!["CHECK".to_string()]);
+        assert_eq!(
+            service.refuse_start(&workflow()).await.as_deref(),
+            Some(said),
+            "and its run is refused before it starts"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_step_that_finds_the_server_full_waits_an_hour_and_then_fails() {
+        let (one, service) = rooms(12, 6, 90);
+        assert_eq!(service.refuse_start(&workflow()).await, None);
+        assert_eq!(
+            check(&service).await,
+            RoomAnswer::Waits {
+                ask_again: Duration::from_secs(15),
+                sentence: "Step CHECK asks for 11 GiB and 5.5 CPUs, its 2 services included. It waits: the most a server has free now is 6 GiB and 8 CPUs.".to_string(),
+            }
+        );
+        assert!(one.given_back.lock().is_empty(), "it keeps its place");
+        assert_eq!(
+            service
+                .waiting(&TenantId::consumer(), Uuid::from_u128(1))
+                .await,
+            vec![Waiting {
+                state: "CHECK".to_string(),
+                room: Room {
+                    cpu_millis: 1_000,
+                    memory_bytes: GIB,
+                },
+                since: chrono::DateTime::UNIX_EPOCH,
+            }]
+        );
+
+        let (one, service) = rooms(12, 6, 3_600);
+        let RoomAnswer::Refused(sentence) = check(&service).await else {
+            panic!("an hour is the most a step waits");
+        };
+        assert!(sentence.contains("for 60 minutes"), "{sentence}");
+        assert_eq!(*one.given_back.lock(), vec!["CHECK".to_string()]);
+    }
+
+    /// Another server may lend more, so what this step is told is about the
+    /// one server that has its image.
+    #[tokio::test]
+    async fn a_step_that_uses_an_image_its_run_built_is_told_about_the_server_that_has_it() {
+        let node = NodeId(Uuid::from_u128(7));
+        for (lends, taken, waited, says) in [
+            (
+                4,
+                0,
+                0,
+                "That server lends at most 4 GiB and 8 CPUs to one step. Ask for less, or ask an operator for more room there.",
+            ),
+            (12, 6, 90, "It waits: that server has 6 GiB and 8 CPUs free now."),
+            (
+                12,
+                6,
+                3_600,
+                "That server did not have that much free for 60 minutes; it has 6 GiB and 8 CPUs free now. Run it again later, or ask for less.",
+            ),
+        ] {
+            let (_, service) = rooms(lends, taken, waited);
+            let answer = service
+                .take(&TenantId::consumer(), Uuid::from_u128(1), "CHECK", Some(node))
+                .await;
+            let (RoomAnswer::Refused(sentence) | RoomAnswer::Waits { sentence, .. }) = answer
+            else {
+                panic!("the server has no room for it: {answer:?}");
+            };
+            assert_eq!(
+                sentence,
+                format!("Step CHECK asks for 11 GiB and 5.5 CPUs, its 2 services included. It uses an image its run built, which only one server has. {says}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operators_amount_is_lent_as_it_is_and_without_one_the_reserve_is_kept() {
+        let (one, service) = rooms(12, 0, 0);
+        let node = NodeId(Uuid::from_u128(7));
+        let room = |gib: u64, cpu_millis| Room {
+            cpu_millis,
+            memory_bytes: gib * GIB,
+        };
+        let machine = Machine {
+            total: room(7, 2_000),
+            available_memory_bytes: 5 * GIB,
+        };
+        let named = room(6, 2_000);
+        service
+            .lend(node, Some(named), Some(machine))
+            .await
+            .unwrap();
+        service.lend(node, None, Some(machine)).await.unwrap();
+        service.lend(node, None, None).await.unwrap();
+        assert_eq!(
+            *one.lent.lock(),
+            vec![named, room(3, 1_000), Room::default()],
+            "a machine that could not be read lends nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_service_is_held_to_what_its_manifest_names() {
+        use crate::application::state_services::ServiceResources;
+        let (_, service) = rooms(12, 0, 0);
+        let named = service
+            .of_state(
+                &TenantId::consumer(),
+                Uuid::from_u128(1),
+                &StateName::new("CHECK").unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(named["postgres"].cpu, Some(500));
+        assert!(!named.contains_key("redis"), "it names none");
+    }
+}

@@ -143,6 +143,10 @@ pub struct HostStateRun {
     pub fleet_command_id: String,
     pub hosts: Vec<HostRun>,
     pub skipped: Vec<(String, String)>,
+    /// The run in one sentence, when it did not do every host: each it left
+    /// out or failed on, by name ([`HostStateService::told`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     /// Edges that reported a change (or would, in check mode).
     pub changed_hosts: usize,
     pub failed_hosts: usize,
@@ -230,6 +234,8 @@ pub struct HostStateService {
     /// one is then refused.
     platform: crate::domain::platform_values::PlatformValues,
 }
+
+mod left_out;
 
 /// The tenant's own store for host state secrets: `host-states/<path>` in
 /// the tenant's OpenBao namespace, under `users/<tenant>/` for a person's
@@ -702,6 +708,7 @@ impl HostStateService {
                 };
                 let state_arg = sent.for_host(&first.to_string());
                 let args = serde_json::json!({ "state": state_arg, "check": check });
+                let asked: Vec<String> = nodes.iter().map(ToString::to_string).collect();
                 let fleet = self
                     .dispatch_fleet_with(
                         tenant,
@@ -717,6 +724,15 @@ impl HostStateService {
                 fleet_command_id.get_or_insert(fleet.fleet_command_id);
                 hosts.extend(fleet.hosts.into_iter().map(|h| sent.answered(h)));
                 skipped.extend(fleet.skipped);
+                // An apply stops at the first host that fails, and the fleet
+                // says nothing of the hosts after it (AEGIS ADR-157 D6).
+                for host in asked {
+                    let told = hosts.iter().any(|h: &HostRun| h.node_id == host)
+                        || skipped.iter().any(|(id, _)| *id == host);
+                    if !told {
+                        skipped.push((host, "not applied: an earlier host did not apply".into()));
+                    }
+                }
             }
         }
         for spoke in spokes {
@@ -1898,6 +1914,7 @@ fn summarise(
         fleet_command_id: id.0.to_string(),
         hosts,
         skipped,
+        summary: None,
         changed_hosts,
         failed_hosts,
         not_checked_hosts,
@@ -2081,6 +2098,8 @@ mod tests {
             Ok(false)
         }
     }
+
+    mod left_out_tests;
 
     fn hub_edge(tenant: &TenantId, tools: &[&str]) -> EdgeDaemon {
         EdgeDaemon {

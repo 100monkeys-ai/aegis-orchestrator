@@ -246,6 +246,28 @@ pub struct StandardIamService {
     cache_ttl: Duration,
 }
 
+/// 1 for a realm people sign in to whose settings name none of its own
+/// clients, so that this node takes any client's token as the person's own
+/// session; 0 for one that names them. Set once, at start.
+pub const REALM_TAKES_ANY_CLIENT_METRIC: &str = "aegis_iam_realm_takes_any_client";
+
+/// Report whether `realm`, one that people sign in to, names its `own`
+/// clients. The operators' realm has no such list.
+fn report_first_party_clients(realm: &IdentityRealm, own: &[String]) {
+    if realm.realm_kind == RealmKind::System {
+        return;
+    }
+    let any = own.is_empty();
+    metrics::gauge!(REALM_TAKES_ANY_CLIENT_METRIC, "realm" => realm.realm_slug.clone())
+        .set(if any { 1.0 } else { 0.0 });
+    if any {
+        tracing::error!(
+            realm = %realm.realm_slug,
+            "spec.iam.realms names no first_party_clients for this realm: this node takes a token of ANY client registered there as the person's own session. Name the realm's own clients"
+        );
+    }
+}
+
 impl StandardIamService {
     /// Create a new service from node configuration.
     ///
@@ -264,7 +286,9 @@ impl StandardIamService {
                         first_party_clients
                             .insert(entry.slug.clone(), entry.first_party_clients.clone());
                     }
-                    realms.push(realm_from_config(entry)?);
+                    let realm = realm_from_config(entry)?;
+                    report_first_party_clients(&realm, &entry.first_party_clients);
+                    realms.push(realm);
                 }
             }
         }
@@ -588,72 +612,29 @@ impl StandardIamService {
                 // 2026-12-12) wherever it is used. Until then it is Free.
                 let tier = ZaruTier::Free;
 
-                // Extract per-user tenant_id from custom claim (ADR-097).
-                //
-                // Per ADR-097 every consumer has a deterministic per-user tenant
-                // slug derived from the Keycloak `sub` claim. The claim is the
-                // canonical source; if Keycloak hasn't been configured to emit
-                // it (or emits a malformed value) we DO NOT silently fall back
-                // to the global `zaru-consumer` tenant — that would let one
-                // user's data accidentally land in another's tenant scope.
-                //
-                // A connection's tenant is always its person's own, from
-                // `sub`: the claim is read from the realm's own clients'
-                // tokens only.
-                //
-                // Resolution order:
-                //   1. Use the explicit claim value when it parses as a TenantId.
-                //   2. Otherwise derive the canonical per-user slug from `sub`.
-                //   3. If derivation also fails (e.g. unusable `sub`), reject
-                //      the JWT.
-                let connection = claims
-                    .extra
-                    .get("scope")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(crate::domain::iam::is_connection_scope);
-                let tenant_id = match claims
+                // A person's tenant is `u-{sub}` (ADR-097, Slug Format), taken
+                // from the signed `sub` and from nothing else (zaru
+                // ITEM-1771). Keycloak's own mapper writes the same value, so
+                // a claim that differs is not the platform's, and is said.
+                // A team's tenant is never in this claim: a request names it
+                // and the membership is checked. An unusable `sub` is refused.
+                let tenant_id = crate::domain::tenant::TenantId::for_consumer_user(&claims.sub)
+                    .map_err(|e| IamError::InvalidTenantSlug {
+                        slug: String::new(),
+                        reason: format!("no tenant can be derived from sub: {e}"),
+                    })?;
+                let claimed = claims
                     .extra
                     .get(&self.claims_config.tenant_id)
-                    .and_then(|v| v.as_str())
-                    .filter(|_| !connection)
-                {
-                    Some(slug) => match crate::domain::tenant::TenantId::from_string(slug) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            tracing::warn!(
-                                claim = %self.claims_config.tenant_id,
-                                claim_value = %slug,
-                                error = %e,
-                                sub = %claims.sub,
-                                "tenant_id claim malformed; deriving per-user tenant from `sub`"
-                            );
-                            crate::domain::tenant::TenantId::for_consumer_user(&claims.sub)
-                                .map_err(|de| IamError::InvalidTenantSlug {
-                                    slug: slug.to_string(),
-                                    reason: format!(
-                                        "claim malformed ({e}); fallback derivation from sub also failed: {de}"
-                                    ),
-                                })?
-                        }
-                    },
-                    None => {
-                        if !connection {
-                            tracing::warn!(
-                                claim = %self.claims_config.tenant_id,
-                                sub = %claims.sub,
-                                "tenant_id claim absent from token; deriving per-user tenant from `sub`"
-                            );
-                        }
-                        crate::domain::tenant::TenantId::for_consumer_user(&claims.sub).map_err(
-                            |e| IamError::InvalidTenantSlug {
-                                slug: String::new(),
-                                reason: format!(
-                                    "tenant_id claim absent and per-user derivation from sub failed: {e}"
-                                ),
-                            },
-                        )?
-                    }
-                };
+                    .and_then(|v| v.as_str());
+                if let Some(claimed) = claimed.filter(|c| *c != tenant_id.as_str()) {
+                    tracing::warn!(
+                        claim = %self.claims_config.tenant_id,
+                        claim_value = %claimed,
+                        sub = %claims.sub,
+                        "the token's tenant claim is not its person's tenant; using the person's own"
+                    );
+                }
 
                 Ok(IdentityKind::ConsumerUser {
                     zaru_tier: tier,
@@ -2134,22 +2115,24 @@ mod tests {
         }
     }
 
+    /// zaru ITEM-1771: a person's tenant is always their own. It is derived
+    /// from `sub`.
     #[test]
-    fn consumer_jwt_with_valid_tenant_claim_uses_claim_value() {
+    fn a_consumer_jwt_whose_tenant_claim_names_another_gets_its_own_tenant() {
         let service = make_test_service();
         let realm = consumer_realm();
         let claims = make_claims(
             "abc123",
             serde_json::json!({
                 "zaru_tier": "free",
-                "tenant_id": "u-explicit",
+                "tenant_id": "u-somebody-else",
             }),
         );
 
         let kind = service.resolve_identity_kind(&claims, &realm).unwrap();
         match kind {
             IdentityKind::ConsumerUser { tenant_id, .. } => {
-                assert_eq!(tenant_id.as_str(), "u-explicit");
+                assert_eq!(tenant_id.as_str(), "u-abc123");
             }
             other => panic!("expected ConsumerUser, got {other:?}"),
         }
@@ -2857,16 +2840,15 @@ mod tests {
         }
     }
 
-    /// The realm's own clients' tokens carry the tenant the platform keeps
-    /// for the person (ADR-097); a connection's tenant is the person's own,
-    /// from `sub`.
+    /// Every token's tenant is its person's own, from `sub`: a session of the
+    /// realm's own clients as much as a connection (zaru ITEM-1771).
     #[tokio::test]
-    async fn a_connections_tenant_is_its_persons_own() {
+    async fn a_sessions_and_a_connections_tenant_is_its_persons_own() {
         let service = test_service_with_mcp_realms();
         populate_mcp_realms(&service).await;
         assert_eq!(
             consumer_tenant_of(&service, "zaru-client", "openid agent:list", "u-kept").await,
-            "u-kept"
+            "u-person1"
         );
         for azp in [DCR_CLIENT, "zaru-client"] {
             assert_eq!(

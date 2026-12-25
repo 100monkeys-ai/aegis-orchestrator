@@ -17,6 +17,7 @@ pub mod overview;
 pub mod peer_transport;
 pub mod postgres_repo;
 pub mod round_robin_router;
+pub mod step_room_repo;
 
 pub use adoption_repo::PgExecutionAdoptionRepository;
 pub use cluster_tls::ClusterTls;

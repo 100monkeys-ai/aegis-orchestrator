@@ -74,6 +74,7 @@ pub mod security_context;
 pub mod sensor;
 pub mod server_timing;
 pub mod step_file_store;
+pub(crate) mod step_volumes;
 pub mod storage;
 pub mod telemetry;
 pub mod temporal_client;

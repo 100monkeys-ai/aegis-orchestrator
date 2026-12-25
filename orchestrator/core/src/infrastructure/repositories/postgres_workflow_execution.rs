@@ -198,7 +198,9 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
 
         let final_output_json = execution.final_output.clone();
 
-        sqlx::query(
+        // Only the saving tenant's own run is updated (ADR-056;
+        // aegis-architecture ITEM-315): the last line of the statement.
+        let saved = sqlx::query(
             r#"
             INSERT INTO workflow_executions (
                 id, tenant_id, workflow_id, temporal_workflow_id, temporal_run_id,
@@ -207,7 +209,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, completed_at,
                 initiating_user_sub, initiating_identity_kind, workload_initiator, seal_attestation,
-                security_context_name
+                security_context_name, acknowledged_open_secrets
             )
             VALUES (
                 $1, $2, $3, $4, $5,
@@ -217,10 +219,10 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 $13, $14,
                 CASE WHEN $7 IN ('completed', 'failed', 'cancelled') THEN NOW() ELSE NULL END,
                 $15, $16, $17, $18,
-                $19
+                $19,
+                COALESCE((SELECT w.acknowledged_open_secrets FROM workflows w WHERE w.id = $3), '{}')
             )
             ON CONFLICT (id) DO UPDATE SET
-                tenant_id = EXCLUDED.tenant_id,
                 workflow_id = EXCLUDED.workflow_id,
                 temporal_workflow_id = EXCLUDED.temporal_workflow_id,
                 temporal_run_id = EXCLUDED.temporal_run_id,
@@ -253,7 +255,9 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                     WHEN EXCLUDED.status IN ('completed', 'failed', 'cancelled') THEN '{}'::text[]
                     ELSE workflow_executions.running_states
                 END
-                -- The context the run started under is never changed.
+                -- The context the run started under is never changed, nor is
+                -- what its version's registration had acknowledged by then.
+            WHERE workflow_executions.tenant_id = EXCLUDED.tenant_id
             "#,
         )
         .bind(execution.id.0)
@@ -301,6 +305,15 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         .map_err(|e| {
             RepositoryError::Database(format!("Failed to save workflow execution: {e}"))
         })?;
+        // An id of another tenant's run affects no row: refused, never a
+        // silent success (aegis-architecture ITEM-315).
+        if saved.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "workflow execution {} is not tenant {}'s; nothing was saved",
+                execution.id,
+                tenant_id.as_str()
+            )));
+        }
 
         Ok(())
     }

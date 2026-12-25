@@ -1517,6 +1517,16 @@ impl AgentManifest {
             ));
         }
 
+        // What a manifest may open (AEGIS ADR-169, Update of 2026-12-24).
+        if let Some(refusal) = self
+            .spec
+            .security
+            .as_ref()
+            .and_then(|security| security.network.registration_refusal())
+        {
+            return Err(format!("spec.security.network: {refusal}"));
+        }
+
         // The program an agent carries (AEGIS ADR-005 O7a).
         if let Some(program) = &self.spec.program {
             if let Some(refusal) = program.refusal(&self.spec.tools) {

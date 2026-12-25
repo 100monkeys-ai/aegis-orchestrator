@@ -19,8 +19,8 @@
 //!   mode and on any scheme and port. Each one the list admitted, on the
 //!   agent or on a workflow's Agent state that runs it, keeps a rule for its
 //!   exact host, scheme and port where no rule above admits it. One the list
-//!   did not admit was already refused: it gains nothing and is reported. So
-//!   is one to an address, which no rule can name (D1 rule 2).
+//!   did not admit gains nothing and is reported: it is refused. So is one to
+//!   an address, which no rule can name (D1 rule 2).
 //!
 //! The rewrite is made in `manifest_json`, the record; `manifest_yaml` and
 //! an agent's `security_policy` are then written again from it, as a save
@@ -210,7 +210,7 @@ fn keep_webhook(
     };
     if !admitted.allows(&host) {
         done.unmapped.push(format!(
-            "its webhook to {host} is refused, as it was before: its allowlist does not name that host"
+            "its webhook to {host} is refused: its allowlist does not name that host, and a webhook is delivered only to a host its agent declares"
         ));
         return;
     }

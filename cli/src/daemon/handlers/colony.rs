@@ -41,6 +41,7 @@ use aegis_orchestrator_core::application::team_service::{
     AcceptInvitationCommand, InviteMemberCommand, ProvisionTeamCommand, TeamService,
     TeamServiceError,
 };
+use aegis_orchestrator_core::domain::billing::{SubscriptionStatus, TenantSubscription};
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::team::{
     InvitationStatus, MembershipRole, MembershipStatus, Team, TeamId, TeamInvitationId, TeamSlug,
@@ -137,6 +138,8 @@ pub(crate) struct SubscriptionResponse {
     pub members_used: u32,
     pub members_limit: u32,
     pub seat_count: Option<u32>,
+    /// The team has no plan because its owner's payment is due.
+    pub owner_payment_due: bool,
     pub status: Option<String>,
     pub current_period_end: Option<String>,
     pub is_team: bool,
@@ -1309,6 +1312,7 @@ pub(crate) async fn get_subscription(
         TenantTier::Enterprise | TenantTier::System => u32::MAX,
     };
 
+    let mut payment_due = false;
     let (members_used, is_team) = if kind == TenantKind::Team {
         let team = match resolve_active_team(&state, kind, tenant_id.as_str()).await {
             Ok(Some(t)) => t,
@@ -1332,6 +1336,21 @@ pub(crate) async fn get_subscription(
             }
         };
         let count = repo.count_active(&team.id).await.unwrap_or(0);
+        if let (Ok(owner), Some(billing)) = (
+            aegis_orchestrator_core::domain::tenant::TenantId::for_consumer_user(
+                &team.owner_user_id,
+            ),
+            state.billing_repo.as_ref(),
+        ) {
+            match billing.get_subscription(&owner).await {
+                Ok(sub) => payment_due = owner_payment_due(&effective_tier, sub.as_ref()),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    team_id = %team.id,
+                    "the owner's subscription could not be read; their team is not told of a payment due"
+                ),
+            }
+        }
         (count, true)
     } else {
         (1, false)
@@ -1354,6 +1373,7 @@ pub(crate) async fn get_subscription(
         members_used,
         members_limit,
         seat_count,
+        owner_payment_due: payment_due,
         status,
         current_period_end: period_end,
         is_team,
@@ -1362,6 +1382,15 @@ pub(crate) async fn get_subscription(
 }
 
 // ── helpers ────────────────────────────────────────────────────────────────────
+
+/// Whether a team is without a plan because its owner's own subscription,
+/// which gives the team its tier (ADR-111), is past due.
+fn owner_payment_due(team_tier: &TenantTier, owner: Option<&TenantSubscription>) -> bool {
+    !team_tier.allows_colony()
+        && owner.is_some_and(|sub| {
+            sub.status == SubscriptionStatus::PastDue && sub.tier.allows_colony()
+        })
+}
 
 fn team_kind_for(tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId) -> TenantKind {
     let s = tenant_id.as_str();
@@ -1546,6 +1575,46 @@ mod tests {
             message.contains("not verified") && message.contains("verify it"),
             "the refusal does not tell the person to verify their address: {body}"
         );
+    }
+
+    /// ADR-111: a team's tier is its owner's own subscription, so an owner's
+    /// refused payment takes it to Free. A team with a plan all the same, or
+    /// whose owner never paid for a team, is told nothing.
+    #[test]
+    fn a_team_hears_that_its_owners_payment_is_due_only_when_it_lost_its_plan() {
+        use aegis_orchestrator_core::domain::billing::SubscriptionStatus::{
+            self, Active, Canceled, PastDue,
+        };
+        use TenantTier::{Business, Enterprise, Free, Pro};
+        let owners = |tier: TenantTier, status: SubscriptionStatus| TenantSubscription {
+            tenant_id: TenantId::from_string("u-12345678").unwrap(),
+            stripe_customer_id: "cus_1".to_string(),
+            stripe_subscription_id: Some("sub_1".to_string()),
+            tier,
+            status,
+            current_period_end: None,
+            cancel_at_period_end: false,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            seat_count: 5,
+            user_sub: None,
+        };
+        for (team, owner, due) in [
+            (Free, Some(owners(Business, PastDue)), true),
+            (Free, Some(owners(Enterprise, PastDue)), true),
+            (Business, Some(owners(Business, PastDue)), false),
+            (Free, Some(owners(Pro, PastDue)), false),
+            (Free, Some(owners(Free, PastDue)), false),
+            (Free, Some(owners(Business, Canceled)), false),
+            (Business, Some(owners(Business, Active)), false),
+            (Free, None, false),
+        ] {
+            assert_eq!(
+                owner_payment_due(&team, owner.as_ref()),
+                due,
+                "a {team:?} team, owner {owner:?}"
+            );
+        }
     }
 
     #[test]

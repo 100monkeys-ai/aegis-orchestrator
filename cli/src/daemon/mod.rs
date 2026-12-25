@@ -49,6 +49,7 @@ pub(crate) mod ports;
 pub mod profile_own_server_tools;
 pub mod relay_server;
 pub(crate) mod router;
+pub(crate) mod run_host;
 pub mod run_networks;
 pub mod seal_client;
 pub mod server;

@@ -3527,6 +3527,11 @@ mod credential_tests {
                     !holds_any_part_of(&format!("{shown:?}"), &secret),
                     "{arm}: the {step} step's configuration holds the credential"
                 );
+                // A container handed a credential is given no variable.
+                assert!(
+                    cfg.env.is_empty(),
+                    "{arm}: the {step} step was given an environment"
+                );
                 assert!(
                     stdin_of(cfg).contains(&secret),
                     "{arm}: the {step} step's standard input does not carry the credential"

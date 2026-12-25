@@ -195,11 +195,8 @@ impl ToolInvocationService {
             if let Some(contexts) = call_contexts {
                 // S7: a session whose execution has a record ignores the
                 // call's `_meta.contexts`.
-                let has_record = self
-                    .execution_service
-                    .get_execution_unscoped(execution_id)
-                    .await
-                    .is_ok();
+                // A record that cannot be read refuses the call (ITEM-316).
+                let has_record = self.execution_record(execution_id).await?.is_some();
                 if !has_record {
                     args["contexts"] = contexts_value(contexts);
                 }

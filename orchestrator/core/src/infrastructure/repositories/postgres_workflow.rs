@@ -302,6 +302,16 @@ impl WorkflowRepository for PostgresWorkflowRepository {
         tenant_id: &TenantId,
         workflow: &Workflow,
     ) -> Result<(), RepositoryError> {
+        self.save_registered_for_tenant(tenant_id, workflow, &[])
+            .await
+    }
+
+    async fn save_registered_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow: &Workflow,
+        acknowledged_open_secrets: &[String],
+    ) -> Result<(), RepositoryError> {
         let version = workflow
             .metadata
             .version
@@ -381,10 +391,11 @@ impl WorkflowRepository for PostgresWorkflowRepository {
             })?;
         }
 
-        sqlx::query(
+        let saved = sqlx::query(
             r#"
-            INSERT INTO workflows (id, tenant_id, name, version, scope, description, yaml_source, domain_json, temporal_def_json, status, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+            INSERT INTO workflows (id, tenant_id, name, version, scope, description, yaml_source, domain_json, temporal_def_json, status, updated_at,
+                                   acknowledged_open_secrets)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), $11)
             ON CONFLICT (id) DO UPDATE SET
                 description = EXCLUDED.description,
                 yaml_source = EXCLUDED.yaml_source,
@@ -392,7 +403,9 @@ impl WorkflowRepository for PostgresWorkflowRepository {
                 temporal_def_json = EXCLUDED.temporal_def_json,
                 scope = EXCLUDED.scope,
                 status = EXCLUDED.status,
-                updated_at = NOW()
+                updated_at = NOW(),
+                acknowledged_open_secrets = EXCLUDED.acknowledged_open_secrets
+            WHERE workflows.tenant_id = EXCLUDED.tenant_id
             "#
         )
         .bind(persisted_workflow.id.0)
@@ -405,9 +418,21 @@ impl WorkflowRepository for PostgresWorkflowRepository {
         .bind(&definition_json)
         .bind(&temporal_def_json)
         .bind(status_str)
+        .bind(acknowledged_open_secrets)
         .execute(&mut *tx)
         .await
         .map_err(|e| RepositoryError::Database(format!("Failed to save to workflows: {e}")))?;
+        // ADR-056, defence in depth (aegis-architecture ITEM-315): the update
+        // applies only to the saving tenant's own row. An id of another
+        // tenant's workflow affects nothing; it is refused, and the dropped
+        // transaction keeps nothing of the save.
+        if saved.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "workflow {} is not tenant {}'s; nothing was saved",
+                persisted_workflow.id.0,
+                tenant_id.as_str()
+            )));
+        }
 
         // Also save to shared workflow_definitions table for TypeScript worker
         let def_hash = Self::compute_hash(&temporal_def_json);

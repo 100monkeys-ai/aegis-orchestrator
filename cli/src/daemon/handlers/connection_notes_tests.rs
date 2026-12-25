@@ -12,7 +12,7 @@
 use std::sync::Mutex;
 
 use axum::http::StatusCode;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -69,6 +69,16 @@ impl ConnectionKeycloak for Keycloak {
     async fn user_active(&self, _: &str, _: &str) -> Result<bool, String> {
         Ok(true)
     }
+    async fn holds_session(
+        &self,
+        _: &str,
+        _: &str,
+        client_id: &str,
+        session_id: &str,
+        _: DateTime<Utc>,
+    ) -> Result<bool, String> {
+        Ok(client_id == CLIENT && session_id == SID)
+    }
 }
 
 fn caller(sub: &str) -> ConnectionCaller {
@@ -76,7 +86,9 @@ fn caller(sub: &str) -> ConnectionCaller {
         sub: sub.into(),
         realm: "zaru-consumer".into(),
         client_id: CLIENT.into(),
+        session_id: Some(SID.into()),
         issued_at: Utc::now(),
+        expires_at: Utc::now() + Duration::minutes(30),
         personal: own(sub),
     }
 }

@@ -103,6 +103,11 @@ pub enum FuseDaemonError {
     Io(#[from] std::io::Error),
 }
 
+/// When the root of every volume was last modified, as each mount reports it,
+/// empty or not. It tells a mounted volume from a folder of the node: a step
+/// is refused when the container engine does not see it (`step_volumes`).
+pub const VOLUME_ROOT_MTIME: SystemTime = UNIX_EPOCH;
+
 /// Volume context for a FUSE mount — analogous to `NfsVolumeContext`.
 #[derive(Debug, Clone)]
 pub struct FuseVolumeContext {
@@ -617,7 +622,7 @@ impl FuseFsal {
             size: 4096,
             blocks: 8,
             atime: UNIX_EPOCH,
-            mtime: UNIX_EPOCH,
+            mtime: VOLUME_ROOT_MTIME,
             ctime: UNIX_EPOCH,
             crtime: UNIX_EPOCH,
             kind: FuseFileType::Directory,

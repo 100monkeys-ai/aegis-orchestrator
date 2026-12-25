@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Environment variable guard for execution contexts.
-//!
-//! Prevents orchestrator-internal environment variables from leaking into
-//! agent containers, workflow steps, or any child execution context.
+//! Environment variable guard, where the orchestrator's own environment can
+//! be read: an agent's container, whose environment the orchestrator builds,
+//! and an `env:NAME` reference, which it reads from its own process.
 //! Only explicitly allowlisted AEGIS-prefixed variables and user-defined
-//! variables that pass validation are permitted.
+//! variables that pass validation are permitted there.
+//!
+//! A workflow step or service is not guarded by name (ADR-050 E12): its
+//! container is given what its author declares and the proxy and trust
+//! variables the platform adds, and nothing of the orchestrator's own
+//! environment.
 
 use std::collections::HashMap;
 
-/// Environment variable prefixes that are BLOCKED from being passed to
-/// execution contexts. These are orchestrator-internal variables.
+/// Environment variable prefixes that are BLOCKED from agent containers and
+/// `env:NAME` references. These are orchestrator-internal variables.
 const BLOCKED_PREFIXES: &[&str] = &[
     "DATABASE_",
     "DB_",
@@ -34,8 +38,8 @@ const BLOCKED_PREFIXES: &[&str] = &[
     "RUST_BACKTRACE",
 ];
 
-/// Exact environment variable names that are BLOCKED from being passed
-/// to execution contexts.
+/// Exact environment variable names that are BLOCKED from agent containers
+/// and `env:NAME` references.
 const BLOCKED_EXACT: &[&str] = &[
     "HOME",
     "PATH",
@@ -79,8 +83,8 @@ const ALLOWED_AEGIS_VARS: &[&str] = &[
     "AEGIS_PROMPT_TEMPLATE",
 ];
 
-/// Validates whether an environment variable name is safe to pass to
-/// an execution context (agent container, workflow step, etc.).
+/// Validates whether an environment variable name is safe to pass to an
+/// agent's container, or to read for an `env:NAME` reference.
 ///
 /// Returns `true` if the variable is allowed, `false` if it should be blocked.
 pub fn is_env_var_allowed(key: &str) -> bool {

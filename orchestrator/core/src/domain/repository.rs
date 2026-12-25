@@ -713,6 +713,20 @@ pub trait WorkflowRepository: Send + Sync {
         workflow: &Workflow,
     ) -> Result<(), RepositoryError>;
 
+    /// Save a version as its registration leaves it, with
+    /// `acknowledged_open_secrets`, the [`Workflow::open_secret_variables`]
+    /// the person registering it acknowledged, in place of any it had. A
+    /// version saved any other way has none. A store that keeps no such list
+    /// drops it, so an open step of the version is given no secret.
+    async fn save_registered_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow: &Workflow,
+        _acknowledged_open_secrets: &[String],
+    ) -> Result<(), RepositoryError> {
+        self.save_for_tenant(tenant_id, workflow).await
+    }
+
     async fn find_by_id_for_tenant(
         &self,
         tenant_id: &TenantId,

@@ -3,7 +3,7 @@
 //! Resolves an [`EdgeTarget`] to a concrete `Vec<NodeId>` against the live
 //! tenant-scoped edge population.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::domain::edge::{EdgeDaemonRepository, EdgeGroupRepository, EdgeRouterError, EdgeTarget};
@@ -296,6 +296,26 @@ impl EdgeFleetResolver {
             .into_iter()
             .filter(|id| !reached.contains(id))
             .collect())
+    }
+
+    /// The name a person knows each host of `tenant` by, by the ids a run
+    /// may name it by: its edge's, and those of the spokes that lead to it.
+    /// Empty when they cannot be read.
+    pub async fn host_names(&self, tenant: &TenantId) -> BTreeMap<String, String> {
+        let edges = self.edge_repo.list_by_tenant(tenant).await;
+        let mut names: BTreeMap<String, String> = edges
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|edge| !edge.display_name.is_empty())
+            .map(|edge| (edge.node_id.to_string(), edge.display_name))
+            .collect();
+        let spokes = self.spoke_repo.list_by_tenant(tenant).await;
+        for spoke in spokes.unwrap_or_default() {
+            let edge = spoke.daemon.and_then(|id| names.get(&id.to_string()));
+            let name = edge.cloned().unwrap_or(spoke.name);
+            names.insert(spoke.id.to_string(), name);
+        }
+        names
     }
 
     pub async fn resolve(

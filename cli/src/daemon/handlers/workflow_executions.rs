@@ -645,24 +645,47 @@ pub(crate) async fn get_workflow_execution_handler(
             }
         };
 
+    let waiting_for_room = state
+        .tool_invocation_service
+        .waiting_for_room(&tenant_id, execution_id)
+        .await;
+
     Ok((
         StatusCode::OK,
-        Json(serde_json::json!({
-            "execution_id": execution.id.0,
-            "workflow_id": execution.workflow_id.0,
-            "workflow_name": workflow_name,
-            "status": format!("{:?}", execution.status).to_lowercase(),
-            "current_state": execution.current_state.as_str(),
-            "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-            "started_at": execution.started_at,
-            "last_transition_at": execution.last_transition_at,
-            "blackboard": execution.blackboard.to_json(),
-            "state_outputs": execution.state_outputs,
-            "temporal_workflow_id": temporal_linkage.as_ref().map(|linkage| linkage.temporal_workflow_id.clone()),
-            "temporal_run_id": temporal_linkage.as_ref().map(|linkage| linkage.temporal_run_id.clone()),
-        })),
+        Json(run_answer(
+            &execution,
+            workflow_name,
+            temporal_linkage.as_ref(),
+            waiting_for_room,
+        )),
     )
         .into_response())
+}
+
+/// What `GET /v1/workflows/executions/{id}` answers of a run.
+/// `waiting_for_room` names its states that have no room on a server yet, as
+/// `aegis.workflow.status` answers them.
+fn run_answer(
+    execution: &aegis_orchestrator_core::domain::workflow::WorkflowExecution,
+    workflow_name: Option<String>,
+    temporal_linkage: Option<&WorkflowExecutionTemporalLinkage>,
+    waiting_for_room: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "execution_id": execution.id.0,
+        "workflow_id": execution.workflow_id.0,
+        "workflow_name": workflow_name,
+        "status": format!("{:?}", execution.status).to_lowercase(),
+        "current_state": execution.current_state.as_str(),
+        "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        "waiting_for_room": waiting_for_room,
+        "started_at": execution.started_at,
+        "last_transition_at": execution.last_transition_at,
+        "blackboard": execution.blackboard.to_json(),
+        "state_outputs": execution.state_outputs,
+        "temporal_workflow_id": temporal_linkage.map(|linkage| &linkage.temporal_workflow_id),
+        "temporal_run_id": temporal_linkage.map(|linkage| &linkage.temporal_run_id),
+    })
 }
 
 /// The run's tenant may read its artifacts; any other request, and a run it
@@ -1993,6 +2016,56 @@ mod cancel_ends_goal_tests {
             "goal_not_open",
             "a following starting call is refused"
         );
+    }
+}
+
+#[cfg(test)]
+mod run_answer_tests {
+    use super::*;
+    use aegis_orchestrator_core::domain::workflow::WorkflowExecution;
+    use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
+
+    /// zaru ITEM-1939: Zaru Web's run page reads this route, so the steps
+    /// that wait for room on a server are in its answer.
+    #[test]
+    fn a_runs_answer_says_which_steps_wait_for_room() {
+        let workflow = WorkflowParser::parse_yaml(
+            r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: ci
+  version: "1.0.0"
+spec:
+  initial_state: CHECK
+  states:
+    CHECK:
+      kind: Agent
+      agent: coder-v1
+      input: "check"
+      transitions: []
+"#,
+        )
+        .expect("the fixture workflow parses");
+        let run = WorkflowExecution::new(
+            &workflow,
+            ExecutionId::new(),
+            serde_json::json!({}),
+            "aegis-system-operator".to_string(),
+        );
+        let waiting = vec![serde_json::json!({
+            "state": "CHECK",
+            "sentence": "Step CHECK waits for a server with 8 GiB and 4 CPUs free.",
+        })];
+
+        let answer = run_answer(&run, Some("ci".to_string()), None, waiting.clone());
+        println!("GET /v1/workflows/executions/{{id}}: {answer}");
+        assert_eq!(answer["waiting_for_room"], serde_json::json!(waiting));
+        assert_eq!(answer["workflow_name"], "ci");
+        assert_eq!(answer["current_state"], "CHECK");
+
+        let answer = run_answer(&run, None, None, Vec::new());
+        assert_eq!(answer["waiting_for_room"], serde_json::json!([]));
     }
 }
 

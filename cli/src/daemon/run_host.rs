@@ -1,0 +1,196 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! Whether this host can run an agent or a workflow step (ADR-152 D9.2;
+//! aegis-architecture ITEM-362).
+//!
+//! Each runs in a container, whose volumes the host's FUSE daemon mounts. The
+//! daemon answers its own port without either, so a host that has lost one
+//! looks well while every run sent to it fails. Both are the host's own and
+//! shared with no other, so their loss takes this node, and only it, out of
+//! the balancer.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use aegis_orchestrator_core::presentation::grpc::health::ReadinessCheck;
+use tokio::time::MissedTickBehavior;
+use tracing::{error, info};
+
+/// How often each part is asked.
+const ROUND_EVERY: Duration = Duration::from_secs(10);
+/// How long one answer may take.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+/// How many answers must be missing, one after the other, before the part
+/// counts as lost: longer than either takes to restart.
+const ROUNDS_TO_JUDGE: u32 = 3;
+/// 1 while the part `part` of this host answers, 0 once it counts as lost.
+const PART_UP_METRIC: &str = "aegis_run_host_part_up";
+
+struct Part {
+    name: &'static str,
+    /// What `/health/ready` says once it is lost.
+    lost: &'static str,
+    answers: ReadinessCheck,
+    /// Answers missing in a row.
+    missed: AtomicU32,
+}
+
+/// The parts of this host that a run needs.
+pub(crate) struct RunHost {
+    parts: Vec<Part>,
+    answer_within: Duration,
+}
+
+impl RunHost {
+    /// `fuse`: the host's FUSE daemon, `None` when the daemon uses none.
+    pub(crate) fn new(podman: ReadinessCheck, fuse: Option<ReadinessCheck>) -> Self {
+        let part = |name, lost, answers| Part {
+            name,
+            lost,
+            answers,
+            missed: AtomicU32::new(0),
+        };
+        let mut parts = vec![part("podman", "podman_unreachable", podman)];
+        parts.extend(fuse.map(|fuse| part("fuse", "fuse_daemon_unreachable", fuse)));
+        Self {
+            parts,
+            answer_within: ANSWER_WITHIN,
+        }
+    }
+
+    /// Ask every part once.
+    async fn round(&self) {
+        for part in &self.parts {
+            let answered = tokio::time::timeout(self.answer_within, (part.answers)())
+                .await
+                .unwrap_or(false);
+            let before = part.missed.load(Ordering::Relaxed);
+            let missed = if answered {
+                0
+            } else {
+                before.saturating_add(1)
+            };
+            part.missed.store(missed, Ordering::Relaxed);
+            if answered && before >= ROUNDS_TO_JUDGE {
+                info!(part = part.name, "this host can run containers again");
+            } else if missed == ROUNDS_TO_JUDGE {
+                error!(
+                    part = part.name,
+                    "this host cannot run agents or workflow steps: it does not answer"
+                );
+            }
+            let up = missed < ROUNDS_TO_JUDGE;
+            metrics::gauge!(PART_UP_METRIC, "part" => part.name).set(if up { 1.0 } else { 0.0 });
+        }
+    }
+
+    /// Why no run can start on this host, if so.
+    pub(crate) fn unfit(&self) -> Option<&'static str> {
+        self.parts
+            .iter()
+            .find(|part| part.missed.load(Ordering::Relaxed) >= ROUNDS_TO_JUDGE)
+            .map(|part| part.lost)
+    }
+
+    /// A host whose Podman has been lost.
+    #[cfg(test)]
+    pub(crate) async fn without_podman() -> Self {
+        use aegis_orchestrator_core::presentation::grpc::health::readiness_check;
+        let host = Self::new(readiness_check(|| async { false }), None);
+        for _ in 0..ROUNDS_TO_JUDGE {
+            host.round().await;
+        }
+        host
+    }
+
+    /// Ask every part from now on, for as long as the daemon runs.
+    pub(crate) fn spawn(self: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(ROUND_EVERY);
+            every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                self.round().await;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RunHost, ROUNDS_TO_JUDGE};
+    use aegis_orchestrator_core::presentation::grpc::health::{readiness_check, ReadinessCheck};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// A part whose answer the test sets.
+    fn part(answers: &Arc<AtomicBool>) -> ReadinessCheck {
+        let answers = answers.clone();
+        readiness_check(move || {
+            let answers = answers.clone();
+            async move { answers.load(Ordering::Relaxed) }
+        })
+    }
+
+    async fn rounds(host: &RunHost, count: u32) {
+        for _ in 0..count {
+            host.round().await;
+        }
+    }
+
+    /// ADR-152 D9.2: a host that cannot reach Podman runs nothing, though the
+    /// daemon on it answers. One missed answer is no loss, and the first good
+    /// one ends it.
+    #[tokio::test]
+    async fn a_lost_engine_makes_the_host_unfit_and_the_first_answer_ends_it() {
+        let podman = Arc::new(AtomicBool::new(true));
+        let host = RunHost::new(part(&podman), None);
+        rounds(&host, ROUNDS_TO_JUDGE).await;
+        assert_eq!(host.unfit(), None);
+
+        podman.store(false, Ordering::Relaxed);
+        rounds(&host, ROUNDS_TO_JUDGE - 1).await;
+        assert_eq!(host.unfit(), None, "judged too soon");
+        rounds(&host, 1).await;
+        assert_eq!(host.unfit(), Some("podman_unreachable"));
+
+        podman.store(true, Ordering::Relaxed);
+        rounds(&host, 1).await;
+        assert_eq!(host.unfit(), None);
+    }
+
+    #[tokio::test]
+    async fn misses_that_do_not_follow_each_other_are_no_loss() {
+        let podman = Arc::new(AtomicBool::new(true));
+        let host = RunHost::new(part(&podman), None);
+        for _ in 0..ROUNDS_TO_JUDGE {
+            podman.store(false, Ordering::Relaxed);
+            rounds(&host, ROUNDS_TO_JUDGE - 1).await;
+            podman.store(true, Ordering::Relaxed);
+            rounds(&host, 1).await;
+        }
+        assert_eq!(host.unfit(), None);
+    }
+
+    #[tokio::test]
+    async fn a_lost_fuse_daemon_makes_the_host_unfit() {
+        let (podman, fuse) = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let host = RunHost::new(part(&podman), Some(part(&fuse)));
+        rounds(&host, ROUNDS_TO_JUDGE).await;
+        assert_eq!(host.unfit(), Some("fuse_daemon_unreachable"));
+    }
+
+    /// A wedged engine takes the connection and never answers.
+    #[tokio::test]
+    async fn a_part_that_hangs_has_not_answered() {
+        let mut host = RunHost::new(readiness_check(std::future::pending::<bool>), None);
+        host.answer_within = Duration::from_millis(5);
+        rounds(&host, ROUNDS_TO_JUDGE).await;
+        assert_eq!(host.unfit(), Some("podman_unreachable"));
+    }
+}

@@ -717,6 +717,8 @@ struct Setup {
     remote_servers: Vec<String>,
     /// The workflow the executions' workflow run belongs to, if any.
     workflow_id: Option<uuid::Uuid>,
+    /// The network the caller narrowed that run to, if any (zaru ITEM-906).
+    run_network: Option<Value>,
     /// The approval gate, if enabled.
     approvals: Option<Arc<crate::application::tool_approval_service::ToolApprovalService>>,
     /// The contexts the agent declares, `(service, required)`.
@@ -742,6 +744,7 @@ impl Setup {
             credentials: None,
             remote_servers: Vec::new(),
             workflow_id: None,
+            run_network: None,
             approvals: None,
             agent_contexts: Vec::new(),
             contexts: None,
@@ -771,7 +774,10 @@ async fn harness(setup: Setup) -> Harness {
                 status: crate::domain::execution::ExecutionStatus::Running,
                 current_state: crate::domain::workflow::StateName::new("START").unwrap(),
                 blackboard: crate::domain::workflow::Blackboard::new(),
-                input: json!({}),
+                input: match &setup.run_network {
+                    Some(network) => json!({ "run_network": network }),
+                    None => json!({}),
+                },
                 state_outputs: HashMap::new(),
                 final_output: None,
                 started_at: chrono::Utc::now(),
@@ -4301,6 +4307,174 @@ impl Harness {
     }
 }
 
+/// What an agent of a run narrowed by a `network` is refused (AEGIS ADR-169,
+/// Update of 2026-12-23): each starts something, fetches, or changes what a
+/// later run does.
+const REFUSED_IN_A_NARROWED_RUN: [&str; 37] = [
+    "web.fetch",
+    "web.search",
+    "aegis.agent.archive",
+    "aegis.agent.create",
+    "aegis.agent.demote",
+    "aegis.agent.generate",
+    "aegis.agent.promote",
+    "aegis.agent.unarchive",
+    "aegis.agent.update",
+    "aegis.document.render",
+    "aegis.execute.intent",
+    "aegis.goal.cancel",
+    "aegis.goal.create",
+    "aegis.goal.evaluate",
+    "aegis.schedule.create",
+    "aegis.schedule.delete",
+    "aegis.schedule.pause",
+    "aegis.schedule.resume",
+    "aegis.schedule.run_now",
+    "aegis.schedule.update",
+    "aegis.script.delete",
+    "aegis.script.save",
+    "aegis.script.update",
+    "aegis.task.cancel",
+    "aegis.task.execute",
+    "aegis.workflow.archive",
+    "aegis.workflow.cancel",
+    "aegis.workflow.create",
+    "aegis.workflow.demote",
+    "aegis.workflow.generate",
+    "aegis.workflow.promote",
+    "aegis.workflow.run",
+    "aegis.workflow.signal",
+    "aegis.workflow.unarchive",
+    "aegis.workflow.update",
+    "aegis.identity.binding.put",
+    "aegis.identity.issuer.put",
+];
+
+/// Of `tools`, those whose refusal to the run's agent
+/// does not say the run is narrowed, `run_network` being what its input holds.
+async fn not_refused_as_narrowed(
+    tools: &[&'static str],
+    run_network: Option<Value>,
+) -> Vec<String> {
+    let mut others = Vec::new();
+    for &tool in tools {
+        let h = harness(Setup {
+            workflow_id: Some(uuid::Uuid::new_v4()),
+            run_network: run_network.clone(),
+            agent_tools: vec![tool],
+            ..Setup::gateway("http://127.0.0.1:1")
+        })
+        .await;
+        // The text the agent's model is given, not only the caller's answer.
+        let answer = match h.call_with(h.execution, tool, json!({})).await {
+            Ok(value) => value.to_string(),
+            Err(refusal) => refusal.to_string(),
+        };
+        if !answer.contains("narrowed") {
+            others.push(format!("{tool}: {answer}"));
+        }
+    }
+    others
+}
+
+/// An agent's run changes no identity and answers no step that waits for a
+/// person, narrowed or not: those refusals come first and have their own
+/// sentences.
+fn but_identity(others: Vec<String>) -> Vec<String> {
+    others
+        .into_iter()
+        .filter(|answer| {
+            !(answer.starts_with("aegis.identity.") && answer.contains("a person's own call")
+                || answer.starts_with("aegis.workflow.signal:")
+                    && answer.contains("a person must answer"))
+        })
+        .collect()
+}
+
+/// An agent of a narrowed run is refused every tool that would go past the
+/// run's network, in a sentence that says the run is narrowed.
+#[tokio::test]
+async fn an_agent_of_a_narrowed_run_is_refused_what_would_go_past_its_network() {
+    let let_through = but_identity(
+        not_refused_as_narrowed(&REFUSED_IN_A_NARROWED_RUN, Some(json!({ "egress": [] }))).await,
+    );
+    assert!(let_through.is_empty(), "not refused: {let_through:#?}");
+}
+
+/// A `network` that cannot be read still narrows the run.
+#[tokio::test]
+async fn a_run_whose_network_cannot_be_read_is_held_as_a_narrowed_one() {
+    let let_through = but_identity(
+        not_refused_as_narrowed(&REFUSED_IN_A_NARROWED_RUN, Some(json!("open"))).await,
+    );
+    assert!(let_through.is_empty(), "not refused: {let_through:#?}");
+}
+
+/// An agent of a run nobody narrowed still gets each tool's own answer.
+#[tokio::test]
+async fn an_agent_of_a_run_that_is_not_narrowed_is_not_refused_as_one() {
+    let tools = ["web.fetch", "web.search"];
+    let own_answers = not_refused_as_narrowed(&tools, None).await;
+    assert_eq!(own_answers.len(), tools.len(), "{own_answers:?}");
+}
+
+/// A harness child of a narrowed run has no execution of its own: its record
+/// names the run it is held with.
+#[tokio::test]
+async fn a_harness_child_of_a_narrowed_run_is_refused_as_the_runs_agents_are() {
+    use crate::domain::harness::{
+        HarnessExecution, HarnessExecutionId, HarnessParent, HarnessProfiles, HarnessRepository,
+        HarnessState, HarnessUsage,
+    };
+    use crate::infrastructure::repositories::postgres_harness::InMemoryHarnessRepository;
+
+    for (run_network, refused) in [(Some(json!({})), true), (None, false)] {
+        let h = harness(Setup {
+            workflow_id: Some(uuid::Uuid::new_v4()),
+            run_network,
+            ..Setup::gateway("http://127.0.0.1:1")
+        })
+        .await;
+        let run = h.executions.0.lock().unwrap()[&h.execution]
+            .input
+            .workflow_execution_id
+            .expect("the run");
+        let child = HarnessExecution {
+            id: HarnessExecutionId::new(),
+            tenant_id: h.tenant.clone(),
+            parent: HarnessParent::WorkflowExecution {
+                id: run,
+                state: "START".to_string(),
+            },
+            root_person: Some(USER.to_string()),
+            root_run: Some(run),
+            security_context_name: CONTEXT.to_string(),
+            profile: HarnessProfiles::built_in().get("codex").unwrap().clone(),
+            image: "node".to_string(),
+            task: "print 1".to_string(),
+            working_volume_id: crate::domain::shared_kernel::VolumeId::new(),
+            node_id: "node-1".to_string(),
+            endpoint: None,
+            state: HarnessState::Running,
+            exit_code: None,
+            error: None,
+            usage: HarnessUsage::default(),
+            started_at: chrono::Utc::now(),
+            ended_at: None,
+        };
+        let children = Arc::new(InMemoryHarnessRepository::default());
+        children.insert(&child).await.unwrap();
+        let service = h.service.with_harness_children(children);
+        let refusal = service
+            .narrowed_run_refusal(&h.tenant, ExecutionId(child.id.0), "web.fetch")
+            .await;
+        assert_eq!(
+            refusal.is_some_and(|sentence| sentence.contains("narrowed")),
+            refused
+        );
+    }
+}
+
 /// S11e: a call whose `_context` names one of two chosen bindings carries
 /// that binding's credential; `_context` is in the narrative's requested
 /// line and never reaches the gateway.
@@ -5263,6 +5437,90 @@ async fn an_answered_bound_listing_still_adds_the_bound_servers_tools() {
     let listed = h.list_with_meta(&token, Some(meta), "n-1").await.unwrap();
     assert_eq!(names(&listed), vec![lookup]);
     assert_carbon_forge_was_listed(&stub);
+}
+
+/// An operator's federated record that grants the escalation's role.
+struct OperatorOnRecord;
+
+#[async_trait]
+impl crate::domain::operator_escalation::OperatorRoleLookup for OperatorOnRecord {
+    async fn lookup(
+        &self,
+        _: &str,
+    ) -> Result<
+        crate::domain::operator_escalation::OperatorRecord,
+        crate::domain::operator_escalation::RoleLookupError,
+    > {
+        Ok(crate::domain::operator_escalation::OperatorRecord::Found {
+            aegis_role: Some("aegis:operator".to_string()),
+        })
+    }
+}
+
+/// Zaru ADR-0069 D7: under an operator escalation the context-tools listing
+/// answers a chosen server's tools that only the person's plan context
+/// admits, as a call of one is admitted: what is listed is what may be
+/// called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_escalated_sessions_context_listing_holds_what_its_call_is_admitted_to() {
+    use crate::application::operator_escalation_service::{
+        OperatorEscalationService, RedeemingKey,
+    };
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let (mut h, binding) = carbon_forge_harness(&url, &tls, &vault).await;
+    let mut plan = security_context(&["carbon-forge.*"]);
+    plan.name = "zaru-free".to_string();
+    h.service.security_context_repo.save(plan).await.unwrap();
+    let escalations = Arc::new(
+        OperatorEscalationService::new(
+            Arc::new(
+                crate::infrastructure::repositories::postgres_operator_escalation::InMemoryOperatorEscalationRepository::new(),
+            ),
+            crate::domain::node_config::OperatorEscalationConfig::default(),
+        )
+        .with_role_lookup(Arc::new(OperatorOnRecord)),
+    );
+    h.service = h.service.with_operator_escalations(escalations.clone());
+    let minted = escalations
+        .mint("system-sub", USER, crate::domain::iam::AegisRole::Operator)
+        .await
+        .unwrap();
+    let escalation = escalations
+        .redeem(
+            &RedeemingKey {
+                api_key_id: uuid::Uuid::new_v4(),
+                user_id: USER.to_string(),
+                has_stored_role: false,
+            },
+            &minted.code,
+        )
+        .await
+        .unwrap();
+    // The operator's context admits no tool of the server.
+    let token = format!("token-{}", uuid::Uuid::new_v4());
+    let session = crate::domain::seal_session::SealSession::new(
+        AgentId::new(),
+        ExecutionId::new(),
+        vec![],
+        token.clone(),
+        security_context(&["aegis.*"]),
+        h.tenant.clone(),
+    )
+    .with_principal_metadata(Some(USER.to_string()), Some(USER.to_string()), None, None)
+    .with_operator_escalation(crate::domain::seal_session::SealOperatorEscalation {
+        escalation_id: escalation.id,
+        aegis_role: escalation.aegis_role.clone(),
+    });
+    h.sessions.save(session).await.unwrap();
+    let lookup = format!("{CARBON_FORGE}.lookup");
+    let meta = json!({ "contexts": { CARBON_FORGE: binding.0.to_string() } });
+
+    let called = h.route_with_meta(&token, &lookup, Some(meta.clone())).await;
+    assert!(called.is_ok(), "the call is not admitted: {called:?}");
+    let listed = h.list_with_meta(&token, Some(meta), "n-1").await.unwrap();
+    assert_eq!(names(&listed), vec![lookup]);
 }
 
 /// A `zaru-*` context's patterns as a plan grants them: no `<name>.*` of

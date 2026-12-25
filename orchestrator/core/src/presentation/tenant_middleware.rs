@@ -95,7 +95,6 @@ fn is_tenant_exempt(path: &str) -> bool {
         || path.starts_with("/v1/dispatch-gateway")
         || path.starts_with("/v1/seal/")
         || path.starts_with("/v1/webhooks/")
-        || path == "/v1/temporal-events"
         || path.starts_with("/v1/edge/daemon-releases/self")
 }
 
@@ -812,7 +811,8 @@ pub(crate) mod tests {
         assert!(is_tenant_exempt("/v1/seal/attest"));
         assert!(is_tenant_exempt("/v1/seal/invoke"));
         assert!(is_tenant_exempt("/v1/webhooks/github"));
-        assert!(is_tenant_exempt("/v1/temporal-events"));
+        // The legacy route is gone (DEC-170 CLAUSE-975, zaru ITEM-881).
+        assert!(!is_tenant_exempt("/v1/temporal-events"));
         assert!(!is_tenant_exempt("/v1/executions"));
         assert!(!is_tenant_exempt("/v1/agents"));
         assert!(is_tenant_exempt("/v1/edge/daemon-releases/self"));

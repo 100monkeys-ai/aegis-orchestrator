@@ -27,8 +27,12 @@ ARG PANDOC_VERSION=3.12
 ARG PANDOC_SHA256=67d7d011fed8c8543306022b985b9b2499ab9b74818df91d8727c7e9ebc5ba06
 ARG TYPST_VERSION=0.15.1
 ARG TYPST_SHA256=a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c
-ADD https://github.com/jgm/pandoc/releases/download/${PANDOC_VERSION}/pandoc-${PANDOC_VERSION}-linux-amd64.tar.gz /tmp/pandoc.tar.gz
-ADD https://github.com/typst/typst/releases/download/v${TYPST_VERSION}/typst-x86_64-unknown-linux-musl.tar.xz /tmp/typst.tar.xz
+# Fetched in a RUN, so under the network an image.build state declares; an ADD
+# of a URL is fetched by the engine, and such a state refuses it (AEGIS
+# ADR-174 D5). The slim base has no curl, so Python fetches.
+RUN python3 -c "import shutil, sys, urllib.request; [shutil.copyfileobj(urllib.request.urlopen(url), open(path, 'wb')) for url, path in zip(sys.argv[1::2], sys.argv[2::2])]" \
+        "https://github.com/jgm/pandoc/releases/download/${PANDOC_VERSION}/pandoc-${PANDOC_VERSION}-linux-amd64.tar.gz" /tmp/pandoc.tar.gz \
+        "https://github.com/typst/typst/releases/download/v${TYPST_VERSION}/typst-x86_64-unknown-linux-musl.tar.xz" /tmp/typst.tar.xz
 # Each binary is read out of its archive as a file's contents and given its
 # mode here, so nothing changes an owner or a mode of a directory or symlink
 # (the CI runner's build refuses that); the slim base has no xz, so typst's is

@@ -402,6 +402,15 @@ pub(crate) fn judge_input_payload(
     request: &ValidationRequest,
     judge_name: &str,
 ) -> serde_json::Map<String, serde_json::Value> {
+    // What the content's author was asked for, where the request says it. A
+    // request that names none sends its task as the criteria, as a workflow's
+    // validator state does.
+    let authors_task = request
+        .context
+        .as_ref()
+        .and_then(|c| c.get(AUTHORS_TASK))
+        .and_then(|task| task.as_str())
+        .unwrap_or(request.criteria.as_str());
     let mut payload = serde_json::Map::new();
     for prop_name in properties.keys() {
         let value: serde_json::Value = match prop_name.as_str() {
@@ -409,10 +418,10 @@ pub(crate) fn judge_input_payload(
             "generated_manifest" | "output" | "generated_workflow" => {
                 serde_json::Value::String(request.content.clone())
             }
-            // criteria → the user objective / task goal
-            "user_objective" | "task" | "criteria" => {
-                serde_json::Value::String(request.criteria.clone())
-            }
+            // criteria → what the content is scored for
+            "criteria" => serde_json::Value::String(request.criteria.clone()),
+            // the task → what the content's author was asked for
+            "user_objective" | "task" => serde_json::Value::String(authors_task.to_string()),
             // validation_context is always the judge's own name
             "validation_context" => serde_json::Value::String(judge_name.to_string()),
             // every other property: the request's context, by its name, and
@@ -431,6 +440,71 @@ pub(crate) fn judge_input_payload(
         payload.insert(prop_name.clone(), value);
     }
     payload
+}
+
+/// The key of a [`ValidationRequest`]'s context under which it says what the
+/// author of its content was asked for. A judge's `task` or `user_objective`
+/// is that, never the judge's own work: a judge handed "evaluate this
+/// manifest" as the task scores a manifest as a failure to evaluate one.
+pub(crate) const AUTHORS_TASK: &str = "authors_task";
+
+/// What the judges of `aegis.workflow.create` score a manifest for.
+pub(crate) const WORKFLOW_MANIFEST_CRITERIA: &str = "Score the workflow manifest in the output for correctness, transition safety, DDD alignment, and production readiness. Its author was asked to write that manifest, not to evaluate one. A state that names `needs` is entered by no transition: it starts once every state it needs has ended, so a state with no transitions is no dead end when another state needs it. Thresholded validator states must use explicit score-based routing: require `score_below` for low-score outcomes, and reject any state that mixes `on_success` with `score_*` transitions.";
+
+/// The request the judges of `aegis.workflow.create` are started from:
+/// `manifest_yaml` to score, what they score it for and, apart from that,
+/// what its author was asked for, with `task_context` when the create gave
+/// one. `context` is the create's own, an object.
+pub(crate) fn workflow_manifest_judging(
+    manifest_yaml: &str,
+    task_context: &str,
+    mut context: serde_json::Value,
+) -> ValidationRequest {
+    let authors_task = if task_context.trim().is_empty() {
+        "Write an AEGIS workflow manifest.".to_string()
+    } else {
+        format!("Write an AEGIS workflow manifest for this request:\n{task_context}")
+    };
+    context[AUTHORS_TASK] = serde_json::Value::String(authors_task);
+    ValidationRequest {
+        content: manifest_yaml.to_string(),
+        criteria: WORKFLOW_MANIFEST_CRITERIA.to_string(),
+        context: Some(context),
+    }
+}
+
+/// The key of a verdict's metadata under which it names the execution of the
+/// judge that gave it.
+pub(crate) const JUDGE_EXECUTION_ID: &str = "judge_execution_id";
+
+/// `verdict`, naming the judge's execution that gave it, so that whoever
+/// reads a refusal can open the judge's own run.
+fn named_by_its_execution(mut verdict: GradientResult, execution: ExecutionId) -> GradientResult {
+    verdict.metadata.insert(
+        JUDGE_EXECUTION_ID.to_string(),
+        serde_json::Value::String(execution.to_string()),
+    );
+    verdict
+}
+
+/// Each judge's own verdict of `consensus`, for an answer that refuses on
+/// it: the judge, its score and confidence, its reasoning and signals, and
+/// its execution. A score alone tells nobody what to change.
+pub(crate) fn judges_own_verdicts(consensus: &MultiJudgeConsensus) -> serde_json::Value {
+    consensus
+        .individual_results
+        .iter()
+        .map(|(judge, verdict)| {
+            serde_json::json!({
+                "judge_agent_id": judge.0.to_string(),
+                "score": verdict.score,
+                "confidence": verdict.confidence,
+                "reasoning": verdict.reasoning,
+                "signals": verdict.signals,
+                "execution_id": verdict.metadata.get(JUDGE_EXECUTION_ID),
+            })
+        })
+        .collect()
 }
 
 /// The input [`SemanticAgentValidator`] starts its judge with.
@@ -655,7 +729,8 @@ async fn run_judge_once(
                     .last()
                     .ok_or_else(|| anyhow!("Judge completed but has no iterations"))?;
                 let output_str = last_iter.output.as_deref().unwrap_or_default();
-                return Ok(read_judge_verdict(run.judge_name, output_str));
+                let verdict = read_judge_verdict(run.judge_name, output_str);
+                return Ok(verdict.map(|verdict| named_by_its_execution(verdict, exec_id)));
             }
             ExecutionStatus::Failed | ExecutionStatus::Cancelled => {
                 return Err(anyhow!(judge_ended_error(run.judge_name, &exec)));
@@ -1887,6 +1962,80 @@ mod tests {
 /// supervisor runs after each try, passes when the try's last exit code is the
 /// spec's `expected` code (default 0) and fails otherwise.
 #[cfg(test)]
+mod disagreeing_judges_tests {
+    use super::compute_consensus_for_strategy;
+    use crate::domain::agent::AgentId;
+    use crate::domain::validation::GradientResult;
+    use crate::domain::workflow::{ConsensusConfig, ConsensusStrategy};
+    use std::collections::HashMap;
+
+    fn verdict(score: f64, confidence: f64) -> (AgentId, GradientResult, f64) {
+        let result = GradientResult {
+            score,
+            confidence,
+            reasoning: String::new(),
+            signals: Vec::new(),
+            metadata: HashMap::new(),
+        };
+        (AgentId::new(), result, 1.0)
+    }
+
+    /// Two judges of equal weight that disagree, one passing at 0.9 and one
+    /// failing at 0.3 under a threshold of 0.7: the score and the confidence
+    /// `strategy` combines them into, and how many verdicts it kept.
+    fn combined(strategy: ConsensusStrategy, n: Option<usize>) -> (f64, f64, usize) {
+        let config = ConsensusConfig {
+            strategy,
+            threshold: Some(0.7),
+            min_agreement_confidence: None,
+            n,
+            min_judges_required: 1,
+            confidence_weighting: None,
+        };
+        let consensus =
+            compute_consensus_for_strategy(vec![verdict(0.9, 0.9), verdict(0.3, 0.6)], &config)
+                .expect("two verdicts combine");
+        (
+            consensus.final_score,
+            consensus.consensus_confidence,
+            consensus.individual_results.len(),
+        )
+    }
+
+    fn assert_combined(strategy: ConsensusStrategy, n: Option<usize>, score: f64, confidence: f64) {
+        let (got_score, got_confidence, kept) = combined(strategy, n);
+        assert!((got_score - score).abs() < 1e-9, "score {got_score}");
+        assert!(
+            (got_confidence - confidence).abs() < 1e-9,
+            "confidence {got_confidence}"
+        );
+        assert_eq!(kept, 2, "both judges' own verdicts are kept");
+    }
+
+    /// The scores' variance, 0.09, is 0.36 of the largest there can be, so
+    /// they agree by 0.64: 0.64 x 0.7 + the mean confidence 0.75 x 0.3.
+    #[test]
+    fn a_weighted_average_lies_between_them_and_is_less_sure() {
+        assert_combined(ConsensusStrategy::WeightedAverage, None, 0.6, 0.673);
+    }
+
+    #[test]
+    fn a_majority_of_one_against_one_is_a_tie() {
+        assert_combined(ConsensusStrategy::Majority, None, 0.5, 0.225);
+    }
+
+    #[test]
+    fn unanimity_fails_on_the_one_that_failed() {
+        assert_combined(ConsensusStrategy::Unanimous, None, 0.0, 0.6);
+    }
+
+    #[test]
+    fn the_best_one_of_two_is_the_surer_pass() {
+        assert_combined(ConsensusStrategy::BestOfN, Some(1), 0.9, 0.9);
+    }
+}
+
+#[cfg(test)]
 mod exit_code_pipeline_tests {
     use super::build_validation_pipeline;
     use crate::application::execution::ExecutionService;
@@ -2312,6 +2461,114 @@ mod judge_input_contract_tests {
         assert_eq!(nulls(&payload), Vec::<String>::new());
         let errors = complaints(schema, &Value::Object(payload));
         assert!(errors.is_empty(), "{}", errors.join("; "));
+    }
+
+    /// The judges of `aegis.workflow.create` are told what the manifest's
+    /// author was asked for, apart from what they score it for. A judge whose
+    /// `task` was the criteria read "evaluate this manifest" as the author's
+    /// task, and scored a sound manifest 0.0 for being a manifest (zaru
+    /// ITEM-2065).
+    #[test]
+    fn workflow_creates_judges_are_told_the_authors_task_apart_from_their_criteria() {
+        let judges = built_in_judges();
+        let manifest = "apiVersion: 100monkeys.ai/v1\nkind: Workflow\n";
+        for (judge, task_property) in [
+            ("code-quality-judge", "task"),
+            ("workflow-generator-judge", "user_objective"),
+        ] {
+            let (_, schema) = judges.iter().find(|(n, _)| n == judge).expect(judge);
+            for (task_context, authors_task) in [
+                ("", "Write an AEGIS workflow manifest."),
+                (
+                    "Back up the database.",
+                    "Write an AEGIS workflow manifest for this request:\nBack up the database.",
+                ),
+            ] {
+                let request = super::workflow_manifest_judging(
+                    manifest,
+                    task_context,
+                    json!({ "task_context": task_context }),
+                );
+                let payload = judge_input_payload(&properties(schema), &request, judge);
+                assert_eq!(payload[task_property], json!(authors_task), "{judge}");
+                assert_eq!(
+                    payload["criteria"],
+                    json!(super::WORKFLOW_MANIFEST_CRITERIA),
+                    "{judge}"
+                );
+                assert_ne!(payload[task_property], payload["criteria"], "{judge}");
+                let errors = complaints(schema, &Value::Object(payload));
+                assert!(errors.is_empty(), "{judge}: {}", errors.join("; "));
+            }
+        }
+    }
+
+    /// A request that names no author's task hands a judge its criteria as
+    /// the task too: a workflow's validator state sends its task there.
+    #[test]
+    fn a_request_naming_no_authors_task_hands_its_criteria_as_the_task() {
+        let judges = built_in_judges();
+        let (_, schema) = judges
+            .iter()
+            .find(|(n, _)| n == "code-quality-judge")
+            .expect("code-quality-judge");
+        let payload =
+            judge_input_payload(&properties(schema), &request(None), "code-quality-judge");
+        assert_eq!(payload["task"], json!("Evaluate this workflow manifest."));
+        assert_eq!(
+            payload["criteria"],
+            json!("Evaluate this workflow manifest.")
+        );
+    }
+
+    /// A verdict names the execution of the judge that gave it, and an answer
+    /// that refuses on the judges carries each one's reasoning, signals and
+    /// execution: a score alone tells nobody what to change (zaru ITEM-2065).
+    #[test]
+    fn a_refusal_carries_each_judges_reasoning_signals_and_execution() {
+        use crate::domain::validation::{GradientResult, MultiJudgeConsensus, ValidationSignal};
+        let judge = super::AgentId(uuid::Uuid::from_u128(1));
+        let execution = super::ExecutionId(uuid::Uuid::from_u128(2));
+        let verdict = super::named_by_its_execution(
+            GradientResult {
+                score: 0.0,
+                confidence: 0.97,
+                reasoning: "The START state has no transitions.".to_string(),
+                signals: vec![ValidationSignal {
+                    category: "correctness".to_string(),
+                    score: 0.0,
+                    message: "COPY is unreachable".to_string(),
+                }],
+                metadata: Default::default(),
+            },
+            execution,
+        );
+        assert_eq!(
+            verdict.metadata.get(super::JUDGE_EXECUTION_ID),
+            Some(&json!(execution.to_string()))
+        );
+        let consensus = MultiJudgeConsensus {
+            final_score: 0.0,
+            consensus_confidence: 0.97,
+            individual_results: vec![(judge, verdict)],
+            strategy: "weighted_average".to_string(),
+            metadata: Default::default(),
+        };
+        assert_eq!(
+            super::judges_own_verdicts(&consensus),
+            json!([{
+                "judge_agent_id": judge.0.to_string(),
+                "score": 0.0,
+                "confidence": 0.97,
+                "reasoning": "The START state has no transitions.",
+                "signals": [{
+                    "category": "correctness",
+                    "score": 0.0,
+                    "message": "COPY is unreachable",
+                }],
+                "execution_id": execution.to_string(),
+            }])
+        );
     }
 
     fn context(output: &str, worker_mounts: Vec<String>) -> ValidationContext {

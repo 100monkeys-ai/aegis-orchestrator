@@ -1766,6 +1766,35 @@ impl AgentRuntime for ContainerRuntime {
                 .insert(id.clone(), pending_grpc_fuse_pairs_outer);
         }
 
+        // A volume whose FUSE mount the engine does not see would be an empty
+        // folder in the agent's container, and nothing would say so (zaru
+        // ITEM-2026). An NFS volume is mounted by the engine itself, at the start.
+        if self.fuse_mount_client.is_some() || self.fuse_daemon.is_some() {
+            for volume in &config.volumes {
+                let mount_point = volume.mount_point.display().to_string();
+                if let Err(error) =
+                    crate::infrastructure::step_volumes::seen(&self.docker, &id, &mount_point).await
+                {
+                    error!(
+                        target: "runtime_spawn",
+                        step = "volume_not_seen",
+                        execution_id = %config.execution_id,
+                        volume_id = %volume.volume_id,
+                        mount_point = %mount_point,
+                        error = %error,
+                        "the container engine does not see a volume; the agent is not started"
+                    );
+                    self.cleanup_spawned_container(&id).await;
+                    return Err(RuntimeError::VolumeMountFailed {
+                        execution_id: config.execution_id.0.to_string(),
+                        volume_id: volume.volume_id.0.to_string(),
+                        mount_point,
+                        error,
+                    });
+                }
+            }
+        }
+
         info!(target: "runtime_spawn", step = "start_container", container_id = %id);
         if let Err(e) = self
             .docker
@@ -3285,6 +3314,153 @@ mod tests {
             vec![(execution_id, mounted.0.to_string())],
             "the volume already mounted is unmounted"
         );
+    }
+
+    /// An engine that creates a container and sees at its volumes' paths a
+    /// folder modified at `modified`; it records each request and starts
+    /// nothing.
+    async fn engine_seeing(
+        socket: std::path::PathBuf,
+        modified: &'static str,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        use axum::http::{Method, StatusCode, Uri};
+        use axum::response::IntoResponse;
+        use base64::Engine as _;
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let seen = seen.clone();
+            async move {
+                let path = uri.path().to_string();
+                seen.lock().unwrap().push(format!("{method} {path}"));
+                if path.ends_with("/version") {
+                    (StatusCode::OK, "{}").into_response()
+                } else if method == Method::GET && path.contains("/images/") {
+                    let image = r#"{"Id":"sha256:0","Config":{"User":""}}"#;
+                    (StatusCode::OK, image).into_response()
+                } else if path.ends_with("/containers/create") {
+                    let created = r#"{"Id":"fake-container","Warnings":[]}"#;
+                    (StatusCode::CREATED, created).into_response()
+                } else if method == Method::HEAD && path.ends_with("/archive") {
+                    let stat = serde_json::json!({
+                        "name": "workspace",
+                        "size": 4096,
+                        "mode": 2_147_484_141_u32,
+                        "mtime": modified,
+                        "linkTarget": "/workspace",
+                    });
+                    let stat = base64::engine::general_purpose::STANDARD.encode(stat.to_string());
+                    (StatusCode::OK, [("X-Docker-Container-Path-Stat", stat)]).into_response()
+                } else if method == Method::DELETE {
+                    StatusCode::NO_CONTENT.into_response()
+                } else {
+                    let missing = r#"{"message":"not in the stand-in"}"#;
+                    (StatusCode::NOT_FOUND, missing).into_response()
+                }
+            }
+        });
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        requests
+    }
+
+    /// zaru ITEM-2026: podman binds the empty folder underneath when a volume's
+    /// mount does not reach it, and says nothing. The agent then worked in an
+    /// empty /workspace. It is not started now; one whose volume the engine
+    /// sees is.
+    #[tokio::test]
+    async fn an_agent_whose_volume_the_engine_does_not_see_is_never_started() {
+        use crate::domain::volume::VolumeId;
+        use crate::infrastructure::aegis_runtime_proto::fuse_mount_service_client::FuseMountServiceClient;
+        use crate::infrastructure::aegis_runtime_proto::fuse_mount_service_server::FuseMountServiceServer;
+
+        for (modified, is_volume) in [
+            ("2026-12-23T11:21:58.680828482-08:00", false),
+            ("1969-12-31T16:00:00-08:00", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("engine.sock");
+            let requests = engine_seeing(socket.clone(), modified).await;
+            let unmounts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let fuse_addr = listener.local_addr().unwrap();
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(FuseMountServiceServer::new(FakeFuseDaemon {
+                        failing: String::new(),
+                        unmounts: unmounts.clone(),
+                    }))
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            let bootstrap = dir.path().join("bootstrap.py");
+            std::fs::write(&bootstrap, "print('never run')\n").unwrap();
+            let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
+                bootstrap_script: bootstrap.display().to_string(),
+                socket_path: Some(socket.display().to_string()),
+                network_mode: None,
+                orchestrator_url: "http://127.0.0.1:9".to_string(),
+                nfs_server_host: None,
+                nfs_port: 2049,
+                nfs_mountport: 2049,
+                event_bus: std::sync::Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+                credential_resolver: std::sync::Arc::new(
+                    crate::infrastructure::image_manager::NodeConfigCredentialResolver::new(
+                        Vec::new(),
+                    ),
+                ),
+                fuse_daemon: None,
+                fuse_mount_prefix: "/tmp/aegis-fuse-mounts".to_string(),
+                fuse_mount_client: Some(
+                    FuseMountServiceClient::connect(format!("http://{fuse_addr}"))
+                        .await
+                        .unwrap(),
+                ),
+            })
+            .await
+            .unwrap();
+            let volume = VolumeId::new();
+            let mut config = sample_runtime_config();
+            let execution_id = config.execution_id.0.to_string();
+            config.volumes = vec![workspace_mount(volume)];
+
+            // The engine starts nothing, so neither spawn succeeds.
+            let refused = crate::domain::runtime::AgentRuntime::spawn(&runtime, config)
+                .await
+                .unwrap_err();
+
+            let requests = requests.lock().unwrap().clone();
+            let asked = |what: &str| requests.iter().any(|request| request.ends_with(what));
+            assert_eq!(
+                asked("/containers/fake-container/start"),
+                is_volume,
+                "{requests:?}"
+            );
+            if is_volume {
+                continue;
+            }
+            match refused {
+                super::RuntimeError::VolumeMountFailed {
+                    volume_id,
+                    mount_point,
+                    ..
+                } => {
+                    assert_eq!(volume_id, volume.0.to_string());
+                    assert_eq!(mount_point, "/workspace");
+                }
+                other => panic!("expected VolumeMountFailed, got {other:?}"),
+            }
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r.starts_with("DELETE ") && r.ends_with("/containers/fake-container")),
+                "the container is removed: {requests:?}"
+            );
+            assert_eq!(
+                *unmounts.lock().unwrap(),
+                vec![(execution_id, volume.0.to_string())],
+                "its volume is unmounted"
+            );
+        }
     }
 
     // ── aegis-architecture ITEM-70 (ADR-047 clause 2): an OpenDAL-backed

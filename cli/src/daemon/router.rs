@@ -62,7 +62,7 @@ use crate::daemon::handlers::credentials::{
     SecretsByPathState, SecretsListState,
 };
 use crate::daemon::handlers::daemon_release::daemon_release_router;
-use crate::daemon::handlers::dispatch::{dispatch_gateway_handler, temporal_events_handler};
+use crate::daemon::handlers::dispatch::dispatch_gateway_handler;
 use crate::daemon::handlers::executions::{
     cancel_execution_handler, delete_execution_handler, get_execution_file_handler,
     get_execution_handler, list_executions_handler, stream_events_handler,
@@ -223,7 +223,6 @@ pub(crate) fn create_router(
             "/v1/workflows/executions/{execution_id}/cancel",
             post(cancel_workflow_execution_handler),
         )
-        .route("/v1/temporal-events", post(temporal_events_handler))
         .route("/v1/seal/attest", post(attest_seal_handler))
         .route("/v1/seal/invoke", post(invoke_seal_handler))
         .route("/v1/seal/tools", get(list_seal_tools_handler))
@@ -820,6 +819,33 @@ pub(crate) async fn hold_identity_to_person_tier(
 
 #[cfg(test)]
 mod tests {
+    /// AEGIS DEC-170 CLAUSE-975 (zaru ITEM-881): the worker reports a run's
+    /// events over `ExecutionEvents` only. The legacy HTTP route is not routed
+    /// and its handler is gone.
+    #[test]
+    fn the_legacy_temporal_events_route_is_gone() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            !src.contains("/v1/temporal-events"),
+            "/v1/temporal-events is still routed"
+        );
+        assert!(
+            !src.contains("temporal_events_handler"),
+            "temporal_events_handler is still named by the router"
+        );
+        let dispatch = include_str!("handlers/dispatch.rs");
+        assert!(
+            !dispatch.contains("fn temporal_events_handler"),
+            "handlers/dispatch.rs still defines temporal_events_handler"
+        );
+        // The `ExecutionEvents` intake holds the listener; no handler reads it.
+        assert!(
+            !include_str!("state.rs").contains("temporal_event_listener"),
+            "AppState still holds the temporal event listener"
+        );
+    }
+
     /// Nothing is deleted (AEGIS ADR-148 A2, its Update of 2026-12-16):
     /// an agent or a workflow leaves its tenant by archive, through
     /// `/status`, and no route deletes one.

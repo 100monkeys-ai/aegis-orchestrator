@@ -553,30 +553,21 @@ async fn validate_workflow(file: PathBuf, output_format: OutputFormat) -> Result
     Ok(())
 }
 
-/// The warned tools this version runs `unattended` whose warning the person
-/// acknowledged: all of them with `--acknowledge-warnings`, else each
+/// The warnings registering this version needs acknowledged, by what
+/// acknowledges each, that the person acknowledged: all of them with `--acknowledge-warnings`, else each
 /// warning shown and confirmed at a terminal. Refused when one is not
 /// acknowledged, or when there is no terminal to ask at.
-fn acknowledge_unattended_warnings(
+fn acknowledge_registration_warnings(
     workflow: &aegis_orchestrator_core::domain::workflow::Workflow,
     acknowledge_all: bool,
     structured: bool,
 ) -> Result<Vec<String>> {
-    use aegis_orchestrator_core::domain::workflow::{
-        check_registration_consent, RegistrationConsent, RegistrationRefusal,
-    };
     use std::io::IsTerminal;
 
-    let warnings = match check_registration_consent(
-        workflow,
-        &RegistrationConsent {
-            authority: true,
-            acknowledged_warnings: Vec::new(),
-        },
-    ) {
-        Err(RegistrationRefusal::Unacknowledged(warnings)) => warnings,
-        _ => return Ok(Vec::new()),
-    };
+    let warnings = workflow.registration_warnings();
+    if warnings.is_empty() {
+        return Ok(Vec::new());
+    }
     if acknowledge_all {
         return Ok(warnings.into_iter().map(|w| w.tool).collect());
     }
@@ -594,13 +585,13 @@ fn acknowledge_unattended_warnings(
     for warning in warnings {
         println!("{}", warning.sentence.yellow());
         let confirmed = dialoguer::Confirm::new()
-            .with_prompt(format!("Register {} unattended anyway?", warning.tool))
+            .with_prompt("Register it anyway?")
             .default(false)
             .interact()?;
         if !confirmed {
             anyhow::bail!(
-                "Not registered: declare approval: ask for {}, or acknowledge its warning.",
-                warning.tool
+                "Not registered: change the manifest, or acknowledge this warning. {}",
+                warning.sentence
             );
         }
         acknowledged.push(warning.tool);
@@ -637,10 +628,11 @@ async fn deploy_workflow(
 
     let workflow_name = workflow.metadata.name.clone();
 
-    // A version that runs an infrastructure tool unattended is registered
-    // with its warning acknowledged: shown here once, never per run (AEGIS
-    // ADR-164, Update of 2026-12-16, item 3).
-    let acknowledged = acknowledge_unattended_warnings(
+    // A version that runs an infrastructure tool unattended, or gives a
+    // secret to a step open to any public host, is registered with its
+    // warning acknowledged: shown here once, never per run (AEGIS ADR-164,
+    // Update of 2026-12-16, item 3; ADR-169, Update of 2026-12-24, item 7).
+    let acknowledged = acknowledge_registration_warnings(
         &workflow,
         acknowledge_warnings,
         output_format.is_structured(),

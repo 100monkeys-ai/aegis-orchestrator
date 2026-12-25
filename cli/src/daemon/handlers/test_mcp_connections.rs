@@ -13,7 +13,50 @@ use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connecti
     ConnectionKind, McpConnectionRow,
 };
 
-use crate::daemon::handlers::mcp_connections::McpConnectionStore;
+use crate::daemon::handlers::mcp_connections::{ConnectionKeycloak, McpConnectionStore};
+
+/// A Keycloak that holds these sessions, as (realm, person, client, session
+/// id), and answers nothing else.
+#[derive(Default)]
+pub(crate) struct HeldSessions(pub(crate) Vec<[String; 4]>);
+
+#[async_trait::async_trait]
+impl ConnectionKeycloak for HeldSessions {
+    async fn client_name(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    async fn delete_consent(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        Err("not asked for here".into())
+    }
+    async fn delete_session(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("not asked for here".into())
+    }
+    async fn clients(&self, _: &str) -> Result<Vec<(String, String, Option<String>)>, String> {
+        Err("not asked for here".into())
+    }
+    async fn has_sessions(&self, _: &str, _: &str) -> Result<bool, String> {
+        Err("not asked for here".into())
+    }
+    async fn delete_client(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("not asked for here".into())
+    }
+    async fn user_active(&self, _: &str, _: &str) -> Result<bool, String> {
+        Err("not asked for here".into())
+    }
+    async fn holds_session(
+        &self,
+        realm: &str,
+        user_id: &str,
+        client_id: &str,
+        session_id: &str,
+        _: DateTime<Utc>,
+    ) -> Result<bool, String> {
+        Ok(self
+            .0
+            .iter()
+            .any(|held| *held == [realm, user_id, client_id, session_id]))
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Connections {

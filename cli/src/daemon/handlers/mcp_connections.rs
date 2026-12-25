@@ -24,7 +24,8 @@
 //! refused with [`pending_sentence`], naming the client, until the person
 //! chooses a workspace under Settings › Connected clients, so nothing runs
 //! in their own workspace by default (Zaru ADR-0088, Update of 2026-12-22,
-//! amending O5). Every call is resolved again: the person
+//! amending O5). Every call is resolved again: Keycloak must hold the
+//! session its token names as this person's with this client, the person
 //! must still be an active member of a team workspace (refused, never moved
 //! to another), and a revoked connection is refused even while its access
 //! token lives. Revoking also deletes the person's Keycloak consent for the
@@ -113,6 +114,33 @@ pub(crate) fn pending_sentence(client_name: &str) -> String {
     )
 }
 
+/// What a call is told while Keycloak does not say whether it holds the
+/// connection's session.
+pub(crate) const CONNECTION_UNCONFIRMED: &str =
+    "Zaru cannot check this connection at the moment. Try again shortly.";
+
+/// How many seconds a call that could not be checked waits before it tries
+/// again.
+const CONNECTION_RETRY_AFTER_SECONDS: &str = "30";
+
+fn connection_unconfirmed_body() -> serde_json::Value {
+    serde_json::json!({
+        "error": "connection_unconfirmed",
+        "message": CONNECTION_UNCONFIRMED,
+    })
+}
+
+/// The answer to a call whose connection could not be checked: 503 with
+/// `Retry-After`, apart from every refusal, so the client keeps its sign-in.
+pub(crate) fn connection_unconfirmed_response() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [("retry-after", CONNECTION_RETRY_AFTER_SECONDS)],
+        Json(connection_unconfirmed_body()),
+    )
+        .into_response()
+}
+
 /// The refusal of a profile chosen for a pending connection before its
 /// workspace.
 pub(crate) const WORKSPACE_FIRST: &str =
@@ -121,14 +149,17 @@ pub(crate) const WORKSPACE_FIRST: &str =
 // ── The caller of a connection ───────────────────────────────────────────────
 
 /// The person and client a connection token names: its `sub`, the realm
-/// that signed it, its `azp`, when it was issued, and the person's own
+/// that signed it, its `azp`, the Keycloak session it was issued on (its
+/// `sid`), when it was issued and when it ends, and the person's own
 /// workspace.
 #[derive(Debug, Clone)]
 pub(crate) struct ConnectionCaller {
     pub(crate) sub: String,
     pub(crate) realm: String,
     pub(crate) client_id: String,
+    pub(crate) session_id: Option<String>,
     pub(crate) issued_at: DateTime<Utc>,
+    pub(crate) expires_at: DateTime<Utc>,
     pub(crate) personal: TenantId,
 }
 
@@ -146,7 +177,14 @@ impl ConnectionCaller {
             sub: identity.sub.clone(),
             realm: identity.realm_slug.clone(),
             client_id,
+            session_id: claims.get("sid").and_then(|v| v.as_str()).map(String::from),
             issued_at,
+            // A token that names no end is given none to come.
+            expires_at: claims
+                .get("exp")
+                .and_then(|v| v.as_i64())
+                .and_then(|exp| DateTime::from_timestamp(exp, 0))
+                .unwrap_or(issued_at),
             personal: resolve_effective_tenant(Some(identity), None),
         })
     }
@@ -306,6 +344,17 @@ pub(crate) trait ConnectionKeycloak: Send + Sync {
     /// Whether the realm holds the user and lets them sign in: a tenant's
     /// or team's realm user is a member while the realm holds them.
     async fn user_active(&self, realm: &str, user_id: &str) -> Result<bool, String>;
+    /// Whether the realm holds the session `session_id` as this person's,
+    /// with this client (by `clientId`) signed in on it, for a token that
+    /// ends at `token_ends`.
+    async fn holds_session(
+        &self,
+        realm: &str,
+        user_id: &str,
+        client_id: &str,
+        session_id: &str,
+        token_ends: DateTime<Utc>,
+    ) -> Result<bool, String>;
 }
 
 #[async_trait::async_trait]
@@ -352,6 +401,18 @@ impl ConnectionKeycloak for KeycloakAdminClient {
             .map_err(|e| e.to_string())?
             .is_some_and(|user| user.enabled != Some(false)))
     }
+    async fn holds_session(
+        &self,
+        realm: &str,
+        user_id: &str,
+        client_id: &str,
+        session_id: &str,
+        token_ends: DateTime<Utc>,
+    ) -> Result<bool, String> {
+        self.holds_client_session(realm, user_id, client_id, session_id, token_ends)
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
 // ── The answers ──────────────────────────────────────────────────────────────
@@ -363,6 +424,11 @@ pub(crate) enum ConnectionLookup {
     Active(Box<McpConnectionRow>),
     /// Revoked in Zaru after its token was issued.
     Revoked,
+    /// The token names no session, or one Keycloak does not hold for its
+    /// person and client: ended, or not theirs.
+    SessionNotHeld,
+    /// Keycloak did not say: neither the connection nor a refusal of it.
+    Unconfirmed,
     /// A tenant's or team's realm user the realm no longer holds, or holds
     /// disabled.
     NotAMember,
@@ -383,43 +449,72 @@ fn lookup_of(row: McpConnectionRow) -> ConnectionLookup {
     }
 }
 
+/// Keycloak did not say, for the reason `error`.
+fn unconfirmed(error: &str) -> ConnectionLookup {
+    tracing::warn!(error, "a connection could not be confirmed with Keycloak");
+    ConnectionLookup::Unconfirmed
+}
+
 /// The connection `caller` is on: its unrevoked one, active once its person
 /// chose a workspace for it and pending until then, or a new one recorded
 /// pending, with no workspace and no profile, when there is none or the last
 /// was revoked before this token was issued (Zaru ADR-0088, Update of
 /// 2026-12-22).
+///
+/// The token's person, client and session must be one sign-in that Keycloak
+/// holds: asked of Keycloak, not read from the token. Without its answer
+/// there is no connection, and no refusal either.
 pub(crate) async fn connection_for_call(
     store: &dyn McpConnectionStore,
     keycloak: Option<&dyn ConnectionKeycloak>,
     caller: &ConnectionCaller,
 ) -> Result<ConnectionLookup, String> {
+    let keycloak = keycloak.ok_or("a connection cannot be confirmed: no Keycloak admin")?;
     // A tenant's or team's realm user is a member of its workspace while
     // the realm holds them, enabled: asked of Keycloak on every call.
     if caller.realm.starts_with("tenant-") || caller.realm.starts_with("team-") {
-        let keycloak =
-            keycloak.ok_or("a realm user's membership cannot be confirmed: no Keycloak admin")?;
-        if !keycloak.user_active(&caller.realm, &caller.sub).await? {
-            return Ok(ConnectionLookup::NotAMember);
+        match keycloak.user_active(&caller.realm, &caller.sub).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(ConnectionLookup::NotAMember),
+            Err(e) => return Ok(unconfirmed(&e)),
         }
     }
-    match store.latest(&caller.sub, &caller.client_id).await? {
-        Some(row) if row.revoked_at.is_none() => return Ok(lookup_of(row)),
-        Some(row) if row.revoked_at.is_some_and(|at| caller.issued_at <= at) => {
-            return Ok(ConnectionLookup::Revoked)
-        }
-        _ => {}
+    let latest = store.latest(&caller.sub, &caller.client_id).await?;
+    if latest
+        .as_ref()
+        .and_then(|row| row.revoked_at)
+        .is_some_and(|at| caller.issued_at <= at)
+    {
+        return Ok(ConnectionLookup::Revoked);
     }
-    let client_name = match keycloak {
-        Some(keycloak) => keycloak
-            .client_name(&caller.realm, &caller.client_id)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "a connected client's name could not be read");
-                None
-            }),
-        None => None,
+    let Some(session_id) = caller.session_id.as_deref() else {
+        return Ok(ConnectionLookup::SessionNotHeld);
+    };
+    let held = keycloak
+        .holds_session(
+            &caller.realm,
+            &caller.sub,
+            &caller.client_id,
+            session_id,
+            caller.expires_at,
+        )
+        .await;
+    match held {
+        Ok(true) => {}
+        Ok(false) => return Ok(ConnectionLookup::SessionNotHeld),
+        Err(e) => return Ok(unconfirmed(&e)),
     }
-    .unwrap_or_else(|| caller.client_id.clone());
+    if let Some(row) = latest.filter(|row| row.revoked_at.is_none()) {
+        return Ok(lookup_of(row));
+    }
+    let client_name = keycloak
+        .client_name(&caller.realm, &caller.client_id)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "a connected client's name could not be read");
+            None
+        })
+        .unwrap_or_else(|| caller.client_id.clone());
     let created_at = Utc::now();
     let row = McpConnectionRow {
         id: Uuid::new_v4(),
@@ -466,6 +561,19 @@ pub(crate) async fn resolve_answer(
             return (
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({"error": "connection_revoked"}),
+            )
+        }
+        // 401, as for a revoked one: the client signs in again.
+        Ok(ConnectionLookup::SessionNotHeld) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({"error": "connection_session_not_held"}),
+            )
+        }
+        Ok(ConnectionLookup::Unconfirmed) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                connection_unconfirmed_body(),
             )
         }
         Ok(ConnectionLookup::NotAMember) => {
@@ -985,6 +1093,9 @@ pub(crate) async fn resolve_mcp_connection_handler(
     let teams = state.tenant_middleware_state();
     let (status, body) =
         resolve_answer(store.as_ref(), keycloak_of(&state), &teams, caller.as_ref()).await;
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return connection_unconfirmed_response();
+    }
     (status, Json(body)).into_response()
 }
 

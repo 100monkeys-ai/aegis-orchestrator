@@ -162,6 +162,19 @@ pub trait StepNetworks: Send + Sync {
         state: &StateName,
         declared: &crate::domain::network_policy::NetworkPolicy,
     ) -> Result<crate::domain::runtime::RunEndpoint, String>;
+    /// The secrets a step may be given that `declared`, as the run's context
+    /// bounds it, opens to any public host: those its version's registration
+    /// acknowledged, as `<STATE>/<VARIABLE>` (AEGIS ADR-169, Update of
+    /// 2026-12-24, item 7). `None` for a step it does not open. By default
+    /// an open step may be given none.
+    async fn open_step_secrets(
+        &self,
+        _run: uuid::Uuid,
+        _tenant_id: &crate::domain::tenant::TenantId,
+        declared: &crate::domain::network_policy::NetworkPolicy,
+    ) -> Result<Option<Vec<String>>, String> {
+        Ok(declared.admits_any_public_host().then(Vec::new))
+    }
     /// Unbind a step at its end.
     async fn release_step(&self, run: uuid::Uuid, endpoint: &crate::domain::runtime::RunEndpoint);
     /// The run's CA certificate, in PEM, for the container at `endpoint`,
@@ -727,7 +740,8 @@ pub trait StepAttachments: Send + Sync {
     /// Before any container: each attachment the workflow execution `run` of
     /// `tenant_id` carries, its volume checked as the run's person's, copied
     /// at its `name` into a volume owned by `run` and created for the step
-    /// `step`. `None`: the run carries none.
+    /// `step`. `None`: the run carries none. Attachments of one name are
+    /// named apart (S4a).
     async fn stage_for_step(
         &self,
         tenant_id: &crate::domain::tenant::TenantId,
@@ -810,7 +824,7 @@ impl StepAttachments for WorkflowRunAttachments {
         run: uuid::Uuid,
         step: ExecutionId,
     ) -> Result<Option<StagedAttachments>, RunAttachmentsError> {
-        use crate::domain::execution::AttachmentRef;
+        use crate::domain::execution::{attachments_named_apart, AttachmentRef};
         use crate::domain::volume::{AccessMode, StorageClass, VolumeOwnership};
         let Some(execution) = self
             .workflow_executions
@@ -854,6 +868,9 @@ impl StepAttachments for WorkflowRunAttachments {
                 ));
             }
         }
+        // The copy holds each file at its name, so two of one name are named
+        // apart; a run `aegis.workflow.run` started has them so already.
+        let attachments = attachments_named_apart(attachments);
         let mut contents = Vec::with_capacity(attachments.len());
         for attachment in &attachments {
             let content = self
@@ -1021,7 +1038,37 @@ impl RunContainerStepUseCase {
         std::collections::HashMap<crate::domain::workspace_secrets::SecretRef, String>,
         RunContainerStepError,
     > {
-        use crate::domain::workspace_secrets::{references, render};
+        use crate::domain::workspace_secrets::{openings, references, render};
+        let holding: std::collections::BTreeMap<String, usize> = input
+            .env
+            .iter()
+            .map(|(variable, value)| (variable.clone(), openings(value)))
+            .filter(|(_, opened)| *opened > 0)
+            .collect();
+        // AEGIS ADR-169, Update of 2026-12-24, item 7: counted as filled in,
+        // so a reference that came with the run's input is seen too, and one
+        // half written.
+        if let (false, Some(networks), Some(run)) = (
+            holding.is_empty(),
+            self.networks.get(),
+            input.workflow_execution_id,
+        ) {
+            let acknowledged = networks
+                .open_step_secrets(run, &input.tenant_id, &input.network)
+                .await
+                .map_err(RunContainerStepError::Refused)?;
+            let state = input.state_name.as_str();
+            if let Some((variable, _)) = acknowledged.and_then(|acknowledged| {
+                holding.iter().find(|(variable, opened)| {
+                    let entry = format!("{state}/{variable}");
+                    acknowledged.iter().filter(|a| **a == entry).count() != **opened
+                })
+            }) {
+                return Err(RunContainerStepError::Refused(format!(
+                    "variable {variable} of step {state} holds a ((secret.…)) that this workflow's registration did not acknowledge, and the step may reach any host: write each reference in the workflow's manifest and register the workflow again, acknowledging the warning, or give the step a network that names its hosts"
+                )));
+            }
+        }
         let mut wanted = Vec::new();
         for value in input.env.values() {
             wanted.extend(
@@ -1858,7 +1905,11 @@ impl RunContainerStepUseCase {
                 env,
                 workdir: input.workdir.clone(),
                 volumes: input.volumes.clone(),
-                resources: input.resources.clone(),
+                // A step that names no size is held to the size it counts
+                // as (ADR-152, Update `steps-by-size-2026-12-23`, P2).
+                resources: Some(crate::domain::step_room::limits_of(
+                    input.resources.as_ref(),
+                )),
                 registry_credentials: input.registry_credentials.clone(),
                 tenant_id: Some(input.tenant_id.clone()),
                 execution_id: input.execution_id,
@@ -2255,6 +2306,178 @@ mod tests {
         use_case
     }
 
+    /// A run network on which a step may reach any public host, its run's
+    /// version registered with these secrets of open steps acknowledged.
+    struct OpenNetwork(&'static [&'static str]);
+
+    #[async_trait]
+    impl StepNetworks for OpenNetwork {
+        async fn place_step(
+            &self,
+            _run: uuid::Uuid,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _state: &StateName,
+            _declared: &crate::domain::network_policy::NetworkPolicy,
+        ) -> Result<crate::domain::runtime::RunEndpoint, String> {
+            Ok(endpoint())
+        }
+
+        async fn release_step(
+            &self,
+            _run: uuid::Uuid,
+            _endpoint: &crate::domain::runtime::RunEndpoint,
+        ) {
+        }
+
+        async fn open_step_secrets(
+            &self,
+            _run: uuid::Uuid,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _declared: &crate::domain::network_policy::NetworkPolicy,
+        ) -> Result<Option<Vec<String>>, String> {
+            Ok(Some(self.0.iter().map(|s| s.to_string()).collect()))
+        }
+    }
+
+    /// AEGIS ADR-169, Update of 2026-12-24, item 7, at the step's start: a
+    /// step open to any host is given a secret only in a variable its
+    /// version's registration acknowledged.
+    #[tokio::test]
+    async fn an_open_step_is_given_only_the_secrets_its_registration_acknowledged() {
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        let at = crate::domain::workspace_secrets::SecretRef::parse("search/key#value")
+            .unwrap()
+            .location(&team);
+        store
+            .write_secret(
+                &at.effective_mount(),
+                at.path(),
+                HashMap::from([("value".to_string(), SensitiveString::new("k3y"))]),
+                &AccessContext::system("test"),
+            )
+            .await
+            .unwrap();
+        let run = |acknowledged: &'static [&'static str], variables: &'static [&'static str]| {
+            let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                "fetch".to_string(),
+                vec![StubOutcome::Success(ok_result(0))],
+            )]));
+            let uc = RunContainerStepUseCase::new(runner.clone())
+                .with_secrets(store.clone(), Arc::new(Proposed(false)));
+            uc.set_step_networks(Arc::new(OpenNetwork(acknowledged)));
+            uc.set_secret_readers(Arc::new(Readers(None)));
+            let mut input = make_input("fetch");
+            input.tenant_id = team.clone();
+            input.env.insert("QUERY".into(), "rust".into());
+            for variable in variables {
+                input
+                    .env
+                    .insert(variable.to_string(), "((secret.search/key#value))".into());
+            }
+            async move { (uc.run(input).await, runner.recorded_configs()) }
+        };
+        // A version stored before, or a reference the run's input brought;
+        // then one beside a variable that was acknowledged.
+        for (acknowledged, variables) in [
+            (&[][..], &["TOKEN"][..]),
+            (&["BUILD/TOKEN"][..], &["TOKEN", "X"][..]),
+            (&["OTHER/TOKEN"][..], &["TOKEN"][..]),
+        ] {
+            let (refused, started) = run(acknowledged, variables).await;
+            let sentence = match refused {
+                Err(RunContainerStepError::Refused(sentence)) => sentence,
+                _ => panic!("{variables:?} with {acknowledged:?} is not refused"),
+            };
+            let variable = variables.last().unwrap();
+            assert!(
+                sentence.contains(&format!("variable {variable} of step BUILD")),
+                "{sentence}"
+            );
+            assert!(sentence.contains("register"), "{sentence}");
+            assert!(started.is_empty(), "no container runs");
+        }
+        let (ran, started) = run(&["BUILD/TOKEN"], &["TOKEN"]).await;
+        ran.expect("the acknowledged variable is filled in");
+        assert_eq!(started[0].env["TOKEN"], "k3y");
+        // An open step that names no secret needs nothing acknowledged.
+        run(&[], &[]).await.0.expect("the step runs");
+    }
+
+    /// What a run's input adds to a variable, as
+    /// `((secret.{{{input.name}}}))` is filled in before core has it: the
+    /// step starts with as many references as its registration acknowledged.
+    #[tokio::test]
+    async fn an_open_steps_variable_holds_as_many_secrets_as_were_acknowledged() {
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        for (reference, value) in [("a#k", "first"), ("b#k", "second")] {
+            let at = crate::domain::workspace_secrets::SecretRef::parse(reference)
+                .unwrap()
+                .location(&team);
+            store
+                .write_secret(
+                    &at.effective_mount(),
+                    at.path(),
+                    HashMap::from([("k".to_string(), SensitiveString::new(value))]),
+                    &AccessContext::system("test"),
+                )
+                .await
+                .unwrap();
+        }
+        let run = |acknowledged: &'static [&'static str], value: &str| {
+            let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                "fetch".to_string(),
+                vec![StubOutcome::Success(ok_result(0))],
+            )]));
+            let uc = RunContainerStepUseCase::new(runner.clone())
+                .with_secrets(store.clone(), Arc::new(Proposed(false)));
+            uc.set_step_networks(Arc::new(OpenNetwork(acknowledged)));
+            uc.set_secret_readers(Arc::new(Readers(None)));
+            let mut input = make_input("fetch");
+            input.tenant_id = team.clone();
+            input.env.insert("TOKEN".into(), value.to_string());
+            async move { (uc.run(input).await, runner.recorded_configs()) }
+        };
+        let one: &[&str] = &["BUILD/TOKEN"];
+        let two: &[&str] = &["BUILD/TOKEN", "BUILD/TOKEN"];
+        for (acknowledged, name) in [
+            (one, "a#k)) ((secret.b#k"),
+            (one, "((secret.b#k"),
+            (one, "a#k)) ((secret."),
+            (two, "a#k"),
+        ] {
+            let (refused, started) = run(acknowledged, &format!("((secret.{name}))")).await;
+            let sentence = match refused {
+                Err(RunContainerStepError::Refused(sentence)) => sentence,
+                _ => panic!("{name} is not refused"),
+            };
+            assert!(
+                sentence.contains("variable TOKEN of step BUILD"),
+                "{name}: {sentence}"
+            );
+            assert!(started.is_empty(), "{name}: no container runs");
+        }
+        let (ran, started) = run(one, "((secret.a#k))").await;
+        ran.expect("one reference, one entry");
+        assert_eq!(started[0].env["TOKEN"], "first");
+        let (ran, started) = run(two, "((secret.a#k)):((secret.b#k))").await;
+        ran.expect("two references, two entries");
+        assert_eq!(started[0].env["TOKEN"], "first:second");
+    }
+
     /// A node whose runtime refuses every run network.
     struct NoPlace;
 
@@ -2584,7 +2807,7 @@ mod tests {
             .unwrap();
         let echo = ContainerStepResult {
             exit_code: 0,
-            stdout: "deployed with cf-T0K3N-value".into(),
+            stdout: "deployed with postgres://zaru:cf-T0K3N-value@db/zaru".into(),
             stderr: String::new(),
             duration_ms: 1,
             collected: Vec::new(),
@@ -2601,10 +2824,19 @@ mod tests {
             "CLOUDFLARE_API_TOKEN".into(),
             "((secret.cloudflare/zaru#api_token))".into(),
         );
+        // Its value is what is taken out, whatever the variable is called.
+        input.env.insert(
+            "DATABASE_URL".into(),
+            "postgres://zaru:((secret.cloudflare/zaru#api_token))@db/zaru".into(),
+        );
         let out = uc.run(input).await.expect("the step runs");
         assert_eq!(
             runner.recorded_configs()[0].env["CLOUDFLARE_API_TOKEN"],
             "cf-T0K3N-value"
+        );
+        assert_eq!(
+            runner.recorded_configs()[0].env["DATABASE_URL"],
+            "postgres://zaru:cf-T0K3N-value@db/zaru"
         );
         assert_eq!(
             runner.recorded_configs()[0]
@@ -2617,7 +2849,7 @@ mod tests {
         );
         assert_eq!(
             out.stdout,
-            "deployed with [secret cloudflare/zaru#api_token]"
+            "deployed with postgres://zaru:[secret cloudflare/zaru#api_token]@db/zaru"
         );
 
         let mut shared = make_input("deploy");
@@ -3430,6 +3662,41 @@ spec:
             DomainEvent::ContainerRun(event) => event,
             other => panic!("expected container run event, got {other:?}"),
         }
+    }
+
+    /// AEGIS ADR-152, Update `steps-by-size-2026-12-23`, P2.
+    #[tokio::test]
+    async fn a_step_that_names_no_size_is_limited_to_one_cpu_and_two_gib() {
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "build".to_string(),
+            vec![
+                StubOutcome::Success(ok_result(0)),
+                StubOutcome::Success(ok_result(0)),
+            ],
+        )]));
+        let use_case = RunContainerStepUseCase::new(runner.clone());
+        use_case
+            .execute(make_input("build"), endpoint())
+            .await
+            .unwrap();
+        let mut sized = make_input("build");
+        sized.resources = Some(crate::domain::runtime::ContainerResources {
+            cpu: None,
+            memory: Some("512Mi".to_string()),
+            timeout: Some(Duration::from_secs(60)),
+        });
+        use_case.execute(sized, endpoint()).await.unwrap();
+
+        let limits: Vec<_> = runner
+            .recorded_configs()
+            .into_iter()
+            .map(|config| config.resources.expect("every step has limits"))
+            .collect();
+        assert_eq!(limits[0].cpu, Some(1000));
+        assert_eq!(limits[0].memory.as_deref(), Some("2Gi"));
+        assert_eq!(limits[1].cpu, Some(1000));
+        assert_eq!(limits[1].memory.as_deref(), Some("512Mi"));
+        assert_eq!(limits[1].timeout, Some(Duration::from_secs(60)));
     }
 
     #[tokio::test]

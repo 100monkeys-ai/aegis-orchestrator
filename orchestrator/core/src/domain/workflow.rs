@@ -465,6 +465,45 @@ impl Workflow {
             .collect()
     }
 
+    /// The secrets of the steps and services that may reach any public host,
+    /// one `<step>/<VARIABLE>` for each reference the variable's value holds:
+    /// what a registration that acknowledged their warnings acknowledged.
+    pub fn open_secret_variables(&self) -> Vec<String> {
+        open_secrets(&self.spec)
+            .into_iter()
+            .flat_map(|(step, variables)| {
+                variables.into_iter().flat_map(move |(variable, value)| {
+                    vec![
+                        format!("{step}/{variable}");
+                        crate::domain::workspace_secrets::openings(&value)
+                    ]
+                })
+            })
+            .collect()
+    }
+
+    /// Every warning registering this version needs acknowledged: one per
+    /// warned tool it runs unattended, then one per step it gives a secret
+    /// and lets reach any public host.
+    pub fn registration_warnings(&self) -> Vec<RegistrationWarning> {
+        let name = &self.metadata.name;
+        let version = self.metadata.version.clone().unwrap_or_default();
+        let tools = self
+            .unattended_warned_tools()
+            .into_iter()
+            .map(|tool| RegistrationWarning {
+                sentence: unattended_warning(name, &version, tool),
+                tool: tool.to_string(),
+            });
+        let steps = open_secrets(&self.spec)
+            .into_iter()
+            .map(|(step, variables)| RegistrationWarning {
+                sentence: open_secret_warning(name, &version, &step, &variables),
+                tool: format!("network:{step}"),
+            });
+        tools.chain(steps).collect()
+    }
+
     /// Create a new Workflow with validation
     pub fn new(metadata: WorkflowMetadata, spec: WorkflowSpec) -> Result<Self, WorkflowError> {
         // Validate: At least one state
@@ -512,6 +551,11 @@ impl Workflow {
         // Validate: a container state's services (AEGIS ADR-169, Update of
         // 2026-12-19, where a service is declared)
         validate_services(&spec)?;
+
+        // Validate: what each declared network opens (AEGIS ADR-169, Update
+        // of 2026-12-24, items 1 and 4)
+        validate_networks(&spec)?;
+        validate_open_secrets(&spec)?;
 
         // Validate: a step's cache and artifacts (AEGIS ADR-050, Update of
         // 2026-12-21, E7 and E8)
@@ -1379,10 +1423,11 @@ impl ApprovalRule {
     }
 }
 
-/// What a person registering a workflow version brings to its `unattended`
-/// declarations: whether they hold the tenant's authority to consent for its
-/// runs (the person in a personal tenant, an owner or admin in a team's),
-/// and the warned tools whose warning they were shown and acknowledged.
+/// What a person registering a workflow version brings to it: whether they
+/// hold the tenant's authority to consent to its `unattended` runs (the
+/// person in a personal tenant, an owner or admin in a team's), and the
+/// warnings they were shown and acknowledged, each by its
+/// [`RegistrationWarning::tool`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegistrationConsent {
     pub authority: bool,
@@ -1409,16 +1454,18 @@ impl std::error::Error for RegistrationRefusal {}
 /// One warning a registration must have acknowledged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RegistrationWarning {
+    /// What acknowledges it: the warned tool's name, or `network:<step>` for
+    /// a step given a secret and open to any public host.
     pub tool: String,
     pub sentence: String,
 }
 
-/// Why a workflow version declaring `unattended` was not registered.
+/// Why a workflow version was not registered without more consent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistrationRefusal {
     /// The registering person does not hold the tenant's authority.
     NoAuthority(String),
-    /// The warnings not acknowledged, one per warned tool.
+    /// The warnings not acknowledged.
     Unacknowledged(Vec<RegistrationWarning>),
 }
 
@@ -1449,31 +1496,48 @@ pub fn unattended_warning(workflow: &str, version: &str, tool: &str) -> String {
     )
 }
 
+/// The warning shown, at registration, before `workflow` `version` is
+/// registered with `step` given a secret in each of `variables`, a name and
+/// its value in the manifest, and open to any public host.
+pub fn open_secret_warning(
+    workflow: &str,
+    version: &str,
+    step: &str,
+    variables: &[(String, String)],
+) -> String {
+    let named = variables
+        .iter()
+        .map(|(variable, value)| {
+            // A template in such a value stands inside its reference.
+            if value.contains("{{") {
+                format!("{variable} (the run's input chooses which secret)")
+            } else {
+                variable.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Step {step} of {workflow} {version} is given a secret in {named} and may reach any host, so whatever runs in it can send that secret to any host. We strongly advise two steps: one that reaches any host and is given no secret, and one that is given the secret and names its hosts."
+    )
+}
+
 /// Whether `workflow` may be registered with the consent it brings: a
-/// version declaring no `unattended` always may; one that does needs the
-/// tenant's authority, and each warned tool it runs unattended needs its
-/// warning acknowledged.
+/// version declaring `unattended` needs the tenant's authority, and each of
+/// its warnings needs acknowledging.
 pub fn check_registration_consent(
     workflow: &Workflow,
     consent: &RegistrationConsent,
 ) -> Result<(), RegistrationRefusal> {
-    if !workflow.declares_unattended() {
-        return Ok(());
-    }
-    if !consent.authority {
+    if workflow.declares_unattended() && !consent.authority {
         return Err(RegistrationRefusal::NoAuthority(
             UNATTENDED_NEEDS_AUTHORITY.to_string(),
         ));
     }
-    let version = workflow.metadata.version.clone().unwrap_or_default();
     let unacknowledged: Vec<RegistrationWarning> = workflow
-        .unattended_warned_tools()
+        .registration_warnings()
         .into_iter()
-        .filter(|tool| !consent.acknowledged_warnings.iter().any(|a| a == tool))
-        .map(|tool| RegistrationWarning {
-            sentence: unattended_warning(&workflow.metadata.name, &version, tool),
-            tool: tool.to_string(),
-        })
+        .filter(|warning| !consent.acknowledged_warnings.contains(&warning.tool))
         .collect();
     if unacknowledged.is_empty() {
         Ok(())
@@ -1779,6 +1843,11 @@ pub struct ContainerService {
     /// reaches; none when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::domain::network_policy::NetworkPolicy>,
+    // AEGIS ADR-152, Update `steps-by-size-2026-12-23`, P2.
+    /// The CPU and memory the service may use: 1 CPU and 2 GiB where it names
+    /// none. A `timeout` has no effect: a service runs as long as its state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ContainerResources>,
 }
 
 /// The longest service name: one DNS label.
@@ -1797,6 +1866,119 @@ fn service_name_refusal(name: &str) -> Option<String> {
             "service name '{name}' is not a DNS label: lowercase letters, digits and '-', starting with a letter, at most 63 characters"
         )
     })
+}
+
+/// Registration refuses a network that opens more than a manifest may
+/// (AEGIS ADR-169, Update of 2026-12-24, items 1 and 4), wherever the
+/// workflow declares it.
+fn validate_networks(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
+    // What each network may open; what an open one may be given is
+    // `validate_open_secrets`'s.
+    let check =
+        |owner: String, policy: Option<&crate::domain::network_policy::NetworkPolicy>| match policy
+            .and_then(|policy| policy.registration_refusal())
+        {
+            Some(reason) => Err(WorkflowError::InvalidNetwork { owner, reason }),
+            None => Ok(()),
+        };
+    check("spec.network".to_string(), spec.network.as_ref())?;
+    let mut names: Vec<&StateName> = spec.states.keys().collect();
+    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    for name in names {
+        let state = &spec.states[name];
+        match &state.kind {
+            StateKind::ContainerRun { network, .. } | StateKind::ImageBuild { network, .. } => {
+                check(format!("the network of state '{name}'"), network.as_deref())?;
+            }
+            StateKind::ParallelContainerRun { steps, .. } => {
+                for step in steps {
+                    check(
+                        format!("the network of step '{name}.{}'", step.name),
+                        step.network.as_ref(),
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        for service in &state.services {
+            check(
+                format!("the network of service '{name}.{}'", service.name),
+                service.network.as_ref(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The variables that hold a secret, with their values, by the step or
+/// service that may reach any public host, as `<STATE>`, `<STATE>.<step>` and
+/// `<STATE>.<service>` (AEGIS ADR-169, Update of 2026-12-24, item 7). A step
+/// with no network of its own has the workflow's; a service has none; a model
+/// step runs with none.
+fn open_secrets(spec: &WorkflowSpec) -> BTreeMap<String, Vec<(String, String)>> {
+    use crate::domain::network_policy::NetworkPolicy;
+    use crate::domain::workspace_secrets::openings;
+    let held = |env: &HashMap<String, String>, network: Option<&NetworkPolicy>| {
+        if !network.is_some_and(NetworkPolicy::admits_any_public_host) {
+            return Vec::new();
+        }
+        env.iter()
+            .filter(|(_, value)| openings(value) > 0)
+            .map(|(variable, value)| (variable.clone(), value.clone()))
+            .collect()
+    };
+    let inherited = spec.network.as_ref();
+    let mut open: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (name, state) in &spec.states {
+        match &state.kind {
+            StateKind::ContainerRun {
+                image,
+                env,
+                network,
+                ..
+            } if !image.starts_with(MODEL_IMAGE_PREFIX) => {
+                open.entry(name.to_string())
+                    .or_default()
+                    .extend(held(env, network.as_deref().or(inherited)));
+            }
+            StateKind::ParallelContainerRun { steps, .. } => {
+                for step in steps {
+                    open.entry(format!("{name}.{}", step.name))
+                        .or_default()
+                        .extend(held(&step.env, step.network.as_ref().or(inherited)));
+                }
+            }
+            _ => {}
+        }
+        for service in &state.services {
+            open.entry(format!("{name}.{}", service.name))
+                .or_default()
+                .extend(held(&service.env, service.network.as_ref()));
+        }
+    }
+    open.retain(|_, variables| !variables.is_empty());
+    for variables in open.values_mut() {
+        variables.sort();
+    }
+    open
+}
+
+/// Registration refuses a variable of an open step that holds a secret and a
+/// template that is not a plain value inside the reference. Every reference
+/// of the manifest is then in the filled-in value too, so a step's start
+/// tells by their number that no other was added.
+fn validate_open_secrets(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
+    for (step, variables) in open_secrets(spec) {
+        for (variable, value) in variables {
+            if !crate::domain::workspace_secrets::templates_only_name_secrets(&value) {
+                return Err(WorkflowError::InvalidNetwork {
+                    owner: format!("variable {variable} of {step}"),
+                    reason: "it holds a ((secret.…)) in a step that may reach any host, so a template in it may only be a plain {{name.path}} inside a closed reference: put any other template in a variable of its own".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Registration refuses a service that cannot run, a `services` list on a
@@ -3320,6 +3502,9 @@ pub enum WorkflowError {
 
     #[error("spec.network's peer rule names service '{service}' on ports {ports:?}, which no state declares")]
     UndeclaredPeerService { service: String, ports: Vec<u16> },
+
+    #[error("{owner} is refused: {reason}")]
+    InvalidNetwork { owner: String, reason: String },
 
     #[error("the concurrency group of {owner} is refused: {reason}")]
     InvalidConcurrencyGroup { owner: String, reason: String },

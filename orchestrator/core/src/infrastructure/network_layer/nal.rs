@@ -668,7 +668,7 @@ impl RunNal {
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let (rule, host, port, protocol, tls) = match decision {
+        let (rule, host, port, protocol, tls, by_name) = match decision {
             Decision::Deny { host, port, reason } => {
                 self.denied(binding, host, port, None, reason);
                 return;
@@ -679,14 +679,15 @@ impl RunNal {
                 port,
                 protocol,
                 tls,
-            } => (rule, host, port, protocol, tls),
+                by_name,
+            } => (rule, host, port, protocol, tls, by_name),
         };
         let address = match &host {
             // An operator preset's address is the operator's to name.
             Destination::Address(address) => *address,
             Destination::Name(name) => {
                 let answers = self.inner.resolver.resolve(name).await.unwrap_or_default();
-                match pin_address(name, &answers, &self.inner.internal) {
+                match pin_address(name, &answers, &self.inner.internal, by_name) {
                     Ok(address) => address,
                     Err(reason) => {
                         self.denied(binding, Some(name.clone()), port, protocol, reason);

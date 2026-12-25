@@ -436,11 +436,9 @@ impl ToolInvocationService {
         // The run's person and its dispatch's choices, as the execution
         // recorded them: never a service account's person (G2,
         // `execution::person_sub`).
-        let execution = self
-            .execution_service
-            .get_execution_unscoped(execution_id)
-            .await
-            .ok();
+        // A record that cannot be read refuses the listing, never listed
+        // as a conversation's (aegis-architecture ITEM-316).
+        let execution = self.execution_record(execution_id).await?;
         let contexts = execution
             .as_ref()
             .map(|execution| {
@@ -1256,10 +1254,9 @@ impl ToolInvocationService {
         chain: crate::domain::execution::ProfileChain,
         tools: Vec<crate::infrastructure::tool_router::ToolMetadata>,
     ) -> Result<Vec<crate::infrastructure::tool_router::ToolMetadata>, SealSessionError> {
-        let named = self
-            .chain_contexts(tenant_id, Some(user_id), &chain)
-            .await
-            .unwrap_or_default();
+        let read = self.chain_contexts(tenant_id, Some(user_id), &chain).await;
+        let profiles_read = read.is_ok();
+        let named = read.unwrap_or_default();
         let names = |key: &str| {
             matches!(
                 named.server(key),
@@ -1321,10 +1318,23 @@ impl ToolInvocationService {
                 }
             }
         }
+        // An active operator escalation adds the operator-only tools beside
+        // the key's profiles, as a call admits them: only when every profile
+        // can be read (AEGIS ADR-140, Update of 2026-12-24).
+        let mut added: Vec<_> = if escalated && profiles_read {
+            kept.iter()
+                .filter(|tool| crate::domain::aegis_presets::added_by_escalation(&tool.name))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         for profile in chain.all() {
             self.narrow_by_profile(tenant_id, Some(user_id), profile, &mut kept)
                 .await;
         }
+        added.retain(|tool| !kept.iter().any(|listed| listed.name == tool.name));
+        kept.extend(added);
         Ok(kept)
     }
 
@@ -1499,15 +1509,19 @@ impl ToolInvocationService {
     ) -> GatewayActing {
         let (contexts, has_execution_record) = match self
             .execution_service
-            .get_execution_unscoped(execution_id)
+            .find_execution_unscoped(execution_id)
             .await
         {
-            Ok(execution) => (
+            Ok(Some(execution)) => (
                 self.remote_tool_former_names
                     .execution_contexts(execution.input.contexts()),
                 true,
             ),
-            Err(_) => (call_contexts.cloned().unwrap_or_default(), false),
+            Ok(None) => (call_contexts.cloned().unwrap_or_default(), false),
+            // A record that cannot be read is held a run's that chose
+            // nothing, so it reaches none of its person's bindings
+            // (aegis-architecture ITEM-316).
+            Err(_) => (Default::default(), true),
         };
         GatewayActing {
             user_id: crate::application::execution::person_sub(caller_identity),
@@ -1602,7 +1616,10 @@ impl ToolInvocationService {
     /// the person's own active binding for the server, no grant); a server
     /// chosen `null`, or not named, is listed with none, so no grant path
     /// opens it. Only those servers' `<server>.<tool>` tools the session's
-    /// security context permits are answered.
+    /// security context permits are answered, and under an operator
+    /// escalation those the person's plan context permits too, as a call's
+    /// are (Zaru ADR-0069 D7). A session whose escalation has ended is
+    /// refused as its calls are (AEGIS ADR-129 D19).
     pub async fn list_context_tools(
         &self,
         envelope: &(impl EnvelopeVerifier + Send + Sync),
@@ -1622,6 +1639,13 @@ impl ToolInvocationService {
         self.seal_middleware
             .check_replay(&session, envelope)
             .await?;
+        let mut admitting = vec![session.security_context.clone()];
+        if self.active_session_escalation(&session).await?.is_some()
+            && session.user_id.is_some()
+            && session.workload.is_none()
+        {
+            admitting.extend(self.escalated_plan(session.zaru_tier.as_deref()).await?);
+        }
         let choices = match meta {
             Some(meta) => super::context_args::parse_contexts(meta)?,
             None => None,
@@ -1635,12 +1659,9 @@ impl ToolInvocationService {
             Some(meta) => super::context_args::parse_meta_profile(meta)?,
             None => None,
         };
-        if self
-            .execution_service
-            .get_execution_unscoped(session.execution_id)
-            .await
-            .is_ok()
-        {
+        // A record that cannot be read is refused too, never listed as a
+        // conversation's (aegis-architecture ITEM-316).
+        if self.execution_record(session.execution_id).await?.is_some() {
             return Err(SealSessionError::InvalidArguments(
                 crate::domain::seal_session::EXECUTION_BOUND_SESSION_MESSAGE.to_string(),
             )
@@ -1676,7 +1697,7 @@ impl ToolInvocationService {
                 &session.tenant_id,
                 session.user_id.clone(),
                 session.agent_id,
-                &session.security_context,
+                &admitting,
                 &choices,
             )
             .await?;
@@ -1684,11 +1705,15 @@ impl ToolInvocationService {
         // named, one listing per binding, and only a server this context
         // and the profile admit. R6: one that cannot be listed is answered
         // with its reason.
+        let own_admitting = admitting
+            .iter()
+            .find(|context| self.admits_own_servers(&context.name))
+            .unwrap_or(&session.security_context);
         let own = self
             .listed_own_mcp_tools(
                 &session.tenant_id,
                 session.user_id.as_deref(),
-                &session.security_context,
+                own_admitting,
                 &choices,
                 own_families.as_deref(),
             )
@@ -1978,7 +2003,13 @@ impl ToolInvocationService {
             return Ok(tools);
         }
         let (listed, unlisted) = self
-            .listed_remote_tools_reporting(tenant_id, user_id, agent_id, security_context, choices)
+            .listed_remote_tools_reporting(
+                tenant_id,
+                user_id,
+                agent_id,
+                std::slice::from_ref(security_context),
+                choices,
+            )
             .await?;
         if let (Some(key), true) = (key, unlisted.is_empty()) {
             self.person_listings
@@ -1993,13 +2024,14 @@ impl ToolInvocationService {
     /// refused, failed or timed out (AEGIS ADR-137 R6, R8, told for every
     /// chosen server, the platform's own as well as a person's). Each chosen
     /// server is listed by its own request, all at once, so one slow or
-    /// failing server neither delays nor hides another.
+    /// failing server neither delays nor hides another. A tool any of
+    /// `security_contexts` permits is answered.
     async fn listed_remote_tools_reporting(
         &self,
         tenant_id: &TenantId,
         user_id: Option<String>,
         agent_id: AgentId,
-        security_context: &crate::domain::security_context::SecurityContext,
+        security_contexts: &[crate::domain::security_context::SecurityContext],
         choices: &serde_json::Map<String, Value>,
     ) -> Result<RemoteListing, SealSessionError> {
         // Every server the node knows: the bindings the call chose, else none.
@@ -2091,7 +2123,9 @@ impl ToolInvocationService {
             .filter(|tool| {
                 self.remote_tool_of(&tool.name)
                     .is_some_and(|(server, _)| chosen.contains(&server))
-                    && security_context.permits_tool_name(&tool.name)
+                    && security_contexts
+                        .iter()
+                        .any(|context| context.permits_tool_name(&tool.name))
             })
             .collect();
         Ok((listed, unlisted))

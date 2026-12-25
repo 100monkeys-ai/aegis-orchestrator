@@ -49,6 +49,59 @@ impl SecretRef {
     }
 }
 
+/// What opens a reference.
+const OPENING: &str = "((secret.";
+
+/// How many references `text` opens, well formed or not.
+pub fn openings(text: &str) -> usize {
+    text.matches(OPENING).count()
+}
+
+/// Whether every template of `text`, a value as a manifest declares it, is a
+/// plain `{{name.path}}` or `{{{name.path}}}` between a reference's opening
+/// and the first `))` after it, and every reference is closed.
+pub fn templates_only_name_secrets(text: &str) -> bool {
+    let mut rest = text;
+    while let Some((before, opened)) = rest.split_once(OPENING) {
+        let Some((inside, after)) = opened.split_once("))") else {
+            return false;
+        };
+        if before.contains("{{") || !only_plain_values(inside) {
+            return false;
+        }
+        rest = after;
+    }
+    !rest.contains("{{")
+}
+
+/// Whether each template of `text` is a plain value: no block, no helper, no
+/// comment. A name with no path may be a helper's, so it is none.
+fn only_plain_values(text: &str) -> bool {
+    let mut rest = text;
+    while let Some((before, opened)) = rest.split_once("{{") {
+        let (opened, close) = match opened.strip_prefix('{') {
+            Some(opened) => (opened, "}}}"),
+            None => (opened, "}}"),
+        };
+        let Some((path, after)) = opened.split_once(close) else {
+            return false;
+        };
+        let names: Vec<&str> = path.trim().split('.').collect();
+        let plain = names.len() > 1
+            && names.iter().all(|name| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            });
+        if !plain || before.ends_with('\\') {
+            return false;
+        }
+        rest = after;
+    }
+    true
+}
+
 /// Every `((secret.PATH#FIELD))` in `text`, with its byte range; a
 /// malformed reference is an error naming it.
 pub fn references(text: &str) -> Result<Vec<(std::ops::Range<usize>, SecretRef)>, String> {

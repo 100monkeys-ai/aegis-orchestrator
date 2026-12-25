@@ -28,6 +28,7 @@ use aegis_orchestrator_core::domain::seal_session::{
 use crate::daemon::api_key_identity::{
     key_hash_prefix, lookup_from_repo, resolve_api_key, ResolvedApiKey,
 };
+use crate::daemon::handlers::mcp_connections::connection_unconfirmed_response;
 use crate::daemon::state::AppState;
 use aegis_orchestrator_core::domain::security_context::security_context::attested_context_name;
 
@@ -446,6 +447,7 @@ async fn authenticate_attest_request(
     {
         ConnectionAttest::NotAConnection => {}
         ConnectionAttest::Refused => return Err(AttestAuthRefusal::Unauthenticated),
+        ConnectionAttest::Unconfirmed => return Err(AttestAuthRefusal::Unconfirmed),
         ConnectionAttest::Pending(sentence) => {
             return Err(AttestAuthRefusal::WorkspaceNotChosen(sentence))
         }
@@ -467,12 +469,16 @@ pub(crate) enum ConnectionAttest {
     /// Not a connection's token: the person's own session.
     NotAConnection,
     /// A connection's token that may not attest: revoked in Zaru after it
-    /// was issued, or no store to resolve it in.
+    /// was issued, on a session Keycloak does not hold, or no store to
+    /// resolve it in.
     Refused,
     /// A connection's token whose connection has no workspace chosen yet:
     /// refused with the sentence naming the client, attesting nothing (Zaru
     /// ADR-0088, Update of 2026-12-22).
     Pending(String),
+    /// A connection's token that Keycloak did not confirm: neither attested
+    /// nor refused, to be tried again.
+    Unconfirmed,
     /// A connection's token: the session acts in the connection's
     /// workspace, as an API key's does, with its profile. Boxed: the
     /// caller is far larger than the other variants.
@@ -537,7 +543,12 @@ pub(crate) async fn connection_attest(
             }
             ConnectionAttest::Pending(pending_sentence(&row.client_name))
         }
-        Ok(ConnectionLookup::Revoked | ConnectionLookup::NotAMember) => ConnectionAttest::Refused,
+        Ok(
+            ConnectionLookup::Revoked
+            | ConnectionLookup::SessionNotHeld
+            | ConnectionLookup::NotAMember,
+        ) => ConnectionAttest::Refused,
+        Ok(ConnectionLookup::Unconfirmed) => ConnectionAttest::Unconfirmed,
         Err(e) => {
             tracing::warn!(target: "aegis::seal::attest", error = %e, "a connection could not be resolved");
             ConnectionAttest::Refused
@@ -552,6 +563,8 @@ pub(crate) enum AttestAuthRefusal {
     /// A connection with no workspace chosen yet: the sentence naming its
     /// client (Zaru ADR-0088, Update of 2026-12-22).
     WorkspaceNotChosen(String),
+    /// A connection that Keycloak did not confirm: to be tried again.
+    Unconfirmed,
 }
 
 /// The answer to a call through a connection with no workspace chosen yet
@@ -833,6 +846,7 @@ pub(crate) async fn attest_seal_handler(
         Err(AttestAuthRefusal::WorkspaceNotChosen(sentence)) => {
             return workspace_not_chosen_response(&sentence)
         }
+        Err(AttestAuthRefusal::Unconfirmed) => return connection_unconfirmed_response(),
         Err(AttestAuthRefusal::Unauthenticated) => {
             (None, AttestingCredential::ApiKey { profile: None })
         }
@@ -1370,6 +1384,7 @@ pub(crate) async fn list_seal_tools_handler(
                 Err(AttestAuthRefusal::WorkspaceNotChosen(sentence)) => {
                     return workspace_not_chosen_response(&sentence)
                 }
+                Err(AttestAuthRefusal::Unconfirmed) => return connection_unconfirmed_response(),
                 Err(AttestAuthRefusal::Unauthenticated) => {
                     return (
                         StatusCode::UNAUTHORIZED,

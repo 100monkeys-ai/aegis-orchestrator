@@ -19,9 +19,14 @@
 //! policy before it starts, and unbound at its end. A step that finds every
 //! address of its run's step network taken on this node waits its turn for
 //! one, first come first served. An image build has one address, as a step
-//! has, and its `RUN` containers share it (AEGIS ADR-174 D5). At the run's
-//! end the
-//! layer detaches, removes both networks and gives their subnets back.
+//! has, and its `RUN` containers share it (AEGIS ADR-174 D5).
+//!
+//! A service network holds one service at a time (Update of 2026-12-23,
+//! services separated; zaru ITEM-1858). A service that finds the run's
+//! service networks taken is given a further one, which the network layer
+//! joins then, and which serves a later service once this one has ended. At
+//! the run's end the layer detaches, removes every network of the run and
+//! gives their subnets back.
 
 use super::forwarder::{self, Listen, CONN_SOCKET, CONTROL_SOCKET, DIAL_SOCKET};
 use super::nal::{ContainerBinding, Dialer, DirectDialer, Resolver, RunNal, Upstream};
@@ -133,7 +138,9 @@ pub struct RunNetworkLayer {
 
 struct Run {
     steps: RunNetwork,
+    /// The first service network.
     services: RunNetwork,
+    further_services: tokio::sync::Mutex<FurtherServices>,
     nal: RunNal,
     /// Each placed container's address, a step's with its hold on one of
     /// `step_addresses`.
@@ -141,19 +148,58 @@ struct Run {
     /// One permit per container address of the step network, given out in
     /// the order they are asked for. Closed when the run ends.
     step_addresses: Arc<Semaphore>,
-    listening: tokio::sync::Mutex<BTreeSet<Listen>>,
+    /// The ports listened on, each at a network-layer address of the run; at
+    /// the unspecified one for a sidecar, which listens on all of its own.
+    listening: tokio::sync::Mutex<BTreeSet<(Ipv4Addr, Listen)>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     control: Option<tokio::sync::Mutex<UnixStream>>,
     sidecar: Option<String>,
     run_dir: Option<PathBuf>,
 }
 
+/// A run's service networks past its first.
+#[derive(Default)]
+struct FurtherServices {
+    /// Made by this process, the network layer on each.
+    made: Vec<RunNetwork>,
+    /// Made by a process that has since died. A service of its own may still
+    /// be on one, so none is given another; they are removed with the run.
+    left: Vec<RunNetwork>,
+}
+
+impl FurtherServices {
+    /// The kind of the next one to make.
+    fn next(&self) -> RunNetworkKind {
+        RunNetworkKind::FurtherServices((self.made.len() + self.left.len()) as u32 + 2)
+    }
+}
+
 impl Run {
+    /// The run's step network, or its first service network.
     fn network(&self, kind: RunNetworkKind) -> &RunNetwork {
         match kind {
             RunNetworkKind::Steps => &self.steps,
-            RunNetworkKind::Services => &self.services,
+            RunNetworkKind::Services | RunNetworkKind::FurtherServices(_) => &self.services,
         }
+    }
+
+    /// Whether a container is placed on `network`.
+    fn is_taken(&self, network: &RunNetwork) -> bool {
+        let in_use = self.in_use.lock();
+        network
+            .subnet
+            .is_some_and(|subnet| in_use.keys().any(|address| subnet.contains(*address)))
+    }
+
+    /// The network layer's address on each network of the run it is on.
+    async fn nal_addresses(&self) -> Vec<Ipv4Addr> {
+        let further = self.further_services.lock().await;
+        [&self.steps, &self.services]
+            .into_iter()
+            .chain(&further.made)
+            .filter_map(|network| network.subnet)
+            .map(|subnet| subnet.nal_address())
+            .collect()
     }
 
     fn subnet(&self, kind: RunNetworkKind) -> Subnet {
@@ -163,18 +209,31 @@ impl Run {
     }
 }
 
-/// [`Dialer`] of a host-process node: a peer on the run's service network
-/// through the sidecar, anything else straight from the host.
+/// The directory of a run whose sidecar has not started yet. Dropped so, the
+/// directory is removed.
+struct UnfinishedRunDir(Option<PathBuf>);
+
+impl Drop for UnfinishedRunDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// [`Dialer`] of a node with a sidecar: an address of a run network through
+/// the sidecar, which is on this run's networks alone, anything else straight
+/// from the host.
 struct SidecarDialer {
     dial_socket: PathBuf,
-    services: Subnet,
+    run_networks: Subnet,
 }
 
 #[async_trait::async_trait]
 impl Dialer for SidecarDialer {
     async fn dial(&self, address: SocketAddr) -> io::Result<Box<dyn Upstream>> {
         match address.ip() {
-            IpAddr::V4(v4) if self.services.contains(v4) => Ok(Box::new(
+            IpAddr::V4(v4) if self.run_networks.contains(v4) => Ok(Box::new(
                 forwarder::dial_through(&self.dial_socket, address).await?,
             )),
             _ => DirectDialer.dial(address).await,
@@ -205,6 +264,13 @@ impl RunNetworkLayer {
             runs: tokio::sync::Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Whether the node names the public addresses of its own servers, which
+    /// a container open to any public host needs (AEGIS ADR-169, Update of
+    /// 2026-12-24, item 5).
+    pub fn names_own_addresses(&self) -> bool {
+        self.internal.names_own_addresses()
     }
 
     /// Keep every run network the engine holds now out of other runs' way:
@@ -329,9 +395,9 @@ impl RunNetworkLayer {
     /// `binding` before it starts; the run's networks are made at its first.
     ///
     /// A step waits up to `wait` for an address when the run's other steps
-    /// on this node hold them all. A service does not wait: a state's
-    /// services are placed together and held until it ends, so two states
-    /// each waiting for the other's would never start.
+    /// on this node hold them all. A service does not wait: it is given a
+    /// service network that holds no other, a further one made for it when
+    /// the run's others are taken.
     ///
     /// A container this node cannot place is counted and logged here, since
     /// the refusal itself goes to its run alone.
@@ -359,9 +425,23 @@ impl RunNetworkLayer {
         let run = self.run(execution_id).await?;
         let hold = match kind {
             RunNetworkKind::Steps => Some(Self::step_address(execution_id, &run, wait).await?),
-            RunNetworkKind::Services => None,
+            RunNetworkKind::Services | RunNetworkKind::FurtherServices(_) => None,
         };
-        let subnet = run.subnet(kind);
+        // Held until the address is taken, so two services placed at once are
+        // not given one network.
+        let mut further = match kind {
+            RunNetworkKind::Steps => None,
+            RunNetworkKind::Services | RunNetworkKind::FurtherServices(_) => {
+                Some(run.further_services.lock().await)
+            }
+        };
+        let network = match &mut further {
+            Some(further) => self.service_network(execution_id, &run, further).await?,
+            None => run.steps.clone(),
+        };
+        let subnet = network
+            .subnet
+            .expect("a run network is made in a subnet of the pool");
         let address = {
             let mut in_use = run.in_use.lock();
             let address = subnet
@@ -370,12 +450,13 @@ impl RunNetworkLayer {
                 .ok_or_else(|| {
                     RunNetworkError::Runtime(format!(
                         "run network {} has no address left for another container",
-                        run.network(kind).name
+                        network.name
                     ))
                 })?;
             in_use.insert(address, hold);
             address
         };
+        drop(further);
         let nal_address = subnet.nal_address();
         run.nal
             .bind_container_at(IpAddr::V4(address), binding, nal_address);
@@ -384,10 +465,72 @@ impl RunNetworkLayer {
             return Err(e);
         }
         Ok(Placement {
-            network: run.network(kind).name.clone(),
+            network: network.name,
             address,
             nal_address,
         })
+    }
+
+    /// A service network of the run that holds no service, made and joined by
+    /// the network layer when every other is taken.
+    async fn service_network(
+        &self,
+        execution_id: uuid::Uuid,
+        run: &Run,
+        further: &mut FurtherServices,
+    ) -> Result<RunNetwork, RunNetworkError> {
+        let free = std::iter::once(&run.services)
+            .chain(&further.made)
+            .find(|network| !run.is_taken(network));
+        if let Some(network) = free {
+            return Ok(network.clone());
+        }
+        // The run ended while this service waited for its turn here.
+        if run.step_addresses.is_closed() {
+            return Err(RunNetworkError::RunEnded(run.services.name.clone()));
+        }
+        let member = self.member(run).ok_or(RunNetworkError::NotBuilt)?;
+        let network = self.network(execution_id, further.next()).await?;
+        let address = network.subnet.map(|subnet| subnet.nal_address());
+        if let Err(e) = self.provider.connect(&network, member, address).await {
+            self.undo(&[&network]).await;
+            return Err(e);
+        }
+        further.made.push(network.clone());
+        Ok(network)
+    }
+
+    /// The container that is the network layer on `run`'s networks.
+    fn member<'a>(&'a self, run: &'a Run) -> Option<&'a str> {
+        match &self.attachment {
+            NalAttachment::Container { container } => Some(container),
+            NalAttachment::Sidecar { .. } => run.sidecar.as_deref(),
+        }
+    }
+
+    /// Remove `run`'s service networks past its first, the network layer
+    /// leaving each before.
+    async fn end_further_services(&self, execution_id: uuid::Uuid, run: &Run) {
+        let further = std::mem::take(&mut *run.further_services.lock().await);
+        for network in further.made.iter().chain(&further.left) {
+            if let Some(member) = self.member(run) {
+                // It is not on one a process before this one made.
+                let _ = self.provider.disconnect(network, member).await;
+            }
+            if let Err(e) = self.provider.destroy(network).await {
+                // As the run's first two: its subnet stays held.
+                warn!(network = %network.name, error = %e, "a run network was not removed");
+                self.left
+                    .lock()
+                    .entry(execution_id)
+                    .or_default()
+                    .push(network.clone());
+                continue;
+            }
+            if let Some(subnet) = network.subnet {
+                self.pool.release(subnet);
+            }
+        }
     }
 
     /// A hold on one of the run's step addresses on this node, waiting up to
@@ -452,7 +595,7 @@ impl RunNetworkLayer {
         // It holds one of the step network's addresses, as when placed.
         let hold = match kind {
             RunNetworkKind::Steps => run.step_addresses.clone().try_acquire_owned().ok(),
-            RunNetworkKind::Services => None,
+            RunNetworkKind::Services | RunNetworkKind::FurtherServices(_) => None,
         };
         run.in_use.lock().insert(address, hold);
         run.nal
@@ -499,8 +642,8 @@ impl RunNetworkLayer {
         }
     }
 
-    /// End `execution_id`'s networks: detach the network layer, remove both
-    /// networks and give their subnets back. A step still waiting for an
+    /// End `execution_id`'s networks: detach the network layer, remove every
+    /// network and give their subnets back. A step still waiting for an
     /// address is refused. A run with none is a no-op.
     pub async fn end_run(&self, execution_id: uuid::Uuid) {
         let ended = self.runs.lock().await.remove(&execution_id);
@@ -512,6 +655,7 @@ impl RunNetworkLayer {
         for task in run.tasks.lock().drain(..) {
             task.abort();
         }
+        self.end_further_services(execution_id, &run).await;
         match (&self.attachment, &run.sidecar) {
             (NalAttachment::Container { container }, _) => {
                 for network in [&run.steps, &run.services] {
@@ -638,9 +782,69 @@ impl RunNetworkLayer {
             }
         }
         // Taken up or, on a failure, removed: either way they are left no more.
+        let taken_up = [steps.name.clone(), services.name.clone()];
         let run = self.attach_run(execution_id, steps, services).await;
-        self.left.lock().remove(&execution_id);
-        run
+        let further: Vec<RunNetwork> = self
+            .left
+            .lock()
+            .remove(&execution_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|network| !taken_up.contains(&network.name))
+            .collect();
+        match run {
+            Ok(run) => {
+                self.adopt_service_networks(execution_id, &run, further)
+                    .await;
+                Ok(run)
+            }
+            Err(e) => {
+                // The run's further service networks are on the engine still.
+                if !further.is_empty() {
+                    self.left.lock().insert(execution_id, further);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Keep every service network the last process made from a new service,
+    /// one of its own perhaps still running there, and for the run's end to
+    /// remove. `found` are those past the first that were found at start,
+    /// their subnets claimed then.
+    async fn adopt_service_networks(
+        &self,
+        execution_id: uuid::Uuid,
+        run: &Run,
+        mut found: Vec<RunNetwork>,
+    ) {
+        let first = run
+            .services
+            .subnet
+            .and_then(|subnet| subnet.container_addresses().next());
+        if let Some(address) = first {
+            run.in_use.lock().insert(address, None);
+        }
+        let mut further = run.further_services.lock().await;
+        loop {
+            let kind = further.next();
+            let network = match self.provider.existing(execution_id, kind).await {
+                Ok(Some(network)) => network,
+                Ok(None) => break,
+                Err(e) => {
+                    warn!(execution_id = %execution_id, error = %e, "the run's service networks could not be read");
+                    break;
+                }
+            };
+            let claimed = found.iter().any(|other| other.name == network.name);
+            found.retain(|other| other.name != network.name);
+            if !claimed && !network.subnet.is_some_and(|s| self.pool.claim(s)) {
+                warn!(network = %network.name, "a run network of the last process is not in a free subnet of the pool");
+                break;
+            }
+            further.left.push(network);
+        }
+        further.left.append(&mut found);
     }
 
     /// `kind`'s network of `execution_id` as the runtime still holds it, its
@@ -752,6 +956,7 @@ impl RunNetworkLayer {
         Ok(Run {
             steps,
             services,
+            further_services: tokio::sync::Mutex::default(),
             nal,
             in_use: Mutex::new(BTreeMap::new()),
             step_addresses: Arc::new(Semaphore::new(step_addresses)),
@@ -779,6 +984,9 @@ impl RunNetworkLayer {
             return Err(RunNetworkError::NotBuilt);
         };
         let dir = run_root.join(execution_id.simple().to_string());
+        // Its sockets go with a start that fails: the run's next step makes
+        // them again.
+        let mut unfinished = UnfinishedRunDir(Some(dir.clone()));
         std::fs::create_dir_all(&dir).map_err(|e| runtime_error("create", e))?;
         {
             use std::os::unix::fs::PermissionsExt;
@@ -801,7 +1009,7 @@ impl RunNetworkLayer {
             self.resolver.clone(),
             Arc::new(SidecarDialer {
                 dial_socket: dir.join(DIAL_SOCKET),
-                services: services.subnet.expect("made in a subnet"),
+                run_networks: self.pool.range(),
             }),
             self.internal.clone(),
             self.sink.clone(),
@@ -830,6 +1038,7 @@ impl RunNetworkLayer {
                 warn!(error = %e, "the network layer stopped serving its sidecar");
             }
         });
+        unfinished.0 = None;
         Ok((nal, control, id, dir))
     }
 
@@ -842,12 +1051,21 @@ impl RunNetworkLayer {
         }
     }
 
-    /// Listen on every port the run's bound containers need and the layer
-    /// does not listen on yet.
+    /// Listen on every port the run's bound containers need, on each of the
+    /// run's networks, where the layer does not listen yet.
     async fn listen(&self, run: &Run) -> Result<(), RunNetworkError> {
         let mut listening = run.listening.lock().await;
-        let wanted = run.nal.listens();
-        for listen in wanted.difference(&listening.clone()) {
+        let addresses = match &run.control {
+            Some(_) => vec![Ipv4Addr::UNSPECIFIED],
+            None => run.nal_addresses().await,
+        };
+        let wanted: BTreeSet<(Ipv4Addr, Listen)> = run
+            .nal
+            .listens()
+            .into_iter()
+            .flat_map(|listen| addresses.iter().map(move |address| (*address, listen)))
+            .collect();
+        for (address, listen) in wanted.difference(&listening.clone()) {
             match &run.control {
                 Some(control) => {
                     control
@@ -862,14 +1080,11 @@ impl RunNetworkLayer {
                         })?;
                 }
                 None => {
-                    for kind in [RunNetworkKind::Steps, RunNetworkKind::Services] {
-                        let address = run.subnet(kind).nal_address();
-                        let task = self.listen_in_process(&run.nal, address, *listen).await?;
-                        run.tasks.lock().push(task);
-                    }
+                    let task = self.listen_in_process(&run.nal, *address, *listen).await?;
+                    run.tasks.lock().push(task);
                 }
             }
-            listening.insert(*listen);
+            listening.insert((*address, *listen));
         }
         Ok(())
     }

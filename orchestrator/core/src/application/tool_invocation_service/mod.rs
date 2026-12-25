@@ -23,7 +23,10 @@ mod goals;
 mod host_states;
 mod identity;
 #[cfg(test)]
+mod issued_session_tests;
+#[cfg(test)]
 mod mail_tools_tests;
+mod narrowed_runs;
 #[cfg(test)]
 mod operator_escalation_tests;
 mod own_listings;
@@ -32,6 +35,9 @@ mod person_listings;
 mod profile_aegis_tests;
 mod provider_states;
 mod repository_args;
+#[cfg(test)]
+mod run_record_tests;
+mod run_steps;
 mod runtime;
 mod schedules;
 mod secrets;
@@ -76,6 +82,7 @@ use crate::domain::events::{MCPToolEvent, ViolationType};
 use crate::domain::execution::{ExecutionInput, TrajectoryStep};
 use crate::domain::fsal::AegisFSAL;
 use crate::domain::mcp::{MCPError, PolicyViolation, ToolInputContract, ToolInvocationId};
+use crate::domain::repository;
 use crate::domain::runtime_registry::StandardRuntimeRegistry;
 use crate::domain::seal_session::{EnvelopeVerifier, SealSessionError};
 use crate::domain::seal_session_repository::SealSessionRepository;
@@ -86,7 +93,6 @@ use crate::domain::workflow::{
     ConfidenceWeighting, ConsensusConfig, ConsensusStrategy, TransitionCondition, Workflow,
     WorkflowValidator,
 };
-use crate::domain::{repository, validation::ValidationRequest};
 use crate::infrastructure::agent_manifest_parser::AgentManifestParser;
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::seal::middleware::SealMiddleware;
@@ -170,6 +176,9 @@ pub struct ToolInvocationService {
     membership_repo: Option<Arc<dyn crate::domain::team::MembershipRepository>>,
     /// Optional workflow execution repository for `aegis.workflow.logs` and `aegis.task.logs`.
     workflow_execution_repo: Option<Arc<dyn repository::WorkflowExecutionRepository>>,
+    /// The node's harness children, whose calls are held to their root run's
+    /// limits; `None` on a node that runs none.
+    harness_children: Option<Arc<dyn crate::domain::harness::HarnessRepository>>,
     /// Optional workflow execution use case.
     start_workflow_execution_use_case: Option<Arc<dyn StartWorkflowExecutionUseCase>>,
     /// Optional root directory for persisting generated manifests on disk.
@@ -307,6 +316,9 @@ pub struct ToolInvocationService {
     /// Carbon Forge ADR-0217 D3.9: where a run's state enters the deploy
     /// environment it names. `None` refuses the entry of every one.
     environment_gate: Option<Arc<crate::application::deploy_environment_service::EnvironmentGate>>,
+    /// AEGIS ADR-152, Update `steps-by-size-2026-12-23`: where a run's state
+    /// takes room on a server. `None` places no state.
+    step_rooms: Option<Arc<crate::application::step_room::StepRooms>>,
     /// ADR-157 D11: the provider states a workflow plans and applies.
     provider_state_service:
         Option<Arc<crate::application::provider_state_service::ProviderStateService>>,

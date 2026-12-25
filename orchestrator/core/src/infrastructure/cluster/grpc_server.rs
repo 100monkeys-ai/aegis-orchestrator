@@ -40,6 +40,7 @@ use crate::application::edge::issue_enrollment_token::IssueEnrollmentToken;
 use crate::application::edge::rotate_edge_key::RotateEdgeKeyService;
 use crate::domain::api_scope::ApiScope;
 use crate::domain::cluster_membership::NodeIncarnation;
+use crate::domain::edge_enrollment::{EnrollmentIssue, EnrollmentIssueLog, BEARER_DOOR};
 use crate::infrastructure::aegis_cluster_proto::{
     EdgeCommand, EdgeEvent, IssueEnrollmentTokenRequest, IssueEnrollmentTokenResponse,
     RotateEdgeKeyRequest, RotateEdgeKeyResponse,
@@ -82,6 +83,8 @@ pub struct NodeClusterServiceHandler {
     /// canonical signer. Absent elsewhere; calling IssueEnrollmentToken
     /// returns FailedPrecondition.
     issue_enrollment_token_use_case: Option<Arc<IssueEnrollmentToken>>,
+    /// Where each issued enrollment token is recorded; None without a database.
+    enrollment_issues: Option<Arc<dyn EnrollmentIssueLog>>,
     /// Per-handler IAM bearer-JWT validator for the IssueEnrollmentToken
     /// RPC. The cluster gRPC server has no global interceptor (node-IAM
     /// RPCs use SealNodeEnvelope), so this validator is plumbed through
@@ -146,6 +149,7 @@ impl NodeClusterServiceHandler {
             connect_edge_service: None,
             rotate_edge_key_service: None,
             issue_enrollment_token_use_case: None,
+            enrollment_issues: None,
             grpc_auth: None,
             membership: None,
             canceller: None,
@@ -177,8 +181,10 @@ impl NodeClusterServiceHandler {
         mut self,
         use_case: Arc<IssueEnrollmentToken>,
         grpc_auth: Option<GrpcIamAuthInterceptor>,
+        issues: Option<Arc<dyn EnrollmentIssueLog>>,
     ) -> Self {
         self.issue_enrollment_token_use_case = Some(use_case);
+        self.enrollment_issues = issues;
         self.grpc_auth = grpc_auth;
         self
     }
@@ -1155,9 +1161,9 @@ impl NodeClusterService for NodeClusterServiceHandler {
             Status::from(refusal)
         })?;
 
-        let (tenant, attested) = match admission {
+        let (tenant, attested, bearer_sub) = match admission {
             call_attestation::Admission::Attested(verified) => {
-                (verified.tenant.clone(), Some(verified))
+                (verified.tenant.clone(), Some(verified), None)
             }
             call_attestation::Admission::Bearer => {
                 let interceptor = self.grpc_auth.as_ref().ok_or_else(|| {
@@ -1165,7 +1171,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
                         "IssueEnrollmentToken with a bearer token requires grpc_auth on the cluster server",
                     )
                 })?;
-                let (_identity, tenant, scope) =
+                let (principal, tenant, scope) =
                     validate_grpc_request(interceptor, &request, METHOD)
                         .await
                         .inspect_err(|status| {
@@ -1189,7 +1195,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
                         "This sign-in may not add a machine: it lacks the permission node:register. Add the machine in Zaru, or ask an operator.",
                     ));
                 }
-                (tenant, None)
+                (tenant, None, Some(principal.sub))
             }
         };
 
@@ -1208,6 +1214,37 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .issue(&tenant, &inner.issued_to)
             .await
             .map_err(|e| Status::internal(format!("issue enrollment token: {e}")))?;
+
+        // Recorded before it is given out: a token nobody can account for is
+        // not handed over.
+        if let Some(log) = self.enrollment_issues.as_ref() {
+            let (issued_by, door, reference) = match (&attested, bearer_sub) {
+                (Some(verified), _) => (
+                    verified.claims.principal.clone(),
+                    verified.claims.via.clone(),
+                    Some(verified.claims.reference.clone()),
+                ),
+                (None, sub) => (sub.unwrap_or_default(), BEARER_DOOR.to_string(), None),
+            };
+            let issue = EnrollmentIssue {
+                issued_by,
+                door,
+                reference,
+                machine_name: inner.issued_to.clone(),
+                issued_at: chrono::Utc::now(),
+                expires_at: issued.expires_at,
+            };
+            if let Err(e) = log.record(&tenant, &issue).await {
+                tracing::error!(
+                    method = METHOD,
+                    error = %e,
+                    "an enrollment token was not given out: its issue could not be recorded"
+                );
+                return Err(Status::unavailable(
+                    "The machine's token was not given out, because it could not be recorded. Try again in a moment.",
+                ));
+            }
+        }
 
         // ADR-157 D12 R4: the audit trail of an issuance on an attestation.
         if let Some(verified) = attested {

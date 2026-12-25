@@ -58,8 +58,12 @@ pub const EDGE_COMMAND_TYP: &str = "aegis-edge-command+jwt";
 
 /// How long a seal is valid after the controller signs it, in seconds. The
 /// edge checks it when the command arrives, so this covers transit and
-/// clock skew only (jsonwebtoken adds its default 60 s leeway).
+/// clock skew only, with [`EDGE_COMMAND_SEAL_LEEWAY_SECONDS`] on top.
 pub const EDGE_COMMAND_SEAL_LIFETIME_SECONDS: i64 = 60;
+
+/// How long after its `exp` a seal still verifies, in seconds: an edge's
+/// clock may be ahead. A command id is remembered until then.
+pub const EDGE_COMMAND_SEAL_LEEWAY_SECONDS: u32 = 60;
 
 /// The `ChallengeNode` response metadata carrying the controller's pinned
 /// keys document, base64url without padding.
@@ -292,6 +296,7 @@ pub fn verify_command(
     let key =
         DecodingKey::from_jwk(jwk).map_err(|e| CommandSealError::BadPinnedKeys(e.to_string()))?;
     let mut validation = Validation::new(Algorithm::RS256);
+    validation.leeway = EDGE_COMMAND_SEAL_LEEWAY_SECONDS.into();
     validation.set_required_spec_claims(&["exp", "iss", "aud"]);
     validation.set_issuer(&[iss.as_str()]);
     validation.set_audience(&[edge_audience(node_id)]);
@@ -320,23 +325,24 @@ pub fn verify_command(
     Ok(claims)
 }
 
-/// The command ids an edge has admitted, each kept until its seal expires,
-/// so a sealed command is run at most once.
+/// The command ids an edge has admitted, each kept until its seal no longer
+/// verifies, so a sealed command is run at most once.
 #[derive(Default)]
 pub struct ReplayGuard {
     seen: Mutex<HashMap<String, i64>>,
 }
 
 impl ReplayGuard {
-    /// Record `jti` until `exp`. False when it is already recorded and its
-    /// seal has not expired.
+    /// Record `jti` for as long as a seal that ends at `exp` verifies. False
+    /// when it is already recorded and its seal still does.
     pub fn admit(&self, jti: &str, exp: i64, now: i64) -> bool {
         let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
         seen.retain(|_, until| *until >= now);
         if seen.contains_key(jti) {
             return false;
         }
-        seen.insert(jti.to_string(), exp);
+        let until = exp.saturating_add(EDGE_COMMAND_SEAL_LEEWAY_SECONDS.into());
+        seen.insert(jti.to_string(), until);
         true
     }
 }
@@ -424,11 +430,36 @@ pub(crate) mod tests {
         assert_eq!(doc["keys"].as_array().map(Vec::len), Some(1));
     }
 
+    /// A seal verifies for the leeway after its `exp`, and its command id is
+    /// remembered as long.
     #[test]
-    fn a_command_id_is_admitted_once_until_its_seal_expires() {
+    fn a_command_id_is_admitted_once_for_as_long_as_its_seal_verifies() {
         let guard = ReplayGuard::default();
         assert!(guard.admit("c-1", 100, 50));
-        assert!(!guard.admit("c-1", 100, 60));
-        assert!(guard.admit("c-1", 200, 101));
+        for now in [60, 100, 101, 160] {
+            assert!(!guard.admit("c-1", 100, now), "again at {now}");
+        }
+        assert!(guard.admit("c-1", 200, 161));
+    }
+
+    /// The end the guard relies on: past `exp` and the leeway, no seal
+    /// verifies.
+    #[test]
+    fn a_seal_verifies_until_its_leeway_ends_and_no_longer() {
+        let issuer =
+            SecurityTokenIssuer::new(&pem(), "https://c.example", &SealConfig::default()).unwrap();
+        let signer = EdgeCommandSigner::new(Arc::new(issuer));
+        let doc = signer.pinned_keys_document();
+        let verified = |age: i64| {
+            let mut inv = command();
+            let now = chrono::Utc::now().timestamp();
+            let claims = command_claims(&inv, "n-1", "https://c.example", now - age);
+            let jws = signer.issuer.sign_typed(EDGE_COMMAND_TYP, &claims).unwrap();
+            inv.seal_envelope.as_mut().unwrap().signature = jws.into_bytes();
+            verify_command(Some(&doc), "n-1", &inv).is_ok()
+        };
+        // Signed 60 s for, with 60 s of leeway; 10 s spared for a slow run.
+        assert!(verified(110));
+        assert!(!verified(130));
     }
 }

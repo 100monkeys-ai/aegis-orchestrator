@@ -107,6 +107,8 @@ fn service_from_wire(
         registry_credentials: (!service.registry_credentials.is_empty())
             .then_some(service.registry_credentials),
         network,
+        // Read from the run's manifest when the service starts.
+        resources: None,
     })
 }
 

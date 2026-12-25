@@ -2,15 +2,18 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! Health check handlers.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use aegis_orchestrator_core::application::cluster::PeerProber;
 use aegis_orchestrator_core::presentation::grpc::health::{postgres_readiness, ReadinessCheck};
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::Json;
 use sqlx::postgres::PgPool;
 use tokio::sync::Mutex;
 
+use crate::daemon::run_host::RunHost;
 use crate::daemon::state::AppState;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -72,6 +75,12 @@ pub(crate) struct DatabaseReadiness {
     /// The last answer and when it was taken. Held across the probe, so
     /// concurrent asks wait for one probe rather than each starting one.
     last: Mutex<Option<(Instant, bool)>>,
+    /// The cluster node's view of its peers, once it probes them: what tells
+    /// a fault of this node from one that every node shares.
+    peers: OnceLock<Arc<PeerProber>>,
+    /// What this node's host needs to run a container; judged only in a
+    /// cluster, where another node can take the requests.
+    run_host: OnceLock<Arc<RunHost>>,
 }
 
 impl DatabaseReadiness {
@@ -81,7 +90,27 @@ impl DatabaseReadiness {
             probe: pool.map(|pool| postgres_readiness(pool, DATABASE_PROBE_TIMEOUT)),
             ttl,
             last: Mutex::new(None),
+            peers: OnceLock::new(),
+            run_host: OnceLock::new(),
         }
+    }
+
+    /// Judge this node by `peers` from now on.
+    pub(crate) fn compare_with(&self, peers: Arc<PeerProber>) {
+        let _ = self.peers.set(peers);
+    }
+
+    /// Judge this node by what its host can run, too, from now on.
+    pub(crate) fn runs_on(&self, host: Arc<RunHost>) {
+        let _ = self.run_host.set(host);
+    }
+
+    /// Why this node alone should get no requests, if so
+    /// ([`PeerProber::unfit`], [`RunHost::unfit`]). A node without a cluster
+    /// is never unfit.
+    pub(crate) fn unfit(&self) -> Option<&'static str> {
+        let peers = self.peers.get().and_then(|peers| peers.unfit());
+        peers.or_else(|| self.run_host.get().and_then(|host| host.unfit()))
     }
 
     /// True when no database is configured. With one configured: false when
@@ -122,32 +151,54 @@ pub(crate) fn readiness_view(
     })
 }
 
+/// The answer, by ADR-152 D9.2. The edge's balancer reads the status alone:
+/// 200 keeps this node, anything else takes it out. A dependency that does
+/// not answer is `degraded` and stays 200, since every node may have lost it
+/// and the pool must not empty; a fault of this node alone is 503 `unfit`.
+pub(crate) fn readiness_answer(
+    mut view: serde_json::Value,
+    unfit: Option<&'static str>,
+) -> (StatusCode, serde_json::Value) {
+    let Some(reason) = unfit else {
+        return (StatusCode::OK, view);
+    };
+    view["status"] = "unfit".into();
+    view["unfit"] = reason.into();
+    (StatusCode::SERVICE_UNAVAILABLE, view)
+}
+
 pub(crate) async fn readiness_handler(
     State(state): State<Arc<AppState>>,
-) -> Json<serde_json::Value> {
+) -> (StatusCode, Json<serde_json::Value>) {
     let temporal_ready = if state.config.spec.temporal.is_some() {
         state.temporal_client_container.read().await.is_some()
     } else {
         true
     };
 
-    Json(readiness_view(
+    let view = readiness_view(
         state.database_readiness.ready().await,
         temporal_ready,
         state.cluster_repo.is_some(),
         state.start_time.elapsed().as_secs(),
-    ))
+    );
+    let (status, view) = readiness_answer(view, state.database_readiness.unfit());
+    (status, Json(view))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        degraded_services, health_view, readiness_view, DatabaseReadiness, DATABASE_PROBE_TTL,
+        degraded_services, health_view, readiness_answer, readiness_view, DatabaseReadiness,
+        DATABASE_PROBE_TTL,
     };
     use crate::daemon::cluster_helpers::cluster_repository;
     use crate::daemon::handlers::daemon_release::BUILD_COMMIT;
+    use crate::daemon::run_host::RunHost;
     use aegis_orchestrator_core::domain::node_config::{ClusterConfig, NodeConfigManifest};
+    use axum::http::StatusCode;
     use sqlx::postgres::{PgPool, PgPoolOptions};
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// The test's PostgreSQL; in CI it must be set.
@@ -238,6 +289,52 @@ mod tests {
             !readiness.ready().await,
             "a database is configured and no pool exists, yet database reads true"
         );
+    }
+
+    /// aegis-architecture ITEM-362, ADR-152 D9.2: the balancer reads the
+    /// status alone. A loss that every node may share is said in the body and
+    /// keeps the node; a fault of this node alone takes it out.
+    #[test]
+    fn only_a_fault_of_this_node_alone_fails_readiness() {
+        let (status, body) = readiness_answer(readiness_view(true, true, true, 3), None);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ready", "{body}");
+
+        let (status, body) = readiness_answer(readiness_view(false, true, true, 3), None);
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a shared loss must not empty the pool"
+        );
+        assert_eq!(body["status"], "degraded", "{body}");
+
+        let (status, body) = readiness_answer(
+            readiness_view(false, true, true, 3),
+            Some("database_unreachable_from_this_node"),
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "unfit", "{body}");
+        assert_eq!(
+            body["unfit"], "database_unreachable_from_this_node",
+            "{body}"
+        );
+        assert_eq!(body["dependencies"]["database"], false, "{body}");
+    }
+
+    /// A node outside a cluster has no peer to compare itself with.
+    #[test]
+    fn a_node_without_a_cluster_is_never_unfit() {
+        let readiness = DatabaseReadiness::new(true, None, DATABASE_PROBE_TTL);
+        assert_eq!(readiness.unfit(), None);
+    }
+
+    /// A host that cannot start a container answers its port all the same.
+    #[tokio::test]
+    async fn a_node_whose_host_runs_nothing_is_unfit() {
+        let readiness = DatabaseReadiness::new(true, None, DATABASE_PROBE_TTL);
+        let host = Arc::new(RunHost::without_podman().await);
+        readiness.runs_on(host);
+        assert_eq!(readiness.unfit(), Some("podman_unreachable"));
     }
 
     /// A second ask within the TTL is answered from the last probe: the

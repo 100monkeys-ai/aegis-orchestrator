@@ -1,6 +1,8 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! Dispatch gateway and temporal events handlers.
+//! The dispatch gateway handler. The worker's run events arrive over the
+//! `ExecutionEvents` gRPC service only (AEGIS DEC-170 CLAUSE-975); the HTTP
+//! `/v1/temporal-events` handler is removed (zaru ITEM-881).
 
 use std::sync::Arc;
 
@@ -15,10 +17,6 @@ use aegis_orchestrator_core::application::dispatch_capability::{
 };
 use aegis_orchestrator_core::application::execution::ExecutionService;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
-use aegis_orchestrator_core::infrastructure::temporal_event_listener::{
-    EventDeadlineExceeded, TEMPORAL_EVENT_DEADLINE,
-};
-use aegis_orchestrator_core::infrastructure::TemporalEventPayload;
 
 use tracing::Instrument;
 
@@ -367,138 +365,6 @@ fn llm_error_to_status(
         }
         LLMError::Network(_) => (StatusCode::BAD_GATEWAY, "upstream_network"),
         LLMError::Provider(_) => (StatusCode::BAD_GATEWAY, "upstream_provider"),
-    }
-}
-
-/// POST /v1/temporal-events - Receive events from Temporal worker
-pub(crate) async fn temporal_events_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(payload): Json<TemporalEventPayload>,
-) -> impl IntoResponse {
-    // Authenticate via Bearer JWT from the aegis-temporal-worker service account.
-    let auth_header = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-
-    let token = match auth_header.and_then(|h| h.strip_prefix("Bearer ")) {
-        Some(t) => t,
-        None => {
-            tracing::warn!("temporal-events: missing or malformed Authorization header");
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "Unauthorized"})),
-            )
-                .into_response();
-        }
-    };
-
-    let iam = match state.iam_service.as_ref() {
-        Some(svc) => svc,
-        None => {
-            tracing::error!(
-                "temporal-events: IAM service not configured; cannot authenticate request"
-            );
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "Unauthorized"})),
-            )
-                .into_response();
-        }
-    };
-
-    match iam.validate_token(token).await {
-        Ok(validated) => match &validated.identity.identity_kind {
-            IdentityKind::ServiceAccount { client_id } if client_id == "aegis-temporal-worker" => {}
-            other => {
-                tracing::warn!(
-                    identity_kind = ?other,
-                    "temporal-events: token is valid but not from aegis-temporal-worker"
-                );
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({"error": "Unauthorized"})),
-                )
-                    .into_response();
-            }
-        },
-        Err(e) => {
-            tracing::warn!(error = %e, "temporal-events: JWT validation failed");
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "Unauthorized"})),
-            )
-                .into_response();
-        }
-    }
-
-    let event_type = payload.event_type.clone();
-    let execution_id = payload.execution_id.clone();
-    let sequence = payload.temporal_sequence_number;
-    tracing::info!(
-        %event_type,
-        %execution_id,
-        sequence,
-        "temporal-events: received"
-    );
-    let started = std::time::Instant::now();
-    let handled = state
-        .temporal_event_listener
-        .handle_event_within(payload, TEMPORAL_EVENT_DEADLINE)
-        .await;
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    match handled {
-        Ok(execution_id) => {
-            tracing::info!(
-                %event_type,
-                %execution_id,
-                sequence,
-                elapsed_ms,
-                "temporal-events: handled"
-            );
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "execution_id": execution_id,
-                    "status": "received"
-                })),
-            )
-                .into_response()
-        }
-        Err(e) if e.downcast_ref::<EventDeadlineExceeded>().is_some() => {
-            tracing::error!(
-                %event_type,
-                %execution_id,
-                sequence,
-                elapsed_ms,
-                error = %e,
-                "temporal-events: handling did not finish by its deadline; the worker retries"
-            );
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "error": format!("Failed to process event: {e}")
-                })),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            tracing::warn!(
-                %event_type,
-                %execution_id,
-                sequence,
-                elapsed_ms,
-                error = format!("{e:#}"),
-                "temporal-events: event refused"
-            );
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("Failed to process event: {}", e)
-                })),
-            )
-                .into_response()
-        }
     }
 }
 

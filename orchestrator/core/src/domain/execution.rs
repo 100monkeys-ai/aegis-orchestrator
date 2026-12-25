@@ -781,6 +781,34 @@ pub struct AttachmentRef {
     pub sha256: Option<String>,
 }
 
+/// The attachments of one workflow run, each under a name of its own (AEGIS
+/// ADR-143 S4a): a step finds each file at its `name`. The first file of a
+/// name keeps it; a later one gets the next number before its ending
+/// (`image (2).png`), passing over every name another file came with or was
+/// given. Names already apart are left as they are.
+pub fn attachments_named_apart(mut attachments: Vec<AttachmentRef>) -> Vec<AttachmentRef> {
+    let mut taken: std::collections::HashSet<String> =
+        attachments.iter().map(|a| a.name.clone()).collect();
+    let mut met = std::collections::HashSet::new();
+    for attachment in &mut attachments {
+        if met.insert(attachment.name.clone()) {
+            continue;
+        }
+        let (stem, ending) = match attachment.name.rfind('.') {
+            Some(dot) if dot > 0 => attachment.name.split_at(dot),
+            _ => (attachment.name.as_str(), ""),
+        };
+        let mut number = 2;
+        let mut name = format!("{stem} ({number}){ending}");
+        while !taken.insert(name.clone()) {
+            number += 1;
+            name = format!("{stem} ({number}){ending}");
+        }
+        attachment.name = name;
+    }
+    attachments
+}
+
 /// The reason an execution carries when the orchestrator process that ran
 /// it ended while it was running ([`Execution::fail_cut_by_restart`]). It is
 /// the execution's error, its in-flight iteration's error and the reason of

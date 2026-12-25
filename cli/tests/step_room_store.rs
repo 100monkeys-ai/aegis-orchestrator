@@ -1,0 +1,355 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! The room servers have for workflow steps, against a real PostgreSQL
+//! through PgBouncer in transaction mode (AEGIS ADR-152, Update
+//! `steps-by-size-2026-12-23`; migration 128; zaru ITEM-1939).
+//!
+//! Two steps are never given the same room, whichever members ask; a small
+//! server is never given a large step; and what a run took is free again when
+//! the step gives it back, or when the run has ended without doing so.
+//! Without `AEGIS_TEST_POSTGRES_URL` and `AEGIS_TEST_PGBOUNCER_URL` the
+//! database tests do nothing and say so; in CI they fail instead.
+
+use std::time::Duration;
+
+use aegis_orchestrator::daemon::migrations::{apply_migrations, MIGRATOR};
+use aegis_orchestrator_core::domain::cluster::NodeId;
+use aegis_orchestrator_core::domain::cluster_membership::{NodeJoin, NodeLeaseRepository};
+use aegis_orchestrator_core::domain::step_room::{Choice, Room, StepAsk, StepRoomRepository};
+use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::infrastructure::cluster::step_room_repo::{
+    PgStepRoomRepository, STATEMENTS,
+};
+use aegis_orchestrator_core::infrastructure::cluster::PgNodeLeaseRepository;
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use uuid::Uuid;
+
+const TENANT: &str = "u-1";
+
+/// The UPDATE or DELETE statements of `sql` that carry no WHERE clause.
+fn unbounded_writes(sql: &str) -> Vec<String> {
+    let code: String = sql
+        .lines()
+        .map(|l| l.split("--").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    code.split(';')
+        .map(|s| s.split_whitespace().collect::<Vec<_>>())
+        .filter(|w| matches!(w.first(), Some(&"update") | Some(&"delete")))
+        .filter(|w| !w.contains(&"where"))
+        .map(|w| w.join(" "))
+        .collect()
+}
+
+#[test]
+fn every_step_room_statement_and_migration_128_passes_pg_strict() {
+    let migration = MIGRATOR
+        .iter()
+        .find(|m| m.version == 128)
+        .expect("migration 128 ships");
+    for (name, sql) in STATEMENTS
+        .into_iter()
+        .chain([("migration 128", migration.sql.as_ref())])
+    {
+        assert!(unbounded_writes(sql).is_empty(), "{name}: {sql}");
+    }
+}
+
+fn url(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(url) if !url.is_empty() => Some(url),
+        _ if std::env::var_os("CI").is_some() => {
+            panic!("{name} is not set; in CI these tests must reach PostgreSQL through PgBouncer")
+        }
+        _ => {
+            eprintln!("skipped: {name} is not set");
+            None
+        }
+    }
+}
+
+struct Db {
+    pool: PgPool,
+    server: PgPool,
+    name: String,
+}
+
+impl Db {
+    async fn new() -> Option<Self> {
+        let postgres = url("AEGIS_TEST_POSTGRES_URL")?;
+        let bouncer = url("AEGIS_TEST_PGBOUNCER_URL")?;
+        let server = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&postgres)
+            .await
+            .expect("connect to the test PostgreSQL");
+        let name = format!("aegis_step_room_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&server)
+            .await
+            .expect("create the test database");
+        let options = bouncer
+            .parse::<PgConnectOptions>()
+            .expect("the PgBouncer URL parses")
+            .database(&name);
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect_with(options)
+            .await
+            .expect("connect through PgBouncer");
+        apply_migrations(&pool).await.expect("migrations apply");
+        Some(Self { pool, server, name })
+    }
+
+    async fn drop(self) {
+        self.pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
+            .execute(&self.server)
+            .await
+            .unwrap();
+    }
+
+    fn rooms(&self) -> PgStepRoomRepository {
+        PgStepRoomRepository::new(self.pool.clone(), None)
+    }
+
+    /// A live member; it lends `lends`, or has not said what it lends.
+    async fn member(&self, lends: Option<Room>) -> NodeId {
+        let node_id = NodeId::new();
+        PgNodeLeaseRepository::new(self.pool.clone())
+            .join(&NodeJoin {
+                node_id,
+                role: "hybrid".to_string(),
+                public_key: vec![9; 32],
+                grpc_address: format!("10.121.0.{}:50056", (node_id.0.as_u128() % 200) + 20),
+                vrack_address: None,
+                lease_ttl: Duration::from_secs(60),
+                max_executions: None,
+                display_name: None,
+            })
+            .await
+            .unwrap();
+        if let Some(room) = lends {
+            self.rooms().lend(node_id, room).await.unwrap();
+        }
+        node_id
+    }
+
+    /// A running run of [`TENANT`], with no workflow of its own.
+    async fn run(&self) -> Uuid {
+        let id = Uuid::new_v4();
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO workflow_executions (id, tenant_id, workflow_id, temporal_workflow_id, \
+             temporal_run_id, status, security_context_name) \
+             VALUES ($1, $2, $3, 'w', 'r', 'running', 'zaru-free')",
+        )
+        .bind(id)
+        .bind(TENANT)
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        id
+    }
+}
+
+fn tenant() -> TenantId {
+    TenantId::new(TENANT).unwrap()
+}
+
+fn gib(memory: u64, cpus: u64) -> Room {
+    Room {
+        cpu_millis: cpus * 1_000,
+        memory_bytes: memory * 1_073_741_824,
+    }
+}
+
+fn ask(run: Uuid, state: &str, room: Room) -> StepAsk {
+    StepAsk {
+        tenant_id: tenant(),
+        run,
+        state: state.to_string(),
+        room,
+        only: None,
+    }
+}
+
+#[tokio::test]
+async fn a_large_step_goes_to_the_large_server_or_waits_and_never_to_a_small_one() {
+    let Some(db) = Db::new().await else { return };
+    let small = db.member(Some(gib(3, 1))).await;
+    let large = db.member(Some(gib(20, 6))).await;
+    let rooms = db.rooms();
+    let (first, second) = (db.run().await, db.run().await);
+
+    let heavy = ask(first, "CHECK", gib(16, 4));
+    assert_eq!(rooms.take(&heavy).await.unwrap().choice, Choice::On(large));
+    assert_eq!(
+        rooms.take(&heavy).await.unwrap().choice,
+        Choice::On(large),
+        "an ask whose answer was lost is answered the same and takes nothing more"
+    );
+    let next = ask(second, "CHECK", gib(8, 2));
+    assert!(matches!(
+        rooms.take(&next).await.unwrap().choice,
+        Choice::Full { .. }
+    ));
+    let waiting = rooms.waiting(&tenant(), second).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].room, gib(8, 2));
+    let waits_for = chrono::Utc::now() - waiting[0].since;
+    assert!(waits_for.num_seconds().abs() < 60, "{waits_for}");
+    assert_eq!(
+        rooms
+            .take(&ask(second, "LINT", gib(2, 1)))
+            .await
+            .unwrap()
+            .choice,
+        Choice::On(small),
+        "the large server's 4 GiB are left for the step that waits"
+    );
+
+    rooms.give_back(&tenant(), first, "CHECK").await.unwrap();
+    assert_eq!(rooms.take(&next).await.unwrap().choice, Choice::On(large));
+    assert!(rooms.waiting(&tenant(), second).await.unwrap().is_empty());
+    assert_eq!(
+        rooms
+            .take(&ask(first, "CHECK", gib(32, 4)))
+            .await
+            .unwrap()
+            .choice,
+        Choice::TooLarge {
+            most: Some(gib(20, 6))
+        }
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn steps_that_ask_at_the_same_moment_are_never_given_the_same_room() {
+    let Some(db) = Db::new().await else { return };
+    db.member(Some(gib(8, 8))).await;
+    let mut asks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let run = db.run().await;
+        let rooms = db.rooms();
+        asks.spawn(async move { rooms.take(&ask(run, "TEST", gib(3, 1))).await.unwrap() });
+    }
+    let placed = asks
+        .join_all()
+        .await
+        .into_iter()
+        .filter(|found| matches!(found.choice, Choice::On(_)))
+        .count();
+    assert_eq!(placed, 2, "8 GiB hold two steps of 3 GiB");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_run_that_ended_without_giving_its_room_back_holds_none() {
+    let Some(db) = Db::new().await else { return };
+    let only = db.member(Some(gib(8, 4))).await;
+    let rooms = db.rooms();
+    let (lost, next) = (db.run().await, db.run().await);
+    rooms.take(&ask(lost, "TEST", gib(8, 4))).await.unwrap();
+    let waits = ask(next, "TEST", gib(8, 4));
+    assert!(matches!(
+        rooms.take(&waits).await.unwrap().choice,
+        Choice::Full { .. }
+    ));
+    sqlx::query("UPDATE workflow_executions SET status = 'failed' WHERE id = $1")
+        .bind(lost)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rooms.take(&waits).await.unwrap().choice, Choice::On(only));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_member_that_drains_or_restarts_gets_no_step_and_one_that_left_does_not_count() {
+    let Some(db) = Db::new().await else { return };
+    let large = db.member(Some(gib(20, 6))).await;
+    db.member(Some(gib(3, 1))).await;
+    let rooms = db.rooms();
+    let heavy = ask(db.run().await, "TEST", gib(8, 4));
+    sqlx::query("UPDATE cluster_nodes SET status = 'draining' WHERE node_id = $1")
+        .bind(large.0)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rooms.take(&heavy).await.unwrap().choice,
+        Choice::Full { .. }
+    ));
+    sqlx::query(
+        "UPDATE cluster_nodes SET lease_expires_at = now() - interval '11 minutes' \
+         WHERE node_id = $1",
+    )
+    .bind(large.0)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rooms.take(&heavy).await.unwrap().choice,
+        Choice::TooLarge {
+            most: Some(gib(3, 1))
+        }
+    );
+    db.member(None).await;
+    assert!(
+        matches!(
+            rooms.take(&heavy).await.unwrap().choice,
+            Choice::Full { .. }
+        ),
+        "a member that has not said what it lends may be large enough"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn the_relay_is_given_no_step_however_much_it_has() {
+    let Some(db) = Db::new().await else { return };
+    let relay = db.member(Some(gib(64, 32))).await;
+    let worker = db.member(Some(gib(8, 4))).await;
+    sqlx::query("UPDATE cluster_nodes SET role = 'relaycoordinator' WHERE node_id = $1")
+        .bind(relay.0)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let run = db.run().await;
+    assert_eq!(
+        db.rooms()
+            .take(&ask(run, "TEST", gib(4, 2)))
+            .await
+            .unwrap()
+            .choice,
+        Choice::On(worker)
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_node_outside_a_cluster_is_the_one_server_there_is() {
+    let Some(db) = Db::new().await else { return };
+    let me = NodeId::new();
+    let rooms = PgStepRoomRepository::new(db.pool.clone(), Some(me));
+    rooms.lend(me, gib(8, 4)).await.unwrap();
+    let run = db.run().await;
+    assert_eq!(
+        rooms
+            .take(&ask(run, "TEST", gib(4, 2)))
+            .await
+            .unwrap()
+            .choice,
+        Choice::On(me)
+    );
+    db.drop().await;
+}

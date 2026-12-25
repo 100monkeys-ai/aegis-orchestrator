@@ -246,6 +246,10 @@ pub enum CallerAnswer {
     /// (403 `OPERATOR_ONLY`, AEGIS security-audits/014 §5, fix B): the
     /// sentence names the tool.
     OperatorOnly(String),
+    /// A tool that would go past the network the caller's run is narrowed to
+    /// (403 `RUN_NETWORK_NARROWED`, AEGIS ADR-169, Update of 2026-12-23):
+    /// the sentence names the tool and the limit.
+    RunNetworkNarrowed(String),
     /// A direct change to an agent or a workflow made from a Zaru chat
     /// turn, a call attested by the person's own session token (403
     /// `GENERATE_ONLY_IN_CHAT`, AEGIS ADR-148, Update of 2026-12-16): in a
@@ -569,6 +573,9 @@ impl CallerAnswer {
             ),
             Self::ToolNotInProfile(m) => SealRefusal::policy(403, "TOOL_NOT_IN_PROFILE", m.clone()),
             Self::OperatorOnly(m) => SealRefusal::policy(403, "OPERATOR_ONLY", m.clone()),
+            Self::RunNetworkNarrowed(m) => {
+                SealRefusal::policy(403, "RUN_NETWORK_NARROWED", m.clone())
+            }
             Self::GenerateOnlyInChat(m) => {
                 SealRefusal::policy(403, "GENERATE_ONLY_IN_CHAT", m.clone())
             }

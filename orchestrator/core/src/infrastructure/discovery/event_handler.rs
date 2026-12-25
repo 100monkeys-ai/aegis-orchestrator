@@ -7,7 +7,7 @@
 //! background tokio task. Failed indexing is logged but never blocks the
 //! registration flow.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +19,9 @@ use tonic::Status;
 
 use crate::domain::agent::{AgentManifest, AgentScope};
 use crate::domain::events::{AgentLifecycleEvent, WorkflowEvent};
-use crate::domain::repository::{AgentRepository, WorkflowRepository};
+use crate::domain::repository::{
+    AgentListing, AgentRepository, StatusFilter, WorkflowListing, WorkflowRepository,
+};
 use crate::domain::shared_kernel::AgentId;
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::WorkflowId;
@@ -120,6 +122,10 @@ pub struct DiscoveryIndexEventHandler {
     agent_index_cache: Mutex<HashMap<AgentId, u64>>,
     /// Fingerprint of the last successful index for each workflow.
     workflow_index_cache: Mutex<HashMap<WorkflowId, u64>>,
+    /// The archived agents and workflows already removed from the index, so
+    /// each is removed once, not on every pass.
+    removed_agents: Mutex<HashSet<AgentId>>,
+    removed_workflows: Mutex<HashSet<WorkflowId>>,
 }
 
 impl DiscoveryIndexEventHandler {
@@ -137,6 +143,8 @@ impl DiscoveryIndexEventHandler {
             event_bus,
             agent_index_cache: Mutex::new(HashMap::new()),
             workflow_index_cache: Mutex::new(HashMap::new()),
+            removed_agents: Mutex::new(HashSet::new()),
+            removed_workflows: Mutex::new(HashSet::new()),
         }
     }
 
@@ -376,7 +384,8 @@ impl DiscoveryIndexEventHandler {
             .await;
     }
 
-    async fn handle_agent_remove(&self, agent_id: &AgentId, tenant_id: &TenantId) {
+    /// Answers whether Cortex removed it.
+    async fn handle_agent_remove(&self, agent_id: &AgentId, tenant_id: &TenantId) -> bool {
         let req = RemoveDiscoveryAgentRequest {
             agent_id: agent_id.to_string(),
             tenant_id: tenant_id.to_string(),
@@ -384,13 +393,16 @@ impl DiscoveryIndexEventHandler {
 
         if let Err(e) = self.cortex_client.remove_discovery_agent(req).await {
             tracing::warn!(agent_id = %agent_id, error = %e, "Failed to remove agent from Cortex index");
+            false
         } else {
             tracing::debug!(agent_id = %agent_id, "Removed agent from Cortex discovery index");
             self.agent_index_cache.lock().await.remove(agent_id);
+            true
         }
     }
 
-    async fn handle_workflow_remove(&self, workflow_id: &WorkflowId, tenant_id: &TenantId) {
+    /// Answers whether Cortex removed it.
+    async fn handle_workflow_remove(&self, workflow_id: &WorkflowId, tenant_id: &TenantId) -> bool {
         let req = RemoveDiscoveryWorkflowRequest {
             workflow_id: workflow_id.to_string(),
             tenant_id: tenant_id.to_string(),
@@ -398,9 +410,11 @@ impl DiscoveryIndexEventHandler {
 
         if let Err(e) = self.cortex_client.remove_discovery_workflow(req).await {
             tracing::warn!(workflow_id = %workflow_id, error = %e, "Failed to remove workflow from Cortex index");
+            false
         } else {
             tracing::info!(workflow_id = %workflow_id, "Removed workflow from Cortex discovery index");
             self.workflow_index_cache.lock().await.remove(workflow_id);
+            true
         }
     }
 
@@ -740,6 +754,8 @@ impl DiscoveryIndexEventHandler {
             }
         }
 
+        self.remove_archived().await?;
+
         tracing::debug!(
             agents_checked = summary.agents_checked,
             agents_indexed = summary.agents_indexed,
@@ -749,6 +765,61 @@ impl DiscoveryIndexEventHandler {
         );
 
         Ok(summary)
+    }
+
+    /// Remove every archived agent and workflow from the index. An archive
+    /// publishes no event, so only this pass takes them out of search. One
+    /// that is active again is indexed by the next pass: a removal drops its
+    /// cached fingerprint.
+    async fn remove_archived(&self) -> anyhow::Result<()> {
+        let agents = self
+            .agent_repo
+            .list_by_status(AgentListing::All, StatusFilter::Archived)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to list archived agents: {e}"))?;
+        let before = std::mem::take(&mut *self.removed_agents.lock().await);
+        let mut removed = HashSet::new();
+        for agent in &agents {
+            let indexed = self.agent_index_cache.lock().await.contains_key(&agent.id);
+            let gone = if before.contains(&agent.id) && !indexed {
+                true
+            } else {
+                self.cortex_client.answers()
+                    && self.handle_agent_remove(&agent.id, &agent.tenant_id).await
+            };
+            if gone {
+                removed.insert(agent.id);
+            }
+        }
+        *self.removed_agents.lock().await = removed;
+
+        let workflows = self
+            .workflow_repo
+            .list_by_status(WorkflowListing::All, StatusFilter::Archived)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to list archived workflows: {e}"))?;
+        let before = std::mem::take(&mut *self.removed_workflows.lock().await);
+        let mut removed = HashSet::new();
+        for workflow in &workflows {
+            let indexed = self
+                .workflow_index_cache
+                .lock()
+                .await
+                .contains_key(&workflow.id);
+            let gone = if before.contains(&workflow.id) && !indexed {
+                true
+            } else {
+                self.cortex_client.answers()
+                    && self
+                        .handle_workflow_remove(&workflow.id, &workflow.tenant_id)
+                        .await
+            };
+            if gone {
+                removed.insert(workflow.id);
+            }
+        }
+        *self.removed_workflows.lock().await = removed;
+        Ok(())
     }
 
     /// Spawn a background tokio task that calls [`Self::reconcile`] on the given interval.
@@ -816,11 +887,12 @@ fn extract_agent_names_from_workflow(workflow: &crate::domain::workflow::Workflo
 mod tests {
     use super::*;
     use crate::domain::agent::{
-        Agent, AgentManifest, AgentSpec, ImagePullPolicy, ManifestMetadata, RuntimeConfig,
-        TaskConfig,
+        Agent, AgentManifest, AgentSpec, AgentStatus, ImagePullPolicy, ManifestMetadata,
+        RuntimeConfig, TaskConfig,
     };
     use crate::domain::workflow::{
         StateKind, StateName, Workflow, WorkflowMetadata, WorkflowSpec, WorkflowState,
+        WorkflowStatus,
     };
     use crate::infrastructure::aegis_cortex_proto::{
         IndexAgentResponse, IndexWorkflowResponse, RemoveDiscoveryAgentResponse,
@@ -1103,6 +1175,81 @@ mod tests {
         .await
         .expect("both agents are indexed once Cortex answers");
         reconciler.abort();
+    }
+
+    /// zaru ITEM-2051: an archive publishes no event, so an archived agent or
+    /// workflow, and every older version of a built-in, stayed in search.
+    #[tokio::test]
+    async fn an_archived_record_leaves_the_index_once_and_returns_when_unarchived() {
+        let cortex = Arc::new(FakeCortexClient::default());
+        let agent_repo = Arc::new(InMemoryAgentRepository::new());
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        let agents = seed_agents(&agent_repo, &["alpha", "bravo"]).await;
+        let workflows = seed_workflows(&workflow_repo, &["build", "ship"]).await;
+        let handler = make_handler(cortex.clone(), agent_repo.clone(), workflow_repo.clone());
+        handler.reconcile().await.expect("reconcile ok");
+        assert!(cortex.remove_agent_requests.lock().await.is_empty());
+
+        let tenant = TenantId::consumer();
+        agent_repo
+            .set_status_for_tenant(&tenant, agents[0], AgentStatus::Archived)
+            .await
+            .unwrap();
+        workflow_repo
+            .set_status_for_tenant(&tenant, workflows[0], WorkflowStatus::Archived)
+            .await
+            .unwrap();
+        // While Cortex is down nothing is sent, and nothing is forgotten.
+        cortex.down.store(true, Ordering::SeqCst);
+        handler.reconcile().await.expect("reconcile ok");
+        assert!(cortex.remove_agent_requests.lock().await.is_empty());
+        cortex.down.store(false, Ordering::SeqCst);
+        handler.reconcile().await.expect("reconcile ok");
+        handler.reconcile().await.expect("reconcile ok");
+
+        let removed: Vec<String> = cortex
+            .remove_agent_requests
+            .lock()
+            .await
+            .iter()
+            .map(|r| r.agent_id.clone())
+            .collect();
+        assert_eq!(removed, vec![agents[0].to_string()], "removed once");
+        let removed: Vec<String> = cortex
+            .remove_workflow_requests
+            .lock()
+            .await
+            .iter()
+            .map(|r| r.workflow_id.clone())
+            .collect();
+        assert_eq!(removed, vec![workflows[0].to_string()], "removed once");
+
+        agent_repo
+            .set_status_for_tenant(&tenant, agents[0], AgentStatus::Active)
+            .await
+            .unwrap();
+        let summary = handler.reconcile().await.expect("reconcile ok");
+        assert_eq!(summary.agents_indexed, 1, "the unarchived agent returns");
+    }
+
+    /// A core that starts knows nothing of the index, which can still hold
+    /// what was archived while Cortex was down: it removes that too.
+    #[tokio::test]
+    async fn a_record_archived_before_this_core_started_leaves_the_index() {
+        let cortex = Arc::new(FakeCortexClient::default());
+        let agent_repo = Arc::new(InMemoryAgentRepository::new());
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        let agents = seed_agents(&agent_repo, &["alpha"]).await;
+        agent_repo
+            .set_status_for_tenant(&TenantId::consumer(), agents[0], AgentStatus::Archived)
+            .await
+            .unwrap();
+        let handler = make_handler(cortex.clone(), agent_repo, workflow_repo);
+
+        let summary = handler.reconcile().await.expect("reconcile ok");
+
+        assert_eq!(summary.agents_indexed, 0);
+        assert_eq!(cortex.remove_agent_requests.lock().await.len(), 1);
     }
 
     #[tokio::test]

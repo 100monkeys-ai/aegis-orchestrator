@@ -13,6 +13,8 @@
 //! | D7 names the policy admits | `the_runs_dns_answers_only_the_names_the_policy_admits` |
 //! | D7 refused ranges | `private_loopback_link_local_cgnat_multicast_and_reserved_answers_are_refused` |
 //! | D7 internal_hosts | `an_internal_host_the_operator_lists_may_resolve_privately` |
+//! | D7 internal_hosts and own_addresses | `a_wildcard_reaches_no_internal_host_and_no_address_of_the_operators_own` |
+//! | D3 the exact rule first | `a_rule_naming_the_host_decides_before_a_wildcard`, `a_wider_rule_admits_no_stream_a_rule_naming_the_host_does_not` |
 //! | D7 rebinding | `a_connection_dials_the_address_it_pinned_and_a_rebound_name_is_refused` |
 
 use std::net::IpAddr;
@@ -305,16 +307,23 @@ fn private_loopback_link_local_cgnat_multicast_and_reserved_answers_are_refused(
         ("::ffff:169.254.169.254", "link-local"),
         ("64:ff9b::a9fe:a9fe", "link-local"),
         ("2001:db8::1", "reserved"),
+        ("2002:5db8:d70e::1", "reserved"),
+        ("2001:0:5db8:d70e::1", "reserved"),
     ] {
         let a: IpAddr = address.parse().unwrap();
         assert_eq!(forbidden_range(a), Some(range), "{address}");
         assert_eq!(
-            pin_address("evil.example", &[a], &InternalHosts::default()),
+            pin_address("evil.example", &[a], &InternalHosts::default(), true),
             Err(DenyReason::PrivateAddress),
             "{address}"
         );
     }
-    for address in ["1.1.1.1", "93.184.215.14", "2606:4700:4700::1111"] {
+    for address in [
+        "1.1.1.1",
+        "93.184.215.14",
+        "2606:4700:4700::1111",
+        "2001:4860:4860::8888",
+    ] {
         assert_eq!(forbidden_range(address.parse().unwrap()), None, "{address}");
     }
 }
@@ -323,15 +332,129 @@ fn private_loopback_link_local_cgnat_multicast_and_reserved_answers_are_refused(
 fn an_internal_host_the_operator_lists_may_resolve_privately() {
     let internal = InternalHosts::new(["registry.internal"]);
     let a: IpAddr = "10.0.0.5".parse().unwrap();
-    assert_eq!(pin_address("Registry.Internal.", &[a], &internal), Ok(a));
     assert_eq!(
-        pin_address("other.internal", &[a], &internal),
+        pin_address("Registry.Internal.", &[a], &internal, true),
+        Ok(a)
+    );
+    assert_eq!(
+        pin_address("other.internal", &[a], &internal, true),
         Err(DenyReason::PrivateAddress)
     );
     assert_eq!(
-        pin_address("nothing.example", &[], &internal),
+        pin_address("nothing.example", &[], &internal, true),
         Err(DenyReason::NotResolved)
     );
+}
+
+#[test]
+fn a_wildcard_reaches_no_internal_host_and_no_address_of_the_operators_own() {
+    let own: IpAddr = "93.184.215.20".parse().unwrap();
+    let other: IpAddr = "93.184.215.14".parse().unwrap();
+    let private: IpAddr = "10.0.0.5".parse().unwrap();
+    let hosts = InternalHosts::new(["registry.internal"]).with_own_addresses([own]);
+
+    assert_eq!(
+        pin_address("www.example.org", &[own], &hosts, false),
+        Err(DenyReason::OwnAddress)
+    );
+    // The same address written as IPv6 is the same address.
+    for written in ["::ffff:93.184.215.20", "64:ff9b::5db8:d714"] {
+        assert_eq!(
+            pin_address(
+                "www.example.org",
+                &[written.parse().unwrap()],
+                &hosts,
+                false
+            ),
+            Err(DenyReason::OwnAddress),
+            "{written}"
+        );
+    }
+    assert_eq!(
+        pin_address("www.example.org", &[own, other], &hosts, false),
+        Ok(other)
+    );
+    assert_eq!(
+        pin_address("registry.internal", &[private], &hosts, false),
+        Err(DenyReason::PrivateAddress)
+    );
+    // A rule that names the host reaches both.
+    assert_eq!(
+        pin_address("www.example.org", &[own], &hosts, true),
+        Ok(own)
+    );
+    assert_eq!(
+        pin_address("registry.internal", &[private], &hosts, true),
+        Ok(private)
+    );
+}
+
+#[test]
+fn a_rule_naming_the_host_decides_before_a_wildcard() {
+    let p = policy(
+        r#"
+egress:
+  - host: "*"
+    ports: [443]
+  - host: "*.example.com"
+    ports: [443]
+    protocol: tls
+  - host: api.example.com
+    ports: [443]
+    protocol: tls
+"#,
+    );
+    let admitted = |name: &str| match p.decide(&tls(Some(name), 443)) {
+        Decision::Allow { rule, by_name, .. } => (rule, by_name),
+        denied => panic!("{denied:?}"),
+    };
+    assert_eq!(
+        admitted("api.example.com"),
+        ("api.example.com:443 tls".to_string(), true)
+    );
+    assert!(!admitted("www.example.com").1);
+    assert!(!admitted("example.org").1);
+}
+
+#[test]
+fn a_wider_rule_admits_no_stream_a_rule_naming_the_host_does_not() {
+    let p = policy(
+        r#"
+egress:
+  - host: "*"
+    ports: [443, 80]
+  - host: api.example.com
+    ports: [443]
+    protocol: http
+    tls: terminate
+"#,
+    );
+    let connect = |host: &str, port: u16| {
+        p.decide(&ConnectTarget::Connect {
+            host: host.to_string(),
+            port,
+        })
+    };
+    assert_eq!(
+        denied(connect("api.example.com", 443)),
+        DenyReason::NotInPolicy
+    );
+    assert_eq!(
+        denied(p.decide(&ConnectTarget::Http {
+            host: "api.example.com".to_string(),
+            port: 443,
+        })),
+        DenyReason::NotInPolicy
+    );
+    // The TLS stream the rule is for, a port it does not cover, and any
+    // other host are admitted.
+    for admitted in [
+        p.decide(&tls(Some("api.example.com"), 443)),
+        connect("api.example.com", 80),
+        connect("example.org", 443),
+    ] {
+        assert!(matches!(admitted, Decision::Allow { .. }), "{admitted:?}");
+    }
 }
 
 #[test]
@@ -341,12 +464,12 @@ fn a_connection_dials_the_address_it_pinned_and_a_rebound_name_is_refused() {
     let private: IpAddr = "10.0.0.9".parse().unwrap();
     // A mixed answer pins the public address and never the private one.
     assert_eq!(
-        pin_address("rebind.example", &[private, public], &none),
+        pin_address("rebind.example", &[private, public], &none, true),
         Ok(public)
     );
     // Rebound to a private address on the next resolution: refused.
     assert_eq!(
-        pin_address("rebind.example", &[private], &none),
+        pin_address("rebind.example", &[private], &none, true),
         Err(DenyReason::PrivateAddress)
     );
 }

@@ -9,6 +9,8 @@ pub mod keycloak_admin_client;
 pub mod keycloak_iam_service;
 pub mod keycloak_operator_role_lookup;
 pub mod keycloak_person_profiles;
+#[cfg(test)]
+mod realm_clients_metric_tests;
 pub mod realm_family_directory;
 
 pub use keycloak_iam_service::StandardIamService;

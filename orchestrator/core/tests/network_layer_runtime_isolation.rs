@@ -183,6 +183,138 @@ async fn on_rootless_podman_a_run_network_has_no_name_server_of_podmans_own() {
     assert_eq!(said[0]["internal"], true, "{said}");
 }
 
+/// Serves `SERVED` over HTTP on port 8000, one connection after another.
+const SERVE: &str = r#"
+my $s = IO::Socket::INET->new(Listen => 5, LocalPort => 8000, ReuseAddr => 1) or die;
+while (my $c = $s->accept) {
+    my $line = <$c>;
+    print $c "HTTP/1.0 200 OK\r\nContent-Length: 6\r\n\r\nSERVED";
+    close $c;
+}"#;
+
+/// What `args` prints, and whether it ended well.
+fn run_cli(runtime: &Runtime, args: &[&str]) -> (bool, String) {
+    let out = Command::new(runtime.cli())
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("{} {args:?}: {e}", runtime.cli()));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text.trim().to_string())
+}
+
+/// ADR-169, Update of 2026-12-23, "services separated" (zaru ITEM-1858): on
+/// a real engine, a container on one service network of a run cannot open a
+/// port of a container on another. One on the same network can, which shows
+/// that the port was open and the probe works.
+async fn a_service_cannot_open_anothers_port(runtime: Runtime, test: &str) {
+    let Some(engine) = runtime.engine(test) else {
+        return;
+    };
+    let provider = EngineRunNetworkProvider::new(engine);
+    let execution = uuid::Uuid::new_v4();
+    let mut networks = Vec::new();
+    for kind in [RunNetworkKind::Services, RunNetworkKind::FurtherServices(2)] {
+        networks.push(
+            provider
+                .create(execution, kind, None)
+                .await
+                .unwrap_or_else(|e| panic!("{test}: a service network was not created: {e}")),
+        );
+    }
+    let server = format!("aegis-test-{}", execution.simple());
+    let (started, said) = run_cli(
+        &runtime,
+        &[
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &server,
+            &format!("--network={}", networks[0].name),
+            "--cap-drop=ALL",
+            PROBE_IMAGE,
+            "perl",
+            "-MIO::Socket::INET",
+            "-e",
+            SERVE,
+        ],
+    );
+    let (_, address) = run_cli(
+        &runtime,
+        &[
+            "inspect",
+            "-f",
+            "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+            &server,
+        ],
+    );
+    let url = format!("http://{address}:8000/");
+    let fetch = |network: &RunNetwork| {
+        run_cli(
+            &runtime,
+            &[
+                "run",
+                "--rm",
+                &format!("--network={}", network.name),
+                "--cap-drop=ALL",
+                PROBE_IMAGE,
+                "curl",
+                "-sS",
+                "--noproxy",
+                "*",
+                "--max-time",
+                "15",
+                "--retry",
+                "10",
+                "--retry-delay",
+                "1",
+                "--retry-connrefused",
+                &url,
+            ],
+        )
+    };
+    let beside = fetch(&networks[0]);
+    let apart = fetch(&networks[1]);
+    run_cli(&runtime, &["rm", "-f", &server]);
+    for network in &networks {
+        provider.destroy(network).await.ok();
+    }
+    assert!(started, "{test}: the server did not start: {said}");
+    assert!(
+        beside.0 && beside.1.contains("SERVED"),
+        "{test}: the server was not reached on its own network: {}",
+        beside.1
+    );
+    assert!(
+        !apart.0 && !apart.1.contains("SERVED"),
+        "{test}: a service opened another's port on {}: {}",
+        runtime.cli(),
+        apart.1
+    );
+}
+
+#[tokio::test]
+async fn on_docker_a_service_cannot_open_another_services_port() {
+    a_service_cannot_open_anothers_port(
+        Runtime::Docker,
+        "on_docker_a_service_cannot_open_another_services_port",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn on_rootless_podman_a_service_cannot_open_another_services_port() {
+    a_service_cannot_open_anothers_port(
+        Runtime::Podman,
+        "on_rootless_podman_a_service_cannot_open_another_services_port",
+    )
+    .await;
+}
+
 /// D8: a tenant container is on its run's network alone, never the host's,
 /// not privileged, with every capability dropped and no new privileges.
 #[test]

@@ -867,11 +867,9 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
 
             // ─── Volume mounts: gRPC FUSE (ADR-107) → local FUSE (ADR-107) ────────────────
             // The user the step's container runs as when the step names none:
-            // its image's, read once for every volume's mount request. `None`
-            // when the image could not be read.
-            let image_user: Option<Option<String>> = if config.volumes.is_empty()
-                || config.run_as_user.is_some()
-            {
+            // its image's, read once for its capabilities and every volume's
+            // mount request. `None` when the image could not be read.
+            let image_user: Option<Option<String>> = if config.run_as_user.is_some() {
                 Some(None)
             } else {
                 match self
@@ -887,12 +885,16 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                         warn!(
                             error = %e,
                             image = %config.image,
-                            "could not read the step image's user; its volumes report the registered identity"
+                            "could not read the step image's user; it is given no capability, and its volumes report the registered identity"
                         );
                         None
                     }
                 }
             };
+            hc.cap_add = Some(capabilities_at_start(
+                config.run_as_user.as_deref(),
+                &image_user,
+            ));
             // The identity of the step container's process, for one volume
             // registered with `registered`.
             let step_identity = |registered: (u32, u32)| match &image_user {
@@ -1128,20 +1130,11 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         // ─── 4. Build env vars ────────────────────────────────────────────────
         // Intentionally does NOT inject AEGIS_ORCHESTRATOR_URL or any bootstrap
         // env vars — this is a deterministic CI/CD step, not an agent iteration.
-        // Filter env vars to prevent orchestrator-internal variables from leaking.
-        let (filtered_env, blocked_vars) = crate::domain::env_guard::filter_env_vars(&config.env);
-        if !blocked_vars.is_empty() {
-            warn!(
-                execution_id = %config.execution_id,
-                step_name = %config.name,
-                blocked = ?blocked_vars,
-                "Blocked orchestrator-internal env vars from container step"
-            );
-        }
-        let mut env_strings: Vec<String> = filtered_env
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
+        // What the step declares reaches it whatever its name (ADR-050 E12):
+        // the container is given nothing of the orchestrator's own environment,
+        // so there is no name to keep out.
+        let mut env_strings: Vec<String> =
+            config.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         // A step on its run's network sends through the network layer's
         // proxy where its client reads the proxy environment (ADR-169 D9).
         if let Some(endpoint) = &config.run_endpoint {
@@ -1151,7 +1144,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                 crate::infrastructure::network_layer::nal::PROXY_PORT
             );
             for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-                if !filtered_env.contains_key(key) {
+                if !config.env.contains_key(key) {
                     env_strings.push(format!("{key}={proxy}"));
                 }
             }
@@ -1285,7 +1278,22 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             }
         }
 
-        // ─── 6d. Attach before the process starts ────────────────────────────
+        // ─── 6d. Refuse a step whose volume the engine does not see ──────────
+        if let Err(error) = crate::infrastructure::step_volumes::refuse_missing_volumes(
+            &self.docker,
+            &container_id,
+            &config.volumes,
+        )
+        .await
+        {
+            self.remove_after_failure(&container_id).await;
+            container_guard.disarm();
+            self.unmount_remote(&grpc_mounted_volumes).await;
+            self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
+            return Err(error);
+        }
+
+        // ─── 6e. Attach before the process starts ────────────────────────────
         // Its output is read here from its first byte, and its standard input,
         // if it takes one, is written here.
         let attached = match self
@@ -1835,7 +1843,11 @@ async fn capture_attached(
             _ => None,
         };
         match (timeout(EXIT_GRACE, exit).await, cut_off) {
-            (Ok(exit_code), _) => Ok(streams.ended(exit_code?)),
+            (Ok(exit_code), _) => {
+                let mut captured = streams.ended(exit_code?);
+                note_memory(docker, container_id, &mut captured).await;
+                Ok(captured)
+            }
             (Err(_elapsed), Some(e)) => Err(CaptureError::Docker(e)),
             // It closed its output and runs on, or the engine's service was
             // restarted and the stream went with it: the log knows.
@@ -1917,6 +1929,7 @@ async fn capture_left(
             stream.text.push_str(UNREAD_LOG_LINE);
         }
     }
+    note_memory(docker, container_id, &mut captured).await;
     Ok(captured)
 }
 
@@ -1967,6 +1980,91 @@ async fn exit_code_of(
     Ok(state.exit_code.map_or(-1, |code| code as i32))
 }
 
+/// Add the engine's word on memory to the error of a step that failed. It is
+/// asked while the container is still there, and within the step's time.
+async fn note_memory(docker: &Docker, container_id: &str, captured: &mut CapturedOutput) {
+    if captured.exit_code == 0 {
+        return;
+    }
+    let Some(note) = memory_note(docker, container_id).await else {
+        return;
+    };
+    let stderr = &mut captured.stderr.text;
+    if !stderr.is_empty() && !stderr.ends_with('\n') {
+        stderr.push('\n');
+    }
+    stderr.push_str(&note);
+}
+
+/// How long the end of a failed step waits for the engine to say whether
+/// memory ran out.
+const MEMORY_NOTE_BUDGET: Duration = Duration::from_secs(10);
+
+/// What a failed step's error says when the engine killed a process of it for
+/// lack of memory; `None` when it did not, or when it cannot be asked.
+async fn memory_note(docker: &Docker, container_id: &str) -> Option<String> {
+    let asked = timeout(
+        MEMORY_NOTE_BUDGET,
+        docker.inspect_container(container_id, None),
+    );
+    let inspected = match asked.await {
+        Ok(Ok(inspected)) => inspected,
+        Ok(Err(e)) => {
+            warn!(
+                container_id = %container_id,
+                error = %e,
+                "a failed step was not inspected for a lack of memory"
+            );
+            return None;
+        }
+        Err(_elapsed) => {
+            warn!(
+                container_id = %container_id,
+                "the engine did not say in time whether a failed step lacked memory"
+            );
+            return None;
+        }
+    };
+    if inspected.state?.oom_killed != Some(true) {
+        return None;
+    }
+    Some(ran_out_of_memory(
+        inspected.host_config.and_then(|host| host.memory),
+    ))
+}
+
+/// The sentence for a step that `asked` for so many bytes. The engine reports
+/// one flag both when a step reaches its own limit and when its server has no
+/// memory left (conmon reads `oom` and `oom_kill` of the cgroup alike), so the
+/// sentence names both.
+fn ran_out_of_memory(asked: Option<i64>) -> String {
+    const WHAT: &str = "aegis: memory ran out, and a process of this step was killed.";
+    match asked.filter(|bytes| *bytes > 0) {
+        Some(bytes) => format!(
+            "{WHAT} The step asked for {}. If it needs more, raise its `resources.memory`. If it \
+             needs less, the server it ran on was out of memory: run it again.\n",
+            memory_text(bytes)
+        ),
+        None => format!(
+            "{WHAT} The step names no memory, so its server was out of it. Name what the step \
+             needs in its `resources.memory`.\n"
+        ),
+    }
+}
+
+/// `bytes` in the unit a manifest names memory in.
+fn memory_text(bytes: i64) -> String {
+    const MIB: i64 = 1_048_576;
+    const GIB: i64 = 1_073_741_824;
+    if bytes % GIB == 0 {
+        format!("{} GiB", bytes / GIB)
+    } else if bytes % MIB == 0 {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
 /// Parse Docker-style memory strings (e.g. `"512m"`, `"2g"`, `"1024k"`, `"1073741824"`).
 /// Returns `None` if the string cannot be parsed.
 fn parse_memory_string(s: &str) -> Option<i64> {
@@ -1994,14 +2092,14 @@ fn parse_memory_string(s: &str) -> Option<i64> {
     }
 }
 
-/// The engine's default capabilities but `NET_RAW` (AEGIS ADR-169 D8):
-/// what a step running as root keeps.
-pub const ROOT_STEP_CAPABILITIES: [&str; 13] = [
+/// What a step or a service that may run as root keeps, the same on every
+/// engine (AEGIS ADR-169 D8): Docker's default set but `NET_RAW`, `MKNOD`
+/// and `AUDIT_WRITE`, which is Podman's own.
+pub const ROOT_STEP_CAPABILITIES: [&str; 11] = [
     "CHOWN",
     "DAC_OVERRIDE",
     "FSETID",
     "FOWNER",
-    "MKNOD",
     "SETGID",
     "SETUID",
     "SETFCAP",
@@ -2009,13 +2107,12 @@ pub const ROOT_STEP_CAPABILITIES: [&str; 13] = [
     "NET_BIND_SERVICE",
     "SYS_CHROOT",
     "KILL",
-    "AUDIT_WRITE",
 ];
 
 /// The capabilities a step's container is given, all others dropped
-/// (AEGIS ADR-169 D8, Update of 2026-12-19): none for a step that runs as a
-/// user other than root, the engine's default set but `NET_RAW` for one
-/// that runs as root or names no user, whose image may run as root.
+/// (AEGIS ADR-169 D8): none for a step that runs as a user other than root,
+/// [`ROOT_STEP_CAPABILITIES`] for one that runs as root or names no user,
+/// whose image may run as root.
 pub fn step_capabilities(run_as_user: Option<&str>) -> Vec<String> {
     let user = run_as_user.map(|user| user.split(':').next().unwrap_or(user).trim());
     match user {
@@ -2024,6 +2121,19 @@ pub fn step_capabilities(run_as_user: Option<&str>) -> Vec<String> {
             .iter()
             .map(|capability| capability.to_string())
             .collect(),
+    }
+}
+
+/// The capabilities of a container that starts as `run_as_user`, else as its
+/// image does. `image_user` is the user the image names, or `None` where the
+/// image could not be read, and then there are none.
+fn capabilities_at_start(
+    run_as_user: Option<&str>,
+    image_user: &Option<Option<String>>,
+) -> Vec<String> {
+    match image_user {
+        Some(image_user) => step_capabilities(run_as_user.or(image_user.as_deref())),
+        None => Vec::new(),
     }
 }
 
@@ -2498,28 +2608,39 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
             )
             .await
             .map_err(|e| format!("image {} could not be pulled: {e}", service.image))?;
+        // Its capabilities follow from the user its image starts as, so a
+        // service whose image cannot be read is not started.
+        let image_user = self
+            .docker
+            .inspect_image(
+                &service.image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .map_err(|e| format!("the user of image {} could not be read: {e}", service.image))?
+            .config
+            .and_then(|image| image.user);
 
-        let (env, blocked) = crate::domain::env_guard::filter_env_vars(&service.env);
-        if !blocked.is_empty() {
-            warn!(
-                execution_id = %execution_id,
-                service = %service.name,
-                blocked = ?blocked,
-                "Blocked orchestrator-internal env vars from a service"
-            );
-        }
         let proxy = format!(
             "http://{}:{}",
             endpoint.nal_address,
             crate::infrastructure::network_layer::nal::PROXY_PORT
         );
-        let mut env_strings: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        // As declared, whatever the names, as a step's (ADR-050 E12).
+        let mut env_strings: Vec<String> = service
+            .env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
         for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-            if !env.contains_key(key) {
+            if !service.env.contains_key(key) {
                 env_strings.push(format!("{key}={proxy}"));
             }
         }
 
+        // What it names, or what a service that names no size counts as
+        // (ADR-152, Update `steps-by-size-2026-12-23`, P2).
+        let size = crate::domain::step_room::Room::of(service.resources.as_ref());
         let name = service_container_name(execution_id, state, &service.name);
         let body = ContainerCreateBody {
             image: Some(service.image.clone()),
@@ -2541,11 +2662,19 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
                 ),
             ])),
             host_config: Some(HostConfig {
+                nano_cpus: i64::try_from(size.cpu_millis.saturating_mul(1_000_000)).ok(),
+                memory: i64::try_from(size.memory_bytes).ok(),
                 // On the run's service network alone, with the network layer
                 // as its DNS server (ADR-169 D8 and the Update of 2026-12-19,
                 // two networks per run).
                 network_mode: Some(endpoint.network.clone()),
                 dns: Some(vec![endpoint.nal_address.to_string()]),
+                // A service starts as its image does: a database image as
+                // root, to take its data directory and drop to its own user
+                // (ADR-169 D8), another as a user that needs none. Never
+                // NET_RAW.
+                cap_drop: Some(vec!["ALL".to_string()]),
+                cap_add: Some(step_capabilities(image_user.as_deref())),
                 security_opt: Some(vec!["no-new-privileges".to_string()]),
                 privileged: Some(false),
                 ..Default::default()
@@ -2661,8 +2790,8 @@ impl ContainerStepRunnerImpl {
 #[cfg(test)]
 mod tests {
     use super::{
-        capture_attached, capture_left, first_file, is_orphaned_step, parse_memory_string,
-        step_capabilities, step_container_identity, trust_bundle,
+        capabilities_at_start, capture_attached, capture_left, first_file, is_orphaned_step,
+        parse_memory_string, step_capabilities, step_container_identity, trust_bundle,
         unrecognised_registry_credentials_message, ContainerStepRunnerConfig, ListedContainer,
         STEP_CONTAINER_PREFIX,
     };
@@ -2830,15 +2959,16 @@ mod tests {
         socket
     }
 
-    /// A container engine stand-in that has every image and records each
-    /// container it is asked to create.
+    /// A container engine stand-in that has every image, creates nothing and
+    /// records each container it is asked to create, as it is asked.
     async fn recording_engine(
         socket: std::path::PathBuf,
-    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> {
+        use axum::body::Bytes;
         use axum::http::{Method, StatusCode, Uri};
         let creates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = creates.clone();
-        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri, body: Bytes| {
             let seen = seen.clone();
             async move {
                 let path = uri.path().to_string();
@@ -2849,7 +2979,8 @@ mod tests {
                     );
                 }
                 if path.ends_with("/containers/create") {
-                    seen.lock().unwrap().push(path);
+                    let asked = serde_json::from_slice(&body).unwrap();
+                    seen.lock().unwrap().push(asked);
                 }
                 (
                     StatusCode::NOT_FOUND,
@@ -3089,6 +3220,116 @@ mod tests {
         );
     }
 
+    /// The environment the engine is asked to give a step, and then a service,
+    /// that each declare `env`, both on a run's network and each sorted.
+    async fn envs_asked_for(env: &HashMap<String, String>) -> Vec<Vec<String>> {
+        use crate::application::state_services::ServiceContainers;
+        use crate::domain::runtime::{ContainerStepRunner, RunEndpoint};
+        use crate::domain::tenant::TenantId;
+        use crate::domain::workflow::{ContainerService, StateName};
+        use crate::infrastructure::event_bus::EventBus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let creates = recording_engine(socket.clone()).await;
+        let docker = bollard::Docker::connect_with_unix(
+            socket.to_str().expect("a UTF-8 socket path"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("a client on the engine socket");
+        let bus = std::sync::Arc::new(EventBus::new(16));
+        let runner = crate::application::git_test_server::container_runner(docker, bus);
+        let endpoint = RunEndpoint {
+            network: "aegis-run-test".to_string(),
+            address: std::net::Ipv4Addr::new(10, 89, 0, 3),
+            nal_address: std::net::Ipv4Addr::new(10, 89, 0, 2),
+        };
+
+        let mut step = shell_step("true", None, std::time::Duration::from_secs(5));
+        step.env = env.clone();
+        step.run_endpoint = Some(endpoint.clone());
+        let ran = runner.run_step(step).await;
+        assert!(ran.is_err(), "the stand-in creates no container");
+
+        let service: ContainerService = serde_json::from_value(serde_json::json!({
+            "name": "db",
+            "image": "postgres:17",
+            "env": env,
+            "ports": [5432],
+        }))
+        .unwrap();
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let state = StateName::new("TEST").unwrap();
+        let started = runner
+            .start_service(uuid::Uuid::new_v4(), &tenant, &state, &service, &endpoint)
+            .await;
+        assert!(started.is_err(), "the stand-in creates no container");
+
+        let asked = creates.lock().unwrap().clone();
+        asked
+            .into_iter()
+            .map(|body| {
+                let mut env: Vec<String> = serde_json::from_value(body["Env"].clone()).unwrap();
+                env.sort();
+                env
+            })
+            .collect()
+    }
+
+    /// `declared` and the proxy the platform names on a run's network, as
+    /// [`envs_asked_for`] answers them.
+    fn with_the_proxy(declared: &HashMap<String, String>) -> Vec<String> {
+        let port = crate::infrastructure::network_layer::nal::PROXY_PORT;
+        let mut env: Vec<String> = declared.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            env.push(format!("{key}=http://10.89.0.2:{port}"));
+        }
+        env.sort();
+        env
+    }
+
+    /// `db-backup` 0.1.0 declared `DATABASE_URL` on its steps, and they ran
+    /// without it: a name that looked like one of the node's was dropped, and
+    /// nobody was told (zaru ITEM-2070). What an author declares arrives,
+    /// whatever its name, in a step and in a service.
+    #[tokio::test]
+    async fn a_declared_variable_arrives_whatever_its_name() {
+        let declared: HashMap<String, String> = [
+            ("DATABASE_URL", "postgres://db:5432/test"),
+            ("DB_HOST", "db"),
+            ("POSTGRES_PASSWORD", "test"),
+            ("CARGO_TARGET_DIR", "/cache/target"),
+            ("RUST_LOG", "debug"),
+            ("HOME", "/home/node"),
+            ("AEGIS_DB_URL", "the author's own"),
+            ("NODE_ENV", "test"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        let expected = with_the_proxy(&declared);
+        assert_eq!(
+            envs_asked_for(&declared).await,
+            [expected.clone(), expected],
+            "a step's environment, then a service's"
+        );
+    }
+
+    /// What takes the place of a filter by name: a step and a service that
+    /// declare nothing are given nothing but the platform's proxy, so no
+    /// variable of the orchestrator's own process can be in them.
+    #[tokio::test]
+    async fn nothing_of_the_orchestrators_own_environment_is_given_to_a_container() {
+        std::env::set_var("AEGIS_TEST_ITEM_2070_GIVEN", "the node's own");
+        let nothing = HashMap::new();
+        let expected = with_the_proxy(&nothing);
+        assert_eq!(
+            envs_asked_for(&nothing).await,
+            [expected.clone(), expected],
+            "a step's environment, then a service's"
+        );
+    }
+
     /// A pull that ran out of time says how long it had and what to do.
     #[test]
     fn a_pull_out_of_time_says_what_to_do() {
@@ -3227,6 +3468,100 @@ mod tests {
             let text = captured_of(output, &keep).await.stdout.text;
             assert!(!text.contains("cf-T") && !text.contains("6789"));
         }
+    }
+
+    /// The end of a step that wrote `Killed` on its standard error and exited
+    /// `exit_code`, on an engine that inspects its container as `state` and
+    /// `host_config`.
+    async fn end_of_a_step(exit_code: i64, state: &str, host_config: &str) -> (i32, String) {
+        let socket =
+            std::env::temp_dir().join(format!("aegis-step-end-{}.sock", uuid::Uuid::new_v4()));
+        let inspected = format!(
+            r#"{{"Config":{{"Tty":false}},"State":{{"ExitCode":{exit_code},{state}}},"HostConfig":{host_config}}}"#
+        );
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let inspected = inspected.clone();
+            async move {
+                if uri.path().ends_with("/logs") {
+                    let mut frame = vec![2u8, 0, 0, 0, 0, 0, 0, 7];
+                    frame.extend_from_slice(b"Killed\n");
+                    frame
+                } else if uri.path().ends_with("/wait") {
+                    format!(r#"{{"StatusCode":{exit_code}}}"#).into_bytes()
+                } else {
+                    inspected.into_bytes()
+                }
+            }
+        });
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind the engine socket");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker = bollard::Docker::connect_with_unix(
+            socket.to_str().expect("a UTF-8 socket path"),
+            10,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("a client on the engine socket");
+
+        let limit = Some(std::time::Duration::from_secs(30));
+        let keep = KeptOutput::both_ends();
+        // Read as a step a process that died left: from the log, once it ended.
+        let captured = capture_left(&docker, "a-step", limit, &keep).await;
+        let _ = std::fs::remove_file(&socket);
+        let Ok(captured) = captured else {
+            panic!("the step's end was not read");
+        };
+        (captured.exit_code, captured.stderr.text)
+    }
+
+    /// A step the engine killed a process of for lack of memory says so, with
+    /// the memory it asked for and where to ask for more (zaru ITEM-1971).
+    /// Its own output says `Killed` at most. The engine does not say whether
+    /// the step reached its limit or its server ran out, so the sentence
+    /// claims neither.
+    #[tokio::test]
+    async fn a_step_killed_for_memory_says_so_and_what_it_asked_for() {
+        let killed = r#""OOMKilled":true"#;
+        let (exit_code, stderr) = end_of_a_step(137, killed, r#"{"Memory":1073741824}"#).await;
+        assert_eq!(exit_code, 137);
+        assert_eq!(
+            stderr,
+            "Killed\n\
+             aegis: memory ran out, and a process of this step was killed. The step asked for \
+             1 GiB. If it needs more, raise its `resources.memory`. If it needs less, the \
+             server it ran on was out of memory: run it again.\n"
+        );
+        // A run's reason keeps the last 500 characters of a step's error.
+        assert!(stderr.len() < 500, "{} characters", stderr.len());
+
+        let (_, stderr) = end_of_a_step(1, killed, r#"{"Memory":536870912}"#).await;
+        assert!(stderr.contains("The step asked for 512 MiB."), "{stderr}");
+    }
+
+    #[tokio::test]
+    async fn a_step_killed_for_memory_that_named_none_is_told_to_name_it() {
+        let (_, stderr) = end_of_a_step(137, r#""OOMKilled":true"#, r#"{"Memory":0}"#).await;
+        assert_eq!(
+            stderr,
+            "Killed\n\
+             aegis: memory ran out, and a process of this step was killed. The step names no \
+             memory, so its server was out of it. Name what the step needs in its \
+             `resources.memory`.\n"
+        );
+    }
+
+    /// Exit code 137 alone is no lack of memory, and a step that succeeded
+    /// although a process of it was killed keeps its output as it is.
+    #[tokio::test]
+    async fn a_step_not_failed_by_memory_keeps_its_own_output() {
+        let memory = r#"{"Memory":1073741824}"#;
+        assert_eq!(
+            end_of_a_step(137, r#""OOMKilled":false"#, memory).await,
+            (137, "Killed\n".to_string())
+        );
+        assert_eq!(
+            end_of_a_step(0, r#""OOMKilled":true"#, memory).await,
+            (0, "Killed\n".to_string())
+        );
     }
 
     /// A step container whose process died is one no runner removes: named
@@ -3509,18 +3844,128 @@ mod tests {
         assert_eq!(config.network_mode.as_deref(), Some("host"));
     }
 
-    /// AEGIS ADR-169 D8, Update of 2026-12-19: a step running as a user
-    /// other than root keeps no capability; one running as root, or naming
-    /// no user, keeps the engine's default set but `NET_RAW`.
+    /// AEGIS ADR-169 D8: a step running as a user other than root keeps no
+    /// capability; one running as root, or naming no user, keeps what an
+    /// image that starts as root needs, the same on every engine. Never
+    /// NET_RAW, NET_ADMIN, MKNOD (a device file) or AUDIT_WRITE (a line in
+    /// the node's audit log).
     #[test]
-    fn a_step_keeps_no_capability_but_roots_default_set_without_net_raw() {
+    fn a_step_keeps_no_capability_but_the_eleven_an_image_running_as_root_needs() {
         assert!(step_capabilities(Some("65534:65534")).is_empty());
         assert!(step_capabilities(Some("node")).is_empty());
         for root in [None, Some("0"), Some("0:0"), Some("root"), Some("")] {
-            let kept = step_capabilities(root);
-            assert_eq!(kept.len(), 13, "{root:?}");
-            assert!(!kept.iter().any(|c| c == "NET_RAW" || c == "NET_ADMIN"));
-            assert!(kept.iter().any(|c| c == "CHOWN"));
+            assert_eq!(
+                step_capabilities(root),
+                [
+                    "CHOWN",
+                    "DAC_OVERRIDE",
+                    "FSETID",
+                    "FOWNER",
+                    "SETGID",
+                    "SETUID",
+                    "SETFCAP",
+                    "SETPCAP",
+                    "NET_BIND_SERVICE",
+                    "SYS_CHROOT",
+                    "KILL"
+                ],
+                "{root:?}"
+            );
+        }
+    }
+
+    /// An image whose user cannot be read is taken for one that does not
+    /// start as root: no capability (AEGIS ADR-169 D8).
+    #[test]
+    fn a_container_whose_image_user_is_unknown_is_given_no_capability() {
+        let image = |user: &str| Some(Some(user.to_string()));
+        assert!(capabilities_at_start(None, &None).is_empty());
+        assert!(capabilities_at_start(None, &image("1000")).is_empty());
+        assert!(capabilities_at_start(Some("1000"), &Some(None)).is_empty());
+        for root in [Some(None), image(""), image("0:0")] {
+            assert_eq!(capabilities_at_start(None, &root).len(), 11, "{root:?}");
+        }
+    }
+
+    /// A step or a service that names no user starts as its image does. The
+    /// engine is asked for root's capabilities only where that is root. Another
+    /// user is given none (AEGIS ADR-169 D8). Reads what the engine is sent.
+    #[tokio::test]
+    async fn only_an_image_that_starts_as_root_is_given_roots_capabilities() {
+        use crate::application::git_test_server::container_runner;
+        use crate::application::state_services::ServiceContainers;
+        use crate::domain::runtime::{ContainerStepRunner, RunEndpoint};
+        use crate::domain::tenant::TenantId;
+        use crate::domain::workflow::{ContainerService, StateName};
+        use crate::infrastructure::event_bus::EventBus;
+        use axum::http::{StatusCode, Uri};
+        use serde_json::{json, Value};
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+
+        for (image_user, kept) in [("", 11), ("0", 11), ("1000", 0), ("postgres", 0)] {
+            // An engine on loopback that holds every image, keeps what it is
+            // asked to create, and creates nothing.
+            let asked = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+            let seen = asked.clone();
+            let answer = move |uri: Uri, body: axum::body::Bytes| {
+                let seen = seen.clone();
+                async move {
+                    if uri.path().contains("/images/") {
+                        let image = json!({"Id": "sha256:1", "Config": {"User": image_user}});
+                        return (StatusCode::OK, image.to_string());
+                    }
+                    if uri.path().ends_with("/containers/create") {
+                        let create = serde_json::from_slice(&body).expect("a JSON request");
+                        seen.lock().push(create);
+                    }
+                    (StatusCode::NOT_FOUND, json!({"message": "no"}).to_string())
+                }
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = format!("http://{}", listener.local_addr().unwrap());
+            let app = axum::Router::new().fallback(answer);
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let docker =
+                bollard::Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION)
+                    .unwrap();
+            let runner = container_runner(docker, Arc::new(EventBus::new(16)));
+
+            let step = shell_step("true", None, std::time::Duration::from_secs(5));
+            assert_eq!(step.run_as_user, None);
+            assert!(runner.run_step(step).await.is_err());
+            let started = runner
+                .start_service(
+                    uuid::Uuid::new_v4(),
+                    &TenantId::consumer(),
+                    &StateName::new("TEST").unwrap(),
+                    &ContainerService {
+                        name: "db".to_string(),
+                        image: "db:1".to_string(),
+                        env: std::collections::HashMap::new(),
+                        command: vec![],
+                        ports: vec![5432],
+                        registry_credentials: None,
+                        network: None,
+                        resources: None,
+                    },
+                    &RunEndpoint {
+                        network: "aegis-svc-run".to_string(),
+                        address: Ipv4Addr::new(10, 1, 0, 2),
+                        nal_address: Ipv4Addr::new(10, 1, 0, 1),
+                    },
+                )
+                .await;
+            assert!(started.is_err());
+
+            let asked = asked.lock();
+            assert_eq!(asked.len(), 2, "{asked:?}");
+            for create in asked.iter() {
+                let host = &create["HostConfig"];
+                assert_eq!(host["CapDrop"], json!(["ALL"]), "{image_user:?}: {host}");
+                let added = host["CapAdd"].as_array().map_or(0, Vec::len);
+                assert_eq!(added, kept, "{image_user:?}: {host}");
+            }
         }
     }
 
@@ -3863,6 +4308,37 @@ mod tests {
             collect: Vec::new(),
             output: KeptOutput::of_a_run_step(Default::default()),
         }
+    }
+
+    /// The same of a step that runs: its process sees what it declares, and
+    /// not a variable of the orchestrator's own process. Needs a container
+    /// engine (see `container_engine`); run it on Podman too.
+    #[tokio::test]
+    async fn a_running_step_sees_what_it_declares_and_nothing_of_the_orchestrator() {
+        use crate::application::git_test_server::{container_engine, container_runner};
+        use crate::domain::runtime::ContainerStepRunner;
+        use crate::infrastructure::event_bus::EventBus;
+
+        let test = "a_running_step_sees_what_it_declares_and_nothing_of_the_orchestrator";
+        let Some(docker) = container_engine(test).await else {
+            return;
+        };
+        std::env::set_var("AEGIS_TEST_ITEM_2070_SEEN", "the node's own");
+        let runner = container_runner(docker, std::sync::Arc::new(EventBus::new(16)));
+        let mut step = shell_step("env", None, std::time::Duration::from_secs(60));
+        let declared = "DATABASE_URL=postgres://db:5432/test";
+        let (name, value) = declared.split_once('=').unwrap();
+        step.env.insert(name.to_string(), value.to_string());
+        let result = runner.run_step(step).await.expect("the step runs");
+        assert!(
+            !result.stdout.contains("AEGIS_TEST_ITEM_2070_SEEN"),
+            "the step sees the orchestrator's own environment"
+        );
+        assert!(
+            result.stdout.lines().any(|line| line == declared),
+            "the step does not see what it declares: {}",
+            result.stdout
+        );
     }
 
     /// The bytes a step printed to each stream, as the event of its end says.
@@ -4309,6 +4785,104 @@ mod tests {
             "the container of a step whose caller went away was left: {:?}",
             left.iter().map(|c| c.state).collect::<Vec<_>>()
         );
+    }
+
+    /// A service is a tenant's container on a run network, as a step is, so
+    /// the engine is asked to drop every capability and add back those an
+    /// image that starts as root needs, never NET_RAW (AEGIS ADR-169 D8; zaru
+    /// ITEM-1861). The eleven are Podman's own default, so a service gains
+    /// none there. Reads what the engine is sent.
+    #[tokio::test]
+    async fn a_service_is_created_with_no_capability_its_engine_would_not_give() {
+        use crate::application::git_test_server::container_runner;
+        use crate::application::state_services::ServiceContainers;
+        use crate::domain::runtime::RunEndpoint;
+        use crate::domain::tenant::TenantId;
+        use crate::domain::workflow::{ContainerService, StateName};
+        use crate::infrastructure::event_bus::EventBus;
+        use axum::http::{StatusCode, Uri};
+        use serde_json::{json, Value};
+        use std::collections::HashMap;
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+
+        // An engine on loopback that holds every image and keeps what it is
+        // asked to create.
+        let created = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let seen = created.clone();
+        let answer = move |uri: Uri, asked: axum::body::Bytes| {
+            let seen = seen.clone();
+            async move {
+                if uri.path().ends_with("/containers/create") {
+                    seen.lock()
+                        .push(serde_json::from_slice(&asked).expect("a JSON request"));
+                    let body = json!({"Id": "service-1", "Warnings": []});
+                    (StatusCode::CREATED, body.to_string())
+                } else if uri.path().contains("/images/") {
+                    (StatusCode::OK, json!({"Id": "sha256:1"}).to_string())
+                } else {
+                    (StatusCode::NO_CONTENT, String::new())
+                }
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker =
+            bollard::Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION).unwrap();
+        let runner = container_runner(docker, Arc::new(EventBus::new(16)));
+
+        let id = runner
+            .start_service(
+                uuid::Uuid::new_v4(),
+                &TenantId::consumer(),
+                &StateName::new("TEST").unwrap(),
+                &ContainerService {
+                    name: "postgres".to_string(),
+                    image: "postgres:15".to_string(),
+                    env: HashMap::new(),
+                    command: vec![],
+                    ports: vec![5432],
+                    registry_credentials: None,
+                    network: None,
+                    resources: None,
+                },
+                &RunEndpoint {
+                    network: "aegis-svc-run".to_string(),
+                    address: Ipv4Addr::new(10, 1, 0, 2),
+                    nal_address: Ipv4Addr::new(10, 1, 0, 1),
+                },
+            )
+            .await
+            .expect("the service starts");
+        assert_eq!(id, "service-1");
+
+        let created = created.lock();
+        let host = &created[0]["HostConfig"];
+        assert_eq!(
+            host["CapDrop"],
+            json!(["ALL"]),
+            "a service has other capabilities than ADR-169 D8 names: {host}"
+        );
+        assert_eq!(
+            host["CapAdd"],
+            json!([
+                "CHOWN",
+                "DAC_OVERRIDE",
+                "FSETID",
+                "FOWNER",
+                "SETGID",
+                "SETUID",
+                "SETFCAP",
+                "SETPCAP",
+                "NET_BIND_SERVICE",
+                "SYS_CHROOT",
+                "KILL"
+            ])
+        );
+        assert_eq!(host["SecurityOpt"], json!(["no-new-privileges"]));
+        assert_eq!(host["Privileged"], json!(false));
     }
 
     mod detach_after_step {

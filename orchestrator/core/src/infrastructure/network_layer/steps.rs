@@ -57,6 +57,17 @@ pub trait RunContexts: Send + Sync {
         context: &str,
         workflow_id: uuid::Uuid,
     ) -> Result<AnyPublicHostGrant, String>;
+    /// The secrets of open steps, as `<STATE>/<VARIABLE>`, that the
+    /// registration of the run's version had acknowledged when the run
+    /// started (AEGIS ADR-169, Update of 2026-12-24, item 7). None by
+    /// default.
+    async fn acknowledged_open_secrets(
+        &self,
+        _tenant_id: &TenantId,
+        _run: uuid::Uuid,
+    ) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
     /// The `timeout` that `state` declares in the workflow the run was
     /// started with; `None` when it declares none.
     async fn state_timeout(
@@ -145,6 +156,17 @@ impl RunStepNetworks {
             .any_public_host_grant(&context, workflow_id)
             .await?;
         let bounded = ceiling.bound(&context, granted, &expanded)?;
+        // AEGIS ADR-169, Update of 2026-12-24, items 4 and 5: held here too,
+        // for a grant and for a manifest already stored.
+        if bounded.admits_any_public_host() && !self.layer.names_own_addresses() {
+            return Err(
+                "a rule for any public host is refused on this node: spec.network_layer.own_addresses names no public address of its operator's servers"
+                    .to_string(),
+            );
+        }
+        if let Some(refusal) = bounded.any_public_host_refusal() {
+            return Err(refusal);
+        }
         self.layer
             .check_termination(tenant_id, run, &bounded)
             .await?;
@@ -206,6 +228,25 @@ impl StepNetworks for RunStepNetworks {
             address: placement.address,
             nal_address: placement.nal_address,
         })
+    }
+
+    async fn open_step_secrets(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        declared: &NetworkPolicy,
+    ) -> Result<Option<Vec<String>>, String> {
+        if !self
+            .effective(tenant_id, run, declared)
+            .await?
+            .admits_any_public_host()
+        {
+            return Ok(None);
+        }
+        self.contexts
+            .acknowledged_open_secrets(tenant_id, run)
+            .await
+            .map(Some)
     }
 
     async fn release_step(&self, run: uuid::Uuid, endpoint: &RunEndpoint) {
@@ -394,6 +435,15 @@ impl RunContexts for HarnessRunContexts {
         self.runs.any_public_host_grant(context, workflow_id).await
     }
 
+    /// No workflow version is a harness child's, so it has none.
+    async fn acknowledged_open_secrets(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+    ) -> Result<Vec<String>, String> {
+        self.runs.acknowledged_open_secrets(tenant_id, run).await
+    }
+
     async fn state_timeout(
         &self,
         tenant_id: &TenantId,
@@ -466,6 +516,25 @@ impl RunContexts for RecordRunContexts {
             Some(_) => AnyPublicHostGrant::Granted,
             None => AnyPublicHostGrant::None,
         })
+    }
+
+    async fn acknowledged_open_secrets(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+    ) -> Result<Vec<String>, String> {
+        let Some(pool) = &self.grants else {
+            return Ok(Vec::new());
+        };
+        let kept: Option<Vec<String>> = sqlx::query_scalar(
+            "SELECT acknowledged_open_secrets FROM workflow_executions WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(run)
+        .bind(tenant_id.as_str())
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("what the run's workflow acknowledged could not be read: {e}"))?;
+        Ok(kept.unwrap_or_default())
     }
 
     async fn state_timeout(
@@ -634,6 +703,14 @@ mod tests {
     }
 
     fn node(contexts: Arc<dyn RunContexts>) -> Node {
+        node_of(contexts, HashMap::new(), InternalHosts::default())
+    }
+
+    fn node_of(
+        contexts: Arc<dyn RunContexts>,
+        ceilings: HashMap<String, NetworkCeiling>,
+        internal: InternalHosts,
+    ) -> Node {
         let run_root = tempfile::tempdir().unwrap();
         let layer = Arc::new(RunNetworkLayer::new(
             Arc::new(NamedNetworks),
@@ -645,13 +722,13 @@ mod tests {
             },
             SubnetPool::new(Subnet::parse("10.200.0.0/24").unwrap()).unwrap(),
             Arc::new(SystemResolver),
-            InternalHosts::default(),
+            internal,
             Arc::new(NoEvents),
         ));
         let networks = Arc::new(RunStepNetworks::new(
             layer.clone(),
             PresetCatalog::default(),
-            HashMap::new(),
+            ceilings,
             contexts,
         ));
         Node {
@@ -659,6 +736,77 @@ mod tests {
             networks,
             _run_root: run_root,
         }
+    }
+
+    /// Every run is in the `ci` context, its workflow granted any public
+    /// host there.
+    struct GrantedRuns;
+
+    #[async_trait::async_trait]
+    impl RunContexts for GrantedRuns {
+        async fn context_of(
+            &self,
+            tenant_id: &TenantId,
+            run: uuid::Uuid,
+        ) -> Result<(uuid::Uuid, String), String> {
+            CiRuns.context_of(tenant_id, run).await
+        }
+
+        async fn any_public_host_grant(
+            &self,
+            _: &str,
+            _: uuid::Uuid,
+        ) -> Result<AnyPublicHostGrant, String> {
+            Ok(AnyPublicHostGrant::Granted)
+        }
+    }
+
+    /// AEGIS ADR-169, Update of 2026-12-24, items 4 and 5, where a step is
+    /// placed: whatever opened the context, and whenever the workflow was
+    /// stored.
+    #[tokio::test]
+    async fn a_step_open_to_any_host_needs_the_nodes_own_addresses_and_a_web_port() {
+        async fn effective(
+            contexts: Arc<dyn RunContexts>,
+            allow: bool,
+            own: &[&str],
+            ports: &str,
+        ) -> Result<NetworkPolicy, String> {
+            let ceiling: NetworkCeiling = serde_yaml::from_str(&format!(
+                "max_egress: any\nallow_any_public_host: {allow}\n"
+            ))
+            .unwrap();
+            let node = node_of(
+                contexts,
+                HashMap::from([("ci".to_string(), ceiling)]),
+                InternalHosts::default().with_own_addresses(own.iter().map(|a| a.parse().unwrap())),
+            );
+            let declared: NetworkPolicy = serde_yaml::from_str(&format!(
+                "egress:\n  - any_public_host: true\n    ports: {ports}\n"
+            ))
+            .unwrap();
+            node.networks
+                .effective(&TenantId::consumer(), uuid::Uuid::new_v4(), &declared)
+                .await
+        }
+        let own = ["192.0.2.1"];
+
+        let by_context = effective(Arc::new(CiRuns), true, &[], "[443]").await;
+        let by_grant = effective(Arc::new(GrantedRuns), false, &[], "[443]").await;
+        for refused in [by_context, by_grant] {
+            let e = refused.unwrap_err();
+            assert!(e.contains("spec.network_layer.own_addresses"), "{e}");
+        }
+        effective(Arc::new(CiRuns), true, &own, "[443, 80]")
+            .await
+            .expect("the context is open and the node names its addresses");
+        effective(Arc::new(GrantedRuns), false, &own, "[443]")
+            .await
+            .expect("the workflow is granted and the node names its addresses");
+        let e = effective(Arc::new(CiRuns), true, &own, "[443, 22]")
+            .await
+            .unwrap_err();
+        assert!(e.contains("443 and 80, not 22"), "{e}");
     }
 
     /// A container engine that holds its networks past the process that made
@@ -720,6 +868,70 @@ mod tests {
         async fn disconnect(&self, _: &RunNetwork, _: &str) -> Result<(), RunNetworkError> {
             Ok(())
         }
+    }
+
+    /// A sidecar whose first start the engine refuses.
+    #[derive(Default)]
+    struct SecondTimeSidecars {
+        starts: AtomicUsize,
+        held: HeldSidecars,
+    }
+
+    #[async_trait::async_trait]
+    impl SidecarRuntime for SecondTimeSidecars {
+        async fn start(
+            &self,
+            run: uuid::Uuid,
+            image: &str,
+            user: &str,
+            run_dir: &std::path::Path,
+            steps: &RunNetwork,
+            services: &RunNetwork,
+        ) -> Result<String, RunNetworkError> {
+            if self.starts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(RunNetworkError::Runtime("no sidecar yet".to_string()));
+            }
+            self.held
+                .start(run, image, user, run_dir, steps, services)
+                .await
+        }
+
+        async fn remove(&self, id: &str) -> Result<(), RunNetworkError> {
+            self.held.remove(id).await
+        }
+    }
+
+    /// A run whose sidecar did not start leaves no directory, so its next
+    /// step tries again. Before, the sockets the first try left were still
+    /// there and every later try of the run failed with "Address already in
+    /// use", whatever had been wrong the first time.
+    #[tokio::test]
+    async fn a_run_whose_sidecar_did_not_start_may_start_again() {
+        let run_root = tempfile::tempdir().unwrap();
+        let networks = RunStepNetworks::new(
+            Arc::new(RunNetworkLayer::new(
+                Arc::new(NamedNetworks),
+                Some(Arc::new(SecondTimeSidecars::default())),
+                NalAttachment::Sidecar {
+                    image: "aegis-runtime".to_string(),
+                    user: "0:0".to_string(),
+                    run_root: run_root.path().to_path_buf(),
+                },
+                SubnetPool::new(Subnet::parse("10.200.0.0/24").unwrap()).unwrap(),
+                Arc::new(SystemResolver),
+                InternalHosts::default(),
+                Arc::new(NoEvents),
+            )),
+            PresetCatalog::default(),
+            HashMap::new(),
+            Arc::new(CiRuns),
+        );
+        let run = uuid::Uuid::new_v4();
+        let refused = place(&networks, run).await.unwrap_err();
+        assert!(refused.contains("no sidecar yet"), "{refused}");
+        let left = std::fs::read_dir(run_root.path()).unwrap().count();
+        assert_eq!(left, 0, "the run's directory was left behind");
+        place(&networks, run).await.expect("the second try starts");
     }
 
     /// AEGIS ADR-172 D1: a harness child still running after its node
@@ -854,6 +1066,258 @@ mod tests {
         again.end_run(interrupted).await;
         let held: Vec<uuid::Uuid> = engine.0.lock().values().map(|n| n.execution_id).collect();
         assert!(!held.contains(&interrupted), "{held:?}");
+    }
+
+    /// [`KeptNetworks`], and who has joined each network and not left it.
+    #[derive(Default)]
+    struct JoinedNetworks {
+        kept: KeptNetworks,
+        joined: parking_lot::Mutex<Vec<(String, String)>>,
+        /// The network the engine does not remove now.
+        stuck: parking_lot::Mutex<Option<String>>,
+    }
+
+    impl JoinedNetworks {
+        fn has(&self, network: &str, member: &str) -> bool {
+            self.joined
+                .lock()
+                .iter()
+                .any(|(n, m)| n == network && m == member)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RunNetworkProvider for JoinedNetworks {
+        async fn create(
+            &self,
+            execution_id: uuid::Uuid,
+            kind: RunNetworkKind,
+            subnet: Option<Subnet>,
+        ) -> Result<RunNetwork, RunNetworkError> {
+            self.kept.create(execution_id, kind, subnet).await
+        }
+
+        async fn existing(
+            &self,
+            execution_id: uuid::Uuid,
+            kind: RunNetworkKind,
+        ) -> Result<Option<RunNetwork>, RunNetworkError> {
+            self.kept.existing(execution_id, kind).await
+        }
+
+        async fn left(&self) -> Result<Vec<RunNetwork>, RunNetworkError> {
+            self.kept.left().await
+        }
+
+        async fn destroy(&self, network: &RunNetwork) -> Result<(), RunNetworkError> {
+            if self.stuck.lock().as_ref() == Some(&network.name) {
+                return Err(RunNetworkError::Runtime("in use".to_string()));
+            }
+            self.kept.destroy(network).await
+        }
+
+        async fn connect(
+            &self,
+            network: &RunNetwork,
+            container: &str,
+            _: Option<Ipv4Addr>,
+        ) -> Result<(), RunNetworkError> {
+            self.joined
+                .lock()
+                .push((network.name.clone(), container.to_string()));
+            Ok(())
+        }
+
+        async fn disconnect(
+            &self,
+            network: &RunNetwork,
+            container: &str,
+        ) -> Result<(), RunNetworkError> {
+            self.joined
+                .lock()
+                .retain(|(n, m)| n != &network.name || m != container);
+            Ok(())
+        }
+    }
+
+    /// The layer of one process on `engine`, whose pool holds 16 networks.
+    fn layer_on(engine: &Arc<JoinedNetworks>, run_root: &tempfile::TempDir) -> RunNetworkLayer {
+        RunNetworkLayer::new(
+            engine.clone(),
+            Some(Arc::new(HeldSidecars::default())),
+            NalAttachment::Sidecar {
+                image: "aegis-runtime".to_string(),
+                user: "0:0".to_string(),
+                run_root: run_root.path().to_path_buf(),
+            },
+            SubnetPool::new(Subnet::parse("10.200.0.0/24").unwrap()).unwrap(),
+            Arc::new(SystemResolver),
+            InternalHosts::default(),
+            Arc::new(NoEvents),
+        )
+    }
+
+    fn deny_all(run: uuid::Uuid) -> ContainerBinding {
+        ContainerBinding {
+            policy: NetworkPolicy::deny_all(),
+            context: NetworkEventContext {
+                tenant_id: TenantId::consumer().as_str().to_string(),
+                execution_id: run,
+                state_name: None,
+                container_role: "service db".to_string(),
+                workload_identity: None,
+            },
+            peers: HashMap::new(),
+        }
+    }
+
+    async fn place_a_service(
+        layer: &RunNetworkLayer,
+        run: uuid::Uuid,
+    ) -> crate::infrastructure::network_layer::run::Placement {
+        let binding = deny_all(run);
+        layer
+            .place(run, RunNetworkKind::Services, binding, Duration::ZERO)
+            .await
+            .expect("the service is placed")
+    }
+
+    /// ADR-169, Update of 2026-12-23, "services separated" (zaru ITEM-1858):
+    /// each service is on a network of its own, whose only other member is
+    /// the network layer, so no service opens another's port directly.
+    #[tokio::test]
+    async fn each_service_of_a_run_is_on_a_network_of_its_own() {
+        let engine = Arc::new(JoinedNetworks::default());
+        let run_root = tempfile::tempdir().unwrap();
+        let layer = layer_on(&engine, &run_root);
+        let run = uuid::Uuid::new_v4();
+        let first = place_a_service(&layer, run).await;
+        let second = place_a_service(&layer, run).await;
+        let third = place_a_service(&layer, run).await;
+
+        for (a, b) in [(&first, &second), (&first, &third), (&second, &third)] {
+            assert_ne!(a.network, b.network, "two services share a network");
+            assert_ne!(a.address, b.address);
+            assert_ne!(a.nal_address, b.nal_address);
+        }
+        // The sidecar starts on the first; it joins each network after it.
+        for later in [&second, &third] {
+            assert!(
+                engine.has(&later.network, "sidecar"),
+                "the network layer is not on {}",
+                later.network
+            );
+        }
+
+        // A service's network serves the next one once it has ended.
+        layer.release(run, second.address).await;
+        let next = place_a_service(&layer, run).await;
+        assert_eq!(next.network, second.network);
+    }
+
+    /// The pool holds 16 networks and eight runs of three services take 32,
+    /// so each run gives all of its own back at its end.
+    #[tokio::test]
+    async fn a_runs_end_gives_every_service_network_back() {
+        let engine = Arc::new(JoinedNetworks::default());
+        let run_root = tempfile::tempdir().unwrap();
+        let layer = layer_on(&engine, &run_root);
+        for _ in 0..8 {
+            let run = uuid::Uuid::new_v4();
+            for _ in 0..3 {
+                place_a_service(&layer, run).await;
+            }
+            layer.end_run(run).await;
+            assert!(engine.kept.0.lock().is_empty(), "a network was left");
+            assert!(engine.joined.lock().is_empty(), "a network was not left");
+        }
+    }
+
+    /// A service the last process started may still run on its network. This
+    /// process did not place it, so it puts no other there, and the run's end
+    /// removes every network of both.
+    #[tokio::test]
+    async fn after_a_restart_no_service_joins_a_network_of_the_last_process() {
+        let engine = Arc::new(JoinedNetworks::default());
+        let run_root = tempfile::tempdir().unwrap();
+        let run = uuid::Uuid::new_v4();
+        let last = layer_on(&engine, &run_root);
+        let step = last
+            .place(run, RunNetworkKind::Steps, deny_all(run), Duration::ZERO)
+            .await
+            .unwrap();
+        let left = [
+            place_a_service(&last, run).await.network,
+            place_a_service(&last, run).await.network,
+        ];
+
+        let restarted = layer_on(&engine, &run_root);
+        restarted
+            .adopt(run, RunNetworkKind::Steps, step.address, deny_all(run))
+            .await
+            .unwrap();
+        let placed = place_a_service(&restarted, run).await;
+        assert!(
+            !left.contains(&placed.network),
+            "placed beside a service of the last process, on {}",
+            placed.network
+        );
+
+        restarted.end_run(run).await;
+        assert!(engine.kept.0.lock().is_empty(), "a network was left");
+    }
+
+    /// zaru ITEM-1858 beside ITEM-1946: a run whose networks were found at
+    /// start comes back with a service. It is on none of them, and the run's
+    /// end removes them all and gives their subnets back.
+    #[tokio::test]
+    async fn a_run_found_at_start_puts_no_service_on_a_network_it_left() {
+        let engine = Arc::new(JoinedNetworks::default());
+        let run_root = tempfile::tempdir().unwrap();
+        let run = uuid::Uuid::new_v4();
+        let last = layer_on(&engine, &run_root);
+        let left = [
+            place_a_service(&last, run).await.network,
+            place_a_service(&last, run).await.network,
+        ];
+
+        let restarted = layer_on(&engine, &run_root);
+        assert_eq!(restarted.claim_left().await.unwrap(), 1);
+        let placed = place_a_service(&restarted, run).await;
+        assert!(
+            !left.contains(&placed.network),
+            "placed beside a service of the last process, on {}",
+            placed.network
+        );
+
+        restarted.end_run(run).await;
+        assert!(engine.kept.0.lock().is_empty(), "a network was left");
+        // All 16 networks of the pool: one for steps, one for each service.
+        let next = uuid::Uuid::new_v4();
+        for _ in 0..15 {
+            place_a_service(&restarted, next).await;
+        }
+    }
+
+    /// zaru ITEM-1858 beside ITEM-1946: a further service network the engine
+    /// does not remove at the run's end stays left, to be tried again.
+    #[tokio::test]
+    async fn a_service_network_that_is_not_removed_stays_left() {
+        let engine = Arc::new(JoinedNetworks::default());
+        let run_root = tempfile::tempdir().unwrap();
+        let layer = layer_on(&engine, &run_root);
+        let run = uuid::Uuid::new_v4();
+        place_a_service(&layer, run).await;
+        let second = place_a_service(&layer, run).await;
+        *engine.stuck.lock() = Some(second.network);
+
+        layer.end_run(run).await;
+        assert_eq!(layer.left_runs(), vec![run]);
+
+        *engine.stuck.lock() = None;
+        layer.end_left(run).await;
+        assert!(layer.left_runs().is_empty());
+        assert!(engine.kept.0.lock().is_empty(), "a network was left");
     }
 
     async fn place(networks: &RunStepNetworks, run: uuid::Uuid) -> Result<RunEndpoint, String> {

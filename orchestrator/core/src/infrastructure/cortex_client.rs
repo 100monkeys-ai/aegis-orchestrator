@@ -132,7 +132,10 @@ impl CortexGrpcClient {
         self.link.has_answered.load(Ordering::Relaxed)
     }
 
+    /// Keep what an ask learnt, and serve it as this node's own metric: 1 when
+    /// Cortex answered, 0 when not.
     fn record(&self, answers: bool) {
+        metrics::gauge!("aegis_cortex_answers").set(if answers { 1.0 } else { 0.0 });
         if answers {
             self.link.has_answered.store(true, Ordering::Relaxed);
         }
@@ -671,6 +674,30 @@ mod cortex_bearer_tests {
         client.record(false);
         assert!(!client.answers());
         assert!(client.has_answered());
+    }
+
+    /// zaru ITEM-2030: three servers were cut off from a healthy Cortex for a
+    /// day, and only `/health` could have said so. A node that never asked
+    /// Cortex serves no value, so nothing rings for one that has none.
+    #[tokio::test]
+    async fn each_ask_reports_whether_this_node_reaches_cortex() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let client = CortexGrpcClient::new("http://127.0.0.1:1".to_string(), None)
+            .expect("a well-formed address");
+        assert!(
+            !handle.render().contains("aegis_cortex_answers"),
+            "a value before the first ask"
+        );
+
+        assert!(!client.ask().await);
+        let scrape = handle.render();
+        assert!(scrape.contains("aegis_cortex_answers 0"), "{scrape}");
+
+        client.record(true);
+        let scrape = handle.render();
+        assert!(scrape.contains("aegis_cortex_answers 1"), "{scrape}");
     }
 
     #[test]

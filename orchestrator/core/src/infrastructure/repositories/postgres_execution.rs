@@ -93,7 +93,6 @@ const SAVE_INSERT: &str = r#"
 
 const SAVE_UPDATE: &str = r#"
             ON CONFLICT (id) DO UPDATE SET
-                tenant_id = EXCLUDED.tenant_id,
                 status = EXCLUDED.status,
                 iterations = EXCLUDED.iterations,
                 current_iteration = EXCLUDED.current_iteration,
@@ -109,10 +108,11 @@ const SAVE_UPDATE: &str = r#"
                 initiating_user_kind = EXCLUDED.initiating_user_kind,
                 workload_initiator = EXCLUDED.workload_initiator"#;
 
-/// A save by a process outside a cluster: unconditional, no owner.
+/// A save by a process outside a cluster: no owner. Its update applies only
+/// to the saving tenant's own row (ADR-056; aegis-architecture ITEM-315).
 pub fn unowned_save_sql() -> String {
     format!(
-        "{SAVE_INSERT}\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20){SAVE_UPDATE}"
+        "{SAVE_INSERT}\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20){SAVE_UPDATE}\n            WHERE executions.tenant_id = EXCLUDED.tenant_id"
     )
 }
 
@@ -124,7 +124,7 @@ pub fn unowned_save_sql() -> String {
 /// zero rows.
 pub fn owned_save_sql() -> String {
     format!(
-        "{SAVE_INSERT},\n                owner_node_id, owner_incarnation\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22){SAVE_UPDATE}\n            WHERE executions.owner_node_id = $21\n              AND executions.owner_incarnation = $22\n              AND executions.owner_epoch = 0"
+        "{SAVE_INSERT},\n                owner_node_id, owner_incarnation\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22){SAVE_UPDATE}\n            WHERE executions.owner_node_id = $21\n              AND executions.owner_incarnation = $22\n              AND executions.owner_epoch = 0\n              AND executions.tenant_id = EXCLUDED.tenant_id"
     )
 }
 
@@ -264,11 +264,34 @@ impl ExecutionRepository for PostgresExecutionRepository {
             .await
             .map_err(|e| RepositoryError::Database(format!("Failed to save execution: {e}")))?;
 
-        if owner.is_some() && result.rows_affected() == 0 {
-            if let Some(ownership) = &self.ownership {
-                ownership.fenced(execution.id);
+        if result.rows_affected() == 0 {
+            // ADR-056, defence in depth (aegis-architecture ITEM-315): the
+            // update applies only to the saving tenant's own row, so an id
+            // of another tenant's execution affects nothing; it is refused
+            // as such, never taken for a fenced write or a silent success.
+            let holder: Option<String> =
+                sqlx::query_scalar("SELECT tenant_id FROM executions WHERE id = $1")
+                    .bind(execution.id.0)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| {
+                        RepositoryError::Database(format!(
+                            "Failed to read the execution's tenant: {e}"
+                        ))
+                    })?;
+            if holder.as_deref().is_some_and(|t| t != tenant_id.as_str()) {
+                return Err(RepositoryError::NotFound(format!(
+                    "execution {} is not tenant {}'s; nothing was saved",
+                    execution.id,
+                    tenant_id.as_str()
+                )));
             }
-            return Err(RepositoryError::Fenced(execution.id.to_string()));
+            if owner.is_some() {
+                if let Some(ownership) = &self.ownership {
+                    ownership.fenced(execution.id);
+                }
+                return Err(RepositoryError::Fenced(execution.id.to_string()));
+            }
         }
 
         Ok(())

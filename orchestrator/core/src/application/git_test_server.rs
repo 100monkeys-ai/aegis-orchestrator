@@ -441,7 +441,7 @@ impl ContainerStepRunner for HostShellRunner {
         self.seen.lock().unwrap().push(config.clone());
         let mut argv: Vec<String> = config.entrypoint.clone().unwrap_or_default();
         argv.extend(config.command.iter().cloned());
-        let (env, _blocked) = crate::domain::env_guard::filter_env_vars(&config.env);
+        let env = config.env.clone();
         let home = self.home.path().to_path_buf();
         let extra_env = self.extra_env.clone();
         let stdin = config.stdin.as_ref().map(|b| b.expose().to_vec());

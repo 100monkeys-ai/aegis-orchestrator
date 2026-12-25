@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::application::operator_escalation_service::{OperatorEscalationService, RedeemingKey};
+use crate::application::profile_service::{ProfileAdmission, ProfileError, RunProfiles};
 use crate::application::tool_approval_service::ToolApprovalService;
 use crate::domain::agent::{Agent, AgentManifest};
 use crate::domain::events::{ExecutionEvent, TenantEvent};
@@ -400,6 +401,8 @@ struct Harness {
     /// Runs in the operator's context recorded as a consumer, a tenant user
     /// and a service account.
     recorded_non_operator_runs: Vec<(&'static str, ExecutionId)>,
+    /// The consumer's run on the profile [`KEY_PROFILE`].
+    profiled_run_execution: ExecutionId,
 }
 
 fn operator_kind() -> crate::domain::iam::IdentityKind {
@@ -465,6 +468,10 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
         .into_iter()
         .map(|(label, kind)| (label, operator_context_run(OTHER_SUB, Some(kind))))
         .collect();
+    let mut profiled_run = execution_in(&home());
+    profiled_run.input.input = json!({ "profile": KEY_PROFILE });
+    profiled_run.initiating_user_sub = Some(CONSUMER_SUB.to_string());
+    let profiled_run_execution = profiled_run.id;
     let recorded_non_operator_runs = non_operator_runs
         .iter()
         .map(|(label, e)| (*label, e.id))
@@ -555,6 +562,7 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
                 operator_context_exec,
                 operator_run,
                 unrecorded_operator_run,
+                profiled_run,
             ]
             .into_iter()
             .chain(non_operator_runs.into_iter().map(|(_, e)| e))
@@ -587,6 +595,7 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
         operator_run_execution,
         unrecorded_operator_run_execution,
         recorded_non_operator_runs,
+        profiled_run_execution,
     }
 }
 
@@ -711,6 +720,23 @@ impl Harness {
                 nonce: uuid::Uuid::new_v4().to_string(),
             })
             .await
+    }
+
+    /// How many tools the context-tools listing answers `token`'s session,
+    /// or its refusal.
+    async fn listed(&self, token: &str) -> Result<usize, SealSessionError> {
+        self.service
+            .list_context_tools(
+                &Envelope {
+                    token: token.to_string().into(),
+                    tool: "tools/list".to_string(),
+                    args: json!({}),
+                    nonce: uuid::Uuid::new_v4().to_string(),
+                },
+                None,
+            )
+            .await
+            .map(|listing| listing.tools.len())
     }
 
     fn advance(&self, seconds: i64) {
@@ -905,6 +931,85 @@ async fn call_after_release_refused_operator_escalation_expired() {
         h.call(&token, "aegis.task.list", json!({})).await,
         Err(SealSessionError::OperatorEscalationExpired)
     );
+}
+
+/// D19: a session's listing ends with its escalation as its calls do. One
+/// that has expired, was released, or whose operator was demoted is refused
+/// `operator_escalation_expired`, never answered a list.
+#[tokio::test]
+async fn a_listing_after_the_escalation_ends_is_refused_as_a_call_is() {
+    let mut wrong = Vec::new();
+    for end in ["expired", "released", "demoted"] {
+        let h = harness().await;
+        let e = h.escalate(AegisRole::Operator).await;
+        let token = h.escalated_session(&e).await;
+        assert_eq!(h.listed(&token).await, Ok(0), "before it is {end}");
+        match end {
+            "expired" => h.advance(1800),
+            "released" => {
+                h.escalations
+                    .end_for_api_key(e.api_key_id, EscalationEndReason::AgentRelease)
+                    .await
+                    .unwrap();
+            }
+            _ => lookup(&h).answer(Ok(OperatorRecord::Absent)),
+        }
+        let answer = h.listed(&token).await;
+        if answer != Err(SealSessionError::OperatorEscalationExpired) {
+            wrong.push(format!("{end}: {answer:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The names `tool` (`aegis.tools.list` or `aegis.tools.search`) answers.
+async fn discovered(h: &Harness, token: &str, tool: &str) -> Vec<String> {
+    let answer = h.call(token, tool, json!({})).await.unwrap();
+    let mut names: Vec<String> = answer["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tool} answered no tools: {answer}"))
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Zaru ADR-0069 D7: the discovery tools name what a call of the same session
+/// is admitted to: under an escalation the operator context's tools with the
+/// plan context's, and neither context's tools are named beyond them; without
+/// one, the session's own context's alone.
+#[tokio::test]
+async fn the_discovery_tools_name_what_an_escalated_call_is_admitted_to() {
+    let mut h = harness().await;
+    let catalog = Arc::new(crate::application::tool_catalog::StandardToolCatalog::new());
+    catalog
+        .refresh_from(
+            ["aegis.system.info", "mail.list", "github.issues.list"]
+                .into_iter()
+                .map(|name| crate::infrastructure::tool_router::ToolMetadata {
+                    name: name.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .await;
+    h.service = h.service.with_tool_catalog(catalog);
+    let escalation = h.escalate(AegisRole::Operator).await;
+    let escalated = h.escalated_session(&escalation).await;
+    let plain = h.plain_session().await;
+    for tool in ["aegis.tools.list", "aegis.tools.search"] {
+        assert_eq!(
+            discovered(&h, &plain, tool).await,
+            ["aegis.system.info"],
+            "{tool} without an escalation"
+        );
+        assert_eq!(
+            discovered(&h, &escalated, tool).await,
+            ["aegis.system.info", "mail.list"],
+            "{tool} under an escalation"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1276,6 +1381,291 @@ async fn d_an_escalated_session_admits_the_persons_mail_list_and_the_operators_s
         other => wrong.push(format!("aegis.system.info answered {other:?}")),
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// ── AEGIS ADR-140, Update of 2026-12-24: the operator-only tools beside a
+// key's profile ──────────────────────────────────────────────────────────
+
+/// The profile of the consumer's key in these tests.
+const KEY_PROFILE: &str = "5b0c1d52-6d0f-4a53-9d0c-0c6a11510001";
+
+/// Another profile of the same consumer, which a call names beside it.
+const OTHER_PROFILE: &str = "5b0c1d52-6d0f-4a53-9d0c-0c6a11510002";
+
+/// The tools the operator's context admits and no other context does.
+const OPERATOR_TOOLS: [&str; 3] = [
+    "aegis.system.config",
+    "aegis.system.info",
+    "aegis.task.remove",
+];
+
+/// The consumer's two profiles, each listing `aegis.task.list` alone.
+struct KeyProfiles;
+
+impl KeyProfiles {
+    fn live(person: Option<&str>, id: uuid::Uuid) -> Result<(), ProfileError> {
+        let known = [KEY_PROFILE, OTHER_PROFILE].contains(&id.to_string().as_str());
+        if known && person == Some(CONSUMER_SUB) {
+            Ok(())
+        } else {
+            Err(ProfileError::NotFound)
+        }
+    }
+}
+
+#[async_trait]
+impl RunProfiles for KeyProfiles {
+    async fn contexts_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, ProfileError> {
+        Self::live(person, id)?;
+        Ok(serde_json::Map::new())
+    }
+    async fn admission_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<ProfileAdmission, ProfileError> {
+        Self::live(person, id)?;
+        Ok(ProfileAdmission {
+            tools: crate::domain::profile::ToolAllowList(vec![
+                crate::domain::profile::ToolPattern::parse("aegis.task.list").unwrap(),
+            ]),
+            families: vec![],
+        })
+    }
+}
+
+async fn profiled_harness() -> Harness {
+    let mut h = harness().await;
+    h.service = h.service.with_profiles(Arc::new(KeyProfiles));
+    h
+}
+
+/// A session of the consumer's key on `profile`, for `execution`, under
+/// `escalation` when it holds one. Returns its token.
+async fn key_session(
+    h: &Harness,
+    execution: ExecutionId,
+    profile: uuid::Uuid,
+    escalation: Option<&OperatorEscalation>,
+) -> String {
+    let token = format!("token-{}", uuid::Uuid::new_v4());
+    let mut session = SealSession::new(
+        AgentId::new(),
+        execution,
+        vec![],
+        token.clone(),
+        operator_context(),
+        home(),
+    )
+    .with_principal_metadata(None, Some(CONSUMER_SUB.to_string()), None, None)
+    .with_attesting_credential(crate::domain::seal_session::AttestingCredential::ApiKey {
+        profile: Some(profile),
+    });
+    if let Some(escalation) = escalation {
+        session = session.with_operator_escalation(SealOperatorEscalation {
+            escalation_id: escalation.id,
+            aegis_role: escalation.aegis_role.clone(),
+        });
+    }
+    h.sessions.save(session).await.unwrap();
+    token
+}
+
+/// `tool` called on `token`, naming `profile` in `_meta.profile` when given.
+async fn call_naming(
+    h: &Harness,
+    token: &str,
+    tool: &str,
+    profile: Option<&str>,
+) -> Result<Value, SealSessionError> {
+    let args = if tool == "aegis.task.remove" {
+        json!({ "execution_id": uuid::Uuid::new_v4().to_string() })
+    } else {
+        json!({})
+    };
+    let meta = profile.map(|profile| json!({ "profile": profile }));
+    h.service
+        .invoke_tool_with_meta(
+            &Envelope {
+                token: token.to_string().into(),
+                tool: tool.to_string(),
+                args,
+                nonce: uuid::Uuid::new_v4().to_string(),
+            },
+            meta.as_ref(),
+        )
+        .await
+}
+
+fn outside_profile(answer: &Result<Value, SealSessionError>) -> bool {
+    matches!(answer, Err(e) if e.refusal().code == "TOOL_NOT_IN_PROFILE")
+}
+
+fn key_profile() -> uuid::Uuid {
+    uuid::Uuid::parse_str(KEY_PROFILE).unwrap()
+}
+
+/// The key on `profile` listing its tools, `narrowed_by` another; answers
+/// the names among the operator's three, one tool the profile names and one
+/// it does not.
+async fn listed_for(
+    h: &Harness,
+    escalated: bool,
+    profile: uuid::Uuid,
+    narrowed_by: Option<uuid::Uuid>,
+) -> Vec<String> {
+    let mut names: Vec<String> = h
+        .service
+        .get_available_tools_for_person(
+            OPERATOR_CONTEXT,
+            &home(),
+            CONSUMER_SUB,
+            None,
+            escalated,
+            crate::domain::seal_session::AttestingCredential::ApiKey {
+                profile: Some(profile),
+            },
+            narrowed_by,
+        )
+        .await
+        .expect("listed")
+        .into_iter()
+        .map(|tool| tool.name)
+        .filter(|name| {
+            OPERATOR_TOOLS.contains(&name.as_str())
+                || name == "aegis.task.list"
+                || name == "aegis.task.status"
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// While the key holds an escalation, its profile refuses none of the three
+/// operator-only tools, nor does a profile the call names beside it.
+#[tokio::test]
+async fn an_escalated_key_calls_the_operator_only_tools_beside_its_profile() {
+    let h = profiled_harness().await;
+    let e = h.escalate(AegisRole::Operator).await;
+    let token = key_session(&h, ExecutionId::new(), key_profile(), Some(&e)).await;
+    let mut refused = Vec::new();
+    for named in [None, Some(OTHER_PROFILE)] {
+        for tool in OPERATOR_TOOLS {
+            let answer = call_naming(&h, &token, tool, named).await;
+            if outside_profile(&answer) {
+                refused.push(format!("{tool} (_meta.profile {named:?})"));
+            }
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "an escalated key's profile refused operator-only tools: {refused:?}"
+    );
+    // Admitted by the profile, the gated one still waits for its person.
+    let info = call_naming(&h, &token, "aegis.system.info", None)
+        .await
+        .expect("the gated call answers");
+    assert_eq!(info["status"], "approval_pending", "{info}");
+}
+
+/// `GET /v1/seal/tools` lists for an escalated key what it may call: the
+/// three operator-only tools beside what its profiles admit.
+#[tokio::test]
+async fn an_escalated_key_is_listed_the_operator_only_tools_beside_its_profile() {
+    let h = profiled_harness().await;
+    let mut expected: Vec<String> = OPERATOR_TOOLS.iter().map(|t| t.to_string()).collect();
+    expected.push("aegis.task.list".to_string());
+    expected.sort();
+    let other = uuid::Uuid::parse_str(OTHER_PROFILE).unwrap();
+    for narrowed_by in [None, Some(other)] {
+        assert_eq!(
+            listed_for(&h, true, key_profile(), narrowed_by).await,
+            expected,
+            "the escalated key's listing (narrowed by {narrowed_by:?})"
+        );
+    }
+}
+
+/// Without an escalation the key's profile governs the three tools as every
+/// other: none is listed and none answers.
+#[tokio::test]
+async fn a_key_without_an_escalation_keeps_only_its_profiles_tools() {
+    let h = profiled_harness().await;
+    assert_eq!(
+        listed_for(&h, false, key_profile(), None).await,
+        vec!["aegis.task.list".to_string()]
+    );
+    let token = key_session(&h, ExecutionId::new(), key_profile(), None).await;
+    let removed = call_naming(&h, &token, "aegis.task.remove", None).await;
+    assert!(outside_profile(&removed), "{removed:?}");
+    for tool in ["aegis.system.config", "aegis.system.info"] {
+        let answer = call_naming(&h, &token, tool, None).await;
+        assert!(answer.is_err(), "{tool} answered: {answer:?}");
+    }
+}
+
+/// An escalation adds the three tools and no other: a tool outside the
+/// profile that another context admits too is refused as before.
+#[tokio::test]
+async fn an_escalated_key_is_refused_every_other_tool_outside_its_profile() {
+    let h = profiled_harness().await;
+    let e = h.escalate(AegisRole::Operator).await;
+    let token = key_session(&h, ExecutionId::new(), key_profile(), Some(&e)).await;
+    let listed = call_naming(&h, &token, "aegis.task.list", None).await;
+    assert!(listed.is_ok(), "a tool the profile names: {listed:?}");
+    let runtimes = call_naming(&h, &token, "aegis.runtime.list", None).await;
+    assert!(outside_profile(&runtimes), "{runtimes:?}");
+}
+
+/// The three tools go with the escalation.
+#[tokio::test]
+async fn the_operator_only_tools_go_when_the_escalation_ends() {
+    let h = profiled_harness().await;
+    let e = h.escalate(AegisRole::Operator).await;
+    let token = key_session(&h, ExecutionId::new(), key_profile(), Some(&e)).await;
+    h.advance(1800);
+    for tool in OPERATOR_TOOLS {
+        assert_eq!(
+            call_naming(&h, &token, tool, None).await,
+            Err(SealSessionError::OperatorEscalationExpired),
+            "{tool}"
+        );
+    }
+}
+
+/// A key whose profile can no longer be read is given none of the three,
+/// escalated or not.
+#[tokio::test]
+async fn an_escalated_key_whose_profile_is_gone_is_refused_the_operator_only_tools() {
+    let h = profiled_harness().await;
+    let e = h.escalate(AegisRole::Operator).await;
+    let gone = uuid::Uuid::new_v4();
+    let token = key_session(&h, ExecutionId::new(), gone, Some(&e)).await;
+    for tool in OPERATOR_TOOLS {
+        let answer = call_naming(&h, &token, tool, None).await;
+        assert!(answer.is_err(), "{tool} answered: {answer:?}");
+    }
+    assert_eq!(
+        listed_for(&h, true, gone, None).await,
+        Vec::<String>::new(),
+        "tools listed for a key whose profile is gone"
+    );
+}
+
+/// A run's profile governs its tools under an escalation as without one.
+#[tokio::test]
+async fn an_escalation_does_not_widen_a_runs_profile() {
+    let h = profiled_harness().await;
+    let e = h.escalate(AegisRole::Operator).await;
+    let token = key_session(&h, h.profiled_run_execution, key_profile(), Some(&e)).await;
+    let answer = call_naming(&h, &token, "aegis.task.remove", None).await;
+    assert!(outside_profile(&answer), "{answer:?}");
 }
 
 // ── AEGIS security-audits/014 §5, B: the per-tool operator gate ─────────

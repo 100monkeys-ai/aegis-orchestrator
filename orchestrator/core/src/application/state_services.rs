@@ -15,7 +15,7 @@
 //! reaches them the same way. A run's services still running when the run
 //! ends are removed with it.
 
-use crate::domain::runtime::RunEndpoint;
+use crate::domain::runtime::{ContainerResources, RunEndpoint};
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{ContainerService, StateName};
 use std::collections::HashMap;
@@ -47,6 +47,19 @@ pub trait ServiceContainers: Send + Sync {
     async fn exited(&self, container_id: &str) -> Option<String>;
     /// Remove the container, running or not.
     async fn remove_service(&self, container_id: &str);
+}
+
+/// The size each service of a state names, read from the run's own manifest:
+/// the worker's request does not carry it.
+#[async_trait::async_trait]
+pub trait ServiceResources: Send + Sync {
+    /// By service name; a service that names none is absent.
+    async fn of_state(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        state: &StateName,
+    ) -> Result<HashMap<String, ContainerResources>, String>;
 }
 
 /// A service's place on the run's service network.
@@ -136,6 +149,8 @@ fn addresses(started: &[RunningService]) -> HashMap<String, IpAddr> {
 pub struct StateServicesUseCase {
     containers: Arc<dyn ServiceContainers>,
     networks: parking_lot::RwLock<Option<Arc<dyn ServiceNetworks>>>,
+    /// Unset: every service counts as one that names no size.
+    resources: std::sync::OnceLock<Arc<dyn ServiceResources>>,
     peers: Arc<StatePeers>,
     ready_within: Duration,
     running: tokio::sync::Mutex<HashMap<(uuid::Uuid, String), StateSlot>>,
@@ -150,6 +165,7 @@ impl StateServicesUseCase {
         Self {
             containers,
             networks: parking_lot::RwLock::new(None),
+            resources: std::sync::OnceLock::new(),
             peers,
             ready_within: SERVICES_READY_WITHIN,
             running: tokio::sync::Mutex::new(HashMap::new()),
@@ -167,6 +183,11 @@ impl StateServicesUseCase {
     /// as every step is (ADR-169 D8).
     pub fn set_service_networks(&self, networks: Arc<dyn ServiceNetworks>) {
         *self.networks.write() = Some(networks);
+    }
+
+    /// Read the services' sizes from `resources`. Wired once at startup.
+    pub fn set_service_resources(&self, resources: Arc<dyn ServiceResources>) {
+        let _ = self.resources.set(resources);
     }
 
     /// The peers every step's binding reads.
@@ -233,6 +254,19 @@ impl StateServicesUseCase {
         }
 
         let mut left = self.ready_within;
+        let sizes = match self.resources.get() {
+            Some(resources) => resources.of_state(tenant_id, run, state).await?,
+            None => HashMap::new(),
+        };
+        let services: Vec<ContainerService> = services
+            .iter()
+            .map(|service| ContainerService {
+                resources: sizes.get(&service.name).cloned(),
+                ..service.clone()
+            })
+            .collect();
+        let services = services.as_slice();
+
         let mut started: Vec<RunningService> = Vec::new();
         let outcome: Result<(), String> = async {
             for service in services {
@@ -473,6 +507,54 @@ mod tests {
         exits: HashMap<String, String>,
         /// Services whose container refuses to start.
         refuses: Vec<String>,
+        /// The memory each started service names, by its name.
+        memory: parking_lot::Mutex<HashMap<String, Option<String>>>,
+    }
+
+    /// The manifest gives postgres a size and redis none.
+    struct PostgresIsSized;
+
+    #[async_trait::async_trait]
+    impl ServiceResources for PostgresIsSized {
+        async fn of_state(
+            &self,
+            _: &TenantId,
+            _: uuid::Uuid,
+            _: &StateName,
+        ) -> Result<HashMap<String, ContainerResources>, String> {
+            Ok(HashMap::from([(
+                "postgres".to_string(),
+                ContainerResources {
+                    cpu: Some(500),
+                    memory: Some("1Gi".to_string()),
+                    timeout: None,
+                },
+            )]))
+        }
+    }
+
+    /// The worker does not send a service's size, so it is read from the
+    /// run's manifest (AEGIS ADR-152, Update `steps-by-size-2026-12-23`).
+    #[tokio::test]
+    async fn a_service_starts_with_the_size_its_manifest_names() {
+        let containers = Arc::new(FakeContainers::default());
+        let use_case = use_case(
+            containers.clone(),
+            Arc::new(FakeNetworks::new(vec![], vec![])),
+        );
+        use_case.set_service_resources(Arc::new(PostgresIsSized));
+        use_case
+            .start(
+                uuid::Uuid::new_v4(),
+                &TenantId::consumer(),
+                &test_state(),
+                &[postgres(), redis()],
+            )
+            .await
+            .unwrap();
+        let memory = containers.memory.lock();
+        assert_eq!(memory["postgres"].as_deref(), Some("1Gi"));
+        assert_eq!(memory["redis"], None, "the runner limits it to 2 GiB");
     }
 
     #[async_trait::async_trait]
@@ -489,6 +571,10 @@ mod tests {
                 return Err(format!("image {} could not be pulled", service.image));
             }
             self.started.lock().push(service.name.clone());
+            self.memory.lock().insert(
+                service.name.clone(),
+                service.resources.as_ref().and_then(|r| r.memory.clone()),
+            );
             Ok(format!("ctr-{}", service.name))
         }
         async fn exited(&self, id: &str) -> Option<String> {
@@ -587,6 +673,7 @@ mod tests {
             ports: vec![5432],
             registry_credentials: None,
             network: None,
+            resources: None,
         }
     }
 
@@ -599,6 +686,7 @@ mod tests {
             ports: vec![6379],
             registry_credentials: None,
             network: None,
+            resources: None,
         }
     }
 
@@ -693,6 +781,7 @@ mod tests {
                 }],
                 ..NetworkPolicy::deny_all()
             }),
+            resources: None,
         }
     }
 

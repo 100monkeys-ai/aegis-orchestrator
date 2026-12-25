@@ -19,13 +19,22 @@ use aegis_orchestrator_core::infrastructure::repositories::postgres_mcp_connecti
 use super::{attest_answer, connection_attest, ConnectionAttest};
 use crate::daemon::handlers::mcp_connections::{pending_sentence, McpConnectionStore};
 use crate::daemon::handlers::test_key_workspaces::{own, MEMBER};
-use crate::daemon::handlers::test_mcp_connections::Connections;
+use crate::daemon::handlers::test_mcp_connections::{Connections, HeldSessions};
 use crate::daemon::handlers::test_support::{consumer, tenant_user};
 
 const CLIENT: &str = "6a1f2c3d-0000-4000-8000-00000000c11e";
+const SID: &str = "5b0c6f0e-1111-4222-8333-944455556666";
 
 fn claims(iat: i64) -> serde_json::Value {
-    json!({"sub": MEMBER, "azp": CLIENT, "iat": iat, "scope": "openid zaru-mcp offline_access"})
+    json!({"sub": MEMBER, "azp": CLIENT, "iat": iat, "sid": SID,
+        "scope": "openid zaru-mcp offline_access"})
+}
+
+/// Keycloak, holding the session `claims` names.
+fn keycloak() -> HeldSessions {
+    HeldSessions(vec![
+        ["zaru-consumer", MEMBER, CLIENT, SID].map(String::from)
+    ])
 }
 
 #[tokio::test]
@@ -51,7 +60,7 @@ async fn a_connection_token_attests_in_the_connections_workspace_with_its_profil
     let identity = consumer(MEMBER);
     match connection_attest(
         Some(&store),
-        None,
+        Some(&keycloak()),
         &identity,
         &claims(Utc::now().timestamp()),
     )
@@ -84,7 +93,7 @@ async fn a_first_call_attests_nothing_until_a_workspace_is_chosen() {
     let identity = consumer(MEMBER);
     match connection_attest(
         Some(&store),
-        None,
+        Some(&keycloak()),
         &identity,
         &claims(Utc::now().timestamp()),
     )
@@ -107,7 +116,7 @@ async fn a_first_call_attests_nothing_until_a_workspace_is_chosen() {
     store.set_choice(id, MEMBER, team, None).await.unwrap();
     match connection_attest(
         Some(&store),
-        None,
+        Some(&keycloak()),
         &identity,
         &claims(Utc::now().timestamp()),
     )
@@ -143,20 +152,58 @@ async fn a_revoked_connections_older_token_does_not_attest() {
     let store = Connections::default();
     let identity = consumer(MEMBER);
     let issued = Utc::now() - Duration::minutes(10);
+    let kc = keycloak();
+    let token = claims(issued.timestamp());
     let ConnectionAttest::Pending(_) =
-        connection_attest(Some(&store), None, &identity, &claims(issued.timestamp())).await
+        connection_attest(Some(&store), Some(&kc), &identity, &token).await
     else {
         panic!("recorded pending");
     };
     let id = store.rows.lock().unwrap()[0].id;
     store.revoke(id, MEMBER).await.unwrap();
     assert!(matches!(
-        connection_attest(Some(&store), None, &identity, &claims(issued.timestamp())).await,
+        connection_attest(Some(&store), Some(&kc), &identity, &token).await,
         ConnectionAttest::Refused
     ));
     assert!(matches!(
         connection_attest(None, None, &identity, &claims(Utc::now().timestamp())).await,
         ConnectionAttest::Refused
+    ));
+}
+
+/// A connection's token attests on a session Keycloak holds for its person
+/// and client, and on no other; nor when Keycloak cannot be asked.
+#[tokio::test]
+async fn a_connection_token_attests_only_on_a_session_keycloak_holds() {
+    let store = Connections::default();
+    let identity = consumer(MEMBER);
+    let token = claims(Utc::now().timestamp());
+    let none = HeldSessions::default();
+    let theirs = HeldSessions(vec![
+        ["zaru-consumer", "other", CLIENT, SID].map(String::from)
+    ]);
+    for kc in [&none, &theirs] {
+        assert!(matches!(
+            connection_attest(Some(&store), Some(kc), &identity, &token).await,
+            ConnectionAttest::Refused
+        ));
+    }
+    assert!(matches!(
+        connection_attest(Some(&store), None, &identity, &token).await,
+        ConnectionAttest::Refused
+    ));
+    // This Keycloak answers nothing about a realm's users.
+    let person = tenant_user("realm-person", "t-00000000-0000-4000-8000-0000000000bb");
+    let theirs = json!({"sub": "realm-person", "azp": CLIENT, "sid": SID,
+        "iat": Utc::now().timestamp(), "scope": "zaru-mcp"});
+    assert!(matches!(
+        connection_attest(Some(&store), Some(&none), &person, &theirs).await,
+        ConnectionAttest::Unconfirmed
+    ));
+    assert!(store.rows.lock().unwrap().is_empty(), "none recorded");
+    assert!(matches!(
+        connection_attest(Some(&store), Some(&keycloak()), &identity, &token).await,
+        ConnectionAttest::Pending(_)
     ));
 }
 

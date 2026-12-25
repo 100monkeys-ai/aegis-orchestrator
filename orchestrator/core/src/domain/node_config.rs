@@ -1085,9 +1085,14 @@ pub struct NetworkLayerConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub presets: HashMap<String, Vec<String>>,
     /// Names the network layer may dial although they resolve to a private
-    /// address (D7).
+    /// address, for a rule that names the host exactly (D7).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub internal_hosts: Vec<String>,
+    /// The public addresses of the operator's own servers, which a rule for
+    /// any public host, or a wildcard, does not reach (D7, Update of
+    /// 2026-12-24, item 5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_addresses: Vec<std::net::IpAddr>,
 }
 
 /// How the network layer joins a run's networks (D8, Amended 2026-12-19).

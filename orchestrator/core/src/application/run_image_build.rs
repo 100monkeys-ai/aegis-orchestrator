@@ -10,7 +10,7 @@
 //! - the build host, its rootless engine and its one tenant (D1, D2);
 //! - the source, the run's tree at its revision, with no symbolic link
 //!   leaving the context (D3);
-//! - every `FROM` pinned (D4);
+//! - every `FROM` pinned (D4), and no `ADD` the engine would fetch (D5);
 //! - the publish binding (D6).
 //!
 //! The build's `RUN` containers join the run's step network at the one
@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 
 use crate::application::run_container_step::StepNetworks;
+use crate::domain::image_build::check_remote_add;
 use crate::domain::image_build::{
     admit_build, check_pinned_from, check_run_networks, BuildOutput, EngineMode,
 };
@@ -511,6 +512,9 @@ impl RunImageBuildUseCase {
         if let Err(sentence) = check_run_networks(&input.file, &text) {
             return refused(sentence);
         }
+        if let Err(sentence) = check_remote_add(&input.file, &text) {
+            return refused(sentence);
+        }
         let binding = match self
             .bindings
             .binding_for(&input.tenant_id, run, &input.destination)
@@ -926,6 +930,26 @@ mod tests {
             "{output:?}"
         );
         assert!(fixture.engine.builds.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_add_the_engine_would_fetch_is_refused_before_the_build() {
+        let fixture = Fixture::new(
+            &format!("FROM alpine@sha256:{DIGEST}\nADD https://example.org/x /tmp/x\n"),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let mut networked = input();
+        networked.network = serde_json::from_value(serde_json::json!({
+            "egress": [{"host": "example.org", "ports": [443], "protocol": "tls"}]
+        }))
+        .unwrap();
+        // Declared or not, the host is not reached through the network layer.
+        for build in [input(), networked] {
+            let output = fixture.use_case().run(build).await;
+            assert!(refusal(&output).contains("line 2"), "{output:?}");
+        }
+        assert!(fixture.engine.builds.lock().unwrap().is_empty());
+        assert!(fixture.networks.placed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

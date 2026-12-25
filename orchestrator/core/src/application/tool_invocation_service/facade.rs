@@ -87,6 +87,14 @@ pub(crate) const CHAT_TURN_REFUSED_TOOLS: &[&str] = &[
     "aegis.workflow.demote",
 ];
 
+/// The refusal of a call whose execution record could not be read
+/// (aegis-architecture ITEM-316): never read as "no record".
+const EXECUTION_RECORD_UNREADABLE: &str = "the run's record could not be read";
+
+/// Why a run's issued session (AEGIS ADR-088 §A8) whose run has no record
+/// to read is refused (aegis-architecture ITEM-316).
+pub(crate) const ISSUED_SESSION_HAS_NO_RUN: &str = "this session's run has no record";
+
 /// The refusal's sentence for [`CHAT_TURN_REFUSED_TOOLS`].
 pub(crate) const GENERATE_ONLY_IN_CHAT_SENTENCE: &str = "In a Zaru chat, agents and workflows are created and changed by generation: call aegis.agent.generate or aegis.workflow.generate and say what to build or change.";
 
@@ -281,6 +289,7 @@ impl ToolInvocationService {
             team_repo: None,
             membership_repo: None,
             workflow_execution_repo: None,
+            harness_children: None,
             start_workflow_execution_use_case: None,
             generated_manifests_root: None,
             node_config_path: None,
@@ -324,6 +333,7 @@ impl ToolInvocationService {
             workload_identity: None,
             run_archive_renders: None,
             environment_gate: None,
+            step_rooms: None,
             provider_state_service: None,
             spoke_service: None,
             ring_service: None,
@@ -1014,6 +1024,22 @@ impl ToolInvocationService {
         }))
     }
 
+    /// The record of `execution_id`, `None` when the execution has none. A
+    /// read that fails is refused, never read as "no record", so nothing a
+    /// run's record bounds is decided without it (aegis-architecture
+    /// ITEM-316).
+    pub(super) async fn execution_record(
+        &self,
+        execution_id: crate::domain::execution::ExecutionId,
+    ) -> Result<Option<crate::domain::execution::Execution>, SealSessionError> {
+        self.execution_service
+            .find_execution_unscoped(execution_id)
+            .await
+            .map_err(|e| {
+                SealSessionError::InternalError(format!("{EXECUTION_RECORD_UNREADABLE}: {e}"))
+            })
+    }
+
     /// SEAL envelope-based tool invocation (Path 1).
     /// Verifies the SEAL envelope, validates tool input contracts, then delegates
     /// to `dispatch_tool_core` for unified tool dispatch.
@@ -1070,18 +1096,34 @@ impl ToolInvocationService {
         let agent_id = session.agent_id;
         let execution_id = session.execution_id;
 
+        // 1a. AEGIS ADR-088 §A8 (aegis-architecture ITEM-316): a run's issued
+        // session is its run's own. With no record of the run to read, its
+        // call is refused before anything runs.
+        let issued = matches!(
+            session.attested_by,
+            crate::domain::seal_session::AttestingCredential::Issued
+        );
+        let person_without_workload = session.user_id.is_some() && session.workload.is_none();
+        // A record that cannot be read refuses the call (ITEM-316).
+        let has_record = if issued || person_without_workload {
+            self.execution_record(execution_id).await?.is_some()
+        } else {
+            false
+        };
+        if issued && !has_record {
+            return Err(SealSessionError::SessionInactive(
+                crate::domain::seal_session::SessionStatus::Revoked {
+                    reason: ISSUED_SESSION_HAS_NO_RUN.to_string(),
+                },
+            ));
+        }
+
         // 1b. Zaru ADR-0069: a session acting as its person, with no
         // execution record (a remote MCP client on the person's key, or a
         // conversation), calls what the person connected.
         // A workload's session has a subject but no person (AEGIS ADR-164
         // W6): it never acts as one.
-        let acts_as_person = session.user_id.is_some()
-            && session.workload.is_none()
-            && self
-                .execution_service
-                .get_execution_unscoped(execution_id)
-                .await
-                .is_err();
+        let acts_as_person = person_without_workload && !has_record;
         // 1c. D7: under an operator escalation the escalation changes the
         // role, not the person's reach. A tool the operator's context does
         // not admit is evaluated against the person's plan context, for this
@@ -1089,12 +1131,7 @@ impl ToolInvocationService {
         if acts_as_person && session.operator_escalation.is_some() {
             if let Some(tool) = envelope.extract_tool_name() {
                 if !self.permits_tool(&session.security_context, &tool) {
-                    let plan = Self::person_plan_context(session.zaru_tier.as_deref());
-                    let plan = self
-                        .security_context_repo
-                        .find_by_name(&plan)
-                        .await
-                        .map_err(|e| SealSessionError::ConfigurationError(e.to_string()))?;
+                    let plan = self.escalated_plan(session.zaru_tier.as_deref()).await?;
                     if let Some(plan) = plan.filter(|plan| self.permits_tool(plan, &tool)) {
                         session.security_context = plan;
                     }
@@ -1578,6 +1615,20 @@ impl ToolInvocationService {
         }))
     }
 
+    /// The person's plan context, which an operator escalation adds to the
+    /// operator's (Zaru ADR-0069 D7), for the plan `tier` the session was
+    /// attested with. A call's evaluation, the context-tools listing and the
+    /// discovery tools read it here, so what is listed is what may be called.
+    pub(super) async fn escalated_plan(
+        &self,
+        tier: Option<&str>,
+    ) -> Result<Option<crate::domain::security_context::SecurityContext>, SealSessionError> {
+        self.security_context_repo
+            .find_by_name(&Self::person_plan_context(tier))
+            .await
+            .map_err(|e| SealSessionError::ConfigurationError(e.to_string()))
+    }
+
     /// The active operator escalation `session` was attested under, if any
     /// (AEGIS ADR-129 D19). A session bound to an escalation that has ended,
     /// or on a node without the escalation service, is refused.
@@ -1588,7 +1639,7 @@ impl ToolInvocationService {
     /// escalation of that person (`operator_demoted`) and refuses the call
     /// `operator_escalation_expired`; a record that cannot be read, or a
     /// node that cannot read it, refuses the call and ends nothing (V5).
-    async fn active_session_escalation(
+    pub(super) async fn active_session_escalation(
         &self,
         session: &crate::domain::seal_session::SealSession,
     ) -> Result<Option<crate::domain::operator_escalation::OperatorEscalation>, SealSessionError>
@@ -2034,6 +2085,44 @@ impl ToolInvocationService {
             .answered(CallerAnswer::OperatorOnly(sentence)));
         }
 
+        // --- The run's network (AEGIS ADR-169, Update of 2026-12-23) ---
+        // An agent of a narrowed run is refused what would go past the run's
+        // network, before the profile, the judge, the approval gate and the
+        // tool. The inner loop is shown the same sentence.
+        if let Some(sentence) = self
+            .narrowed_run_refusal(tenant_id, execution_id, &tool_name)
+            .await
+        {
+            self.event_bus
+                .publish_mcp_event(MCPToolEvent::PolicyViolation {
+                    execution_id,
+                    agent_id: *agent_id,
+                    tool_name: tool_name.clone(),
+                    violation_type: crate::domain::events::ViolationType::ToolNotAllowed,
+                    details: sentence.clone(),
+                    blocked_at: Utc::now(),
+                });
+            if let Err(e) = self
+                .execution_service
+                .store_policy_violation(execution_id, tool_name.clone())
+                .await
+            {
+                tracing::warn!(
+                    execution_id = %execution_id,
+                    error = %e,
+                    "Failed to record policy violation on iteration"
+                );
+            }
+            self.publish_invocation_failed(
+                invocation_id,
+                execution_id,
+                *agent_id,
+                format!("Policy violation: {sentence}"),
+            );
+            return Err(SealSessionError::InvalidArguments(sentence.clone())
+                .answered(CallerAnswer::RunNetworkNarrowed(sentence)));
+        }
+
         // --- The run's profile (AEGIS ADR-140 D7) ---
         // After the security context allowed the call and before the mail
         // tools' mailbox admission and the gate: a governed tool the
@@ -2045,7 +2134,7 @@ impl ToolInvocationService {
         // 2026-12-13, D-b revised item 1 (a)).
         let (run_chain, run_person, in_run) = self
             .chain_of_call(execution_id, call_profile, caller_identity)
-            .await;
+            .await?;
         let caller_person = crate::application::execution::person_sub(caller_identity);
         // A workload's binding's profile is read as its owner reads it, as
         // the owner's key would be (AEGIS ADR-164 W6): the workload is no
@@ -2067,6 +2156,12 @@ impl ToolInvocationService {
                     .map(|key| (key, key_person, false)),
             )
             .collect();
+        // An active operator escalation adds the operator-only tools beside
+        // a key's profile and the call's own; a run's profile keeps
+        // governing them, and a profile that cannot be read refuses them
+        // (AEGIS ADR-140, Update of 2026-12-24).
+        let added_by_escalation = tenant_scope.is_escalated()
+            && crate::domain::aegis_presets::added_by_escalation(&tool_name);
         for (profile, person, in_run) in &checks {
             if let Err(refused) = self
                 .admit_by_profile(
@@ -2079,6 +2174,12 @@ impl ToolInvocationService {
                 )
                 .await
             {
+                if added_by_escalation
+                    && !*in_run
+                    && matches!(refused, ProfileRefusal::NotAdmitted(_))
+                {
+                    continue;
+                }
                 let refusal = refused.sentence(*in_run);
                 self.event_bus
                     .publish_mcp_event(MCPToolEvent::PolicyViolation {
@@ -2385,13 +2486,9 @@ impl ToolInvocationService {
                 // and a call on a profile (the profile stands for it, AEGIS
                 // ADR-140 D10) keep none.
                 let contexts = match (call_contexts, run_chain.primary()) {
-                    (Some(contexts), None) => match self
-                        .execution_service
-                        .get_execution_unscoped(execution_id)
-                        .await
-                    {
-                        Ok(_) => None,
-                        Err(_) => Some(crate::application::tool_approval_service::stored_contexts(
+                    (Some(contexts), None) => match self.execution_record(execution_id).await? {
+                        Some(_) => None,
+                        None => Some(crate::application::tool_approval_service::stored_contexts(
                             contexts,
                         )),
                     },
@@ -3126,11 +3223,14 @@ impl ToolInvocationService {
         caller_identity: Option<&crate::domain::iam::UserIdentity>,
         call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
     ) -> crate::application::tools::builtin_mail::MailActing {
-        let has_execution_record = self
-            .execution_service
-            .get_execution_unscoped(execution_id)
-            .await
-            .is_ok();
+        // A record that cannot be read is held a run's, so the call's own
+        // choices are not read (aegis-architecture ITEM-316).
+        let has_execution_record = !matches!(
+            self.execution_service
+                .find_execution_unscoped(execution_id)
+                .await,
+            Ok(None)
+        );
         // The same person, workflow and choices a remote server's call
         // carries (AEGIS ADR-132 S7, Zaru ADR-0055 D15).
         let acting = self
@@ -3173,11 +3273,13 @@ impl ToolInvocationService {
         caller_identity: Option<&crate::domain::iam::UserIdentity>,
         call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
     ) -> crate::application::tools::builtin_calendar::CalendarActing {
-        let has_execution_record = self
-            .execution_service
-            .get_execution_unscoped(execution_id)
-            .await
-            .is_ok();
+        // A record that cannot be read is held a run's (ITEM-316).
+        let has_execution_record = !matches!(
+            self.execution_service
+                .find_execution_unscoped(execution_id)
+                .await,
+            Ok(None)
+        );
         let acting = self
             .gateway_acting(
                 agent_id,
@@ -3210,23 +3312,22 @@ impl ToolInvocationService {
         execution_id: crate::domain::execution::ExecutionId,
         call_profile: Option<uuid::Uuid>,
         caller_identity: Option<&crate::domain::iam::UserIdentity>,
-    ) -> (crate::domain::execution::ProfileChain, Option<String>, bool) {
-        match self
-            .execution_service
-            .get_execution_unscoped(execution_id)
-            .await
-        {
-            Ok(execution) => (
+    ) -> Result<(crate::domain::execution::ProfileChain, Option<String>, bool), SealSessionError>
+    {
+        // A record that cannot be read refuses the call: the call's own
+        // `_meta.profile` never stands in for the run's (ITEM-316).
+        Ok(match self.execution_record(execution_id).await? {
+            Some(execution) => (
                 execution.input.profile_chain(),
                 execution.initiating_user_sub.clone(),
                 true,
             ),
-            Err(_) => (
+            None => (
                 crate::domain::execution::ProfileChain::of(call_profile, []),
                 crate::application::execution::person_sub(caller_identity),
                 false,
             ),
-        }
+        })
     }
 
     /// The bindings every profile of `chain` holds, each read as
@@ -3351,13 +3452,15 @@ impl ToolInvocationService {
         let family = tool_name.split('.').next().unwrap_or(tool_name);
         let contexts = match self
             .execution_service
-            .get_execution_unscoped(execution_id)
+            .find_execution_unscoped(execution_id)
             .await
         {
-            Ok(execution) => self
+            Ok(Some(execution)) => self
                 .remote_tool_former_names
                 .execution_contexts(execution.input.contexts()),
-            Err(_) => call_contexts.cloned().unwrap_or_default(),
+            Ok(None) => call_contexts.cloned().unwrap_or_default(),
+            // A record that cannot be read governs the tool (ITEM-316).
+            Err(_) => return Err(unreadable),
         };
         let governed = tool_name.contains('.')
             && (family == crate::application::profile_service::MAIL_FAMILY
@@ -3464,11 +3567,7 @@ impl ToolInvocationService {
         let request = self.image_request(args)?;
 
         // Where the files go is settled before the provider is called.
-        let in_run = self
-            .execution_service
-            .get_execution_unscoped(execution_id)
-            .await
-            .is_ok();
+        let in_run = self.execution_record(execution_id).await?.is_some();
         let target = if in_run {
             let Some(executions) = self.execution_repository.as_ref() else {
                 return Err(SealSessionError::InternalError(
@@ -4498,10 +4597,10 @@ impl ToolInvocationService {
                 self.invoke_aegis_edge_fleet_cancel_tool(args, tenant_scope)
                     .await,
             ),
-            "aegis.tools.list" => Some(self.invoke_aegis_tools_list(args, security_context).await),
-            "aegis.tools.search" => {
-                Some(self.invoke_aegis_tools_search(args, security_context).await)
-            }
+            "aegis.tools.list" | "aegis.tools.search" => Some(
+                self.invoke_aegis_tools_discovery(tool_name, args, security_context, tenant_scope)
+                    .await,
+            ),
             "aegis.agent.search" => Some(
                 self.invoke_aegis_agent_search_tool(
                     args,

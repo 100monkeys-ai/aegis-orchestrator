@@ -147,10 +147,29 @@ pub struct NetworkPolicySpec {
     pub peers: Vec<PeerRule>,
 }
 
+/// The ports a manifest may open to any public host: those a connection
+/// names its host on (AEGIS ADR-169, Update of 2026-12-24, item 1).
+const ANY_PUBLIC_HOST_PORTS: [u16; 2] = [443, 80];
+
+/// The refusal of `rule`, one for any public host, that takes another port.
+fn any_public_host_port_refusal(rule: &EgressRule) -> Option<String> {
+    rule.ports
+        .iter()
+        .find(|port| !ANY_PUBLIC_HOST_PORTS.contains(port))
+        .map(|port| {
+            format!(
+                "a rule for any public host takes ports 443 and 80, not {port}: reach {port} with a rule that names its host"
+            )
+        })
+}
+
 /// An egress rule as a manifest writes it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EgressRuleSpec {
+    /// A host by its name, `*.example.com` for each name directly under
+    /// example.com, or `*` for any public host, with `ports` 443, 80 or both
+    /// and nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,7 +250,9 @@ impl TryFrom<EgressRuleSpec> for EgressRule {
                 inject: None,
             });
         }
-        if let Some(any) = spec.any_public_host {
+        // `host: "*"` is the same rule, written as a host.
+        let star = spec.host.as_deref().is_some_and(|host| host.trim() == "*");
+        if let Some(any) = spec.any_public_host.or(star.then_some(true)) {
             if !any {
                 return Err(
                     "any_public_host: false admits nothing; remove the rule instead".to_string(),
@@ -243,7 +264,7 @@ impl TryFrom<EgressRuleSpec> for EgressRule {
                 || spec.inject.is_some()
             {
                 return Err(
-                    "any_public_host takes ports and nothing else; every connection under it is passed through"
+                    "any_public_host, or host \"*\", takes ports and nothing else; every connection under it is passed through"
                         .to_string(),
                 );
             }
@@ -336,6 +357,39 @@ impl NetworkPolicy {
     /// Read a policy from its manifest form, with D1's refusals.
     pub fn from_spec(spec: NetworkPolicySpec) -> Result<Self, String> {
         Self::try_from(spec)
+    }
+
+    /// Why a manifest may not declare this policy, or `None` (AEGIS ADR-169,
+    /// Update of 2026-12-24, items 1 and 4). Asked when a manifest is
+    /// registered and not when a policy is read, so a context's `max_egress`
+    /// and a manifest already stored still load.
+    pub fn registration_refusal(&self) -> Option<String> {
+        self.egress.iter().find_map(|rule| match &rule.target {
+            EgressTarget::Host(host @ HostPattern::Wildcard(suffix)) if !suffix.contains('.') => {
+                Some(format!(
+                    "egress host {host}: a wildcard needs at least two labels after the star, as *.example.com; to reach any public host, write host: \"*\""
+                ))
+            }
+            EgressTarget::AnyPublicHost => any_public_host_port_refusal(rule),
+            _ => None,
+        })
+    }
+
+    /// Why no step runs under this policy's rules for any public host: one
+    /// takes a port other than 443 and 80, as a manifest stored before
+    /// registration refused it may.
+    pub fn any_public_host_refusal(&self) -> Option<String> {
+        self.egress
+            .iter()
+            .filter(|rule| rule.target == EgressTarget::AnyPublicHost)
+            .find_map(any_public_host_port_refusal)
+    }
+
+    /// Whether some rule admits any public host.
+    pub fn admits_any_public_host(&self) -> bool {
+        self.egress
+            .iter()
+            .any(|rule| rule.target == EgressTarget::AnyPublicHost)
     }
 
     /// The first rule that has its host's TLS ended at the network layer.

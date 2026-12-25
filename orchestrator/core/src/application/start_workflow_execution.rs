@@ -192,6 +192,10 @@ pub struct StandardStartWorkflowExecutionUseCase {
     /// `set_run_contexts()`; unset, such a run off the system tenant is
     /// refused.
     run_contexts: std::sync::OnceLock<Arc<dyn crate::application::run_context::TenantRunContexts>>,
+    /// The room the servers have for steps (AEGIS ADR-152, Update
+    /// `steps-by-size-2026-12-23`, P4). Set once at the composition root via
+    /// `set_step_rooms()`; unset, no run is refused for its steps' size.
+    step_rooms: std::sync::OnceLock<Arc<crate::application::step_room::StepRooms>>,
 }
 
 impl StandardStartWorkflowExecutionUseCase {
@@ -272,6 +276,7 @@ impl StandardStartWorkflowExecutionUseCase {
             run_trees: std::sync::OnceLock::new(),
             execution_tokens: std::sync::OnceLock::new(),
             run_contexts: std::sync::OnceLock::new(),
+            step_rooms: std::sync::OnceLock::new(),
         }
     }
 
@@ -540,6 +545,12 @@ impl StandardStartWorkflowExecutionUseCase {
     ) {
         // OnceLock silently ignores a second set; the source is wired once at startup.
         let _ = self.run_contexts.set(contexts);
+    }
+
+    /// Refuse a run with a step no server could hold, as `rooms` knows the
+    /// servers. Wired once at startup.
+    pub fn set_step_rooms(&self, rooms: Arc<crate::application::step_room::StepRooms>) {
+        let _ = self.step_rooms.set(rooms);
     }
 
     /// Read the profile a start's input names through `profiles` (AEGIS
@@ -993,6 +1004,14 @@ impl StandardStartWorkflowExecutionUseCase {
         // is held. A `repositories` of another shape is refused by its own
         // sentence when the run's repositories are prepared.
         Self::refuse_repository_count(&workflow, &request.input)?;
+
+        // AEGIS ADR-152, Update `steps-by-size-2026-12-23`, P4: a step that
+        // no server could hold is said to be before the run's tree is copied.
+        if let Some(rooms) = self.step_rooms.get() {
+            if let Some(sentence) = rooms.refuse_start(&workflow).await {
+                return Err(crate::domain::execution::ExecutionError::Refused(sentence).into());
+            }
+        }
 
         // The dispatch's binding choices (Zaru ADR-0055 D14) are the
         // platform's: the workflow's schema and its Temporal input never see

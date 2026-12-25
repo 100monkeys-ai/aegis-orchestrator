@@ -7,6 +7,7 @@
 //! | Method | Path | Purpose |
 //! | --- | --- | --- |
 //! | POST   | /v1/edge/enrollment-tokens | Mint an enrollment JWT. |
+//! | GET    | /v1/edge/enrollment-tokens | Who had each one issued; never a token. |
 //! | GET    | /v1/edge/hosts             | List enrolled edges. |
 //! | GET    | /v1/edge/hosts/{id}         | Detail. |
 //! | PATCH  | /v1/edge/hosts/{id}         | Rename / tag mutation. |
@@ -58,6 +59,7 @@ use std::sync::Arc;
 use crate::application::edge::fleet::EdgeFleetResolver;
 use crate::application::edge::manage_groups::ManageGroupsService;
 use crate::domain::edge::{EdgeGroupId, EdgeSelector, EdgeTarget};
+use crate::domain::edge_enrollment::{EnrollmentIssue, EnrollmentIssueLog};
 use crate::domain::shared_kernel::{NodeId, TenantId};
 use crate::infrastructure::edge::EdgeConnectionRegistry;
 
@@ -80,6 +82,8 @@ pub struct EdgeApiState {
     /// The SEAL pipeline a sealed action request runs (seal-on-rest);
     /// `None` where no tool invocation service runs.
     pub sealed: Option<Arc<dyn SealedToolPipeline>>,
+    /// Who had each enrollment token issued; `None` without a database.
+    pub enrollment_issues: Option<Arc<dyn EnrollmentIssueLog>>,
     /// Where the vault's audit rows go (ADR-150 V7): every host state secret
     /// write, answered or refused, appends one (aegis-architecture ITEM-183).
     pub vault_audit: Arc<dyn crate::domain::vault_audit::VaultAuditSink>,
@@ -96,7 +100,10 @@ pub struct EdgeApiState {
 /// Mount the `/v1/edge` router.
 pub fn router(state: EdgeApiState) -> Router {
     Router::new()
-        .route("/v1/edge/enrollment-tokens", post(post_enrollment_token))
+        .route(
+            "/v1/edge/enrollment-tokens",
+            get(list_enrollment_issues).post(post_enrollment_token),
+        )
         .route("/v1/edge/hosts", get(list_hosts))
         .route(
             "/v1/edge/hosts/{id}",
@@ -283,6 +290,28 @@ async fn post_enrollment_token(
         &body,
     )
     .await
+}
+
+/// How many issues one answer holds, the newest.
+const ENROLLMENT_ISSUES_LISTED: i64 = 200;
+
+/// Who had the workspace's enrollment tokens issued, and by which door,
+/// newest first. It holds no token.
+async fn list_enrollment_issues(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+) -> Result<Json<Vec<EnrollmentIssue>>, ApiError> {
+    let log = s.enrollment_issues.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "this node has no database, so it keeps no record of issued tokens",
+        )
+    })?;
+    log.list(&tenant, ENROLLMENT_ISSUES_LISTED)
+        .await
+        .map(Json)
+        .map_err(|e| ApiError::internal(e.to_string()))
 }
 
 // ── Hosts ──────────────────────────────────────────────────────────────
@@ -758,6 +787,69 @@ mod tests {
         ))
     }
 
+    /// Issues kept in process.
+    #[derive(Default)]
+    struct IssuesInMemory(tokio::sync::Mutex<Vec<(TenantId, EnrollmentIssue)>>);
+
+    #[async_trait::async_trait]
+    impl EnrollmentIssueLog for IssuesInMemory {
+        async fn record(&self, tenant: &TenantId, issue: &EnrollmentIssue) -> anyhow::Result<()> {
+            self.0.lock().await.push((tenant.clone(), issue.clone()));
+            Ok(())
+        }
+        async fn list(&self, tenant: &TenantId, _: i64) -> anyhow::Result<Vec<EnrollmentIssue>> {
+            let issues = self.0.lock().await;
+            Ok(issues
+                .iter()
+                .filter(|(of, _)| of == tenant)
+                .map(|(_, issue)| issue.clone())
+                .collect())
+        }
+    }
+
+    /// A workspace reads who asked for its machines' tokens, and no other's.
+    #[tokio::test]
+    async fn a_workspace_reads_who_issued_its_machines_tokens() {
+        let log = Arc::new(IssuesInMemory::default());
+        for (tenant, who) in [("t-ours", "person-1"), ("t-theirs", "person-2")] {
+            let now = chrono::Utc::now();
+            log.record(
+                &TenantId::new(tenant).unwrap(),
+                &EnrollmentIssue {
+                    issued_by: who.to_string(),
+                    door: "seal_session".to_string(),
+                    reference: Some("exec-1".to_string()),
+                    machine_name: "web-1".to_string(),
+                    issued_at: now,
+                    expires_at: now,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let mut state = build_state();
+        state.enrollment_issues = Some(log);
+        let app = router(state).layer(Extension(TenantId::new("t-ours").unwrap()));
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/v1/edge/enrollment-tokens")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let issues: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0]["issued_by"], "person-1");
+        assert_eq!(issues[0]["door"], "seal_session");
+        assert_eq!(issues[0]["machine_name"], "web-1");
+    }
+
     #[tokio::test]
     async fn list_hosts_succeeds_with_x_tenant_id_header() {
         // GIVEN the edge router behind a tenant-injection middleware that
@@ -968,6 +1060,7 @@ mod tests {
             host_states: None,
             provider_states: None,
             sealed: None,
+            enrollment_issues: None,
             vault_audit: Arc::new(
                 crate::infrastructure::repositories::postgres_vault_audit::InMemoryVaultAuditSink::new(),
             ),

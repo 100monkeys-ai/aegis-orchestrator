@@ -15,7 +15,9 @@
 //! - **D7:** names are resolved by the network layer itself; an answer in a
 //!   private, loopback, link-local, CGNAT, multicast or reserved range is
 //!   refused unless the operator lists the name in `internal_hosts`, and the
-//!   address resolved is the one dialled for the connection's life.
+//!   address resolved is the one dialled for the connection's life. A
+//!   connection no rule names the host of (`any_public_host`, a wildcard) has
+//!   no use of `internal_hosts` and reaches none of `own_addresses`.
 
 use crate::domain::network_policy::{
     EgressRule, EgressTarget, HostPattern, NetworkPolicy, Protocol, TlsMode,
@@ -185,16 +187,21 @@ fn forbidden_v4(a: Ipv4Addr) -> Option<&'static str> {
     }
 }
 
+/// NAT64 (64:ff9b::/96) carries an IPv4 address in its last 32 bits.
+fn nat64_v4(a: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = a.segments();
+    (s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0])
+        .then(|| Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8))
+}
+
 fn forbidden_v6(a: Ipv6Addr) -> Option<&'static str> {
     if let Some(v4) = a.to_ipv4_mapped() {
         return forbidden_v4(v4);
     }
-    let s = a.segments();
-    // NAT64 (64:ff9b::/96) carries an IPv4 address in its last 32 bits.
-    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
-        let v4 = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+    if let Some(v4) = nat64_v4(a) {
         return forbidden_v4(v4);
     }
+    let s = a.segments();
     if a.is_loopback() {
         Some("loopback")
     } else if a.is_unspecified() {
@@ -205,7 +212,9 @@ fn forbidden_v6(a: Ipv6Addr) -> Option<&'static str> {
         Some("link-local")
     } else if a.is_multicast() {
         Some("multicast")
-    } else if s[0] == 0x2001 && s[1] == 0x0db8 {
+    } else if s[0] == 0x2002 || (s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8)) {
+        // 6to4, Teredo and documentation. The first two carry another
+        // address inside them.
         Some("reserved")
     } else if (s[0] & 0xe000) != 0x2000 {
         // Outside 2000::/3, the global unicast space.
@@ -215,46 +224,90 @@ fn forbidden_v6(a: Ipv6Addr) -> Option<&'static str> {
     }
 }
 
-/// The names an operator lets resolve to internal addresses
-/// (`spec.network_layer.internal_hosts`, ADR-169 D7).
+/// What an operator says of its own network (ADR-169 D7): the names it lets
+/// resolve to internal addresses (`spec.network_layer.internal_hosts`), and
+/// the public addresses of its own servers
+/// (`spec.network_layer.own_addresses`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InternalHosts(BTreeSet<String>);
+pub struct InternalHosts {
+    names: BTreeSet<String>,
+    own: BTreeSet<IpAddr>,
+}
 
 impl InternalHosts {
     pub fn new<I: IntoIterator<Item = S>, S: AsRef<str>>(names: I) -> Self {
-        Self(
-            names
+        Self {
+            names: names
                 .into_iter()
                 .map(|n| n.as_ref().trim_end_matches('.').to_ascii_lowercase())
                 .collect(),
-        )
+            own: BTreeSet::new(),
+        }
+    }
+
+    /// With the operator's own public addresses.
+    pub fn with_own_addresses<I: IntoIterator<Item = IpAddr>>(mut self, own: I) -> Self {
+        self.own = own.into_iter().map(reached).collect();
+        self
+    }
+
+    /// Whether the operator names any public address of its own servers.
+    pub fn names_own_addresses(&self) -> bool {
+        !self.own.is_empty()
+    }
+
+    fn is_own(&self, address: IpAddr) -> bool {
+        self.own.contains(&reached(address))
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.0
+        self.names
             .contains(&name.trim_end_matches('.').to_ascii_lowercase())
     }
+}
+
+/// The address a connection to `address` reaches: the IPv4 address an
+/// IPv4-mapped or NAT64 address carries, else the address itself.
+fn reached(address: IpAddr) -> IpAddr {
+    let IpAddr::V6(v6) = address else {
+        return address;
+    };
+    v6.to_ipv4_mapped()
+        .or_else(|| nat64_v4(v6))
+        .map_or(address, IpAddr::V4)
 }
 
 /// The address a connection to `name` dials: the first of the resolver's
 /// answers that is not in a refused range, or `internal_hosts` lists the
 /// name, pinned for the connection's life. Refused when no answer is left.
+///
+/// `by_name` says a rule names the host exactly. A connection admitted by
+/// `any_public_host` or a wildcard has no use of `internal_hosts`, and no
+/// answer that is one of the operator's own addresses is left to it (AEGIS
+/// ADR-169, Update of 2026-12-24, item 5).
 pub fn pin_address(
     name: &str,
     answers: &[IpAddr],
     internal: &InternalHosts,
+    by_name: bool,
 ) -> Result<IpAddr, DenyReason> {
-    if internal.contains(name) {
+    if by_name && internal.contains(name) {
         return answers.first().copied().ok_or(DenyReason::NotResolved);
     }
     if answers.is_empty() {
         return Err(DenyReason::NotResolved);
     }
-    answers
-        .iter()
-        .copied()
-        .find(|a| forbidden_range(*a).is_none())
-        .ok_or(DenyReason::PrivateAddress)
+    let mut refused = DenyReason::PrivateAddress;
+    for address in answers.iter().copied() {
+        if forbidden_range(address).is_some() {
+            continue;
+        }
+        if by_name || !internal.is_own(address) {
+            return Ok(address);
+        }
+        refused = DenyReason::OwnAddress;
+    }
+    Err(refused)
 }
 
 // ─── D3, D4: the decision ───────────────────────────────────────────────────
@@ -287,6 +340,9 @@ pub enum DenyReason {
     NotInPolicy,
     OutsideContext,
     PrivateAddress,
+    /// One of the operator's own public addresses, under a rule that does
+    /// not name the host.
+    OwnAddress,
     NoSni,
     SniMismatch,
     Ech,
@@ -301,6 +357,7 @@ impl DenyReason {
             DenyReason::NotInPolicy => "not_in_policy",
             DenyReason::OutsideContext => "outside_context",
             DenyReason::PrivateAddress => "private_address",
+            DenyReason::OwnAddress => "own_address",
             DenyReason::NoSni => "no_sni",
             DenyReason::SniMismatch => "sni_mismatch",
             DenyReason::Ech => "ech",
@@ -327,6 +384,9 @@ pub enum Decision {
         port: u16,
         protocol: Option<Protocol>,
         tls: TlsMode,
+        /// Whether the rule names this host exactly, and not by a wildcard
+        /// or `any_public_host`.
+        by_name: bool,
     },
     Deny {
         host: Option<String>,
@@ -441,7 +501,10 @@ impl NetworkPolicy {
         ports
     }
 
-    /// The first rule that admits `name` on `port` by one of `protocols`. A
+    /// The first rule that admits `name` on `port` by one of `protocols`,
+    /// the rules that name one host before those that name many: what an
+    /// author or an operator says of a host by its name decides for it, so a
+    /// host some rule names on `port` is admitted by no wider rule there. A
     /// `tls: terminate` rule admits a TLS stream alone, which is what
     /// `TlsMode::Terminate` says the caller has: its host is never reached in
     /// the clear.
@@ -452,16 +515,14 @@ impl NetworkPolicy {
         protocols: &[Protocol],
         stream: TlsMode,
     ) -> Decision {
-        for rule in &self.egress {
-            if !rule.ports.contains(&port) {
-                continue;
+        let named = self.egress.iter().filter(|rule| names_one_host(rule));
+        let wider = self.egress.iter().filter(|rule| !names_one_host(rule));
+        let mut decided_by_name = false;
+        for rule in named.chain(wider) {
+            if decided_by_name && !names_one_host(rule) {
+                break;
             }
-            let protocol_fits = match rule.protocol {
-                None => rule.target == EgressTarget::AnyPublicHost,
-                Some(_) if rule.tls == TlsMode::Terminate => stream == TlsMode::Terminate,
-                Some(p) => protocols.contains(&p),
-            };
-            if !protocol_fits {
+            if !rule.ports.contains(&port) {
                 continue;
             }
             let destination = match &rule.target {
@@ -477,12 +538,22 @@ impl NetworkPolicy {
                 }
                 _ => continue,
             };
+            let protocol_fits = match rule.protocol {
+                None => rule.target == EgressTarget::AnyPublicHost,
+                Some(_) if rule.tls == TlsMode::Terminate => stream == TlsMode::Terminate,
+                Some(p) => protocols.contains(&p),
+            };
+            if !protocol_fits {
+                decided_by_name |= names_one_host(rule);
+                continue;
+            }
             return Decision::Allow {
                 rule: rule.to_string(),
                 host: destination,
                 port,
                 protocol: rule.protocol,
                 tls: rule.tls,
+                by_name: names_one_host(rule),
             };
         }
         deny(Some(name.to_string()), port, DenyReason::NotInPolicy)
@@ -509,10 +580,18 @@ impl NetworkPolicy {
                 port,
                 protocol: Some(protocol),
                 tls: TlsMode::Passthrough,
+                by_name: true,
             };
         }
         deny(None, port, DenyReason::NotInPolicy)
     }
+}
+
+fn names_one_host(rule: &EgressRule) -> bool {
+    matches!(
+        rule.target,
+        EgressTarget::Host(HostPattern::Exact(_) | HostPattern::Address(_))
+    )
 }
 
 fn deny(host: Option<String>, port: u16, reason: DenyReason) -> Decision {

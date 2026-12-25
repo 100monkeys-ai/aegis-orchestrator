@@ -497,7 +497,13 @@ pub(crate) fn build_relay_cluster(
             ),
         )
         });
-    handler = handler.with_issue_enrollment_token(local_signer, cluster_grpc_auth);
+    handler = handler.with_issue_enrollment_token(
+        local_signer,
+        cluster_grpc_auth,
+        Some(Arc::new(
+            aegis_orchestrator_core::infrastructure::edge::PgEnrollmentIssueLog::new(pool.clone()),
+        )),
+    );
 
     RelayCluster {
         handler,
@@ -581,6 +587,10 @@ pub(crate) async fn serve_relay_cluster(
     monitor.abort();
     result
 }
+
+#[cfg(test)]
+#[path = "relay_enrollment_record_tests.rs"]
+mod enrollment_record_tests;
 
 #[cfg(test)]
 mod tests {

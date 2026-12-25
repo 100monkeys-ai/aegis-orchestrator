@@ -641,6 +641,51 @@ class ArgvAndStdinTests(unittest.TestCase):
             self.assertEqual(result["exit_code"], 0, result)
 
 
+class IterationHistoryTests(unittest.TestCase):
+    """The next attempt's prompt carries every earlier attempt's output, its
+    error and the validator's feedback, oldest first (ADR-005)."""
+
+    def setUp(self):
+        self.build = load_bootstrap().build_history_context
+
+    def test_each_earlier_attempt_carries_its_output_error_and_feedback(self):
+        context = self.build(
+            json.dumps(
+                [
+                    {
+                        "iteration": 1,
+                        "output": "first answer",
+                        "error": "exit code 1: NameError: x",
+                        "feedback": "define x before you use it",
+                    },
+                    {
+                        "iteration": 2,
+                        "output": "second answer",
+                        "validation_reason": "the judge could not be read",
+                    },
+                ]
+            )
+        )
+        at = -1
+        for part in (
+            "# Previous Attempts:",
+            "## Iteration 1:",
+            "Output:\nfirst answer\n",
+            "Error:\nexit code 1: NameError: x\n",
+            "Feedback:\ndefine x before you use it\n",
+            "## Iteration 2:",
+            "Output:\nsecond answer\n",
+            "Validation Failed:\nthe judge could not be read\n",
+            "# Current Attempt:",
+        ):
+            found = context.find(part, at + 1)
+            self.assertGreater(found, at, f"{part!r} is missing or out of order")
+            at = found
+
+    def test_a_first_attempt_carries_no_history(self):
+        self.assertEqual(self.build("[]"), "")
+
+
 if __name__ == "__main__":
     os.environ.setdefault("AEGIS_MODEL_ALIAS", "default")
     unittest.main()

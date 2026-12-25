@@ -206,6 +206,64 @@ async fn approving_the_card_registers_the_manifest_it_shows() {
     assert_eq!(registered_version(&f).await.as_deref(), Some("1.2.0"));
 }
 
+// AEGIS ADR-169, Update of 2026-12-24, item 7.
+#[tokio::test]
+async fn an_agents_manifest_giving_a_secret_to_a_step_open_to_any_host_raises_a_card() {
+    let f = fixture();
+    let yaml = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: deploy-web
+  version: "1.2.0"
+spec:
+  initial_state: FETCH
+  states:
+    FETCH:
+      kind: ContainerRun
+      name: fetch
+      image: "docker.io/library/alpine:3.20"
+      command: ["true"]
+      env:
+        API_KEY: "((secret.search#key))"
+      network:
+        egress:
+          - host: "*"
+            ports: [443]
+      transitions: []
+"#;
+    let payload = create(&f, yaml).await;
+    let id = card_of(&payload);
+    assert!(
+        !payload["message"].to_string().contains("unattended"),
+        "{payload}"
+    );
+    assert_eq!(registered_version(&f).await, None);
+    let card = f
+        .approvals
+        .get_for_user(id, &f.tenant, PERSON)
+        .await
+        .unwrap();
+    assert!(
+        card.arguments["warnings"].to_string().contains("FETCH"),
+        "{}",
+        card.arguments
+    );
+
+    let decided = f
+        .approvals
+        .decide(
+            id,
+            &f.tenant,
+            PERSON,
+            ToolApprovalDecision::Once,
+            &f.service,
+        )
+        .await
+        .expect("the person approves");
+    assert_eq!(decided.error, None);
+    assert_eq!(registered_version(&f).await.as_deref(), Some("1.2.0"));
+}
+
 #[tokio::test]
 async fn a_changed_manifest_needs_its_own_card() {
     let f = fixture();

@@ -223,7 +223,7 @@ pub fn network_request(
                 RUN_NETWORK_KIND_LABEL.to_string(),
                 match kind {
                     RunNetworkKind::Steps => "steps",
-                    RunNetworkKind::Services => "services",
+                    RunNetworkKind::Services | RunNetworkKind::FurtherServices(_) => "services",
                 }
                 .to_string(),
             ),

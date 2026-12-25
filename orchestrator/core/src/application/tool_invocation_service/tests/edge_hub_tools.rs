@@ -1070,6 +1070,93 @@ async fn every_way_to_plan_sends_no_command_of_a_version_not_approved() {
     }
 }
 
+/// A workflow's step names a host its state targets and it did not reach.
+/// The step succeeds as before: a run fails a step that answers a sentence,
+/// so its result says it.
+#[tokio::test]
+async fn a_step_names_the_host_it_did_not_reach_and_a_failed_one_says_why() {
+    use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId};
+
+    let a = tenant(ALICE);
+    let gate = approvals();
+    let w = world_with(None, Some(gate.clone()));
+    let mut reached = edge(&a, &[]);
+    reached.display_name = "node-1".into();
+    let mut away = edge(&a, &[]);
+    away.display_name = "node-2".into();
+    w.edges.upsert(&reached).await.unwrap();
+    w.edges.upsert(&away).await.unwrap();
+    let manifest = "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: { name: motd }\n\
+                    spec:\n  target: All\n  resources:\n    \
+                    - { id: motd, kind: file, path: /etc/motd, content: hi }\n";
+    w.host_states.register(&a, manifest, ALICE).await.unwrap();
+    let args = json!({ "name": "motd" }).to_string();
+    let run = run_of(&w, ALICE).await;
+    let (guard, _) = hub(
+        &w,
+        reached.node_id,
+        |_, _| json!({ "changed": 0, "failed": 0, "resources": [] }),
+    );
+    let step = |action: &'static str| w.service.run_host_action(&a, run, None, action, &args);
+
+    let answer = step("host_state_plan").await;
+
+    assert!(answer.ok, "{:?}", answer.sentence);
+    assert_eq!(answer.sentence, None);
+    let summary = answer.result["summary"].as_str().unwrap_or_default();
+    assert!(
+        summary.starts_with("checked 1 of 2 hosts; node-2: not reached"),
+        "{summary}"
+    );
+    drop(guard);
+    let _guard = failing_edge(&w, reached.node_id);
+    let asked = step("host_state_apply").await;
+    let id = asked.result["approval_pending"]["approval_id"].clone();
+    let id = ToolApprovalId::from_string(id.as_str().unwrap()).unwrap();
+    gate.decide(id, &a, ALICE, ToolApprovalDecision::Once, &w.service)
+        .await
+        .unwrap();
+    let outcome = json!({ "approval_id": id.to_string() }).to_string();
+    let failed = w
+        .service
+        .run_host_action(&a, run, None, "host_action_outcome", &outcome)
+        .await;
+    assert!(!failed.ok);
+    let sentence = failed.sentence.unwrap_or_default();
+    assert!(
+        sentence.starts_with("applied to 0 of 2 hosts; node-1 failed: a pod did not start"),
+        "{sentence}"
+    );
+    assert!(sentence.contains("; node-2: not reached"), "{sentence}");
+}
+
+/// An edge whose every call fails.
+fn failing_edge(w: &World, node: NodeId) -> crate::infrastructure::edge::EdgeConnectionGuard {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(8);
+    let guard = w.registry.register(node, tx);
+    let pending = w.registry.pending().clone();
+    tokio::spawn(async move {
+        while let Some(EdgeCommand {
+            command: Some(edge_command::Command::InvokeTool(inv)),
+        }) = rx.recv().await
+        {
+            pending.complete(
+                &uuid::Uuid::parse_str(&inv.command_id).unwrap(),
+                EdgeResult {
+                    ok: false,
+                    exit_code: 1,
+                    stdout: vec![],
+                    stderr: vec![],
+                    structured_result: None,
+                    error_kind: "apply_failed".into(),
+                    error_message: "a pod did not start".into(),
+                },
+            );
+        }
+    });
+    guard
+}
+
 /// The approval wait is the workflow's, not the call's (ADR-126 D2): a
 /// gated host action answers its pending approval at once; the run reads
 /// the outcome by `host_action_outcome`; once the person approves, the
