@@ -318,6 +318,18 @@ pub fn waited_sentence(state: &str, ask: &Room, services: usize, most_free: Room
     )
 }
 
+/// The refusal of a step or a service on a server its state has no room on.
+pub fn elsewhere_sentence(state: &str) -> String {
+    format!("Step {state} was given room on another server than the one it reached. Run it again.")
+}
+
+/// The refusal of a step or a service that its state's room does not hold.
+pub fn outside_its_room_sentence(state: &str) -> String {
+    format!(
+        "Step {state} does not fit in the room it was given: its workflow was changed while the run went on, or the step is still running from before. Run it again."
+    )
+}
+
 /// Why a state whose image only one server has does not start there: `choice`
 /// is what it found on that server, and `waits` whether it asks again.
 pub fn one_server_sentence(
@@ -432,6 +444,14 @@ pub trait StepRoomRepository: Send + Sync {
     /// by a state that has its room, the answer is the same server while it
     /// takes steps.
     async fn take(&self, ask: &StepAsk) -> anyhow::Result<Found>;
+    /// What `state` of `run` took, and the server it is on; `None` when it
+    /// has no room.
+    async fn held(
+        &self,
+        tenant: &TenantId,
+        run: Uuid,
+        state: &str,
+    ) -> anyhow::Result<Option<(NodeId, Room)>>;
     /// Give back what a state took, or its place among the waiting.
     async fn give_back(&self, tenant: &TenantId, run: Uuid, state: &str) -> anyhow::Result<()>;
     /// The states of `run` that wait now, the longest first.

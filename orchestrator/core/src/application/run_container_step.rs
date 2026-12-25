@@ -125,6 +125,9 @@ pub struct RunContainerStepUseCase {
     /// Where a step's cache and artifacts are kept (AEGIS ADR-050 E7, E8).
     /// Unset: a step runs without them, and that is logged.
     files: std::sync::OnceLock<Arc<crate::application::step_files::StepFilesUseCase>>,
+    /// The room the runs' states took on this server (AEGIS ADR-152, Update
+    /// `steps-by-size-2026-12-23`). Unset: no step is held to it.
+    rooms: std::sync::OnceLock<Arc<crate::application::step_room::StepRooms>>,
     /// This node's image store, which says which run built an unpushed
     /// image (aegis-architecture ITEM-287). Unset: a step naming an image
     /// only the store holds is refused.
@@ -946,6 +949,7 @@ impl RunContainerStepUseCase {
             readers: std::sync::OnceLock::new(),
             environments: Arc::new(std::sync::OnceLock::new()),
             files: std::sync::OnceLock::new(),
+            rooms: std::sync::OnceLock::new(),
             networks: std::sync::OnceLock::new(),
             local_images: std::sync::OnceLock::new(),
         }
@@ -1151,6 +1155,12 @@ impl RunContainerStepUseCase {
         let _ = self.networks.set(networks);
     }
 
+    /// Hold every step to the room its state took. Wired once at startup; a
+    /// second call is ignored.
+    pub fn set_step_rooms(&self, rooms: Arc<crate::application::step_room::StepRooms>) {
+        let _ = self.rooms.set(rooms);
+    }
+
     /// Keep a step's cache and artifacts with `files` (AEGIS ADR-050 E7, E8).
     pub fn with_step_files(
         self,
@@ -1220,6 +1230,19 @@ impl RunContainerStepUseCase {
                 }
                 entered
             }
+            None => None,
+        };
+        // Held until the step has ended.
+        let _in_room = match self.rooms.get() {
+            Some(rooms) => rooms
+                .admit(
+                    &input.tenant_id,
+                    run,
+                    input.state_name.as_str(),
+                    input.resources.as_ref(),
+                )
+                .await
+                .map_err(RunContainerStepError::Refused)?,
             None => None,
         };
         let taken = self
@@ -3662,6 +3685,38 @@ spec:
             DomainEvent::ContainerRun(event) => event,
             other => panic!("expected container run event, got {other:?}"),
         }
+    }
+
+    /// AEGIS ADR-152, Update `steps-by-size-2026-12-23`: a step larger than
+    /// the room its state took starts no container.
+    #[tokio::test]
+    async fn a_step_starts_only_within_the_room_its_state_took() {
+        use crate::application::step_room::tests::{check, rooms};
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "check".to_string(),
+            vec![StubOutcome::Success(ok_result(0))],
+        )]));
+        let use_case = RunContainerStepUseCase::new(runner.clone());
+        use_case.set_step_networks(Arc::new(OneNetwork));
+        let (_, rooms) = rooms(12, 0, 0);
+        check(&rooms).await;
+        use_case.set_step_rooms(Arc::new(rooms));
+        let step = |memory: &str| RunContainerStepInput {
+            workflow_execution_id: Some(uuid::Uuid::from_u128(1)),
+            state_name: StateName::new("CHECK").unwrap(),
+            resources: Some(crate::domain::runtime::ContainerResources {
+                cpu: Some(4_000),
+                memory: Some(memory.to_string()),
+                timeout: None,
+            }),
+            ..make_input("check")
+        };
+
+        let larger = use_case.run(step("9Gi")).await;
+        assert!(matches!(larger, Err(RunContainerStepError::Refused(_))));
+        assert!(runner.recorded_configs().is_empty());
+        assert!(use_case.run(step("8Gi")).await.is_ok());
+        assert_eq!(runner.recorded_configs().len(), 1);
     }
 
     /// AEGIS ADR-152, Update `steps-by-size-2026-12-23`, P2.

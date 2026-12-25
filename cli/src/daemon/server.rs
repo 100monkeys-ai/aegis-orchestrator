@@ -3657,6 +3657,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             .context("Failed to record what this node lends to steps")?;
         start_workflow_execution_use_case.set_step_rooms(step_rooms.clone());
         state_services.set_service_resources(step_rooms.clone());
+        run_container_step_use_case.set_step_rooms(step_rooms.clone());
         tool_invocation_service_builder =
             tool_invocation_service_builder.with_step_rooms(step_rooms);
         if temporal_required {

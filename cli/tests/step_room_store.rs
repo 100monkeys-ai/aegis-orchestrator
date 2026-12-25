@@ -364,6 +364,30 @@ async fn a_member_that_drains_or_restarts_gets_no_step_and_one_that_left_does_no
 }
 
 #[tokio::test]
+async fn the_room_a_state_has_is_read_back_for_its_own_workspace_only() {
+    let Some(db) = Db::new().await else { return };
+    let node = db.member(Some(gib(8, 4))).await;
+    let rooms = db.rooms();
+    let run = db.run().await;
+    let held = |tenant: TenantId| {
+        let rooms = &rooms;
+        async move { rooms.held(&tenant, run, "CHECK").await.unwrap() }
+    };
+    assert_eq!(held(tenant()).await, None, "it did not ask");
+    let other = db.run().await;
+    rooms.take(&ask(other, "ALL", gib(8, 4))).await.unwrap();
+    rooms.take(&ask(run, "CHECK", gib(2, 1))).await.unwrap();
+    assert_eq!(held(tenant()).await, None, "it waits");
+    rooms.give_back(&tenant(), other, "ALL").await.unwrap();
+    rooms.take(&ask(run, "CHECK", gib(2, 1))).await.unwrap();
+    assert_eq!(held(tenant()).await, Some((node, gib(2, 1))));
+    assert_eq!(held(TenantId::new("u-9").unwrap()).await, None);
+    rooms.give_back(&tenant(), run, "CHECK").await.unwrap();
+    assert_eq!(held(tenant()).await, None, "it gave it back");
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn the_relay_is_given_no_step_however_much_it_has() {
     let Some(db) = Db::new().await else { return };
     let relay = db.member(Some(gib(64, 32))).await;

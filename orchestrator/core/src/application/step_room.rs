@@ -12,10 +12,12 @@
 //! worker.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::domain::cluster::NodeId;
@@ -23,8 +25,9 @@ use crate::domain::execution::ExecutionId;
 use crate::domain::repository::{WorkflowExecutionRepository, WorkflowRepository};
 use crate::domain::runtime::ContainerResources;
 use crate::domain::step_room::{
-    asked_by, full_sentence, one_server_sentence, too_large_sentence, waited_sentence,
-    workflow_refusal, Choice, Machine, Room, StepAsk, StepRoomRepository, Waiting, WAITS_AT_MOST,
+    asked_by, elsewhere_sentence, full_sentence, one_server_sentence, outside_its_room_sentence,
+    too_large_sentence, waited_sentence, workflow_refusal, Choice, Machine, Room, StepAsk,
+    StepRoomRepository, Waiting, WAITS_AT_MOST,
 };
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{StateName, Workflow, WorkflowState};
@@ -97,12 +100,51 @@ pub enum RoomAnswer {
     Refused(String),
 }
 
+/// How long a step waits for a step from before to end. A state that ran out
+/// of time may be entered again while the step it gave up on still ends.
+const EARLIER_STEP_ENDS_WITHIN: Duration = Duration::from_secs(60);
+
+/// What each step now running on this node may use, by its run and state.
+#[derive(Debug, Default)]
+struct InUse {
+    steps: Mutex<HashMap<(Uuid, String), Vec<Room>>>,
+    /// Told whenever a step has ended.
+    ended: Notify,
+}
+
+/// A step that runs within its state's room, until it is dropped.
+#[derive(Debug)]
+pub struct StepInRoom {
+    in_use: Arc<InUse>,
+    state: (Uuid, String),
+    room: Room,
+}
+
+impl Drop for StepInRoom {
+    fn drop(&mut self) {
+        let mut in_use = self.in_use.steps.lock();
+        if let Some(steps) = in_use.get_mut(&self.state) {
+            if let Some(at) = steps.iter().position(|room| *room == self.room) {
+                steps.swap_remove(at);
+            }
+            if steps.is_empty() {
+                in_use.remove(&self.state);
+            }
+        }
+        drop(in_use);
+        self.in_use.ended.notify_waiters();
+    }
+}
+
 /// Gives workflow states room on servers.
 pub struct StepRooms {
     rooms: Arc<dyn StepRoomRepository>,
     states: Arc<dyn DeclaredStates>,
     /// Whether this node is in no cluster, so that every step runs on it.
     alone: bool,
+    /// This node, once it has said what it lends.
+    here: OnceLock<NodeId>,
+    in_use: Arc<InUse>,
 }
 
 /// How long a state that has waited `waited` waits before it asks again:
@@ -128,7 +170,104 @@ impl StepRooms {
             rooms,
             states,
             alone,
+            here: OnceLock::new(),
+            in_use: Arc::default(),
         }
+    }
+
+    /// The room `state` of `run` has, with the state as it was counted.
+    /// `None` when it took none, as a run from before steps took room. The
+    /// manifest may be stored again while a run goes on; a state it gives
+    /// another size by then is refused, and so is one with room elsewhere.
+    async fn held(
+        &self,
+        tenant: &TenantId,
+        run: Uuid,
+        state: &str,
+    ) -> Result<Option<(WorkflowState, Room)>, String> {
+        let held = self.rooms.held(tenant, run, state).await;
+        let Some((node, room)) = held.map_err(|e| unread("the state's room", e))? else {
+            return Ok(None);
+        };
+        if self.here.get().is_some_and(|here| *here != node) {
+            return Err(elsewhere_sentence(state));
+        }
+        let declared = self.states.state(tenant, run, state).await?;
+        if asked_by(&declared) != Some(room) {
+            return Err(outside_its_room_sentence(state));
+        }
+        Ok(Some((declared, room)))
+    }
+
+    /// Let a step that is limited to `resources` start in `state` of `run`:
+    /// it, the state's other steps now running and its services fit in the
+    /// room the state took. The worker names a step's size, from the manifest
+    /// as the run began with it, so it is held against what was counted. A step
+    /// that fits only without the others waits a while for them to end.
+    pub async fn admit(
+        &self,
+        tenant: &TenantId,
+        run: Uuid,
+        state: &str,
+        resources: Option<&ContainerResources>,
+    ) -> Result<Option<StepInRoom>, String> {
+        let room = Room::of(resources);
+        let until = tokio::time::Instant::now() + EARLIER_STEP_ENDS_WITHIN;
+        let mut waited = false;
+        loop {
+            let ended = self.in_use.ended.notified();
+            tokio::pin!(ended);
+            // From here on no end is missed, so one after the look below is
+            // still heard.
+            ended.as_mut().enable();
+            // Read each time: the state may have given its room back meanwhile,
+            // and then the step starts no more.
+            let Some((declared, held)) = self.held(tenant, run, state).await? else {
+                if waited {
+                    return Err(outside_its_room_sentence(state));
+                }
+                return Ok(None);
+            };
+            let services = declared.services.iter().fold(Room::default(), |sum, s| {
+                sum.plus(Room::of(s.resources.as_ref()))
+            });
+            if !held.holds(&services.plus(room)) {
+                return Err(outside_its_room_sentence(state));
+            }
+            if let Some(step) = self.enter((run, state.to_string()), held, services, room) {
+                return Ok(Some(step));
+            }
+            if tokio::time::timeout_at(until, ended).await.is_err() {
+                return Err(outside_its_room_sentence(state));
+            }
+            waited = true;
+        }
+    }
+
+    /// Count a step of `state` that uses `room`, when `held` holds it beside
+    /// `services` and the steps already counted.
+    fn enter(
+        &self,
+        state: (Uuid, String),
+        held: Room,
+        services: Room,
+        room: Room,
+    ) -> Option<StepInRoom> {
+        let mut in_use = self.in_use.steps.lock();
+        let used = in_use
+            .get(&state)
+            .into_iter()
+            .flatten()
+            .fold(services, |sum, step| sum.plus(*step));
+        if !held.holds(&used.plus(room)) {
+            return None;
+        }
+        in_use.entry(state.clone()).or_default().push(room);
+        Some(StepInRoom {
+            in_use: self.in_use.clone(),
+            state,
+            room,
+        })
     }
 
     /// `node` lends steps what `spec.node.resources` names. Where an operator
@@ -164,6 +303,7 @@ impl StepRooms {
                 Room::default()
             }
         };
+        let _ = self.here.set(node);
         self.rooms.lend(node, lent).await
     }
 
@@ -259,21 +399,31 @@ impl crate::application::state_services::ServiceResources for StepRooms {
         run: Uuid,
         state: &StateName,
     ) -> Result<HashMap<String, ContainerResources>, String> {
-        let declared = self.states.state(tenant, run, state.as_str()).await?;
+        let declared = match self.held(tenant, run, state.as_str()).await? {
+            Some((declared, _)) => declared,
+            None => self.states.state(tenant, run, state.as_str()).await?,
+        };
+        let unnamed = ContainerResources {
+            cpu: None,
+            memory: None,
+            timeout: None,
+        };
         Ok(declared
             .services
             .into_iter()
-            .filter_map(|service| Some((service.name, service.resources?)))
+            .map(|service| {
+                let resources = service.resources.unwrap_or_else(|| unnamed.clone());
+                (service.name, resources)
+            })
             .collect())
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::domain::step_room::{Found, Machine, Member, Servers, Waiting};
     use crate::infrastructure::workflow_parser::WorkflowParser;
-    use parking_lot::Mutex;
 
     const WORKFLOW: &str = r#"
 apiVersion: 100monkeys.ai/v1
@@ -330,7 +480,7 @@ spec:
     }
 
     /// One server, and a wait of a given length.
-    struct OneServer {
+    pub(crate) struct OneServer {
         servers: Servers,
         waited: Duration,
         asked: Mutex<Vec<Room>>,
@@ -354,6 +504,15 @@ spec:
                 waited: self.waited,
             })
         }
+        async fn held(
+            &self,
+            _: &TenantId,
+            _: Uuid,
+            _: &str,
+        ) -> anyhow::Result<Option<(NodeId, Room)>> {
+            let here = NodeId(Uuid::from_u128(7));
+            Ok(self.asked.lock().last().map(|room| (here, *room)))
+        }
         async fn give_back(&self, _: &TenantId, _: Uuid, state: &str) -> anyhow::Result<()> {
             self.given_back.lock().push(state.to_string());
             Ok(())
@@ -370,7 +529,11 @@ spec:
         }
     }
 
-    fn rooms(lends_gib: u64, taken_gib: u64, waited: u64) -> (Arc<OneServer>, StepRooms) {
+    pub(crate) fn rooms(
+        lends_gib: u64,
+        taken_gib: u64,
+        waited: u64,
+    ) -> (Arc<OneServer>, StepRooms) {
         let room = |gib: u64, cpu_millis| Room {
             cpu_millis,
             memory_bytes: gib * GIB,
@@ -394,7 +557,8 @@ spec:
         (one, service)
     }
 
-    async fn check(service: &StepRooms) -> RoomAnswer {
+    /// Run 1 asks for room for its state CHECK.
+    pub(crate) async fn check(service: &StepRooms) -> RoomAnswer {
         service
             .take(&TenantId::consumer(), Uuid::from_u128(1), "CHECK", None)
             .await
@@ -547,6 +711,137 @@ spec:
             .await
             .unwrap();
         assert_eq!(named["postgres"].cpu, Some(500));
-        assert!(!named.contains_key("redis"), "it names none");
+        assert_eq!(named["redis"].memory, None, "it names none");
+    }
+
+    async fn admit(
+        service: &StepRooms,
+        cpu: u32,
+        memory: &str,
+    ) -> Result<Option<StepInRoom>, String> {
+        let asks = ContainerResources {
+            cpu: Some(cpu),
+            memory: Some(memory.to_string()),
+            timeout: None,
+        };
+        service
+            .admit(
+                &TenantId::consumer(),
+                Uuid::from_u128(1),
+                "CHECK",
+                Some(&asks),
+            )
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_states_steps_and_services_stay_in_the_room_it_took() {
+        let (_, service) = rooms(12, 0, 0);
+        assert!(
+            admit(&service, 64_000, "64Gi").await.unwrap().is_none(),
+            "a state that took no room is held to none"
+        );
+        check(&service).await;
+
+        let refused = admit(&service, 4_000, "9Gi").await.unwrap_err();
+        assert_eq!(
+            refused,
+            "Step CHECK does not fit in the room it was given: its workflow was changed while the run went on, or the step is still running from before. Run it again."
+        );
+        assert!(admit(&service, 4_001, "8Gi").await.is_err(), "nor by CPU");
+
+        let step = admit(&service, 4_000, "8Gi").await.unwrap();
+        assert!(step.is_some());
+        assert!(
+            admit(&service, 100, "1Mi").await.is_err(),
+            "the step and the services use all of it"
+        );
+        drop(step);
+        let first = admit(&service, 2_000, "4Gi").await.unwrap();
+        let second = admit(&service, 2_000, "4Gi").await.unwrap();
+        assert!(
+            first.is_some() && second.is_some(),
+            "parallel steps share it"
+        );
+    }
+
+    /// A state that ran out of time is entered again while its step from
+    /// before still ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_waits_for_the_one_from_before_to_end() {
+        let (_, service) = rooms(12, 0, 0);
+        check(&service).await;
+        let before = admit(&service, 4_000, "8Gi").await.unwrap();
+        let began = tokio::time::Instant::now();
+        let (step, ()) = tokio::join!(admit(&service, 4_000, "8Gi"), async {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            drop(before);
+        });
+        assert!(step.unwrap().is_some());
+        assert_eq!(began.elapsed().as_secs(), 40, "it starts as soon as it can");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_waits_a_minute_at_most_and_one_too_large_by_itself_not_at_all() {
+        let (_, service) = rooms(12, 0, 0);
+        check(&service).await;
+        let _before = admit(&service, 4_000, "8Gi").await.unwrap();
+        let began = tokio::time::Instant::now();
+        assert!(admit(&service, 4_000, "9Gi").await.is_err());
+        assert_eq!(began.elapsed().as_secs(), 0);
+        assert!(admit(&service, 4_000, "8Gi").await.is_err());
+        assert_eq!(began.elapsed().as_secs(), 60);
+    }
+
+    /// Its time ran out, or its run was cancelled, while it waited.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_whose_state_gave_its_room_back_while_it_waited_is_refused() {
+        let (one, service) = rooms(12, 0, 0);
+        check(&service).await;
+        let before = admit(&service, 4_000, "8Gi").await.unwrap();
+        let (step, ()) = tokio::join!(admit(&service, 4_000, "8Gi"), async {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            one.asked.lock().clear();
+            drop(before);
+        });
+        assert!(step.is_err(), "nobody would count it");
+    }
+
+    #[tokio::test]
+    async fn room_on_another_server_starts_nothing_here() {
+        let (_, service) = rooms(12, 0, 0);
+        check(&service).await;
+        let other = NodeId(Uuid::from_u128(8));
+        service.lend(other, None, None).await.unwrap();
+        assert_eq!(
+            admit(&service, 4_000, "8Gi").await.unwrap_err(),
+            "Step CHECK was given room on another server than the one it reached. Run it again."
+        );
+
+        let (_, service) = rooms(12, 0, 0);
+        check(&service).await;
+        let here = NodeId(Uuid::from_u128(7));
+        service.lend(here, None, None).await.unwrap();
+        assert!(admit(&service, 4_000, "8Gi").await.unwrap().is_some());
+    }
+
+    /// The workflow is stored again, smaller, after the state took its room.
+    #[tokio::test]
+    async fn a_state_whose_size_changed_after_it_took_room_starts_nothing() {
+        use crate::application::state_services::ServiceResources;
+        let (one, service) = rooms(12, 0, 0);
+        check(&service).await;
+        let smaller = WORKFLOW.replace("cpu: 4000, memory: \"8Gi\"", "cpu: 500, memory: \"1Gi\"");
+        let smaller = WorkflowParser::parse_yaml(&smaller).expect("the workflow parses");
+        let after = StepRooms::new(one, Arc::new(Manifest(smaller)), false);
+        assert!(admit(&after, 500, "1Gi").await.is_err());
+        let services = after
+            .of_state(
+                &TenantId::consumer(),
+                Uuid::from_u128(1),
+                &StateName::new("CHECK").unwrap(),
+            )
+            .await;
+        assert!(services.is_err(), "{services:?}");
     }
 }

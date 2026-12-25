@@ -53,7 +53,8 @@ pub trait ServiceContainers: Send + Sync {
 /// the worker's request does not carry it.
 #[async_trait::async_trait]
 pub trait ServiceResources: Send + Sync {
-    /// By service name; a service that names none is absent.
+    /// By service name, every service of the state; one that is absent is not
+    /// the state's, and does not start.
     async fn of_state(
         &self,
         tenant_id: &TenantId,
@@ -255,7 +256,16 @@ impl StateServicesUseCase {
 
         let mut left = self.ready_within;
         let sizes = match self.resources.get() {
-            Some(resources) => resources.of_state(tenant_id, run, state).await?,
+            Some(resources) => {
+                let sizes = resources.of_state(tenant_id, run, state).await?;
+                if let Some(other) = services.iter().find(|s| !sizes.contains_key(&s.name)) {
+                    return Err(did_not_start(
+                        &other.name,
+                        "the run's workflow was changed and no longer has it".to_string(),
+                    ));
+                }
+                sizes
+            }
             None => HashMap::new(),
         };
         let services: Vec<ContainerService> = services
@@ -522,14 +532,15 @@ mod tests {
             _: uuid::Uuid,
             _: &StateName,
         ) -> Result<HashMap<String, ContainerResources>, String> {
-            Ok(HashMap::from([(
-                "postgres".to_string(),
-                ContainerResources {
-                    cpu: Some(500),
-                    memory: Some("1Gi".to_string()),
-                    timeout: None,
-                },
-            )]))
+            let sized = |cpu, memory: Option<&str>| ContainerResources {
+                cpu,
+                memory: memory.map(str::to_string),
+                timeout: None,
+            };
+            Ok(HashMap::from([
+                ("postgres".to_string(), sized(Some(500), Some("1Gi"))),
+                ("redis".to_string(), sized(None, None)),
+            ]))
         }
     }
 
@@ -555,6 +566,32 @@ mod tests {
         let memory = containers.memory.lock();
         assert_eq!(memory["postgres"].as_deref(), Some("1Gi"));
         assert_eq!(memory["redis"], None, "the runner limits it to 2 GiB");
+    }
+
+    /// A service the manifest does not have was not counted in its state's
+    /// room, so none of the state's services starts.
+    #[tokio::test]
+    async fn a_service_its_manifest_does_not_have_is_not_started() {
+        let containers = Arc::new(FakeContainers::default());
+        let use_case = use_case(
+            containers.clone(),
+            Arc::new(FakeNetworks::new(vec![], vec![])),
+        );
+        use_case.set_service_resources(Arc::new(PostgresIsSized));
+        let other = ContainerService {
+            name: "other".to_string(),
+            ..redis()
+        };
+        let started = use_case
+            .start(
+                uuid::Uuid::new_v4(),
+                &TenantId::consumer(),
+                &test_state(),
+                &[postgres(), other],
+            )
+            .await;
+        assert!(started.is_err());
+        assert!(containers.started.lock().is_empty());
     }
 
     #[async_trait::async_trait]

@@ -112,6 +112,14 @@ DELETE FROM step_room
 WHERE execution_id = $1 AND state_name = $2 AND tenant_id = $3
 "#;
 
+/// What a state took and where, while it has it.
+pub const HELD_SQL: &str = r#"
+SELECT node_id, cpu_millis, memory_bytes
+FROM step_room
+WHERE execution_id = $1 AND state_name = $2 AND tenant_id = $3
+  AND node_id IS NOT NULL
+"#;
+
 /// The states of a run that have no room yet.
 pub const WAITING_SQL: &str = r#"
 SELECT state_name, cpu_millis, memory_bytes, asked_at
@@ -263,6 +271,25 @@ impl StepRoomRepository for PgStepRoomRepository {
         }
         tx.commit().await?;
         Ok(Found { choice, waited })
+    }
+
+    async fn held(
+        &self,
+        tenant: &TenantId,
+        run: Uuid,
+        state: &str,
+    ) -> anyhow::Result<Option<(NodeId, Room)>> {
+        sqlx::query(HELD_SQL)
+            .bind(run)
+            .bind(state)
+            .bind(tenant.as_str())
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|row| {
+                let took = room(row.try_get("cpu_millis")?, row.try_get("memory_bytes")?);
+                Ok((NodeId(row.try_get("node_id")?), took))
+            })
+            .transpose()
     }
 
     async fn give_back(&self, tenant: &TenantId, run: Uuid, state: &str) -> anyhow::Result<()> {
