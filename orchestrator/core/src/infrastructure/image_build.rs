@@ -639,8 +639,9 @@ fn dispatched_lane(input: &Value) -> Option<&str> {
 ///
 /// The credential is read from the workspace's own `secrets/` at the
 /// binding's vault path, its `username` and `password`, when the build
-/// asks, and never written anywhere. The run's archive commit, when its
-/// render recorded one, is the push's source tag.
+/// asks, and never written anywhere. The push's source tag is the archive
+/// commit Carbon Forge signed into the run's token (zaru ITEM-2025), else
+/// the one the run's own render recorded; never one its input names.
 pub struct RegisteredPublishBindings {
     executions: Arc<dyn WorkflowExecutionRepository>,
     bindings: Arc<dyn PublishBindingRepository>,
@@ -726,13 +727,18 @@ impl PublishBindings for RegisteredPublishBindings {
         else {
             return Err(unreadable());
         };
-        let commits = self.renders.commits(tenant_id, run).await.map_err(|e| {
-            tracing::error!(error = %e, workflow_execution_id = %run, "a run's archive renders could not be read");
-            "the run's archive renders could not be read, so nothing was built".to_string()
-        })?;
-        let source_tag = match commits.as_slice() {
-            [commit] => crate::domain::publish_binding::source_tag(commit),
-            _ => None,
+        let source_tag = match workload.commit_sha() {
+            Some(commit) => crate::domain::publish_binding::source_tag(commit),
+            None => {
+                let commits = self.renders.commits(tenant_id, run).await.map_err(|e| {
+                    tracing::error!(error = %e, workflow_execution_id = %run, "a run's archive renders could not be read");
+                    "the run's archive renders could not be read, so nothing was built".to_string()
+                })?;
+                match commits.as_slice() {
+                    [commit] => crate::domain::publish_binding::source_tag(commit),
+                    _ => None,
+                }
+            }
         };
         Ok(Some(PublishBinding {
             registry: chosen.spec.registry.clone(),
@@ -1269,6 +1275,45 @@ spec:
                 .unwrap()
                 .expect("a binding");
             assert_eq!(binding.source_tag.as_deref(), Some(COMMIT));
+        }
+
+        /// zaru ITEM-2025: the commit is the one Carbon Forge signed into the
+        /// run's token. One written in the run's input is never read, and a
+        /// signed value that is no full commit tags nothing.
+        #[tokio::test]
+        async fn a_runs_signed_commit_is_its_source_tag_and_its_inputs_is_never_read() {
+            let other = "0123456789abcdef0123456789abcdef01234567";
+            for (signed, tag) in [
+                (Some(COMMIT), Some(COMMIT)),
+                (Some("main"), None),
+                (None, None),
+            ] {
+                let h = harness(Some("ghp_not-shown")).await;
+                let mut pipeline = trunk();
+                pipeline["commit_sha"] = json!(other);
+                let run = run(&h, Some(sub(TREE)), pipeline).await;
+                if let Some(signed) = signed {
+                    let mut execution = h
+                        .executions
+                        .find_by_id_for_tenant(&h.tenant, ExecutionId(run))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let workload = execution.workload_initiator.as_mut().unwrap();
+                    workload.src["commit_sha"] = json!(signed);
+                    h.executions
+                        .save_for_tenant(&h.tenant, &execution)
+                        .await
+                        .unwrap();
+                }
+                let binding = h
+                    .source
+                    .binding_for(&h.tenant, run, "nuclear-notes/app")
+                    .await
+                    .unwrap()
+                    .expect("a binding");
+                assert_eq!(binding.source_tag.as_deref(), tag, "{signed:?}");
+            }
         }
 
         /// No binding for a proposed run, a run on a lane, a run of another

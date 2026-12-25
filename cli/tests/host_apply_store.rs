@@ -128,6 +128,51 @@ async fn only_live_active_members_with_a_recorded_host_are_candidates() {
     db.remove().await;
 }
 
+/// An edge enrolled again under its id with another key may be another
+/// machine: an apply approved before counts no more. The same key keeps it,
+/// and so does a spoke, which is no enrolled edge.
+#[tokio::test]
+async fn an_approval_is_of_the_edge_as_it_was_enrolled() {
+    use aegis_orchestrator_core::domain::cluster::NodePeerStatus;
+    use aegis_orchestrator_core::domain::edge::{
+        EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository,
+    };
+    use aegis_orchestrator_core::infrastructure::edge::PgEdgeDaemonRepository;
+
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let store = PgHostApplyStore::new(db.pool.clone());
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let enrolled = |key: u8, minutes: i64| EdgeDaemon {
+        node_id: n(77),
+        tenant_id: tenant.clone(),
+        public_key: vec![key; 32],
+        capabilities: EdgeCapabilities::default(),
+        status: NodePeerStatus::Active,
+        connection: EdgeConnectionState::Disconnected { since: Utc::now() },
+        last_heartbeat_at: None,
+        enrolled_at: Utc::now() + chrono::Duration::minutes(minutes),
+        display_name: "edge".into(),
+    };
+    let edge = n(77).to_string();
+    edges.upsert(&enrolled(7, -5)).await.unwrap();
+    for host in [edge.as_str(), "spoke"] {
+        let mut applied = row(Uuid::new_v4(), n(5));
+        applied.host = host.into();
+        store.open(&applied).await.unwrap();
+    }
+    let approved = || store.approved_as_enrolled(&tenant, "motd", 3);
+    assert_eq!(approved().await.unwrap(), [edge.as_str(), "spoke"]);
+
+    edges.upsert(&enrolled(7, 5)).await.unwrap();
+    assert_eq!(approved().await.unwrap(), [edge.as_str(), "spoke"]);
+    edges.upsert(&enrolled(8, 5)).await.unwrap();
+    assert_eq!(approved().await.unwrap(), ["spoke"]);
+    db.remove().await;
+}
+
 #[tokio::test]
 async fn a_host_of_an_apply_is_claimed_once_and_a_lost_claim_is_never_run_again() {
     let Some(db) = TestDb::create().await else {

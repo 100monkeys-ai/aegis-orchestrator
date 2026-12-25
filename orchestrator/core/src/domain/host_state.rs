@@ -418,6 +418,89 @@ impl HostStateSpec {
         })
     }
 
+    /// Take out each resource whose check would use a secret's value. A
+    /// secret changes without a new version of the state, so what such a
+    /// check does is not fixed by the version. Each comes back with its place
+    /// in the state's order, as a plan's answer reports it.
+    pub fn take_secret_checks(&mut self) -> Vec<(usize, Value)> {
+        let names_a_secret = |v: &Value| {
+            let mut found = false;
+            each_string(v, &mut |s| {
+                let named = placeholders(s);
+                found |= named.iter().any(|(_, scope, _)| *scope == "secret");
+            });
+            found
+        };
+        let mut kept = Vec::new();
+        let mut taken = Vec::new();
+        for (i, r) in std::mem::take(&mut self.resources).into_iter().enumerate() {
+            let fields = ["unless", "onlyif", "name", "user", "owner", "group"];
+            let mut checked_by = fields.iter().filter_map(|k| r.get(k));
+            if !checked_by.any(names_a_secret) {
+                kept.push(r);
+                continue;
+            }
+            taken.push((
+                i,
+                serde_json::json!({
+                    "id": r["id"], "kind": r["kind"], "status": "not_checked",
+                    "diff": "not checked: its check names a secret, which may have another value \
+                             than when this version was applied",
+                }),
+            ));
+        }
+        self.resources = kept;
+        taken
+    }
+
+    /// The state as a plan sends it, and the resources it leaves out, each
+    /// with its place in the state's order as the plan's answer reports it.
+    ///
+    /// A plan asks nobody. So it carries no secret that only an apply uses,
+    /// carries the others only when `secrets_approved`, and does not have a
+    /// host read a device or a kernel file.
+    pub fn plan_state(
+        &self,
+        secrets: &BTreeMap<String, String>,
+        platform: &crate::domain::platform_values::PlatformValues,
+        secrets_approved: bool,
+    ) -> (Value, Vec<(usize, Value)>) {
+        let mut state = self.apply_state(secrets, platform);
+        let bare = self.apply_state(&BTreeMap::new(), platform);
+        let rendered = match state["resources"].take() {
+            Value::Array(resources) => resources,
+            _ => Vec::new(),
+        };
+        let bare = bare["resources"].as_array().into_iter().flatten();
+        let mut sent = Vec::new();
+        let mut left_out = Vec::new();
+        for (i, (mut r, bare)) in rendered.into_iter().zip(bare).enumerate() {
+            for field in used_by_an_apply_only(bare) {
+                if let Some(unresolved) = bare.get(field) {
+                    r[*field] = unresolved.clone();
+                }
+            }
+            let why = if let Some(path) = path_not_read(&r) {
+                format!("not checked: a plan does not read {path}")
+            } else if !secrets_approved && r != *bare {
+                "not checked: it holds a secret, and this version is not approved yet for \
+                 every host of its target"
+                    .to_string()
+            } else {
+                sent.push(r);
+                continue;
+            };
+            left_out.push((
+                i,
+                serde_json::json!({
+                    "id": r["id"], "kind": r["kind"], "status": "not_checked", "diff": why,
+                }),
+            ));
+        }
+        state["resources"] = Value::Array(sent);
+        (state, left_out)
+    }
+
     /// The secrets the state declares, parsed.
     pub fn secret_refs(&self) -> Vec<(String, SecretRef)> {
         self.secrets
@@ -425,6 +508,42 @@ impl HostStateSpec {
             .filter_map(|(name, r)| SecretRef::parse(r).map(|r| (name.clone(), r)))
             .collect()
     }
+}
+
+/// The fields of `r` that only an apply uses: what a command runs, and the
+/// credentials a certificate is issued with.
+fn used_by_an_apply_only(r: &Value) -> &'static [&'static str] {
+    match str_field(r, "kind") {
+        Some("command") => &["run"],
+        Some("certificate") => &["role_id", "secret_id"],
+        _ => &[],
+    }
+}
+
+/// The path a check of `r` would read although it is, or may become on the
+/// host, a device or a kernel file.
+fn path_not_read(r: &Value) -> Option<&str> {
+    let fields: &[&str] = match str_field(r, "kind") {
+        Some("file") if str_field(r, "state") != Some("absent") => &["path"],
+        Some("certificate") => &["cert_path", "key_path"],
+        _ => &[],
+    };
+    let mut paths = fields.iter().filter_map(|k| str_field(r, k));
+    paths.find(|path| !is_a_files_path(path))
+}
+
+/// Whether `path` is absolute, stays where it says, and is not under `/dev`,
+/// `/proc` or `/sys`. A fact is rendered on the host, so it may not choose the
+/// first directory or climb.
+fn is_a_files_path(path: &str) -> bool {
+    let names_a_fact = path.contains("((facts.");
+    let mut parts = path.split('/').filter(|p| !p.is_empty() && *p != ".");
+    let climbs = parts.clone().any(|p| p == "..") || (names_a_fact && path.contains(".."));
+    path.starts_with('/')
+        && !climbs
+        && parts
+            .next()
+            .is_some_and(|top| !matches!(top, "dev" | "proc" | "sys") && !top.contains("((facts."))
 }
 
 fn str_field<'a>(r: &'a Value, k: &str) -> Option<&'a str> {

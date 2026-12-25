@@ -21,15 +21,33 @@ use uuid::Uuid;
 
 use crate::domain::edge::EdgeDaemonRepository;
 use crate::domain::edge_ring::{
-    entry_for, heal_step, missing_trust, HubRingDeclaration, HubRingRepository, RingMove,
-    RingMoveRecord, RingRepoError, RingState,
+    entry_for, heal_step, missing_trust, HubRing, HubRingDeclaration, HubRingRepository,
+    MemberHealth, RingMove, RingMoveRecord, RingRepoError, RingState,
 };
 use crate::domain::edge_spoke::{SpokeRepository, SSH_HUB_CAPABILITY};
 use crate::domain::shared_kernel::{NodeId, TenantId};
 use crate::infrastructure::edge::EdgeConnectionRegistry;
 
+#[cfg(test)]
+#[path = "manage_rings_metric_tests.rs"]
+mod metric_tests;
+
 /// How often the healer looks at the rings when the node names nothing.
 pub const DEFAULT_HEAL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How many members of a ring it counts as away: down past the grace, or not
+/// yet back past the hold.
+pub const RING_MEMBERS_AWAY_METRIC: &str = "aegis_edge_ring_members_away";
+
+fn report_members_away(ring: &HubRing, health: &[MemberHealth]) {
+    let away = health.iter().filter(|h| !h.settled).count();
+    metrics::gauge!(
+        RING_MEMBERS_AWAY_METRIC,
+        "tenant" => ring.tenant_id.as_str().to_string(),
+        "ring" => ring.name.clone()
+    )
+    .set(away as f64);
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum RingError {
@@ -218,6 +236,7 @@ impl ManageRingsService {
         for mut state in self.rings.list_all().await? {
             let before = state.health.clone();
             let moves = heal_step(&state.ring, &mut state.health, &live, now);
+            report_members_away(&state.ring, &state.health);
             if state.health == before {
                 continue;
             }

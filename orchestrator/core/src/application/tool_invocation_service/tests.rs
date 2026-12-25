@@ -6663,6 +6663,254 @@ async fn aegis_workflow_signal_answers_only_the_runs_starter_or_an_operator() {
     }
 }
 
+/// The one execution a call is made in, or a store that does not answer.
+struct CallingExecution {
+    held: Option<Execution>,
+}
+
+#[async_trait]
+impl ExecutionService for CallingExecution {
+    async fn start_execution(
+        &self,
+        _: AgentId,
+        _: ExecutionInput,
+        _: String,
+        _: Option<&crate::domain::iam::UserIdentity>,
+    ) -> Result<ExecutionId> {
+        anyhow::bail!("not exercised")
+    }
+    async fn start_execution_with_id(
+        &self,
+        _: ExecutionId,
+        _: AgentId,
+        _: ExecutionInput,
+        _: String,
+        _: Option<&crate::domain::iam::UserIdentity>,
+    ) -> Result<ExecutionId> {
+        anyhow::bail!("not exercised")
+    }
+    async fn start_child_execution(
+        &self,
+        _: AgentId,
+        _: ExecutionInput,
+        _: ExecutionId,
+    ) -> Result<ExecutionId> {
+        anyhow::bail!("not exercised")
+    }
+    async fn get_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<Execution> {
+        anyhow::bail!("not exercised")
+    }
+    async fn get_execution_unscoped(&self, id: ExecutionId) -> Result<Execution> {
+        match &self.held {
+            Some(execution) if execution.id == id => Ok(execution.clone()),
+            Some(_) => anyhow::bail!("Execution not found"),
+            None => Err(crate::domain::repository::RepositoryError::Database(
+                "the store does not answer".to_string(),
+            )
+            .into()),
+        }
+    }
+    async fn get_iterations_for_tenant(
+        &self,
+        _: &TenantId,
+        _: ExecutionId,
+    ) -> Result<Vec<Iteration>> {
+        anyhow::bail!("not exercised")
+    }
+    async fn cancel_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
+        anyhow::bail!("not exercised")
+    }
+    async fn stream_execution(
+        &self,
+        _: ExecutionId,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ExecutionEvent>> + Send>>> {
+        anyhow::bail!("not exercised")
+    }
+    async fn stream_agent_events(
+        &self,
+        _: AgentId,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<DomainEvent>> + Send>>> {
+        anyhow::bail!("not exercised")
+    }
+    async fn list_executions_for_tenant(
+        &self,
+        _: &TenantId,
+        _: Option<AgentId>,
+        _: Option<crate::domain::workflow::WorkflowId>,
+        _: usize,
+        _: usize,
+    ) -> Result<Vec<Execution>> {
+        anyhow::bail!("not exercised")
+    }
+    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
+        anyhow::bail!("not exercised")
+    }
+    async fn record_llm_interaction(
+        &self,
+        _: ExecutionId,
+        _: u8,
+        _: crate::domain::execution::LlmInteraction,
+    ) -> Result<()> {
+        anyhow::bail!("not exercised")
+    }
+    async fn store_iteration_trajectory(
+        &self,
+        _: ExecutionId,
+        _: u8,
+        _: Vec<crate::domain::execution::TrajectoryStep>,
+    ) -> Result<()> {
+        anyhow::bail!("not exercised")
+    }
+}
+
+/// What `aegis.workflow.signal` answers the starter of a waiting run in a
+/// call made in `calling`, and how many signals reached that run.
+/// `calling_run`: the node also holds `calling` as a workflow run.
+async fn gate_answered_in(
+    calling: ExecutionId,
+    executions: Option<CallingExecution>,
+    calling_run: bool,
+) -> (Value, usize) {
+    const STARTER: &str = "user-a-sub";
+    let tenant = TenantId::for_consumer_user(STARTER).unwrap();
+    let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+    let workflow = build_test_workflow("gated");
+    let waiting = ExecutionId::new();
+    let mut held = vec![waiting];
+    if calling_run {
+        held.push(calling);
+    }
+    for id in held {
+        let mut run = crate::domain::workflow::WorkflowExecution::new(
+            &workflow,
+            id,
+            serde_json::json!({}),
+            STARTER.to_string(),
+        );
+        run.initiating_user_sub = Some(STARTER.to_string());
+        runs.save_for_tenant(&tenant, &run)
+            .await
+            .expect("the run should save");
+    }
+    let signals = Arc::new(RecordedSignals::default());
+    let mut service = build_minimal_tool_invocation_service()
+        .with_workflow_execution_repo(runs)
+        .with_workflow_execution_control(signals.clone());
+    if let Some(executions) = executions {
+        service.execution_service = Arc::new(executions);
+    }
+    let starter = crate::domain::iam::UserIdentity {
+        sub: STARTER.to_string(),
+        realm_slug: "zaru-consumer".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+            zaru_tier: crate::domain::iam::ZaruTier::Free,
+            tenant_id: tenant.clone(),
+        },
+    };
+    let mut args = serde_json::json!({
+        "execution_id": waiting.to_string(),
+        "response": "approved",
+    });
+    let answer = service
+        .try_dispatch_aegis_tool(
+            "aegis.workflow.signal",
+            &mut args,
+            calling,
+            AgentId::new(),
+            0,
+            &[],
+            &make_security_context("zaru-free"),
+            Some(&starter),
+            &consumer_tenant_scope(tenant),
+            None,
+            None,
+            &crate::domain::execution::ProfileChain::default(),
+            None,
+        )
+        .await
+        .expect("the tool is dispatched")
+        .expect("the tool answers");
+    let ToolInvocationResult::Direct(value) = &answer else {
+        panic!("the answer is not direct: {answer:?}");
+    };
+    let sent = signals.0.lock().unwrap().len();
+    (value.clone(), sent)
+}
+
+/// An execution of the waiting run's starter: a child of `parent`, if any.
+fn starters_execution(parent: Option<&Execution>) -> Execution {
+    let input = ExecutionInput {
+        intent: None,
+        input: serde_json::json!({}),
+        workspace_volume_id: None,
+        workspace_volume_mount_path: None,
+        workspace_remote_path: None,
+        workflow_execution_id: None,
+        attachments: Vec::new(),
+    };
+    let mut execution = match parent {
+        Some(parent) => {
+            Execution::new_child(AgentId::new(), input, 1, parent).expect("within the depth limit")
+        }
+        None => Execution::new(AgentId::new(), input, 1, "zaru-free".to_string()),
+    };
+    execution.initiating_user_sub = Some("user-a-sub".to_string());
+    execution
+}
+
+/// A Human gate is answered by its person (AEGIS ADR-141 CLAUSE-1158): a call
+/// made in an execution or a run is told so, though it acts for the person
+/// who started the waiting run, and the gate stays open.
+#[tokio::test]
+async fn aegis_workflow_signal_made_in_a_run_leaves_the_gate_to_its_person() {
+    let agent = starters_execution(None);
+    let child = starters_execution(Some(&agent));
+    for (who, calling, held) in [
+        ("an agent", agent.id, Some(agent.clone())),
+        ("a child of an agent", child.id, Some(child.clone())),
+        ("a workflow run", ExecutionId::new(), None),
+    ] {
+        let calling_run = held.is_none();
+        let executions = held.map(|execution| CallingExecution {
+            held: Some(execution),
+        });
+        let (answer, sent) = gate_answered_in(calling, executions, calling_run).await;
+        assert_eq!(sent, 0, "{who}: a signal reached the run: {answer}");
+        assert_eq!(answer["signalled"], serde_json::json!(false), "{who}");
+        let error = answer["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("a person must answer"),
+            "{who}: the answer does not say who answers the step: {answer}"
+        );
+    }
+}
+
+/// Where the call was made has to be known: a store that does not answer
+/// leaves the gate open.
+#[tokio::test]
+async fn aegis_workflow_signal_leaves_the_gate_open_when_the_caller_cannot_be_read() {
+    let unreadable = CallingExecution { held: None };
+    let (answer, sent) = gate_answered_in(ExecutionId::new(), Some(unreadable), false).await;
+    assert_eq!(sent, 0, "a signal reached the run: {answer}");
+    assert_eq!(answer["signalled"], serde_json::json!(false));
+    let error = answer["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("could not be read"),
+        "the answer does not say why: {answer}"
+    );
+}
+
+/// A person's own session has no execution record, and answers.
+#[tokio::test]
+async fn aegis_workflow_signal_made_in_a_persons_session_answers_the_gate() {
+    let (answer, sent) = gate_answered_in(ExecutionId::new(), None, false).await;
+    assert_eq!(answer["signalled"], serde_json::json!(true), "{answer}");
+    assert_eq!(sent, 1);
+}
+
 #[tokio::test]
 async fn aegis_workflow_remove_rejects_cross_tenant_args() {
     let service = build_minimal_tool_invocation_service();

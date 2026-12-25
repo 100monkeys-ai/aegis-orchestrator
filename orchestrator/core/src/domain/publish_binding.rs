@@ -26,9 +26,10 @@
 //! workload run whose attested `sub` names the tree, never a proposed run,
 //! never a run on a lane, and only for a destination under its prefix.
 //!
-//! A run that rendered its cut into the tree's git archive has the
-//! archive's commit recorded ([`RunArchiveRenders`]); the push of its images
-//! also carries that commit as a tag ([`source_tag`]).
+//! The push of a run's images also carries its cut's archive commit as a
+//! tag ([`source_tag`]): the one Carbon Forge signed into the run's token,
+//! or, for a run that rendered its cut itself, the one that render recorded
+//! ([`RunArchiveRenders`]).
 
 use std::collections::BTreeSet;
 

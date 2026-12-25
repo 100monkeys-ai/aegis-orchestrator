@@ -51,6 +51,8 @@ pub mod docker;
 pub mod edge;
 pub mod event_bus;
 pub mod fuse;
+#[cfg(target_os = "linux")]
+pub(crate) mod host_metrics;
 pub mod iam;
 pub mod image_build;
 pub mod image_manager;
@@ -66,6 +68,7 @@ pub mod repositories;
 pub mod runtime;
 pub mod seal;
 pub mod seal_gateway_proto;
+pub mod secret_submission;
 pub mod secrets_manager;
 pub mod security_context;
 pub mod sensor;

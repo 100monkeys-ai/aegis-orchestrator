@@ -6,8 +6,8 @@
 //! `aegis.workflow.signal`, `yes` or `no`, with feedback. The signal is
 //! three positional `json/plain` payloads, `[response, feedback or null,
 //! answered_by or null]`: the feedback goes second, `null` when there is
-//! none, and who answered third (`null` here: the run acts for nobody). The
-//! call runs through the tool service
+//! none, and who answered third. The person calls from their own session,
+//! which has no execution record. The call runs through the tool service
 //! and a port wrapping the real `TemporalClient`, against a loopback
 //! stand-in for Temporal's `SignalWorkflowExecution` that keeps every
 //! request it was sent. The HTTP route sends through the same
@@ -17,6 +17,7 @@
 //! |---|---|
 //! | With feedback, the feedback second | `a_signal_with_feedback_sends_the_feedback_as_a_second_payload` |
 //! | Without feedback, `null` second | `a_signal_without_feedback_sends_the_response_alone` |
+//! | From an agent, with or without a record | `an_agents_signal_leaves_the_gate_to_its_person` |
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -42,6 +43,11 @@ use aegis_orchestrator_core::domain::execution::{
 };
 use aegis_orchestrator_core::domain::fsal::AegisFSAL;
 use aegis_orchestrator_core::domain::repository::AgentVersion;
+use aegis_orchestrator_core::domain::seal_session::{
+    EnvelopeVerifier, SealSession, SealSessionError,
+};
+use aegis_orchestrator_core::domain::seal_session_repository::SealSessionRepository;
+use aegis_orchestrator_core::domain::secrets::SensitiveString;
 use aegis_orchestrator_core::domain::security_context::{
     Capability, SecurityContext, SecurityContextMetadata, SecurityContextRepository,
 };
@@ -59,6 +65,7 @@ use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::work
 use aegis_orchestrator_core::infrastructure::tool_router::ToolRouter;
 
 const CONTEXT: &str = "signal-feedback-test";
+const PERSON: &str = "signal-feedback-person";
 
 // ===========================================================================
 // A stand-in for Temporal's SignalWorkflowExecution
@@ -170,11 +177,38 @@ impl WorkflowExecutionControlPort for ClientPort {
 }
 
 // ===========================================================================
-// The tool service, with one agent execution allowed `aegis.workflow.*`
+// The tool service, with a person's session and one agent execution, both
+// allowed `aegis.workflow.*`
 // ===========================================================================
+
+/// `aegis.workflow.signal` as `POST /v1/seal/invoke` receives it.
+struct SignalEnvelope {
+    token: SensitiveString,
+    arguments: Value,
+}
+
+impl EnvelopeVerifier for SignalEnvelope {
+    fn security_token(&self) -> &SensitiveString {
+        &self.token
+    }
+    fn verify_signature(&self, _: &[u8]) -> Result<(), SealSessionError> {
+        Ok(())
+    }
+    fn extract_tool_name(&self) -> Option<String> {
+        Some("aegis.workflow.signal".to_string())
+    }
+    fn extract_arguments(&self) -> Option<Value> {
+        Some(self.arguments.clone())
+    }
+    fn replay_nonce(&self) -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+}
 
 struct Harness {
     service: ToolInvocationService,
+    /// The token of the person's session.
+    token: String,
     agent_id: AgentId,
     run: ExecutionId,
     temporal: Temporal,
@@ -212,6 +246,27 @@ async fn harness() -> Harness {
         .save(security_context())
         .await
         .unwrap();
+    let token = format!("token-{}", uuid::Uuid::new_v4());
+    let sessions = Arc::new(InMemorySealSessionRepository::new());
+    sessions
+        .save(
+            SealSession::new(
+                AgentId::new(),
+                ExecutionId::new(),
+                vec![],
+                token.clone(),
+                security_context(),
+                TenantId::for_consumer_user(PERSON).unwrap(),
+            )
+            .with_principal_metadata(
+                Some(PERSON.to_string()),
+                Some(PERSON.to_string()),
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
     let storage_root =
         std::env::temp_dir().join(format!("aegis-signal-feedback-{}", uuid::Uuid::new_v4()));
     let fsal = Arc::new(AegisFSAL::new(
@@ -221,7 +276,7 @@ async fn harness() -> Harness {
         Arc::new(NoOpPublisher),
     ));
     let service = ToolInvocationService::new(
-        Arc::new(InMemorySealSessionRepository::new()),
+        sessions,
         security_context_repo,
         Arc::new(SealMiddleware::new()),
         Arc::new(ToolRouter::new(ToolRouter::builtin_dispatchers())),
@@ -239,6 +294,7 @@ async fn harness() -> Harness {
     .with_workflow_execution_control(Arc::new(ClientPort(client)));
     Harness {
         service,
+        token,
         agent_id,
         run,
         temporal,
@@ -246,12 +302,24 @@ async fn harness() -> Harness {
 }
 
 impl Harness {
+    /// The signal called from the person's own session.
     async fn signal(&self, args: Value) -> Value {
+        self.service
+            .invoke_tool(&SignalEnvelope {
+                token: self.token.clone().into(),
+                arguments: args,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("aegis.workflow.signal did not answer: {e:?}"))
+    }
+
+    /// The signal called by an agent working in `execution`.
+    async fn signal_by_an_agent(&self, execution: ExecutionId, args: Value) -> Value {
         match self
             .service
             .invoke_tool_internal(
                 &self.agent_id,
-                self.run,
+                execution,
                 TenantId::default(),
                 0,
                 Vec::new(),
@@ -300,8 +368,8 @@ impl Harness {
 }
 
 /// F4 and F11: "no, with feedback" sends the response, then the feedback,
-/// then who answered (`null`: the run acts for nobody), each JSON-encoded as
-/// `json/plain`, as the worker's `humanInput` signal reads them.
+/// then who answered, each JSON-encoded as `json/plain`, as the worker's
+/// `humanInput` signal reads them.
 #[tokio::test]
 async fn a_signal_with_feedback_sends_the_feedback_as_a_second_payload() {
     let h = harness().await;
@@ -324,13 +392,16 @@ async fn a_signal_with_feedback_sends_the_feedback_as_a_second_payload() {
                 "json/plain".to_string(),
                 serde_json::to_vec("their words").unwrap()
             ),
-            ("json/plain".to_string(), b"null".to_vec()),
+            (
+                "json/plain".to_string(),
+                serde_json::to_vec(PERSON).unwrap()
+            ),
         ]],
     );
 }
 
-/// A signal with no feedback carries `null` in the feedback's place, and
-/// `null` for who answered.
+/// A signal with no feedback carries `null` in the feedback's place, before
+/// who answered.
 #[tokio::test]
 async fn a_signal_without_feedback_sends_the_response_alone() {
     let h = harness().await;
@@ -346,9 +417,39 @@ async fn a_signal_without_feedback_sends_the_response_alone() {
         vec![vec![
             ("json/plain".to_string(), serde_json::to_vec("yes").unwrap()),
             ("json/plain".to_string(), b"null".to_vec()),
-            ("json/plain".to_string(), b"null".to_vec()),
+            (
+                "json/plain".to_string(),
+                serde_json::to_vec(PERSON).unwrap()
+            ),
         ]],
     );
+}
+
+/// An agent's call answers no gate (ADR-141 CLAUSE-1158), whether or not the
+/// store holds a record of the execution it works in.
+#[tokio::test]
+async fn an_agents_signal_leaves_the_gate_to_its_person() {
+    let h = harness().await;
+    for (case, execution) in [
+        ("a stored execution", h.run),
+        ("an execution with no record", ExecutionId::new()),
+    ] {
+        let workflow_run = uuid::Uuid::new_v4().to_string();
+        let answer = h
+            .signal_by_an_agent(
+                execution,
+                json!({"execution_id": workflow_run, "response": "yes"}),
+            )
+            .await;
+
+        assert_eq!(answer["signalled"], json!(false), "{case}: {answer}");
+        let error = answer["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("a person must answer"),
+            "{case}: the answer does not say who answers the step: {answer}"
+        );
+    }
+    assert!(h.payloads().is_empty(), "a signal reached the run");
 }
 
 // ===========================================================================

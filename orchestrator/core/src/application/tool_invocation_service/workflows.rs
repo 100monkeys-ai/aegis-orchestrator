@@ -1273,6 +1273,64 @@ impl ToolInvocationService {
         }
     }
 
+    /// `aegis.workflow.signal` called in `execution_id`. A Human gate is
+    /// answered by its person, on their own control or over MCP (AEGIS ADR-141
+    /// CLAUSE-1158), so a call made in an execution or a workflow run is
+    /// refused, whomever it acts for, and the gate stays open.
+    pub(super) async fn answer_gate_from(
+        &self,
+        execution_id: crate::domain::execution::ExecutionId,
+        args: &mut Value,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let sentence = match self
+            .made_in_a_run(&scope.authenticated_tenant, execution_id)
+            .await
+        {
+            Ok(false) => {
+                return self
+                    .invoke_aegis_workflow_signal_tool(args, caller_identity, scope)
+                    .await;
+            }
+            Ok(true) => A_PERSON_ANSWERS,
+            Err(error) => {
+                tracing::warn!(%execution_id, %error, "the caller of a gate's answer is unread");
+                "This step waits for a person, and the place this call was made in could not be \
+                 read. The step stays open; try again."
+            }
+        };
+        Ok(gate_left_open(sentence))
+    }
+
+    /// Whether `execution_id`, the id a call is made in, is an execution's or
+    /// a workflow run's. A person's own session has a record of neither. The
+    /// error is a store that does not answer.
+    async fn made_in_a_run(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        execution_id: crate::domain::execution::ExecutionId,
+    ) -> anyhow::Result<bool> {
+        use crate::domain::repository::RepositoryError;
+        match self
+            .execution_service
+            .get_execution_unscoped(execution_id)
+            .await
+        {
+            Ok(_) => return Ok(true),
+            // An execution with no record is an error of no repository.
+            Err(e) if e.chain().any(|cause| cause.is::<RepositoryError>()) => return Err(e),
+            Err(_) => {}
+        }
+        match &self.workflow_execution_repo {
+            Some(runs) => Ok(runs
+                .find_by_id_for_tenant(tenant_id, execution_id)
+                .await?
+                .is_some()),
+            None => Ok(false),
+        }
+    }
+
     /// Handler for `aegis.workflow.signal` — sends human input to a paused workflow.
     ///
     /// The signal names who answered as `answered_by`: the person's sub, or a
@@ -2944,6 +3002,21 @@ mod workflow_log_page_tests {
         assert_eq!(page.events.len(), 200);
         assert!(page.has_more);
     }
+}
+
+/// What a call of `aegis.workflow.signal` made by an agent or a run is told
+/// (AEGIS ADR-141 CLAUSE-1158).
+pub(super) const A_PERSON_ANSWERS: &str =
+    "This step waits for a person, and a person must answer it: in Zaru, in the CLI or from \
+     their own MCP client. An agent or a workflow run cannot answer it. The step stays open.";
+
+/// The answer of an `aegis.workflow.signal` that sent nothing, and why.
+pub(super) fn gate_left_open(sentence: &str) -> ToolInvocationResult {
+    ToolInvocationResult::Direct(serde_json::json!({
+        "tool": "aegis.workflow.signal",
+        "signalled": false,
+        "error": sentence
+    }))
 }
 
 /// Who answers a gate through `aegis.workflow.signal`: a person's sub, or a

@@ -26,6 +26,10 @@
 
 use crate::domain::node_config::SealConfig;
 use crate::infrastructure::seal::envelope::{AudienceClaim, ContextClaims};
+use crate::infrastructure::seal::key_statement::{
+    KeyStatementClaims, KEY_STATEMENT_LIFETIME_SECONDS, KEY_STATEMENT_MEMBER,
+    KEY_STATEMENT_RENEWAL_SECONDS, KEY_STATEMENT_TYP,
+};
 use anyhow::Result;
 use jsonwebtoken::{
     decode, encode, Algorithm, DecodingKey, EncodingKey, Header, TokenData, Validation,
@@ -82,18 +86,71 @@ impl SecurityTokenVerifier {
     }
 }
 
+/// An RSA signing key and how it is published.
+struct SealKey {
+    encoding_key: EncodingKey,
+    /// The RFC 7638 thumbprint of the public key, the same on every node
+    /// holding the key.
+    kid: String,
+    /// The public key as a JWK, published under [`Self::kid`].
+    jwk: serde_json::Value,
+}
+
+impl SealKey {
+    fn from_pem(pem: &str) -> Result<Self> {
+        let encoding_key = EncodingKey::from_rsa_pem(pem.as_bytes())?;
+        let mut jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&encoding_key, Algorithm::RS256)?;
+        let kid = jwk.thumbprint(jsonwebtoken::jwk::ThumbprintHash::SHA256);
+        jwk.common.key_id = Some(kid.clone());
+        jwk.common.public_key_use = Some(jsonwebtoken::jwk::PublicKeyUse::Signature);
+        Ok(Self {
+            encoding_key,
+            kid,
+            jwk: serde_json::to_value(&jwk)?,
+        })
+    }
+
+    /// `claims` as an RS256 JWS naming this key, of header `typ` `typ`, or
+    /// `JWT` when it is `None`.
+    fn sign<T: serde::Serialize>(&self, typ: Option<&str>, claims: &T) -> Result<String> {
+        let mut header = Header::new(Algorithm::RS256);
+        if let Some(typ) = typ {
+            header.typ = Some(typ.to_string());
+        }
+        header.kid = Some(self.kid.clone());
+        Ok(encode(&header, claims, &self.encoding_key)?)
+    }
+}
+
+/// The second key of an issuer whose key is being changed (zaru ITEM-2138).
+enum KeyBeside {
+    /// The key this issuer signs with next.
+    Next(SealKey),
+    /// The key this issuer signed with before. It still signs the key
+    /// statement, for an edge that holds no other.
+    Previous(SealKey),
+}
+
+impl KeyBeside {
+    fn key(&self) -> &SealKey {
+        match self {
+            Self::Next(key) | Self::Previous(key) => key,
+        }
+    }
+}
+
 /// Issues RSA-256 signed SEAL SecurityTokens (JWTs).
 ///
 /// ⚠️ Phase 1 — Uses a static RSA private key loaded from PEM. Phase 3 will
 /// use OpenBao's Transit Engine so the private key is never held in process memory.
 pub struct SecurityTokenIssuer {
-    encoding_key: EncodingKey,
+    /// The key every token is signed with and names by its `kid`.
+    key: SealKey,
+    /// A second key, while the key is being changed.
+    beside: Option<KeyBeside>,
+    /// The key statement last signed, and when.
+    statement: std::sync::Mutex<Option<(i64, String)>>,
     issuer: String,
-    /// The `kid` every token names: the RFC 7638 thumbprint of the public
-    /// key, the same on every node holding the key.
-    kid: String,
-    /// The public key as a JWK, published under [`Self::kid`].
-    jwk: serde_json::Value,
     /// The `aud` every token names: `spec.seal.audiences`.
     audiences: Vec<String>,
     /// How long a token lives: `spec.seal.token_ttl_seconds`.
@@ -105,30 +162,94 @@ impl SecurityTokenIssuer {
         if issuer.is_empty() {
             return Err(anyhow::anyhow!("issuer must not be empty"));
         }
-        let encoding_key = EncodingKey::from_rsa_pem(pem.as_bytes())?;
-        let mut jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&encoding_key, Algorithm::RS256)?;
-        let kid = jwk.thumbprint(jsonwebtoken::jwk::ThumbprintHash::SHA256);
-        jwk.common.key_id = Some(kid.clone());
-        jwk.common.public_key_use = Some(jsonwebtoken::jwk::PublicKeyUse::Signature);
         Ok(Self {
-            encoding_key,
+            key: SealKey::from_pem(pem)?,
+            beside: None,
+            statement: std::sync::Mutex::new(None),
             issuer: issuer.to_string(),
-            kid,
-            jwk: serde_json::to_value(&jwk)?,
             audiences: seal.audiences.clone(),
             token_ttl_seconds: i64::try_from(seal.token_ttl_seconds)?,
         })
     }
 
-    /// The `kid` every token this issuer signs names.
-    pub fn kid(&self) -> &str {
-        &self.kid
+    /// This issuer while its key is being changed (zaru ITEM-2138; the steps
+    /// are in [`super::key_statement`]): `next` is the key it signs with
+    /// after the switch, `previous` the one it signed with before. With
+    /// neither it stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when both are given, when one is no RSA private key,
+    /// or when it is the key this issuer signs with already.
+    pub fn with_key_beside(mut self, next: Option<&str>, previous: Option<&str>) -> Result<Self> {
+        let beside = match (next, previous) {
+            (None, None) => return Ok(self),
+            (Some(_), Some(_)) => {
+                anyhow::bail!("a next and a previous SEAL key are set; a change has one of them")
+            }
+            (Some(pem), None) => KeyBeside::Next(SealKey::from_pem(pem)?),
+            (None, Some(pem)) => KeyBeside::Previous(SealKey::from_pem(pem)?),
+        };
+        if beside.key().kid == self.key.kid {
+            anyhow::bail!("the next or previous SEAL key is the current one");
+        }
+        self.beside = Some(beside);
+        Ok(self)
     }
 
-    /// The JWKS publishing this issuer's public key, as `GET /v1/seal/jwks`
-    /// answers it.
+    /// The `kid` every token this issuer signs names.
+    pub fn kid(&self) -> &str {
+        &self.key.kid
+    }
+
+    /// The JWKS publishing this issuer's public key, and the one beside it
+    /// while the key is being changed.
     pub fn jwks(&self) -> serde_json::Value {
-        serde_json::json!({ "keys": [self.jwk] })
+        let keys: Vec<_> = std::iter::once(&self.key)
+            .chain(self.beside.as_ref().map(KeyBeside::key))
+            .map(|key| &key.jwk)
+            .collect();
+        serde_json::json!({ "keys": keys })
+    }
+
+    /// [`Self::jwks`] with the key statement an edge reads, as
+    /// `GET /v1/seal/jwks` answers it at `now` (seconds since the Unix epoch).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the statement cannot be signed.
+    pub fn published_jwks(&self, now: i64) -> Result<serde_json::Value> {
+        let mut document = self.jwks();
+        document[KEY_STATEMENT_MEMBER] = self.key_statement(now)?.into();
+        Ok(document)
+    }
+
+    /// The statement naming every key of [`Self::jwks`], signed by the key an
+    /// edge already holds: the previous one while there is one. It is signed
+    /// again once it is [`KEY_STATEMENT_RENEWAL_SECONDS`] old.
+    fn key_statement(&self, now: i64) -> Result<String> {
+        let mut last = self.statement.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((signed_at, statement)) = last.as_ref() {
+            if (*signed_at..signed_at + KEY_STATEMENT_RENEWAL_SECONDS).contains(&now) {
+                return Ok(statement.clone());
+            }
+        }
+        let signer = match &self.beside {
+            Some(KeyBeside::Previous(key)) => key,
+            Some(KeyBeside::Next(_)) | None => &self.key,
+        };
+        let claims = KeyStatementClaims {
+            iss: self.issuer.clone(),
+            keys: std::iter::once(&self.key)
+                .chain(self.beside.as_ref().map(KeyBeside::key))
+                .map(|key| key.jwk.clone())
+                .collect(),
+            iat: now,
+            exp: now + KEY_STATEMENT_LIFETIME_SECONDS,
+        };
+        let statement = signer.sign(Some(KEY_STATEMENT_TYP), &claims)?;
+        *last = Some((now, statement.clone()));
+        Ok(statement)
     }
 
     /// Sign and encode `claims` as an RS256 JWT string.
@@ -157,10 +278,7 @@ impl SecurityTokenIssuer {
             Some(earlier) if earlier < lifetime => earlier,
             _ => lifetime,
         });
-        let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some(self.kid.clone());
-        let token_str = encode(&header, claims, &self.encoding_key)?;
-        Ok(token_str)
+        self.key.sign(None, claims)
     }
 
     /// The issuer every token this key signs names: the deployment's origin.
@@ -176,10 +294,7 @@ impl SecurityTokenIssuer {
     ///
     /// Returns an error if serialization or signing fails.
     pub fn sign_typed<T: serde::Serialize>(&self, typ: &str, claims: &T) -> Result<String> {
-        let mut header = Header::new(Algorithm::RS256);
-        header.typ = Some(typ.to_string());
-        header.kid = Some(self.kid.clone());
-        Ok(encode(&header, claims, &self.encoding_key)?)
+        self.key.sign(Some(typ), claims)
     }
 }
 

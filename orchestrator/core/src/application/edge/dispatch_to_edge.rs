@@ -13,7 +13,7 @@ use crate::infrastructure::aegis_cluster_proto::{
     edge_command::Command as OutCmd, CancelCommand, EdgeCommand, EdgeResult, InvokeToolCommand,
     SealEnvelope,
 };
-use crate::infrastructure::edge::command_seal::EdgeCommandSigner;
+use crate::infrastructure::edge::command_seal::{sealed_command_id, EdgeCommandSigner};
 use crate::infrastructure::edge::EdgeConnectionRegistry;
 
 /// Runs a dispatch on a stream another process holds (ADR-152 D8): the
@@ -34,7 +34,7 @@ pub struct DispatchToEdgeService {
     edge_repo: Arc<dyn EdgeDaemonRepository>,
     registry: EdgeConnectionRegistry,
     remote: std::sync::OnceLock<Arc<dyn RemoteEdgeInvoker>>,
-    /// zaru ITEM-1480: seals every command this process sends an edge.
+    /// zaru ITEM-1480: seals every command that starts in this process.
     signer: std::sync::OnceLock<Arc<EdgeCommandSigner>>,
 }
 
@@ -111,16 +111,15 @@ impl DispatchToEdgeService {
             });
         }
 
-        let Some(sender) = self.registry.get(&req.node_id) else {
-            return match self.remote.get() {
-                Some(remote) => remote.invoke(&req, from_peer).await,
-                None => Err(EdgeRouterError::EdgeUnavailable {
-                    node_id: req.node_id,
-                }),
-            };
-        };
-
-        let command_id = Uuid::new_v4();
+        // zaru ITEM-1480, ITEM-1864 (Q-79): the core a call starts in seals the
+        // command, and nothing that forwards it does. A forwarded command
+        // keeps the id and the seal it came with, so a relay needs no key,
+        // and one that came without a seal is refused by the edge.
+        let mut req = req;
+        let command_id = from_peer
+            .then(|| sealed_command_id(&req.user_seal_envelope))
+            .flatten()
+            .unwrap_or_else(Uuid::new_v4);
         let mut invoke = InvokeToolCommand {
             command_id: command_id.to_string(),
             security_context_name: req.security_context_name.clone(),
@@ -132,9 +131,8 @@ impl DispatchToEdgeService {
                 nanos: 0,
             }),
         };
-        // zaru ITEM-1480: the process holding the stream seals the command
-        // for this edge; the edge admits nothing it cannot verify.
         match self.signer.get() {
+            _ if from_peer => {}
             Some(signer) => {
                 if let Err(e) = signer.seal(&mut invoke, &req.node_id.to_string()) {
                     tracing::error!(
@@ -152,6 +150,17 @@ impl DispatchToEdgeService {
                 "no edge command signer is configured; the edge refuses this unsealed command"
             ),
         }
+
+        let Some(sender) = self.registry.get(&req.node_id) else {
+            req.user_seal_envelope = invoke.seal_envelope.unwrap_or_default();
+            return match self.remote.get() {
+                Some(remote) => remote.invoke(&req, from_peer).await,
+                None => Err(EdgeRouterError::EdgeUnavailable {
+                    node_id: req.node_id,
+                }),
+            };
+        };
+
         let pending = self.registry.pending().clone();
         let rx = pending.register(command_id, req.node_id);
 
@@ -181,3 +190,7 @@ impl DispatchToEdgeService {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dispatch_seal_tests.rs"]
+mod seal_tests;

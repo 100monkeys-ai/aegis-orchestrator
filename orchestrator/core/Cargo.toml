@@ -132,7 +132,9 @@ scopeguard = "1.2"
 # Mailbox session checks (AEGIS ADR-125 D1): the IMAP and SMTP sessions are
 # written in infrastructure/mail/; these two give them TLS. rustls with the
 # ring provider and the Mozilla roots keeps the rustls-only posture above.
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# aws_lc_rs carries rustls's HPKE, which opens a secret's value encrypted in
+# a browser (infrastructure/secret_submission.rs).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "aws_lc_rs", "tls12", "logging"] }
 # The platform CA (AEGIS ADR-171): builds and signs certificates, reads CSRs
 # (x509-parser), and reads a certificate's SAN; also the throwaway
 # certificate the loopback SEAL gateway serves in the TLS tests.

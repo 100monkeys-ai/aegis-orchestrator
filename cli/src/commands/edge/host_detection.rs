@@ -97,7 +97,9 @@ impl HostDetection {
 /// Sensible per-OS mount-point defaults.
 ///
 /// The detection runs once at bootstrap time; operators are expected to edit
-/// the generated YAML when they want to expose additional paths.
+/// the generated YAML when the host has others. The list is reported to the
+/// controller and limits nothing; `path_allowlist` in a security context
+/// limits `fs.*` tools.
 pub fn default_mount_points_for(os: &str) -> Vec<String> {
     match os {
         "linux" => vec![

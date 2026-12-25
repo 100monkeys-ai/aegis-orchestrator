@@ -154,12 +154,17 @@ impl EdgeFleetResolver {
                     Err(EdgeRouterError::EdgeUnavailable { node_id: *id })
                 };
             }
-            return Ok(self
-                .resolve(tenant, target)
-                .await?
-                .into_iter()
-                .map(ResolvedHost::Daemon)
-                .collect());
+            let own = self.resolve(tenant, target).await;
+            // Its own stream is down: its host is reached as a spoke of the
+            // hub that reaches it now, when one does.
+            if matches!(own, Err(EdgeRouterError::EdgeUnavailable { .. })) {
+                if let Some(route) = self.route_for_daemon(tenant, id).await? {
+                    if hub_ok(&route.hub) {
+                        return Ok(vec![ResolvedHost::Spoke(Box::new(route))]);
+                    }
+                }
+            }
+            return Ok(own?.into_iter().map(ResolvedHost::Daemon).collect());
         }
 
         let daemons = match self.resolve(tenant, target).await {
@@ -214,11 +219,83 @@ impl EdgeFleetResolver {
                 }
             }
         }
+        // A host whose edge the target names and which is away, whatever its
+        // spoke entry is tagged.
+        for d in self.named_edges(tenant, target).await? {
+            if !routed.insert(d) {
+                continue;
+            }
+            if let Some(route) = self.route_for_daemon(tenant, &d).await? {
+                if hub_ok(&route.hub) {
+                    out.push(ResolvedHost::Spoke(Box::new(route)));
+                }
+            }
+        }
         if out.is_empty() {
             Err(EdgeRouterError::NoMatchingEdges)
         } else {
             Ok(out)
         }
+    }
+
+    /// The tenant's edges a selector, a group or "all" names, connected or
+    /// not. A target by id names one host, which resolves or is refused.
+    async fn named_edges(
+        &self,
+        tenant: &TenantId,
+        target: &EdgeTarget,
+    ) -> Result<Vec<NodeId>, EdgeRouterError> {
+        let (selector, pinned) = match target {
+            EdgeTarget::Node(_) => return Ok(Vec::new()),
+            EdgeTarget::All => (None, Vec::new()),
+            EdgeTarget::Selector(sel) => (Some(sel.clone()), Vec::new()),
+            EdgeTarget::Group(group_id) => {
+                let group = self
+                    .group_repo
+                    .get(group_id)
+                    .await
+                    .map_err(|_| EdgeRouterError::GroupNotFound(*group_id))?
+                    .filter(|g| &g.tenant_id == tenant)
+                    .ok_or(EdgeRouterError::GroupNotFound(*group_id))?;
+                (Some(group.selector), group.pinned_members)
+            }
+        };
+        Ok(self
+            .edge_repo
+            .list_by_tenant(tenant)
+            .await
+            .map_err(|_| EdgeRouterError::NoMatchingEdges)?
+            .into_iter()
+            .filter(|e| {
+                pinned.contains(&e.node_id)
+                    || selector
+                        .as_ref()
+                        .is_none_or(|sel| e.capabilities.satisfies(sel))
+            })
+            .map(|e| e.node_id)
+            .collect())
+    }
+
+    /// The edges `target` names whose hosts are not among `hosts`, what it
+    /// resolved to: away, and with no live hub that holds a spoke for them.
+    pub async fn unreached(
+        &self,
+        tenant: &TenantId,
+        target: &EdgeTarget,
+        hosts: &[ResolvedHost],
+    ) -> Result<Vec<NodeId>, EdgeRouterError> {
+        let reached: HashSet<NodeId> = hosts
+            .iter()
+            .filter_map(|h| match h {
+                ResolvedHost::Daemon(id) => Some(*id),
+                ResolvedHost::Spoke(s) => s.daemon,
+            })
+            .collect();
+        let named = self.named_edges(tenant, target).await?;
+        Ok(named
+            .into_iter()
+            .filter(|id| !reached.contains(id))
+            .collect())
     }
 
     pub async fn resolve(

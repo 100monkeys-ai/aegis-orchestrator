@@ -100,6 +100,7 @@ pub async fn run(args: EnrollArgs, output: OutputFormat) -> anyhow::Result<()> {
             "persist handshake outcome (tenant_id, controller_endpoint) to aegis-config.yaml \
              on keep-existing reuse",
         )?;
+        remove_enrollment_token(&resolved_state_dir);
         emit_output(&outcome, &node_token_path, output, /*reused=*/ true)?;
         // Even on the keep-existing short-circuit, the supervisor may not be
         // installed yet (the bug being fixed: prior CLI never installed it).
@@ -132,6 +133,16 @@ pub async fn run(args: EnrollArgs, output: OutputFormat) -> anyhow::Result<()> {
     let outcome =
         run_attest_and_challenge(&claims.cep, &node_id, &signing_key, enrollment_jwt).await?;
 
+    // zaru ITEM-1480, ITEM-1864: the edge has the controller's keys before it
+    // has a token, or it is not enrolled. The daemon runs commands without
+    // checking their seal only on an edge that never had keys, and no edge
+    // enrolled here may become one.
+    let controller_keys = outcome.controller_keys.as_deref().context(
+        "the controller sent no command keys, so this edge could not check who sealed a \
+         command; it is not enrolled. Enrol it again with a new token",
+    )?;
+    super::pinned_keys::pin(&resolved_state_dir, controller_keys)?;
+
     // Persist node.token AFTER the handshake succeeds. Atomic-write +
     // mode-0600 mirrors how `bootstrap.rs` and `keys.rs` treat secrets — a
     // partial write would corrupt the daemon's identity.
@@ -142,20 +153,6 @@ pub async fn run(args: EnrollArgs, output: OutputFormat) -> anyhow::Result<()> {
     )
     .context("persist NodeSecurityToken to node.token")?;
 
-    // zaru ITEM-1480: pin the controller's keys. The daemon admits a command
-    // only under a seal these keys verify, so an edge without them refuses
-    // every command until it is enrolled again.
-    let controller_keys_path = resolved_state_dir
-        .join(aegis_orchestrator_core::infrastructure::edge::command_seal::CONTROLLER_KEYS_FILE);
-    match outcome.controller_keys.as_deref() {
-        Some(doc) => grpc::atomic_write_secret(&controller_keys_path, doc.as_bytes())
-            .context("pin the controller's keys")?,
-        None => eprintln!(
-            "aegis edge: the controller sent no command keys, so this edge will refuse every \
-             command until it is enrolled against a controller that does (zaru ITEM-1480)."
-        ),
-    }
-
     // BUG 1 fix: write the tenant_id and (re-affirm) the controller endpoint
     // into aegis-config.yaml. Without this the daemon starts with
     // `tenant_id: null` and is functionally inert — the bidi opens but every
@@ -164,6 +161,7 @@ pub async fn run(args: EnrollArgs, output: OutputFormat) -> anyhow::Result<()> {
     persist_handshake_outcome_to_config(&resolved_state_dir, &outcome).context(
         "persist handshake outcome (tenant_id, controller_endpoint) to aegis-config.yaml",
     )?;
+    remove_enrollment_token(&resolved_state_dir);
 
     emit_output(&outcome, &node_token_path, output, /*reused=*/ false)?;
 
@@ -180,6 +178,22 @@ pub async fn run(args: EnrollArgs, output: OutputFormat) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Remove `enrollment.jwt` once the edge is enrolled: the daemon presents
+/// `node.token` and reads the controller's endpoint from the config. Called
+/// only after the config holds that endpoint; a failed enrollment keeps the
+/// file for a retry. The edge is enrolled by then, so a file that cannot be
+/// removed is a warning.
+fn remove_enrollment_token(state_dir: &Path) {
+    let path = state_dir.join("enrollment.jwt");
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!(
+            "aegis edge: could not remove {} ({e}). It is no longer needed; delete it.",
+            path.display()
+        ),
+        _ => {}
+    }
 }
 
 /// Detect the platform supervisor and run install through it. Failure is

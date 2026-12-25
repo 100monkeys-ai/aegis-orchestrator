@@ -93,13 +93,14 @@ async fn rotate(keep_old: &str, force: bool) -> Result<()> {
 
     let new_key = grpc::generate_signing_key();
     let req = grpc::build_rotate_request(&old_key, &new_key, &node_id, &token)?;
-    let resp = grpc::call_rotate(&endpoint, req).await?;
+    let (resp, offered) = grpc::call_rotate(&endpoint, req).await?;
 
     let archive_path = swap_keys_on_disk(&state_dir, &old_key, &new_key)?;
     grpc::atomic_write_secret(
         &state_dir.join("node.token"),
         resp.node_security_token.as_bytes(),
     )?;
+    super::pinned_keys::take_at_renewal(&state_dir, offered.as_deref());
 
     schedule_archive_pruning(&state_dir, keep_old_dur)?;
 

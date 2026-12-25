@@ -88,6 +88,9 @@ pub struct EdgeApiState {
     pub teams: Option<Arc<dyn crate::domain::team::TeamRepository>>,
     /// The memberships, for the caller's role in that team.
     pub memberships: Option<Arc<dyn crate::domain::team::MembershipRepository>>,
+    /// The `aegis.secret.*` tools' store, for the key a browser encrypts a
+    /// secret's new value to; `None` where no secret tool runs.
+    pub secret_writes: Option<Arc<crate::application::secret_write_service::SecretWriteService>>,
 }
 
 /// Mount the `/v1/edge` router.
@@ -164,6 +167,7 @@ pub fn router(state: EdgeApiState) -> Router {
         )
         .route("/v1/vault/secrets/list", post(list_vault_secrets))
         .route("/v1/vault/secrets", post(write_vault_secret))
+        .route("/v1/vault/secrets/key", get(vault_secret_key))
         .route("/v1/vault/secrets/delete", post(delete_vault_secret))
         .with_state(state)
 }
@@ -177,6 +181,31 @@ async fn list_vault_secrets(
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     route_action(s.sealed.as_deref(), "aegis.secret.list", &[], &body).await
+}
+
+/// The key of the request's workspace that a browser encrypts a secret's new
+/// value to before it sends the write (AEGIS ADR-166, clause 17). A public
+/// key: it opens nothing.
+async fn vault_secret_key(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+) -> Result<Json<crate::application::secret_write_service::SubmissionKey>, ApiError> {
+    let unavailable = |message: &str| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "vault_unavailable",
+            message,
+        )
+    };
+    let service = s
+        .secret_writes
+        .as_ref()
+        .ok_or_else(|| unavailable("this node keeps no workspace secrets"))?;
+    service
+        .submission_key(&tenant)
+        .await
+        .map(Json)
+        .map_err(|e| unavailable(&e))
 }
 
 /// `aegis.secret.write` over REST: the tool's pipeline holds its card,
@@ -944,6 +973,7 @@ mod tests {
             ),
             teams: None,
             memberships: None,
+            secret_writes: None,
         }
     }
 
@@ -1587,6 +1617,49 @@ mod tests {
                 assert!(pipeline.calls.lock().unwrap().is_empty());
             }
         }
+    }
+
+    /// The key a browser encrypts a secret to is answered for the request's
+    /// own workspace, its public half alone; a node with no vault answers 503.
+    #[tokio::test]
+    async fn a_workspaces_key_for_new_values_is_answered_without_its_private_half() {
+        use crate::application::secret_write_service::SecretWriteService;
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let app = |writes: Option<Arc<SecretWriteService>>| {
+            let mut state = build_state();
+            state.secret_writes = writes;
+            router(state).layer(from_fn(
+                |mut req: axum::extract::Request, next: Next| async move {
+                    req.extensions_mut()
+                        .insert(TenantId::new("t-sealed").unwrap());
+                    next.run(req).await
+                },
+            ))
+        };
+        let request = || {
+            HttpRequest::builder()
+                .uri("/v1/vault/secrets/key")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let service = Arc::new(SecretWriteService::new(Arc::new(
+            SecretsManager::from_store(
+                Arc::new(TestSecretStore::new()),
+                Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+            ),
+        )));
+        let res = app(Some(service)).oneshot(request()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let key: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let mut members: Vec<&String> = key.as_object().unwrap().keys().collect();
+        members.sort();
+        assert_eq!(members, ["key_id", "public_key"]);
+
+        let none = app(None).oneshot(request()).await.unwrap();
+        assert_eq!(none.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// An envelope signed for another resource, or calling another tool,

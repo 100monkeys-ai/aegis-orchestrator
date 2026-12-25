@@ -202,6 +202,15 @@ pub trait HostApplyStore: Send + Sync {
         name: &str,
         version: i32,
     ) -> anyhow::Result<Vec<String>>;
+    /// The hosts an apply of exactly `version` of `name` was opened for since
+    /// each was enrolled: an edge enrolled again may be another machine, and
+    /// what was approved before is not approved for it.
+    async fn approved_as_enrolled(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        version: i32,
+    ) -> anyhow::Result<Vec<String>>;
     /// The version of `name` each host last applied.
     async fn applied_versions(
         &self,
@@ -386,6 +395,21 @@ impl HostApplyStore for InMemoryHostApplyStore {
             .collect();
         v.sort();
         Ok(v)
+    }
+
+    /// This store knows no enrolment, so every row counts.
+    async fn approved_as_enrolled(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        version: i32,
+    ) -> anyhow::Result<Vec<String>> {
+        let s = self.inner.lock();
+        let rows = s.rows.iter().map(|(r, _)| r);
+        Ok(rows
+            .filter(|r| &r.tenant_id == tenant && r.state_name == name && r.version == version)
+            .map(|r| r.host.clone())
+            .collect())
     }
 }
 

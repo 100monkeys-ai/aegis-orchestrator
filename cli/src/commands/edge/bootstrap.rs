@@ -689,6 +689,22 @@ mod default_context_tests {
             .collect()
     }
 
+    /// `mount_points` is what the host reports. The limit on the paths a tool
+    /// may touch is `path_allowlist`, and the template names it.
+    #[test]
+    fn the_template_points_at_path_allowlist_to_limit_paths() {
+        let template = include_str!("../../../templates/edge-config-with-examples.yaml");
+        let (above, _) = template
+            .split_once("mount_points: {{MOUNT_POINTS}}")
+            .unwrap();
+        let (_, comment) = above.split_once("local_tools: {{LOCAL_TOOLS}}").unwrap();
+        assert!(comment.contains("path_allowlist"), "{comment}");
+        assert!(!comment.contains("MUST tighten"), "{comment}");
+        // `Capability::allows` checks the list on `fs.*` calls only.
+        assert!(comment.contains("`fs.*`"), "{comment}");
+        assert!(comment.contains("`cmd.run`"), "{comment}");
+    }
+
     #[test]
     fn every_tier_has_a_context_that_allows_only_host_facts() {
         for (name, template) in [

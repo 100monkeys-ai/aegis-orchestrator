@@ -474,10 +474,16 @@ const CARBON_CONTEXT_CLAIMS: [&str; 2] = ["run_event", "migration_state"];
 /// never migrated. Kept in `src` as the boolean it is.
 pub const DEPLOY_ENVIRONMENT_CLAIM: &str = "deploy_environment";
 
+/// The claim a Carbon Forge pipeline run's token carries when it runs on a
+/// cut whose commit its pipeline names: the commit that cut has in its
+/// tree's git archive, from Carbon Forge's record (zaru ITEM-2025). Signed,
+/// so neither the run's input nor any of its steps can set it.
+pub const COMMIT_CLAIM: &str = "commit_sha";
+
 /// The `src` snapshot of a subject token: its `iss` and `sub`, the claims
 /// the binding matched, for GitHub the run's context, for Carbon Forge the
-/// pipeline run's context, its `deploy_environment` when it carries one,
-/// and the run's URL.
+/// pipeline run's context, its `deploy_environment` and `commit_sha` when
+/// it carries them, and the run's URL.
 pub fn source_snapshot(
     kind: IssuerKind,
     claims: &Map<String, Value>,
@@ -509,6 +515,11 @@ pub fn source_snapshot(
         .and_then(Value::as_bool)
     {
         src.insert(DEPLOY_ENVIRONMENT_CLAIM.to_string(), Value::Bool(flag));
+    }
+    if let (IssuerKind::Generic, Some(commit)) =
+        (kind, claims.get(COMMIT_CLAIM).and_then(Value::as_str))
+    {
+        src.insert(COMMIT_CLAIM.to_string(), Value::String(commit.to_string()));
     }
     if let Some(url) = run_url {
         src.insert("run_url".to_string(), Value::String(url));
@@ -604,6 +615,12 @@ impl WorkloadInitiator {
             .get(DEPLOY_ENVIRONMENT_CLAIM)
             .and_then(Value::as_bool)
             == Some(true)
+    }
+
+    /// The commit the run's cut has in its tree's git archive, as its token
+    /// said ([`COMMIT_CLAIM`]).
+    pub fn commit_sha(&self) -> Option<&str> {
+        self.src.get(COMMIT_CLAIM).and_then(Value::as_str)
     }
 
     /// Whether the workload's run shadows its tree's old CI: its token said
@@ -980,5 +997,43 @@ mod tests {
         let silent = initiator(None);
         assert!(silent.src.get(DEPLOY_ENVIRONMENT_CLAIM).is_none());
         assert!(!silent.deploy_environment());
+    }
+
+    /// zaru ITEM-2025: the commit a Carbon Forge run's cut has in its tree's
+    /// archive is kept in `src` as signed, and no other kind of issuer's is.
+    #[test]
+    fn a_carbon_runs_commit_claim_is_kept_in_its_source() {
+        let commit = "89abcdef0123456789abcdef0123456789abcdef";
+        let sub = "carbon-forge:instance:i:workspace:w:tree:t:pipeline:deploy";
+        let binding: BindingSpec = serde_json::from_value(json!({
+            "name": "pipelines",
+            "claim_matches": { "sub": sub },
+            "profile": Uuid::new_v4(),
+            "security_context": "zaru-pro",
+        }))
+        .unwrap();
+        let commit_of = |kind: IssuerKind, claim: Option<Value>| {
+            let mut claims = Map::new();
+            claims.insert("iss".into(), json!("https://carbonforge.dev"));
+            claims.insert("sub".into(), json!(sub));
+            if let Some(claim) = claim {
+                claims.insert("commit_sha".into(), claim);
+            }
+            WorkloadInitiator {
+                binding: MachineTokenBinding {
+                    id: Uuid::new_v4(),
+                    revision: 1,
+                },
+                issuer: Uuid::new_v4(),
+                src: source_snapshot(kind, &claims, &binding, None),
+            }
+            .commit_sha()
+            .map(str::to_string)
+        };
+        let kept = commit_of(IssuerKind::Generic, Some(json!(commit)));
+        assert_eq!(kept.as_deref(), Some(commit));
+        assert_eq!(commit_of(IssuerKind::Github, Some(json!(commit))), None);
+        assert_eq!(commit_of(IssuerKind::Generic, Some(json!(7))), None);
+        assert_eq!(commit_of(IssuerKind::Generic, None), None);
     }
 }

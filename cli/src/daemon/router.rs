@@ -347,8 +347,13 @@ pub(crate) fn create_router(
             "/v1/volumes/{id}/files/download",
             get(volumes::download_file),
         )
+        .route("/v1/volumes/{id}/files/zip", get(volumes::download_folder))
         .route("/v1/volumes/{id}/files/stat", get(volumes::stat_file))
         .route("/v1/volumes/{id}/files/upload", post(volumes::upload_file))
+        .route(
+            "/v1/volumes/{id}/files/upload/pieces",
+            post(volumes::upload_piece).delete(volumes::abandon_upload),
+        )
         .route("/v1/volumes/{id}/files/mkdir", post(volumes::mkdir))
         .route("/v1/volumes/{id}/files/move", post(volumes::move_path))
         // BC-7 Git Repository Bindings (ADR-081 Waves A2 / A3)
@@ -451,6 +456,12 @@ pub(crate) fn create_router(
             .clone()
             .map(|repo| repo as Arc<dyn RateLimitOverrideStore>),
     }));
+
+    // What customers pay, as core keeps it beside what Stripe says, for
+    // operators (aegis-architecture ITEM-379).
+    let router = router.merge(crate::daemon::handlers::billing::customer_payments::routes(
+        &app_state,
+    ));
 
     // BC-7 Git webhook (ADR-081 Wave A3) — HMAC-authenticated, exempt from
     // Keycloak JWT via EXEMPT_PATH_PREFIXES ("/v1/webhooks"). Mounted as its

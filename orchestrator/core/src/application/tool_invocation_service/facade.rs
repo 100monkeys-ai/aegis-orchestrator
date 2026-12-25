@@ -1722,6 +1722,14 @@ impl ToolInvocationService {
         tool_name: String,
         args: Value,
     ) -> Result<ToolInvocationResult, SealSessionError> {
+        // Every call here is an agent's, and a Human gate is answered by its
+        // person: refused before anything is read, so whatever the store
+        // holds of the execution (AEGIS ADR-141 CLAUSE-1158).
+        if tool_name == "aegis.workflow.signal" {
+            return Ok(super::workflows::gate_left_open(
+                super::workflows::A_PERSON_ANSWERS,
+            ));
+        }
         // A secret's write or delete is its person's own call, made through
         // their session: an agent's arguments are kept with its iterations,
         // and a value must never be.
@@ -4351,7 +4359,7 @@ impl ToolInvocationService {
                     .await,
             ),
             "aegis.workflow.signal" => Some(
-                self.invoke_aegis_workflow_signal_tool(args, caller_identity, tenant_scope)
+                self.answer_gate_from(execution_id, args, caller_identity, tenant_scope)
                     .await,
             ),
             "aegis.workflow.remove" => Some(

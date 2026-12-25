@@ -8,6 +8,7 @@
 
 pub mod command_seal;
 pub mod connection_registry;
+pub mod controller_keys;
 pub mod enrollment_token_repo;
 pub mod fleet_owners;
 pub mod group_repo;
@@ -20,6 +21,7 @@ pub mod stream_owners;
 pub use connection_registry::{
     EdgeCommandTx, EdgeConnectionGuard, EdgeConnectionRegistry, PendingEdgeCalls,
 };
+pub use controller_keys::{ControllerKeys, PublishedControllerKeys};
 pub use enrollment_token_repo::PgEnrollmentTokenRepository;
 pub use fleet_owners::{FleetCommandOwners, PgFleetCommandOwners};
 pub use group_repo::PgEdgeGroupRepository;

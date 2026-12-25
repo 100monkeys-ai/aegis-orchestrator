@@ -188,6 +188,7 @@ fn world(with_team_store: bool) -> World {
         vault_audit: audit.clone() as Arc<dyn VaultAuditSink>,
         teams: with_team_store.then(|| teams.clone() as Arc<dyn TeamRepository>),
         memberships: with_team_store.then(|| memberships.clone() as Arc<dyn MembershipRepository>),
+        secret_writes: None,
     };
     World {
         state,

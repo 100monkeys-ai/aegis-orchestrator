@@ -21,6 +21,7 @@ pub mod install_host;
 pub mod keys;
 pub mod logout;
 pub mod ls;
+pub mod pinned_keys;
 pub mod ring;
 #[cfg(test)]
 mod seal_fake;

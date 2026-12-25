@@ -154,6 +154,10 @@ services:
       - AEGIS_KEEP_CONTAINER=${AEGIS_KEEP_CONTAINER:-false}
       # Orchestrator SEAL token signing key (PEM with \n escapes from .env)
       - AEGIS_SEAL_PRIVATE_KEY=${AEGIS_SEAL_PRIVATE_KEY}
+      # Set one of these only while the key above is being changed: first the
+      # next key, then, once that is the key above, the previous one
+      - AEGIS_SEAL_NEXT_PRIVATE_KEY=${AEGIS_SEAL_NEXT_PRIVATE_KEY:-}
+      - AEGIS_SEAL_PREVIOUS_PRIVATE_KEY=${AEGIS_SEAL_PREVIOUS_PRIVATE_KEY:-}
       # Local-host storage mount point — must match the bind-mount target below
       - AEGIS_LOCAL_HOST_MOUNT_POINT=/tmp/aegis-volumes
       # LLM provider API keys (referenced by spec.llm_providers[*].api_key)

@@ -1635,6 +1635,25 @@ impl crate::domain::repository::VolumeRepository for InMemoryVolumeRepository {
             .collect())
     }
 
+    async fn find_owned_by_people(
+        &self,
+    ) -> Result<Vec<crate::domain::volume::Volume>, RepositoryError> {
+        use crate::domain::volume::{VolumeOwnership, VolumeStatus};
+
+        let volumes = self.volumes.read().unwrap();
+        Ok(volumes
+            .values()
+            .filter(|v| {
+                matches!(v.ownership, VolumeOwnership::Persistent { .. })
+                    && !matches!(
+                        v.status,
+                        VolumeStatus::Deleting | VolumeStatus::Deleted | VolumeStatus::Failed
+                    )
+            })
+            .cloned()
+            .collect())
+    }
+
     async fn find_by_ownership(
         &self,
         ownership: &crate::domain::volume::VolumeOwnership,

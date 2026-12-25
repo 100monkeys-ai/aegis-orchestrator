@@ -1412,6 +1412,10 @@ pub trait VolumeRepository: Send + Sync {
     /// Find expired volumes (for garbage collection)
     async fn find_expired(&self) -> Result<Vec<Volume>, RepositoryError>;
 
+    /// Every volume a person owns, of all tenants, that can hold files: none
+    /// being deleted, deleted or failed.
+    async fn find_owned_by_people(&self) -> Result<Vec<Volume>, RepositoryError>;
+
     /// Find volumes by ownership pattern
     async fn find_by_ownership(
         &self,

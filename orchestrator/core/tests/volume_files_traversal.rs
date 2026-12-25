@@ -27,7 +27,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use aegis_orchestrator_core::application::file_operations_service::{
-    FileOperationsError, FileOperationsService,
+    FileOperationsError, FileOperationsService, MovePathError,
 };
 use aegis_orchestrator_core::domain::events::StorageEvent;
 use aegis_orchestrator_core::domain::fsal::{AegisFSAL, EventPublisher};
@@ -140,6 +140,15 @@ fn assert_refused(result: Result<(), FileOperationsError>, operation: &str, path
     );
 }
 
+/// The file error of a refused move: a traversal is refused as a path, before
+/// anyone looks whether the target is taken.
+fn file_error(refused: MovePathError) -> FileOperationsError {
+    match refused {
+        MovePathError::File(error) => error,
+        MovePathError::Taken(path) => panic!("a move was refused because {path:?} is taken"),
+    }
+}
+
 async fn assert_filer_asked_nothing(mocks: Vec<mockito::Mock>) {
     for mock in mocks {
         mock.assert_async().await;
@@ -213,13 +222,15 @@ async fn a_delete_or_move_of_a_traversal_is_refused_and_asks_the_filer_nothing()
         assert_refused(delete, "a delete", path);
         let move_from = world
             .service
-            .move_path(&world.volume_id, &tenant(), OWNER, path, "mine.txt")
-            .await;
+            .move_path(&world.volume_id, &tenant(), OWNER, path, "mine.txt", false)
+            .await
+            .map_err(file_error);
         assert_refused(move_from, "a move from", path);
         let move_to = world
             .service
-            .move_path(&world.volume_id, &tenant(), OWNER, "mine.txt", path)
-            .await;
+            .move_path(&world.volume_id, &tenant(), OWNER, "mine.txt", path, false)
+            .await
+            .map_err(file_error);
         assert_refused(move_to, "a move to", path);
     }
     assert_filer_asked_nothing(mocks).await;

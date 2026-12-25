@@ -959,6 +959,10 @@ mod tests {
                 .collect())
         }
 
+        async fn find_owned_by_people(&self) -> Result<Vec<Volume>, RepositoryError> {
+            Ok(Vec::new())
+        }
+
         async fn find_by_ownership(
             &self,
             ownership: &VolumeOwnership,
@@ -1035,6 +1039,10 @@ mod tests {
         }
 
         async fn find_expired(&self) -> Result<Vec<Volume>, RepositoryError> {
+            Ok(Vec::new())
+        }
+
+        async fn find_owned_by_people(&self) -> Result<Vec<Volume>, RepositoryError> {
             Ok(Vec::new())
         }
 

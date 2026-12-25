@@ -511,6 +511,9 @@ pub(crate) async fn list_executions(
 #[derive(serde::Deserialize)]
 pub(crate) struct ExecutionFileQuery {
     pub(crate) volume_id: Option<Uuid>,
+    /// Answer where the execution's file can be fetched from, not the file.
+    #[serde(default)]
+    pub(crate) place: bool,
 }
 
 /// GET /v1/executions/:execution_id/files/*path
@@ -518,7 +521,9 @@ pub(crate) struct ExecutionFileQuery {
 /// Read a single file from a completed execution's workspace volume post-mortem,
 /// or, with `?volume_id=<id>`, from that volume of the caller's tenant, the
 /// execution id then not read. The path segment is normalized: a `/workspace/`
-/// prefix is stripped if present.
+/// prefix is stripped if present. With `?place=true` the answer is where the
+/// execution's file can be fetched from: `kept` in the person's own files,
+/// `temporary` until its run's volume is deleted, or `gone`.
 pub(crate) async fn get_execution_file_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
@@ -528,6 +533,15 @@ pub(crate) async fn get_execution_file_handler(
 ) -> Result<impl IntoResponse, (StatusCode, axum::Json<serde_json::Value>)> {
     scope_guard.require("execution:read")?;
     let tenant_id = tenant_id_from_identity(identity.as_ref().map(|identity| &identity.0));
+    if query.place {
+        let path = below_workspace(&file_path);
+        return state
+            .file_operations_service
+            .place_of_made_file(ExecutionId(execution_id), &tenant_id, path)
+            .await
+            .map(|place| axum::Json(place).into_response())
+            .map_err(execution_file_error);
+    }
     execution_file(
         state.file_operations_service.as_ref(),
         &tenant_id,
@@ -536,6 +550,26 @@ pub(crate) async fn get_execution_file_handler(
         query.volume_id.map(VolumeId),
     )
     .await
+}
+
+/// `path` below the execution's `/workspace`.
+fn below_workspace(path: &str) -> &str {
+    path.strip_prefix("workspace/")
+        .or_else(|| path.strip_prefix("/workspace/"))
+        .unwrap_or(path)
+}
+
+fn execution_file_error(e: FileOperationsError) -> (StatusCode, axum::Json<serde_json::Value>) {
+    let status = match &e {
+        FileOperationsError::NotFound(_) => StatusCode::NOT_FOUND,
+        FileOperationsError::Unauthorized => StatusCode::FORBIDDEN,
+        FileOperationsError::InvalidPath(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        axum::Json(serde_json::json!({"error": e.to_string()})),
+    )
 }
 
 /// The files route past its scope check: the file's bytes from `volume_id`
@@ -548,11 +582,7 @@ async fn execution_file(
     file_path: &str,
     volume_id: Option<VolumeId>,
 ) -> Result<axum::response::Response, (StatusCode, axum::Json<serde_json::Value>)> {
-    // Normalize: strip /workspace/ prefix if present
-    let normalized = file_path
-        .strip_prefix("workspace/")
-        .or_else(|| file_path.strip_prefix("/workspace/"))
-        .unwrap_or(file_path);
+    let normalized = below_workspace(file_path);
 
     let read = match volume_id {
         Some(volume_id) => {
@@ -566,17 +596,8 @@ async fn execution_file(
                 .await
         }
     };
-    read.map(execution_file_response).map_err(|e| {
-        let (status, message) = match &e {
-            FileOperationsError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
-            FileOperationsError::Unauthorized => (StatusCode::FORBIDDEN, e.to_string()),
-            FileOperationsError::InvalidPath(_) => {
-                (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
-            }
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        };
-        (status, axum::Json(serde_json::json!({"error": message})))
-    })
+    read.map(execution_file_response)
+        .map_err(execution_file_error)
 }
 
 /// The files route's answer: the bytes, their content type, and their
@@ -601,6 +622,20 @@ mod file_response_tests {
     //! FSAL stat, so a download names its size before its first byte.
 
     use super::*;
+
+    #[test]
+    fn the_files_route_is_asked_for_a_files_place_by_its_query() {
+        use aegis_orchestrator_core::application::file_operations_service::FilePlace;
+
+        let asked = |query: &str| {
+            let uri = format!("/v1/executions/x/files/y{query}");
+            Query::<ExecutionFileQuery>::try_from_uri(&uri.parse().unwrap()).unwrap()
+        };
+        assert!(!asked("").place);
+        assert!(asked("?place=true").place);
+        let gone = serde_json::to_value(FilePlace::Gone).unwrap();
+        assert_eq!(gone, serde_json::json!({"place": "gone"}));
+    }
 
     #[test]
     fn the_files_route_answers_content_length_from_the_stat() {

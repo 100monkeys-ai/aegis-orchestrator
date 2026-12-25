@@ -42,6 +42,10 @@ use tonic::transport::ServerTlsConfig;
 
 use aegis_orchestrator_core::infrastructure::cluster::cluster_tls::network_server_tls;
 
+#[cfg(test)]
+#[path = "relay_stream_records_tests.rs"]
+mod stream_records_tests;
+
 /// Run the relay-coordinator boot path: initialize the cluster gRPC server
 /// (NodeClusterService with edge + IssueEnrollmentToken capabilities) and
 /// idle on the spawned task. Returns when SIGTERM is observed by the
@@ -125,6 +129,9 @@ pub async fn run_relay_coordinator(
         &cluster_addr_str,
     );
 
+    // Before the first daemon can connect.
+    forget_own_streams(&config, &pool).await?;
+
     debug!(
         address = %cluster_addr,
         "RelayCoordinator: spawning cluster gRPC server (NodeClusterService only — no RemoteStorage, no ForwardExecution)"
@@ -206,6 +213,35 @@ pub async fn run_relay_coordinator(
     // this role. Await it; if it exits, the relay exits.
     let _ = server_handle.await;
 
+    Ok(())
+}
+
+/// The cluster member this relay records its streams as, when its settings
+/// name one (ADR-152 D8).
+fn relay_member(config: &NodeConfigManifest) -> Option<NodeId> {
+    let cluster = config.spec.cluster.as_ref()?;
+    let id = aegis_orchestrator_core::domain::node_config::resolve_env_value_optional(
+        &cluster.membership.member_node_id,
+    )?;
+    NodeId::from_string(&id).ok()
+}
+
+/// Forget the streams an earlier process of this relay held. They ended with
+/// it, and a process that was killed released none of them; an edge would
+/// count as connected for as long as its record stayed.
+pub(crate) async fn forget_own_streams(config: &NodeConfigManifest, pool: &PgPool) -> Result<()> {
+    use aegis_orchestrator_core::infrastructure::edge::{EdgeStreamOwners, PgEdgeStreamOwners};
+
+    let Some(member) = relay_member(config) else {
+        return Ok(());
+    };
+    let forgotten = PgEdgeStreamOwners::new(pool.clone())
+        .release_member(member)
+        .await
+        .context("could not forget the edge streams of this relay's earlier process")?;
+    if forgotten > 0 {
+        info!(%member, forgotten, "forgot the edge streams this relay's earlier process held");
+    }
     Ok(())
 }
 
@@ -367,18 +403,7 @@ pub(crate) fn build_relay_cluster(
     // A production cluster member's replica records each stream it holds as
     // that member's (ADR-152 D8), so an execution on any member reaches the
     // edge through this replica.
-    let member = config
-        .spec
-        .cluster
-        .as_ref()
-        .and_then(|c| {
-            aegis_orchestrator_core::domain::node_config::resolve_env_value_optional(
-                &c.membership.member_node_id,
-            )
-        })
-        .and_then(|id| {
-            aegis_orchestrator_core::domain::shared_kernel::NodeId::from_string(&id).ok()
-        });
+    let member = relay_member(config);
     if let Some(member) = member {
         connect_edge = connect_edge.with_stream_ownership(
             Arc::new(
@@ -399,6 +424,26 @@ pub(crate) fn build_relay_cluster(
             conn_registry.clone(),
         ),
     ));
+    // zaru ITEM-1864 (Q-79): core seals every edge command, and this relay
+    // holds no key. An edge that enrols here pins the keys core publishes at
+    // the SEAL issuer's origin, `spec.workload_identity.api_origin`, which
+    // has to be core's own.
+    match crate::daemon::server::seal_token_issuer_name(&config.spec) {
+        Ok(issuer) if issuer.starts_with("https://") => {
+            handler = handler.with_controller_keys(Arc::new(
+                aegis_orchestrator_core::infrastructure::edge::PublishedControllerKeys::new(
+                    issuer,
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::workload_identity_jwks::GuardedJwksFetcher::new(),
+                    ),
+                ),
+            ));
+        }
+        _ => tracing::error!(
+            "spec.workload_identity.api_origin names no https origin; an edge that enrols here \
+             pins no controller keys and refuses every command"
+        ),
+    }
     let rotate_edge_key_service = Arc::new(RotateEdgeKeyService::with_default_ttl(
         edge_repo.clone(),
         secrets_manager.secret_store(),

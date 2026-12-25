@@ -39,10 +39,12 @@ spec:
         # via `which`. Edit to add or remove entries; the daemon re-reads
         # this on every connect.
         local_tools: {{LOCAL_TOOLS}}
-        # POSIX mount points exposed to fs.* tools. Defaults are OS-aware
-        # (linux: /, /home, /etc, /var/log; macos: /, /Users, /Library,
-        # /var/log; windows: C:\). Operators MUST tighten these before
-        # exposing the daemon to untrusted callers.
+        # Mount points this host reports to the controller. Defaults are
+        # OS-aware (linux: /, /home, /etc, /var/log; macos: /, /Users,
+        # /Library, /var/log; windows: C:\). They limit nothing: to limit the
+        # paths `fs.*` tools may touch, set `path_allowlist` on their
+        # capability in `security_contexts` below. It does not hold `cmd.run`:
+        # limit that by `command_allowlist`.
         mount_points: {{MOUNT_POINTS}}
         # Daemon-advertised k/v labels (region, gpu, etc.). Operator-managed
         # tags are kept server-side and never authored from this file.
@@ -64,6 +66,8 @@ spec:
   #     - tool_pattern: "cmd.run"
   #       command_allowlist: ["systemctl", "journalctl"]
   #     - tool_pattern: "host.apply"
+  #     - tool_pattern: "fs.*"
+  #       path_allowlist: ["/srv/data"]
   #
   # A host managed by AEGIS itself declares its own `host-admin` context.
   security_contexts:

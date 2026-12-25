@@ -169,6 +169,26 @@ impl VolumeRepository for PostgresVolumeRepository {
         Ok(volumes)
     }
 
+    async fn find_owned_by_people(&self) -> Result<Vec<Volume>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, name, tenant_id, storage_class, backend,
+                size_limit_bytes, status, ownership,
+                created_at, attached_at, detached_at, expires_at
+            FROM volumes
+            WHERE owner_user_id IS NOT NULL
+              AND status #>> '{}' NOT IN ('deleted', 'deleting', 'failed')
+            ORDER BY created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        rows.into_iter().map(parse_volume_row).collect()
+    }
+
     async fn find_by_ownership(
         &self,
         ownership: &VolumeOwnership,
@@ -456,6 +476,17 @@ mod tests {
             Some("user-123"),
             "Persistent volume must have owner_user_id populated"
         );
+
+        let ids = |volumes: Vec<Volume>| volumes.into_iter().map(|v| v.id).collect::<Vec<_>>();
+        let found = repository.find_owned_by_people().await.unwrap();
+        assert!(ids(found).contains(&volume.id));
+        let deleting = Volume {
+            status: VolumeStatus::Deleting,
+            ..volume.clone()
+        };
+        repository.save(&deleting).await.unwrap();
+        let found = repository.find_owned_by_people().await.unwrap();
+        assert!(!ids(found).contains(&volume.id), "it is being deleted");
         db.drop().await;
     }
 
@@ -502,6 +533,11 @@ mod tests {
         assert!(
             owner_user_id.is_none(),
             "Execution volume must have NULL owner_user_id, got: {owner_user_id:?}"
+        );
+        let found = repository.find_owned_by_people().await.unwrap();
+        assert!(
+            found.iter().all(|v| v.id != volume.id),
+            "an execution's volume is listed as a person's"
         );
         db.drop().await;
     }

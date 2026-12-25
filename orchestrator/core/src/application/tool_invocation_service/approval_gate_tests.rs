@@ -2498,6 +2498,124 @@ async fn a_secret_write_waits_for_its_person_and_its_value_is_in_no_answer_reque
     }
 }
 
+/// A write as Zaru Web sends it (AEGIS ADR-166, clause 17): the value
+/// encrypted to the workspace's key, bound to where it is written.
+async fn sealed_args(h: &Harness, value: &str) -> Value {
+    use crate::application::secret_write_service::{submission_aad, SecretStoreKind};
+    let key = h
+        .secret_writes
+        .submission_key(&h.tenant)
+        .await
+        .expect("the workspace has a key");
+    let aad = submission_aad(SecretStoreKind::HostState, "edge-hub", "ssh_private_key");
+    let sealed = crate::infrastructure::secret_submission::seal(&key.public_key, &aad, value)
+        .expect("the value is encrypted");
+    json!({
+        "store": "host_state",
+        "path": "edge-hub",
+        "field": "ssh_private_key",
+        "sealed_value": { "key_id": key.key_id, "enc": sealed.enc, "ciphertext": sealed.ciphertext },
+    })
+}
+
+#[tokio::test]
+async fn an_encrypted_write_stores_its_value_and_its_request_holds_neither_form() {
+    let log = CapturedLog::default();
+    let _guard = tracing::subscriber::set_default(log.subscriber());
+    let h = harness().await;
+    let args = sealed_args(&h, SECRET_VALUE).await;
+    assert!(!args.to_string().contains(SECRET_VALUE));
+    let token = h.session_for(ExecutionId::new()).await;
+
+    let value = h
+        .route_tool(&token, SECRET_WRITE, args, None)
+        .await
+        .expect("the write answers");
+
+    let id = ToolApprovalId::from_string(value["approval_id"].as_str().unwrap_or_default())
+        .unwrap_or_else(|_| panic!("the write waits for its person: {value}"));
+    let rows = h.rows().await;
+    let stored = &rows[0].arguments;
+    assert!(stored.get("value").is_none(), "{stored}");
+    assert!(stored.get("sealed_value").is_none(), "{stored}");
+    // The card shows what the person typed, not its encrypted form.
+    assert_eq!(stored["length"], json!(SECRET_VALUE.len()), "{stored}");
+    let sha = crate::application::secret_write_service::fingerprint(SECRET_VALUE);
+    assert_eq!(stored["sha256"], json!(sha), "{stored}");
+
+    h.decide(id, ToolApprovalDecision::Once)
+        .await
+        .expect("approved");
+    let secret = h.stored_secret("edge-hub").await.expect("it is stored");
+    assert_eq!(
+        secret.get("ssh_private_key").map(String::as_str),
+        Some(SECRET_VALUE)
+    );
+    assert!(!log.text().contains(SECRET_VALUE), "the value was logged");
+}
+
+#[tokio::test]
+async fn an_encrypted_write_that_was_changed_moved_or_doubled_is_refused_and_holds_nothing() {
+    let h = harness().await;
+    let good = sealed_args(&h, SECRET_VALUE).await;
+    let with = |path: &str, value: Value| {
+        let mut args = good.clone();
+        *args.pointer_mut(path).expect("the argument is there") = value;
+        args
+    };
+    let ciphertext = good["sealed_value"]["ciphertext"].as_str().unwrap();
+    let first = if ciphertext.starts_with('A') {
+        "B"
+    } else {
+        "A"
+    };
+    let tampered = format!("{first}{}", &ciphertext[1..]);
+    let mut doubled = good.clone();
+    doubled["value"] = json!("another");
+    for (case, args) in [
+        (
+            "tampered",
+            with("/sealed_value/ciphertext", json!(tampered)),
+        ),
+        ("another field", with("/field", json!("known_hosts"))),
+        ("another path", with("/path", json!("other-hub"))),
+        ("another store", with("/store", json!("workspace"))),
+        (
+            "another key",
+            with("/sealed_value/key_id", json!("0000000000000000")),
+        ),
+        ("not base64", with("/sealed_value/enc", json!("%%%"))),
+        ("no parts", with("/sealed_value", json!("abc"))),
+        (
+            "too long",
+            with("/sealed_value/ciphertext", json!("A".repeat(87_408))),
+        ),
+        ("a value beside it", doubled),
+    ] {
+        let token = h.session_for(ExecutionId::new()).await;
+        let refused = h.route_tool(&token, SECRET_WRITE, args, None).await;
+        assert!(refused.is_err(), "{case}: {refused:?}");
+        assert!(h.rows().await.is_empty(), "{case}: a request was stored");
+        assert_eq!(h.secret_writes.held_count(&h.tenant).await, 0, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_workspaces_key_is_made_once_is_its_own_and_is_in_no_listing() {
+    use crate::application::secret_write_service::SecretStoreKind;
+    let h = harness().await;
+    let key = h.secret_writes.submission_key(&h.tenant).await.unwrap();
+    let again = h.secret_writes.submission_key(&h.tenant).await.unwrap();
+    assert_eq!(key, again, "a second node or call reads the same key");
+    let team = TenantId::new("t-another-team").unwrap();
+    let other = h.secret_writes.submission_key(&team).await.unwrap();
+    assert_ne!(key.public_key, other.public_key);
+    for store in [SecretStoreKind::Workspace, SecretStoreKind::HostState] {
+        let listed = h.secret_writes.list(&team, store, "").await.unwrap();
+        assert_eq!(listed["entries"], json!([]), "{listed}");
+    }
+}
+
 #[tokio::test]
 async fn a_once_approved_write_stores_the_held_value_beside_the_secrets_other_fields() {
     let log = CapturedLog::default();

@@ -215,6 +215,16 @@ impl EnvironmentGate {
                 environment.spec.deploys_from.join(", ")
             ));
         }
+        // aa ITEM-299 (Carbon Forge ADR-0217 D3.9), until a person's dispatch
+        // is checked against Carbon Forge's record: a run a person started
+        // names its origin in its own input, which nothing has verified, so
+        // it passes `deploys_from` only through the environment's reviewers.
+        if !origin_verified(&execution) && environment.spec.reviewers.is_empty() {
+            return Err(format!(
+                "The environment {name:?} is deployed to from {}, and this run's origin, {origin}, is claimed by its input and not verified; a run a person starts enters it only through its reviewers, and it has none, so state {state:?} was not run.",
+                environment.spec.deploys_from.join(", ")
+            ));
+        }
         let now = Utc::now();
         let (entry, raises_card) = self
             .environments
@@ -325,7 +335,11 @@ impl EnvironmentGate {
             "workflow": workflow.metadata.name,
             "version": workflow.metadata.version.clone().unwrap_or_default(),
             "state": entry.state_name,
-            "deploys_from": origin.to_string(),
+            "deploys_from": if origin_verified(execution) {
+                origin.to_string()
+            } else {
+                format!("{origin} (claimed by input, unverified)")
+            },
             "revision_id": pipeline.and_then(|p| p.get("revision_id")).cloned().unwrap_or(Value::Null),
             "run": entry.execution_id.to_string(),
             "ready_at": entry.ready_at.to_rfc3339(),
@@ -377,6 +391,15 @@ impl EnvironmentGate {
             approval_id: approval_id.to_string(),
         })
     }
+}
+
+/// Whether `execution`'s `carbon_pipeline` was dispatched by a verified
+/// caller: a run a workload started, whose dispatch Carbon Forge checks
+/// against its own record at the grant (AEGIS ADR-147 Update
+/// `issuer-mint-2026-12-22`). A person-started run's is its input's own
+/// claim (aa ITEM-299).
+fn origin_verified(execution: &WorkflowExecution) -> bool {
+    execution.workload_initiator.is_some()
 }
 
 fn entered(entry: EnvironmentEntry) -> EnvironmentStep {

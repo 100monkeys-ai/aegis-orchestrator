@@ -1,0 +1,640 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! A folder of a person's volume as one ZIP file (AEGIS ADR-079 SD3;
+//! aegis-architecture ITEM-97).
+//!
+//! The ZIP is made while it is sent: a folder is listed when its turn comes
+//! and a file is read a part at a time, so neither the folder nor any file of
+//! it is ever whole in memory. All that is kept is one line per entry, which
+//! the format wants again at its end. The files are stored as they are, not
+//! compressed: that keeps the work small, and most large files are compressed
+//! already. A file's checksum is only known once it was read, so it follows
+//! the file (the format's data descriptor), and what passes 4 GB is written in
+//! the format's 64-bit fields (Zip64).
+
+use chrono::{DateTime, Datelike, Timelike, Utc};
+
+use super::{Expected, FileOperationsError, FileOperationsService};
+use crate::domain::fsal::FsalError;
+use crate::domain::storage::{DirEntry, FileType, StorageError};
+use crate::domain::tenant::TenantId;
+use crate::domain::volume::{Volume, VolumeId};
+
+/// The most bytes read from storage at once.
+const PART_BYTES: u64 = 2 * 1024 * 1024;
+
+/// A folder being sent as a ZIP ([`FileOperationsService::next_of_zip`]).
+pub struct FolderZip {
+    volume: Volume,
+    owner: String,
+    /// The folder's path, "" for the volume's root.
+    root: String,
+    /// The folders still to list, as paths below `root` that start with `/`.
+    folders: Vec<String>,
+    /// The folder listed last, and what of it is still to send.
+    folder: String,
+    entries: Vec<DirEntry>,
+    file: Option<FileInZip>,
+    zip: ZipFormat,
+    ended: bool,
+}
+
+/// The file being sent.
+struct FileInZip {
+    path: String,
+    size: u64,
+    sent: u64,
+    crc: u32,
+}
+
+impl FileOperationsService {
+    /// The folder at `path`, to be sent as a ZIP.
+    pub async fn open_folder(
+        &self,
+        volume_id: &VolumeId,
+        tenant_id: &TenantId,
+        owner: &str,
+        path: &str,
+    ) -> Result<FolderZip, FileOperationsError> {
+        let volume = self
+            .fsal
+            .authorize_for_user(tenant_id, owner, volume_id)
+            .await?;
+        self.sanitize_and_resolve(path, &volume)?;
+        match self.fsal.getattr_for_user(&volume, path).await {
+            Ok(attrs) if attrs.file_type != FileType::Directory => {
+                return Err(FileOperationsError::NotADirectory(path.to_string()));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(self
+                    .fsal_failure(path, &volume, Expected::Directory, e)
+                    .await)
+            }
+        }
+        Ok(FolderZip {
+            volume,
+            owner: owner.to_string(),
+            root: self.sanitize(path)?.trim_end_matches('/').to_string(),
+            folders: vec![String::new()],
+            folder: String::new(),
+            entries: Vec::new(),
+            file: None,
+            zip: ZipFormat::default(),
+            ended: false,
+        })
+    }
+
+    /// The next bytes of `zip`, `None` after its last. What was deleted since
+    /// its folder was listed is left out; a file that changed its length while
+    /// it was read, or cannot be read, is an error, never a ZIP that looks
+    /// whole.
+    pub async fn next_of_zip(
+        &self,
+        zip: &mut FolderZip,
+    ) -> Result<Option<Vec<u8>>, FileOperationsError> {
+        loop {
+            if let Some(mut file) = zip.file.take() {
+                if file.sent == file.size {
+                    return Ok(Some(zip.zip.end_file(file.crc)));
+                }
+                let part = self.part_of_zip(zip, &file).await?;
+                file.sent += part.len() as u64;
+                file.crc = crc32(file.crc, &part);
+                zip.zip.sent(part.len());
+                zip.file = Some(file);
+                return Ok(Some(part));
+            }
+
+            if let Some(entry) = zip.entries.pop() {
+                let below = format!("{}/{}", zip.folder, entry.name);
+                let path = format!("{}{below}", zip.root);
+                let attrs = match self.fsal.getattr_for_user(&zip.volume, &path).await {
+                    Ok(attrs) => attrs,
+                    Err(e) if is_missing(&e) => continue,
+                    Err(e) => {
+                        return Err(self.zip_failure(zip, &path, Expected::Existing, e).await)
+                    }
+                };
+                let modified = DateTime::from_timestamp(attrs.mtime, 0).unwrap_or_default();
+                let name = &below[1..];
+                if attrs.file_type == FileType::Directory {
+                    let bytes = zip.zip.folder(name, modified);
+                    zip.folders.push(below);
+                    return Ok(Some(bytes));
+                }
+                let bytes = zip.zip.start_file(name, modified, attrs.size);
+                zip.file = Some(FileInZip {
+                    path,
+                    size: attrs.size,
+                    sent: 0,
+                    crc: 0,
+                });
+                return Ok(Some(bytes));
+            }
+
+            if let Some(folder) = zip.folders.pop() {
+                let path = match format!("{}{folder}", zip.root) {
+                    path if path.is_empty() => "/".to_string(),
+                    path => path,
+                };
+                let listed = self
+                    .fsal
+                    .readdir_for_user(&zip.volume, &zip.owner, &path)
+                    .await;
+                match listed {
+                    Ok(entries) => zip.entries = entries,
+                    Err(e) if is_missing(&e) => {}
+                    Err(e) => {
+                        return Err(self.zip_failure(zip, &path, Expected::Directory, e).await)
+                    }
+                }
+                zip.folder = folder;
+                continue;
+            }
+
+            if zip.ended {
+                return Ok(None);
+            }
+            zip.ended = true;
+            return Ok(Some(zip.zip.end()));
+        }
+    }
+
+    /// The next part of `file`, never empty and never short.
+    async fn part_of_zip(
+        &self,
+        zip: &FolderZip,
+        file: &FileInZip,
+    ) -> Result<Vec<u8>, FileOperationsError> {
+        let length = (file.size - file.sent).min(PART_BYTES);
+        let read = self
+            .fsal
+            .read_for_user(
+                &zip.volume,
+                &zip.owner,
+                &file.path,
+                file.sent,
+                length as usize,
+            )
+            .await;
+        match read {
+            Ok(part) if part.len() as u64 == length => Ok(part),
+            Ok(part) => Err(FileOperationsError::Fsal(format!(
+                "the file changed while it was read: {} bytes of {length} at {}",
+                part.len(),
+                file.sent
+            ))),
+            Err(e) => Err(self.zip_failure(zip, &file.path, Expected::File, e).await),
+        }
+    }
+
+    async fn zip_failure(
+        &self,
+        zip: &FolderZip,
+        path: &str,
+        expected: Expected,
+        e: FsalError,
+    ) -> FileOperationsError {
+        self.fsal_failure(path, &zip.volume, expected, e).await
+    }
+}
+
+fn is_missing(e: &FsalError) -> bool {
+    matches!(
+        e,
+        FsalError::Storage(StorageError::FileNotFound(_) | StorageError::NotFound(_))
+    )
+}
+
+/// The largest number a 32-bit field holds; there it means that the 64-bit
+/// field beside it holds the number.
+const IN_64_BITS: u32 = u32::MAX;
+
+/// The bytes of a ZIP around its files' own (PKWARE's APPNOTE.TXT, 6.3.10).
+#[derive(Default)]
+struct ZipFormat {
+    /// How many bytes of the ZIP have been sent.
+    at: u64,
+    entries: Vec<ZipEntry>,
+}
+
+struct ZipEntry {
+    /// The path in the ZIP; a folder's ends with `/`.
+    name: String,
+    /// The date and time as MS-DOS writes them.
+    modified: u32,
+    size: u64,
+    crc: u32,
+    /// Where in the ZIP its header is.
+    at: u64,
+}
+
+impl ZipEntry {
+    fn is_folder(&self) -> bool {
+        self.name.ends_with('/')
+    }
+
+    /// The fields the header before an entry and its line at the end share:
+    /// version 4.5, a checksum that follows the file, a name in UTF-8, stored.
+    fn head(&self) -> Vec<u8> {
+        let flags: u16 = if self.is_folder() { 0x0800 } else { 0x0808 };
+        let mut head = Vec::with_capacity(self.name.len() + 80);
+        head.extend(45u16.to_le_bytes());
+        head.extend(flags.to_le_bytes());
+        head.extend(0u16.to_le_bytes());
+        head.extend(self.modified.to_le_bytes());
+        head
+    }
+
+    fn is_large(&self) -> bool {
+        self.size >= u64::from(IN_64_BITS)
+    }
+}
+
+impl ZipFormat {
+    fn sent(&mut self, bytes: usize) {
+        self.at += bytes as u64;
+    }
+
+    fn folder(&mut self, name: &str, modified: DateTime<Utc>) -> Vec<u8> {
+        self.start(format!("{name}/"), modified, 0)
+    }
+
+    fn start_file(&mut self, name: &str, modified: DateTime<Utc>, size: u64) -> Vec<u8> {
+        self.start(name.to_string(), modified, size)
+    }
+
+    fn start(&mut self, name: String, modified: DateTime<Utc>, size: u64) -> Vec<u8> {
+        let entry = ZipEntry {
+            // Windows reads a backslash in a name as a folder's end.
+            name: name.replace('\\', "_"),
+            modified: dos_time(modified),
+            size,
+            crc: 0,
+            at: self.at,
+        };
+        // The sizes are given after the file; a large one's header says
+        // already that they are 64 bits long.
+        let (size, extra) = if entry.is_large() {
+            (IN_64_BITS, zip64_extra(&[0, 0]))
+        } else {
+            (0, Vec::new())
+        };
+        let mut bytes = b"PK\x03\x04".to_vec();
+        bytes.extend(entry.head());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(size.to_le_bytes());
+        bytes.extend(size.to_le_bytes());
+        bytes.extend((entry.name.len() as u16).to_le_bytes());
+        bytes.extend((extra.len() as u16).to_le_bytes());
+        bytes.extend(entry.name.as_bytes());
+        bytes.extend(extra);
+        self.sent(bytes.len());
+        self.entries.push(entry);
+        bytes
+    }
+
+    /// What follows the bytes of the file started last.
+    fn end_file(&mut self, crc: u32) -> Vec<u8> {
+        let mut bytes = b"PK\x07\x08".to_vec();
+        bytes.extend(crc.to_le_bytes());
+        if let Some(entry) = self.entries.last_mut() {
+            entry.crc = crc;
+            for _ in 0..2 {
+                if entry.is_large() {
+                    bytes.extend(entry.size.to_le_bytes());
+                } else {
+                    bytes.extend((entry.size as u32).to_le_bytes());
+                }
+            }
+        }
+        self.sent(bytes.len());
+        bytes
+    }
+
+    /// The end of the ZIP: a line for each entry, and where they start.
+    fn end(&mut self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for entry in &self.entries {
+            let mut wide = Vec::new();
+            let mut narrow = |value: u64| {
+                if value >= u64::from(IN_64_BITS) {
+                    wide.push(value);
+                    IN_64_BITS
+                } else {
+                    value as u32
+                }
+            };
+            let (size, stored) = (narrow(entry.size), narrow(entry.size));
+            let at = narrow(entry.at);
+            let extra = zip64_extra(&wide);
+            let attributes: u32 = if entry.is_folder() { 0x10 } else { 0 };
+            bytes.extend(b"PK\x01\x02");
+            bytes.extend(45u16.to_le_bytes());
+            bytes.extend(entry.head());
+            bytes.extend(entry.crc.to_le_bytes());
+            bytes.extend(stored.to_le_bytes());
+            bytes.extend(size.to_le_bytes());
+            bytes.extend((entry.name.len() as u16).to_le_bytes());
+            bytes.extend((extra.len() as u16).to_le_bytes());
+            // No comment, the first disk, no internal attributes.
+            bytes.extend([0u8; 6]);
+            bytes.extend(attributes.to_le_bytes());
+            bytes.extend(at.to_le_bytes());
+            bytes.extend(entry.name.as_bytes());
+            bytes.extend(extra);
+        }
+
+        let count = self.entries.len() as u64;
+        let length = bytes.len() as u64;
+        let is_wide = count >= u64::from(u16::MAX)
+            || length >= u64::from(IN_64_BITS)
+            || self.at >= u64::from(IN_64_BITS);
+        if is_wide {
+            let end = self.at + length;
+            bytes.extend(b"PK\x06\x06");
+            bytes.extend(44u64.to_le_bytes());
+            bytes.extend(45u16.to_le_bytes());
+            bytes.extend(45u16.to_le_bytes());
+            bytes.extend([0u8; 8]);
+            for value in [count, count, length, self.at] {
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(b"PK\x06\x07");
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(end.to_le_bytes());
+            bytes.extend(1u32.to_le_bytes());
+        }
+        let count = count.min(u64::from(u16::MAX)) as u16;
+        bytes.extend(b"PK\x05\x06");
+        bytes.extend([0u8; 4]);
+        bytes.extend(count.to_le_bytes());
+        bytes.extend(count.to_le_bytes());
+        for value in [length, self.at] {
+            let value = value.min(u64::from(IN_64_BITS)) as u32;
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(0u16.to_le_bytes());
+        bytes
+    }
+}
+
+/// The extra field that holds `values` in 64 bits, empty for none.
+fn zip64_extra(values: &[u64]) -> Vec<u8> {
+    if values.is_empty() {
+        return Vec::new();
+    }
+    let mut extra = 1u16.to_le_bytes().to_vec();
+    extra.extend((8 * values.len() as u16).to_le_bytes());
+    for value in values {
+        extra.extend(value.to_le_bytes());
+    }
+    extra
+}
+
+/// `at` as MS-DOS writes it, the date in the upper half: from 1980 on, in
+/// steps of two seconds.
+fn dos_time(at: DateTime<Utc>) -> u32 {
+    let year = at.year().clamp(1980, 2107) as u32 - 1980;
+    let date = (year << 9) | (at.month() << 5) | at.day();
+    let time = (at.hour() << 11) | (at.minute() << 5) | (at.second() / 2);
+    (date << 16) | time
+}
+
+const CRC_OF_BYTE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut crc = byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 == 1 {
+                0xEDB8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[byte] = crc;
+        byte += 1;
+    }
+    table
+};
+
+/// The CRC-32 of what `crc` covers followed by `data`; 0 covers nothing.
+fn crc32(crc: u32, data: &[u8]) -> u32 {
+    !data.iter().fold(!crc, |crc, byte| {
+        CRC_OF_BYTE[((crc ^ u32::from(*byte)) & 0xFF) as usize] ^ (crc >> 8)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::domain::events::StorageEvent;
+    use crate::domain::fsal::{AegisFSAL, EventPublisher};
+    use crate::domain::repository::VolumeRepository;
+    use crate::domain::volume::{StorageClass, VolumeBackend, VolumeOwnership};
+    use crate::infrastructure::repositories::{
+        InMemoryAgentRepository, InMemoryExecutionRepository, InMemoryVolumeRepository,
+    };
+    use crate::infrastructure::storage::LocalHostStorageProvider;
+
+    const OWNER: &str = "u-item-97-zip";
+
+    struct NoEvents;
+
+    #[async_trait]
+    impl EventPublisher for NoEvents {
+        async fn publish_storage_event(&self, _: StorageEvent) {}
+    }
+
+    /// A person's volume in a directory of this machine.
+    struct Person {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        volume: VolumeId,
+        tenant: TenantId,
+        service: FileOperationsService,
+    }
+
+    impl Person {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let tenant = TenantId::for_consumer_user(OWNER).unwrap();
+            let id = VolumeId::new();
+            let mut volume = Volume::new(
+                "papers".to_string(),
+                tenant.clone(),
+                StorageClass::persistent(),
+                VolumeBackend::HostPath {
+                    path: PathBuf::from(format!("/hosts/{id}")),
+                },
+                1024,
+                VolumeOwnership::persistent(OWNER),
+            )
+            .unwrap();
+            volume.id = id;
+            volume.mark_available().unwrap();
+            let volumes = Arc::new(InMemoryVolumeRepository::new());
+            volumes.save(&volume).await.unwrap();
+            let root = dir.path().join(format!("hosts/{id}"));
+            std::fs::create_dir_all(root.join("Müller 1/leer")).unwrap();
+            let fsal = Arc::new(AegisFSAL::new(
+                Arc::new(LocalHostStorageProvider::new(dir.path()).unwrap()),
+                volumes as Arc<dyn VolumeRepository>,
+                Arc::new(parking_lot::RwLock::new(HashMap::new())),
+                Arc::new(NoEvents),
+            ));
+            let service = FileOperationsService::new(
+                fsal,
+                Arc::new(InMemoryExecutionRepository::new()),
+                Arc::new(InMemoryAgentRepository::new()),
+            );
+            Self {
+                _dir: dir,
+                root,
+                volume: id,
+                tenant,
+                service,
+            }
+        }
+
+        async fn open(&self, path: &str) -> Result<FolderZip, FileOperationsError> {
+            self.service
+                .open_folder(&self.volume, &self.tenant, OWNER, path)
+                .await
+        }
+
+        /// The ZIP of the folder at `path`, and its longest single part.
+        async fn zip(&self, path: &str) -> (Vec<u8>, usize) {
+            let mut zip = self.open(path).await.unwrap();
+            let (mut bytes, mut longest) = (Vec::new(), 0);
+            while let Some(part) = self.service.next_of_zip(&mut zip).await.unwrap() {
+                longest = longest.max(part.len());
+                bytes.extend(part);
+            }
+            (bytes, longest)
+        }
+    }
+
+    fn number(zip: &[u8], at: usize, bytes: usize) -> usize {
+        let digits = zip[at..at + bytes].iter().rev();
+        digits.fold(0, |number, digit| (number << 8) | usize::from(*digit))
+    }
+
+    /// The CRC-32 as its definition has it, a bit at a time.
+    fn checksum(data: &[u8]) -> usize {
+        let mut crc = u32::MAX;
+        for byte in data {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                let carry = crc & 1;
+                crc = (crc >> 1) ^ (0xEDB8_8320 * carry);
+            }
+        }
+        !crc as usize
+    }
+
+    /// What `zip` holds, read as an unpacker does: from the lines at its end,
+    /// each checked against the header and the bytes it points to.
+    fn unpacked(zip: &[u8]) -> BTreeMap<String, Vec<u8>> {
+        assert!(zip.len() >= 22, "there is no ZIP");
+        let end = zip.len() - 22;
+        assert_eq!(&zip[end..end + 4], b"PK\x05\x06");
+        let mut line = number(zip, end + 16, 4);
+        let mut held = BTreeMap::new();
+        for _ in 0..number(zip, end + 10, 2) {
+            assert_eq!(&zip[line..line + 4], b"PK\x01\x02");
+            let (crc, size) = (number(zip, line + 16, 4), number(zip, line + 24, 4));
+            let name = &zip[line + 46..line + 46 + number(zip, line + 28, 2)];
+            let header = number(zip, line + 42, 4);
+            assert_eq!(&zip[header..header + 4], b"PK\x03\x04");
+            let start = header + 30 + name.len();
+            assert_eq!(&zip[header + 30..start], name);
+            let data = zip[start..start + size].to_vec();
+            assert_eq!(checksum(&data), crc);
+            line += 46 + name.len();
+            held.insert(String::from_utf8(name.to_vec()).unwrap(), data);
+        }
+        assert_eq!(line, end, "something else is before the end");
+        held
+    }
+
+    #[tokio::test]
+    async fn a_folder_comes_as_a_zip_that_holds_all_of_it_and_is_never_whole_in_memory() {
+        let person = Person::new().await;
+        let film: Vec<u8> = (0..5 * 1024 * 1024 + 3).map(|n| (n % 251) as u8).collect();
+        std::fs::write(person.root.join("Müller 1/film März.mp4"), &film).unwrap();
+        std::fs::write(person.root.join("Müller 1/nichts.txt"), b"").unwrap();
+        std::fs::write(person.root.join("outside.txt"), b"outside").unwrap();
+
+        let (zip, longest) = person.zip("/Müller 1").await;
+
+        let held = unpacked(&zip);
+        assert_eq!(
+            held.keys().collect::<Vec<_>>(),
+            ["film März.mp4", "leer/", "nichts.txt"]
+        );
+        assert!(held["film März.mp4"] == film, "the film came out changed");
+        assert!(longest <= PART_BYTES as usize, "{longest} bytes at once");
+    }
+
+    #[tokio::test]
+    async fn the_whole_volume_comes_with_its_folders() {
+        let person = Person::new().await;
+        std::fs::write(person.root.join("Müller 1/leer/a.txt"), b"a").unwrap();
+        std::fs::write(person.root.join("b.txt"), b"b").unwrap();
+
+        let held = unpacked(&person.zip("/").await.0);
+
+        assert_eq!(
+            held.keys().collect::<Vec<_>>(),
+            [
+                "Müller 1/",
+                "Müller 1/leer/",
+                "Müller 1/leer/a.txt",
+                "b.txt"
+            ]
+        );
+        assert_eq!(held["Müller 1/leer/a.txt"], b"a");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_becomes_shorter_breaks_the_zip_off() {
+        let person = Person::new().await;
+        let path = person.root.join("Müller 1/leer/a.txt");
+        std::fs::write(&path, b"long enough").unwrap();
+        let mut zip = person.open("/Müller 1/leer").await.unwrap();
+        let header = person.service.next_of_zip(&mut zip).await.unwrap();
+        assert!(header.is_some());
+
+        std::fs::write(&path, b"short").unwrap();
+
+        assert!(person.service.next_of_zip(&mut zip).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn only_a_folder_that_is_there_comes_as_a_zip() {
+        let person = Person::new().await;
+        std::fs::write(person.root.join("b.txt"), b"b").unwrap();
+
+        let file = person.open("/b.txt").await.err();
+        assert!(
+            matches!(file, Some(FileOperationsError::NotADirectory(_))),
+            "{file:?}"
+        );
+        let missing = person.open("/c").await.err();
+        assert!(
+            matches!(missing, Some(FileOperationsError::NotFound(_))),
+            "{missing:?}"
+        );
+    }
+}

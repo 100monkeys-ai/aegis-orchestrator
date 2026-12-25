@@ -24,9 +24,12 @@
 //! **The pin.** At `ChallengeNode` the controller answers, in the response
 //! metadata [`CONTROLLER_KEYS_METADATA`], the issuer's JWKS with the issuer
 //! under `iss` ([`EdgeCommandSigner::pinned_keys_document`]), base64url
-//! encoded. `aegis edge enroll` writes it to [`CONTROLLER_KEYS_FILE`] in the
-//! edge's state directory. An edge with no pinned keys refuses every
-//! command until it is enrolled again.
+//! encoded. A relay, which holds no key, answers the document core publishes
+//! (`controller_keys`, zaru ITEM-1864).
+//! `aegis edge enroll` writes it to [`CONTROLLER_KEYS_FILE`] in the
+//! edge's state directory. An edge with no such file runs what it is
+//! sent without checking its seal, and says so, until it is given the keys
+//! (zaru ITEM-1864); [`verify_command`] itself refuses without them.
 //!
 //! **What the edge checks** ([`verify_command`]): the pinned keys are
 //! readable; the envelope carries a seal; it is a JWS of `typ`
@@ -139,6 +142,31 @@ pub fn command_claims(
     }
 }
 
+/// The id of the command an envelope's seal is for, or `None` when it carries
+/// no controller seal. A relay reads it to pass the command on under the id
+/// core gave it (zaru ITEM-1864). Nothing is verified here: the edge does.
+pub fn sealed_command_id(envelope: &SealEnvelope) -> Option<uuid::Uuid> {
+    #[derive(Deserialize)]
+    struct Id {
+        jti: uuid::Uuid,
+    }
+    let token = std::str::from_utf8(&envelope.signature).ok()?;
+    let header = jsonwebtoken::decode_header(token).ok()?;
+    if header.typ.as_deref() != Some(EDGE_COMMAND_TYP) {
+        return None;
+    }
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.split('.').nth(1)?)
+        .ok()?;
+    serde_json::from_slice::<Id>(&claims).ok().map(|id| id.jti)
+}
+
+/// A pinned keys document as the `ChallengeNode` response metadata carries
+/// it: base64url without padding.
+pub fn keys_metadata(document: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(document)
+}
+
 /// Seals edge commands with the SEAL issuer key, and answers the keys an
 /// edge pins at enrolment.
 pub struct EdgeCommandSigner {
@@ -161,7 +189,7 @@ impl EdgeCommandSigner {
     /// [`Self::pinned_keys_document`] as the `ChallengeNode` response
     /// metadata carries it: base64url without padding.
     pub fn pinned_keys_metadata(&self) -> String {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.pinned_keys_document())
+        keys_metadata(&self.pinned_keys_document())
     }
 
     /// Seal `inv` for the edge `node_id`: the seal replaces the inner
@@ -185,7 +213,7 @@ impl EdgeCommandSigner {
 /// Why an edge refuses a command's seal.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CommandSealError {
-    #[error("this edge has no pinned controller key; enrol it again")]
+    #[error("this edge has no pinned controller key; if it never had one, it takes one when it next renews its token")]
     NoPinnedKey,
     #[error("this edge's pinned controller keys are unreadable: {0}")]
     BadPinnedKeys(String),
@@ -199,6 +227,30 @@ pub enum CommandSealError {
     Replayed,
 }
 
+/// The issuer and the keys of a pinned keys document.
+fn read_keys_document(document: &str) -> Result<(String, JwkSet), CommandSealError> {
+    let doc: serde_json::Value = serde_json::from_str(document)
+        .map_err(|e| CommandSealError::BadPinnedKeys(e.to_string()))?;
+    let iss = doc
+        .get("iss")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CommandSealError::BadPinnedKeys("no iss".to_string()))?
+        .to_string();
+    let keys: JwkSet =
+        serde_json::from_value(doc).map_err(|e| CommandSealError::BadPinnedKeys(e.to_string()))?;
+    Ok((iss, keys))
+}
+
+/// Whether `document` can be pinned: it names an issuer and at least one key.
+pub fn check_keys_document(document: &str) -> Result<(), CommandSealError> {
+    let (_, keys) = read_keys_document(document)?;
+    if keys.keys.is_empty() {
+        return Err(CommandSealError::BadPinnedKeys("no keys".to_string()));
+    }
+    Ok(())
+}
+
 /// Verify the controller's seal on `inv` for this edge, `node_id`, against
 /// `pinned`, the pinned keys document (`None` when the edge has none).
 /// Answers the seal's claims; the caller admits each `jti` once.
@@ -210,16 +262,7 @@ pub fn verify_command(
     let pinned = pinned
         .filter(|p| !p.trim().is_empty())
         .ok_or(CommandSealError::NoPinnedKey)?;
-    let doc: serde_json::Value =
-        serde_json::from_str(pinned).map_err(|e| CommandSealError::BadPinnedKeys(e.to_string()))?;
-    let iss = doc
-        .get("iss")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| CommandSealError::BadPinnedKeys("no iss".to_string()))?
-        .to_string();
-    let keys: JwkSet =
-        serde_json::from_value(doc).map_err(|e| CommandSealError::BadPinnedKeys(e.to_string()))?;
+    let (iss, keys) = read_keys_document(pinned)?;
 
     let envelope = inv
         .seal_envelope
@@ -299,7 +342,7 @@ impl ReplayGuard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::domain::node_config::SealConfig;
 
@@ -307,7 +350,7 @@ mod tests {
     // production.
     const TEST_RSA_PRIVATE_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAmWtpvUNARl+B9DenjbtDMcwfwkX4k7xYgkbLBJ7ON2VUPEfx\nHfOe50KqxX6AJzvHIaEWyOPM/J4YYIzO12nNzjKRElPSp5PDDigKYJePhxPl1bQn\nrY2A/L1GaVWx2rDjZqtldjJiuOI6CdsDT+GF+Twd1O4H2OMhYk6iATQqGzJQxKnd\nHEMdQqFa2NhDpuyEl9xhcUUVUboQR0+a8hfdoNTqhedK2ImTQ0JDFwt5e1c/XCLT\nj5PWfKJeHxqBYrt2hPgo8fjE0S6BX2fCOqUQ//4kPyI0ik5AZAOZ0o2RSEZn0Gei\nW3HiUl0kIMDuIMD12AMjzN5ePcHcl39zq96syQIDAQABAoIBAAEnNkNJUYPRDSzj\n6N6BEZeAp5WrVdIEhQLiR0dJXqhJ/4qD+CkWzpr2J0Lv6qmXIqYaLub+UzqqJBgp\nFdGIsFyK9T6egbTnilWcitSEXqM0zMdltix03/PQE4y+5bo/FkAvT3EEe5Kx4o8/\n64SDhqjwM3e/eRGRAJQVzOuiAIB5oy2JdDxa0JZXHU8ilKahu2GjpBAGajLD5T17\nZjHKsIfLJAQSqfxfCMnBIhqLVlUuWDoEIoBKv6bGHC7D6ElxvZRpb9JFuuigs/l5\n8rg+R7bv+7Uz9P0FVyyLFRt5puQJa1SuwgHhfK0KDnssWbeJhVXvmeSa3Z2cl0Wp\nbWT/XgECgYEA0iCyFhn3hnLlXBJHZGlTm/6qJpcSX9fIoLKMm1/GEXHJqSqyhWdE\nC7vJOkySHbNQ36sxxI+P2DteaEZMMwimzNFmw7Em1g334eTmXAhr/1qrFWzjysTN\nJWlsDfh7uDg/RO52P0kK723uvIrh82lf5Dva3wt99TH/R3TzLKXNbEsCgYEAuul/\nbE4glHKI9v4OZowrhBMnNCjpHMzS0aMLKpsu07ZVPn1HKnqxtt4IioiHQ9O0UcV6\nbXSYLhf42VxJYZ4xQ7uDGeB0Z84Pkd+d1S7ughV7QgweaIHmfAQAg+iSolOlcvyz\nM58zShVXiSaqzNp75Ai1tjkbuo/HWgLwvIDydrsCgYEAkwQXNYlzepkWykVrt+BN\nhD44lAls7KvQDkb+Q5NNxFTFkFt0TgwDOuZnEygRr0APnH5tsqXzMYnQMsrEc4xh\nD7qO2OowTuG1BlKdrdSioyWvv6zQ78Sj98H7vQaWoTyRX8wr5XlYck6LE1VkY2bd\nlZUfPKEQvqX9guRbY2iaAmMCgYA5Ptpv6V3BGXMpcpYmgjexs8wGBaGf2HuZCT6a\nRf0JioaBJQ1uzTUwtMAY7ce/1k8b3EeqzlLtixoEOGehJjogbIWynzQHtuy92KcW\na9FQthOSHvQRPffBc9hUjh6a6NN7bDnWTaP/xJmSv+z/4MqhBKnirYr4kKCVyODC\nWxvnkQKBgQDAL4bBoWRBtJJHLmMMgweY421W497kl4BvAiur36WT99fknp5ktqRU\nPxTp4+a+lU1gc393kfJvUeIVYX1vJs0tS+YkNVpCrC5hBmVaemd5Vav1q13+/sZ/\ncpc0iRy0EDCDXsAbf/guJdqShW1x1cB1moHFiM+8FsM80SsAZavjnQ==\n-----END RSA PRIVATE KEY-----";
 
-    fn pem() -> String {
+    pub(crate) fn pem() -> String {
         TEST_RSA_PRIVATE_PEM.to_string()
     }
 

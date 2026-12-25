@@ -29,7 +29,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use aegis_orchestrator_core::application::file_operations_service::{
-    FileOperationsError, FileOperationsService,
+    FileOperationsError, FileOperationsService, MovePathError,
 };
 use aegis_orchestrator_core::domain::events::StorageEvent;
 use aegis_orchestrator_core::domain::fsal::{AegisFSAL, EventPublisher};
@@ -242,11 +242,18 @@ async fn moving_a_missing_path_is_not_found_with_the_callers_path() {
 
     let result = world
         .service
-        .move_path(&world.volume_id, &tenant(), OWNER, "/gone.txt", "/here.txt")
+        .move_path(
+            &world.volume_id,
+            &tenant(),
+            OWNER,
+            "/gone.txt",
+            "/here.txt",
+            false,
+        )
         .await;
 
     match result {
-        Err(FileOperationsError::NotFound(path)) => {
+        Err(MovePathError::File(FileOperationsError::NotFound(path))) => {
             assert_eq!(path, "/gone.txt");
             world.assert_no_storage_path(&path);
         }

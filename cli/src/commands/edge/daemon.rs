@@ -242,7 +242,9 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
         // and a failed one is retried each minute. The reconnect loop reads
         // the token from disk, so a refresh takes effect on the next connect.
         let renew_dir = state_dir.clone();
+        let (renewed, first_renewal) = tokio::sync::oneshot::channel::<()>();
         let renewal = tokio::spawn(async move {
+            let mut renewed = Some(renewed);
             loop {
                 let wait = match super::token::refresh_in(&renew_dir).await {
                     Ok(exp) => {
@@ -254,11 +256,24 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
                         TOKEN_RENEW_RETRY
                     }
                 };
+                if let Some(renewed) = renewed.take() {
+                    let _ = renewed.send(());
+                }
                 tokio::time::sleep(wait).await;
             }
         });
+        // zaru ITEM-1864: an edge takes the controller's keys at a renewal. One
+        // that never had any connects after the first renewal, or after the
+        // wait when that does not answer.
+        let unpinned = matches!(super::pinned_keys::held(&state_dir), Ok(None));
+        let connected = async move {
+            if unpinned {
+                let _ = tokio::time::timeout(FIRST_RENEWAL_WAIT, first_renewal).await;
+            }
+            run_edge_daemon(lifecycle_cfg).await
+        };
         let res = tokio::select! {
-            res = run_edge_daemon(lifecycle_cfg) => {
+            res = connected => {
                 // run_edge_daemon's outer loop is unconditional — it only
                 // returns if it fails before entering the loop. Surface the
                 // error to the operator.
@@ -278,6 +293,9 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
 /// soon it retries a failed renewal (ADR-157 D1).
 const TOKEN_RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 const TOKEN_RENEW_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long an edge without the controller's keys waits for its first renewal
+/// before it connects.
+const FIRST_RENEWAL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Lower bound (inclusive) for `spec.cluster.heartbeat_interval_secs`.
 const MIN_HEARTBEAT_INTERVAL_SECS: u64 = 1;

@@ -2298,11 +2298,19 @@ mod deny_by_default_orchestrator_2_seal_tests;
 
 /// `GET /v1/seal/jwks`: the key this node signs SEAL security tokens with,
 /// as a JWKS (the JWKS roll). Unauthenticated: public keys, read by the SEAL
-/// gateway and by every service that verifies this deployment's tokens.
+/// gateway and by every service that verifies this deployment's tokens. The
+/// key statement an edge reads goes with it (zaru ITEM-2138).
 pub(crate) async fn seal_jwks_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let issuer = &state.seal_issuer;
+    let document = issuer
+        .published_jwks(chrono::Utc::now().timestamp())
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "the key statement could not be signed");
+            issuer.jwks()
+        });
     (
         [(header::CACHE_CONTROL, "public, max-age=300")],
-        Json(state.seal_jwks.as_ref().clone()),
+        Json(document),
     )
 }
 

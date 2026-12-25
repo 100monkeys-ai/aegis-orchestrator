@@ -58,6 +58,10 @@ pub fn init_metrics(
     crate::application::container_step_metrics::register_container_step_metrics();
 
     tracing::info!("Metrics exporter listening on {}", addr);
+
+    // What the server has and uses, which nothing else reports.
+    #[cfg(target_os = "linux")]
+    crate::infrastructure::host_metrics::spawn_host_metrics();
     Ok(())
 }
 

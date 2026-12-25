@@ -192,6 +192,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
 
+pub mod left_uploads;
+
 /// AegisFSAL errors
 #[derive(Debug, Error)]
 pub enum FsalError {
@@ -1250,6 +1252,24 @@ impl AegisFSAL {
         data: &[u8],
         admission: &UserWriteAdmission,
     ) -> Result<(), FsalError> {
+        self.write_at_for_user(volume, user_id, path, 0, data, admission)
+            .await
+    }
+
+    /// Lay `data` at `offset` of the file at `path` in a person's own
+    /// `volume`, as [`Self::write_for_user`] writes a whole one: at 0 the
+    /// file is created, or emptied; further on it is one that is there and
+    /// holds `offset` bytes, so with `data` it is `offset` and `data` long.
+    /// `admission` holds the file the write is part of.
+    pub async fn write_at_for_user(
+        &self,
+        volume: &Volume,
+        user_id: &str,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        admission: &UserWriteAdmission,
+    ) -> Result<(), FsalError> {
         let start = std::time::Instant::now();
         let path = self.user_path(path, true)?;
         let full_path = self.routed_own_path(volume, &path);
@@ -1258,8 +1278,14 @@ impl AegisFSAL {
         if let Some(gate) = gate.as_mut() {
             gate.barrier().await?;
         }
-        let handle = self.storage_provider.create_file(&full_path, 0o644).await?;
-        let written = self.storage_provider.write_at(&handle, 0, data).await;
+        let handle = if offset == 0 {
+            self.storage_provider.create_file(&full_path, 0o644).await?
+        } else {
+            self.storage_provider
+                .open_file(&full_path, OpenMode::WriteOnly)
+                .await?
+        };
+        let written = self.storage_provider.write_at(&handle, offset, data).await;
         let _ = self.storage_provider.close_file(&handle).await;
         if let Some(gate) = gate.as_mut() {
             gate.created(&full_path, crate::domain::storage::FileType::File);
@@ -1272,7 +1298,7 @@ impl AegisFSAL {
                 return Err(e.into());
             }
         };
-        self.record_user_write(admission, data.len() as u64);
+        self.record_user_write(admission, offset + data.len() as u64);
 
         self.event_publisher
             .publish_storage_event(StorageEvent::FileWritten {
@@ -1281,7 +1307,7 @@ impl AegisFSAL {
                 user_id: Some(user_id.to_string()),
                 volume_id: volume.id,
                 path,
-                offset: 0,
+                offset,
                 bytes_written: bytes_written as u64,
                 duration_ms: start.elapsed().as_millis() as u64,
                 written_at: Utc::now(),
@@ -1296,9 +1322,10 @@ impl AegisFSAL {
     /// Delete the file or the directory at `path` in a person's own
     /// `volume`, as [`Self::delete_file`] and [`Self::delete_directory`]
     /// delete an execution's: from the write-back queue when it holds it,
-    /// otherwise from storage after what the queue holds, as a file and,
-    /// when there is no such file, as a directory. The volume's count is
-    /// read again in full. Emits `FileDeleted` naming `user_id`.
+    /// otherwise from storage after what the queue holds, as the
+    /// directory storage says it is, with everything in it, or as a file and,
+    /// when there is no such file, as a directory. The volume's count is read
+    /// again in full. Emits `FileDeleted` naming `user_id`.
     pub async fn delete_for_user(
         &self,
         volume: &Volume,
@@ -1319,11 +1346,19 @@ impl AegisFSAL {
             if let Some(gate) = gate.as_mut() {
                 gate.barrier().await?;
             }
-            match self.storage_provider.delete_file(&full_path).await {
-                Err(StorageError::FileNotFound(_)) | Err(StorageError::NotFound(_)) => {
-                    self.storage_provider.delete_directory(&full_path).await?
+            let is_directory = matches!(
+                self.storage_provider.stat(&full_path).await,
+                Ok(attrs) if attrs.file_type == crate::domain::storage::FileType::Directory
+            );
+            if is_directory {
+                self.storage_provider.delete_directory(&full_path).await?;
+            } else {
+                match self.storage_provider.delete_file(&full_path).await {
+                    Err(StorageError::FileNotFound(_)) | Err(StorageError::NotFound(_)) => {
+                        self.storage_provider.delete_directory(&full_path).await?
+                    }
+                    other => other?,
                 }
-                other => other?,
             }
             if let Some(gate) = gate.as_mut() {
                 gate.removed(&full_path);
@@ -1359,6 +1394,23 @@ impl AegisFSAL {
         from: &str,
         to: &str,
     ) -> Result<(), FsalError> {
+        self.move_for_user(volume, user_id, from, to, true).await
+    }
+
+    /// Move `from` to `to` as [`Self::rename_for_user`] does, over a file at
+    /// `to` only when the caller says `replace`: otherwise, and always for a
+    /// folder or `from` itself at `to`, nothing moves and the answer is
+    /// `StorageError::AlreadyExists(to)`. Storage's own move replaces without
+    /// a word, so `to` is looked up right before it, under the volume's
+    /// write-back gate where it has one.
+    pub async fn move_for_user(
+        &self,
+        volume: &Volume,
+        user_id: &str,
+        from: &str,
+        to: &str,
+        replace: bool,
+    ) -> Result<(), FsalError> {
         let from = self.user_path(from, true)?;
         let to = self.user_path(to, true)?;
         let from_full = self.routed_own_path(volume, &from);
@@ -1367,6 +1419,17 @@ impl AegisFSAL {
         let mut gate = self.write_back_gate(volume).await?;
         if let Some(gate) = gate.as_mut() {
             gate.barrier().await?;
+        }
+        match self.storage_provider.stat(&to_full).await {
+            Ok(there)
+                if !replace
+                    || from == to
+                    || there.file_type == crate::domain::storage::FileType::Directory =>
+            {
+                return Err(StorageError::AlreadyExists(to).into());
+            }
+            Ok(_) | Err(StorageError::FileNotFound(_) | StorageError::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
         }
         self.storage_provider.rename(&from_full, &to_full).await?;
         if let Some(gate) = gate.as_mut() {
@@ -4269,6 +4332,11 @@ mod tests {
         ) -> Result<Vec<Volume>, crate::domain::repository::RepositoryError> {
             self.inner.find_expired().await
         }
+        async fn find_owned_by_people(
+            &self,
+        ) -> Result<Vec<Volume>, crate::domain::repository::RepositoryError> {
+            self.inner.find_owned_by_people().await
+        }
         async fn find_by_ownership(
             &self,
             ownership: &crate::domain::volume::VolumeOwnership,
@@ -5040,6 +5108,44 @@ mod person_volume_tests {
             "{refused:?}"
         );
         assert!(publisher.0.lock().is_empty());
+    }
+
+    /// ITEM-97: a folder is deleted with what it holds. Storage refuses to
+    /// delete a folder as a file, the filer only when it is not empty, so
+    /// trying the file first answered an error for every folder in use.
+    #[tokio::test]
+    async fn a_person_deletes_a_folder_with_what_it_holds() {
+        use crate::infrastructure::storage::LocalHostStorageProvider;
+        use std::collections::HashMap;
+
+        let vol = make_available_persistent_volume("alice");
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Arc::new(InMemoryVolumeRepository::new());
+        repo.save(&vol).await.unwrap();
+        let fsal = AegisFSAL::new(
+            Arc::new(LocalHostStorageProvider::new(dir.path()).unwrap()),
+            repo as Arc<dyn crate::domain::repository::VolumeRepository>,
+            Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            Arc::new(CapturingPublisher::default()),
+        );
+        let volume = fsal
+            .authorize_for_user(&vol.tenant_id, "alice", &vol.id)
+            .await
+            .unwrap();
+        let routed = fsal.routed_own_path(&volume, "/letters");
+        let letters = dir.path().join(routed.trim_start_matches('/'));
+        std::fs::create_dir_all(letters.join("old")).unwrap();
+        std::fs::write(letters.join("old/a.txt"), b"a").unwrap();
+        std::fs::write(letters.join("b.txt"), b"b").unwrap();
+
+        fsal.delete_for_user(&volume, "alice", "/letters/b.txt")
+            .await
+            .expect("a file is deleted");
+        assert!(letters.join("old/a.txt").exists());
+        fsal.delete_for_user(&volume, "alice", "/letters")
+            .await
+            .expect("a folder is deleted");
+        assert!(!letters.exists());
     }
 
     /// AEGIS ADR-079 SD2 (DEC-79 CLAUSE-722): a person's write, move and

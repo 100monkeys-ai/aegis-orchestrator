@@ -244,4 +244,26 @@ impl HostApplyStore for PgHostApplyStore {
             .map(|r| Ok((r.try_get("host")?, r.try_get("version")?)))
             .collect()
     }
+
+    async fn approved_as_enrolled(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        version: i32,
+    ) -> anyhow::Result<Vec<String>> {
+        // A spoke has no row in edge_daemons: it gets a new id each time it is
+        // registered, with its host key pinned.
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT a.host FROM host_state_host_applies a \
+             LEFT JOIN edge_daemons e ON e.node_id::text = a.host \
+             WHERE a.tenant_id = $1 AND a.state_name = $2 AND a.version = $3 \
+               AND (e.node_id IS NULL OR a.created_at >= e.enrolled_at) \
+             ORDER BY a.host",
+        )
+        .bind(tenant.as_str())
+        .bind(name)
+        .bind(version)
+        .fetch_all(&self.pool)
+        .await?)
+    }
 }

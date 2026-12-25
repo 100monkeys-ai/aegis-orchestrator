@@ -12,7 +12,9 @@ use futures::StreamExt;
 use sha2::Digest;
 use uuid::Uuid;
 
-use aegis_orchestrator_core::application::file_operations_service::FileOperationsError;
+use aegis_orchestrator_core::application::file_operations_service::{
+    FileOperationsError, UploadPiece, UploadPieceError, UPLOAD_PIECE_MAX_BYTES,
+};
 use aegis_orchestrator_core::application::user_volume_service::{
     QuotaReading, UserVolumeError, VolumeWithUsage, CHAT_ATTACHMENTS_VOLUME_NAME,
 };
@@ -45,10 +47,29 @@ pub(crate) struct FilePathQuery {
     pub path: String,
 }
 
+/// Where one piece of a file belongs: at `offset` of a file of `total` bytes
+/// at `path`. `upload_id` is the sender's, one for each file.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct UploadPieceQuery {
+    pub path: String,
+    pub upload_id: Uuid,
+    pub offset: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct AbandonUploadQuery {
+    pub path: String,
+    pub upload_id: Uuid,
+}
+
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct MovePathRequest {
     pub from: String,
     pub to: String,
+    /// Replace a file already at `to`; without it such a move is refused.
+    #[serde(default)]
+    pub replace: bool,
 }
 
 // ============================================================================
@@ -373,6 +394,10 @@ pub(crate) async fn stat_file(
 }
 
 /// GET /v1/volumes/:id/files/download
+///
+/// The file is read from storage a part at a time, as the client takes it. A
+/// part that cannot be read breaks the answer off before its announced
+/// length, so the client sees a failure and not a shorter file.
 pub(crate) async fn download_file(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
@@ -386,17 +411,68 @@ pub(crate) async fn download_file(
     let owner = owner_of(identity);
     let vol_id = VolumeId(id);
 
-    let content = state
-        .file_operations_service
-        .read_file(&vol_id, &tenant_id, &owner, &params.path)
+    let service = state.file_operations_service.clone();
+    let file = service
+        .open_file(&vol_id, &tenant_id, &owner, &params.path)
         .await
         .map_err(|e| file_ops_error_response("GET /v1/volumes/{id}/files/download", &vol_id, e))?;
 
-    Ok((
-        [(axum::http::header::CONTENT_TYPE, content.content_type)],
-        content.data,
-    )
-        .into_response())
+    let headers = [
+        (header::CONTENT_TYPE, file.content_type.clone()),
+        (header::CONTENT_LENGTH, file.size_bytes.to_string()),
+    ];
+    let parts = futures::stream::try_unfold(0u64, move |offset| {
+        let (service, file, owner) = (service.clone(), file.clone(), owner.clone());
+        async move {
+            if offset >= file.size_bytes {
+                return Ok::<_, FileOperationsError>(None);
+            }
+            let part = service.read_part(&file, &owner, offset).await?;
+            let next = offset + part.len() as u64;
+            Ok(Some((axum::body::Bytes::from(part), next)))
+        }
+    });
+    let body = axum::body::Body::from_stream(parts);
+    Ok((headers, body).into_response())
+}
+
+/// GET /v1/volumes/:id/files/zip (ADR-079 SD3, ITEM-97)
+///
+/// The folder at `path` as a ZIP, made while it is sent, so its length is not
+/// announced. What cannot be read breaks the answer off, so the client sees a
+/// failure and not a ZIP that lacks a file.
+pub(crate) async fn download_folder(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    Path(id): Path<Uuid>,
+    Query(params): Query<FilePathQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    scope_guard.require("volume:read")?;
+    let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
+    let tenant_id = tenant_id_from_identity(Some(identity));
+    let owner = owner_of(identity);
+    let vol_id = VolumeId(id);
+
+    let service = state.file_operations_service.clone();
+    let zip = service
+        .open_folder(&vol_id, &tenant_id, &owner, &params.path)
+        .await
+        .map_err(|e| file_ops_error_response("GET /v1/volumes/{id}/files/zip", &vol_id, e))?;
+
+    let parts = futures::stream::try_unfold((service, zip), move |(service, mut zip)| async move {
+        match service.next_of_zip(&mut zip).await {
+            Ok(Some(part)) => Ok(Some((axum::body::Bytes::from(part), (service, zip)))),
+            Ok(None) => Ok(None),
+            Err(e) => {
+                tracing::error!(volume_id = %vol_id, error = %e, "a folder's ZIP was broken off");
+                Err(e)
+            }
+        }
+    });
+    let body = axum::body::Body::from_stream(parts);
+    let headers = [(header::CONTENT_TYPE, "application/zip")];
+    Ok((headers, body).into_response())
 }
 
 /// Reject paths containing `..`, absolute prefixes, backslashes, a `.` or
@@ -804,6 +880,107 @@ pub(crate) async fn upload_file(
     })))
 }
 
+/// The answer to a piece that was not taken: 409 with the bytes that have
+/// arrived when one is missing before it, 422 when it does not lie in the
+/// file, and otherwise the file API's own.
+fn upload_piece_error_response(
+    volume_id: &VolumeId,
+    e: UploadPieceError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let message = e.to_string();
+    match e {
+        UploadPieceError::OutOfOrder { received, .. } => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": message, "received": received})),
+        ),
+        UploadPieceError::OutsideFile => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"error": message})),
+        ),
+        UploadPieceError::File(e) => {
+            file_ops_error_response("POST /v1/volumes/{id}/files/upload/pieces", volume_id, e)
+        }
+    }
+}
+
+/// POST /v1/volumes/:id/files/upload/pieces (ADR-079 SD3, ITEM-97)
+///
+/// One piece of a file too large for one request, as raw bytes, at most
+/// [`UPLOAD_PIECE_MAX_BYTES`]. Pieces come one after another, and the file is
+/// at its path once the last has arrived. Answers how many bytes have.
+pub(crate) async fn upload_piece(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    Path(id): Path<Uuid>,
+    Query(params): Query<UploadPieceQuery>,
+    request: Request,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    scope_guard.require("volume:write")?;
+    let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
+    let tenant_id = tenant_id_from_identity(Some(identity));
+    let owner = owner_of(identity);
+    let tier = zaru_tier_of(identity);
+    let vol_id = VolumeId(id);
+
+    validate_dest_path(&params.path)?;
+    let max_file_size = resolve_max_file_size_bytes(&tier).ok_or_else(|| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "no upload size limit configured for caller tier"
+            })),
+        )
+    })?;
+    if params.total > max_file_size {
+        return Err(payload_too_large_response(max_file_size));
+    }
+    let data = read_body_capped(request.into_body(), UPLOAD_PIECE_MAX_BYTES).await?;
+
+    let piece = UploadPiece {
+        upload_id: params.upload_id,
+        path: &params.path,
+        offset: params.offset,
+        total: params.total,
+        data: &data,
+    };
+    let received = state
+        .file_operations_service
+        .write_piece(&vol_id, &tenant_id, &owner, &piece, max_file_size)
+        .await
+        .map_err(|e| upload_piece_error_response(&vol_id, e))?;
+    Ok(Json(serde_json::json!({
+        "received": received,
+        "complete": received == params.total,
+    })))
+}
+
+/// DELETE /v1/volumes/:id/files/upload/pieces
+///
+/// Gives an upload up: the pieces that have arrived are deleted.
+pub(crate) async fn abandon_upload(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    Path(id): Path<Uuid>,
+    Query(params): Query<AbandonUploadQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    scope_guard.require("volume:write")?;
+    let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
+    let tenant_id = tenant_id_from_identity(Some(identity));
+    let owner = owner_of(identity);
+    let vol_id = VolumeId(id);
+
+    state
+        .file_operations_service
+        .abandon_upload(&vol_id, &tenant_id, &owner, &params.path, params.upload_id)
+        .await
+        .map(|_| Json(serde_json::json!({"success": true})))
+        .map_err(|e| {
+            file_ops_error_response("DELETE /v1/volumes/{id}/files/upload/pieces", &vol_id, e)
+        })
+}
+
 /// DELETE /v1/volumes/:id/files
 pub(crate) async fn delete_path(
     State(state): State<Arc<AppState>>,
@@ -848,7 +1025,29 @@ pub(crate) async fn mkdir(
         .map_err(|e| file_ops_error_response("POST /v1/volumes/{id}/files/mkdir", &vol_id, e))
 }
 
+/// The answer to a move that moved nothing: 409 when something is at its
+/// target, and otherwise the file API's own.
+fn move_path_error_response(
+    volume_id: &VolumeId,
+    e: aegis_orchestrator_core::application::file_operations_service::MovePathError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    use aegis_orchestrator_core::application::file_operations_service::MovePathError;
+
+    match e {
+        MovePathError::Taken(_) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": e.to_string()})),
+        ),
+        MovePathError::File(e) => {
+            file_ops_error_response("POST /v1/volumes/{id}/files/move", volume_id, e)
+        }
+    }
+}
+
 /// POST /v1/volumes/:id/files/move
+///
+/// A file already at the target is replaced only when the body says
+/// `"replace": true`; otherwise the answer is 409 and nothing has moved.
 pub(crate) async fn move_path(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
@@ -864,10 +1063,17 @@ pub(crate) async fn move_path(
 
     state
         .file_operations_service
-        .move_path(&vol_id, &tenant_id, &owner, &body.from, &body.to)
+        .move_path(
+            &vol_id,
+            &tenant_id,
+            &owner,
+            &body.from,
+            &body.to,
+            body.replace,
+        )
         .await
         .map(|_| Json(serde_json::json!({"success": true})))
-        .map_err(|e| file_ops_error_response("POST /v1/volumes/{id}/files/move", &vol_id, e))
+        .map_err(|e| move_path_error_response(&vol_id, e))
 }
 
 #[cfg(test)]
@@ -930,6 +1136,21 @@ mod tests {
     fn sniff_upload_mime_uses_content_not_extension() {
         let png_magic = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
         assert_eq!(sniff_upload_mime(png_magic), "image/png");
+    }
+
+    #[test]
+    fn a_move_onto_a_taken_name_answers_409_and_replaces_only_when_told() {
+        use aegis_orchestrator_core::application::file_operations_service::MovePathError;
+
+        let id = VolumeId::new();
+        let (status, Json(body)) =
+            move_path_error_response(&id, MovePathError::Taken("/b.txt".to_string()));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "already exists: /b.txt");
+
+        let asked = |body: &str| serde_json::from_str::<MovePathRequest>(body).unwrap();
+        assert!(!asked(r#"{"from":"/a","to":"/b"}"#).replace);
+        assert!(asked(r#"{"from":"/a","to":"/b","replace":true}"#).replace);
     }
 
     #[test]
@@ -1654,16 +1875,13 @@ mod tests {
             }
         }
 
-        /// The upload route's answer to writing `data` at `path` in a
-        /// volume of `OWNER` whose quota is `size_limit_bytes`, and whether
-        /// the volume holds the file afterwards.
-        async fn upload(
+        /// A volume of `OWNER` whose quota is `size_limit_bytes`: its id, its
+        /// directory under `dir`, and the service the routes call.
+        async fn volume_in(
+            dir: &tempfile::TempDir,
             size_limit_bytes: u64,
             unreadable: bool,
-            path: &str,
-            data: &[u8],
-        ) -> (Result<(), (StatusCode, serde_json::Value)>, bool) {
-            let dir = tempfile::tempdir().unwrap();
+        ) -> (VolumeId, PathBuf, FileOperationsService) {
             let root = dir.path().to_path_buf();
             let volumes = Arc::new(InMemoryVolumeRepository::new());
             let id = VolumeId::new();
@@ -1697,6 +1915,20 @@ mod tests {
                 Arc::new(InMemoryExecutionRepository::new()),
                 Arc::new(InMemoryAgentRepository::new()),
             );
+            (id, volume_root, service)
+        }
+
+        /// The upload route's answer to writing `data` at `path` in a
+        /// volume of `OWNER` whose quota is `size_limit_bytes`, and whether
+        /// the volume holds the file afterwards.
+        async fn upload(
+            size_limit_bytes: u64,
+            unreadable: bool,
+            path: &str,
+            data: &[u8],
+        ) -> (Result<(), (StatusCode, serde_json::Value)>, bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let (id, volume_root, service) = volume_in(&dir, size_limit_bytes, unreadable).await;
 
             let answer = service
                 .write_file(&id, &tenant(), OWNER, path, data, 1024)
@@ -1754,6 +1986,39 @@ mod tests {
 
             assert_eq!(answer, Ok(()), "a 10-byte write to an empty 16-byte volume");
             assert!(holds, "the admitted write is not in the volume");
+        }
+
+        /// What the upload route does with a body, then what the download
+        /// route answers (ITEM-97): the bytes of a picture and of a document,
+        /// neither of them text, under names with a space, an umlaut and a
+        /// folder.
+        #[tokio::test]
+        async fn a_picture_and_a_document_come_out_as_they_went_in() {
+            let png: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\x00";
+            let pdf: &[u8] = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n\x00\xff";
+            let dir = tempfile::tempdir().unwrap();
+            let (id, _, service) = volume_in(&dir, 1024 * 1024, false).await;
+            for (path, bytes) in [
+                ("a.png", png),
+                ("Übersicht März.png", png),
+                ("Müller 1/Bericht März.pdf", pdf),
+            ] {
+                assert!(super::super::validate_dest_path(path).is_ok(), "{path}");
+                let body = axum::body::Body::from(bytes);
+                let data = super::super::read_body_capped(body, 1024).await.unwrap();
+                service
+                    .write_file(&id, &tenant(), OWNER, path, &data, 1024)
+                    .await
+                    .unwrap();
+
+                // The page asks for a file by its path from the volume's root.
+                let asked = format!("/{path}");
+                let file = service
+                    .read_file(&id, &tenant(), OWNER, &asked)
+                    .await
+                    .unwrap();
+                assert_eq!(file.data, bytes, "{path} came out changed");
+            }
         }
     }
 }

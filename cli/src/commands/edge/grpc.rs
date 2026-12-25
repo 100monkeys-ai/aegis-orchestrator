@@ -13,7 +13,7 @@
 //!   node.key             32-byte Ed25519 secret (mode 0600)
 //!   node.key.pub         32-byte Ed25519 public (informational)
 //!   node.token           NodeSecurityToken (RS256 JWT)
-//!   enrollment.jwt       one-time enrollment JWT (consumed at bootstrap)
+//!   enrollment.jwt       one-time enrollment JWT (removed once enrolled)
 //!   aegis-config.yaml    NodeConfig manifest (controller endpoint lives here)
 //!   archive/             rotated-out keypairs awaiting --keep-old expiry
 //! ```
@@ -390,19 +390,20 @@ pub fn edge_daemon_appears_running() -> bool {
     }
 }
 
-/// Issue a `RotateEdgeKey` RPC against the controller and return the response.
+/// Issue a `RotateEdgeKey` RPC against the controller. Answers the response
+/// and the controller keys it offers in its metadata, if any.
 pub async fn call_rotate(
     endpoint: &str,
     req: RotateEdgeKeyRequest,
-) -> Result<RotateEdgeKeyResponse> {
+) -> Result<(RotateEdgeKeyResponse, Option<String>)> {
     let channel = connect_controller(endpoint).await?;
     let mut client = NodeClusterServiceClient::new(channel);
     let resp = client
         .rotate_edge_key(tonic::Request::new(req))
         .await
-        .context("RotateEdgeKey RPC failed")?
-        .into_inner();
-    Ok(resp)
+        .context("RotateEdgeKey RPC failed")?;
+    let offered = super::handshake::controller_keys_from_metadata(resp.metadata());
+    Ok((resp.into_inner(), offered))
 }
 
 #[cfg(test)]

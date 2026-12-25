@@ -71,6 +71,9 @@ use stripe_product::RecurringInterval;
 use crate::daemon::handlers::billing_time_limit::STRIPE_TIME_LIMIT;
 use crate::daemon::state::AppState;
 
+#[path = "customer_payments.rs"]
+pub(crate) mod customer_payments;
+
 // ── Stripe client helper ────────────────────────────────────────────────────
 
 /// Build a Stripe client from the resolved `BillingConfig`.
@@ -2329,6 +2332,48 @@ fn items_to_preview_items(
         .collect()
 }
 
+/// A line of Stripe's preview of the invoice a change makes.
+struct PreviewLine {
+    proration: bool,
+    /// When the time it is for starts, in seconds since the epoch.
+    starts: i64,
+    amount: i64,
+    /// Taken off `amount`. None on a proration, whose amount has it already.
+    discount: i64,
+}
+
+/// What a change charges at once: its prorations, and the whole price of a
+/// period that starts before `period_end`, the end of the one paid for. A
+/// change between monthly and yearly starts one at once (aa ITEM-381).
+fn charged_now(lines: &[PreviewLine], period_end: Option<i64>) -> i64 {
+    lines
+        .iter()
+        .filter(|line| line.proration || period_end.is_some_and(|end| line.starts < end))
+        .map(|line| line.amount - line.discount)
+        .sum()
+}
+
+/// What the next renewal costs, where the preview holds it: not when a new
+/// period starts at once.
+fn renewal_in(lines: &[PreviewLine], period_end: Option<i64>) -> Option<i64> {
+    let end = period_end?;
+    lines
+        .iter()
+        .filter(|line| !line.proration && line.starts >= end)
+        .map(|line| line.amount - line.discount)
+        .reduce(|sum, amount| sum + amount)
+}
+
+/// A preview whose amount is the whole of what is charged at once. The page
+/// tells by `charged_now_cents` that it need not guess (aa ITEM-381).
+#[derive(Debug, serde::Serialize)]
+struct WholeChargePreview {
+    #[serde(flatten)]
+    preview: TierChangePreview,
+    /// Below zero, it is left as credit and nothing is charged.
+    charged_now_cents: i64,
+}
+
 /// Convert a Unix timestamp to `chrono::DateTime<Utc>`. Returns `None` for
 /// invalid / out-of-range values.
 fn unix_to_utc(ts: i64) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -2489,24 +2534,27 @@ pub(crate) async fn preview_tier_change_handler(
                 }
             };
 
-            // `amount_due` on the upcoming invoice preview includes BOTH the
-            // proration lines AND the next period's full charge — Stripe's
+            // `amount_due` on the upcoming invoice preview includes BOTH what
+            // is charged now AND the next period's full charge — Stripe's
             // "upcoming invoice" concept rolls them together. We only want
-            // the immediate prorated delta here. The `proration` flag in
-            // async-stripe 1.0 is on `line.parent.subscription_item_details`.
-            let proration_total: i64 = preview_invoice
+            // the first here. The `proration` flag in async-stripe 1.0 is on
+            // `line.parent.subscription_item_details`.
+            let lines: Vec<PreviewLine> = preview_invoice
                 .lines
                 .data
                 .iter()
-                .filter(|l| {
-                    l.parent
+                .map(|l| PreviewLine {
+                    proration: l
+                        .parent
                         .as_ref()
                         .and_then(|p| p.subscription_item_details.as_ref())
-                        .map(|sid| sid.proration)
-                        .unwrap_or(false)
+                        .is_some_and(|sid| sid.proration),
+                    starts: l.period.start,
+                    amount: l.amount,
+                    discount: l.discount_amounts.iter().flatten().map(|d| d.amount).sum(),
                 })
-                .map(|l| l.amount)
-                .sum();
+                .collect();
+            let proration_total = charged_now(&lines, period_end_ts);
 
             let next_renewal = renewal_amount_cents(
                 &stripe,
@@ -2517,6 +2565,9 @@ pub(crate) async fn preview_tier_change_handler(
             .await
             .unwrap_or(0);
 
+            // The price list knows no discount; the preview does.
+            let next_renewal = renewal_in(&lines, period_end_ts).unwrap_or(next_renewal);
+
             let (action, seats_out) = if matches!(direction, TierChangeDirection::Upgrade) {
                 ("upgrade_immediate", body.seats)
             } else {
@@ -2526,13 +2577,16 @@ pub(crate) async fn preview_tier_change_handler(
 
             (
                 StatusCode::OK,
-                Json(TierChangePreview {
-                    target_tier: body.target_tier.clone(),
-                    action: action.into(),
-                    proration_amount_cents: proration_total,
-                    next_renewal_amount_cents: next_renewal,
-                    effective_at: None,
-                    seats: seats_out,
+                Json(WholeChargePreview {
+                    preview: TierChangePreview {
+                        target_tier: body.target_tier.clone(),
+                        action: action.into(),
+                        proration_amount_cents: proration_total,
+                        next_renewal_amount_cents: next_renewal,
+                        effective_at: None,
+                        seats: seats_out,
+                    },
+                    charged_now_cents: proration_total,
                 }),
             )
                 .into_response()
@@ -4534,6 +4588,51 @@ mod tests {
     #[test]
     fn product_name_to_tier_excludes_non_zaru() {
         assert_eq!(product_name_to_tier("Some Other Product"), None);
+    }
+
+    /// The amount shown before a change is confirmed is what the change
+    /// charges at once (aa ITEM-381). A change to yearly starts a new period
+    /// today, whose whole price Stripe does not mark as a proration; the next
+    /// renewal of a plan that keeps its dates is not charged today.
+    #[test]
+    fn a_change_shows_the_new_period_it_charges_at_once() {
+        let (today, renewal) = (1_800_000_000, 1_801_000_000);
+        let line = |proration, starts, amount| PreviewLine {
+            proration,
+            starts,
+            amount,
+            discount: 0,
+        };
+        let more_seats = [line(true, today, 700), line(false, renewal, 4_000)];
+        assert_eq!(charged_now(&more_seats, Some(renewal)), 700);
+        let to_yearly = [line(true, today, -1_000), line(false, today, 20_000)];
+        assert_eq!(charged_now(&to_yearly, Some(renewal)), 19_000);
+    }
+
+    /// A promotion code's discount is on the price of a period, new or next,
+    /// and already inside a proration (aa ITEM-381).
+    #[test]
+    fn a_change_shows_its_amounts_less_the_discount() {
+        let (today, renewal) = (1_800_000_000, 1_801_000_000);
+        let line = |proration, starts, amount, discount| PreviewLine {
+            proration,
+            starts,
+            amount,
+            discount,
+        };
+        let more_seats = [
+            line(true, today, 350, 0),
+            line(false, renewal, 4_000, 2_000),
+        ];
+        assert_eq!(charged_now(&more_seats, Some(renewal)), 350);
+        assert_eq!(renewal_in(&more_seats, Some(renewal)), Some(2_000));
+
+        let to_yearly = [
+            line(true, today, -500, 0),
+            line(false, today, 20_000, 10_000),
+        ];
+        assert_eq!(charged_now(&to_yearly, Some(renewal)), 9_500);
+        assert_eq!(renewal_in(&to_yearly, Some(renewal)), None);
     }
 
     #[test]

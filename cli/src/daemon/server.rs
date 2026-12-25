@@ -2376,8 +2376,18 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             anyhow::anyhow!(
                 "Failed to initialize SEAL token issuer from AEGIS_SEAL_PRIVATE_KEY: {e}"
             )
+        })?
+        // zaru ITEM-2138: set one of these only while the key is being changed.
+        .with_key_beside(
+            optional_seal_private_key("AEGIS_SEAL_NEXT_PRIVATE_KEY").as_deref(),
+            optional_seal_private_key("AEGIS_SEAL_PREVIOUS_PRIVATE_KEY").as_deref(),
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to read AEGIS_SEAL_NEXT_PRIVATE_KEY or \
+                 AEGIS_SEAL_PREVIOUS_PRIVATE_KEY: {e}"
+            )
         })?;
-    let seal_jwks = Arc::new(seal_issuer.jwks());
     let seal_issuer = Arc::new(seal_issuer);
     // zaru ITEM-1480 (Q-53; ADR-167 D1): the SEAL issuer key also seals every
     // command sent to an edge daemon, and an enrolling edge pins its keys.
@@ -3025,6 +3035,41 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ),
     );
 
+    // What an upload in pieces left that was never finished is deleted after
+    // a day (ITEM-97), by whichever node holds the duty. Deleting what is
+    // gone already changes nothing, so it carries no fence.
+    {
+        use aegis_orchestrator_core::domain::fsal::left_uploads;
+
+        let fsal = nfs_gateway.fsal().clone();
+        duty_runner.register(
+            aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::LEFT_UPLOAD_CLEANUP,
+            aegis_orchestrator_core::application::cluster::DutySchedule::every(
+                left_uploads::CLEANUP_INTERVAL,
+            ),
+            move |_fence| {
+                let fsal = fsal.clone();
+                async move {
+                    match fsal.remove_left_uploads(chrono::Utc::now()).await {
+                        Ok(pass) => {
+                            if pass.removed > 0 {
+                                info!(removed = pass.removed, "left uploads deleted");
+                            }
+                            if let Some(cause) = pass.cause {
+                                warn!(
+                                    failed = pass.failed,
+                                    cause = %cause,
+                                    "some volumes could not be searched for left uploads"
+                                );
+                            }
+                        }
+                        Err(e) => warn!(error = %e, "left uploads could not be looked for"),
+                    }
+                }
+            },
+        );
+    }
+
     // ─── Schedules (AEGIS ADR-139) ──────────────────────────────────────────
     // A person's schedules and their fires live in PostgreSQL (migration
     // 048); a node without a database keeps them in process. Each is backed
@@ -3145,6 +3190,15 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             aegis_orchestrator_core::domain::volume::StorageTierLimits::default(),
         ),
     );
+
+    // The files a run made for a person are copied into that volume too, and
+    // so outlive the run's own (AEGIS ADR-005 I8).
+    execution_service.set_made_files(Arc::new(
+        aegis_orchestrator_core::application::file_operations_service::MadeFiles {
+            files: file_operations_service.clone(),
+            volumes: user_volume_service.clone(),
+        },
+    ));
 
     // Every global workflow or agent write is recorded in admin_audit_log
     // (AEGIS security-audits/020); the boot seeding of the built-ins writes
@@ -3639,7 +3693,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     }
     tool_invocation_service_builder = tool_invocation_service_builder
         .with_tool_approvals(tool_approval_service)
-        .with_secret_writes(secret_writes);
+        .with_secret_writes(secret_writes.clone());
     // AEGIS ADR-164 W1, W2: the workspace's workload identity registry, in
     // PostgreSQL; a node without a database has none. A trusted issuer's
     // audience names the deployment's API origin, `spec.workload_identity`.
@@ -4556,6 +4610,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     vault_audit: vault_audit.clone(),
                     teams: team_repo_opt.clone(),
                     memberships: membership_repo_opt.clone(),
+                    secret_writes: Some(secret_writes.clone()),
                 }
             },
         );
@@ -4606,7 +4661,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         machine_read,
         trusted_proxies,
         stimulus_router,
-        seal_jwks,
+        seal_issuer: seal_issuer.clone(),
         request_tiers,
         team_access,
         agent_service: agent_service.clone(),
@@ -6304,6 +6359,15 @@ fn normalize_seal_private_key(raw: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+/// A SEAL private key that may be left out: `None` when `name` is unset or
+/// empty.
+fn optional_seal_private_key(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+        .map(|key| normalize_seal_private_key(&key))
 }
 
 struct PidFileGuard;

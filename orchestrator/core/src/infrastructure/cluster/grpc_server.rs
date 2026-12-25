@@ -103,6 +103,9 @@ pub struct NodeClusterServiceHandler {
     forward_leases: Option<Arc<dyn crate::domain::cluster_membership::NodeLeaseRepository>>,
     /// The edge dispatch a peer's InvokeEdgeTool runs on (ADR-152 D8).
     edge_dispatch: Option<Arc<crate::application::edge::dispatch_to_edge::DispatchToEdgeService>>,
+    /// Where a process without the SEAL key, a relay, reads the keys an
+    /// enrolling edge pins (zaru ITEM-1864).
+    controller_keys: Option<Arc<dyn crate::infrastructure::edge::ControllerKeys>>,
     /// The fleet commands a peer's CancelFleetCommand cancels (ADR-152 D4.7).
     fleet_cancel: Option<Arc<crate::application::edge::fleet::CancelFleetService>>,
 }
@@ -149,6 +152,7 @@ impl NodeClusterServiceHandler {
             event_bus: None,
             forward_leases: None,
             edge_dispatch: None,
+            controller_keys: None,
             fleet_cancel: None,
         }
     }
@@ -213,6 +217,55 @@ impl NodeClusterServiceHandler {
     ) -> Self {
         self.edge_dispatch = Some(dispatch);
         self
+    }
+
+    /// zaru ITEM-1864: an edge that enrols here pins these keys.
+    pub fn with_controller_keys(
+        mut self,
+        keys: Arc<dyn crate::infrastructure::edge::ControllerKeys>,
+    ) -> Self {
+        self.controller_keys = Some(keys);
+        self
+    }
+
+    /// Put the keys an edge pins into an answer's metadata.
+    fn offer_keys<T>(response: &mut Response<T>, document: &str) {
+        match crate::infrastructure::edge::command_seal::keys_metadata(document)
+            .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
+        {
+            Ok(value) => {
+                response.metadata_mut().insert(
+                    crate::infrastructure::edge::command_seal::CONTROLLER_KEYS_METADATA,
+                    value,
+                );
+            }
+            Err(e) => tracing::error!(
+                error = %e,
+                "the controller keys do not fit the response metadata; the edge pins none"
+            ),
+        }
+    }
+
+    /// The document an enrolling edge pins, or `None` where this deployment
+    /// seals nothing. It is read before the enrolment token is spent, so an
+    /// edge never enrols without the keys while they cannot be read.
+    async fn keys_to_pin(&self, enrolling: bool) -> Result<Option<String>, Status> {
+        if let Some(keys) = self.controller_keys.as_ref().filter(|_| enrolling) {
+            return keys.document().await.map(Some).map_err(|e| {
+                tracing::error!(
+                    error = %e,
+                    "the controller keys could not be read; no edge pins them now"
+                );
+                Status::unavailable(
+                    "the keys this edge has to pin cannot be read; enrol it again later",
+                )
+            });
+        }
+        Ok(self
+            .edge_dispatch
+            .as_ref()
+            .and_then(|dispatch| dispatch.command_signer())
+            .map(|signer| signer.pinned_keys_document()))
     }
 
     /// ADR-152 D5.5: take forwarded executions from peers live in `leases`.
@@ -425,6 +478,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
             challenge_signature: req.challenge_signature,
             bootstrap_proof,
         };
+        let keys = self.keys_to_pin(app_req.bootstrap_proof.is_some()).await?;
 
         let resp = self
             .challenge_node_use_case
@@ -441,26 +495,8 @@ impl NodeClusterService for NodeClusterServiceHandler {
         });
         // zaru ITEM-1480: the keys an enrolling edge pins, which verify the
         // seal on every command this deployment sends it.
-        if let Some(signer) = self
-            .edge_dispatch
-            .as_ref()
-            .and_then(|dispatch| dispatch.command_signer())
-        {
-            match signer
-                .pinned_keys_metadata()
-                .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
-            {
-                Ok(value) => {
-                    response.metadata_mut().insert(
-                        crate::infrastructure::edge::command_seal::CONTROLLER_KEYS_METADATA,
-                        value,
-                    );
-                }
-                Err(e) => tracing::error!(
-                    error = %e,
-                    "the controller keys do not fit the response metadata; an enrolling edge pins none"
-                ),
-            }
+        if let Some(document) = keys {
+            Self::offer_keys(&mut response, &document);
         }
         Ok(response)
     }
@@ -1066,7 +1102,14 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .as_ref()
             .ok_or_else(|| Status::failed_precondition("edge mode disabled on this node"))?
             .clone();
-        handle_rotate_edge_key(svc, request).await
+        let mut response = handle_rotate_edge_key(svc, request).await?;
+        // zaru ITEM-1864: an edge that enrolled before there were keys takes
+        // them here. A renewal is answered without them when they cannot be
+        // read: refusing it would take a working edge off within the hour.
+        if let Ok(Some(document)) = self.keys_to_pin(true).await {
+            Self::offer_keys(&mut response, &document);
+        }
+        Ok(response)
     }
 
     /// ADR-117: SaaS deployment mints edge enrollment tokens here.

@@ -18,10 +18,9 @@ pub trait EdgeStreamOwners: Send + Sync {
     async fn release(&self, edge: NodeId, stream: Uuid) -> Result<()>;
     /// The member holding the edge's stream, if any.
     async fn owner_of(&self, edge: NodeId) -> Result<Option<NodeId>>;
-    /// A dead member's rows go (its streams died with it).
-    /// Every edge with a recorded stream (ADR-152 D8).
+    /// Every edge whose stream a live member holds (ADR-152 D8).
     async fn connected_edges(&self) -> Result<Vec<NodeId>>;
-
+    /// A member's rows go: the relay that held its streams has ended.
     async fn release_member(&self, member: NodeId) -> Result<u64>;
 }
 
@@ -33,7 +32,13 @@ SET member_node_id = EXCLUDED.member_node_id, stream_id = EXCLUDED.stream_id, co
 "#;
 pub const RELEASE_STREAM_SQL: &str =
     "DELETE FROM edge_stream_owners WHERE edge_node_id = $1 AND stream_id = $2";
-pub const CONNECTED_EDGES_SQL: &str = "SELECT edge_node_id FROM edge_stream_owners";
+/// The edges whose stream a live member holds: a member whose lease has run
+/// out holds none, whatever its rows say.
+pub const CONNECTED_EDGES_SQL: &str = r#"
+SELECT s.edge_node_id FROM edge_stream_owners s
+JOIN cluster_nodes n ON n.node_id = s.member_node_id
+WHERE n.lease_expires_at > now()
+"#;
 pub const RELEASE_MEMBER_SQL: &str = "DELETE FROM edge_stream_owners WHERE member_node_id = $1";
 const OWNER_OF_SQL: &str = "SELECT member_node_id FROM edge_stream_owners WHERE edge_node_id = $1";
 

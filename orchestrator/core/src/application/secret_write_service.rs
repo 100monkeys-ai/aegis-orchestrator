@@ -29,11 +29,22 @@ use uuid::Uuid;
 use crate::application::tool_approval_service::HeldValues;
 use crate::application::workload_identity_service::TeamManagers;
 use crate::domain::secrets::{
-    AccessContext, SecretPath, SecretStore, SecretsError, SensitiveString,
+    AccessContext, SecretPath, SecretStore, SecretsError, SensitiveBytes, SensitiveString,
 };
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::tool_approval::{ToolApprovalRequest, PENDING_APPROVAL_TTL_HOURS};
+use crate::infrastructure::secret_submission::{self, KeyPair, Sealed};
 use crate::infrastructure::secrets_manager::SecretsManager;
+
+/// The argument that carries a write's value encrypted to its workspace's
+/// key, in place of `value`: `{key_id, enc, ciphertext}`.
+pub const SEALED_VALUE_ARGUMENT: &str = "sealed_value";
+
+/// The refusal of an encrypted value that does not open.
+pub const SEALED_VALUE_UNREADABLE: &str = "The encrypted value could not be read, so nothing was saved. Reload the page and save it again.";
+
+const NO_SUBMISSION_KEY: &str =
+    "The workspace's key for encrypted values could not be read; nothing was saved.";
 
 /// The argument a stored write names its held value by.
 pub const VALUE_HOLD_ARGUMENT: &str = "value_hold";
@@ -129,6 +140,13 @@ pub fn fingerprint(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
 
+fn base64_of(bytes: &SensitiveBytes) -> SensitiveString {
+    SensitiveString::new(base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        bytes.expose(),
+    ))
+}
+
 /// The staging area under a tenant's vault, where a write's value waits for
 /// its person's answer: outside `secrets/` and `host-states/`, so neither
 /// store lists or reads it.
@@ -148,6 +166,30 @@ pub fn staging_root(tenant: &TenantId) -> SecretPath {
 pub fn staging_path(tenant: &TenantId, id: Uuid) -> SecretPath {
     let root = staging_root(tenant);
     SecretPath::for_tenant(tenant.clone(), "kv", format!("{}{id}", root.path()))
+}
+
+/// Where a workspace keeps the key its secrets' new values are encrypted to:
+/// in its own vault, outside `secrets/` and `host-states/`, so neither store
+/// lists or reads it, and every node reads the same one.
+fn submission_key_path(tenant: &TenantId) -> SecretPath {
+    SecretPath::for_tenant(tenant.clone(), "kv", "secret-submission-key")
+}
+
+const KEY_PUBLIC: &str = "public_key";
+const KEY_PRIVATE: &str = "private_key";
+
+/// The key a workspace's secrets are encrypted to, as a browser reads it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SubmissionKey {
+    pub key_id: String,
+    /// An uncompressed P-256 point, in base64.
+    pub public_key: String,
+}
+
+/// What an encrypted value is bound to: the store, path and field it is
+/// written at. None of them can hold a line end.
+pub fn submission_aad(store: SecretStoreKind, path: &str, field: &str) -> Vec<u8> {
+    format!("{}\n{path}\n{field}", store.as_str()).into_bytes()
 }
 
 const STAGED_VALUE: &str = "value";
@@ -206,6 +248,99 @@ impl SecretWriteService {
     /// cached on a node.
     fn vault(&self) -> Arc<dyn SecretStore> {
         self.secrets.secret_store()
+    }
+
+    /// The key `tenant`'s values are encrypted to, made on its first use.
+    pub async fn submission_key(&self, tenant: &TenantId) -> Result<SubmissionKey, String> {
+        let unreadable = || NO_SUBMISSION_KEY.to_string();
+        let pair = match self.submission_pair(tenant).await? {
+            Some(pair) => pair,
+            None => {
+                let made = secret_submission::generate().map_err(|_| unreadable())?;
+                let at = submission_key_path(tenant);
+                let private = base64_of(&made.private_key);
+                self.vault()
+                    .write(
+                        &at.effective_mount(),
+                        at.path(),
+                        HashMap::from([
+                            (
+                                KEY_PUBLIC.to_string(),
+                                SensitiveString::new(made.public_key),
+                            ),
+                            (KEY_PRIVATE.to_string(), private),
+                        ]),
+                    )
+                    .await
+                    .map_err(|_| unreadable())?;
+                // Read back: two nodes may have made one at once, and the
+                // last written is the workspace's. A value encrypted to the
+                // other is refused, and saved again with this one.
+                self.submission_pair(tenant).await?.ok_or_else(unreadable)?
+            }
+        };
+        Ok(SubmissionKey {
+            key_id: secret_submission::key_id(&pair.public_key),
+            public_key: pair.public_key,
+        })
+    }
+
+    /// `tenant`'s key pair, read from its vault each time: a node keeps none.
+    async fn submission_pair(&self, tenant: &TenantId) -> Result<Option<KeyPair>, String> {
+        let unreadable = || NO_SUBMISSION_KEY.to_string();
+        let at = submission_key_path(tenant);
+        let mut stored = match self.vault().read(&at.effective_mount(), at.path()).await {
+            Ok(stored) => stored,
+            Err(SecretsError::SecretNotFound { .. }) => return Ok(None),
+            Err(_) => return Err(unreadable()),
+        };
+        let public = stored.remove(KEY_PUBLIC).ok_or_else(unreadable)?;
+        let private = stored.remove(KEY_PRIVATE).ok_or_else(unreadable)?;
+        let private =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, private.expose())
+                .map_err(|_| unreadable())?;
+        Ok(Some(KeyPair {
+            public_key: public.expose_owned(),
+            private_key: SensitiveBytes::new(private),
+        }))
+    }
+
+    /// The value of a write whose caller encrypted it to `tenant`'s key.
+    /// One that was changed on its way, was bound to another store, path or
+    /// field, or was encrypted to another key is refused.
+    pub async fn open_submission(
+        &self,
+        tenant: &TenantId,
+        sealed: &Value,
+        store: SecretStoreKind,
+        path: &str,
+        field: &str,
+    ) -> Result<SensitiveString, String> {
+        let unreadable = || SEALED_VALUE_UNREADABLE.to_string();
+        let part = |name: &str| {
+            sealed
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(unreadable)
+        };
+        let key_id = part("key_id")?;
+        let sealed = Sealed {
+            enc: part("enc")?,
+            ciphertext: part("ciphertext")?,
+        };
+        // The longest value, with HPKE's 16-byte tag, in base64.
+        if sealed.ciphertext.len() > (MAX_SECRET_VALUE_BYTES + 16).div_ceil(3) * 4 {
+            return Err(format!(
+                "`value` is too long; a secret holds at most {MAX_SECRET_VALUE_BYTES} bytes"
+            ));
+        }
+        let pair = self.submission_pair(tenant).await?.ok_or_else(unreadable)?;
+        if secret_submission::key_id(&pair.public_key) != key_id {
+            return Err(unreadable());
+        }
+        let aad = submission_aad(store, path, field);
+        secret_submission::open(&pair.private_key, &aad, &sealed).map_err(|_| unreadable())
     }
 
     /// Stage `value` for `person`'s write in `tenant`, answering its hold

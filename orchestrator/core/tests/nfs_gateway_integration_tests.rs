@@ -198,6 +198,10 @@ impl VolumeRepository for TestVolumeRepository {
         Ok(Vec::new())
     }
 
+    async fn find_owned_by_people(&self) -> Result<Vec<Volume>, RepositoryError> {
+        Ok(Vec::new())
+    }
+
     async fn find_by_ownership(
         &self,
         _ownership: &VolumeOwnership,

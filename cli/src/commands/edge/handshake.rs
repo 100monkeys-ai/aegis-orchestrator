@@ -59,7 +59,7 @@ pub struct HandshakeOutcome {
     /// zaru ITEM-1480: the controller's keys document (its SEAL issuer JWKS
     /// with `iss`) from the `ChallengeNode` response metadata, which the
     /// caller pins in the state directory. `None` when the controller sent
-    /// none: the daemon then refuses every command.
+    /// none: the enrolment then fails.
     pub controller_keys: Option<String>,
 }
 
@@ -218,9 +218,11 @@ pub async fn run_attest_and_challenge(
 }
 
 /// zaru ITEM-1480: the controller's keys document carried in the
-/// `ChallengeNode` response metadata, decoded; `None` when it is absent or
+/// `ChallengeNode` or `RotateEdgeKey` response metadata, decoded; `None` when it is absent or
 /// is not base64url-encoded UTF-8.
-fn controller_keys_from_metadata(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
+pub(super) fn controller_keys_from_metadata(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Option<String> {
     use aegis_orchestrator_core::infrastructure::edge::command_seal::CONTROLLER_KEYS_METADATA;
     let value = metadata.get(CONTROLLER_KEYS_METADATA)?.to_str().ok()?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD

@@ -465,3 +465,67 @@ async fn a_scoped_secret_is_refused_outside_its_environment() {
         Ok(())
     );
 }
+
+/// aa ITEM-299 (Carbon Forge ADR-0217 D3.9, interim until a person's
+/// dispatch is verified): a run a person starts names its origin in its own
+/// input, which nothing checks. Its `deploys_from` passes only through the
+/// environment's reviewers, so a reviewer-less environment refuses it and
+/// none of its scoped secrets is read; the review card says the origin is
+/// claimed by the input and not verified. A workload's run is unchanged.
+#[tokio::test]
+async fn a_persons_claimed_origin_enters_no_reviewerless_environment() {
+    let f = fixture().await;
+    f.environment(json!({ "secret_paths": ["app/production"] }))
+        .await;
+    let planted = f.run(cut_input(), Ok(OUTSIDER)).await;
+    let refused = refusal(f.enter(planted, "MIGRATE").await);
+    assert!(refused.contains("not verified"), "{refused}");
+    assert!(f.gate.admitted(&f.tenant, planted, "DEPLOY").await.is_err());
+    assert!(f
+        .environments
+        .entry(&f.tenant, planted, "production")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        f.gate
+            .check_run_scope(&f.tenant, planted, "app/production")
+            .await
+            .is_err(),
+        "a scoped secret was read by a run that claimed its origin"
+    );
+    let dispatched = f.cut_run().await;
+    assert!(is_entered(&f.enter(dispatched, "MIGRATE").await));
+}
+
+#[tokio::test]
+async fn a_persons_review_card_marks_its_origin_unverified() {
+    let f = fixture().await;
+    f.environment(json!({ "reviewers": [REVIEWER] })).await;
+    let planted = f.run(cut_input(), Ok(OUTSIDER)).await;
+    let card = f.card(planted, "MIGRATE").await;
+    let shown = f
+        .approvals
+        .list_for_user(&f.tenant, REVIEWER, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == card)
+        .expect("the reviewer sees the card");
+    let origin = shown.arguments["deploys_from"].as_str().unwrap_or_default();
+    assert!(
+        origin.contains("claimed by input, unverified"),
+        "the card showed a claimed origin as verified: {origin}"
+    );
+    let dispatched = f.cut_run().await;
+    let card = f.card(dispatched, "MIGRATE").await;
+    let shown = f
+        .approvals
+        .list_for_user(&f.tenant, REVIEWER, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == card)
+        .expect("the reviewer sees the card");
+    assert_eq!(shown.arguments["deploys_from"], json!("the cut \"v1.2.0\""));
+}

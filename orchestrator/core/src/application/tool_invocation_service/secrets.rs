@@ -9,7 +9,8 @@
 //! before anything records them, and staged in the tenant's vault under a
 //! hold id (`SecretWriteService`), so any node can complete the answer; the
 //! call goes on carrying the value's length, its SHA-256 fingerprint and the
-//! hold's id. A write or a delete runs only on its person's answer to
+//! hold's id. Zaru Web sends the value encrypted to the workspace's key
+//! (`sealed_value`), which is opened here, at the same point. A write or a delete runs only on its person's answer to
 //! its approval request, or their standing allow for it, from the stored
 //! request: reached any other way it changes nothing. In a team's
 //! workspace that answer must be an active Owner's or Admin's of the team:
@@ -19,7 +20,7 @@
 use super::*;
 use crate::application::secret_write_service::{
     fingerprint, valid_field, SecretStoreKind, SecretWriteService, MAX_SECRET_VALUE_BYTES,
-    VALUE_HOLD_ARGUMENT,
+    SEALED_VALUE_ARGUMENT, VALUE_HOLD_ARGUMENT,
 };
 use crate::domain::iam::TenantScope;
 use crate::domain::secrets::SensitiveString;
@@ -82,6 +83,7 @@ impl ToolInvocationService {
         };
         // A value taken out of the call goes with it whatever else is wrong.
         let value = map.remove("value");
+        let sealed = map.remove(SEALED_VALUE_ARGUMENT);
         let service = self
             .secret_writes
             .as_ref()
@@ -104,8 +106,23 @@ impl ToolInvocationService {
                 "`field` {field:?} must be letters, digits, '-' or '_'"
             )));
         }
+        let value = match (value, sealed) {
+            (Some(_), Some(_)) => {
+                return Err(refused(format!(
+                    "give `value` or `{SEALED_VALUE_ARGUMENT}`, not both"
+                )))
+            }
+            (None, Some(sealed)) => Some(
+                service
+                    .open_submission(tenant, &sealed, store, path, field)
+                    .await
+                    .map_err(refused)?,
+            ),
+            (Some(Value::String(v)), None) => Some(SensitiveString::new(v)),
+            _ => None,
+        };
         let value = match value {
-            Some(Value::String(v)) if !v.is_empty() => SensitiveString::new(v),
+            Some(v) if !v.is_empty() => v,
             _ => {
                 return Err(refused(
                     "`value` is required: a non-empty string".to_string(),

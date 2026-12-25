@@ -20,6 +20,10 @@ use crate::domain::storage::{FileType, OpenMode, StorageError};
 use crate::domain::tenant::TenantId;
 use crate::domain::volume::VolumeId;
 
+mod pieces;
+
+pub use pieces::{OpenedFile, UploadPiece, UploadPieceError, UPLOAD_PIECE_MAX_BYTES};
+
 // ============================================================================
 // Value types
 // ============================================================================
@@ -114,6 +118,17 @@ pub enum FileOperationsError {
     Repository(String),
 }
 
+/// Why [`FileOperationsService::move_path`] moved nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum MovePathError {
+    /// Something is at the target, and the call did not say to replace it or
+    /// it is a folder. Carries the caller's path, never the routed one.
+    #[error("already exists: {0}")]
+    Taken(String),
+    #[error(transparent)]
+    File(#[from] FileOperationsError),
+}
+
 impl From<FsalError> for FileOperationsError {
     fn from(e: FsalError) -> Self {
         match e {
@@ -142,6 +157,10 @@ impl From<FsalError> for FileOperationsError {
 // ============================================================================
 // Service
 // ============================================================================
+
+mod folder_zip;
+
+pub use folder_zip::FolderZip;
 
 /// What a call expected at the caller's path. It decides how a storage
 /// failure there is answered: from the kind of the entry storage holds, read
@@ -491,6 +510,8 @@ impl FileOperationsService {
         }
     }
 
+    /// Move `from` to `to`. A file already at `to` is replaced only when the
+    /// call says `replace`, a folder there never.
     pub async fn move_path(
         &self,
         volume_id: &VolumeId,
@@ -498,21 +519,31 @@ impl FileOperationsService {
         owner: &str,
         from: &str,
         to: &str,
-    ) -> Result<(), FileOperationsError> {
+        replace: bool,
+    ) -> Result<(), MovePathError> {
         let volume = self
             .fsal
             .authorize_for_user(tenant_id, owner, volume_id)
-            .await?;
+            .await
+            .map_err(FileOperationsError::from)?;
         self.sanitize_and_resolve(from, &volume)?;
         self.sanitize_and_resolve(to, &volume)?;
 
         // Moved through the FSAL (ADR-079 SD2; DEC-79 CLAUSE-722), which drops
         // the volume's count and records the move naming the person.
-        match self.fsal.rename_for_user(&volume, owner, from, to).await {
+        let moved = self
+            .fsal
+            .move_for_user(&volume, owner, from, to, replace)
+            .await;
+        match moved {
             Ok(()) => Ok(()),
+            Err(FsalError::Storage(StorageError::AlreadyExists(_))) => {
+                Err(MovePathError::Taken(to.to_string()))
+            }
             Err(e) => Err(self
                 .fsal_failure(from, &volume, Expected::Existing, e)
-                .await),
+                .await
+                .into()),
         }
     }
 
@@ -772,6 +803,13 @@ impl FileOperationsService {
                     execution_id.0
                 ))
             };
+            // The copy in the person's own files is what was handed over, and
+            // stays when the run's volume is deleted.
+            if let Ok(Some((volume, owner, kept))) =
+                self.kept_file(&execution, &container_path).await
+            {
+                return self.read_file(&volume.id, tenant_id, &owner, &kept).await;
+            }
             return self
                 .read_in_volume(&execution, tenant_id, volume_id, &path_in_volume, path)
                 .await
@@ -993,6 +1031,10 @@ fn resolved_as_parsed(path: &str) -> Option<String> {
     Some(format!("/{}", segments.join("/")))
 }
 
+mod made_files;
+
+pub use made_files::{made_folder, made_path, FilePlace, KeepsMadeFiles, MadeFiles, MADE_FOLDER};
+
 pub(crate) fn guess_content_type(path: &str) -> String {
     let ext = std::path::Path::new(path)
         .extension()
@@ -1015,6 +1057,9 @@ pub(crate) fn guess_content_type(path: &str) -> String {
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[cfg(test)]
+mod move_tests;
 
 #[cfg(test)]
 mod tests {

@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use aegis_orchestrator_core::domain::security_context::SecurityContext;
 
-use crate::commands::edge::grpc;
+use crate::commands::edge::{grpc, pinned_keys};
 use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
     edge_command::Command as InCmd, edge_event::Event as OutEv,
     node_cluster_service_client::NodeClusterServiceClient, CommandProgressEvent,
@@ -588,22 +588,58 @@ fn admitted_commands(
     ADMITTED.get_or_init(Default::default)
 }
 
+/// What `host.facts` says of the controller's keys on this edge (zaru
+/// ITEM-1864): whether it checks seals, which it does unless it was never
+/// given keys, and of the keys it holds the thumbprints and the last time they
+/// came back from the edge's own copy.
+fn add_seal_facts(state_dir: &Path, facts: &mut serde_json::Value) {
+    let held = pinned_keys::held(state_dir);
+    facts["seals_checked"] = (!matches!(held, Ok(None))).into();
+    facts["controller_keys"] = match held {
+        Ok(Some(document)) => serde_json::json!({
+            "thumbprints": pinned_keys::thumbprints(&document),
+            "restored_at": std::fs::read_to_string(
+                state_dir.join(pinned_keys::CONTROLLER_KEYS_RESTORED_FILE),
+            )
+            .ok(),
+        }),
+        _ => serde_json::Value::Null,
+    };
+}
+
 /// Verify the controller's seal on `inv` against the keys pinned in
-/// `state_dir` at enrolment, and admit its command id once (zaru ITEM-1480;
-/// Jeshua, Q-53: "Whatever properly SEALs."; ADR-167 D1; ADR-035 Addendum
-/// ADR-117). No pinned keys, no seal, a seal the keys do not verify, one for
-/// another edge or command, or a replay: refused, failing closed.
+/// `state_dir`, and admit its command id once (zaru ITEM-1480; Jeshua, Q-53:
+/// "Whatever properly SEALs."; ADR-167 D1; ADR-035 Addendum ADR-117). No
+/// seal, a seal the keys do not verify, one for another edge or command, or
+/// a replay: refused, failing closed.
+///
+/// An edge the controller gave no keys (it enrolled before they were sent)
+/// has nothing to check a seal with. Refusing would cut it off from the very
+/// release that mends it, so it runs the command as it did before ITEM-1480,
+/// with a warning, until it holds the keys (zaru ITEM-1864). An edge that
+/// lost its keys is not such an edge: [`pinned_keys::held`] restores them from
+/// the edge's own copy, or the command is refused.
 fn verify_controller_seal(
     state_dir: &Path,
     node_id: &str,
     inv: &InvokeToolCommand,
 ) -> Result<(), Box<EdgeResult>> {
     use aegis_orchestrator_core::infrastructure::edge::command_seal::{
-        verify_command, CommandSealError, CONTROLLER_KEYS_FILE,
+        verify_command, CommandSealError,
     };
     let refuse = |e: CommandSealError| Box::new(error_result("envelope_invalid", e.to_string()));
-    let pinned = std::fs::read_to_string(state_dir.join(CONTROLLER_KEYS_FILE)).ok();
-    let claims = verify_command(pinned.as_deref(), node_id, inv).map_err(refuse)?;
+    let pinned = pinned_keys::held(state_dir)
+        .map_err(|e| refuse(CommandSealError::BadPinnedKeys(format!("{e:#}"))))?;
+    let Some(pinned) = pinned else {
+        tracing::warn!(
+            command_id = %inv.command_id,
+            tool = %inv.tool_name,
+            "edge: this edge holds no controller keys, so it runs this command without checking \
+             its seal"
+        );
+        return Ok(());
+    };
+    let claims = verify_command(Some(&pinned), node_id, inv).map_err(refuse)?;
     if !admitted_commands().admit(&claims.jti, claims.exp, Utc::now().timestamp()) {
         return Err(refuse(CommandSealError::Replayed));
     }
@@ -671,7 +707,8 @@ async fn handle_invoke_tool(
             );
         }
     };
-    // zaru ITEM-1480: admitted only under the controller's seal.
+    // zaru ITEM-1480: admitted only under the controller's seal, once this
+    // edge holds the keys to check it.
     if let Err(e) = verify_controller_seal(&cfg.state_dir, node_id_str, inv) {
         return *e;
     }
@@ -701,7 +738,9 @@ async fn handle_invoke_tool(
     // who may reach these; the managed hosts' configuration declares one
     // (`host-admin`) that allows them.
     if inv.tool_name == "host.facts" {
-        return structured(crate::daemon::edge_host::facts().await, true);
+        let mut facts = crate::daemon::edge_host::facts().await;
+        add_seal_facts(&cfg.state_dir, &mut facts);
+        return structured(facts, true);
     }
     if inv.tool_name == "host.apply" {
         let Some(state) = args_json.get("state") else {
@@ -1294,13 +1333,19 @@ mod tests {
     }
 
     async fn admit(dir: &Path, inv: &InvokeToolCommand) -> EdgeResult {
+        let mut probe = build_test_security_context("probe");
+        probe.capabilities.push(Capability {
+            tool_pattern: "host.facts".to_string(),
+            command_allowlist: None,
+            ..probe.capabilities[0].clone()
+        });
         let cfg = EdgeLifecycleConfig {
             controller_endpoint: "controller.example.test:443".into(),
             state_dir: dir.to_path_buf(),
             heartbeat_interval: Duration::from_secs(30),
             reconnect_backoff: vec![Duration::from_secs(1)],
             capabilities: EdgeCapabilities::default(),
-            security_contexts: vec![build_test_security_context("probe")],
+            security_contexts: vec![probe],
             ssh_hub: false,
         };
         let session = EdgeSession {
@@ -1420,12 +1465,149 @@ mod tests {
         assert_refused(&admit(dir.path(), &inv).await, "a seal for another edge");
     }
 
-    #[tokio::test]
-    async fn without_a_pinned_controller_key_every_command_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut inv = probe_command("14800000-0000-0000-0000-000000000009", None);
+    /// What `host.facts` on the edge says of its seals.
+    async fn seals_checked(dir: &Path, command_id: &str) -> serde_json::Value {
+        host_facts(dir, command_id).await["seals_checked"].clone()
+    }
+
+    /// What `host.facts` answers. The command is sealed by the controller, so
+    /// an edge that holds the keys answers it too.
+    async fn host_facts(dir: &Path, command_id: &str) -> serde_json::Value {
+        let mut inv = probe_command(command_id, None);
+        inv.tool_name = "host.facts".into();
         controller_seal(&mut inv, &seal_issuer(&seal_pems().0), SEAL_NODE);
-        assert_refused(&admit(dir.path(), &inv).await, "no pinned controller key");
+        let r = admit(dir, &inv).await;
+        assert!(r.ok, "{} ({})", r.error_kind, r.error_message);
+        serde_json::from_slice(&r.stdout).unwrap()
+    }
+
+    /// zaru ITEM-1864: an edge that enrolled before the controller sent its
+    /// keys has none to check a seal with. It runs what it is sent, as it did
+    /// before ITEM-1480, and `host.facts` says so; from the moment it holds
+    /// the keys, it refuses what they do not verify.
+    #[tokio::test]
+    async fn an_edge_that_was_given_no_keys_runs_commands_and_says_so_until_it_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let unsealed = probe_command("14800000-0000-0000-0000-000000000009", None);
+        let mut sealed = probe_command("14800000-0000-0000-0000-00000000000b", None);
+        controller_seal(&mut sealed, &seal_issuer(&seal_pems().0), SEAL_NODE);
+        for inv in [&unsealed, &sealed] {
+            let r = admit(dir.path(), inv).await;
+            assert_eq!(
+                r.error_kind, "policy_violation",
+                "without keys a command reaches the policy check: {}",
+                r.error_message
+            );
+        }
+        let says = seals_checked(dir.path(), "14800000-0000-0000-0000-00000000000c").await;
+        assert_eq!(says, serde_json::json!(false));
+
+        pin_controller_keys(dir.path(), &seal_issuer(&seal_pems().0));
+        assert_refused(
+            &admit(dir.path(), &unsealed).await,
+            "no controller seal, once the keys are there",
+        );
+        let says = seals_checked(dir.path(), "14800000-0000-0000-0000-00000000000d").await;
+        assert_eq!(says, serde_json::json!(true));
+    }
+
+    /// Only an edge with no keys file is one that was given none: a file that
+    /// is empty, damaged or cannot be read refuses every command.
+    #[tokio::test]
+    async fn an_edge_whose_keys_cannot_be_read_refuses_every_command() {
+        for (n, damage) in [Some(""), Some("{"), None].into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("controller.jwks");
+            match damage {
+                Some(text) => std::fs::write(&file, text).unwrap(),
+                None => std::fs::create_dir(&file).unwrap(),
+            }
+            let mut inv = probe_command(&format!("14800000-0000-0000-0000-00000000001{n}"), None);
+            controller_seal(&mut inv, &seal_issuer(&seal_pems().0), SEAL_NODE);
+            assert_refused(&admit(dir.path(), &inv).await, "keys it cannot read");
+        }
+    }
+
+    /// The way without keys is one way only (zaru ITEM-1864): an edge that
+    /// held the controller's keys and lost the file has them back from its own
+    /// copy, checks seals as before, and `host.facts` shows it.
+    #[tokio::test]
+    async fn an_edge_that_loses_its_keys_restores_them_from_its_copy() {
+        for (n, emptied) in [false, true].into_iter().enumerate() {
+            let id = |k: usize| format!("14800000-0000-0000-0000-0000000000{}{k}", n + 2);
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("controller.jwks");
+            pin_controller_keys(dir.path(), &seal_issuer(&seal_pems().0));
+            let pinned = std::fs::read_to_string(&file).unwrap();
+            let first = probe_command(&id(0), None);
+            assert_refused(&admit(dir.path(), &first).await, "no controller seal");
+            let facts = host_facts(dir.path(), &id(1)).await;
+            assert_eq!(
+                facts["controller_keys"]["restored_at"],
+                serde_json::Value::Null
+            );
+
+            if emptied {
+                std::fs::write(&file, "").unwrap();
+            } else {
+                std::fs::remove_file(&file).unwrap();
+            }
+            let unsealed = probe_command(&id(2), None);
+            assert_refused(&admit(dir.path(), &unsealed).await, "no controller seal");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), pinned);
+            let mut sealed = probe_command(&id(3), None);
+            controller_seal(&mut sealed, &seal_issuer(&seal_pems().0), SEAL_NODE);
+            assert_eq!(
+                admit(dir.path(), &sealed).await.error_kind,
+                "policy_violation"
+            );
+
+            let facts = host_facts(dir.path(), &id(4)).await;
+            assert_eq!(facts["seals_checked"], serde_json::json!(true));
+            assert!(facts["controller_keys"]["restored_at"].is_string());
+            let kid = seal_issuer(&seal_pems().0).jwks()["keys"][0]["kid"].clone();
+            assert_eq!(
+                facts["controller_keys"]["thumbprints"],
+                serde_json::json!([kid])
+            );
+        }
+    }
+
+    /// When the keys file and the copy cannot give the keys back, every
+    /// command is refused, the controller's own included.
+    #[tokio::test]
+    async fn an_edge_that_cannot_restore_its_keys_refuses_every_command() {
+        let good = {
+            let dir = tempfile::tempdir().unwrap();
+            pin_controller_keys(dir.path(), &seal_issuer(&seal_pems().0));
+            std::fs::read_to_string(dir.path().join("controller.jwks")).unwrap()
+        };
+        for (n, (own, copy)) in [
+            (None, "{"),
+            (None, ""),
+            (None, "held\n"),
+            (Some(""), "{"),
+            (Some("{"), good.as_str()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(own) = own {
+                std::fs::write(dir.path().join("controller.jwks"), own).unwrap();
+            }
+            std::fs::write(dir.path().join("controller.jwks.held"), copy).unwrap();
+            let unsealed = probe_command(&format!("14800000-0000-0000-0000-00000000004{n}"), None);
+            let mut sealed =
+                probe_command(&format!("14800000-0000-0000-0000-00000000005{n}"), None);
+            controller_seal(&mut sealed, &seal_issuer(&seal_pems().0), SEAL_NODE);
+            for inv in [&unsealed, &sealed] {
+                assert_refused(
+                    &admit(dir.path(), inv).await,
+                    &format!("the keys file {own:?} and the copy {copy:?}"),
+                );
+            }
+        }
     }
 
     #[tokio::test]

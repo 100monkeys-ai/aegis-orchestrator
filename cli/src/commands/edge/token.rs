@@ -52,12 +52,13 @@ pub async fn refresh_in(state_dir: &std::path::Path) -> Result<String> {
     // Same-key: pass the same SigningKey as both old and new — the orchestrator
     // accepts this as a token-only refresh.
     let req = grpc::build_rotate_request(&key, &key, &node_id, &token)?;
-    let resp = grpc::call_rotate(&endpoint, req).await?;
+    let (resp, offered) = grpc::call_rotate(&endpoint, req).await?;
 
     grpc::atomic_write_secret(
         &state_dir.join("node.token"),
         resp.node_security_token.as_bytes(),
     )?;
+    super::pinned_keys::take_at_renewal(&state_dir, offered.as_deref());
 
     Ok(resp
         .expires_at

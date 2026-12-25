@@ -683,6 +683,11 @@ pub struct StandardExecutionService {
     /// states (AEGIS ADR-147 C4). Set once at the composition root via
     /// `set_trees()`; unset, a workflow's agent state mounts no tree.
     run_trees: std::sync::OnceLock<Arc<dyn crate::domain::run_tree::RunTrees>>,
+    /// Keeps the files a completed run made for its person (AEGIS ADR-005
+    /// I8). Set once at the composition root via `set_made_files()`; unset,
+    /// they go with the run's volume.
+    made_files:
+        std::sync::OnceLock<Arc<dyn crate::application::file_operations_service::KeepsMadeFiles>>,
     /// The service itself, set by [`StandardExecutionService::shared`], so a
     /// run's preparation runs in a task of its own.
     this: std::sync::Weak<StandardExecutionService>,
@@ -1257,6 +1262,7 @@ impl StandardExecutionService {
             run_profiles: std::sync::OnceLock::new(),
             run_repositories: std::sync::OnceLock::new(),
             run_trees: std::sync::OnceLock::new(),
+            made_files: std::sync::OnceLock::new(),
             this: std::sync::Weak::new(),
             tool_router: None,
             cortex_client: None,
@@ -1499,6 +1505,17 @@ impl StandardExecutionService {
     pub fn set_trees(&self, trees: Arc<dyn crate::domain::run_tree::RunTrees>) {
         // OnceLock silently ignores a second set; the service is wired once at startup.
         let _ = self.run_trees.set(trees);
+    }
+
+    /// Keep the files a completed run made for its person through `made_files`
+    /// (AEGIS ADR-005 I8). Wired once at startup, after the user volume
+    /// service exists.
+    pub fn set_made_files(
+        &self,
+        made_files: Arc<dyn crate::application::file_operations_service::KeepsMadeFiles>,
+    ) {
+        // OnceLock silently ignores a second set; the service is wired once at startup.
+        let _ = self.made_files.set(made_files);
     }
 
     /// Attach a StandardRuntime registry for validated language+version → image resolution (ADR-043).
@@ -9024,6 +9041,9 @@ pub fn child_widens_sentence(server: &str) -> String {
     )
 }
 
+/// How long the copy of the files a run made may hold back the run's end.
+const KEEP_MADE_FILES_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct ExecutionMonitor {
     execution_id: ExecutionId,
     agent_id: AgentId,
@@ -11659,6 +11679,7 @@ impl StandardExecutionService {
         // ADR-103: Capture output handler config and service for post-completion dispatch.
         let agent_output_handler = agent.manifest.spec.output_handler.clone();
         let output_handler_service = self.output_handler_service.clone();
+        let made_files = self.made_files.get().cloned();
         let tenant_id_for_output_handler = tenant_id.clone();
         // Output handler templates use `{{intent}}` to reference the
         // caller's per-call intent, not the rendered LLM prompt.
@@ -11764,6 +11785,21 @@ impl StandardExecutionService {
                                         e
                                     );
                                 }
+                            }
+                        }
+
+                        // Before the end is told: a workflow's workspace may be
+                        // deleted from then on.
+                        if let Some(made_files) = &made_files {
+                            let kept = made_files.keep(&exec);
+                            if tokio::time::timeout(KEEP_MADE_FILES_WAIT, kept)
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!(
+                                    execution_id = %execution_id,
+                                    "the files the run made were not copied in time"
+                                );
                             }
                         }
 

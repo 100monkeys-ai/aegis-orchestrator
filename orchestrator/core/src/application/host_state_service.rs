@@ -21,7 +21,7 @@ use crate::application::host_apply_handoff::{
     apply_id, executor_for, HostApply, HostApplyStatus, HostApplyStore, CLAIM_LEASE,
 };
 use crate::domain::cluster::FleetCommandId;
-use crate::domain::edge::EdgeTarget;
+use crate::domain::edge::{EdgeRouterError, EdgeTarget};
 use crate::domain::edge_fleet::{FailurePolicy, FleetDispatchPolicy, FleetMode};
 use crate::domain::edge_spoke::{
     DaemonRelease, Spoke, SpokeRepoError, SSH_EDGE_INSTALL, SSH_HOST_APPLY,
@@ -118,6 +118,10 @@ pub struct HostRun {
     /// The state's version this host now has applied, when it applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applied_version: Option<i32>,
+    /// How this host was reached, when its own edge was away: through which
+    /// hub, over SSH.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
 }
 
 /// The outcome of a hub operation over spokes: each host's result, in the
@@ -475,6 +479,128 @@ impl HostStateService {
         }
     }
 
+    /// The hosts `target` names, or the refusal with what would help.
+    async fn targets_of(
+        &self,
+        tenant: &TenantId,
+        target: &EdgeTarget,
+    ) -> Result<Vec<ResolvedHost>, HostStateError> {
+        let refused = match self.resolver.resolve_hosts(tenant, target).await {
+            Ok(hosts) => return Ok(hosts),
+            Err(e) => e,
+        };
+        let help = match (target, &refused) {
+            (EdgeTarget::Node(id), EdgeRouterError::EdgeUnavailable { .. }) => {
+                self.other_way(tenant, id).await
+            }
+            _ => None,
+        };
+        Err(HostStateError::NoTargets(match help {
+            Some(help) => format!("{refused}; {help}"),
+            None => refused.to_string(),
+        }))
+    }
+
+    /// For a daemon or a spoke that nobody answers for: the spoke of the
+    /// same host that would work, or the hubs that are away.
+    async fn other_way(&self, tenant: &TenantId, id: &NodeId) -> Option<String> {
+        let spokes = self.resolver.spokes();
+        let named = spokes.get(tenant, id).await.ok()?;
+        let daemon = match &named {
+            Some(spoke) => match spoke.daemon {
+                Some(daemon) => daemon,
+                None => return Some(format!("its hub {} is away", spoke.hub)),
+            },
+            None => *id,
+        };
+        if self.resolver.registry().is_connected(&daemon) {
+            return Some(format!(
+                "the host's own edge {daemon} answers: name that as the target"
+            ));
+        }
+        let entries: Vec<Spoke> = spokes
+            .list_by_daemon(tenant, &daemon)
+            .await
+            .ok()?
+            .into_iter()
+            .filter(|s| s.hub != daemon)
+            .collect();
+        if entries.is_empty() {
+            return Some(
+                "this host has no spoke entry on another hub, so only its own edge reaches it"
+                    .into(),
+            );
+        }
+        if let Ok(Some(route)) = self.resolver.route_for_daemon(tenant, &daemon).await {
+            let answers = self
+                .resolver
+                .resolve_hosts(tenant, &EdgeTarget::Node(route.id))
+                .await
+                .is_ok();
+            if answers {
+                return Some(format!(
+                    "its spoke {} ({}) through hub {} would work: name {daemon}, and it is chosen \
+                     by itself",
+                    route.name, route.id, route.hub
+                ));
+            }
+        }
+        let tried: Vec<String> = entries
+            .iter()
+            .map(|s| format!("{} through hub {}", s.name, s.hub))
+            .collect();
+        Some(format!("no hub reaches it either: {}", tried.join(", ")))
+    }
+
+    /// The hosts `target` names that nothing reaches, each with the words
+    /// for the run's record.
+    async fn unreached(
+        &self,
+        tenant: &TenantId,
+        target: &EdgeTarget,
+        hosts: &[ResolvedHost],
+    ) -> Result<Vec<(String, String)>, HostStateError> {
+        Ok(self
+            .resolver
+            .unreached(tenant, target, hosts)
+            .await
+            .map_err(|e| HostStateError::NoTargets(e.to_string()))?
+            .into_iter()
+            .map(|id| {
+                (
+                    id.to_string(),
+                    "not reached: the host's own edge is away, and no live hub holds a spoke for it"
+                        .to_string(),
+                )
+            })
+            .collect())
+    }
+
+    /// For each of `targets` reached through a hub because its own edge is
+    /// away: the sentence that says so, by the host's id in the run.
+    fn routes_of(&self, targets: &[ResolvedHost]) -> BTreeMap<String, String> {
+        targets
+            .iter()
+            .filter_map(|t| match t {
+                ResolvedHost::Spoke(spoke) => Some(spoke),
+                ResolvedHost::Daemon(_) => None,
+            })
+            .filter_map(|spoke| {
+                let daemon = spoke.daemon?;
+                (!self.resolver.registry().is_connected(&daemon)).then(|| {
+                    (
+                        spoke.id.to_string(),
+                        format!(
+                            "reached over SSH through hub {}, because the host's own edge \
+                             {daemon} is away",
+                            spoke.hub
+                        ),
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// Plan (`check`) or apply the active version of `name` over its target,
     /// one host at a time, stopping at the first host that fails. The
     /// target's daemons run `host.apply` themselves; each of its spokes is
@@ -509,7 +635,12 @@ impl HostStateService {
                 .apply_split_pinned(tenant, name, principal, None, pin)
                 .await;
         }
-        let state = self.active(tenant, name, pin).await?;
+        let mut state = self.active(tenant, name, pin).await?;
+        let secret_checks = if check {
+            state.manifest.spec.take_secret_checks()
+        } else {
+            Vec::new()
+        };
         // A plan on a node that splits its applies reaches each host as an
         // apply may: attested, as a member the host is handed to reaches it.
         // A daemon that cannot take that is reported, and every host is
@@ -529,16 +660,20 @@ impl HostStateService {
         };
         let spec = &state.manifest.spec;
         let mut secrets = self.read_secrets(tenant, spec).await?;
-        let targets = self
-            .resolver
-            .resolve_hosts(tenant, &spec.target)
-            .await
-            .map_err(|e| HostStateError::NoTargets(e.to_string()))?;
+        let targets = self.targets_of(tenant, &spec.target).await?;
+        let routes = self.routes_of(&targets);
         if !check {
             self.refuse_own_host(&format!("host state {name}"), &targets)?;
         }
         self.check_platform_values(spec)?;
-        let state_arg = spec.apply_state(&secrets, &self.platform);
+        let mut skipped = self.unreached(tenant, &spec.target, &targets).await?;
+        let (state_arg, left_out) = if check {
+            let approved =
+                spec.secrets.is_empty() || self.approved_on_each(tenant, &state, &targets).await?;
+            spec.plan_state(&secrets, &self.platform, approved)
+        } else {
+            (spec.apply_state(&secrets, &self.platform), Vec::new())
+        };
         let daemons: Vec<NodeId> = targets
             .iter()
             .filter_map(|t| match t {
@@ -557,7 +692,6 @@ impl HostStateService {
 
         let mut fleet_command_id = None;
         let mut hosts = Vec::new();
-        let mut skipped = Vec::new();
         if !daemons.is_empty() {
             let (whole, without): (Vec<NodeId>, Vec<NodeId>) = daemons
                 .into_iter()
@@ -646,7 +780,10 @@ impl HostStateService {
         let hosts = hosts
             .into_iter()
             .map(|h| HostRun {
-                report: h.report.map(|r| redact_secrets(&r, &secrets)),
+                route: routes.get(&h.node_id).cloned(),
+                report: h
+                    .report
+                    .map(|r| redact_secrets(&with_unsent(r, &left_out), &secrets)),
                 error: h.error.map(|e| {
                     redact_secrets(&Value::String(e), &secrets)
                         .as_str()
@@ -656,6 +793,7 @@ impl HostStateService {
                 ..h
             })
             .collect();
+        let hosts = with_left_out(hosts, &secret_checks);
         Ok(summarise(
             &state,
             check,
@@ -729,11 +867,8 @@ impl HostStateService {
         let state = self.active(tenant, name, pin).await?;
         let spec = &state.manifest.spec;
         let mut secrets = self.read_secrets(tenant, spec).await?;
-        let targets = self
-            .resolver
-            .resolve_hosts(tenant, &spec.target)
-            .await
-            .map_err(|e| HostStateError::NoTargets(e.to_string()))?;
+        let targets = self.targets_of(tenant, &spec.target).await?;
+        let routes = self.routes_of(&targets);
         let members = h.store.live_member_hosts().await.map_err(unavailable)?;
         let apply = apply_id(tenant, name, state.version, key);
         let who = principal_name(principal);
@@ -742,7 +877,7 @@ impl HostStateService {
 
         let mut fleet_command_id = None;
         let mut hosts: Vec<HostRun> = Vec::new();
-        let mut skipped = Vec::new();
+        let mut skipped = self.unreached(tenant, &spec.target, &targets).await?;
         for target in targets {
             let (host, on) = match &target {
                 ResolvedHost::Daemon(id) => (id.to_string(), Some(*id)),
@@ -812,6 +947,9 @@ impl HostStateService {
                 hosts.push(self.wait_for(h, apply, &host).await.map_err(unavailable)?);
             }
         }
+        for host in &mut hosts {
+            host.route = routes.get(&host.node_id).cloned();
+        }
         let mut run = summarise(
             &state,
             false,
@@ -821,6 +959,32 @@ impl HostStateService {
         );
         run.apply_id = Some(apply.to_string());
         Ok(run)
+    }
+
+    /// Whether an apply of exactly this version was approved for each of
+    /// `targets`, as each is enrolled now. A node that keeps no applies knows
+    /// of no approval.
+    async fn approved_on_each(
+        &self,
+        tenant: &TenantId,
+        state: &HostState,
+        targets: &[ResolvedHost],
+    ) -> Result<bool, HostStateError> {
+        let Some(h) = &self.handoff else {
+            return Ok(false);
+        };
+        let approved = h
+            .store
+            .approved_as_enrolled(tenant, &state.name, state.version)
+            .await
+            .map_err(|e| HostStateError::Unavailable(e.to_string()))?;
+        Ok(targets.iter().all(|t| {
+            let host = match t {
+                ResolvedHost::Daemon(id) => id.to_string(),
+                ResolvedHost::Spoke(s) => s.id.to_string(),
+            };
+            approved.contains(&host)
+        }))
     }
 
     /// Wait for a host another member applies, until it finishes or the
@@ -1643,6 +1807,25 @@ fn lease() -> Duration {
     CLAIM_LEASE
 }
 
+/// A host's `report` with the resources a plan did not send, each in its
+/// place in the state's order, and counted in `not_checked`.
+fn with_unsent(mut report: Value, left_out: &[(usize, Value)]) -> Value {
+    if left_out.is_empty() || !report.is_object() {
+        return report;
+    }
+    let mut resources = match report["resources"].take() {
+        Value::Array(resources) => resources,
+        _ => Vec::new(),
+    };
+    for (i, resource) in left_out {
+        resources.insert((*i).min(resources.len()), resource.clone());
+    }
+    report["resources"] = Value::Array(resources);
+    let before = report["not_checked"].as_u64().unwrap_or(0);
+    report["not_checked"] = (before + left_out.len() as u64).into();
+    report
+}
+
 fn host_run_of(row: &HostApply) -> HostRun {
     let applied = row.status == HostApplyStatus::Applied;
     HostRun {
@@ -1652,6 +1835,7 @@ fn host_run_of(row: &HostApply) -> HostRun {
         error: row.error.clone(),
         executor: Some(row.executor.to_string()),
         applied_version: applied.then_some(row.version),
+        route: None,
     }
 }
 
@@ -1659,6 +1843,28 @@ fn host_run_of(row: &HostApply) -> HostRun {
 pub fn principal_name(principal: &HostStatePrincipal) -> String {
     let HostStatePrincipal::Attested { principal, .. } = principal;
     principal.clone()
+}
+
+/// `hosts`' reports with the resources a plan left out, each in its place in
+/// the state's order, and counted in `not_checked`.
+fn with_left_out(mut hosts: Vec<HostRun>, left_out: &[(usize, Value)]) -> Vec<HostRun> {
+    if left_out.is_empty() {
+        return hosts;
+    }
+    let reports = hosts.iter_mut().filter_map(|h| h.report.as_mut());
+    for report in reports.filter(|r| r.is_object()) {
+        let mut resources = match report["resources"].take() {
+            Value::Array(resources) => resources,
+            _ => Vec::new(),
+        };
+        for (i, resource) in left_out {
+            resources.insert((*i).min(resources.len()), resource.clone());
+        }
+        report["resources"] = Value::Array(resources);
+        let before = report["not_checked"].as_u64().unwrap_or(0);
+        report["not_checked"] = (before + left_out.len() as u64).into();
+    }
+    hosts
 }
 
 fn summarise(
@@ -2167,6 +2373,185 @@ mod tests {
                 seen
             });
         (guard, task)
+    }
+
+    /// A host state named for a host by its daemon's id is applied through
+    /// the host's live hub while that daemon is away, and the run says so.
+    /// With the daemon back it is applied by the daemon itself.
+    #[tokio::test]
+    async fn a_host_whose_own_edge_is_away_is_reached_through_its_live_hub() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let ssh_hub = [crate::domain::edge_spoke::SSH_HUB_CAPABILITY];
+        let hub = hub_edge(&tenant, &ssh_hub);
+        let member = hub_edge(&tenant, &ssh_hub);
+        for edge in [&hub, &member] {
+            w.edges.upsert(edge).await.unwrap();
+        }
+        let spoke = register_spoke(&w, &tenant, hub.node_id).await;
+        w.spokes
+            .set_daemon(&tenant, &spoke.id, &member.node_id)
+            .await
+            .unwrap();
+        w.service
+            .put_secret(
+                &tenant,
+                "ssh/appliance-1",
+                [("private_key".to_string(), KEY_MARKER.to_string())].into(),
+            )
+            .await
+            .unwrap();
+        w.service
+            .register(
+                &tenant,
+                &manifest(&format!("{{ Node: {} }}", member.node_id)),
+                "user-1",
+            )
+            .await
+            .unwrap();
+        let clean =
+            |_: &str, _: &Value| serde_json::json!({ "changed": 0, "failed": 0, "resources": [] });
+
+        let (hub_guard, hub_seen) = fake_hub(&w, hub.node_id, clean);
+        for check in [true, false] {
+            let run = w
+                .service
+                .run(&tenant, "motd", check, &principal())
+                .await
+                .unwrap();
+            assert_eq!(run.failed_hosts, 0, "{run:?}");
+            assert_eq!(run.hosts[0].node_id, spoke.id.to_string());
+            let route = run.hosts[0]
+                .route
+                .as_deref()
+                .expect("the run names its route");
+            assert!(route.contains(&hub.node_id.to_string()), "{route}");
+            assert!(route.contains(&member.node_id.to_string()), "{route}");
+        }
+
+        let (member_guard, member_seen) = fake_hub(&w, member.node_id, clean);
+        let run = w
+            .service
+            .run(&tenant, "motd", true, &principal())
+            .await
+            .unwrap();
+        assert_eq!(run.hosts[0].node_id, member.node_id.to_string());
+        assert_eq!(run.hosts[0].route, None);
+
+        drop((hub_guard, member_guard));
+        let tools = |seen: Vec<(String, Value)>| -> Vec<String> {
+            seen.into_iter().map(|(tool, _)| tool).collect()
+        };
+        assert_eq!(
+            tools(hub_seen.await.unwrap()),
+            ["ssh.host.apply", "ssh.host.apply"]
+        );
+        assert_eq!(tools(member_seen.await.unwrap()), ["host.apply"]);
+    }
+
+    /// A target by tag means the hosts whose edges carry it: one whose edge
+    /// is away goes through its hub, though its spoke entry has no such tag,
+    /// and one that nothing reaches is named, never left out in silence.
+    #[tokio::test]
+    async fn a_target_by_tag_keeps_the_hosts_whose_edges_are_away() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let ssh_hub = [crate::domain::edge_spoke::SSH_HUB_CAPABILITY];
+        let hub = hub_edge(&tenant, &ssh_hub);
+        let mut member = hub_edge(&tenant, &ssh_hub);
+        let mut alone = hub_edge(&tenant, &ssh_hub);
+        for edge in [&mut member, &mut alone] {
+            edge.capabilities.tags = vec!["vm".into()];
+        }
+        for edge in [&hub, &member, &alone] {
+            w.edges.upsert(edge).await.unwrap();
+        }
+        let spoke = register_spoke(&w, &tenant, hub.node_id).await;
+        w.spokes
+            .set_daemon(&tenant, &spoke.id, &member.node_id)
+            .await
+            .unwrap();
+        w.service
+            .put_secret(
+                &tenant,
+                "ssh/appliance-1",
+                [("private_key".to_string(), KEY_MARKER.to_string())].into(),
+            )
+            .await
+            .unwrap();
+        w.service
+            .register(
+                &tenant,
+                &manifest("{ Selector: { tags: [ { Has: vm } ] } }"),
+                "user-1",
+            )
+            .await
+            .unwrap();
+        let (_guard, _seen) = fake_hub(
+            &w,
+            hub.node_id,
+            |_, _| serde_json::json!({ "changed": 0, "failed": 0, "resources": [] }),
+        );
+
+        let run = w
+            .service
+            .run(&tenant, "motd", true, &principal())
+            .await
+            .unwrap();
+        assert_eq!(run.hosts.len(), 1, "{run:?}");
+        assert_eq!(run.hosts[0].node_id, spoke.id.to_string());
+        assert!(run.hosts[0].ok, "{run:?}");
+        assert_eq!(run.skipped.len(), 1, "{run:?}");
+        assert_eq!(run.skipped[0].0, alone.node_id.to_string());
+        assert!(run.skipped[0].1.contains("not reached"), "{run:?}");
+    }
+
+    /// A target nobody answers is refused in words that help: which hubs
+    /// are away, or which spoke of the same host would work.
+    #[tokio::test]
+    async fn a_target_nobody_answers_names_what_was_tried_and_what_would_work() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let ssh_hub = [crate::domain::edge_spoke::SSH_HUB_CAPABILITY];
+        let away = hub_edge(&tenant, &ssh_hub);
+        let live = hub_edge(&tenant, &ssh_hub);
+        let member = hub_edge(&tenant, &ssh_hub);
+        for edge in [&away, &live, &member] {
+            w.edges.upsert(edge).await.unwrap();
+        }
+        let (service, t) = (&w.service, &tenant);
+        let refusal = move |id: NodeId| async move {
+            service
+                .register(t, &manifest(&format!("{{ Node: {id} }}")), "user-1")
+                .await
+                .unwrap();
+            service
+                .run(t, "motd", true, &principal())
+                .await
+                .unwrap_err()
+                .to_string()
+        };
+
+        let words = refusal(member.node_id).await;
+        assert!(words.contains("no spoke entry"), "{words}");
+
+        let through_away = register_spoke_named(&w, &tenant, away.node_id, "via-away").await;
+        w.spokes
+            .set_daemon(&tenant, &through_away.id, &member.node_id)
+            .await
+            .unwrap();
+        let words = refusal(member.node_id).await;
+        assert!(words.contains(&away.node_id.to_string()), "{words}");
+
+        let through_live = register_spoke_named(&w, &tenant, live.node_id, "via-live").await;
+        w.spokes
+            .set_daemon(&tenant, &through_live.id, &member.node_id)
+            .await
+            .unwrap();
+        let (_guard, _seen) = fake_hub(&w, live.node_id, |_, _| Value::Null);
+        let words = refusal(through_away.id).await;
+        assert!(words.contains("via-live"), "{words}");
+        assert!(words.contains(&through_live.id.to_string()), "{words}");
     }
 
     const SHA: &str = "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b";
@@ -2717,6 +3102,79 @@ mod tests {
         (guard, task)
     }
 
+    /// A secret changes without a new version of the state, so a plan sends no
+    /// resource whose check would use one, whatever was applied before. The
+    /// command a check guards is not run by a plan, so it may name one.
+    #[tokio::test]
+    async fn a_plan_leaves_out_a_check_that_names_a_secret_and_says_so() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let host = hub_edge(&tenant, &[]);
+        w.edges.upsert(&host).await.unwrap();
+        let (guard, sent) = fake_hub(&w, host.node_id, |_, args| {
+            let look = |r: &Value| serde_json::json!({ "id": r["id"], "status": "ok", "diff": "" });
+            let resources = args["state"]["resources"].as_array().into_iter().flatten();
+            let resources: Vec<Value> = resources.map(look).collect();
+            serde_json::json!({ "changed": 0, "failed": 0, "resources": resources })
+        });
+        let yaml = format!(
+            r#"
+apiVersion: 100monkeys.ai/v1
+kind: HostState
+metadata: {{ name: motd }}
+spec:
+  target: {{ Node: {} }}
+  secrets: {{ check: "looks#check" }}
+  resources:
+    - {{ id: unless, kind: command, run: [touch, /a], unless: [sh, -c, "((secret.check))"] }}
+    - {{ id: motd, kind: file, path: /etc/motd, content: "((secret.check))" }}
+    - {{ id: onlyif, kind: command, run: [touch, /b], onlyif: "test (( secret.check ))" }}
+    - {{ id: unit, kind: service, name: "((secret.check))" }}
+    - {{ id: run, kind: command, run: [echo, "((secret.check))"], unless: [test, -e, /c] }}
+"#,
+            host.node_id
+        );
+        w.service.register(&tenant, &yaml, "user-1").await.unwrap();
+        let store = Arc::new(InMemoryHostApplyStore::default());
+        let me = member(&w, node(9), node(900), &store);
+        for (value, check) in [("first", false), ("second", true)] {
+            let fields = [("check".to_string(), value.to_string())];
+            w.service
+                .put_secret(&tenant, "looks", fields.into())
+                .await
+                .unwrap();
+            let run = me.run(&tenant, "motd", check, &principal()).await.unwrap();
+            assert_eq!(run.failed_hosts, 0, "{run:?}");
+            if !check {
+                continue;
+            }
+            let report = run.hosts[0].report.as_ref().unwrap();
+            let resources = report["resources"].as_array().unwrap();
+            let ids: Vec<&str> = resources.iter().filter_map(|r| r["id"].as_str()).collect();
+            assert_eq!(ids, ["unless", "motd", "onlyif", "unit", "run"], "{report}");
+            for i in [0, 2, 3] {
+                assert_eq!(resources[i]["status"], "not_checked", "{report}");
+                let diff = resources[i]["diff"].as_str().unwrap();
+                assert!(
+                    diff.starts_with("not checked: its check names a secret"),
+                    "{diff}"
+                );
+            }
+        }
+
+        drop(guard);
+        let sent = sent.await.unwrap();
+        let ids = |call: &(String, Value)| -> Vec<String> {
+            let resources = call.1["state"]["resources"].as_array().unwrap();
+            resources
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(ids(&sent[0]), ["unless", "motd", "onlyif", "unit", "run"]);
+        assert_eq!(ids(&sent[1]), ["motd", "run"]);
+    }
+
     fn node(n: u128) -> NodeId {
         NodeId(uuid::Uuid::from_u128(n))
     }
@@ -2739,6 +3197,170 @@ mod tests {
             .with_handoff(store.clone(), me)
             .with_handoff_poll(Duration::from_millis(10)),
         )
+    }
+
+    /// A host that finds every resource it was sent in place.
+    fn all_in_place(_: &str, args: &Value) -> Value {
+        let resources = args["state"]["resources"].as_array().into_iter().flatten();
+        let resources: Vec<Value> = resources
+            .map(|r| serde_json::json!({ "id": r["id"], "status": "ok", "diff": "in place" }))
+            .collect();
+        serde_json::json!({ "changed": 0, "failed": 0, "resources": resources })
+    }
+
+    fn state_with(target: &str, resources: &str) -> String {
+        format!(
+            "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: motd }}\nspec:\n  target: {target}\n  resources:{resources}"
+        )
+    }
+
+    /// The ids `run`'s host `i` answers as not checked.
+    fn left_out_of(run: &HostStateRun, i: usize) -> Vec<&str> {
+        let resources = run.hosts[i].report.as_ref().unwrap()["resources"].as_array();
+        resources
+            .unwrap()
+            .iter()
+            .filter(|r| r["status"] == "not_checked")
+            .filter_map(|r| r["id"].as_str())
+            .collect()
+    }
+
+    const WITH_SECRETS: &str = r#"
+    - { id: motd, kind: file, path: /etc/motd, content: "hi" }
+    - { id: token, kind: file, path: /etc/token, content: "((secret.token))" }
+    - { id: leaf, kind: certificate, pki: pki/issue/web, openbao: "https://bao", role_id: "((secret.role))", secret_id: "((secret.id))", common_name: web, cert_path: /etc/web.crt, key_path: /etc/web.key }
+  secrets: { token: "web#token", role: "web#role", id: "web#id" }
+"#;
+
+    async fn put_web_secrets(w: &World, tenant: &TenantId) {
+        let fields = ["token", "role", "id"].map(|k| (k.to_string(), format!("Mk9-{k}-value")));
+        w.service
+            .put_secret(tenant, "web", fields.into())
+            .await
+            .unwrap();
+    }
+
+    /// A plan asks nobody, so it hands no secret to a host this version was
+    /// never approved for: the file that holds one is named as not checked,
+    /// and a certificate is checked without the credentials it is issued with.
+    #[tokio::test]
+    async fn a_plan_sends_no_secret_to_a_host_its_version_was_not_approved_for() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        put_web_secrets(&w, &tenant).await;
+        let host = hub_edge(&tenant, &[]);
+        w.edges.upsert(&host).await.unwrap();
+        let (guard, sent) = fake_hub(&w, host.node_id, all_in_place);
+        let target = format!("{{ Node: {} }}", host.node_id);
+        w.service
+            .register(&tenant, &state_with(&target, WITH_SECRETS), "user-1")
+            .await
+            .unwrap();
+        let store = Arc::new(InMemoryHostApplyStore::default());
+
+        let run = member(&w, node(9), node(900), &store)
+            .run(&tenant, "motd", true, &principal())
+            .await
+            .unwrap();
+
+        drop(guard);
+        let sent = sent.await.unwrap();
+        let text = sent[0].1.to_string();
+        assert!(!text.contains("Mk9-"), "{text}");
+        assert!(text.contains("/etc/web.crt"), "{text}");
+        assert_eq!(left_out_of(&run, 0), ["token"]);
+        let report = run.hosts[0].report.as_ref().unwrap();
+        assert_eq!(
+            report["resources"][1]["id"], "token",
+            "in the state's order"
+        );
+    }
+
+    /// After its apply a plan compares the file; a host that joins the target
+    /// later was not approved, and no plan sends the value until it is.
+    #[tokio::test]
+    async fn a_plan_sends_a_secret_once_every_host_of_the_target_was_approved() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        put_web_secrets(&w, &tenant).await;
+        let first = hub_edge(&tenant, &[]);
+        w.edges.upsert(&first).await.unwrap();
+        let (guard_a, sent_a) = fake_hub(&w, first.node_id, all_in_place);
+        w.service
+            .register(&tenant, &state_with("All", WITH_SECRETS), "user-1")
+            .await
+            .unwrap();
+        let store = Arc::new(InMemoryHostApplyStore::default());
+        let me = member(&w, node(9), node(900), &store);
+        me.run(&tenant, "motd", false, &principal()).await.unwrap();
+        let after = me.run(&tenant, "motd", true, &principal()).await.unwrap();
+        assert!(left_out_of(&after, 0).is_empty(), "{after:?}");
+
+        let second = hub_edge(&tenant, &[]);
+        w.edges.upsert(&second).await.unwrap();
+        let (guard_b, sent_b) = fake_hub(&w, second.node_id, all_in_place);
+        let joined = me.run(&tenant, "motd", true, &principal()).await.unwrap();
+
+        drop((guard_a, guard_b));
+        let sent_a = sent_a.await.unwrap();
+        assert!(sent_a[1].1.to_string().contains("Mk9-token-value"));
+        assert!(!sent_a[1].1.to_string().contains("Mk9-id-value"));
+        assert!(!sent_a[2].1.to_string().contains("Mk9-"));
+        assert!(!sent_b.await.unwrap()[0].1.to_string().contains("Mk9-"));
+        for i in [0, 1] {
+            assert_eq!(left_out_of(&joined, i), ["token"], "{joined:?}");
+        }
+    }
+
+    /// A plan reads the files a state names. It names a device or a kernel
+    /// file as not checked, however the path is written.
+    #[tokio::test]
+    async fn a_plan_does_not_read_a_device_or_a_kernel_file() {
+        const PATHS: [&str; 8] = [
+            "/dev/zero",
+            "//dev/zero",
+            "/./dev/zero",
+            "/etc/../dev/zero",
+            "dev/zero",
+            "/proc/kcore",
+            "/((facts.none|dev))/zero",
+            "/etc/((facts.none|../dev/zero))",
+        ];
+        let mut resources = String::from(
+            "\n    - { id: motd, kind: file, path: /etc/motd, content: hi }\n    - { id: gone, kind: file, path: /dev/x, state: absent }",
+        );
+        for (i, path) in PATHS.iter().enumerate() {
+            resources.push_str(&format!(
+                "\n    - {{ id: p{i}, kind: file, path: \"{path}\", content: hi }}"
+            ));
+        }
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let host = hub_edge(&tenant, &[]);
+        w.edges.upsert(&host).await.unwrap();
+        let (guard, sent) = fake_hub(&w, host.node_id, all_in_place);
+        let target = format!("{{ Node: {} }}", host.node_id);
+        w.service
+            .register(&tenant, &state_with(&target, &resources), "user-1")
+            .await
+            .unwrap();
+
+        let run = w
+            .service
+            .run(&tenant, "motd", true, &principal())
+            .await
+            .unwrap();
+
+        drop(guard);
+        let sent = sent.await.unwrap();
+        let ids: Vec<&str> = sent[0].1["state"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids, ["motd", "gone"]);
+        assert_eq!(left_out_of(&run, 0).len(), PATHS.len(), "{run:?}");
     }
 
     /// A member's hand-off duty, every 10 ms, until aborted.

@@ -67,7 +67,13 @@ struct StubState {
     last_challenge_signature_len: Option<usize>,
     attest_response: Option<Result<AttestNodeResponse, Status>>,
     challenge_response: Option<Result<ChallengeNodeResponse, Status>>,
+    /// The keys document sent with the challenge's answer: `None` sends
+    /// [`CONTROLLER_KEYS`], an empty one sends none at all.
+    controller_keys: Option<&'static str>,
 }
+
+/// A controller's keys document as an edge pins it.
+const CONTROLLER_KEYS: &str = r#"{"iss":"https://c.example","keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"k","n":"AQAB","e":"AQAB"}]}"#;
 
 #[derive(Clone, Default)]
 struct ScriptedStub {
@@ -95,6 +101,10 @@ impl ScriptedStub {
 
     fn script_challenge(&self, resp: Result<ChallengeNodeResponse, Status>) {
         self.state.lock().challenge_response = Some(resp);
+    }
+
+    fn script_controller_keys(&self, document: &'static str) {
+        self.state.lock().controller_keys = Some(document);
     }
 }
 
@@ -167,8 +177,18 @@ impl NodeClusterService for ScriptedStub {
             });
             s.challenge_response.take()
         };
+        let keys = self.state.lock().controller_keys.unwrap_or(CONTROLLER_KEYS);
         match scripted {
-            Some(Ok(r)) => Ok(Response::new(r)),
+            Some(Ok(r)) => {
+                let mut answer = Response::new(r);
+                if !keys.is_empty() {
+                    let value = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(keys);
+                    answer
+                        .metadata_mut()
+                        .insert("aegis-controller-keys", value.parse().unwrap());
+                }
+                Ok(answer)
+            }
             Some(Err(e)) => Err(e),
             None => Err(Status::failed_precondition("challenge stub not scripted")),
         }
@@ -467,6 +487,17 @@ async fn enroll_writes_node_token_after_successful_handshake() {
         "minted node_id must not be the JWT sub claim"
     );
 
+    // The enrollment token has done its work: the config names the controller.
+    assert!(
+        !tmp.path().join("enrollment.jwt").exists(),
+        "enrollment.jwt must not outlive the enrollment"
+    );
+    assert_eq!(
+        read_persisted_controller_endpoint(tmp.path()).as_deref(),
+        Some(endpoint.as_str()),
+        "the daemon must find the controller without enrollment.jwt"
+    );
+
     // Pin the wire contract: edge daemons attest as NODE_ROLE_EDGE and present
     // the enrollment JWT as bootstrap_proof on ChallengeNode.
     let snap = stub.snapshot();
@@ -591,6 +622,67 @@ async fn enroll_surfaces_network_unreachable_error() {
     );
 }
 
+/// zaru ITEM-1864: an enrolment leaves the controller's keys twice, so an edge
+/// that loses one of the two has the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enroll_keeps_the_controller_keys_twice() {
+    let stub = ScriptedStub::default();
+    stub.script_attest(Ok(AttestNodeResponse {
+        challenge_nonce: vec![3u8; 32],
+        challenge_id: Uuid::new_v4().to_string(),
+    }));
+    stub.script_challenge(Ok(ChallengeNodeResponse {
+        node_security_token: make_node_security_token(&Uuid::new_v4().to_string(), "tenant-a"),
+        expires_at: None,
+    }));
+    let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let token = make_enrollment_jwt("BEASTLY1", "tenant-a", &endpoint);
+    enroll_run(enroll_args(token, tmp.path()), OutputFormat::Text)
+        .await
+        .expect("enroll must succeed");
+    for file in ["controller.jwks", "controller.jwks.held"] {
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(file)).expect(file),
+            CONTROLLER_KEYS,
+            "{file}"
+        );
+    }
+}
+
+/// zaru ITEM-1864: an enrolment that is given no keys, or no document an edge
+/// can pin, fails before the edge has a token, so no edge enrolled from here
+/// on runs commands without checking their seal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enroll_without_controller_keys_fails_and_leaves_no_token() {
+    for keys in ["", "<html>", r#"{"iss":"https://c.example","keys":[]}"#] {
+        let stub = ScriptedStub::default();
+        stub.script_controller_keys(keys);
+        stub.script_attest(Ok(AttestNodeResponse {
+            challenge_nonce: vec![4u8; 32],
+            challenge_id: Uuid::new_v4().to_string(),
+        }));
+        stub.script_challenge(Ok(ChallengeNodeResponse {
+            node_security_token: make_node_security_token(&Uuid::new_v4().to_string(), "tenant-a"),
+            expires_at: None,
+        }));
+        let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let token = make_enrollment_jwt("BEASTLY1", "tenant-a", &endpoint);
+        assert!(
+            enroll_run(enroll_args(token, tmp.path()), OutputFormat::Text)
+                .await
+                .is_err(),
+            "enrolled with the keys {keys:?}"
+        );
+        for file in ["node.token", "controller.jwks", "controller.jwks.held"] {
+            assert!(!tmp.path().join(file).exists(), "{file} after {keys:?}");
+        }
+    }
+}
+
 /// Atomicity: a ChallengeNode failure must NOT leave a partially-written
 /// node.token on disk — the daemon would later happily try to use it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -699,6 +791,14 @@ async fn enroll_keep_existing_skips_handshake_when_node_token_present() {
         on_disk.trim(),
         preexisting_token.trim(),
         "keep-existing must NOT replace the existing node.token"
+    );
+    assert!(
+        !tmp.path().join("enrollment.jwt").exists(),
+        "keep-existing must not leave the token it was given on disk"
+    );
+    assert_eq!(
+        read_persisted_controller_endpoint(tmp.path()).as_deref(),
+        Some(endpoint.as_str())
     );
 }
 

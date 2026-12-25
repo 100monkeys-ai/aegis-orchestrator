@@ -75,6 +75,12 @@ pub trait BillingRepository: Send + Sync {
         period_end: Option<DateTime<Utc>>,
     ) -> Result<(), RepositoryError>;
 
+    /// Every row there is, for the operators' comparison with Stripe. Empty
+    /// from a store that is not asked for it (a test's table).
+    async fn all_subscriptions(&self) -> Result<Vec<TenantSubscription>, RepositoryError> {
+        Ok(Vec::new())
+    }
+
     /// Update the `seat_count` column for a subscription identified by Stripe
     /// customer id. Used by the Stripe webhook reconciliation path
     /// (ADR-111 §Billing Model).
@@ -340,6 +346,22 @@ impl BillingRepository for PostgresBillingRepository {
         })?;
 
         Ok(())
+    }
+
+    async fn all_subscriptions(&self) -> Result<Vec<TenantSubscription>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT tenant_id, stripe_customer_id, stripe_subscription_id,
+                   tier, status, current_period_end, cancel_at_period_end,
+                   created_at, updated_at, seat_count, user_sub
+            FROM tenant_subscriptions
+            ORDER BY tenant_id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(format!("Failed to list subscriptions: {e}")))?;
+        rows.iter().map(row_to_subscription).collect()
     }
 
     async fn update_seat_count_by_customer(

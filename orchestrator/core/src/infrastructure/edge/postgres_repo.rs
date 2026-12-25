@@ -149,6 +149,7 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
                 last_heartbeat_at = EXCLUDED.last_heartbeat_at,
                 display_name = EXCLUDED.display_name,
                 enrolled_at = CASE WHEN edge_daemons.revoked_at IS NULL
+                                    AND edge_daemons.public_key = EXCLUDED.public_key
                                    THEN edge_daemons.enrolled_at
                                    ELSE EXCLUDED.enrolled_at END,
                 revoked_at = NULL
