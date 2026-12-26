@@ -343,6 +343,7 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.runtime.list", "List all supported standard runtime environments (language/version pairs). Call this before creating an agent manifest to ensure the declared runtime is valid.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.execution.file", "Read a file from a completed execution's workspace volume. Use this to retrieve output files after an agent or task execution finishes. Given volume_id, it reads the file from that volume of yours, such as an image aegis.image.generate saved.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.attachment.read", "Read the contents of a file attached to a chat message. Returns the file content (UTF-8 text or base64-encoded bytes for binary), MIME type, size, and SHA-256 digest. Tenant-scoped and read-only.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.edge.facts", "Reads facts of your workspace's edge hosts and changes nothing: for each host the target names, its basics and the groups you ask for, such as memory, disks, containers, units, ports or certificates. It takes no command and no path. A host whose own edge is away is read through its hub. A group that cannot be read says why, and the others still answer. A host that nothing reaches is named with the reason. Each host has a minute to answer, and a second read is refused while one of your workspace still runs.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.edge.fleet.list", "Resolve an edge fleet target (selector / group / @node / all) and return the matched node ids without dispatching. Resolves only nodes in the caller's own tenant.").skip_judge().edge_executor(),
     BuiltinToolDefinition::new("aegis.edge.fleet.invoke", "Dispatch a tool to a fleet of edge daemons (selector / group / @node / all) under a dispatch policy (mode, failure_policy, require_min_targets, deadline_secs). Answers once the run ends: each host's outcome and output, the hosts skipped, and the reason when it was cancelled. Fleet-capable. Waits for your approval.").skip_judge().edge_executor().fleet_capable().requires_approval(),
     BuiltinToolDefinition::new("aegis.edge.fleet.cancel", "Cancel an in-flight fleet operation by fleet_command_id.").skip_judge().edge_executor(),
@@ -845,6 +846,15 @@ impl ToolRouter {
             "aegis.schedule.runs" => Self::schema_aegis_schedule_runs(),
             "aegis.system.info" => Self::schema_aegis_system_info(),
             "aegis.system.config" => Self::schema_aegis_system_config(),
+            "aegis.edge.facts" => json!({
+                "type": "object",
+                "properties": {
+                    "target": { "type": ["object", "string"], "description": "The hosts: { \"Node\": \"<node or spoke id>\" }, { \"Group\": \"<group id>\" }, { \"Selector\": { \"tags\": [...] } } or \"All\"." },
+                    "groups": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 20, "description": "What to read: memory (and swap), load, disks (and inodes), uptime, containers (pod, image, digest, state, health, start), units (those that failed), ports (listening), sysctls (a fixed list, and inside each running pod the first port a program may use without root), certificates (expiry), clock, daemon (version), packages (last change)." },
+                    "units": { "type": "array", "items": { "type": "string" }, "maxItems": 20, "description": "With the group units: systemd units to report whatever their state, by name, such as ssh.service." }
+                },
+                "required": ["target", "groups"]
+            }),
             // ADR-117 §D edge fleet system tools.
             "aegis.edge.fleet.list" => Self::schema_aegis_edge_fleet_list(),
             "aegis.edge.fleet.invoke" => Self::schema_aegis_edge_fleet_invoke(),
@@ -3777,6 +3787,9 @@ mod tests {
         // ADR-157 D10: a tenant's hub rings, read only.
         "aegis.edge.ring.list",
         "aegis.edge.ring.get",
+        // ADR-157 D3: a host's facts, by named group; it takes no command
+        // and no path.
+        "aegis.edge.facts",
         // A tenant's secret names, never a value.
         "aegis.secret.list",
         // AEGIS ADR-164 W2: a tenant's workload identities, read only.

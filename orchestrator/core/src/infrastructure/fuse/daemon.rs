@@ -21,6 +21,7 @@ use crate::domain::execution::ExecutionId;
 use crate::domain::fsal::{AegisFSAL, AegisFileHandle, FsalAccessPolicy};
 use crate::domain::storage::FileType;
 use crate::domain::volume::VolumeId;
+use crate::infrastructure::path_room::{Limits, NoRoom, SharedRoom};
 
 use super::fsal_backend::{DirectFsalBackend, FsalBackend};
 
@@ -46,6 +47,10 @@ use tracing::{debug, error, warn};
 /// TTL for FUSE attribute/entry caches.
 /// Short TTL ensures agents see fresh data from the storage backend.
 const FUSE_TTL: Duration = Duration::from_secs(1);
+
+/// The inode a listing names for an entry the kernel holds no inode of, as
+/// libfuse does. The kernel looks the entry up by name before it uses it.
+const UNKNOWN_INODE: u64 = 0xffff_ffff;
 
 /// Threshold past which a single FUSE mount with in-flight ops that haven't
 /// completed is considered degraded and starts returning EIO immediately.
@@ -312,6 +317,8 @@ pub struct FuseFsalDaemon {
     /// Daemon-wide registry of degraded mounts. Shared with each `FuseFsal`'s
     /// per-mount supervisor task and exposed to the gRPC `Health` handler.
     degraded_registry: DegradedMountRegistry,
+    /// The room that the paths of all mounts share.
+    path_room: Arc<SharedRoom>,
 }
 
 impl FuseFsalDaemon {
@@ -324,6 +331,7 @@ impl FuseFsalDaemon {
                 fsal.for_transport(crate::domain::events::TransportType::Fuse),
             ))),
             degraded_registry: new_degraded_mount_registry(),
+            path_room: SharedRoom::new(Limits::default()),
         }
     }
 
@@ -335,6 +343,7 @@ impl FuseFsalDaemon {
         Self {
             backend,
             degraded_registry: new_degraded_mount_registry(),
+            path_room: SharedRoom::new(Limits::default()),
         }
     }
 
@@ -376,7 +385,7 @@ impl FuseFsalDaemon {
         let fs = FuseFsal {
             backend: self.backend.clone(),
             context: context.clone(),
-            inode_table: Arc::new(InodeTable::new()),
+            inode_table: Arc::new(InodeTable::within(self.path_room.clone())),
             runtime: tokio::runtime::Handle::current(),
             last_completed_op_at: last_completed_op_at.clone(),
             in_flight_ops: in_flight_ops.clone(),
@@ -585,6 +594,28 @@ impl FuseFsal {
         }
     }
 
+    /// The inode of `path`, handed to the kernel once more. A mount with no
+    /// room for another path answers ENOMEM.
+    fn known_inode(&self, handle: AegisFileHandle, path: String) -> Result<u64, Errno> {
+        self.inode_table.allocate(handle, path).map_err(no_room)
+    }
+
+    /// FORGET of `lookups` of the inode `ino`. The kernel gives the last ones
+    /// back when nothing uses the inode any more, no open file either.
+    fn forget_inode(&self, ino: u64, lookups: u64) {
+        debug!(ino = ino, lookups = lookups, "FUSE FORGET");
+        // Closing the file passed its bytes on. Any still here go by the
+        // inode's path, so before it goes; a degraded mount passes none on.
+        if !self.is_degraded() {
+            if let Err(errno) = self.flush_file(ino) {
+                error!(errno = ?errno, ino = ino, "FUSE forget could not pass bytes on");
+            }
+        }
+        if self.inode_table.give_back(ino, lookups) {
+            self.buffers.discard(ino);
+        }
+    }
+
     /// The owner this mount reports on every inode.
     fn owner(&self) -> MountOwner {
         MountOwner::for_context(&self.context)
@@ -660,8 +691,9 @@ impl FuseFsal {
         self.runtime.block_on(f)
     }
 
-    /// LOOKUP of `name` under the inode `parent`: the child's inode is
-    /// allocated with the handle the FSAL returns, and its attributes read.
+    /// LOOKUP of `name` under the inode `parent`: the child's attributes are
+    /// read, and an inode is allocated for one that exists, with the handle
+    /// the FSAL returns.
     fn lookup_entry(&self, parent: u64, name: &str) -> Result<FileAttr, Errno> {
         debug!(parent = parent, name = %name, "FUSE LOOKUP");
 
@@ -676,7 +708,6 @@ impl FuseFsal {
             })?;
 
         let child_path = Self::child_path(&parent_path, name);
-        let child_ino = self.inode_table.allocate(child_handle, child_path.clone());
 
         // Get attributes for the child
         match self.block_on(self.backend.getattr(
@@ -688,6 +719,7 @@ impl FuseFsal {
             self.context.workflow_execution_id,
         )) {
             Ok(attrs) => {
+                let child_ino = self.known_inode(child_handle, child_path.clone())?;
                 metrics::counter!("aegis_fuse_operations_total", "operation" => "lookup", "result" => "success").increment(1);
                 Ok(self.with_pending_length(child_ino, self.convert_attrs(&attrs, child_ino)))
             }
@@ -703,13 +735,15 @@ impl FuseFsal {
     }
 
     /// MKDIR of `name` under the inode `parent`: the directory's inode is
-    /// allocated with this mount's handle for its path.
+    /// allocated with this mount's handle for its path, before the directory
+    /// is made, so a mount with no room for it makes none.
     fn make_directory(&self, parent: u64, name: &str) -> Result<FileAttr, Errno> {
         debug!(parent = parent, name = %name, "FUSE MKDIR");
 
         let (_parent_handle, parent_path) = self.resolve_inode(parent).ok_or(Errno::ENOENT)?;
 
         let dir_path = Self::child_path(&parent_path, name);
+        let child_ino = self.known_inode(self.handle_for(&dir_path), dir_path.clone())?;
 
         match self.block_on(self.backend.create_directory(
             self.context.execution_id,
@@ -719,9 +753,6 @@ impl FuseFsal {
             self.context.workflow_execution_id,
         )) {
             Ok(()) => {
-                let handle = self.handle_for(&dir_path);
-                let child_ino = self.inode_table.allocate(handle, dir_path.clone());
-
                 let attr = FileAttr {
                     ino: INodeNo(child_ino),
                     size: 4096,
@@ -743,6 +774,7 @@ impl FuseFsal {
                 Ok(attr)
             }
             Err(e) => {
+                self.inode_table.give_back(child_ino, 1);
                 error!(error = %e, "FUSE mkdir failed");
                 metrics::counter!("aegis_fuse_operations_total", "operation" => "mkdir", "result" => "error").increment(1);
                 Err(fsal_error_to_errno(&e))
@@ -779,7 +811,8 @@ impl FuseFsal {
     }
 
     /// READDIR of the inode `ino`: ".", "..", then each entry with the inode
-    /// allocated for it.
+    /// the kernel holds for it, or [`UNKNOWN_INODE`]. It gives none a new one:
+    /// the kernel counts no lookup for a listed name, and gives none back.
     fn list_directory(&self, ino: u64) -> Result<Vec<(u64, FuseFileType, String)>, Errno> {
         debug!(ino = ino, "FUSE READDIR");
 
@@ -812,8 +845,10 @@ impl FuseFsal {
 
         for entry in &entries {
             let entry_path = Self::child_path(&dir_path, &entry.name);
-            let child_handle = self.handle_for(&entry_path);
-            let child_ino = self.inode_table.allocate(child_handle, entry_path);
+            let child_ino = self
+                .inode_table
+                .find_by_path_hash(self.handle_for(&entry_path).path_hash)
+                .unwrap_or(UNKNOWN_INODE);
             let kind = match entry.file_type {
                 FileType::File => FuseFileType::RegularFile,
                 FileType::Directory => FuseFileType::Directory,
@@ -1013,15 +1048,18 @@ impl FuseFsal {
     /// CREATE of the file `name` under the inode `parent`, with the `mode`
     /// it asks for after the umask, which the FSAL keeps as one of git's two
     /// (ADR-036 Update `file-modes-2026-12-22`, M5): the file's inode is
-    /// allocated with the handle the FSAL returns, and its attributes read.
+    /// allocated with this mount's handle for its path, before the file is
+    /// made, so a mount with no room for it makes none; then its attributes
+    /// are read.
     fn create_entry(&self, parent: u64, name: &str, mode: u32) -> Result<FileAttr, Errno> {
         debug!(parent = parent, name = %name, mode = mode, "FUSE CREATE");
 
         let (_parent_handle, parent_path) = self.resolve_inode(parent).ok_or(Errno::ENOENT)?;
 
         let file_path = Self::child_path(&parent_path, name);
+        let child_ino = self.known_inode(self.handle_for(&file_path), file_path.clone())?;
 
-        let handle = match self.block_on(self.backend.create_file(
+        if let Err(e) = self.block_on(self.backend.create_file(
             self.context.execution_id,
             self.context.volume_id,
             &file_path,
@@ -1029,15 +1067,11 @@ impl FuseFsal {
             &self.context.policy,
             self.context.workflow_execution_id,
         )) {
-            Ok(handle) => handle,
-            Err(e) => {
-                error!(error = %e, "FUSE create failed");
-                metrics::counter!("aegis_fuse_operations_total", "operation" => "create", "result" => "error").increment(1);
-                return Err(fsal_error_to_errno(&e));
-            }
-        };
-
-        let child_ino = self.inode_table.allocate(handle, file_path.clone());
+            self.inode_table.give_back(child_ino, 1);
+            error!(error = %e, "FUSE create failed");
+            metrics::counter!("aegis_fuse_operations_total", "operation" => "create", "result" => "error").increment(1);
+            return Err(fsal_error_to_errno(&e));
+        }
 
         // Get attrs for the newly created file
         let attr = match self.block_on(self.backend.getattr(
@@ -1189,14 +1223,20 @@ impl FuseFsal {
         // directory.
         self.flush_all_files()?;
 
-        match self.block_on(self.backend.rename(
+        let room = self
+            .inode_table
+            .room_to_rename(&from_path, &to_path)
+            .map_err(no_room)?;
+        let renamed = self.block_on(self.backend.rename(
             self.context.execution_id,
             self.context.volume_id,
             &from_path,
             &to_path,
             &self.context.policy,
             self.context.workflow_execution_id,
-        )) {
+        ));
+        self.inode_table.return_room(room);
+        match renamed {
             Ok(()) => {
                 // The kernel keeps the moved entry's inode under its new
                 // name: the inode names the new path from now on.
@@ -1233,6 +1273,13 @@ impl Filesystem for FuseFsal {
             Ok(fuse_attr) => reply.entry(&FUSE_TTL, &fuse_attr, Generation(0)),
             Err(errno) => reply.error(errno),
         }
+    }
+
+    /// Answered to nobody, and so handled on a degraded mount as well.
+    /// `batch_forget` calls this for each inode.
+    fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+        let _guard = OpGuard::enter(self);
+        self.forget_inode(ino.into(), nlookup);
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -1624,6 +1671,13 @@ fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(path)
+}
+
+/// What a mount answers when it has no room for another path.
+fn no_room(e: NoRoom) -> Errno {
+    debug!(error = %e, "FUSE mount at its limit");
+    metrics::counter!("aegis_mount_paths_refused_total", "transport" => "fuse").increment(1);
+    Errno::ENOMEM
 }
 
 /// Map FSAL errors to fuser `Errno` values for FUSE responses.
@@ -3036,6 +3090,136 @@ mod inode_tests {
         );
     }
 
+    /// The kernel gives an inode's lookups back when it lets go of it. An
+    /// inode it still holds, as it does for an open file, keeps its path.
+    #[test]
+    fn an_inode_goes_once_every_lookup_is_given_back() {
+        let fixture = Fixture::new();
+        let mount = &fixture.mount;
+        let ino: u64 = mount
+            .create_entry(ROOT_INODE, "a", 0o644)
+            .expect("create a")
+            .ino
+            .into();
+        mount.write_data(ino, 0, THREAD_IDS).expect("write a");
+        let again: u64 = mount.lookup_entry(ROOT_INODE, "a").expect("a").ino.into();
+        assert_eq!(again, ino);
+
+        mount.forget_inode(ino, 1);
+        assert_eq!(
+            mount
+                .read_data(ino, 0, 4096)
+                .map_err(|errno| format!("{errno:?}")),
+            Ok(THREAD_IDS.to_vec()),
+            "a file the kernel still holds lost its path"
+        );
+
+        mount.write_data(ino, 0, b"later").expect("write a again");
+        mount.forget_inode(ino, 1);
+        assert_eq!(mount.inode_table.len(), 0);
+        assert!(mount.read_data(ino, 0, 4096).is_err());
+
+        // The file is there, with all that was written, under a new inode.
+        let next: u64 = mount.lookup_entry(ROOT_INODE, "a").expect("a").ino.into();
+        assert_ne!(next, ino);
+        assert_eq!(
+            mount
+                .read_data(next, 0, 5)
+                .map_err(|errno| format!("{errno:?}")),
+            Ok(b"later".to_vec())
+        );
+        // The root is no entry, and a lookup given back twice is no error.
+        mount.forget_inode(ROOT_INODE, 1);
+        mount.forget_inode(ino, 1);
+        assert_eq!(mount.inode_table.len(), 1);
+    }
+
+    /// The kernel looks no listed name up, and so gives none back.
+    #[test]
+    fn a_listing_adds_no_inode() {
+        let fixture = Fixture::new();
+        let mount = &fixture.mount;
+        let dir: u64 = mount
+            .make_directory(ROOT_INODE, "d")
+            .expect("mkdir d")
+            .ino
+            .into();
+        let a: u64 = mount.create_entry(dir, "a", 0o644).expect("a").ino.into();
+        let b: u64 = mount.create_entry(dir, "b", 0o644).expect("b").ino.into();
+        mount.forget_inode(b, 1);
+
+        let listed: Vec<(u64, String)> = mount
+            .list_directory(dir)
+            .map_err(|errno| format!("{errno:?}"))
+            .expect("listing")
+            .into_iter()
+            .map(|(ino, _, name)| (ino, name))
+            .skip(2)
+            .collect();
+        assert_eq!(
+            listed,
+            vec![(a, "a".to_string()), (UNKNOWN_INODE, "b".to_string())]
+        );
+        assert_eq!(mount.inode_table.len(), 2);
+    }
+
+    /// A mount at its limit answers an error and makes nothing in storage;
+    /// another mount goes on.
+    #[test]
+    fn a_mount_at_its_limit_leaves_the_others_alone() {
+        use crate::infrastructure::path_room::{weight, Limits, SharedRoom};
+        let two = 2 * weight("/a");
+        let shared = SharedRoom::new(Limits {
+            one: two,
+            sure: two,
+            shared: 0,
+        });
+        let mounted = || {
+            let mut fixture = Fixture::new();
+            fixture.mount.inode_table = Arc::new(InodeTable::within(shared.clone()));
+            fixture
+        };
+        let (full, other) = (mounted(), mounted());
+        let mount = &full.mount;
+        let a: u64 = mount
+            .create_entry(ROOT_INODE, "a", 0o644)
+            .expect("a")
+            .ino
+            .into();
+        mount.make_directory(ROOT_INODE, "b").expect("b");
+
+        let full_at = |answer: Result<FileAttr, Errno>| {
+            assert_eq!(
+                answer
+                    .map(|attr| attr.size)
+                    .map_err(|errno| format!("{errno:?}")),
+                Err(format!("{:?}", Errno::ENOMEM))
+            );
+        };
+        full_at(mount.create_entry(ROOT_INODE, "c", 0o644));
+        full_at(mount.make_directory(ROOT_INODE, "d"));
+        let renamed = mount.rename_entry(ROOT_INODE, "a", ROOT_INODE, "aa");
+        assert!(renamed.is_err());
+        assert_eq!(mount.inode_table.len(), 2);
+
+        // Nothing was made or moved, and a known name still answers.
+        mount.forget_inode(a, 1);
+        for name in ["c", "d", "aa"] {
+            assert_eq!(
+                mount
+                    .lookup_entry(ROOT_INODE, name)
+                    .map(|attr| attr.size)
+                    .map_err(|errno| format!("{errno:?}")),
+                Err(format!("{:?}", Errno::ENOENT)),
+                "{name}"
+            );
+        }
+        assert!(mount.lookup_entry(ROOT_INODE, "a").is_ok());
+
+        assert!(other.mount.create_entry(ROOT_INODE, "c", 0o644).is_ok());
+        assert!(other.mount.create_entry(ROOT_INODE, "d", 0o644).is_ok());
+    }
+
     /// Regression (clone-work-tree-io-error, the end-to-end harness against a
     /// real filer on 2026-10-11): git removes a file and then tries `rmdir`
     /// of its directory, counting on ENOTEMPTY while the directory holds
@@ -3622,7 +3806,9 @@ mod lookup_error_tests {
             _: Option<uuid::Uuid>,
         ) -> Result<FileAttributes, FsalError> {
             match path {
-                "/absent" => Err(FsalError::Storage(StorageError::FileNotFound(path.into()))),
+                _ if path.starts_with("/absent") => {
+                    Err(FsalError::Storage(StorageError::FileNotFound(path.into())))
+                }
                 "/broken" => Err(FsalError::Storage(StorageError::IoError(
                     "the filer did not answer".into(),
                 ))),
@@ -3818,7 +4004,10 @@ mod lookup_error_tests {
             AegisFileHandle::new(mount.context.execution_id, mount.context.volume_id, path)
         };
         for (path, errno) in [("/absent", Errno::ENOENT), ("/broken", Errno::EIO)] {
-            let ino = mount.inode_table.allocate(handle(path), path.to_string());
+            let ino = mount
+                .inode_table
+                .allocate(handle(path), path.to_string())
+                .expect("room for the path");
             assert_eq!(
                 mount
                     .attributes(ino)
@@ -3828,6 +4017,25 @@ mod lookup_error_tests {
                 "GETATTR of {path}"
             );
         }
+    }
+
+    /// A mount keeps nothing of a name the volume does not hold.
+    #[test]
+    fn missing_names_leave_the_table_as_it_was() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mount = mount(rt.handle().clone());
+        mount.lookup_entry(ROOT_INODE, "present").expect("present");
+        for n in 0..10_000 {
+            assert!(mount
+                .lookup_entry(ROOT_INODE, &format!("absent-{n}"))
+                .is_err());
+        }
+        assert!(mount.lookup_entry(ROOT_INODE, "broken").is_err());
+        assert_eq!(mount.inode_table.len(), 1);
     }
 }
 

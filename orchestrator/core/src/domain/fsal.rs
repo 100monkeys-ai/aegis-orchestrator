@@ -977,7 +977,7 @@ impl AegisFSAL {
         let usage_path = self.routed_usage_path(volume);
         let current_usage = self
             .usage
-            .usage(&self.storage_provider, &usage_path)
+            .usage(&self.storage_provider, &volume.tenant_id, &usage_path)
             .await?;
         let size_before = self
             .usage
@@ -1034,11 +1034,47 @@ impl AegisFSAL {
         );
     }
 
-    /// A person's delete or move changed what `volume` holds: its count is
-    /// dropped, so the next write reads the volume's usage again in full and
-    /// the freed bytes are free (ITEM-87).
+    /// A person's write failed, and what `volume` holds of it is not known:
+    /// its count is dropped, so the next write reads the volume's usage again
+    /// in full.
     pub fn forget_user_usage(&self, volume: &Volume) {
         self.usage.forget(&self.routed_usage_path(volume));
+    }
+
+    /// Delete the folder at `full_path` from storage with what it holds, and
+    /// have `volume` counted again when it held anything. The write-back queue
+    /// holds nothing of the volume.
+    async fn delete_folder(&self, volume: &Volume, full_path: &str) -> Result<(), FsalError> {
+        let entries = self.storage_provider.readdir(full_path).await;
+        let empty = entries.is_ok_and(|entries| entries.is_empty());
+        self.storage_provider.delete_directory(full_path).await?;
+        if !empty {
+            let usage_path = self.routed_usage_path(volume);
+            self.usage.record_folder_removed(
+                &self.storage_provider,
+                &volume.tenant_id,
+                &usage_path,
+                full_path,
+            );
+        }
+        Ok(())
+    }
+
+    /// Move `from` to `to` in storage, and count it for `volume`.
+    async fn rename_counted(
+        &self,
+        volume: &Volume,
+        from: &str,
+        to: &str,
+    ) -> Result<(), StorageError> {
+        let (provider, usage_path) = (&self.storage_provider, self.routed_usage_path(volume));
+        let reading = self.usage.reading(&usage_path);
+        let from_size = self.usage.size_before(provider, &usage_path, from).await;
+        let to_size = self.usage.size_before(provider, &usage_path, to).await;
+        provider.rename(from, to).await?;
+        self.usage
+            .record_rename(&usage_path, (from, from_size), (to, to_size), reading);
+        Ok(())
     }
 
     // ── A person's operations on their own volume (AEGIS ADR-079 SD2) ──────
@@ -1336,8 +1372,9 @@ impl AegisFSAL {
     /// delete an execution's: from the write-back queue when it holds it,
     /// otherwise from storage after what the queue holds, as the
     /// directory storage says it is, with everything in it, or as a file and,
-    /// when there is no such file, as a directory. The volume's count is read
-    /// again in full. Emits `FileDeleted` naming `user_id`.
+    /// when there is no such file, as a directory. After a directory that held
+    /// anything, the volume is counted again in the background. Emits
+    /// `FileDeleted` naming `user_id`.
     pub async fn delete_for_user(
         &self,
         volume: &Volume,
@@ -1347,6 +1384,11 @@ impl AegisFSAL {
         let path = self.user_path(path, true)?;
         let full_path = self.routed_own_path(volume, &path);
 
+        // The ledger keeps the file's size for `record_removed`.
+        let usage_path = self.routed_usage_path(volume);
+        self.usage
+            .size_before(&self.storage_provider, &usage_path, &full_path)
+            .await;
         let mut gate = self.write_back_gate(volume).await?;
         let queued = match gate.as_mut() {
             Some(gate) => {
@@ -1363,11 +1405,11 @@ impl AegisFSAL {
                 Ok(attrs) if attrs.file_type == crate::domain::storage::FileType::Directory
             );
             if is_directory {
-                self.storage_provider.delete_directory(&full_path).await?;
+                self.delete_folder(volume, &full_path).await?;
             } else {
                 match self.storage_provider.delete_file(&full_path).await {
                     Err(StorageError::FileNotFound(_)) | Err(StorageError::NotFound(_)) => {
-                        self.storage_provider.delete_directory(&full_path).await?
+                        self.delete_folder(volume, &full_path).await?
                     }
                     other => other?,
                 }
@@ -1377,7 +1419,7 @@ impl AegisFSAL {
             }
         }
         drop(gate);
-        self.forget_user_usage(volume);
+        self.usage.record_removed(&usage_path, &full_path);
 
         self.event_publisher
             .publish_storage_event(StorageEvent::FileDeleted {
@@ -1444,12 +1486,11 @@ impl AegisFSAL {
             Ok(_) | Err(StorageError::FileNotFound(_) | StorageError::NotFound(_)) => {}
             Err(e) => return Err(e.into()),
         }
-        self.storage_provider.rename(&from_full, &to_full).await?;
+        self.rename_counted(volume, &from_full, &to_full).await?;
         if let Some(gate) = gate.as_mut() {
             gate.renamed(&from_full, &to_full);
         }
         drop(gate);
-        self.forget_user_usage(volume);
 
         self.event_publisher
             .publish_storage_event(StorageEvent::FileCreated {
@@ -1687,7 +1728,7 @@ impl AegisFSAL {
         // adds past the file's end.
         let current_usage = self
             .usage
-            .usage(&self.storage_provider, &usage_path)
+            .usage(&self.storage_provider, &volume.tenant_id, &usage_path)
             .await?;
         let size_before = self
             .usage
@@ -1781,6 +1822,19 @@ impl AegisFSAL {
         Ok(bytes_written)
     }
 
+    /// The length of the file at `full_path` as the write-back queue or
+    /// storage holds it.
+    async fn current_size(
+        &self,
+        gate: &mut Option<Gate<'_>>,
+        full_path: &str,
+    ) -> Result<u64, FsalError> {
+        match gate.as_mut().and_then(|gate| gate.stat(full_path)) {
+            Some(attrs) => Ok(attrs?.size),
+            None => Ok(self.storage_provider.stat(full_path).await?.size),
+        }
+    }
+
     /// Set a file's length (truncate): a `size` below the length cuts the
     /// file there, and one beyond it extends the file with zero bytes. It is
     /// a write, under the write policy as `write` is, and a growth past the
@@ -1818,19 +1872,23 @@ impl AegisFSAL {
         let full_path = self.routed_storage_path(&volume, path_str);
         let usage_path = self.routed_usage_path(&volume);
 
-        // 3. A truncate that grows the file is held to the quota by its growth
+        // 3. A truncate that grows the file is held to the quota by its
+        // growth. It waits for the volume's count without the write-back
+        // queue: a first count can take long, and the host's leases wait for
+        // the queue. The file may have changed by then.
         let mut gate = self.write_back_gate(&volume).await?;
-        let current_size = match gate.as_mut().and_then(|gate| gate.stat(&full_path)) {
-            Some(attrs) => attrs?.size,
-            None => self.storage_provider.stat(&full_path).await?.size,
-        };
+        let mut current_size = self.current_size(&mut gate, &full_path).await?;
         if size > current_size {
+            drop(gate);
             let current_usage = self
                 .usage
-                .usage(&self.storage_provider, &usage_path)
+                .usage(&self.storage_provider, &volume.tenant_id, &usage_path)
                 .await?;
-            let requested_bytes = size - current_size;
-            if current_usage.saturating_add(requested_bytes) > volume.size_limit_bytes {
+            gate = self.write_back_gate(&volume).await?;
+            current_size = self.current_size(&mut gate, &full_path).await?;
+            let requested_bytes = size.saturating_sub(current_size);
+            let projected_usage = current_usage.saturating_add(requested_bytes);
+            if requested_bytes > 0 && projected_usage > volume.size_limit_bytes {
                 let available_bytes = volume.size_limit_bytes.saturating_sub(current_usage);
                 self.event_publisher
                     .publish_storage_event(StorageEvent::QuotaExceeded {
@@ -1854,6 +1912,7 @@ impl AegisFSAL {
         }
 
         // 4. Set the length via the storage provider
+        self.usage.keep_size(&usage_path, &full_path, current_size);
         let queued = gate
             .as_mut()
             .and_then(|gate| gate.try_truncate(&full_path, size));
@@ -2011,6 +2070,9 @@ impl AegisFSAL {
                 Some(Err(_)) => Some(0),
                 None => None,
             };
+            if let Some(size) = size_before {
+                self.usage.keep_size(&usage_path, &full_path, size);
+            }
             queued = size_before.is_some() && gate.try_create_file(&full_path, mode);
             if queued {
                 self.usage
@@ -2381,10 +2443,10 @@ impl AegisFSAL {
         // 4. Build full remote path
         let full_path = self.routed_storage_path(&volume, path_str);
 
-        // 5. Delete file via storage provider
+        // 5. Delete file via storage provider; the ledger keeps its size for
+        // `record_removed`
         let usage_path = self.routed_usage_path(&volume);
-        let size_before = self
-            .usage
+        self.usage
             .size_before(&self.storage_provider, &usage_path, &full_path)
             .await;
         let mut gate = self.write_back_gate(&volume).await?;
@@ -2401,8 +2463,7 @@ impl AegisFSAL {
             }
         }
         drop(gate);
-        self.usage
-            .record_removed(&usage_path, &full_path, size_before);
+        self.usage.record_removed(&usage_path, &full_path);
 
         // 6. Publish event
         self.event_publisher
@@ -2472,8 +2533,7 @@ impl AegisFSAL {
         // 4. Build full remote path
         let full_path = self.routed_storage_path(&volume, path_str);
 
-        // 5. Delete directory via storage provider; the bytes it held are
-        // not known file by file, so the volume's count is read again
+        // 5. Delete directory via storage provider
         let mut gate = self.write_back_gate(&volume).await?;
         let queued = gate
             .as_mut()
@@ -2482,11 +2542,10 @@ impl AegisFSAL {
             if let Some(gate) = gate.as_mut() {
                 gate.barrier().await?;
             }
-            self.storage_provider.delete_directory(&full_path).await?;
+            self.delete_folder(&volume, &full_path).await?;
             if let Some(gate) = gate.as_mut() {
                 gate.removed(&full_path);
             }
-            self.usage.forget(&self.routed_usage_path(&volume));
         }
         drop(gate);
 
@@ -2588,22 +2647,11 @@ impl AegisFSAL {
         if let Some(gate) = gate.as_mut() {
             gate.barrier().await?;
         }
-        let usage_path = self.routed_usage_path(&volume);
-        let from_size = self
-            .usage
-            .size_before(&self.storage_provider, &usage_path, &from_full)
-            .await;
-        let to_size = self
-            .usage
-            .size_before(&self.storage_provider, &usage_path, &to_full)
-            .await;
-        self.storage_provider.rename(&from_full, &to_full).await?;
+        self.rename_counted(&volume, &from_full, &to_full).await?;
         if let Some(gate) = gate.as_mut() {
             gate.renamed(&from_full, &to_full);
         }
         drop(gate);
-        self.usage
-            .record_rename(&usage_path, &from_full, from_size, &to_full, to_size);
 
         // 6. Publish event (reuse FileCreated for rename target)
         self.event_publisher
@@ -3379,6 +3427,12 @@ mod tests {
         usage_readings: std::sync::atomic::AtomicUsize,
         /// How long a full usage reading takes, so a change can race it.
         reading_millis: std::sync::atomic::AtomicU64,
+        /// A usage reading under this path does not end while a test runs.
+        stuck_under: parking_lot::Mutex<Option<String>>,
+        /// Every usage reading fails.
+        unreadable: std::sync::atomic::AtomicBool,
+        /// Folders that hold nothing; one with a file in it needs no entry.
+        folders: parking_lot::Mutex<std::collections::HashSet<String>>,
     }
 
     impl CountedFiles {
@@ -3405,6 +3459,7 @@ mod tests {
             self.files
                 .lock()
                 .retain(|p, _| !p.starts_with(&format!("{path}/")));
+            self.folders.lock().remove(path);
             Ok(())
         }
         async fn set_quota(&self, _: &str, _: u64) -> Result<(), StorageError> {
@@ -3418,6 +3473,13 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst);
             if millis > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+            }
+            let stuck = self.stuck_under.lock().clone();
+            if stuck.is_some_and(|under| root.starts_with(&under)) {
+                std::future::pending::<()>().await;
+            }
+            if self.unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StorageError::UsageUnreadable("too many entries".into()));
             }
             Ok(self.held_under(root))
         }
@@ -3450,14 +3512,17 @@ mod tests {
             Ok(())
         }
         async fn stat(&self, path: &str) -> Result<FileAttributes, StorageError> {
-            let size = self
-                .files
-                .lock()
-                .get(path)
-                .map(|b| b.len() as u64)
-                .ok_or_else(|| StorageError::FileNotFound(path.to_string()))?;
+            use crate::domain::storage::FileType;
+            let under = format!("{path}/");
+            let is_folder = self.folders.lock().contains(path)
+                || self.files.lock().keys().any(|p| p.starts_with(&under));
+            let (file_type, size) = match self.files.lock().get(path) {
+                Some(bytes) => (FileType::File, bytes.len() as u64),
+                None if is_folder => (FileType::Directory, 4096),
+                None => return Err(StorageError::FileNotFound(path.to_string())),
+            };
             Ok(FileAttributes {
-                file_type: crate::domain::storage::FileType::File,
+                file_type,
                 size,
                 mtime: 0,
                 atime: 0,
@@ -3468,8 +3533,16 @@ mod tests {
                 nlink: 1,
             })
         }
-        async fn readdir(&self, _: &str) -> Result<Vec<SDirEntry>, StorageError> {
-            Ok(vec![])
+        async fn readdir(&self, path: &str) -> Result<Vec<SDirEntry>, StorageError> {
+            let under = format!("{path}/");
+            let files = self.files.lock();
+            let names = files.keys().filter_map(|p| p.strip_prefix(&under));
+            Ok(names
+                .map(|name| SDirEntry {
+                    name: name.to_string(),
+                    file_type: crate::domain::storage::FileType::File,
+                })
+                .collect())
         }
         async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
             self.files.lock().insert(path.to_string(), Vec::new());
@@ -3485,10 +3558,23 @@ mod tests {
         }
         async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
             let mut files = self.files.lock();
-            let moved = files
-                .remove(from)
-                .ok_or_else(|| StorageError::FileNotFound(from.to_string()))?;
-            files.insert(to.to_string(), moved);
+            if let Some(moved) = files.remove(from) {
+                files.insert(to.to_string(), moved);
+                return Ok(());
+            }
+            let under = format!("{from}/");
+            let inside: Vec<String> = files.keys().cloned().collect();
+            let inside: Vec<String> = inside
+                .into_iter()
+                .filter(|p| p.starts_with(&under))
+                .collect();
+            if inside.is_empty() && !self.folders.lock().remove(from) {
+                return Err(StorageError::FileNotFound(from.to_string()));
+            }
+            for path in inside {
+                let bytes = files.remove(&path).unwrap();
+                files.insert(format!("{to}/{}", &path[under.len()..]), bytes);
+            }
             Ok(())
         }
         async fn truncate(&self, path: &str, size: u64) -> Result<(), StorageError> {
@@ -3613,9 +3699,54 @@ mod tests {
         async fn counted(&self) -> u64 {
             self.fsal
                 .usage
-                .usage(&self.fsal.storage_provider, VOLUME_ROOT)
+                .usage(
+                    &self.fsal.storage_provider,
+                    &self.volume.tenant_id,
+                    VOLUME_ROOT,
+                )
                 .await
                 .unwrap()
+        }
+
+        /// The first count of another volume, `root`, for `customer`.
+        async fn count_of(&self, customer: &str, root: &str) -> Result<u64, StorageError> {
+            let customer = crate::domain::volume::TenantId::new(customer).unwrap();
+            let ledger = &self.fsal.usage;
+            ledger
+                .usage(&self.fsal.storage_provider, &customer, root)
+                .await
+        }
+
+        async fn remove_folder(&self, path: &str) {
+            self.fsal
+                .delete_directory(
+                    self.execution_id,
+                    self.volume.id,
+                    path,
+                    &self.policy,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("remove a folder");
+        }
+
+        /// Wait until the count is `bytes`; it is never below what the
+        /// volume holds.
+        async fn comes_to(&self, bytes: u64) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let count = self.counted().await;
+                let held = self.storage.held_under(VOLUME_ROOT);
+                assert!(count >= held, "{count} counted, {held} held");
+                if count == bytes {
+                    return;
+                }
+                let now = tokio::time::Instant::now();
+                assert!(now < deadline, "{count} counted, not {bytes}");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         }
     }
 
@@ -3983,7 +4114,11 @@ mod tests {
         counted
             .fsal
             .usage
-            .reconcile(&counted.fsal.storage_provider, VOLUME_ROOT)
+            .reconcile(
+                &counted.fsal.storage_provider,
+                &counted.volume.tenant_id,
+                VOLUME_ROOT,
+            )
             .await;
         assert_eq!(counted.write("/f", 10, &[4; 50]).await.unwrap(), 50);
         assert!(counted.write("/f", 1000, &[4; 1]).await.is_err());
@@ -4006,7 +4141,11 @@ mod tests {
         let drift = counted
             .fsal
             .usage
-            .reconcile(&counted.fsal.storage_provider, VOLUME_ROOT)
+            .reconcile(
+                &counted.fsal.storage_provider,
+                &counted.volume.tenant_id,
+                VOLUME_ROOT,
+            )
             .await;
 
         assert_eq!(drift, Some(64));
@@ -4077,6 +4216,183 @@ mod tests {
             "a raced reconcile was read again before its interval"
         );
         assert_eq!(counted.counted().await, 60, "the running count holds");
+    }
+
+    #[tokio::test]
+    async fn a_volumes_first_write_waits_for_no_other_volumes_count() {
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        *counted.storage.stuck_under.lock() = Some(VOLUME_ROOT.to_string());
+        let another = async {
+            while counted.storage.readings() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            counted.count_of("another", "/aegis/volumes/test/v2").await
+        };
+        let another = tokio::time::timeout(std::time::Duration::from_secs(10), another);
+        tokio::select! {
+            first = counted.write("/f", 0, &[1; 10]) => panic!("it was not counted: {first:?}"),
+            another = another => assert_eq!(another.expect("it waited"), Ok(0)),
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_to_a_volume_that_cannot_be_counted_start_one_reading() {
+        use std::sync::atomic::Ordering;
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        counted.storage.unreadable.store(true, Ordering::SeqCst);
+        counted.storage.reading_millis.store(50, Ordering::SeqCst);
+        let writes = (0..10).map(|_| counted.write("/f", 0, &[1; 10]));
+        let mut answers = futures::future::join_all(writes).await;
+        answers.push(counted.write("/f", 0, &[1; 10]).await);
+        for answer in answers {
+            assert!(
+                matches!(
+                    answer,
+                    Err(FsalError::Storage(StorageError::UsageUnreadable(_)))
+                ),
+                "{answer:?}"
+            );
+        }
+        assert_eq!(counted.storage.readings(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_customers_readings_leave_places_for_others() {
+        use crate::domain::volume_usage::ReadingLimits;
+        let ledger = VolumeUsageLedger::default().with_limits(ReadingLimits {
+            at_once: 3,
+            per_customer: 2,
+            ..ReadingLimits::default()
+        });
+        let counted = Counted::new(10_000_000, ledger).await;
+        *counted.storage.stuck_under.lock() = Some("/one/".to_string());
+        let roots: Vec<String> = (0..5).map(|n| format!("/one/{n}")).collect();
+        let one = roots.iter().map(|root| counted.count_of("one", root));
+        let another = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(counted.storage.readings(), 2);
+            counted.count_of("another", "/another/1").await
+        };
+        let another = tokio::time::timeout(std::time::Duration::from_secs(10), another);
+        tokio::select! {
+            _ = futures::future::join_all(one) => panic!("they were counted"),
+            another = another => assert_eq!(another.expect("it waited"), Ok(0)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reading_that_takes_too_long_ends_and_the_write_is_refused() {
+        use crate::domain::volume_usage::ReadingLimits;
+        let ledger = VolumeUsageLedger::default().with_limits(ReadingLimits {
+            within: std::time::Duration::from_millis(50),
+            ..ReadingLimits::default()
+        });
+        let counted = Counted::new(10_000_000, ledger).await;
+        *counted.storage.stuck_under.lock() = Some(VOLUME_ROOT.to_string());
+        let write = counted.write("/f", 0, &[1; 10]);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), write).await;
+        let answer = answer.expect("it still reads");
+        assert!(
+            matches!(
+                answer,
+                Err(FsalError::Storage(StorageError::UsageUnreadable(_)))
+            ),
+            "{answer:?}"
+        );
+    }
+
+    /// 20,000 folders at 32 ms a request, one after the other. The writer
+    /// that asked first does not wait for them all.
+    #[tokio::test(start_paused = true)]
+    async fn a_volume_of_many_folders_is_counted_though_its_first_writer_gives_up() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        counted.create("/f").await;
+        let old = format!("{VOLUME_ROOT}/old");
+        counted.storage.files.lock().insert(old, vec![1; 500]);
+        let millis = &counted.storage.reading_millis;
+        millis.store(20_000 * 32, Ordering::SeqCst);
+        let began = tokio::time::Instant::now();
+
+        let first = counted.write("/f", 0, &[1; 10]);
+        let first = tokio::time::timeout(Duration::from_secs(60), first).await;
+        assert!(first.is_err(), "it was counted already: {first:?}");
+
+        millis.store(0, Ordering::SeqCst);
+        let another = counted.count_of("another", "/aegis/volumes/test/v2");
+        assert_eq!(another.await, Ok(0));
+        assert!(began.elapsed() < Duration::from_secs(61), "it was held up");
+
+        counted.write("/f", 0, &[1; 10]).await.expect("counted");
+        assert!(began.elapsed() < Duration::from_secs(641));
+        assert_eq!(counted.counted().await, 510);
+        assert_eq!(counted.storage.readings(), 2, "one for each volume");
+    }
+
+    #[tokio::test]
+    async fn an_empty_folder_removed_and_a_folder_renamed_leave_the_count() {
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        counted.create("/a/f").await;
+        counted.write("/a/f", 0, &[1; 300]).await.unwrap();
+        let empty = format!("{VOLUME_ROOT}/empty");
+        counted.storage.folders.lock().insert(empty);
+
+        counted.remove_folder("/empty").await;
+        counted.rename("/a", "/b").await;
+        counted.write("/b/f", 300, &[2; 50]).await.unwrap();
+        counted.create("/a/f").await;
+        counted.write("/a/f", 0, &[3; 7]).await.unwrap();
+
+        assert_eq!(counted.storage.held_under(VOLUME_ROOT), 357);
+        assert_eq!(counted.counted().await, 357);
+        assert_eq!(counted.storage.readings(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_volume_is_counted_again_at_once_after_a_full_folder_is_removed() {
+        use std::sync::atomic::Ordering;
+        let counted = Counted::new(1000, VolumeUsageLedger::default()).await;
+        for (path, bytes) in [("/big/f", 600), ("/g", 100)] {
+            counted.create(path).await;
+            counted.write(path, 0, &vec![1; bytes]).await.unwrap();
+        }
+        counted.storage.reading_millis.store(100, Ordering::SeqCst);
+
+        counted.remove_folder("/big").await;
+        assert_eq!(counted.counted().await, 700, "not known yet what it held");
+        counted.comes_to(100).await;
+        assert_eq!(counted.storage.readings(), 2);
+
+        // A second one, with a write while it is counted: the write may be
+        // counted twice until the next reading, never not at all.
+        counted.create("/big/f").await;
+        counted.write("/big/f", 0, &[1; 600]).await.unwrap();
+        counted.storage.reading_millis.store(500, Ordering::SeqCst);
+        counted.remove_folder("/big").await;
+        counted.write("/g", 100, &[2; 50]).await.unwrap();
+        counted.comes_to(200).await;
+        assert_eq!(counted.storage.held_under(VOLUME_ROOT), 150);
+    }
+
+    /// A change made before a reading and told after it is not counted
+    /// where the count would fall below what the volume holds.
+    #[tokio::test]
+    async fn a_removal_told_after_a_reading_is_not_taken_off_twice() {
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        for path in ["/f", "/g"] {
+            counted.create(path).await;
+            counted.write(path, 0, &[1; 100]).await.unwrap();
+        }
+        let (provider, ledger) = (&counted.fsal.storage_provider, &counted.fsal.usage);
+        let path = format!("{VOLUME_ROOT}/f");
+        let size = ledger.size_before(provider, VOLUME_ROOT, &path).await;
+        assert_eq!(size, Some(100));
+        counted.storage.files.lock().remove(&path);
+        let customer = &counted.volume.tenant_id;
+        ledger.reconcile(provider, customer, VOLUME_ROOT).await;
+        ledger.record_removed(VOLUME_ROOT, &path);
+        assert_eq!(counted.counted().await, 100);
     }
 
     /// A volume repository that counts its `find_by_id` reads.
@@ -4623,6 +4939,43 @@ mod tests {
                 b"t",
                 "a rename drains first"
             );
+        }
+
+        /// The first count of a volume can take long, and others wait for the
+        /// volume's queue. A file that is only cut needs no count.
+        #[tokio::test]
+        async fn a_growing_file_waits_for_the_count_without_holding_the_queue() {
+            use std::time::Duration;
+            let (counted, _lease, _filer) = leased(Some(1)).await;
+            let old = format!("{VOLUME_ROOT}/old");
+            counted
+                .storage
+                .files
+                .lock()
+                .insert(old, b"0123456789".to_vec());
+            counted.create("/f").await;
+            *counted.storage.stuck_under.lock() = Some(VOLUME_ROOT.to_string());
+            let set_length = |path: &'static str, size: u64| {
+                let handle = AegisFileHandle::new(counted.execution_id, counted.volume.id, path);
+                let (fsal, policy) = (&counted.fsal, &counted.policy);
+                async move { fsal.truncate(&handle, path, policy, size).await }
+            };
+            let meanwhile = async {
+                while counted.storage.readings() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let (run, volume) = (counted.execution_id, counted.volume.id);
+                let looked = counted.fsal.getattr(run, volume, "/f", 1, 1, None).await;
+                assert_eq!(looked.unwrap().size, 0);
+                set_length("/old", 4).await.unwrap();
+            };
+            tokio::select! {
+                grown = set_length("/f", 100) => panic!("it was not counted: {grown:?}"),
+                done = tokio::time::timeout(Duration::from_secs(10), meanwhile) => {
+                    done.expect("the queue was held");
+                }
+            }
+            assert_eq!(stored(&counted, "/old").unwrap(), b"0123");
         }
 
         #[tokio::test]

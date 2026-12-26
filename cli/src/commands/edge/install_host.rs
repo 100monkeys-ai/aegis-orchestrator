@@ -189,9 +189,9 @@ pub async fn run(args: InstallHostArgs) -> Result<()> {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&args.state_dir, std::fs::Permissions::from_mode(0o700))?;
         }
-        super::enroll::run(
+        super::enroll::enroll_with(
+            token.into(),
             super::enroll::EnrollArgs {
-                token: token.into(),
                 state_dir: Some(args.state_dir.clone()),
                 non_interactive: true,
                 force: false,

@@ -28,7 +28,9 @@ use aegis_orchestrator_core::domain::node_config::{
 use aegis_orchestrator_core::domain::repository::{
     WorkflowExecutionRepository, WorkflowRepository,
 };
-use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus, EventBusError};
+use aegis_orchestrator_core::infrastructure::event_bus::{
+    DomainEvent, EventBus, EventBusError, EventReceiver,
+};
 use aegis_orchestrator_core::infrastructure::image_build::NoStepNetworks;
 use aegis_orchestrator_core::infrastructure::network_layer::nal::SystemResolver;
 use aegis_orchestrator_core::infrastructure::network_layer::run::{NalAttachment, RunNetworkLayer};
@@ -330,36 +332,81 @@ pub async fn wire(
         });
     }
     let ended_steps = steps.clone();
-    let mut events = event_bus.subscribe();
+    let mut ends = RunEnds::of(event_bus);
     tokio::spawn(async move {
-        loop {
-            let execution_id = match events.recv().await {
-                Ok(DomainEvent::Workflow(
-                    WorkflowEvent::WorkflowExecutionCompleted { execution_id, .. }
-                    | WorkflowEvent::WorkflowExecutionFailed { execution_id, .. }
-                    | WorkflowEvent::WorkflowExecutionCancelled { execution_id, .. },
-                )) => execution_id,
-                Ok(_) | Err(EventBusError::Lagged(_)) | Err(EventBusError::Empty) => continue,
-                Err(_) => return,
-            };
+        while let Some(run) = ends.next().await {
             // A service the worker did not stop, its run cancelled or its
             // worker gone, is removed before its network.
-            let removed = services.stop_run(execution_id.0).await;
+            let removed = services.stop_run(run).await;
             if removed > 0 {
-                info!(execution_id = %execution_id.0, removed, "a run's services are removed at its end");
+                info!(execution_id = %run, removed, "a run's services are removed at its end");
             }
             // So is a step's container the last process left.
-            ended_steps.remove_left_of(execution_id.0).await;
-            layer.end_run(execution_id.0).await;
+            ended_steps.remove_left_of(run).await;
+            layer.end_run(run).await;
         }
     });
     info!("Run network layer initialized");
     Ok(image_builds)
 }
 
+/// The ends of workflow runs, those that peers relay included: a run's
+/// steps and its end can be on different nodes (AEGIS ADR-152 D3).
+struct RunEnds(EventReceiver);
+
+impl RunEnds {
+    fn of(event_bus: &EventBus) -> Self {
+        Self(event_bus.subscribe_cluster_wide())
+    }
+
+    /// The next run that ended; `None` once the bus is closed.
+    async fn next(&mut self) -> Option<uuid::Uuid> {
+        loop {
+            match self.0.recv().await {
+                Ok(DomainEvent::Workflow(
+                    WorkflowEvent::WorkflowExecutionCompleted { execution_id, .. }
+                    | WorkflowEvent::WorkflowExecutionFailed { execution_id, .. }
+                    | WorkflowEvent::WorkflowExecutionCancelled { execution_id, .. },
+                )) => return Some(execution_id.0),
+                Ok(_) | Err(EventBusError::Lagged(_)) | Err(EventBusError::Empty) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::sidecar_user_for;
+    use super::{sidecar_user_for, RunEnds};
+    use aegis_orchestrator_core::domain::events::WorkflowEvent;
+    use aegis_orchestrator_core::domain::execution::ExecutionId;
+    use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus, EventOrigin};
+
+    /// AEGIS ADR-152 D3: a run's steps and its end can be on different nodes,
+    /// so a node hears the ends its peers relay as it hears its own.
+    #[tokio::test]
+    async fn a_run_s_end_is_heard_from_this_node_and_from_a_peer() {
+        let bus = EventBus::new(16);
+        let mut ends = RunEnds::of(&bus);
+        let (here, there) = (ExecutionId::new(), ExecutionId::new());
+        let end = |execution_id| WorkflowEvent::WorkflowExecutionCancelled {
+            execution_id,
+            cancelled_at: chrono::Utc::now(),
+        };
+        bus.publish_workflow_event(end(here));
+        bus.publish_relayed(
+            DomainEvent::Workflow(end(there)),
+            EventOrigin {
+                node_id: uuid::Uuid::new_v4(),
+                incarnation: 1,
+                seq: 1,
+            },
+        );
+        drop(bus);
+        assert_eq!(ends.next().await, Some(here.0));
+        assert_eq!(ends.next().await, Some(there.0));
+        assert_eq!(ends.next().await, None, "the bus is closed");
+    }
 
     /// zaru ITEM-1792: a containerised orchestrator (the core pod's runtime
     /// runs as uid 10000) makes the run directory 0700 and its sockets 0600

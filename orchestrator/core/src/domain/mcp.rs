@@ -569,6 +569,7 @@ impl ToolInputContract {
             "aegis.edge.spoke.get" | "aegis.edge.spoke.delete" => &["spoke_id"],
             "aegis.edge.spoke.bootstrap" => &["spoke_id", "release"],
             "aegis.edge.daemon.release" => &["target", "release"],
+            "aegis.edge.facts" => &["target", "groups"],
             // The value is taken out of a write before this check.
             "aegis.secret.write" => &["store", "path", "field"],
             "aegis.secret.list" => &["store"],

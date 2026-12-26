@@ -2087,9 +2087,11 @@ impl GitRepoService {
     /// Release a run's repositories when it ends, however it ends: a root
     /// agent execution's end events and a workflow execution's (AEGIS
     /// ADR-136 G4). A run that is neither holds nothing, and its release is
-    /// a no-op.
+    /// a no-op. The ends that peers relay count too: the node that took a
+    /// run's end need not be one that prepared its repositories (AEGIS
+    /// ADR-152 D3).
     pub fn release_runs_on_end(self: Arc<Self>) {
-        let mut events = self.event_bus.subscribe();
+        let mut events = self.event_bus.subscribe_cluster_wide();
         tokio::spawn(async move {
             use crate::domain::events::{ExecutionEvent, WorkflowEvent};
             use crate::infrastructure::event_bus::{DomainEvent, EventBusError};

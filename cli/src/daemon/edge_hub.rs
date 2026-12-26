@@ -37,6 +37,7 @@ use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertific
 use russh::ChannelMsg;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use aegis_orchestrator_core::domain::secrets::SensitiveString;
 
@@ -48,6 +49,15 @@ pub const SSH_HUB: &str = "ssh-hub";
 /// pull in a pod resource).
 const COMMAND_DEADLINE: Duration = Duration::from_secs(600);
 const CONNECT_DEADLINE: Duration = Duration::from_secs(20);
+/// The longest a whole read of facts on a spoke may take up to its answer:
+/// signing in, copying the executable, reading. A hub runs one command at a
+/// time, so a read that hangs would hold back the next one.
+const FACTS_DEADLINE: Duration = Duration::from_secs(45);
+/// The longest removing the copy may take after it.
+const FACTS_REMOVAL: Duration = Duration::from_secs(10);
+// The orchestrator waits 60 seconds for a read. A hub still busy with it then
+// would let reads pile up.
+const _: () = assert!(FACTS_DEADLINE.as_secs() + FACTS_REMOVAL.as_secs() < 60);
 
 /// How a hub reaches one spoke, from the `spoke` argument the orchestrator
 /// sends. Prints without its key.
@@ -126,9 +136,19 @@ struct Session {
     user: String,
     presented_host_key: Arc<Mutex<Option<String>>>,
     commands: Vec<CommandRecord>,
+    /// When what the session does now must have ended. Without it, each
+    /// command has [`COMMAND_DEADLINE`].
+    until: Option<Instant>,
 }
 
 impl Session {
+    /// The time the next step has.
+    fn left(&self) -> Duration {
+        self.until.map_or(COMMAND_DEADLINE, |until| {
+            until.saturating_duration_since(Instant::now())
+        })
+    }
+
     async fn record(&self, error: Option<&str>) -> Value {
         json!({
             "hub": self.hub,
@@ -218,9 +238,10 @@ async fn exec(
         }
         Ok::<_, String>(out)
     };
-    let result = tokio::time::timeout(COMMAND_DEADLINE, run)
+    let time = session.left();
+    let result = tokio::time::timeout(time, run)
         .await
-        .unwrap_or_else(|_| Err(format!("{command:?} exceeded {COMMAND_DEADLINE:?}")));
+        .unwrap_or_else(|_| Err(format!("{command:?} exceeded the {time:.0?} it had")));
     session.commands.push(CommandRecord {
         command: command.to_string(),
         exit_status: result.as_ref().ok().and_then(|o| o.exit_status),
@@ -240,13 +261,6 @@ fn tail(bytes: &[u8]) -> String {
         .find(|i| s.is_char_boundary(*i))
         .unwrap_or(s.len());
     s[start..].to_string()
-}
-
-/// A temporary directory `mktemp -d` made, and nothing else.
-fn safe_tmpdir(out: &str) -> Option<String> {
-    let dir = out.trim();
-    let name = dir.strip_prefix("/tmp/aegis-hub.")?;
-    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())).then(|| dir.to_string())
 }
 
 /// The failed report of an apply that never reached the resources.
@@ -313,6 +327,9 @@ enum Operation<'a> {
     /// `host.apply`'s resources: `aegis edge host-apply`, the state on
     /// standard input.
     Apply { state: &'a Value, check: bool },
+    /// `host.facts`: `aegis edge host-facts`, what is asked on standard
+    /// input, all of it up to the answer within `time`.
+    Facts { asked: &'a Value, time: Duration },
     /// Install the shipped release as the spoke's edge daemon: `aegis edge
     /// install-host`, an enrollment token (or nothing) on standard input,
     /// with `--ssh-hub` when the spoke is to come up a hub.
@@ -360,6 +377,31 @@ pub async fn apply_on_spoke(
     on_spoke(hub, spoke, &bytes, Operation::Apply { state, check }).await
 }
 
+/// Read the facts `asked` for on `spoke` from hub `hub`, shipping `payload`
+/// (the hub's own executable) for the read and removing it after. The answer
+/// is `host.facts`', with the session's record as `ssh_session`.
+pub async fn facts_on_spoke(
+    hub: &str,
+    spoke: &SpokeAccess,
+    payload: &Path,
+    asked: &Value,
+) -> Value {
+    let bytes = match tokio::fs::read(payload).await {
+        Ok(b) => b,
+        Err(e) => {
+            return refused(
+                format!("read this hub's executable {}: {e}", payload.display()),
+                Value::Null,
+            )
+        }
+    };
+    let op = Operation::Facts {
+        asked,
+        time: FACTS_DEADLINE,
+    };
+    on_spoke(hub, spoke, &bytes, op).await
+}
+
 /// Install `release` (its bytes, whose SHA-256 is `sha256`) as `spoke`'s edge
 /// daemon from hub `hub`, enrolling it with `token` when the spoke is not
 /// yet enrolled (bootstrap), and declaring it a hub with `ssh_hub`. The
@@ -391,8 +433,15 @@ async fn on_spoke(hub: &str, spoke: &SpokeAccess, payload: &[u8], op: Operation<
         user: spoke.user.clone(),
         presented_host_key: presented.clone(),
         commands: Vec::new(),
+        until: match op {
+            Operation::Facts { time, .. } => Some(Instant::now() + time),
+            _ => None,
+        },
     };
-    let handle = match connect(spoke, presented).await {
+    let connected = tokio::time::timeout(session.left(), connect(spoke, presented))
+        .await
+        .unwrap_or_else(|_| Err(format!("{}:{} did not answer", spoke.address, spoke.port)));
+    let handle = match connected {
         Ok(h) => h,
         Err(e) => {
             let record = session.record(Some(&e)).await;
@@ -400,9 +449,11 @@ async fn on_spoke(hub: &str, spoke: &SpokeAccess, payload: &[u8], op: Operation<
         }
     };
     let result = run_on(&handle, &mut session, spoke, payload, &op).await;
-    let _ = handle
-        .disconnect(russh::Disconnect::ByApplication, "", "en")
-        .await;
+    let _ = tokio::time::timeout(
+        session.left(),
+        handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+    )
+    .await;
     match result {
         Ok(mut report) => {
             report["ssh_session"] = session.record(None).await;
@@ -435,18 +486,23 @@ async fn run_on(
             ));
         }
     }
-    let made = exec(
-        handle,
-        session,
-        "umask 077 && mktemp -d /tmp/aegis-hub.XXXXXXXX",
-        None,
-    )
-    .await?;
-    let dir = safe_tmpdir(&String::from_utf8_lossy(&made.stdout))
-        .filter(|_| ok_status(&made))
-        .ok_or_else(|| format!("could not make a private directory: {}", tail(&made.stderr)))?;
-    let done = ship_and_run(handle, session, spoke, payload, &dir, op).await;
+    // Named here, so that it can be removed when the answer to making it does
+    // not arrive. `mkdir` refuses a name that is taken.
+    let dir = format!("/tmp/aegis-hub.{}", uuid::Uuid::new_v4().simple());
+    let done = match exec(handle, session, &format!("mkdir -m 700 {dir}"), None).await {
+        Ok(made) if !ok_status(&made) => {
+            return Err(format!(
+                "could not make a private directory: {}",
+                tail(&made.stderr)
+            ))
+        }
+        Ok(_) => ship_and_run(handle, session, spoke, payload, &dir, op).await,
+        Err(e) => Err(e),
+    };
     // Removed whatever happened: nothing shipped stays on the spoke.
+    if session.until.is_some() {
+        session.until = Some(Instant::now() + FACTS_REMOVAL);
+    }
     let removed = exec(handle, session, &format!("rm -rf {dir}"), None).await;
     let report = done?;
     match removed {
@@ -505,6 +561,25 @@ async fn ship_and_run(
                     tail(&ran.stderr)
                 )
             })
+        }
+        Operation::Facts { asked, .. } => {
+            let ran = exec(
+                handle,
+                session,
+                &format!("{sudo}{dir}/aegis --log-level error edge host-facts"),
+                Some(asked.to_string().as_bytes()),
+            )
+            .await?;
+            last_json(&ran.stdout)
+                .filter(|_| ok_status(&ran))
+                .ok_or_else(|| {
+                    format!(
+                        "host-facts on spoke {} answered nothing (exit {:?}): {}",
+                        spoke.name,
+                        ran.exit_status,
+                        tail(&ran.stderr)
+                    )
+                })
         }
         Operation::Install {
             sha256,
@@ -634,6 +709,8 @@ pub(crate) mod test_spoke {
         client: PublicKey,
         ran: Ran,
         stdins: Arc<Mutex<HashMap<ChannelId, ChildStdin>>>,
+        /// The seconds it waits before each command.
+        slow: u8,
     }
 
     impl server::Handler for Spoke {
@@ -672,7 +749,7 @@ pub(crate) mod test_spoke {
             session.channel_success(channel)?;
             let mut child = tokio::process::Command::new("sh")
                 .arg("-c")
-                .arg(&command)
+                .arg(format!("sleep {}; {command}", self.slow))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -728,6 +805,11 @@ pub(crate) mod test_spoke {
     /// Start a spoke double presenting `host_key` and accepting `client`.
     /// Answers its port and the commands it runs.
     pub async fn start(host_key: PrivateKey, client: PublicKey) -> (u16, Ran) {
+        start_slow(host_key, client, 0).await
+    }
+
+    /// [`start`], each command `slow` seconds late.
+    pub async fn start_slow(host_key: PrivateKey, client: PublicKey, slow: u8) -> (u16, Ran) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let config = Arc::new(server::Config {
@@ -741,6 +823,7 @@ pub(crate) mod test_spoke {
             client,
             ran: ran.clone(),
             stdins: Arc::default(),
+            slow,
         };
         tokio::spawn(async move {
             loop {
@@ -846,6 +929,88 @@ mod tests {
         assert!(tmp.starts_with("/tmp/aegis-hub."), "{tmp}");
         assert!(!Path::new(tmp).exists(), "{tmp} was left on the spoke");
         assert_eq!(ran.lock().await.len(), 5);
+    }
+
+    /// A spoke's facts are read by the hub's own executable, asked on
+    /// standard input, and nothing is left on the spoke.
+    #[tokio::test]
+    async fn a_hub_reads_a_spokes_facts_with_the_executable_it_ships() {
+        let (host, client) = (key(1), key(2));
+        let (port, _ran) = test_spoke::start(host.clone(), client.public_key().clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let payload = dir.path().join("aegis-payload");
+        std::fs::write(
+            &payload,
+            "#!/bin/sh\n[ \"$*\" = \"--log-level error edge host-facts\" ] || exit 9\n\
+             printf '{\"hostname\":\"appliance-1\",\"groups\":%s}' \"$(cat)\"\n",
+        )
+        .unwrap();
+        let spoke = access(port, &public_line(&host), &client);
+        let asked = json!({ "groups": ["memory"] });
+
+        let read = facts_on_spoke("hub-1", &spoke, &payload, &asked).await;
+
+        assert_eq!(read["hostname"], "appliance-1", "{read}");
+        assert_eq!(read["groups"], asked, "what was asked reached the spoke");
+        assert!(read.get("failed").is_none(), "{read}");
+        let commands = read["ssh_session"]["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 5, "{commands:?}");
+        let removed = commands[4]["command"].as_str().unwrap();
+        let tmp = removed.strip_prefix("rm -rf ").unwrap();
+        assert!(!Path::new(tmp).exists(), "{tmp} was left on the spoke");
+    }
+
+    /// A read that does not end is given up after its own time, and nothing
+    /// is left on the spoke.
+    #[tokio::test]
+    async fn a_read_that_does_not_end_is_given_up_and_cleaned_up() {
+        let (host, client) = (key(1), key(2));
+        let (port, _ran) = test_spoke::start(host.clone(), client.public_key().clone()).await;
+        let spoke = access(port, &public_line(&host), &client);
+        let op = Operation::Facts {
+            asked: &json!({ "groups": ["memory"] }),
+            time: Duration::from_secs(3),
+        };
+        let started = std::time::Instant::now();
+
+        let read = on_spoke("hub-1", &spoke, b"#!/bin/sh\nsleep 30\n", op).await;
+
+        assert!(started.elapsed() < Duration::from_secs(20), "{read}");
+        assert_eq!(read["failed"], 1, "{read}");
+        let why = read["resources"][0]["diff"].as_str().unwrap();
+        assert!(why.contains("exceeded"), "{why}");
+        let commands = read["ssh_session"]["commands"].as_array().unwrap();
+        let removed = commands.last().unwrap()["command"].as_str().unwrap();
+        let tmp = removed.strip_prefix("rm -rf ").unwrap();
+        assert!(!Path::new(tmp).exists(), "{tmp} was left on the spoke");
+    }
+
+    /// The steps of a read share one time: a spoke that answers each of them
+    /// late does not make the read longer. The time here ends while the spoke
+    /// makes the directory, and that is removed too.
+    #[tokio::test]
+    async fn a_read_of_a_slow_spoke_ends_in_one_time_and_leaves_nothing() {
+        let (host, client) = (key(1), key(2));
+        let (port, _ran) =
+            test_spoke::start_slow(host.clone(), client.public_key().clone(), 3).await;
+        let spoke = access(port, &public_line(&host), &client);
+        let op = Operation::Facts {
+            asked: &json!({ "groups": ["memory"] }),
+            time: Duration::from_secs(5),
+        };
+        let started = std::time::Instant::now();
+
+        let read = on_spoke("hub-1", &spoke, b"#!/bin/sh\necho '{}'\n", op).await;
+
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(12), "{took:?}: {read}");
+        assert_eq!(read["failed"], 1, "{read}");
+        let why = read["resources"][0]["diff"].as_str().unwrap();
+        assert!(why.contains("exceeded"), "{why}");
+        let commands = read["ssh_session"]["commands"].as_array().unwrap();
+        let removed = commands.last().unwrap()["command"].as_str().unwrap();
+        let tmp = removed.strip_prefix("rm -rf ").unwrap();
+        assert!(!Path::new(tmp).exists(), "{tmp} was left on the spoke");
     }
 
     #[tokio::test]

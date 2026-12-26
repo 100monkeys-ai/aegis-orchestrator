@@ -26,6 +26,7 @@ use crate::domain::storage::{
 };
 use async_trait::async_trait;
 use chrono;
+use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use reqwest::{multipart, Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,23 @@ const USAGE_MAX_DEPTH: usize = 64;
 
 /// Entries asked of the filer per page of a listing.
 const USAGE_PAGE_LIMIT: usize = 1000;
+
+/// How many directories one usage walk lists side by side. A request takes
+/// some 30 ms where the filer's store is far away, and a volume may hold tens
+/// of thousands of directories.
+const USAGE_LISTINGS_AT_ONCE: usize = 4;
+
+/// How often one page is asked for before a usage walk ends without it, and
+/// the wait before the second time; each further wait is four times as long.
+const USAGE_PAGE_TRIES: usize = 4;
+const USAGE_PAGE_FIRST_WAIT: Duration = Duration::from_millis(100);
+
+/// Why a page of a listing could not be read.
+struct PageError {
+    why: String,
+    /// Whether the same request may be answered a moment later.
+    may_pass: bool,
+}
 
 /// The bounds of one usage walk.
 #[derive(Debug, Clone, Copy)]
@@ -245,58 +263,93 @@ impl SeaweedFSAdapter {
     }
 
     /// The sum of the file sizes under `root` by the filer's listing, or the
-    /// reason it could not be read. Directories are walked breadth first;
-    /// the walk stops at the first failure or bound.
+    /// reason it could not be read. A few directories are listed at a time,
+    /// the pages of one in order; the walk stops at the first failure or
+    /// bound.
     async fn sum_listed_sizes(&self, root: &str, bounds: UsageBounds) -> Result<u64, String> {
-        let mut pending: VecDeque<(String, usize)> = VecDeque::from([(root.to_string(), 0)]);
+        // Each directory with its depth, and the entry its next page follows.
+        let mut pending: VecDeque<(String, usize, Option<String>)> =
+            VecDeque::from([(root.to_string(), 0, None)]);
+        let mut asked = FuturesUnordered::new();
         let mut entries_seen: usize = 0;
         let mut total: u64 = 0;
 
-        while let Some((dir, depth)) = pending.pop_front() {
-            let mut after: Option<String> = None;
-            loop {
-                let page = self
-                    .listing_page(&dir, after.as_deref(), bounds.page_limit)
-                    .await?;
-                let more = page.should_display_load_more;
-                let last = page.last_file_name.clone();
-                let entries = page.into_entries();
-                let page_was_empty = entries.is_empty();
-
-                for entry in entries {
-                    entries_seen += 1;
-                    if entries_seen > bounds.max_entries {
-                        return Err(format!(
-                            "the listing of {root} holds more than {} entries",
-                            bounds.max_entries
-                        ));
-                    }
-                    if entry.is_directory() {
-                        if depth + 1 > bounds.max_depth {
-                            return Err(format!(
-                                "{} is deeper than {} directories under {root}",
-                                entry.full_path, bounds.max_depth
-                            ));
-                        }
-                        pending.push_back((entry.full_path, depth + 1));
-                    } else {
-                        total = total.saturating_add(entry.file_size);
-                    }
-                }
-
-                if !more || page_was_empty {
+        loop {
+            while asked.len() < USAGE_LISTINGS_AT_ONCE {
+                let Some((dir, depth, after)) = pending.pop_front() else {
                     break;
-                }
-                if last.is_empty() || after.as_deref() == Some(last.as_str()) {
+                };
+                asked.push(async move {
+                    let page = self
+                        .listing_page_with_retries(&dir, after.as_deref(), bounds.page_limit)
+                        .await;
+                    (dir, depth, after, page)
+                });
+            }
+            let Some((dir, depth, after, page)) = asked.next().await else {
+                return Ok(total);
+            };
+            let page = page?;
+            let more = page.should_display_load_more;
+            let last = page.last_file_name.clone();
+            let entries = page.into_entries();
+            let page_was_empty = entries.is_empty();
+
+            for entry in entries {
+                entries_seen += 1;
+                if entries_seen > bounds.max_entries {
                     return Err(format!(
-                        "the listing of {dir} asked for another page after {last:?} and named no new last entry"
+                        "the listing of {root} holds more than {} entries",
+                        bounds.max_entries
                     ));
                 }
-                after = Some(last);
+                if entry.is_directory() {
+                    if depth + 1 > bounds.max_depth {
+                        return Err(format!(
+                            "{} is deeper than {} directories under {root}",
+                            entry.full_path, bounds.max_depth
+                        ));
+                    }
+                    pending.push_back((entry.full_path, depth + 1, None));
+                } else {
+                    total = total.saturating_add(entry.file_size);
+                }
             }
-        }
 
-        Ok(total)
+            if !more || page_was_empty {
+                continue;
+            }
+            if last.is_empty() || after.as_deref() == Some(last.as_str()) {
+                return Err(format!(
+                    "the listing of {dir} asked for another page after {last:?} and named no new last entry"
+                ));
+            }
+            pending.push_front((dir, depth, Some(last)));
+        }
+    }
+
+    /// [`Self::listing_page`], asked for again when it was not answered or
+    /// the filer failed: a walk of many directories does not end on one
+    /// failure that passes.
+    async fn listing_page_with_retries(
+        &self,
+        dir: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<DirectoryListing, String> {
+        let mut wait = USAGE_PAGE_FIRST_WAIT;
+        for _ in 1..USAGE_PAGE_TRIES {
+            match self.listing_page(dir, after, limit).await {
+                Err(error) if error.may_pass => {
+                    tracing::debug!(dir, cause = %error.why, "a page of a listing is asked for again");
+                }
+                answer => return answer.map_err(|error| error.why),
+            }
+            tokio::time::sleep(wait).await;
+            wait *= 4;
+        }
+        let last = self.listing_page(dir, after, limit).await;
+        last.map_err(|error| error.why)
     }
 
     /// One page of the filer's listing of `dir`, the page after `after` when
@@ -306,7 +359,15 @@ impl SeaweedFSAdapter {
         dir: &str,
         after: Option<&str>,
         limit: usize,
-    ) -> Result<DirectoryListing, String> {
+    ) -> Result<DirectoryListing, PageError> {
+        let passing = |why: String| PageError {
+            why,
+            may_pass: true,
+        };
+        let lasting = |why: String| PageError {
+            why,
+            may_pass: false,
+        };
         let mut query: Vec<(&str, String)> = vec![("limit", limit.to_string())];
         if let Some(after) = after {
             query.push(("lastFileName", after.to_string()));
@@ -314,12 +375,12 @@ impl SeaweedFSAdapter {
 
         let response = self
             .client
-            .get(self.build_url(dir).map_err(|e| e.to_string())?)
+            .get(self.build_url(dir).map_err(|e| lasting(e.to_string()))?)
             .header("Accept", "application/json")
             .query(&query)
             .send()
             .await
-            .map_err(|e| format!("the listing of {dir} was not answered: {e}"))?;
+            .map_err(|e| passing(format!("the listing of {dir} was not answered: {e}")))?;
 
         let status = response.status();
         if status != StatusCode::OK {
@@ -327,16 +388,17 @@ impl SeaweedFSAdapter {
                 .await
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default();
-            return Err(format!(
-                "the listing of {dir} answered HTTP {status}: {body}"
-            ));
+            return Err(PageError {
+                why: format!("the listing of {dir} answered HTTP {status}: {body}"),
+                may_pass: status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
+            });
         }
 
         let body = read_capped_body(response, SEAWEEDFS_MAX_RESPONSE_BYTES)
             .await
-            .map_err(|e| format!("the listing of {dir} could not be read: {e}"))?;
+            .map_err(|e| passing(format!("the listing of {dir} could not be read: {e}")))?;
         serde_json::from_slice(&body)
-            .map_err(|e| format!("the listing of {dir} could not be decoded: {e}"))
+            .map_err(|e| lasting(format!("the listing of {dir} could not be decoded: {e}")))
     }
 
     /// The whole content of the file at `url`, for a write that splices
@@ -1619,6 +1681,109 @@ mod tests {
             Ok(4096),
             "get_usage must parse the JSON listing when Accept header is present"
         );
+    }
+
+    struct SlowFiler {
+        url: String,
+        /// The most requests it had at a time.
+        most: Arc<std::sync::atomic::AtomicUsize>,
+        /// The folder of each request.
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// A filer that takes a while for each request, holding a volume of 20
+    /// folders with a file of 10 bytes in each. It fails the first `failures`
+    /// requests for the folder `d07`.
+    async fn slow_filer(failures: usize) -> SlowFiler {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let filer = SlowFiler {
+            url,
+            most: most.clone(),
+            asked: asked.clone(),
+        };
+        let failures = Arc::new(AtomicUsize::new(failures));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (now, most) = (now.clone(), most.clone());
+                let (asked, failures) = (asked.clone(), failures.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    let request = String::from_utf8(request).unwrap();
+                    let dir = request.split([' ', '?']).nth(1).unwrap();
+                    asked.lock().unwrap().push(dir.to_string());
+                    let one_less = |left: usize| left.checked_sub(1);
+                    let fails = dir == "/tenant/vol/d07"
+                        && failures
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
+                            .is_ok();
+                    let status = if fails { "500 Failed" } else { "200 OK" };
+                    let body = if dir == "/tenant/vol" {
+                        let names: Vec<String> = (0..20).map(|n| format!("d{n:02}")).collect();
+                        let folders: Vec<_> = names.iter().map(|n| (n.as_str(), None)).collect();
+                        usage_listing(dir, &folders, "d19", false)
+                    } else {
+                        usage_listing(dir, &[("f", Some(10))], "f", false)
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Connection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(body.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        filer
+    }
+
+    #[tokio::test]
+    async fn a_few_folders_of_a_volume_are_listed_side_by_side() {
+        let filer = slow_filer(0).await;
+        let adapter = SeaweedFSAdapter::new(filer.url);
+        assert_eq!(adapter.get_usage("/tenant/vol").await, Ok(200));
+        let most = filer.most.load(Ordering::SeqCst);
+        assert!((2..=4).contains(&most), "{most} requests at a time");
+    }
+
+    #[tokio::test]
+    async fn a_page_that_fails_twice_is_asked_for_again_and_no_other() {
+        let filer = slow_filer(2).await;
+        let adapter = SeaweedFSAdapter::new(filer.url);
+        assert_eq!(adapter.get_usage("/tenant/vol").await, Ok(200));
+        let asked = filer.asked.lock().unwrap();
+        let times = |dir: &str| asked.iter().filter(|asked| *asked == dir).count();
+        assert_eq!(times("/tenant/vol/d07"), 3);
+        assert_eq!(times("/tenant/vol"), 1);
+        assert_eq!(asked.len(), 23, "the volume, its 20 folders and two again");
+    }
+
+    /// A folder the filer does not have is not there a moment later either.
+    #[tokio::test]
+    async fn a_missing_folder_is_asked_for_once() {
+        let mut server = mockito::Server::new_async().await;
+        let missing = server
+            .mock("GET", "/tenant/vol")
+            .match_query(mockito::Matcher::Any)
+            .with_status(404)
+            .expect(1)
+            .create_async()
+            .await;
+        let adapter = SeaweedFSAdapter::new(server.url());
+        let usage = adapter.get_usage("/tenant/vol").await;
+        assert!(matches!(usage, Err(StorageError::UsageUnreadable(_))));
+        missing.assert_async().await;
     }
 
     /// A walk past its entry bound stops and reports the usage unreadable,

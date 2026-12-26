@@ -1,7 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! `aegis edge enroll <token>` — redeem an enrollment token, bootstrap local
-//! state, attest+challenge against the controller, persist the
+//! `aegis edge enroll` — redeem the enrollment token given on standard input,
+//! bootstrap local state, attest+challenge against the controller, persist the
 //! NodeSecurityToken, then install + start the OS service unit. The daemon
 //! itself is the `aegis edge daemon` subcommand which the supervisor (systemd
 //! user / launchd / NSSM) is configured to launch.
@@ -21,12 +21,10 @@ use super::service::{
     self as svc, InstallArgs as ServiceInstallArgs, InstallOutcome, ServiceManager, ServiceState,
 };
 use crate::output::OutputFormat;
+use aegis_orchestrator_core::domain::secrets::SensitiveString;
 
 #[derive(Debug, Args)]
 pub struct EnrollArgs {
-    /// Enrollment token issued by `POST /v1/edge/enrollment-tokens`. Prints
-    /// redacted.
-    pub token: aegis_orchestrator_core::domain::secrets::SensitiveString,
     /// Override the local edge state directory (default: `~/.aegis/edge`).
     #[arg(long)]
     pub state_dir: Option<std::path::PathBuf>,
@@ -52,7 +50,52 @@ pub struct EnrollArgs {
     pub no_service: bool,
 }
 
+/// `aegis edge enroll`: enroll with the token the caller gives on standard
+/// input.
 pub async fn run(args: EnrollArgs, output: OutputFormat) -> anyhow::Result<()> {
+    let token = token_from_caller(args.non_interactive)?;
+    enroll_with(token, args, output).await
+}
+
+/// The enrollment token, asked for without echo when standard input is a
+/// terminal. It is never an argument: the host's process list shows those.
+fn token_from_caller(non_interactive: bool) -> Result<SensitiveString> {
+    use std::io::IsTerminal;
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return read_token(&mut stdin.lock());
+    }
+    if non_interactive {
+        return read_token(&mut std::io::empty());
+    }
+    let typed = dialoguer::Password::new()
+        .with_prompt("Enrollment token")
+        .interact()?;
+    read_token(&mut std::io::Cursor::new(typed.into_bytes()))
+}
+
+/// The first line of `input`, which holds the token.
+fn read_token(input: &mut dyn std::io::BufRead) -> Result<SensitiveString> {
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .context("read the enrollment token from standard input")?;
+    let token = line.trim();
+    if token.is_empty() {
+        anyhow::bail!(
+            "No enrollment token was given. Run `aegis edge enroll` and paste the token when \
+             it asks, or pipe the token to its standard input."
+        );
+    }
+    Ok(token.to_string().into())
+}
+
+/// Enroll this host with `token`.
+pub async fn enroll_with(
+    token: SensitiveString,
+    args: EnrollArgs,
+    output: OutputFormat,
+) -> anyhow::Result<()> {
     let policy = BootstrapPolicy {
         non_interactive: args.non_interactive,
         force: args.force,
@@ -73,7 +116,7 @@ pub async fn run(args: EnrollArgs, output: OutputFormat) -> anyhow::Result<()> {
     // aegis-config.yaml. Returns Ok before any network I/O.
     // Read here and only here: the token is decoded for its claims, stored
     // under the state directory and presented in the handshake.
-    let enrollment_jwt = args.token.expose();
+    let enrollment_jwt = token.expose();
     let plan = BootstrapPlan::detect(args.state_dir.clone(), enrollment_jwt, &policy)?;
     let resolved_state_dir = plan.state_dir.clone();
     run_bootstrap(plan, &policy, bootstrap_output, enrollment_jwt).await?;
@@ -396,21 +439,18 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    #[derive(clap::Parser, Debug)]
-    struct EnrollCli {
-        #[command(flatten)]
-        args: EnrollArgs,
+    #[test]
+    fn the_token_is_the_first_line_of_the_input() {
+        let token = read_token(&mut "  a.b.c \r\nnot the token\n".as_bytes()).unwrap();
+        assert_eq!(token.expose(), "a.b.c");
     }
 
     #[test]
-    fn enroll_args_debug_does_not_print_the_enrollment_token() {
-        use clap::Parser;
-        let cli = EnrollCli::try_parse_from(["aegis", "Mk7-enroll-args-token-marker"]).unwrap();
-        let printed = format!("{cli:?}");
-        assert!(
-            !printed.contains("Mk7-enroll-args-token-marker"),
-            "EnrollArgs' Debug printed the enrollment token: {printed}"
-        );
+    fn an_input_without_a_token_is_refused() {
+        for input in ["", "\n", "   \n"] {
+            let refusal = read_token(&mut input.as_bytes()).unwrap_err().to_string();
+            assert!(refusal.contains("standard input"), "{refusal}");
+        }
     }
     use std::path::PathBuf;
     use std::rc::Rc;

@@ -58,6 +58,32 @@ pub(super) const EDGE_HOST_TOOLS: [&str; 6] = [
     "aegis.edge.group.delete",
 ];
 
+/// The most groups, and the most units, one facts read may name.
+const FACTS_NAMES_MAX: usize = 20;
+
+/// `key`'s list of names, each made only of characters a name may have.
+fn names_arg(args: &Value, key: &str, others: &str) -> Result<Vec<String>, String> {
+    let names: Vec<String> = match args.get(key) {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| format!("`{key}` must be a list of names."))?,
+    };
+    if names.len() > FACTS_NAMES_MAX {
+        return Err(format!("`{key}` takes at most {FACTS_NAMES_MAX} names."));
+    }
+    let named = |n: &String| {
+        !n.is_empty()
+            && n.len() <= 200
+            && !n.starts_with('-')
+            && n.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || others.contains(c))
+    };
+    match names.iter().find(|n| !named(n)) {
+        Some(bad) => Err(format!("{bad:?} in `{key}` is not a name.")),
+        None => Ok(names),
+    }
+}
+
 const NO_EDGE_HOSTS: &str = "Edge hosts and groups are not available on this node.";
 
 /// Why an edge daemon is not enrolled in a team's workspace for this caller
@@ -254,6 +280,101 @@ impl ToolInvocationService {
             Ok(body) => body,
             Err(sentence) => json!({ "tool": tool_name, "error": sentence }),
         }))
+    }
+
+    /// `aegis.edge.facts` (ADR-157 D3): read named groups of facts on the
+    /// caller's own hosts. What reaches a host is rebuilt here from the names
+    /// alone, so nothing else a call carries is ever sent.
+    pub(super) async fn invoke_aegis_edge_facts_tool(
+        &self,
+        args: &Value,
+        execution_id: crate::domain::execution::ExecutionId,
+        caller_identity: Option<&UserIdentity>,
+        security_context: &crate::domain::security_context::SecurityContext,
+        scope: &TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let principal = HostStatePrincipal::Attested {
+            principal: caller_identity
+                .map(|i| i.sub.clone())
+                .unwrap_or_else(|| format!("execution:{execution_id}")),
+            via: "seal_session",
+            reference: execution_id.to_string(),
+        };
+        let answer = self
+            .edge_facts_answer(
+                args,
+                &security_context.name,
+                &principal,
+                &scope.authenticated_tenant,
+            )
+            .await;
+        Ok(ToolInvocationResult::Direct(match answer {
+            Ok(body) => body,
+            Err(sentence) => json!({ "tool": "aegis.edge.facts", "error": sentence }),
+        }))
+    }
+
+    async fn edge_facts_answer(
+        &self,
+        args: &Value,
+        context: &str,
+        principal: &HostStatePrincipal,
+        tenant: &TenantId,
+    ) -> Result<Value, String> {
+        let known = ["target", "groups", "units"];
+        let other = args
+            .as_object()
+            .into_iter()
+            .flat_map(|a| a.keys())
+            .find(|k| !known.contains(&k.as_str()) && !k.starts_with('_'));
+        if let Some(other) = other {
+            return Err(format!(
+                "`{other}` is not an argument: a facts read takes only target, groups and units."
+            ));
+        }
+        let target: crate::domain::edge::EdgeTarget =
+            serde_json::from_value(args.get("target").cloned().unwrap_or(Value::Null))
+                .map_err(|e| format!("`target` does not name hosts: {e}"))?;
+        let groups = names_arg(args, "groups", "")?;
+        if groups.is_empty() {
+            return Err("`groups` names nothing to read.".to_string());
+        }
+        let units = names_arg(args, "units", "@.:-\\")?;
+        let service = self
+            .host_state_service
+            .clone()
+            .ok_or_else(|| "Edge facts are not available on this node.".to_string())?;
+        let asked = json!({ "groups": groups, "units": units });
+        let (tenant, context) = (tenant.clone(), context.to_string());
+        let principal = principal.clone();
+        // The hosts go on reading when the caller goes away, so the read does
+        // too, and keeps the workspace's turn until they have ended.
+        let read = async move {
+            service
+                .host_facts(&tenant, &target, &asked, &context, &principal)
+                .await
+        };
+        let (hosts, names) = crate::application::stimulus_router::to_its_end(read)
+            .await
+            .map_err(|e| e.to_string())?;
+        let failed = hosts.iter().filter(|h| !h.ok).count();
+        let hosts: Vec<Value> = hosts
+            .into_iter()
+            .map(|h| {
+                let mut host = json!({ "node_id": h.node_id, "ok": h.ok });
+                if let Some(name) = names.get(&h.node_id) {
+                    host["name"] = json!(name);
+                }
+                if let Some(facts) = h.report {
+                    host["facts"] = facts;
+                }
+                if let Some(error) = h.error {
+                    host["error"] = json!(error);
+                }
+                host
+            })
+            .collect();
+        Ok(json!({ "hosts": hosts, "failed_hosts": failed }))
     }
 
     /// ADR-111 clause 8 (aegis-architecture ITEM-16): in a team's workspace

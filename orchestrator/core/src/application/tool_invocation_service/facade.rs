@@ -4600,6 +4600,16 @@ impl ToolInvocationService {
                 .await,
             ),
             // ── ADR-117 Edge fleet system tools ────────────────────
+            "aegis.edge.facts" => Some(
+                self.invoke_aegis_edge_facts_tool(
+                    args,
+                    execution_id,
+                    caller_identity,
+                    security_context,
+                    tenant_scope,
+                )
+                .await,
+            ),
             "aegis.edge.fleet.list" => Some(
                 self.invoke_aegis_edge_fleet_list_tool(args, tenant_scope)
                     .await,

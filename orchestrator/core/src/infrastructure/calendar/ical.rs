@@ -137,19 +137,7 @@ impl ContentLine {
     /// Read one unfolded line; `None` when it holds no `:` outside quotes
     /// or no name.
     pub fn parse(line: &str) -> Option<Self> {
-        let mut in_quotes = false;
-        let mut colon = None;
-        for (i, c) in line.char_indices() {
-            match c {
-                '"' => in_quotes = !in_quotes,
-                ':' if !in_quotes => {
-                    colon = Some(i);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let colon = colon?;
+        let colon = value_colon(line)?;
         let (head, value) = (&line[..colon], &line[colon + 1..]);
         let mut parts = split_unquoted(head, ';').into_iter();
         let name = parts.next()?.trim().to_ascii_uppercase();
@@ -205,6 +193,26 @@ impl ContentLine {
         line.push_str(&self.value);
         line
     }
+}
+
+/// Where the `:` before the value of `line` stands: its first outside quotes.
+fn value_colon(line: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    line.char_indices().find_map(|(i, c)| match c {
+        '"' => {
+            in_quotes = !in_quotes;
+            None
+        }
+        ':' if !in_quotes => Some(i),
+        _ => None,
+    })
+}
+
+/// How many parts [`ContentLine::parse`] keeps of `line` at most: the line
+/// itself, its parameters and their values after the first.
+fn parts_of(line: &str) -> usize {
+    let head = value_colon(line).map_or("", |colon| &line[..colon]);
+    1 + head.matches([';', ',']).count()
 }
 
 /// Split `s` at every `sep` outside double quotes.
@@ -435,23 +443,53 @@ pub fn new_event_calendar(event: &NewEvent) -> Component {
     }
 }
 
-/// Read an iCalendar object into its outermost component.
+/// How deep the components of a calendar may lie: an alarm in an event in a
+/// calendar is three.
+const MAX_DEPTH: usize = 16;
+
+/// The most components of one calendar.
+const MAX_COMPONENTS: usize = 20_000;
+
+/// The most lines of one calendar, their parameters and values included.
+const MAX_PARTS: usize = 200_000;
+
+/// Read an iCalendar object into its outermost component. Its components lie
+/// at most `MAX_DEPTH` deep, since whatever goes through them does so level
+/// by level.
 pub fn parse_calendar(text: &str) -> Result<Component, String> {
     let unfolded = unfold(text);
     let mut stack: Vec<Component> = Vec::new();
     let mut root: Option<Component> = None;
+    let mut components = 0_usize;
+    let mut parts = 0_usize;
     for raw in unfolded.split("\r\n").flat_map(|l| l.split('\n')) {
         let line = raw.trim_end_matches('\r');
         if line.trim().is_empty() {
             continue;
         }
+        // Before the line is taken apart: it alone may hold them all.
+        parts = parts.saturating_add(parts_of(line));
+        if parts > MAX_PARTS {
+            return Err(format!(
+                "it holds more than {MAX_PARTS} lines, parameters and values together"
+            ));
+        }
         let content = ContentLine::parse(line)
             .ok_or_else(|| format!("'{}' is not an iCalendar content line", shown(line)))?;
         match content.name.as_str() {
-            "BEGIN" => stack.push(Component {
-                name: content.value.trim().to_ascii_uppercase(),
-                ..Component::default()
-            }),
+            "BEGIN" => {
+                components += 1;
+                if stack.len() >= MAX_DEPTH {
+                    return Err(format!("its components lie more than {MAX_DEPTH} deep"));
+                }
+                if components > MAX_COMPONENTS {
+                    return Err(format!("it holds more than {MAX_COMPONENTS} components"));
+                }
+                stack.push(Component {
+                    name: content.value.trim().to_ascii_uppercase(),
+                    ..Component::default()
+                });
+            }
             "END" => {
                 let component = stack
                     .pop()
@@ -673,6 +711,47 @@ mod tests {
     use super::*;
 
     const EVENT: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Example//EN\r\nBEGIN:VEVENT\r\nUID:abc-123@example.test\r\nDTSTART;TZID=Europe/Berlin:20261009T100000\r\nDTEND;TZID=Europe/Berlin:20261009T110000\r\nSUMMARY:Board review\\, Q4\\; budget\r\nLOCATION:Room 4\r\nDESCRIPTION:Line one\\nLine two with a long tail that runs past the seventy-f\r\n ive octet limit\r\nORGANIZER;CN=\"Doe, Jane\":mailto:jane@example.test\r\nATTENDEE;CN=Sam;PARTSTAT=ACCEPTED:MAILTO:sam@example.test\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:a@example.test\r\nRRULE:FREQ=WEEKLY\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    /// The lines of a calendar, their parameters and the values of these are
+    /// at most 200,000 together. What a line's own value holds is not counted.
+    #[test]
+    fn a_calendar_holds_only_so_many_lines_parameters_and_values() {
+        let calendar = |inside: &str| parse_calendar(&format!("BEGIN:X\n{inside}END:X\n"));
+        let lines = |n: usize| "A:\n".repeat(n);
+        let values = |n: usize| format!("A;B={}:\n", ",".repeat(n));
+        let parameters = |n: usize| format!("A{}:\n", ";B=".repeat(n));
+        for within in [lines(199_998), values(199_996), parameters(199_997)] {
+            assert!(calendar(&within).is_ok(), "{}", shown(&within));
+        }
+        for over in [lines(199_999), values(199_997), parameters(199_998)] {
+            let refused = calendar(&over).unwrap_err();
+            assert!(refused.contains("200000 lines"), "{refused}");
+        }
+        assert!(calendar(&format!("A:{}\n", ",".repeat(300_000))).is_ok());
+    }
+
+    /// A calendar whose components lie far deeper is an ordinary error too.
+    #[test]
+    fn a_very_deep_calendar_is_refused_like_any_other() {
+        let deep = 200_000;
+        let calendar = "BEGIN:X\n".repeat(deep) + &"END:X\n".repeat(deep);
+        assert!(parse_calendar(&calendar).is_err());
+    }
+
+    /// The components of a calendar lie at most 16 deep, and it holds at most
+    /// 20,000 of them.
+    #[test]
+    fn a_calendar_holds_only_so_many_components_and_only_so_deep() {
+        let nested = |n: usize| "BEGIN:X\n".repeat(n) + &"END:X\n".repeat(n);
+        assert!(parse_calendar(&nested(16)).is_ok());
+        let refused = parse_calendar(&nested(17)).unwrap_err();
+        assert!(refused.contains("16 deep"), "{refused}");
+
+        let beside = |n: usize| format!("BEGIN:X\n{}END:X\n", "BEGIN:Y\nEND:Y\n".repeat(n));
+        assert!(parse_calendar(&beside(19_999)).is_ok());
+        let refused = parse_calendar(&beside(20_000)).unwrap_err();
+        assert!(refused.contains("20000 components"), "{refused}");
+    }
 
     #[test]
     fn an_event_is_read_with_its_times_as_written_its_text_unescaped_and_its_parties() {

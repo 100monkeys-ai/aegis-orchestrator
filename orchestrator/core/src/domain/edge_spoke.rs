@@ -36,6 +36,9 @@ pub const SSH_HUB_CAPABILITY: &str = "ssh-hub";
 /// implementations as `host.apply`, shipped for the apply and removed after).
 pub const SSH_HOST_APPLY: &str = "ssh.host.apply";
 
+/// The hub's tool that reads a spoke's facts, as `host.facts` answers them.
+pub const SSH_HOST_FACTS: &str = "ssh.host.facts";
+
 /// A host reached over SSH through a hub edge of the same tenant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spoke {

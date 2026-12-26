@@ -162,11 +162,26 @@ impl Element {
     }
 }
 
-/// Read `body` into its root element.
+/// How deep the elements of an answer may lie: a multistatus needs about ten.
+const MAX_DEPTH: usize = 32;
+
+/// The most elements of an answer: about ten for each event it holds.
+const MAX_ELEMENTS: usize = 100_000;
+
+/// The most bytes of one tag, its attributes and namespaces included.
+const MAX_TAG_BYTES: usize = 1024;
+
+/// The most bytes of a namespace.
+const MAX_NAMESPACE_BYTES: usize = 256;
+
+/// Read `body` into its root element. Its elements lie at most `MAX_DEPTH`
+/// deep, since whatever goes through the tree does so level by level. Each
+/// keeps its namespace, so that is short and their number is bounded.
 pub fn parse(body: &str) -> Result<Element, String> {
     let mut reader = NsReader::from_str(body);
     let mut stack: Vec<Element> = Vec::new();
     let mut root: Option<Element> = None;
+    let mut elements = 0_usize;
     let not_xml = |e: &dyn std::fmt::Display| format!("the answer is not well-formed XML: {e}");
     loop {
         let (namespace, event) = reader.read_resolved_event().map_err(|e| not_xml(&e))?;
@@ -174,6 +189,29 @@ pub fn parse(body: &str) -> Result<Element, String> {
             ResolveResult::Bound(ns) => String::from_utf8_lossy(ns.as_ref()).into_owned(),
             _ => String::new(),
         };
+        if let Event::Start(tag) | Event::Empty(tag) = &event {
+            elements += 1;
+            if stack.len() >= MAX_DEPTH {
+                return Err(format!(
+                    "the answer's elements lie more than {MAX_DEPTH} deep"
+                ));
+            }
+            if elements > MAX_ELEMENTS {
+                return Err(format!(
+                    "the answer holds more than {MAX_ELEMENTS} elements"
+                ));
+            }
+            if tag.len() > MAX_TAG_BYTES {
+                return Err(format!(
+                    "a tag of the answer is longer than {MAX_TAG_BYTES} bytes"
+                ));
+            }
+            if namespace.len() > MAX_NAMESPACE_BYTES {
+                return Err(format!(
+                    "a namespace of the answer is longer than {MAX_NAMESPACE_BYTES} bytes"
+                ));
+            }
+        }
         match event {
             Event::Start(start) => stack.push(Element {
                 namespace,
@@ -325,6 +363,50 @@ mod tests {
     </D:propstat>
   </D:response>
 </D:multistatus>"#;
+
+    /// The elements of an answer lie at most 32 deep.
+    #[test]
+    fn the_elements_of_an_answer_lie_only_so_deep() {
+        let nested = |n: usize| "<a>".repeat(n) + &"</a>".repeat(n);
+        assert!(parse(&nested(32)).is_ok());
+        for deeper in [nested(33), nested(32).replace("><", "><b/><")] {
+            let refused = parse(&deeper).unwrap_err();
+            assert!(refused.contains("32 deep"), "{refused}");
+        }
+    }
+
+    /// An answer whose elements lie far deeper is an ordinary error too.
+    #[test]
+    fn a_very_deep_answer_is_refused_like_any_other() {
+        let deep = 200_000;
+        let answer = "<a>".repeat(deep) + &"</a>".repeat(deep);
+        assert!(parse(&answer).is_err());
+        assert!(parse_multistatus(&answer).is_err());
+    }
+
+    /// Each element keeps its namespace, which is at most 256 bytes long.
+    #[test]
+    fn a_namespace_is_only_so_long() {
+        let within = |n: usize| format!(r#"<a xmlns="{}"/>"#, "n".repeat(n));
+        assert!(parse(&within(256)).is_ok());
+        let refused = parse(&within(257)).unwrap_err();
+        assert!(refused.contains("256 bytes"), "{refused}");
+    }
+
+    /// An answer holds only so many elements, and each tag is only so long.
+    #[test]
+    fn an_answer_holds_only_so_many_elements_and_short_tags() {
+        let beside = |n: usize| format!("<a>{}</a>", "<b/>".repeat(n));
+        assert!(parse(&beside(99_999)).is_ok());
+        let refused = parse(&beside(100_000)).unwrap_err();
+        assert!(refused.contains("100000 elements"), "{refused}");
+
+        // `a b="..."` is what stands between the signs of the tag.
+        let long = |n: usize| format!(r#"<a b="{}"></a>"#, "x".repeat(n - 6));
+        assert!(parse(&long(1024)).is_ok());
+        let refused = parse(&long(1025)).unwrap_err();
+        assert!(refused.contains("1024 bytes"), "{refused}");
+    }
 
     #[test]
     fn a_multistatus_answers_its_hrefs_and_only_the_successful_properties() {

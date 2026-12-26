@@ -612,36 +612,36 @@ mod exchange_tests {
         );
     }
 
-    /// Twenty refusals from one address, then the next is held.
-    async fn spend_refusals(base: &str, headers: impl Fn(usize) -> Vec<(&'static str, String)>) {
-        for i in 0..20 {
+    /// Sends refused requests until their address is held, and answers the
+    /// first 429's body. Twenty are always answered 400. The limit gives one
+    /// back every 3 seconds, so on a busy machine a few more are.
+    async fn refuse_until_held(
+        base: &str,
+        headers: impl Fn(usize) -> Vec<(&'static str, String)>,
+    ) -> Value {
+        for i in 0..60 {
             let (status, _, body) = exchange(base, "not-a-jwt", &headers(i)).await;
+            if i >= 20 && status == 429 {
+                assert_eq!(body["reason"], "rate_limited", "{body}");
+                return body;
+            }
             assert_eq!(
                 (status, body["reason"].clone()),
                 (400, json!("exchange_malformed")),
-                "refusal {i}"
+                "refusal {i}: {body}"
             );
         }
+        panic!("60 requests were refused and their address was never held");
     }
 
     #[tokio::test]
     async fn a_spoofed_x_forwarded_for_does_not_change_the_refusal_key() {
         let node = node(&["10.0.0.0/8"], None).await;
-        spend_refusals(&node.base, |i| {
+        // Every request names another address: keyed on it, none is ever held.
+        let body = refuse_until_held(&node.base, |i| {
             vec![("x-forwarded-for", format!("203.0.113.{i}"))]
         })
         .await;
-        let (status, _, body) = exchange(
-            &node.base,
-            "not-a-jwt",
-            &[("x-forwarded-for", "198.51.100.77".to_string())],
-        )
-        .await;
-        assert_eq!(
-            (status, body["reason"].clone()),
-            (429, json!("rate_limited")),
-            "a fresh X-Forwarded-For must not buy a fresh budget: {body}"
-        );
         assert_eq!(body["error"], "slow_down");
     }
 
@@ -649,21 +649,11 @@ mod exchange_tests {
     async fn an_untrusted_peer_is_keyed_on_itself_whatever_cf_connecting_ip_says() {
         // The loopback test client is no trusted proxy here.
         let node = node(&["10.0.0.0/8"], None).await;
-        spend_refusals(&node.base, |i| {
+        // Every request names another address: keyed on it, none is ever held.
+        refuse_until_held(&node.base, |i| {
             vec![("cf-connecting-ip", format!("203.0.113.{i}"))]
         })
         .await;
-        let (status, _, body) = exchange(
-            &node.base,
-            "not-a-jwt",
-            &[("cf-connecting-ip", "198.51.100.77".to_string())],
-        )
-        .await;
-        assert_eq!(
-            (status, body["reason"].clone()),
-            (429, json!("rate_limited")),
-            "{body}"
-        );
     }
 
     #[tokio::test]
@@ -671,13 +661,7 @@ mod exchange_tests {
         // The loopback test client stands for the edge proxy.
         let node = node(&["127.0.0.0/8"], None).await;
         let from = |ip: &str| vec![("cf-connecting-ip", ip.to_string())];
-        spend_refusals(&node.base, |_| from("203.0.113.5")).await;
-        let (status, _, body) = exchange(&node.base, "not-a-jwt", &from("203.0.113.5")).await;
-        assert_eq!(
-            (status, body["reason"].clone()),
-            (429, json!("rate_limited")),
-            "{body}"
-        );
+        refuse_until_held(&node.base, |_| from("203.0.113.5")).await;
         let (status, _, body) = exchange(&node.base, "not-a-jwt", &from("203.0.113.6")).await;
         assert_eq!(
             (status, body["reason"].clone()),

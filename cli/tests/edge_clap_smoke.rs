@@ -65,7 +65,7 @@ fn aegis_edge_enroll_does_not_panic_on_output_flag_collision() {
     // Before the fix, this invocation panicked inside clap with a
     // TypeId downcast mismatch for `output`. After the fix, parsing
     // and accessing the global `--output` succeeds and returns Text.
-    let out = parse_and_access(&["aegis", "edge", "enroll", "fake-jwt-token"]);
+    let out = parse_and_access(&["aegis", "edge", "enroll"]);
     assert_eq!(out, OutputFormat::Text);
 }
 
@@ -92,14 +92,7 @@ fn global_output_flag_propagates_to_edge_subcommands() {
     // Verify the global flag is honored at every affected subcommand
     // — these are the call sites that previously shadowed it.
     for argv in [
-        &[
-            "aegis",
-            "--output",
-            "json",
-            "edge",
-            "enroll",
-            "fake-jwt-token",
-        ][..],
+        &["aegis", "--output", "json", "edge", "enroll"][..],
         &["aegis", "--output", "json", "edge", "status"][..],
         &["aegis", "--output", "json", "edge", "ls"][..],
         &["aegis", "--output", "json", "edge", "fleet", "runs"][..],

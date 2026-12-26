@@ -23,6 +23,7 @@
 //! | Volume, the remote's branch | `on_a_volume_a_branch_the_remote_has_is_checked_out_from_its_copy` |
 //! | Refresh and delete while held | `refresh_and_delete_from_outside_the_run_are_refused_while_it_holds_the_binding` |
 //! | A failed checkout | `a_failed_checkout_releases_the_hold` |
+//! | A run that ended on another node | `a_run_that_ended_on_another_node_releases_its_repositories_here` |
 //! | The mount's place | `the_mount_is_the_working_tree_at_workspace_label` |
 //! | A hold a restart cleared | `a_mount_takes_a_hold_no_run_has` |
 //! | The person's name and email stored (G5d) | `a_run_started_by_a_person_with_a_name_and_email_stores_them_in_each_entry` |
@@ -446,6 +447,7 @@ fn upstream(root: &Path) -> (PathBuf, PathBuf) {
 
 struct Fixture {
     service: Arc<GitRepoService>,
+    events: Arc<EventBus>,
     bindings: Arc<Bindings>,
     volume_repo: Arc<InMemoryVolumeRepository>,
     /// Where the step mounts the SeaweedFS volume; its tree is `repo`.
@@ -627,7 +629,7 @@ async fn fixture_with(profiles: Option<Arc<dyn PersonProfiles>>) -> Fixture {
         user_volume_service,
         clone_executor,
         secrets_manager,
-        event_bus,
+        event_bus.clone(),
     );
     // Shared, as the daemon builds it: a refresh runs in its own task.
     let service = match profiles {
@@ -637,6 +639,7 @@ async fn fixture_with(profiles: Option<Arc<dyn PersonProfiles>>) -> Fixture {
     .shared();
     Fixture {
         service,
+        events: event_bus,
         bindings,
         volume_repo,
         workspace,
@@ -995,6 +998,58 @@ async fn a_failed_checkout_releases_the_hold() {
         fx.service.run_holding(&id),
         None,
         "the failed run still holds the binding"
+    );
+}
+
+/// AEGIS ADR-152 D3: the node that takes a run's end relays it to its peers.
+/// Every node that prepared a repository for the run releases it then, and
+/// keeps those of the runs that go on.
+#[tokio::test]
+async fn a_run_that_ended_on_another_node_releases_its_repositories_here() {
+    use aegis_orchestrator_core::domain::events::WorkflowEvent;
+    use aegis_orchestrator_core::domain::execution::ExecutionId;
+    use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventOrigin};
+
+    let fx = fixture().await;
+    let (of_ended, _) = fx.host_binding("app", OWNER).await;
+    let (of_running, _) = fx.host_binding("docs", OWNER).await;
+    let (ended, running) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    for (run, id) in [(ended, of_ended), (running, of_running)] {
+        fx.service
+            .prepare_for_run(&fx.tenant, Some(OWNER), run, &[entry(id, None)])
+            .await
+            .unwrap_or_else(|e| panic!("the run was not prepared: {e}"));
+    }
+    fx.service.clone().release_runs_on_end();
+
+    fx.events.publish_relayed(
+        DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionCompleted {
+            execution_id: ExecutionId(ended),
+            final_blackboard: serde_json::json!({}),
+            artifacts: None,
+            completed_at: chrono::Utc::now(),
+        }),
+        EventOrigin {
+            node_id: uuid::Uuid::new_v4(),
+            incarnation: 1,
+            seq: 1,
+        },
+    );
+
+    let released = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while fx.service.run_holding(&of_ended).is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        released.is_ok(),
+        "a run that ended on another node still holds its repository here"
+    );
+    assert_eq!(
+        fx.service.run_holding(&of_running),
+        Some(running),
+        "a run that goes on lost its repository"
     );
 }
 

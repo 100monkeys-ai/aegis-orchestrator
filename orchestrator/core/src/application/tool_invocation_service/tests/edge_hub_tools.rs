@@ -899,6 +899,9 @@ async fn the_tools_are_listed_and_release_and_bootstrap_wait_for_approval() {
     let listed = router.list_tools().await.unwrap();
     assert!(router.requires_approval("aegis.edge.daemon.release"));
     assert!(router.requires_approval("aegis.edge.spoke.bootstrap"));
+    // ADR-175 D5: a read that can change nothing, and takes no command and no
+    // path, asks nobody.
+    assert!(!router.requires_approval("aegis.edge.facts"));
     for tool in [
         "aegis.edge.spoke.register",
         "aegis.edge.spoke.list",
@@ -910,7 +913,7 @@ async fn the_tools_are_listed_and_release_and_bootstrap_wait_for_approval() {
     for tool in super::super::edge_spokes::EDGE_SPOKE_TOOLS
         .iter()
         .chain(super::super::edge_spokes::EDGE_HOST_TOOLS.iter())
-        .chain(["aegis.edge.ring.delete"].iter())
+        .chain(["aegis.edge.ring.delete", "aegis.edge.facts"].iter())
         .copied()
     {
         let schema = &listed
@@ -2337,6 +2340,321 @@ async fn a_fleet_call_answers_every_hosts_outcome_as_its_caller_in_its_tenant() 
     let inner = w.inner.lock();
     assert_eq!(inner.len(), 1);
     assert_attests(&inner[0], ALICE);
+}
+
+async fn edge_facts(w: &World, sub: &str, args: Value) -> Value {
+    let id = identity(sub);
+    match w
+        .service
+        .invoke_aegis_edge_facts_tool(
+            &args,
+            ExecutionId::new(),
+            Some(&id),
+            &operator_context(),
+            &scope(sub),
+        )
+        .await
+    {
+        Ok(ToolInvocationResult::Direct(v)) => v,
+        other => panic!("aegis.edge.facts answered {other:?}"),
+    }
+}
+
+fn grouped_facts(_: &str, args: &Value) -> Value {
+    json!({ "hostname": "alice-box", "groups": { "memory": { "total": 1 } }, "sent": args })
+}
+
+/// `aegis.edge.facts` reads an edge of its caller's own workspace with
+/// `host.facts`, and sends it the groups and nothing else of the call.
+#[tokio::test]
+async fn a_facts_read_reaches_the_callers_own_edge_and_carries_only_groups() {
+    let w = world();
+    let a = tenant(ALICE);
+    let box_a = edge(&a, &["host.facts"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let (guard, seen) = hub(&w, box_a.node_id, grouped_facts);
+    let target = json!({ "Node": box_a.node_id.to_string() });
+
+    let bobs = edge_facts(&w, BOB, json!({ "target": target, "groups": ["memory"] })).await;
+    assert!(bobs["error"].is_string(), "{bobs}");
+    for refused in [
+        json!({ "target": target, "groups": ["memory"], "command": ["id"] }),
+        json!({ "target": target, "groups": ["memory; id"] }),
+        json!({ "target": target, "groups": [] }),
+        json!({ "target": target, "groups": ["units"], "units": ["--property=Environment"] }),
+    ] {
+        let answer = edge_facts(&w, ALICE, refused.clone()).await;
+        assert!(answer["error"].is_string(), "{refused}: {answer}");
+    }
+
+    let run = edge_facts(&w, ALICE, json!({ "target": target, "groups": ["memory"] })).await;
+    assert_eq!(run["failed_hosts"], 0, "{run}");
+    assert_eq!(run["hosts"][0]["node_id"], box_a.node_id.to_string());
+    let facts = &run["hosts"][0]["facts"];
+    assert_eq!(facts["groups"]["memory"]["total"], 1.0, "{run}");
+
+    drop(guard);
+    let sent = seen.await.unwrap();
+    assert_eq!(sent.len(), 1, "only Alice's read reached her edge");
+    let (tool, context, args) = &sent[0];
+    assert_eq!(tool, "host.facts");
+    assert_eq!(context, "zaru-pro", "the caller's own context decides");
+    assert_eq!(args, &json!({ "groups": ["memory"], "units": [] }));
+    assert_attests(&w.inner.lock()[0], ALICE);
+}
+
+/// A spoke is read by its hub, with the key read for this call and never
+/// answered.
+#[tokio::test]
+async fn a_facts_read_of_a_spoke_goes_through_its_hub() {
+    let w = world();
+    let a = tenant(ALICE);
+    let hub_a = edge(&a, &[SSH_HUB_CAPABILITY]);
+    w.edges.upsert(&hub_a).await.unwrap();
+    let registered = call(
+        &w,
+        ALICE,
+        "aegis.edge.spoke.register",
+        registration("appliance-1", hub_a.node_id),
+    )
+    .await;
+    store_key(&w, ALICE, "appliance-1").await;
+    let spoke = registered["spoke"]["id"].as_str().unwrap().to_string();
+    let (guard, seen) = hub(&w, hub_a.node_id, grouped_facts);
+
+    let run = edge_facts(
+        &w,
+        ALICE,
+        json!({ "target": { "Node": spoke }, "groups": ["memory"] }),
+    )
+    .await;
+
+    assert_eq!(run["hosts"][0]["node_id"], spoke.as_str(), "{run}");
+    assert_eq!(run["hosts"][0]["facts"]["hostname"], "alice-box", "{run}");
+    assert!(!run.to_string().contains(KEY_MARKER), "{run}");
+    drop(guard);
+    let sent = seen.await.unwrap();
+    assert_eq!(sent[0].0, "ssh.host.facts");
+    assert_eq!(sent[0].1, "host-admin");
+    assert_eq!(sent[0].2["groups"], json!(["memory"]));
+}
+
+/// A daemon from before the groups answers the basics alone: the host is
+/// reported as not read, with what to do.
+#[tokio::test]
+async fn a_host_whose_daemon_knows_no_groups_says_so() {
+    let w = world();
+    let box_a = edge(&tenant(ALICE), &["host.facts"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let (_guard, _seen) = hub(&w, box_a.node_id, facts);
+    let run = edge_facts(
+        &w,
+        ALICE,
+        json!({ "target": { "Node": box_a.node_id.to_string() }, "groups": ["memory"] }),
+    )
+    .await;
+    assert_eq!(run["failed_hosts"], 1, "{run}");
+    let why = run["hosts"][0]["error"].as_str().unwrap();
+    assert!(why.contains("too old"), "{why}");
+    assert_eq!(run["hosts"][0]["facts"]["hostname"], "alice-box", "{run}");
+}
+
+/// A server that host states manage: its configuration holds `host-admin`
+/// alone, and it refuses every other context.
+fn managed(w: &World, node: NodeId) -> crate::infrastructure::edge::EdgeConnectionGuard {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(8);
+    let guard = w.registry.register(node, tx);
+    let pending = w.registry.pending().clone();
+    tokio::spawn(async move {
+        while let Some(EdgeCommand {
+            command: Some(edge_command::Command::InvokeTool(inv)),
+        }) = rx.recv().await
+        {
+            let known = inv.security_context_name == "host-admin";
+            let args = crate::application::edge::prost_struct_to_json(inv.args.as_ref().unwrap());
+            let facts = known.then(|| grouped_facts(&inv.tool_name, &args));
+            pending.complete(
+                &uuid::Uuid::parse_str(&inv.command_id).unwrap(),
+                EdgeResult {
+                    ok: known,
+                    exit_code: 0,
+                    stdout: vec![],
+                    stderr: vec![],
+                    structured_result: facts.and_then(|facts| {
+                        crate::application::edge::json_value_to_prost_struct(facts).ok()
+                    }),
+                    error_kind: if known {
+                        String::new()
+                    } else {
+                        "security_context_not_found".into()
+                    },
+                    error_message: if known {
+                        String::new()
+                    } else {
+                        format!(
+                            "SecurityContext '{}' not present in merged config",
+                            inv.security_context_name
+                        )
+                    },
+                },
+            );
+        }
+    });
+    guard
+}
+
+/// Every server of a workspace answers one read, each by its name: a managed
+/// one too, and one that nothing reaches is named with the reason.
+#[tokio::test]
+async fn a_facts_read_of_all_servers_names_the_one_that_is_away() {
+    let w = world();
+    let a = tenant(ALICE);
+    let named = |name: &str| {
+        let mut box_a = edge(&a, &["host.facts"]);
+        box_a.display_name = name.into();
+        box_a
+    };
+    let (one, two, away) = (named("node-1"), named("node-2"), named("node-3"));
+    for box_a in [&one, &two, &away] {
+        w.edges.upsert(box_a).await.unwrap();
+    }
+    let _guards = [managed(&w, one.node_id), managed(&w, two.node_id)];
+
+    let run = edge_facts(&w, ALICE, json!({ "target": "All", "groups": ["memory"] })).await;
+
+    assert_eq!(run["failed_hosts"], 1, "{run}");
+    let hosts = run["hosts"].as_array().unwrap();
+    let of = |name: &str| hosts.iter().find(|h| h["name"] == name).unwrap();
+    assert_eq!(hosts.len(), 3, "{run}");
+    for name in ["node-1", "node-2"] {
+        assert_eq!(of(name)["facts"]["groups"]["memory"]["total"], 1.0, "{run}");
+    }
+    assert_eq!(of("node-3")["ok"], false);
+    let why = of("node-3")["error"].as_str().unwrap();
+    assert!(why.contains("not reached"), "{why}");
+}
+
+/// What an edge was sent and has not answered.
+type Unanswered = tokio::sync::mpsc::Receiver<EdgeCommand>;
+
+/// An edge that takes every call and answers none.
+fn silent(
+    w: &World,
+    node: NodeId,
+) -> (crate::infrastructure::edge::EdgeConnectionGuard, Unanswered) {
+    let (tx, rx) = tokio::sync::mpsc::channel::<EdgeCommand>(8);
+    (w.registry.register(node, tx), rx)
+}
+
+/// A host that does not answer is waited for a minute, whether its own edge
+/// or a hub reads it, and the edge is told that limit.
+#[tokio::test(start_paused = true)]
+async fn a_facts_read_waits_a_minute_for_a_host_and_no_longer() {
+    let w = world();
+    let a = tenant(ALICE);
+    let box_a = edge(&a, &["host.facts"]);
+    let hub_a = edge(&a, &[SSH_HUB_CAPABILITY]);
+    w.edges.upsert(&box_a).await.unwrap();
+    w.edges.upsert(&hub_a).await.unwrap();
+    let registered = call(
+        &w,
+        ALICE,
+        "aegis.edge.spoke.register",
+        registration("appliance-1", hub_a.node_id),
+    )
+    .await;
+    store_key(&w, ALICE, "appliance-1").await;
+    let spoke = registered["spoke"]["id"].as_str().unwrap().to_string();
+
+    for (host, reader) in [
+        (box_a.node_id.to_string(), box_a.node_id),
+        (spoke, hub_a.node_id),
+    ] {
+        let (_guard, mut sent) = silent(&w, reader);
+        let asked = tokio::time::Instant::now();
+        let run = edge_facts(
+            &w,
+            ALICE,
+            json!({ "target": { "Node": host }, "groups": ["memory"] }),
+        )
+        .await;
+        let waited = asked.elapsed();
+
+        assert!(waited.as_secs() <= 61, "{waited:?}: {run}");
+        assert_eq!(run["failed_hosts"], 1, "{run}");
+        let why = run["hosts"][0]["error"].as_str().unwrap();
+        assert!(why.contains("60 seconds"), "{why}");
+        let told = sent.recv().await.unwrap().command;
+        let Some(edge_command::Command::InvokeTool(inv)) = told else {
+            panic!("the edge was sent something else than the read");
+        };
+        assert_eq!(inv.deadline.unwrap().seconds, 60, "{}", inv.tool_name);
+    }
+}
+
+/// A workspace reads one at a time: a second read is refused while the first
+/// one runs, another workspace's is not, and the next one may start once the
+/// first has ended, however it ended.
+#[tokio::test(start_paused = true)]
+async fn a_workspace_reads_facts_one_at_a_time() {
+    let w = world();
+    let box_a = edge(&tenant(ALICE), &["host.facts"]);
+    let box_b = edge(&tenant(BOB), &["host.facts"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    w.edges.upsert(&box_b).await.unwrap();
+    let (_guard_a, mut sent) = silent(&w, box_a.node_id);
+    let (_guard_b, _seen) = hub(&w, box_b.node_id, grouped_facts);
+    let read =
+        |node: NodeId| json!({ "target": { "Node": node.to_string() }, "groups": ["memory"] });
+
+    let (first, (second, bobs)) = tokio::join!(edge_facts(&w, ALICE, read(box_a.node_id)), async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        (
+            edge_facts(&w, ALICE, read(box_a.node_id)).await,
+            edge_facts(&w, BOB, read(box_b.node_id)).await,
+        )
+    });
+
+    assert_eq!(first["failed_hosts"], 1, "{first}");
+    let why = second["error"].as_str().unwrap_or_default();
+    assert!(why.contains("still running"), "{second}");
+    assert_eq!(bobs["failed_hosts"], 0, "{bobs}");
+    let mut reads = 0;
+    while let Ok(command) = sent.try_recv() {
+        reads += usize::from(matches!(
+            command.command,
+            Some(edge_command::Command::InvokeTool(_))
+        ));
+    }
+    assert_eq!(reads, 1, "the refused read reached the host");
+
+    let next = edge_facts(&w, ALICE, read(box_a.node_id)).await;
+    assert!(next["error"].is_null(), "{next}");
+    assert_eq!(next["failed_hosts"], 1, "{next}");
+}
+
+/// A read runs to its end though its caller stops waiting for it, and keeps
+/// the workspace's turn until then.
+#[tokio::test(start_paused = true)]
+async fn a_read_whose_caller_has_gone_keeps_its_turn_until_it_ends() {
+    let w = world();
+    let box_a = edge(&tenant(ALICE), &["host.facts"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let (_guard, _sent) = silent(&w, box_a.node_id);
+    let read = json!({ "target": { "Node": box_a.node_id.to_string() }, "groups": ["memory"] });
+    let second = std::time::Duration::from_secs(1);
+
+    let gone = tokio::time::timeout(second, edge_facts(&w, ALICE, read.clone())).await;
+    assert!(gone.is_err(), "the silent host answered: {gone:?}");
+
+    let refused = edge_facts(&w, ALICE, read.clone()).await;
+    let why = refused["error"].as_str().unwrap_or_default();
+    assert!(why.contains("still running"), "{refused}");
+
+    tokio::time::sleep(61 * second).await;
+    let next = edge_facts(&w, ALICE, read).await;
+    assert!(next["error"].is_null(), "{next}");
+    assert_eq!(next["failed_hosts"], 1, "{next}");
 }
 
 #[tokio::test]

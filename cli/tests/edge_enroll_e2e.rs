@@ -4,7 +4,7 @@
 //!
 //! Stands up an in-process tonic server hosting a stub `NodeClusterService`
 //! whose `attest_node` / `challenge_node` handlers are scripted per test.
-//! Drives `enroll::run` directly (not via clap) and asserts the on-disk +
+//! Drives `enroll::enroll_with` directly (not via clap) and asserts the on-disk +
 //! wire-flow contract pinned by the ADR:
 //!
 //! 1. Local bootstrap writes node.key, node.key.pub, enrollment.jwt, and
@@ -37,7 +37,7 @@ use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
 
-use aegis_orchestrator::commands::edge::enroll::{run as enroll_run, EnrollArgs};
+use aegis_orchestrator::commands::edge::enroll::{enroll_with, EnrollArgs};
 use aegis_orchestrator::output::OutputFormat;
 use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
     node_cluster_service_server::{NodeClusterService, NodeClusterServiceServer},
@@ -365,7 +365,7 @@ async fn spawn_scripted_server(stub: ScriptedStub) -> (String, tokio::sync::ones
     (endpoint, tx)
 }
 
-/// Build a minimal JWT-shaped string carrying the claims `enroll::run` (and
+/// Build a minimal JWT-shaped string carrying the claims `enroll_with` (and
 /// the handshake module) consume: `sub`, `tid`, `cep`. Other claims are
 /// validated server-side and are not relevant to the client's behavior.
 fn make_enrollment_jwt(sub: &str, tid: &str, cep: &str) -> String {
@@ -390,9 +390,18 @@ fn make_node_security_token(sub: &str, tid: &str) -> String {
     format!("{header}.{payload}.{sig}")
 }
 
-fn enroll_args(token: String, state_dir: &Path) -> EnrollArgs {
-    EnrollArgs {
-        token: token.into(),
+/// One enrollment: the token and the command's flags.
+struct Enrollment {
+    token: String,
+    flags: EnrollArgs,
+}
+
+async fn enroll_run(enrollment: Enrollment, output: OutputFormat) -> anyhow::Result<()> {
+    enroll_with(enrollment.token.into(), enrollment.flags, output).await
+}
+
+fn enroll_args(token: String, state_dir: &Path) -> Enrollment {
+    let flags = EnrollArgs {
         state_dir: Some(state_dir.to_path_buf()),
         non_interactive: true,
         force: false,
@@ -405,7 +414,8 @@ fn enroll_args(token: String, state_dir: &Path) -> EnrollArgs {
         // install path is unit-tested in
         // `commands::edge::enroll::tests::install_service_after_enroll_*`.
         no_service: true,
-    }
+    };
+    Enrollment { token, flags }
 }
 
 #[cfg(unix)]
@@ -725,7 +735,7 @@ async fn enroll_dry_run_skips_network() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let token = make_enrollment_jwt("BEASTLY1", "tenant-a", &endpoint);
     let mut args = enroll_args(token, tmp.path());
-    args.dry_run = true;
+    args.flags.dry_run = true;
     enroll_run(args, OutputFormat::Text)
         .await
         .expect("dry-run must succeed without scripting RPCs");
@@ -770,8 +780,8 @@ async fn enroll_keep_existing_skips_handshake_when_node_token_present() {
     let _persisted_uuid = node_id; // shown for clarity — same UUID inside node.token
     let token = make_enrollment_jwt("BEASTLY1", "tenant-a", &endpoint);
     let mut args = enroll_args(token, tmp.path());
-    args.keep_existing = true;
-    args.non_interactive = false; // keep_existing is the explicit flag
+    args.flags.keep_existing = true;
+    args.flags.non_interactive = false; // keep_existing is the explicit flag
     enroll_run(args, OutputFormat::Text)
         .await
         .expect("keep-existing must succeed when artifacts match");
@@ -1029,8 +1039,8 @@ async fn enroll_replaces_tenant_id_on_reenroll_idempotently() {
     }));
     let token_2 = make_enrollment_jwt("BEASTLY1", "tenant-b", &endpoint);
     let mut args_2 = enroll_args(token_2, tmp.path());
-    args_2.force = true;
-    args_2.non_interactive = false;
+    args_2.flags.force = true;
+    args_2.flags.non_interactive = false;
     enroll_run(args_2, OutputFormat::Text)
         .await
         .expect("re-enroll with --force must succeed");
@@ -1207,8 +1217,8 @@ async fn enroll_persisted_node_id_survives_reenroll() {
     }));
     let token_2 = make_enrollment_jwt("BEASTLY1", "tenant-a", &endpoint);
     let mut args_2 = enroll_args(token_2, tmp.path());
-    args_2.force = true;
-    args_2.non_interactive = false;
+    args_2.flags.force = true;
+    args_2.flags.non_interactive = false;
     enroll_run(args_2, OutputFormat::Text)
         .await
         .expect("re-enroll with --force must succeed");
@@ -1266,7 +1276,7 @@ async fn enroll_no_service_skips_supervisor_install() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let token = make_enrollment_jwt("BEASTLY1", "tenant-a", &endpoint);
     let mut args = enroll_args(token, tmp.path());
-    args.no_service = true; // explicit opt-out
+    args.flags.no_service = true; // explicit opt-out
     enroll_run(args, OutputFormat::Text)
         .await
         .expect("enroll with --no-service must succeed");

@@ -28,7 +28,9 @@ use crate::domain::{
     storage::StorageProvider,
     volume::{Volume, VolumeId},
 };
-use crate::infrastructure::nfs::server::{NfsServer, NfsServerError, NfsVolumeContext};
+use crate::infrastructure::nfs::server::{
+    FileHandleTable, NfsServer, NfsServerError, NfsVolumeContext,
+};
 use crate::infrastructure::storage::{LocalHostStorageProvider, SealStorageProvider};
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
@@ -105,6 +107,8 @@ pub struct NfsVolumeRegistry {
     registrations: Arc<RwLock<HashMap<(VolumeId, ExecutionId), HeldRegistration>>>,
     /// Per volume, the most recent registration still held (the NFS server's view).
     contexts: Arc<RwLock<HashMap<VolumeId, NfsVolumeContext>>>,
+    /// The paths the NFS server knows; they go with their registration.
+    handles: Arc<FileHandleTable>,
     /// Per execution, every mount point it registered and the volume at it.
     mounts: Arc<RwLock<HashMap<ExecutionId, HashMap<PathBuf, VolumeId>>>>,
     /// The order of registrations, newest highest.
@@ -155,6 +159,7 @@ impl NfsVolumeRegistry {
         Self {
             registrations: Arc::new(RwLock::new(HashMap::new())),
             contexts: Arc::new(RwLock::new(HashMap::new())),
+            handles: Arc::new(FileHandleTable::new()),
             mounts: Arc::new(RwLock::new(HashMap::new())),
             sequence: Arc::new(AtomicU64::new(0)),
             git_steps: Arc::new(RwLock::new(HashMap::new())),
@@ -272,6 +277,7 @@ impl NfsVolumeRegistry {
         registrations.retain(|(volume, _), _| *volume != volume_id);
         self.left(volume_id, before - registrations.len());
         self.contexts.write().remove(&volume_id);
+        self.handles.end_volume(volume_id);
         debug!("Deregistered NFS volume context: volume_id={}", volume_id);
     }
 
@@ -301,9 +307,11 @@ impl NfsVolumeRegistry {
                 match newest {
                     Some(context) => {
                         contexts.insert(*volume_id, context);
+                        self.handles.end_execution(*volume_id, execution_id);
                     }
                     None => {
                         contexts.remove(volume_id);
+                        self.handles.end_volume(*volume_id);
                     }
                 }
             }
@@ -571,7 +579,12 @@ impl NfsGatewayService {
             .with_volume_context_lookup(Arc::new(volume_registry.clone())),
         );
         let bind_port = bind_port.unwrap_or(2049);
-        let nfs_server = NfsServer::new(fsal, volume_registry.contexts.clone(), bind_port);
+        let nfs_server = NfsServer::new(
+            fsal,
+            volume_registry.contexts.clone(),
+            volume_registry.handles.clone(),
+            bind_port,
+        );
 
         Self {
             nfs_server,
@@ -834,6 +847,32 @@ mod tests {
         assert!(registry.registration_sequence(volume, other).is_some());
         registry.deregister(volume);
         assert_eq!(registry.registration_sequence(volume, other), None);
+    }
+
+    /// The paths the NFS server knows go with the registration they were
+    /// found under, and no other's.
+    #[test]
+    fn the_known_paths_go_with_their_registration() {
+        use crate::domain::fsal::AegisFileHandle;
+        let registry = NfsVolumeRegistry::new();
+        let (volume, other_volume) = (VolumeId::new(), VolumeId::new());
+        let (step, other) = (ExecutionId::new(), ExecutionId::new());
+        registry.register(registration(volume, step, "/workspace"));
+        registry.register(registration(volume, other, "/workspace"));
+        registry.register(registration(other_volume, other, "/other"));
+        for (held, execution) in [(volume, step), (volume, other), (other_volume, other)] {
+            for path in ["/", "/a"] {
+                let handle = AegisFileHandle::new(execution, held, path);
+                registry.handles.register(handle, path.to_string()).unwrap();
+            }
+        }
+
+        registry.deregister_execution(step);
+        assert_eq!(registry.handles.len(), 4, "the other's paths went as well");
+        registry.deregister(volume);
+        assert_eq!(registry.handles.len(), 2);
+        registry.deregister_execution(other);
+        assert_eq!(registry.handles.len(), 0);
     }
 
     /// The Forge's CODE child and its judge child both mount the run's

@@ -130,6 +130,7 @@ pub const PRESETS: &[AegisPreset] = &[
             "aegis.edge.fleet.invoke",
             "aegis.edge.fleet.cancel",
             "aegis.edge.fleet.list",
+            "aegis.edge.facts",
             "aegis.edge.ring.list",
             "aegis.edge.ring.get",
             "aegis.edge.ring.declare",

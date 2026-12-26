@@ -61,6 +61,7 @@ pub mod log_sanitizer;
 pub mod mail;
 pub mod network_layer;
 pub mod nfs;
+pub(crate) mod path_room;
 pub mod platform_tls;
 pub mod prompt_template_engine;
 pub mod rate_limit;

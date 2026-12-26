@@ -24,7 +24,7 @@ use crate::domain::cluster::FleetCommandId;
 use crate::domain::edge::{EdgeRouterError, EdgeTarget};
 use crate::domain::edge_fleet::{FailurePolicy, FleetDispatchPolicy, FleetMode};
 use crate::domain::edge_spoke::{
-    DaemonRelease, Spoke, SpokeRepoError, SSH_EDGE_INSTALL, SSH_HOST_APPLY,
+    DaemonRelease, Spoke, SpokeRepoError, SSH_EDGE_INSTALL, SSH_HOST_APPLY, SSH_HOST_FACTS,
 };
 use crate::domain::shared_kernel::NodeId;
 use std::collections::BTreeMap;
@@ -40,6 +40,7 @@ use crate::infrastructure::secrets_manager::SecretsManager;
 
 mod apply_card;
 pub use apply_card::{ApplyCard, ApprovedHost, ApprovedSpoke};
+mod facts_reads;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostStateError {
@@ -84,6 +85,22 @@ pub const OLD_DAEMON: &str = "This host's edge daemon is too old to take an atte
 /// The daemon's own refusal of an attested call, as a daemon from before
 /// the attested hand-off words it.
 const OLD_DAEMON_REFUSAL: &str = "inner SealEnvelope missing user_security_token";
+
+/// A host whose edge daemon, or whose hub's, is from before `host.facts`
+/// took groups.
+pub const OLD_FACTS: &str = "This host's edge daemon, or its hub's, is too old to answer groups \
+     of facts; upgrade it, then ask again.";
+
+/// How long one host may take to answer a read of its facts (ADR-175 D8).
+const FACTS_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Why a read is refused while another one of the same workspace runs.
+const FACTS_READ_RUNNING: &str =
+    "a read of this workspace's hosts is still running; ask again when it has answered";
+
+/// How a daemon refuses a tool, and a security context, it does not know.
+const UNKNOWN_TOOL_REFUSAL: &str = "is not a recognised local builtin";
+const UNKNOWN_CONTEXT_REFUSAL: &str = "not present in merged config";
 
 /// Who a plan or an apply runs for, as the edge reads it (ADR-157 D12).
 /// Every caller is attested: a REST action arrives as a sealed call.
@@ -240,6 +257,8 @@ pub struct HostStateService {
     /// (AEGIS ADR-171): none without `spec.platform`, and a state that names
     /// one is then refused.
     platform: crate::domain::platform_values::PlatformValues,
+    /// Whose hosts are being read now.
+    facts_reads: facts_reads::FactsReads,
 }
 
 mod left_out;
@@ -274,6 +293,7 @@ impl HostStateService {
             own_host: None,
             handoff: None,
             platform: Default::default(),
+            facts_reads: Default::default(),
         }
     }
 
@@ -1508,6 +1528,104 @@ impl HostStateService {
             .map_err(|e| HostStateError::Unavailable(e.to_string()))
     }
 
+    /// Read the facts `asked` for (`host.facts`' arguments) on each host
+    /// `target` names: an edge by its own daemon, a spoke by its hub. One
+    /// host that cannot be read does not stop the others, and one that
+    /// nothing reaches is there with the reason. Beside them, the names the
+    /// tenant's hosts are known by. Each host has `FACTS_DEADLINE` to
+    /// answer, and a second read of the tenant's is refused until this one
+    /// has ended.
+    ///
+    /// The host's own security contexts decide. An edge is asked under
+    /// `context`, the caller's; one that declares no such context, as a
+    /// managed host does not, is asked under the one host state uses there.
+    pub async fn host_facts(
+        &self,
+        tenant: &TenantId,
+        target: &EdgeTarget,
+        asked: &Value,
+        context: &str,
+        principal: &HostStatePrincipal,
+    ) -> Result<(Vec<HostRun>, BTreeMap<String, String>), HostStateError> {
+        let _turn = self
+            .facts_reads
+            .begin(tenant)
+            .ok_or_else(|| HostStateError::Unavailable(FACTS_READ_RUNNING.to_string()))?;
+        let targets = self.targets_of(tenant, target).await?;
+        let unreached = self.unreached(tenant, target, &targets).await?;
+        let mut daemons = Vec::new();
+        let mut hosts = Vec::new();
+        for host in targets {
+            match host {
+                ResolvedHost::Daemon(id) => daemons.push(id),
+                ResolvedHost::Spoke(s) if s.daemon == Some(s.hub) => daemons.push(s.hub),
+                ResolvedHost::Spoke(s) => hosts.push(
+                    self.on_hub(tenant, &s, SSH_HOST_FACTS, asked.clone(), principal)
+                        .await?,
+                ),
+            }
+        }
+        let managed_context = crate::domain::host_state::DEFAULT_HOST_CONTEXT;
+        let (managed, read): (Vec<HostRun>, Vec<HostRun>) = self
+            .ask_daemons(tenant, daemons, asked, context, principal)
+            .await?
+            .into_iter()
+            .partition(|h| {
+                context != managed_context
+                    && h.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains(UNKNOWN_CONTEXT_REFUSAL))
+            });
+        hosts.extend(read);
+        let managed = managed
+            .iter()
+            .filter_map(|h| NodeId::from_string(&h.node_id).ok())
+            .collect();
+        hosts.extend(
+            self.ask_daemons(tenant, managed, asked, managed_context, principal)
+                .await?,
+        );
+        let mut hosts: Vec<HostRun> = hosts.into_iter().map(facts_run).collect();
+        hosts.extend(unreached.into_iter().map(|(node_id, why)| HostRun {
+            node_id,
+            error: Some(why),
+            ..HostRun::default()
+        }));
+        Ok((hosts, self.resolver.host_names(tenant).await))
+    }
+
+    /// `host.facts` on each of `daemons`, side by side.
+    async fn ask_daemons(
+        &self,
+        tenant: &TenantId,
+        daemons: Vec<NodeId>,
+        asked: &Value,
+        context: &str,
+        principal: &HostStatePrincipal,
+    ) -> Result<Vec<HostRun>, HostStateError> {
+        if daemons.is_empty() {
+            return Ok(Vec::new());
+        }
+        let run = self
+            .dispatch_fleet_with(
+                tenant,
+                daemons,
+                "host.facts",
+                asked.clone(),
+                context,
+                FleetMode::Parallel,
+                FailurePolicy::ContinueOnError,
+                principal,
+            )
+            .await?;
+        let skipped = run.skipped.into_iter().map(|(node_id, why)| HostRun {
+            node_id,
+            error: Some(why),
+            ..HostRun::default()
+        });
+        Ok(run.hosts.into_iter().chain(skipped).collect())
+    }
+
     /// Run a hub tool for `spoke` on its hub: `extra` and the spoke's access
     /// (its key read for this run) as the arguments. The key is scrubbed
     /// from what comes back; the host is the spoke.
@@ -1836,6 +1954,11 @@ impl HostStateService {
                 ..FleetDispatchPolicy::default()
             },
         };
+        let mut inv = inv;
+        if matches!(tool, "host.facts" | SSH_HOST_FACTS) {
+            let deadline = &mut inv.policy.per_target_deadline;
+            *deadline = FACTS_DEADLINE.min(*deadline);
+        }
         let fleet_command_id = inv.fleet_command_id;
         let mut events = self.dispatcher.clone().spawn(inv);
         let mut hosts = Vec::new();
@@ -1886,6 +2009,31 @@ impl HostStateService {
             skipped,
         })
     }
+}
+
+/// A host's answer to a facts read: an answer with no groups, or a refusal of
+/// the tool, comes from a daemon too old for them, a host that did not answer
+/// in time says so, and a hub's failure is told in its own words.
+fn facts_run(mut host: HostRun) -> HostRun {
+    if host.error.as_deref() == Some("timeout") {
+        host.error = Some(format!(
+            "this host did not answer within {} seconds",
+            FACTS_DEADLINE.as_secs()
+        ));
+        return host;
+    }
+    let report = host.report.as_ref();
+    let unknown_tool = host
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains(UNKNOWN_TOOL_REFUSAL));
+    if unknown_tool || (host.ok && !report.is_some_and(|r| r["groups"].is_object())) {
+        host.ok = false;
+        host.error = Some(OLD_FACTS.to_string());
+    } else if let Some(why) = report.and_then(|r| r["resources"][0]["diff"].as_str()) {
+        host.error = Some(why.to_string());
+    }
+    host
 }
 
 /// What a hub needs to reach `spoke`: its address, user, pinned host key,

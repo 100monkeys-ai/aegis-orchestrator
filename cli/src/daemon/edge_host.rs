@@ -963,6 +963,9 @@ async fn certificate(r: &Value, check: bool) -> Report {
                 Err(e) => return failed(e),
             }
         }
+        if !check {
+            super::edge_facts::remember_certificate(&cert_path);
+        }
         return if diffs.is_empty() {
             ok("certificate current")
         } else {
@@ -986,6 +989,7 @@ async fn certificate(r: &Value, check: bool) -> Report {
             return failed(e);
         }
     }
+    super::edge_facts::remember_certificate(&cert_path);
     changed(format!(
         "issued {cn} from {pki}: serial {}, expires at {} (unix)",
         issued.serial, issued.expiration

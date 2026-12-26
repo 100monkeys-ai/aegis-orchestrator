@@ -739,9 +739,13 @@ async fn handle_invoke_tool(
     // who may reach these; the managed hosts' configuration declares one
     // (`host-admin`) that allows them.
     if inv.tool_name == "host.facts" {
-        let mut facts = crate::daemon::edge_host::facts().await;
-        add_seal_facts(&cfg.state_dir, &mut facts);
-        return structured(facts, true);
+        return match crate::daemon::edge_facts::read(&args_json).await {
+            Ok(mut facts) => {
+                add_seal_facts(&cfg.state_dir, &mut facts);
+                structured(facts, true)
+            }
+            Err(why) => error_result("envelope_invalid", format!("host.facts: {why}")),
+        };
     }
     if inv.tool_name == "host.apply" {
         let Some(state) = args_json.get("state") else {
@@ -757,6 +761,9 @@ async fn handle_invoke_tool(
         let report = crate::daemon::edge_host::apply(state, check).await;
         let ok = report.get("failed").and_then(|v| v.as_u64()) == Some(0);
         return structured(report, ok);
+    }
+    if inv.tool_name == "ssh.host.facts" {
+        return ssh_host_facts(cfg.ssh_hub, node_id_str, args_json).await;
     }
     if inv.tool_name == "ssh.host.apply" {
         return ssh_host_apply(cfg.ssh_hub, node_id_str, &args_json).await;
@@ -838,6 +845,42 @@ async fn ssh_host_apply(is_hub: bool, hub: &str, args: &serde_json::Value) -> Ed
     let report = crate::daemon::edge_hub::apply_on_spoke(hub, &spoke, &payload, state, check).await;
     let ok = report.get("failed").and_then(|v| v.as_u64()) == Some(0);
     structured(report, ok)
+}
+
+/// ADR-157 D10: read a spoke's facts, from this hub, over SSH: `host.facts`'
+/// arguments beside the `spoke`. Refused unless this daemon's configuration
+/// declares `ssh-hub`, and before any session when the request is not one
+/// `host.facts` takes.
+async fn ssh_host_facts(is_hub: bool, hub: &str, mut args: serde_json::Value) -> EdgeResult {
+    if !is_hub {
+        return error_result(
+            "not_a_hub",
+            "ssh.host.facts: this edge's configuration does not declare the ssh-hub capability",
+        );
+    }
+    let named = args.as_object_mut().and_then(|a| a.remove("spoke"));
+    let spoke = match named
+        .ok_or_else(|| "missing required arg 'spoke'".to_string())
+        .and_then(|s| crate::daemon::edge_hub::SpokeAccess::from_args(&s))
+    {
+        Ok(s) => s,
+        Err(e) => return error_result("envelope_invalid", format!("ssh.host.facts: {e}")),
+    };
+    if let Err(why) = crate::daemon::edge_facts::Asked::from_args(&args) {
+        return error_result("envelope_invalid", format!("ssh.host.facts: {why}"));
+    }
+    let payload = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            return error_result(
+                "hub_unavailable",
+                format!("ssh.host.facts: this hub cannot find its own executable: {e}"),
+            )
+        }
+    };
+    let read = crate::daemon::edge_hub::facts_on_spoke(hub, &spoke, &payload, &args).await;
+    let ok = read.get("failed").is_none();
+    structured(read, ok)
 }
 
 /// ADR-157 D10: install a release as a spoke's edge daemon from this hub,
@@ -1569,6 +1612,10 @@ mod tests {
     async fn host_facts(dir: &Path, command_id: &str) -> serde_json::Value {
         let mut inv = probe_command(command_id, None);
         inv.tool_name = "host.facts".into();
+        inv.args = aegis_orchestrator_core::application::edge::json_value_to_prost_struct(
+            serde_json::json!({}),
+        )
+        .ok();
         controller_seal(&mut inv, &seal_issuer(&seal_pems().0), SEAL_NODE);
         let r = admit(dir, &inv).await;
         assert!(r.ok, "{} ({})", r.error_kind, r.error_message);
@@ -1602,6 +1649,39 @@ mod tests {
         );
         let says = seals_checked(dir.path(), "14800000-0000-0000-0000-00000000000d").await;
         assert_eq!(says, serde_json::json!(true));
+    }
+
+    /// `host.facts` answers the groups it is asked for beside what this edge
+    /// says of its seals, and refuses what is no group.
+    #[tokio::test]
+    async fn host_facts_answers_groups_beside_its_seals() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = seal_issuer(&seal_pems().0);
+        pin_controller_keys(dir.path(), &controller);
+        let asked = |id: &str, args: serde_json::Value| {
+            let mut inv = probe_command(id, None);
+            inv.tool_name = "host.facts".into();
+            inv.args =
+                aegis_orchestrator_core::application::edge::json_value_to_prost_struct(args).ok();
+            controller_seal(&mut inv, &controller, SEAL_NODE);
+            inv
+        };
+        let memory = asked(
+            "14800000-0000-0000-0000-0000000000e1",
+            serde_json::json!({ "groups": ["memory"] }),
+        );
+        let r = admit(dir.path(), &memory).await;
+        assert!(r.ok, "{} ({})", r.error_kind, r.error_message);
+        let facts: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+        assert_eq!(facts["seals_checked"], true, "{facts}");
+        assert!(facts["groups"]["memory"]["total"].is_u64(), "{facts}");
+
+        let command = asked(
+            "14800000-0000-0000-0000-0000000000e2",
+            serde_json::json!({ "groups": ["memory"], "command": ["id"] }),
+        );
+        let r = admit(dir.path(), &command).await;
+        assert_eq!(r.error_kind, "envelope_invalid", "{}", r.error_message);
     }
 
     /// An edge whose keys file is empty, damaged or cannot be read refuses

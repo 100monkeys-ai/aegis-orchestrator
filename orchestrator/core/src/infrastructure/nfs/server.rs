@@ -49,15 +49,18 @@
 //! - **Purpose:** Implements internal responsibilities for server
 
 use crate::domain::execution::ExecutionId;
-use crate::domain::fsal::{AegisFSAL, AegisFileHandle, FsalAccessPolicy, RenameFsalRequest};
+use crate::domain::fsal::{
+    AegisFSAL, AegisFileHandle, FsalAccessPolicy, HandleExecutionContext, RenameFsalRequest,
+};
 use crate::domain::volume::VolumeId;
+use crate::infrastructure::path_room::{weight, Limits, NoRoom, Room, SharedRoom};
 use nfsserve::nfs::{fattr3, fileid3, filename3, ftype3, nfspath3, nfsstring, nfstime3, specdata3};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use nfsserve::vfs::{self, NFSFileSystem};
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::task::AbortHandle;
@@ -112,71 +115,201 @@ pub enum NfsServerError {
 ///
 /// Maintains bidirectional mapping between NFSv3's fileid3 (u64) and AegisFileHandle.
 /// Thread-safe with RwLock for concurrent NFS operations.
-struct FileHandleTable {
-    /// Counter for generating unique fileid3 values
-    next_fileid: AtomicU64,
-    /// Forward mapping: fileid3 -> (AegisFileHandle, path)
-    forward: RwLock<HashMap<fileid3, (AegisFileHandle, String)>>,
-    /// Reverse mapping: path_hash -> fileid3 (for consistent lookup)
-    reverse: RwLock<HashMap<u64, fileid3>>,
+///
+/// It holds the paths that clients use: a path is registered once it is known
+/// to exist, and goes when it is removed or renamed, or when the registration
+/// it was found under ends. A limit bounds what each volume's paths take
+/// (`path_room`).
+pub(crate) struct FileHandleTable {
+    shared: Arc<SharedRoom>,
+    known: RwLock<KnownFiles>,
+}
+
+struct KnownFiles {
+    /// The next fileid. Starts at 2 (1 is reserved for root).
+    next_fileid: fileid3,
+    by_fileid: HashMap<fileid3, (AegisFileHandle, Arc<str>)>,
+    /// path_hash -> fileid3 (for consistent lookup)
+    by_hash: HashMap<u64, fileid3>,
+    volumes: HashMap<VolumeId, VolumePaths>,
+}
+
+/// One volume's paths, in order, each with the fileids that name it: one for
+/// each execution that found it.
+struct VolumePaths {
+    paths: BTreeMap<Arc<str>, Vec<fileid3>>,
+    room: Room,
+}
+
+impl KnownFiles {
+    fn take_out(&mut self, fileid: fileid3) {
+        let Some((handle, path)) = self.by_fileid.remove(&fileid) else {
+            return;
+        };
+        self.by_hash.remove(&handle.path_hash);
+        let Some(volume) = self.volumes.get_mut(&handle.volume_id) else {
+            return;
+        };
+        volume.room.shrink(weight(&path));
+        if let Some(fileids) = volume.paths.get_mut(&path) {
+            fileids.retain(|held| *held != fileid);
+            if fileids.is_empty() {
+                volume.paths.remove(&path);
+            }
+        }
+        if volume.paths.is_empty() {
+            self.volumes.remove(&handle.volume_id);
+        }
+    }
 }
 
 impl FileHandleTable {
     /// Create new handle table
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
+        Self::within(Limits::default())
+    }
+
+    /// An empty handle table whose paths take no more room than `limits`.
+    fn within(limits: Limits) -> Self {
         Self {
-            next_fileid: AtomicU64::new(2), // Start at 2 (1 is reserved for root)
-            forward: RwLock::new(HashMap::new()),
-            reverse: RwLock::new(HashMap::new()),
+            shared: SharedRoom::new(limits),
+            known: RwLock::new(KnownFiles {
+                next_fileid: 2,
+                by_fileid: HashMap::new(),
+                by_hash: HashMap::new(),
+                volumes: HashMap::new(),
+            }),
         }
     }
 
     /// Register a new handle and return its fileid3
-    fn register(&self, handle: AegisFileHandle, path: String) -> fileid3 {
+    pub(crate) fn register(
+        &self,
+        handle: AegisFileHandle,
+        path: String,
+    ) -> Result<fileid3, NoRoom> {
+        let known = &mut *self.known.write();
         // Check if handle already registered
-        let reverse = self.reverse.read();
-        if let Some(&existing_id) = reverse.get(&handle.path_hash) {
-            return existing_id;
+        if let Some(&existing_id) = known.by_hash.get(&handle.path_hash) {
+            return Ok(existing_id);
         }
-        drop(reverse);
+        let volume = known
+            .volumes
+            .entry(handle.volume_id)
+            .or_insert_with(|| VolumePaths {
+                paths: BTreeMap::new(),
+                room: Room::new(self.shared.clone()),
+            });
+        volume.room.grow(weight(&path))?;
 
-        // Generate new fileid
-        let fileid = self.next_fileid.fetch_add(1, Ordering::SeqCst);
-
-        // Store bidirectional mapping
-        self.forward
-            .write()
-            .insert(fileid, (handle.clone(), path.clone()));
-        self.reverse.write().insert(handle.path_hash, fileid);
-
+        let fileid = known.next_fileid;
+        known.next_fileid += 1;
         debug!("Registered file handle: fileid={}, path={}", fileid, path);
-        fileid
+        let path: Arc<str> = path.into();
+        volume.paths.entry(path.clone()).or_default().push(fileid);
+        known.by_hash.insert(handle.path_hash, fileid);
+        known.by_fileid.insert(fileid, (handle, path));
+        Ok(fileid)
     }
 
     /// Lookup handle by fileid3
     fn lookup(&self, id: fileid3) -> Option<(AegisFileHandle, String)> {
-        self.forward.read().get(&id).cloned()
+        let known = self.known.read();
+        let (handle, path) = known.by_fileid.get(&id)?;
+        Some((handle.clone(), path.to_string()))
+    }
+
+    /// Whether `handle` is registered.
+    fn holds(&self, handle: &AegisFileHandle) -> bool {
+        self.known.read().by_hash.contains_key(&handle.path_hash)
+    }
+
+    /// Take out one fileid.
+    fn take_out(&self, fileid: fileid3) {
+        self.known.write().take_out(fileid);
+    }
+
+    /// Take out `path` of a volume and every path under it, after the file
+    /// system has removed or moved it.
+    fn forget(&self, volume_id: VolumeId, path: &str) {
+        let known = &mut *self.known.write();
+        let Some(volume) = known.volumes.get(&volume_id) else {
+            return;
+        };
+        let under = format!("{path}/");
+        let from = (Bound::Included(under.as_str()), Bound::Unbounded);
+        let mut gone = volume.paths.get(path).cloned().unwrap_or_default();
+        for (held, fileids) in volume.paths.range::<str, _>(from) {
+            if !held.starts_with(under.as_str()) {
+                break;
+            }
+            gone.extend(fileids);
+        }
+        for fileid in gone {
+            known.take_out(fileid);
+        }
+    }
+
+    /// A volume's last registration ended: take out all of its paths.
+    pub(crate) fn end_volume(&self, volume_id: VolumeId) {
+        let known = &mut *self.known.write();
+        let Some(volume) = known.volumes.remove(&volume_id) else {
+            return;
+        };
+        for fileid in volume.paths.values().flatten() {
+            if let Some((handle, _)) = known.by_fileid.remove(fileid) {
+                known.by_hash.remove(&handle.path_hash);
+            }
+        }
+    }
+
+    /// An execution's registration of a volume ended, and another holds: take
+    /// out the paths found under the execution's own.
+    pub(crate) fn end_execution(&self, volume_id: VolumeId, execution_id: ExecutionId) {
+        let known = &mut *self.known.write();
+        let Some(volume) = known.volumes.get(&volume_id) else {
+            return;
+        };
+        let mut gone = volume.paths.values().flatten().copied().collect::<Vec<_>>();
+        gone.retain(|fileid| {
+            known
+                .by_fileid
+                .get(fileid)
+                .is_some_and(|(handle, _)| handle.execution_id() == Some(&execution_id))
+        });
+        for fileid in gone {
+            known.take_out(fileid);
+        }
+    }
+
+    /// How many handles are registered.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.known.read().by_fileid.len()
     }
 }
 
-/// The stable fileid of `path` in `volume_id` for `execution`, the
-/// execution its volume is registered to (0 when it is registered to none).
-/// The handle is keyed by execution, volume and path together, never by the
-/// path alone, so another execution's or volume's handle for the same path
-/// is never answered (zaru ITEM-1481, ADR-036 FileHandle authorization).
-fn fileid_for_path(
-    table: &FileHandleTable,
-    execution: Option<ExecutionId>,
-    path: &str,
-    volume_id: VolumeId,
-) -> fileid3 {
-    let Some(execution) = execution else {
-        return 0;
-    };
-    table.register(
-        AegisFileHandle::new(execution, volume_id, path),
-        path.to_string(),
-    )
+/// The handle of `path` in the volume of `dir`, for the execution `dir` was
+/// found under. The handle is keyed by execution, volume and path together,
+/// never by the path alone, so another execution's or volume's handle for the
+/// same path is never answered (zaru ITEM-1481, ADR-036 FileHandle
+/// authorization).
+fn handle_in(dir: &AegisFileHandle, path: &str) -> AegisFileHandle {
+    match &dir.execution_context {
+        HandleExecutionContext::Agent(execution) => {
+            AegisFileHandle::new(*execution, dir.volume_id, path)
+        }
+        HandleExecutionContext::Workflow(workflow) => {
+            AegisFileHandle::new_for_workflow(*workflow, dir.volume_id, path)
+        }
+    }
+}
+
+/// What the server answers when a volume has no room for another path.
+fn no_room(e: NoRoom) -> nfsserve::nfs::nfsstat3 {
+    debug!("NFS volume at its limit: {}", e);
+    metrics::counter!("aegis_mount_paths_refused_total", "transport" => "nfs").increment(1);
+    nfsserve::nfs::nfsstat3::NFS3ERR_DQUOT
 }
 
 /// The fileid of the virtual root, `NFSFileSystem::root_dir`.
@@ -284,6 +417,13 @@ fn export_path_is_the_volumes(remote_path: &str, requested: &str) -> bool {
     !remote_path.is_empty() && remote_path == requested
 }
 
+/// Whether `directory` lies on the way to a registered volume's `remote_path`.
+fn is_on_the_way(directory: &str, remote_path: &str) -> bool {
+    remote_path
+        .strip_prefix(directory)
+        .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+}
+
 /// NFS File System Adapter for AegisFSAL
 ///
 /// Maps NFSv3 protocol operations to AegisFSAL domain methods.
@@ -302,13 +442,14 @@ impl AegisFsalAdapter {
     fn new(
         fsal: Arc<AegisFSAL>,
         volume_registry: Arc<RwLock<HashMap<VolumeId, NfsVolumeContext>>>,
+        handle_table: Arc<FileHandleTable>,
     ) -> Self {
         Self {
             // The adapter's view of the FSAL: every storage event of an
             // operation that arrives here names NFS (AEGIS ADR-107 D8).
             fsal: Arc::new(fsal.for_transport(crate::domain::events::TransportType::Nfs)),
             volume_registry,
-            handle_table: Arc::new(FileHandleTable::new()),
+            handle_table,
             signer: HandleSigner::new(),
         }
     }
@@ -335,19 +476,22 @@ impl AegisFsalAdapter {
             .ok_or(NfsServerError::InvalidHandle(id))
     }
 
-    /// Encode AegisFileHandle to NFS file handle (fileid3)
-    fn encode_handle(
+    /// The fileid of `path`, which exists or is about to be made. A request
+    /// that was under way when the volume's last registration ended adds none.
+    fn known(
         &self,
-        handle: &AegisFileHandle,
+        handle: AegisFileHandle,
         path: String,
-    ) -> Result<fileid3, NfsServerError> {
-        Ok(self.handle_table.register(handle.clone(), path))
-    }
-
-    /// Convert path to stable fileid3
-    fn path_to_fileid(&self, path: &str, volume_id: VolumeId) -> fileid3 {
-        let execution = self.get_context(volume_id).ok().map(|c| c.execution_id);
-        fileid_for_path(&self.handle_table, execution, path, volume_id)
+    ) -> Result<fileid3, nfsserve::nfs::nfsstat3> {
+        let volume_id = handle.volume_id;
+        let fileid = self.handle_table.register(handle, path).map_err(no_room)?;
+        let registered =
+            volume_id.0.is_nil() || self.volume_registry.read().contains_key(&volume_id);
+        if !registered {
+            self.handle_table.end_volume(volume_id);
+            return Err(nfsserve::nfs::nfsstat3::NFS3ERR_STALE);
+        }
+        Ok(fileid)
     }
 
     /// Convert FSAL FileAttributes to NFS fattr3
@@ -485,117 +629,134 @@ impl NFSFileSystem for AegisFsalAdapter {
         filename: &filename3,
     ) -> Result<fileid3, nfsserve::nfs::nfsstat3> {
         let start = std::time::Instant::now();
-        let result: Result<fileid3, nfsserve::nfs::nfsstat3> = async {
-            let name = std::str::from_utf8(filename)
-                .map_err(|_| nfsserve::nfs::nfsstat3::NFS3ERR_INVAL)?;
+        let result: Result<fileid3, nfsserve::nfs::nfsstat3> =
+            async {
+                let name = std::str::from_utf8(filename)
+                    .map_err(|_| nfsserve::nfs::nfsstat3::NFS3ERR_INVAL)?;
 
-            debug!("NFS LOOKUP: dirid={}, filename={}", dirid, name);
+                debug!("NFS LOOKUP: dirid={}, filename={}", dirid, name);
 
-            // Handle virtual root (dirid = 1)
-            let (parent_handle, parent_path) = if dirid == 1 {
-                (
-                    AegisFileHandle::new(
-                        crate::domain::execution::ExecutionId(uuid::Uuid::nil()),
-                        VolumeId(uuid::Uuid::nil()),
-                        "/",
-                    ),
-                    "/".to_string(),
-                )
-            } else {
-                self.decode_handle(dirid).map_err(|e| {
-                    warn!("Invalid parent handle: {}", e);
-                    nfsserve::nfs::nfsstat3::NFS3ERR_BADHANDLE
-                })?
-            };
+                // Handle virtual root (dirid = 1)
+                let (parent_handle, parent_path) = if dirid == 1 {
+                    (
+                        AegisFileHandle::new(
+                            crate::domain::execution::ExecutionId(uuid::Uuid::nil()),
+                            VolumeId(uuid::Uuid::nil()),
+                            "/",
+                        ),
+                        "/".to_string(),
+                    )
+                } else {
+                    self.decode_handle(dirid).map_err(|e| {
+                        warn!("Invalid parent handle: {}", e);
+                        nfsserve::nfs::nfsstat3::NFS3ERR_BADHANDLE
+                    })?
+                };
 
-            // If parent is a structural directory (identified by nil volume ID)
-            if parent_handle.volume_id.0.is_nil() {
-                let path_parts: Vec<&str> =
-                    parent_path.split('/').filter(|s| !s.is_empty()).collect();
+                // If parent is a structural directory (identified by nil volume ID)
+                if parent_handle.volume_id.0.is_nil() {
+                    let path_parts: Vec<&str> =
+                        parent_path.split('/').filter(|s| !s.is_empty()).collect();
 
-                // Expected path: /aegis/volumes/{tenant_id}/{volume_id}
-                // Navigate down to depth 3: /aegis/volumes/{tenant_id}
-                if path_parts.len() < 3 {
-                    let synthetic_path = if parent_path == "/" {
-                        format!("/{name}")
-                    } else {
-                        format!("{parent_path}/{name}")
-                    };
+                    // Expected path: /aegis/volumes/{tenant_id}/{volume_id}
+                    // Navigate down to depth 3: /aegis/volumes/{tenant_id}
+                    if path_parts.len() < 3 {
+                        let synthetic_path = if parent_path == "/" {
+                            format!("/{name}")
+                        } else {
+                            format!("{parent_path}/{name}")
+                        };
 
-                    let dummy_exec = crate::domain::execution::ExecutionId(uuid::Uuid::nil());
-                    let dummy_vol = VolumeId(uuid::Uuid::nil());
-                    let handle = AegisFileHandle::new(dummy_exec, dummy_vol, &synthetic_path);
+                        // Only the directories above a registered volume exist.
+                        let exists =
+                            self.volume_registry.read().values().any(|context| {
+                                is_on_the_way(&synthetic_path, &context.remote_path)
+                            });
+                        if !exists {
+                            return Err(nfsserve::nfs::nfsstat3::NFS3ERR_NOENT);
+                        }
 
-                    let fileid = self
-                        .encode_handle(&handle, synthetic_path)
-                        .map_err(|_| nfsserve::nfs::nfsstat3::NFS3ERR_SERVERFAULT)?;
-                    return Ok(fileid);
-                }
+                        let dummy_exec = crate::domain::execution::ExecutionId(uuid::Uuid::nil());
+                        let dummy_vol = VolumeId(uuid::Uuid::nil());
+                        let handle = AegisFileHandle::new(dummy_exec, dummy_vol, &synthetic_path);
 
-                // At depth 3, the child name is {volume_id}
-                if path_parts.len() == 3 {
-                    let volume_id_str = name;
-                    let volume_id =
-                        uuid::Uuid::parse_str(volume_id_str)
+                        return self.known(handle, synthetic_path);
+                    }
+
+                    // At depth 3, the child name is {volume_id}
+                    if path_parts.len() == 3 {
+                        let volume_id_str = name;
+                        let volume_id = uuid::Uuid::parse_str(volume_id_str)
                             .map(VolumeId)
                             .map_err(|_| {
                                 warn!("Invalid volume ID format in lookup: {}", volume_id_str);
                                 nfsserve::nfs::nfsstat3::NFS3ERR_NOENT
                             })?;
 
-                    // Retrieve context ensuring it exists
-                    let context = self.get_context(volume_id)?;
+                        // Retrieve context ensuring it exists
+                        let context = self.get_context(volume_id)?;
 
-                    // The tenant segment walked must be the volume's own
-                    // (zaru ITEM-1481): a registered volume is not found
-                    // under another tenant's directory.
-                    let requested = format!("{parent_path}/{name}");
-                    if !export_path_is_the_volumes(&context.remote_path, &requested) {
-                        warn!(
-                            "NFS LOOKUP of volume {} under a path that is not its own: {}",
-                            volume_id, requested
-                        );
-                        return Err(nfsserve::nfs::nfsstat3::NFS3ERR_NOENT);
+                        // The tenant segment walked must be the volume's own
+                        // (zaru ITEM-1481): a registered volume is not found
+                        // under another tenant's directory.
+                        let requested = format!("{parent_path}/{name}");
+                        if !export_path_is_the_volumes(&context.remote_path, &requested) {
+                            warn!(
+                                "NFS LOOKUP of volume {} under a path that is not its own: {}",
+                                volume_id, requested
+                            );
+                            return Err(nfsserve::nfs::nfsstat3::NFS3ERR_NOENT);
+                        }
+
+                        // Now we have a real volume! Create the proper root handle for it.
+                        let child_path = "/".to_string();
+                        let root_handle =
+                            AegisFileHandle::new(context.execution_id, volume_id, &child_path);
+                        return self.known(root_handle, child_path);
                     }
-
-                    // Now we have a real volume! Create the proper root handle for it.
-                    let child_path = "/".to_string();
-                    let root_handle =
-                        AegisFileHandle::new(context.execution_id, volume_id, &child_path);
-                    let fileid = self
-                        .encode_handle(&root_handle, child_path)
-                        .map_err(|_| nfsserve::nfs::nfsstat3::NFS3ERR_SERVERFAULT)?;
-
-                    return Ok(fileid);
                 }
+
+                // We are inside a real volume.
+                // Get context to ensure volume is valid
+                let context = self.get_context(parent_handle.volume_id)?;
+
+                // Lookup via FSAL (for paths inside the volume)
+                let child_handle = self
+                    .fsal
+                    .lookup(&parent_handle, &parent_path, name)
+                    .await
+                    .map_err(|e| {
+                        warn!("FSAL lookup failed: {}", e);
+                        nfsserve::nfs::nfsstat3::NFS3ERR_NOENT
+                    })?;
+
+                // Build child path relative to volume root
+                let child_path = if parent_path == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{parent_path}/{name}")
+                };
+
+                // The FSAL's lookup builds the handle without asking storage, so
+                // whether the volume holds the name is asked here.
+                self.fsal
+                    .getattr(
+                        context.execution_id,
+                        context.volume_id,
+                        &child_path,
+                        context.container_uid,
+                        context.container_gid,
+                        context.workflow_execution_id,
+                    )
+                    .await
+                    .map_err(|e| {
+                        debug!("FSAL lookup getattr failed: {}", e);
+                        fsal_status(&e)
+                    })?;
+
+                self.known(child_handle, child_path)
             }
-
-            // We are inside a real volume.
-            // Get context to ensure volume is valid
-            let _context = self.get_context(parent_handle.volume_id)?;
-
-            // Lookup via FSAL (for paths inside the volume)
-            let child_handle = self
-                .fsal
-                .lookup(&parent_handle, &parent_path, name)
-                .await
-                .map_err(|e| {
-                    warn!("FSAL lookup failed: {}", e);
-                    nfsserve::nfs::nfsstat3::NFS3ERR_NOENT
-                })?;
-
-            // Build child path relative to volume root
-            let child_path = if parent_path == "/" {
-                format!("/{name}")
-            } else {
-                format!("{parent_path}/{name}")
-            };
-
-            // Encode child handle with path
-            self.encode_handle(&child_handle, child_path)
-                .map_err(|_| nfsserve::nfs::nfsstat3::NFS3ERR_SERVERFAULT)
-        }
-        .await;
+            .await;
 
         match &result {
             Ok(_) => {
@@ -922,7 +1083,7 @@ impl NFSFileSystem for AegisFsalAdapter {
             };
 
             // Generate stable fileid from path
-            let fileid = self.path_to_fileid(&entry_path, dir_handle.volume_id);
+            let fileid = self.known(handle_in(&dir_handle, &entry_path), entry_path)?;
             let name: nfsstring = nfsstring::from(entry.name.as_bytes());
 
             // Get attributes for this entry (required, not optional)
@@ -975,9 +1136,14 @@ impl NFSFileSystem for AegisFsalAdapter {
             nfsserve::nfs::set_mode3::Void => crate::domain::storage::REGULAR_FILE_MODE,
         };
 
+        // The path's fileid comes first: a volume with no room for another
+        // path makes no file.
+        let handle = handle_in(&parent_handle, &file_path);
+        let held = self.handle_table.holds(&handle);
+        let fileid = self.known(handle, file_path.clone())?;
+
         // Create file via FSAL
-        let handle = self
-            .fsal
+        self.fsal
             .create_file(crate::domain::fsal::CreateFsalFileRequest {
                 execution_id: context.execution_id,
                 volume_id: context.volume_id,
@@ -994,6 +1160,9 @@ impl NFSFileSystem for AegisFsalAdapter {
                 metrics::counter!("aegis_nfs_operations_total", "operation" => "create", "result" => "error").increment(1);
                 AegisFsalAdapter::record_fsal_security_metrics(&e);
                 error!("FSAL create failed: {}", e);
+                if !held {
+                    self.handle_table.take_out(fileid);
+                }
                 nfsserve::nfs::nfsstat3::NFS3ERR_IO
             })?;
 
@@ -1001,10 +1170,6 @@ impl NFSFileSystem for AegisFsalAdapter {
         metrics::histogram!("aegis_nfs_operation_duration_seconds", "operation" => "create")
             .record(start.elapsed().as_secs_f64());
 
-        // Register and return fileid with attributes
-        let fileid = self
-            .encode_handle(&handle, file_path.clone())
-            .map_err(|_| nfsserve::nfs::nfsstat3::NFS3ERR_SERVERFAULT)?;
         let attrs = self.getattr(fileid).await?;
         Ok((fileid, attrs))
     }
@@ -1051,6 +1216,11 @@ impl NFSFileSystem for AegisFsalAdapter {
             format!("{parent_path}/{name}")
         };
 
+        // The path's fileid comes first, as in `create`.
+        let handle = handle_in(&parent_handle, &dir_path);
+        let held = self.handle_table.holds(&handle);
+        let fileid = self.known(handle, dir_path.clone())?;
+
         // Create directory via FSAL
         self.fsal
             .create_directory(
@@ -1067,6 +1237,9 @@ impl NFSFileSystem for AegisFsalAdapter {
                 metrics::counter!("aegis_nfs_operations_total", "operation" => "create", "result" => "error").increment(1);
                 AegisFsalAdapter::record_fsal_security_metrics(&e);
                 error!("FSAL mkdir failed: {}", e);
+                if !held {
+                    self.handle_table.take_out(fileid);
+                }
                 nfsserve::nfs::nfsstat3::NFS3ERR_IO
             })?;
 
@@ -1074,17 +1247,6 @@ impl NFSFileSystem for AegisFsalAdapter {
         metrics::histogram!("aegis_nfs_operation_duration_seconds", "operation" => "create")
             .record(start.elapsed().as_secs_f64());
 
-        // Create a handle for the new directory
-        let handle = crate::domain::fsal::AegisFileHandle::new(
-            context.execution_id,
-            context.volume_id,
-            &dir_path,
-        );
-
-        // Register and return fileid with attributes
-        let fileid = self
-            .encode_handle(&handle, dir_path.clone())
-            .map_err(|_| nfsserve::nfs::nfsstat3::NFS3ERR_SERVERFAULT)?;
         let attrs = self.getattr(fileid).await?;
         Ok((fileid, attrs))
     }
@@ -1154,6 +1316,7 @@ impl NFSFileSystem for AegisFsalAdapter {
 
         match &result {
             Ok(()) => {
+                self.handle_table.forget(context.volume_id, &file_path);
                 metrics::counter!("aegis_nfs_operations_total", "operation" => "delete", "result" => "success").increment(1);
                 metrics::histogram!("aegis_nfs_operation_duration_seconds", "operation" => "delete").record(start.elapsed().as_secs_f64());
             }
@@ -1220,7 +1383,15 @@ impl NFSFileSystem for AegisFsalAdapter {
             .map_err(|e| {
                 error!("FSAL rename failed: {}", e);
                 nfsserve::nfs::nfsstat3::NFS3ERR_IO
-            })
+            })?;
+
+        // A wire handle is bound to its path, so the moved file gets a new one
+        // when it is looked up, and the file it replaced is gone.
+        if from_path != to_path {
+            self.handle_table.forget(context.volume_id, &from_path);
+            self.handle_table.forget(context.volume_id, &to_path);
+        }
+        Ok(())
     }
 
     async fn symlink(
@@ -1269,18 +1440,18 @@ impl NFSFileSystem for AegisFsalAdapter {
                 .map_err(|e| {
                     AegisFsalAdapter::record_fsal_security_metrics(&e);
                     error!("FSAL set_mode failed: {e}");
-                    set_mode_status(&e)
+                    fsal_status(&e)
                 })?;
         }
         self.getattr(id).await
     }
 }
 
-/// The NFS status a refused `chmod` answers: a mode a volume file does not
-/// keep is NFS3ERR_PERM, a policy's refusal NFS3ERR_ACCES, a file the volume
+/// The NFS status a refused `chmod` or LOOKUP answers: a mode a volume file does
+/// not keep is NFS3ERR_PERM, a policy's refusal NFS3ERR_ACCES, a file the volume
 /// does not hold NFS3ERR_NOENT, any other failure NFS3ERR_IO (ADR-036 Update
 /// `file-modes-2026-12-22`, M5).
-fn set_mode_status(e: &crate::domain::fsal::FsalError) -> nfsserve::nfs::nfsstat3 {
+fn fsal_status(e: &crate::domain::fsal::FsalError) -> nfsserve::nfs::nfsstat3 {
     use crate::domain::fsal::FsalError;
     use crate::domain::storage::StorageError;
     use nfsserve::nfs::nfsstat3;
@@ -1310,6 +1481,7 @@ fn nfs_bind_address(port: u16) -> String {
 pub struct NfsServer {
     fsal: Arc<AegisFSAL>,
     volume_registry: Arc<RwLock<HashMap<VolumeId, NfsVolumeContext>>>,
+    handle_table: Arc<FileHandleTable>,
     bind_port: u16,
     server_handle: Arc<Mutex<Option<AbortHandle>>>,
 }
@@ -1320,15 +1492,18 @@ impl NfsServer {
     /// # Arguments
     /// * `fsal` - The FSAL instance for file operations
     /// * `volume_registry` - Registry from NfsVolumeRegistry (cloned Arc)
+    /// * `handle_table` - The registry's table of known paths (cloned Arc)
     /// * `bind_port` - Port to bind (default: 2049)
-    pub fn new(
+    pub(crate) fn new(
         fsal: Arc<AegisFSAL>,
         volume_registry: Arc<RwLock<HashMap<VolumeId, NfsVolumeContext>>>,
+        handle_table: Arc<FileHandleTable>,
         bind_port: u16,
     ) -> Self {
         Self {
             fsal,
             volume_registry,
+            handle_table,
             bind_port,
             server_handle: Arc::new(Mutex::new(None)),
         }
@@ -1341,7 +1516,11 @@ impl NfsServer {
         info!("Starting NFS server on port {}", self.bind_port);
 
         // Create adapter with shared volume registry
-        let adapter = AegisFsalAdapter::new(self.fsal.clone(), self.volume_registry.clone());
+        let adapter = AegisFsalAdapter::new(
+            self.fsal.clone(),
+            self.volume_registry.clone(),
+            self.handle_table.clone(),
+        );
 
         // Create NFS TCP listener and spawn server task
         let bind_address = nfs_bind_address(self.bind_port);
@@ -1423,7 +1602,7 @@ mod tests {
     /// that value for another execution and volume answered instead.
     #[test]
     fn a_paths_fileid_is_its_own_executions_and_volumes_handle() {
-        use super::{fileid_for_path, FileHandleTable};
+        use super::{handle_in, FileHandleTable};
         use crate::domain::execution::ExecutionId;
         use crate::domain::fsal::{AegisFileHandle, HandleExecutionContext};
         use crate::domain::volume::VolumeId;
@@ -1444,8 +1623,11 @@ mod tests {
             },
             path.to_string(),
         );
+        let foreign = foreign.unwrap();
         let (execution, volume) = (uuid::Uuid::new_v4(), VolumeId::new());
-        let id = fileid_for_path(&table, Some(ExecutionId(execution)), path, volume);
+        let root = AegisFileHandle::new(ExecutionId(execution), volume, "/");
+        let id = table.register(handle_in(&root, path), path.to_string());
+        let id = id.unwrap();
         assert_ne!(id, foreign, "another execution's handle was answered");
         let (handle, stored) = table.lookup(id).expect("the path's handle is registered");
         assert_eq!(
@@ -1454,11 +1636,10 @@ mod tests {
         );
         assert_eq!(stored, path);
         assert_eq!(
-            fileid_for_path(&table, Some(ExecutionId(execution)), path, volume),
-            id,
+            table.register(handle_in(&root, path), path.to_string()),
+            Ok(id),
             "the same path keeps its fileid"
         );
-        assert_eq!(fileid_for_path(&table, None, path, volume), 0);
     }
 
     /// zaru ITEM-1481 (ADR-036 FileHandle authorization, DEC-36 CLAUSE-496):
@@ -1484,6 +1665,7 @@ mod tests {
             ),
             "/secret.txt".to_string(),
         );
+        let id = id.unwrap();
         let bound = |id| table.lookup(id).map(|(handle, _)| handle);
         let signer = HandleSigner::new();
 
@@ -1531,6 +1713,7 @@ mod tests {
             AegisFileHandle::new(ExecutionId(uuid::Uuid::new_v4()), VolumeId::new(), "/b"),
             "/b".to_string(),
         );
+        let (mine, theirs) = (mine.unwrap(), theirs.unwrap());
         let bound = |id| table.lookup(id).map(|(handle, _)| handle);
         let signer = HandleSigner::new();
         let issued = signer.wire_handle(mine, bound(mine).as_ref());
@@ -1589,13 +1772,206 @@ mod tests {
         use crate::domain::storage::StorageError;
         use nfsserve::nfs::nfsstat3;
         let refused = FsalError::Storage(StorageError::PermissionDenied("mode 700".into()));
-        let status = super::set_mode_status(&refused);
+        let status = super::fsal_status(&refused);
         assert!(matches!(status, nfsstat3::NFS3ERR_PERM), "{status:?}");
         let policy = FsalError::PolicyViolation("/etc is not writable".into());
-        let status = super::set_mode_status(&policy);
+        let status = super::fsal_status(&policy);
         assert!(matches!(status, nfsstat3::NFS3ERR_ACCES), "{status:?}");
         let missing = FsalError::Storage(StorageError::FileNotFound("/run.sh".into()));
-        let status = super::set_mode_status(&missing);
+        let status = super::fsal_status(&missing);
         assert!(matches!(status, nfsstat3::NFS3ERR_NOENT), "{status:?}");
+    }
+}
+
+/// Which paths the handle table holds, over a volume on a scratch directory.
+#[cfg(test)]
+mod known_paths_tests {
+    use super::*;
+    use crate::domain::events::StorageEvent;
+    use crate::domain::fsal::EventPublisher;
+    use crate::domain::repository::VolumeRepository;
+    use crate::domain::volume::{
+        FilerEndpoint, StorageClass, TenantId, Volume, VolumeBackend, VolumeOwnership, VolumeStatus,
+    };
+    use crate::infrastructure::path_room::Limits;
+    use crate::infrastructure::repositories::InMemoryVolumeRepository;
+    use crate::infrastructure::storage::local_host_provider::LocalHostStorageProvider;
+    use nfsserve::nfs::{nfsstat3, sattr3};
+
+    struct NoEvents;
+
+    #[async_trait::async_trait]
+    impl EventPublisher for NoEvents {
+        async fn publish_storage_event(&self, _: StorageEvent) {}
+    }
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        adapter: AegisFsalAdapter,
+        contexts: Arc<RwLock<HashMap<VolumeId, NfsVolumeContext>>>,
+        volume: VolumeId,
+        /// The fileid of the volume's own root.
+        top: fileid3,
+    }
+
+    fn name(name: &str) -> filename3 {
+        nfsstring::from(name.as_bytes())
+    }
+
+    impl Fixture {
+        async fn new(limits: Limits) -> Self {
+            let root = tempfile::tempdir().expect("scratch root");
+            let (execution, volume) = (ExecutionId::new(), VolumeId::new());
+            let repo = Arc::new(InMemoryVolumeRepository::new());
+            repo.save(&Volume {
+                id: volume,
+                name: "workspace".to_string(),
+                tenant_id: TenantId::consumer(),
+                storage_class: StorageClass::persistent(),
+                backend: VolumeBackend::SeaweedFS {
+                    filer_endpoint: FilerEndpoint::new("http://localhost:8888").unwrap(),
+                    remote_path: format!("/volumes/{volume}"),
+                },
+                size_limit_bytes: 1_000_000,
+                status: VolumeStatus::Available,
+                ownership: VolumeOwnership::execution(execution),
+                created_at: chrono::Utc::now(),
+                attached_at: None,
+                detached_at: None,
+                expires_at: None,
+                host_node_id: None,
+            })
+            .await
+            .expect("volume saved");
+            let fsal = Arc::new(AegisFSAL::new(
+                Arc::new(LocalHostStorageProvider::new(root.path()).expect("storage")),
+                repo as Arc<dyn VolumeRepository>,
+                Arc::new(RwLock::new(HashMap::new())),
+                Arc::new(NoEvents),
+            ));
+            let context = NfsVolumeContext {
+                execution_id: execution,
+                volume_id: volume,
+                workflow_execution_id: None,
+                container_uid: 0,
+                container_gid: 0,
+                policy: FsalAccessPolicy {
+                    read: vec!["/**".to_string()],
+                    write: vec!["/**".to_string()],
+                },
+                mount_point: PathBuf::from("/workspace"),
+                remote_path: format!("/aegis/volumes/tenant-a/{volume}"),
+                run_repository: None,
+            };
+            let contexts = Arc::new(RwLock::new(HashMap::from([(volume, context)])));
+            let table = Arc::new(FileHandleTable::within(limits));
+            let adapter = AegisFsalAdapter::new(fsal, contexts.clone(), table);
+            let top = AegisFileHandle::new(execution, volume, "/");
+            let top = adapter.known(top, "/".to_string()).expect("the root");
+            Self {
+                _root: root,
+                adapter,
+                contexts,
+                volume,
+                top,
+            }
+        }
+
+        async fn made(&self, dir: fileid3, file: &str) -> fileid3 {
+            let file = name(file);
+            let made = self.adapter.create(dir, &file, sattr3::default());
+            made.await.expect("create").0
+        }
+
+        fn holds(&self, id: fileid3) -> bool {
+            self.adapter.handle_table.lookup(id).is_some()
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_names_leave_the_table_as_it_was() {
+        let fixture = Fixture::new(Limits::default()).await;
+        let adapter = &fixture.adapter;
+        fixture.made(fixture.top, "a").await;
+        let before = adapter.handle_table.len();
+        for n in 0..10_000 {
+            // In the volume, and in the directories above it.
+            for dir in [fixture.top, ROOT_FILEID] {
+                let answer = adapter.lookup(dir, &name(&format!("no-{n}"))).await;
+                assert!(matches!(answer, Err(nfsstat3::NFS3ERR_NOENT)), "{answer:?}");
+            }
+        }
+        assert_eq!(adapter.handle_table.len(), before);
+        assert!(adapter.lookup(fixture.top, &name("a")).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_volume_is_found_on_its_own_way() {
+        let fixture = Fixture::new(Limits::default()).await;
+        let mut at = ROOT_FILEID;
+        for part in [
+            "aegis",
+            "volumes",
+            "tenant-a",
+            fixture.volume.to_string().as_str(),
+        ] {
+            at = fixture.adapter.lookup(at, &name(part)).await.expect(part);
+        }
+        assert_eq!(at, fixture.top);
+    }
+
+    #[tokio::test]
+    async fn a_removed_or_renamed_path_leaves_the_table() {
+        let fixture = Fixture::new(Limits::default()).await;
+        let (adapter, top) = (&fixture.adapter, fixture.top);
+        let gone = fixture.made(top, "gone").await;
+        let beside = adapter.mkdir(top, &name("gone-not")).await;
+        let (beside, _) = beside.expect("mkdir");
+        adapter.remove(top, &name("gone")).await.expect("remove");
+        assert!(!fixture.holds(gone));
+
+        let (dir, _) = adapter.mkdir(top, &name("d")).await.expect("mkdir");
+        let (inside, _) = adapter.mkdir(dir, &name("f")).await.expect("mkdir");
+        let renamed = adapter.rename(top, &name("d"), top, &name("e")).await;
+        renamed.expect("rename");
+        assert!(!fixture.holds(dir) && !fixture.holds(inside));
+        assert!(fixture.holds(beside), "a name that only begins the same");
+
+        let moved = adapter.lookup(top, &name("e")).await.expect("e");
+        assert!(adapter.lookup(moved, &name("f")).await.is_ok());
+    }
+
+    /// A request that was under way when the registration ended adds nothing.
+    #[tokio::test]
+    async fn an_ended_registration_leaves_no_path() {
+        let fixture = Fixture::new(Limits::default()).await;
+        fixture.made(fixture.top, "a").await;
+        let context = fixture.contexts.write().remove(&fixture.volume);
+        let context = context.expect("registered");
+        let handle = AegisFileHandle::new(context.execution_id, fixture.volume, "/late");
+        let answer = fixture.adapter.known(handle, "/late".to_string());
+        assert!(matches!(answer, Err(nfsstat3::NFS3ERR_STALE)), "{answer:?}");
+        assert_eq!(fixture.adapter.handle_table.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_volume_at_its_limit_makes_nothing_more() {
+        let two = weight("/") + weight("/a");
+        let fixture = Fixture::new(Limits {
+            one: two,
+            sure: two,
+            shared: 0,
+        })
+        .await;
+        let (adapter, top) = (&fixture.adapter, fixture.top);
+        fixture.made(top, "a").await;
+        let answer = adapter.create(top, &name("b"), sattr3::default()).await;
+        assert!(answer.is_err());
+        assert!(adapter.mkdir(top, &name("c")).await.is_err());
+        for missing in ["b", "c"] {
+            let answer = adapter.lookup(top, &name(missing)).await;
+            assert!(matches!(answer, Err(nfsstat3::NFS3ERR_NOENT)), "{answer:?}");
+        }
+        assert!(adapter.lookup(top, &name("a")).await.is_ok());
     }
 }

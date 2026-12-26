@@ -1253,6 +1253,7 @@ const GRANT_07993000: &[&str] = &[
     "aegis.edge.fleet.invoke",
     "aegis.edge.fleet.cancel",
     "aegis.edge.fleet.list",
+    "aegis.edge.facts",
     "aegis.edge.ring.list",
     "aegis.edge.ring.get",
     "aegis.edge.ring.declare",
