@@ -1936,6 +1936,11 @@ pub struct EdgeConfig {
     pub stream_reconnect_backoff_secs: Vec<u64>,
     #[serde(default)]
     pub capabilities: EdgeCapabilitiesConfig,
+    /// This host runs containers for its tenant's isolated runs (ADR-117,
+    /// Update of 2026-12-23). Its owner turns it on, here and nowhere else:
+    /// nothing the controller sends changes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runner: bool,
 }
 
 impl Default for EdgeConfig {
@@ -1946,6 +1951,7 @@ impl Default for EdgeConfig {
             node_security_token_path: default_node_security_token_path(),
             stream_reconnect_backoff_secs: default_stream_reconnect_backoff(),
             capabilities: EdgeCapabilitiesConfig::default(),
+            runner: false,
         }
     }
 }
@@ -4366,6 +4372,18 @@ mod tests {
             membership: Default::default(),
         };
         assert!(cfg.validate_roles().is_ok());
+    }
+
+    /// ADR-117, Update of 2026-12-23, item 1: a host runs containers only
+    /// when its owner's own configuration says so.
+    #[test]
+    fn an_edge_runs_containers_only_when_its_own_configuration_says_so() {
+        let silent: EdgeConfig = serde_yaml::from_str("tenant_id: u-1\n").unwrap();
+        assert!(!silent.runner);
+        assert!(!EdgeConfig::default().runner);
+        assert!(!serde_yaml::to_string(&silent).unwrap().contains("runner"));
+        let on: EdgeConfig = serde_yaml::from_str("runner: true\n").unwrap();
+        assert!(on.runner);
     }
 
     #[test]

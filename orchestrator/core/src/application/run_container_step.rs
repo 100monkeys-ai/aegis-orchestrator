@@ -349,6 +349,8 @@ fn injected_paths(
 /// [`RunSecrets`] over the workspace store a step's own secrets are read
 /// from.
 struct InjectedSecrets {
+    /// Who the store's audit names as the reader.
+    reader: &'static str,
     environments: SharedEnvironments,
     secrets: Arc<crate::infrastructure::secrets_manager::SecretsManager>,
     proposed: Arc<dyn crate::domain::proposed_run::ProposedRuns>,
@@ -377,7 +379,7 @@ impl RunSecrets for InjectedSecrets {
             .read_secret_live(
                 &at.effective_mount(),
                 at.path(),
-                &crate::domain::secrets::AccessContext::system("aegis-network-layer"),
+                &crate::domain::secrets::AccessContext::system(self.reader),
             )
             .await
             .ok()
@@ -1175,8 +1177,20 @@ impl RunContainerStepUseCase {
     /// ADR-172 D3): the store a step's own `((secret.…))` is read from, under
     /// the same refusals. None where the node has no secret store.
     pub fn run_secrets(&self) -> Option<Arc<dyn RunSecrets>> {
+        self.secrets_read_as("aegis-network-layer")
+    }
+
+    /// Where a secret a step on an edge names in its env is read (AEGIS
+    /// ADR-162 D10, zaru ITEM-818): as [`Self::run_secrets`] reads, under the
+    /// same refusals. None where the node has no secret store.
+    pub fn edge_step_secrets(&self) -> Option<Arc<dyn RunSecrets>> {
+        self.secrets_read_as("aegis-edge-step-secrets")
+    }
+
+    fn secrets_read_as(&self, reader: &'static str) -> Option<Arc<dyn RunSecrets>> {
         let (secrets, proposed) = self.secrets.get()?;
         Some(Arc::new(InjectedSecrets {
+            reader,
             environments: self.environments.clone(),
             secrets: secrets.clone(),
             proposed: proposed.clone(),
@@ -3114,11 +3128,19 @@ mod tests {
             .unwrap();
         let runner = || Arc::new(StubContainerStepRunner::default());
         assert!(placed(runner()).run_secrets().is_none());
+        assert!(placed(runner()).edge_step_secrets().is_none());
 
         let use_case = placed(runner()).with_secrets(store.clone(), Arc::new(Proposed(false)));
         use_case.set_secret_readers(Arc::new(Readers(None)));
         let secrets = use_case.run_secrets().unwrap();
         let read = secrets
+            .read(&team, uuid::Uuid::nil(), &reference)
+            .await
+            .unwrap();
+        assert_eq!(read.expose(), "sk-model");
+        // zaru ITEM-818: an edge step's env is read by the same rules.
+        let for_an_edge = use_case.edge_step_secrets().unwrap();
+        let read = for_an_edge
             .read(&team, uuid::Uuid::nil(), &reference)
             .await
             .unwrap();
@@ -3138,6 +3160,16 @@ mod tests {
 
         let proposed = placed(runner()).with_secrets(store, Arc::new(Proposed(true)));
         proposed.set_secret_readers(Arc::new(Readers(None)));
+        assert_eq!(
+            proposed
+                .edge_step_secrets()
+                .unwrap()
+                .read(&team, uuid::Uuid::nil(), &reference)
+                .await
+                .err()
+                .unwrap(),
+            crate::domain::proposed_run::PROPOSED_RUN_READS_NO_VAULT
+        );
         assert_eq!(
             proposed
                 .run_secrets()

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use aegis_orchestrator_core::application::edge::manage_groups::ManageGroupsService;
 use aegis_orchestrator_core::application::edge::manage_tags::{ManageTagsError, ManageTagsService};
 use aegis_orchestrator_core::application::edge::revoke_edge::{RevokeEdgeError, RevokeEdgeService};
+use aegis_orchestrator_core::application::edge::run_placement::EdgeRunners;
 use aegis_orchestrator_core::domain::cluster::NodePeerStatus;
 use aegis_orchestrator_core::domain::edge::{
     EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeGroup,
@@ -152,6 +153,74 @@ impl EdgeGroupRepository for StubGroups {
         self.groups.lock().await.remove(id);
         Ok(())
     }
+}
+
+/// ADR-117, Update of 2026-12-23, items 3 and 6 (DEC-117 clause 10; zaru
+/// ITEM-907): a run placed on an edge host is refused in a sentence unless
+/// the host is this person's own, runs containers and is connected. No
+/// refusal offers to run it hosted instead.
+#[tokio::test]
+async fn a_run_is_placed_only_on_a_connected_runner_of_its_own_personal_tenant() {
+    let mine = TenantId::for_consumer_user("6f9619ff-8b86-4011-b42d-00c04fc964ff").unwrap();
+    let other = TenantId::for_consumer_user("7a9619ff-8b86-4011-b42d-00c04fc964aa").unwrap();
+    let team = TenantId::new("t-acme".to_string()).unwrap();
+    let repo = Arc::new(StubRepo::default());
+    let streams = EdgeConnectionRegistry::new();
+    let runners = EdgeRunners::new(repo.clone(), streams.clone());
+
+    let runner = |tenant: &TenantId| {
+        let mut edge = make_edge(tenant, &[], "linux");
+        edge.capabilities.local_tools.push("runner".into());
+        edge
+    };
+    let ready = runner(&mine);
+    let offline = runner(&mine);
+    let tools_only = make_edge(&mine, &[], "linux");
+    let theirs = runner(&other);
+    let teams = runner(&team);
+    let mut guards = Vec::new();
+    for edge in [&ready, &offline, &tools_only, &theirs, &teams] {
+        repo.upsert(edge).await.unwrap();
+        if edge.node_id != offline.node_id {
+            let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+            guards.push(streams.register(edge.node_id, sender));
+        }
+    }
+
+    assert_eq!(runners.refusal(&mine, ready.node_id).await, None);
+
+    let refused = |said: Option<String>, why: &str| {
+        let said = said.expect(why);
+        assert!(said.contains(why), "{said}");
+        assert!(said.contains("nothing was started"), "{said}");
+        said
+    };
+    refused(
+        runners.refusal(&mine, offline.node_id).await,
+        "is not connected",
+    );
+    refused(
+        runners.refusal(&mine, tools_only.node_id).await,
+        "`cluster.edge.runner: true`",
+    );
+    refused(
+        runners.refusal(&team, teams.node_id).await,
+        "only in a personal tenant",
+    );
+    // Another tenant's host reads as one that does not exist.
+    let unknown = NodeId::new();
+    let not_mine = refused(
+        runners.refusal(&mine, theirs.node_id).await,
+        "is not an edge host of yours",
+    );
+    let nowhere = refused(
+        runners.refusal(&mine, unknown).await,
+        "is not an edge host of yours",
+    );
+    assert_eq!(
+        not_mine.replace(&theirs.node_id.to_string(), "it"),
+        nowhere.replace(&unknown.to_string(), "it")
+    );
 }
 
 /// Builds a minimal `EdgeDaemon` in `Disconnected` state for selector

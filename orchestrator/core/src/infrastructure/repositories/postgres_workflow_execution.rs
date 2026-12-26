@@ -94,11 +94,18 @@ fn recorded_running_states(row: &sqlx::postgres::PgRow) -> Vec<StateName> {
         .collect()
 }
 
+/// The edge host a row records (migration 158). A query that does not select
+/// the column reads none.
+fn recorded_edge(row: &sqlx::postgres::PgRow) -> Option<uuid::Uuid> {
+    row.try_get("edge_id").ok().flatten()
+}
+
 /// A `workflow_executions` row selected with the columns `id`,
 /// `workflow_id`, `input_params`, `status`, `current_state`, `blackboard`,
 /// `state_outputs`, `final_output`, `started_at`, `last_transition_at` and
-/// `initiating_user_sub`, `initiating_identity_kind`, `workload_initiator`
-/// and `seal_attestation`, as a [`WorkflowExecution`] of `tenant_id`.
+/// `initiating_user_sub`, `initiating_identity_kind`, `workload_initiator`,
+/// `seal_attestation` and `edge_id`, as a [`WorkflowExecution`] of
+/// `tenant_id`.
 fn workflow_execution_from_row(
     row: &sqlx::postgres::PgRow,
     tenant_id: &TenantId,
@@ -137,6 +144,7 @@ fn workflow_execution_from_row(
         current_state: StateName::new(&current_state_str)
             .unwrap_or_else(|_| StateName::new("start").unwrap()),
         running_states: recorded_running_states(row),
+        edge_id: recorded_edge(row),
         blackboard: Blackboard::from_json(&blackboard_val).unwrap_or_else(|_| Blackboard::new()),
         input: row.get("input_params"),
         state_outputs,
@@ -209,7 +217,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, completed_at,
                 initiating_user_sub, initiating_identity_kind, workload_initiator, seal_attestation,
-                security_context_name, acknowledged_open_secrets
+                security_context_name, acknowledged_open_secrets, edge_id
             )
             VALUES (
                 $1, $2, $3, $4, $5,
@@ -220,7 +228,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 CASE WHEN $7 IN ('completed', 'failed', 'cancelled') THEN NOW() ELSE NULL END,
                 $15, $16, $17, $18,
                 $19,
-                COALESCE((SELECT w.acknowledged_open_secrets FROM workflows w WHERE w.id = $3), '{}')
+                COALESCE((SELECT w.acknowledged_open_secrets FROM workflows w WHERE w.id = $3), '{}'),
+                $20
             )
             ON CONFLICT (id) DO UPDATE SET
                 workflow_id = EXCLUDED.workflow_id,
@@ -251,6 +260,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                     workflow_executions.seal_attestation,
                     EXCLUDED.seal_attestation
                 ),
+                -- A run stays on the edge host it was placed on.
+                edge_id = COALESCE(workflow_executions.edge_id, EXCLUDED.edge_id),
                 running_states = CASE
                     WHEN EXCLUDED.status IN ('completed', 'failed', 'cancelled') THEN '{}'::text[]
                     ELSE workflow_executions.running_states
@@ -300,6 +311,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .map_err(|e| RepositoryError::Serialization(e.to_string()))?,
         )
         .bind(&execution.security_context_name)
+        .bind(execution.edge_id)
         .execute(&self.pool)
         .await
         .map_err(|e| {
@@ -415,7 +427,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
                 initiating_identity_kind, workload_initiator, seal_attestation,
-                running_states,
+                running_states, edge_id,
                 security_context_name
             FROM workflow_executions
             WHERE tenant_id = $1 AND id = $2
@@ -495,6 +507,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state: StateName::new(&current_state_str)
                     .unwrap_or_else(|_| StateName::new("start").unwrap()),
                 running_states: recorded_running_states(&row),
+                edge_id: recorded_edge(&row),
                 blackboard,
                 input: input_val,
                 state_outputs,
@@ -547,7 +560,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
                 initiating_identity_kind, workload_initiator, seal_attestation,
-                running_states,
+                running_states, edge_id,
                 security_context_name
             FROM workflow_executions
             WHERE tenant_id = $1 AND status = 'running'
@@ -604,6 +617,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state: StateName::new(&current_state_str)
                     .unwrap_or_else(|_| StateName::new("start").unwrap()),
                 running_states: recorded_running_states(&row),
+                edge_id: recorded_edge(&row),
                 blackboard,
                 input: input_val,
                 state_outputs,
@@ -633,7 +647,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
                 initiating_identity_kind, workload_initiator, seal_attestation,
-                running_states,
+                running_states, edge_id,
                 security_context_name
             FROM workflow_executions
             WHERE tenant_id = $1 AND workflow_id = $2
@@ -699,6 +713,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state: StateName::new(&current_state_str)
                     .unwrap_or_else(|_| StateName::new("start").unwrap()),
                 running_states: recorded_running_states(&row),
+                edge_id: recorded_edge(&row),
                 blackboard,
                 input: input_val,
                 state_outputs,
@@ -901,7 +916,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 '{}'::jsonb AS state_outputs, NULL::jsonb AS final_output,
                 w.started_at, w.last_transition_at, w.initiating_user_sub,
                 w.initiating_identity_kind, w.workload_initiator, w.seal_attestation,
-                w.security_context_name,
+                w.security_context_name, w.edge_id,
                 p.newest_gate_at,
                 (SELECT f.name FROM workflows f
                  WHERE f.id = w.workflow_id AND f.tenant_id IN ($1, 'aegis-system')
@@ -1079,7 +1094,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
                 initiating_identity_kind, workload_initiator, seal_attestation,
-                running_states,
+                running_states, edge_id,
                 security_context_name
             FROM workflow_executions
             WHERE tenant_id = $1
@@ -1144,6 +1159,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state: StateName::new(&current_state_str)
                     .unwrap_or_else(|_| StateName::new("start").unwrap()),
                 running_states: recorded_running_states(&row),
+                edge_id: recorded_edge(&row),
                 blackboard,
                 input: input_val,
                 state_outputs,
@@ -1171,7 +1187,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
                 initiating_identity_kind, workload_initiator, seal_attestation,
-                running_states,
+                running_states, edge_id,
                 security_context_name
             FROM workflow_executions
             ORDER BY started_at DESC
@@ -1239,6 +1255,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state: StateName::new(&current_state_str)
                     .unwrap_or_else(|_| StateName::new("start").unwrap()),
                 running_states: recorded_running_states(&row),
+                edge_id: recorded_edge(&row),
                 blackboard,
                 input: input_val,
                 state_outputs,

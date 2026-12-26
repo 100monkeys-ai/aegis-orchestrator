@@ -3829,6 +3829,7 @@ mod tests {
                 initiating_identity_kind: kind,
                 security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
+                edge_id: None,
             },
         )
         .await
@@ -7401,6 +7402,7 @@ mod tests {
                 initiating_identity_kind: None,
                 security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
+                edge_id: None,
             },
         )
         .await
@@ -7563,6 +7565,7 @@ mod tests {
                 initiating_identity_kind: None,
                 security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
+                edge_id: None,
             },
         )
         .await
@@ -8629,6 +8632,7 @@ mod tests {
                 initiating_identity_kind: None,
                 security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
+                edge_id: None,
             },
         )
         .await
@@ -8819,6 +8823,7 @@ mod tests {
                 initiating_identity_kind: None,
                 security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
+                edge_id: None,
             },
         )
         .await
@@ -8990,6 +8995,7 @@ mod tests {
                 initiating_identity_kind: None,
                 security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
+                edge_id: None,
             },
         )
         .await

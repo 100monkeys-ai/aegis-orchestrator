@@ -3658,6 +3658,12 @@ pub struct WorkflowExecution {
     #[serde(default)]
     pub running_states: Vec<StateName>,
 
+    /// The edge host the run was placed on (migration 158), which carries it
+    /// to its end: a save sets it once, and none changes or clears it.
+    /// `None` for a run on the hosted servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_id: Option<uuid::Uuid>,
+
     /// Blackboard state: seeded from `StartWorkflowExecutionRequest` before the Temporal worker
     /// starts; overwritten with the final snapshot captured from `WorkflowExecutionCompleted`.
     pub blackboard: Blackboard,
@@ -3736,6 +3742,7 @@ impl WorkflowExecution {
             status: ExecutionStatus::Running,
             current_state: initial_state,
             running_states: Vec::new(),
+            edge_id: None,
             blackboard: Blackboard::new(),
             input,
             state_outputs: HashMap::new(),

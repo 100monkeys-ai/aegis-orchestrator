@@ -156,6 +156,7 @@ fn execution(workflow: Uuid, starter: Option<&str>) -> WorkflowExecution {
         initiating_identity_kind: None,
         security_context_name: "aegis-system-operator".to_string(),
         running_states: Vec::new(),
+        edge_id: None,
     }
 }
 

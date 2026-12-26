@@ -836,6 +836,7 @@ async fn run_with_input(w: &World, sub: &str, input: Value) -> uuid::Uuid {
         initiating_identity_kind: None,
         security_context_name: "aegis-system-operator".to_string(),
         running_states: Vec::new(),
+        edge_id: None,
     };
     w.runs.save_for_tenant(&tenant(sub), &run).await.unwrap();
     id.0
@@ -2959,6 +2960,7 @@ fn started_by(tenant: &TenantId, workflow: WorkflowId, person: &str) -> Workflow
         initiating_identity_kind: None,
         security_context_name: "zaru-business".to_string(),
         running_states: Vec::new(),
+        edge_id: None,
     }
 }
 

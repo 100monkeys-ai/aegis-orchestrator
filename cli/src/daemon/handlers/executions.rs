@@ -197,6 +197,7 @@ pub(crate) async fn execution_or_workflow_status(
         "status": format!("{:?}", run.status).to_lowercase(),
         "current_state": run.current_state.as_str(),
         "running_states": run.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        "edge_id": run.edge_id,
         "started_at": run.started_at,
         "last_transition_at": run.last_transition_at,
         "tenant_id": run.tenant_id.as_str(),

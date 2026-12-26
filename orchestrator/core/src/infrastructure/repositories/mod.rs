@@ -1194,6 +1194,8 @@ impl crate::domain::repository::WorkflowExecutionRepository
             // Running states are written by add and remove alone, as the
             // Postgres repository's upsert keeps them.
             stored.running_states = previous.running_states.clone();
+            // A run stays on the edge host it was placed on (migration 158).
+            stored.edge_id = previous.edge_id.or(stored.edge_id);
         }
         if matches!(
             stored.status,
@@ -1976,6 +1978,7 @@ mod tests {
             initiating_identity_kind: None,
             security_context_name: "aegis-system-operator".to_string(),
             running_states: Vec::new(),
+            edge_id: None,
         }
     }
 

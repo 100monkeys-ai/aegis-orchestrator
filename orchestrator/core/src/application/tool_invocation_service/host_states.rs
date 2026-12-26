@@ -236,6 +236,16 @@ impl ToolInvocationService {
         self
     }
 
+    /// Where a secret a workflow's step on an edge names in its env is read
+    /// (AEGIS ADR-162 D10, zaru ITEM-818).
+    pub fn with_run_secrets(
+        mut self,
+        secrets: Arc<dyn crate::domain::workspace_secrets::RunSecrets>,
+    ) -> Self {
+        self.run_secrets = Some(secrets);
+        self
+    }
+
     pub fn with_provider_state_service(
         mut self,
         service: Arc<crate::application::provider_state_service::ProviderStateService>,
@@ -603,7 +613,7 @@ fn tool_call_target(tool: &str) -> Result<(&str, &str), String> {
     Ok((server, name))
 }
 
-fn arg_json(args: &serde_json::Map<String, Value>, key: &str) -> Option<Value> {
+pub(super) fn arg_json(args: &serde_json::Map<String, Value>, key: &str) -> Option<Value> {
     match args.get(key)? {
         Value::String(s) => serde_json::from_str(s)
             .ok()
@@ -618,6 +628,32 @@ fn fleet_step_context(args: &serde_json::Map<String, Value>) -> &str {
     args.get("security_context")
         .and_then(Value::as_str)
         .unwrap_or(crate::domain::host_state::DEFAULT_HOST_CONTEXT)
+}
+
+/// Send each of `calls` once the one before it succeeded, and answer as the
+/// last one sent did. A step is one call, except a checkout sent in parts
+/// (zaru ITEM-818): one that fails ends it, and its answer says which.
+async fn in_order<F, Fut>(calls: Vec<Value>, send: F) -> HostActionAnswer
+where
+    F: Fn(Value) -> Fut,
+    Fut: std::future::Future<Output = HostActionAnswer>,
+{
+    let count = calls.len();
+    let mut answer = HostActionAnswer::refused("the step sends nothing");
+    for (i, call) in calls.into_iter().enumerate() {
+        answer = send(call).await;
+        if !answer.ok {
+            if count > 1 {
+                let failed = format!("part {} of {count} of the checkout failed", i + 1);
+                answer.sentence = Some(match answer.sentence {
+                    Some(why) => format!("{failed}: {why}"),
+                    None => failed,
+                });
+            }
+            break;
+        }
+    }
+    answer
 }
 
 fn arg_u64(args: &serde_json::Map<String, Value>, key: &str, default: u64) -> u64 {
@@ -1325,14 +1361,47 @@ impl ToolInvocationService {
         args: &serde_json::Map<String, Value>,
         principal: &HostStatePrincipal,
     ) -> HostActionAnswer {
-        let Some(service) = self.host_state_service.as_ref() else {
+        if self.host_state_service.is_none() {
             return HostActionAnswer::refused(NO_HOST_STATES);
-        };
+        }
         // ADR-157 D6: checked again here, for a step run on its approval on
-        // whichever node took the answer, and before `vars` set a version.
+        // whichever node took the answer, and before `vars` set a version or
+        // a secret is read.
         if let Some(refused) = self.host_action_placement(tenant, action, args).await {
             return refused;
         }
+        if action != "edge_fleet_invoke" {
+            return self
+                .placed_host_action(tenant, run, action, args, principal)
+                .await;
+        }
+        // AEGIS ADR-162 D10 (zaru ITEM-818): the values the step's env names
+        // are read only now, past its approval, whose card and record keep
+        // the references, and leave no trace in its answer.
+        let mut args = args.clone();
+        let store = self.run_secrets.as_ref();
+        let secrets = match super::edge_step_secrets::fill(store, tenant, run, &mut args).await {
+            Ok(secrets) => secrets,
+            Err(sentence) => return HostActionAnswer::refused(sentence),
+        };
+        let answer = self
+            .placed_host_action(tenant, run, action, &args, principal)
+            .await;
+        super::edge_step_secrets::scrubbed(answer, &secrets)
+    }
+
+    /// Run a host action this node may run: its placement has been checked.
+    async fn placed_host_action(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+        action: &str,
+        args: &serde_json::Map<String, Value>,
+        principal: &HostStatePrincipal,
+    ) -> HostActionAnswer {
+        let Some(service) = self.host_state_service.as_ref() else {
+            return HostActionAnswer::refused(NO_HOST_STATES);
+        };
         match action {
             "host_state_plan" | "host_state_apply" => {
                 let Some(name) = args.get("name").and_then(Value::as_str) else {
@@ -1408,36 +1477,45 @@ impl ToolInvocationService {
                 let Some(tool) = args.get("tool").and_then(Value::as_str) else {
                     return HostActionAnswer::refused("`tool` is required");
                 };
-                let mut tool_args = arg_json(args, "args").unwrap_or_else(|| json!({}));
+                let tool_args = arg_json(args, "args").unwrap_or_else(|| json!({}));
                 // ADR-157 D4 (zaru ITEM-729 v14): a checkout's files are read
                 // by the orchestrator from the run's verified tree, never by
                 // the host and never from the step.
-                if tool == crate::domain::run_tree::HOST_CHECKOUT_TOOL {
-                    tool_args = match self.run_tree_checkout(tenant, run, &tool_args).await {
-                        Ok(checkout) => checkout,
+                let calls = if tool == crate::domain::run_tree::HOST_CHECKOUT_TOOL {
+                    match self.run_tree_checkout(tenant, run, &tool_args).await {
+                        Ok(parts) => parts,
                         Err(sentence) => return HostActionAnswer::refused(sentence),
-                    };
-                }
+                    }
+                } else {
+                    vec![tool_args]
+                };
                 let context = fleet_step_context(args);
                 let mode = match args.get("mode").and_then(Value::as_str) {
                     Some("parallel") => crate::domain::edge_fleet::FleetMode::Parallel,
                     _ => crate::domain::edge_fleet::FleetMode::Sequential,
                 };
-                match service
-                    .invoke_fleet(tenant, &target, tool, tool_args, context, mode, principal)
-                    .await
-                {
-                    Ok(f) => HostActionAnswer {
-                        ok: f.hosts.iter().all(|h| h.ok),
-                        result: json!({
-                            "fleet_command_id": f.fleet_command_id.0.to_string(),
-                            "hosts": f.hosts,
-                            "skipped": f.skipped,
-                        }),
-                        sentence: None,
-                    },
-                    Err(e) => HostActionAnswer::refused(e.to_string()),
-                }
+                let target = &target;
+                in_order(calls, |tool_args| {
+                    let mode = mode.clone();
+                    async move {
+                        match service
+                            .invoke_fleet(tenant, target, tool, tool_args, context, mode, principal)
+                            .await
+                        {
+                            Ok(f) => HostActionAnswer {
+                                ok: f.hosts.iter().all(|h| h.ok),
+                                result: json!({
+                                    "fleet_command_id": f.fleet_command_id.0.to_string(),
+                                    "hosts": f.hosts,
+                                    "skipped": f.skipped,
+                                }),
+                                sentence: None,
+                            },
+                            Err(e) => HostActionAnswer::refused(e.to_string()),
+                        }
+                    }
+                })
+                .await
             }
             "edge_daemon_release" => {
                 let target: crate::domain::edge::EdgeTarget =
@@ -2544,6 +2622,36 @@ mod host_action_tests {
         };
         assert!(ActionName::EdgeFleetInvoke.needs_tree_files(&tool("host.checkout")));
         assert!(!ActionName::EdgeFleetInvoke.needs_tree_files(&tool("cmd.run")));
+    }
+
+    /// zaru ITEM-818: a checkout's parts are sent in order, each after the
+    /// one before it succeeded; the last one's answer is the step's, and a
+    /// part that fails ends it, saying which.
+    #[tokio::test]
+    async fn a_checkouts_parts_are_sent_in_order_until_one_fails() {
+        for (fails, sent_in_all) in [(None, 3), (Some(2), 2)] {
+            let sent = std::sync::Mutex::new(Vec::new());
+            let parts = vec![json!(1), json!(2), json!(3)];
+            let answer = in_order(parts, |part| {
+                sent.lock().unwrap().push(part.clone());
+                let ok = part.as_u64() != fails;
+                async move {
+                    HostActionAnswer {
+                        result: part,
+                        ok,
+                        sentence: None,
+                    }
+                }
+            })
+            .await;
+            assert_eq!(sent.lock().unwrap().len(), sent_in_all);
+            assert_eq!(answer.ok, fails.is_none());
+            assert_eq!(answer.result, json!(sent_in_all));
+            assert_eq!(
+                answer.sentence.as_deref(),
+                fails.map(|_| "part 2 of 3 of the checkout failed")
+            );
+        }
     }
 
     #[test]

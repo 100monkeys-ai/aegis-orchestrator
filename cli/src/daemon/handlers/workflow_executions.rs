@@ -572,6 +572,7 @@ pub(crate) async fn list_workflow_executions_handler(
                         "status": format!("{:?}", e.status).to_lowercase(),
                         "current_state": e.current_state.as_str(),
                         "running_states": e.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                        "edge_id": e.edge_id,
                         "started_at": e.started_at,
                         "last_transition_at": e.last_transition_at,
                         "tenant_id": e.tenant_id.as_str(),
@@ -664,7 +665,8 @@ pub(crate) async fn get_workflow_execution_handler(
 
 /// What `GET /v1/workflows/executions/{id}` answers of a run.
 /// `waiting_for_room` names its states that have no room on a server yet, as
-/// `aegis.workflow.status` answers them.
+/// `aegis.workflow.status` answers them. `edge_id` is the edge host it was
+/// placed on, null for a run on the hosted servers.
 fn run_answer(
     execution: &aegis_orchestrator_core::domain::workflow::WorkflowExecution,
     workflow_name: Option<String>,
@@ -679,6 +681,7 @@ fn run_answer(
         "current_state": execution.current_state.as_str(),
         "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
         "waiting_for_room": waiting_for_room,
+        "edge_id": execution.edge_id,
         "started_at": execution.started_at,
         "last_transition_at": execution.last_transition_at,
         "blackboard": execution.blackboard.to_json(),
@@ -2051,8 +2054,9 @@ mod run_answer_tests {
 
     /// zaru ITEM-1939: Zaru Web's run page reads this route, so the steps
     /// that wait for room on a server are in its answer.
+    /// The run's edge host is in it too, and null for a hosted run.
     #[test]
-    fn a_runs_answer_says_which_steps_wait_for_room() {
+    fn a_runs_answer_says_which_steps_wait_for_room_and_where_it_runs() {
         let workflow = WorkflowParser::parse_yaml(
             r#"
 apiVersion: 100monkeys.ai/v1
@@ -2071,7 +2075,7 @@ spec:
 "#,
         )
         .expect("the fixture workflow parses");
-        let run = WorkflowExecution::new(
+        let mut run = WorkflowExecution::new(
             &workflow,
             ExecutionId::new(),
             serde_json::json!({}),
@@ -2090,6 +2094,12 @@ spec:
 
         let answer = run_answer(&run, None, None, Vec::new());
         assert_eq!(answer["waiting_for_room"], serde_json::json!([]));
+        assert_eq!(answer.get("edge_id"), Some(&serde_json::Value::Null));
+
+        let edge = Uuid::new_v4();
+        run.edge_id = Some(edge);
+        let answer = run_answer(&run, None, None, Vec::new());
+        assert_eq!(answer["edge_id"], edge.to_string());
     }
 }
 

@@ -1293,6 +1293,9 @@ pub enum ContainerRunEvent {
         image: String,
         command: Vec<String>,
         started_at: DateTime<Utc>,
+        /// The edge host the step runs on; `None` for a hosted step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_id: Option<uuid::Uuid>,
     },
 
     /// A container step completed successfully (exit code 0)
@@ -1305,6 +1308,9 @@ pub enum ContainerRunEvent {
         stderr_bytes: u64,
         duration_ms: u64,
         completed_at: DateTime<Utc>,
+        /// The edge host the step runs on; `None` for a hosted step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_id: Option<uuid::Uuid>,
     },
 
     /// A container step failed (non-zero exit, timeout, image pull failure, etc.)
@@ -1314,6 +1320,9 @@ pub enum ContainerRunEvent {
         step_name: String,
         reason: ContainerRunFailureReason,
         failed_at: DateTime<Utc>,
+        /// The edge host the step runs on; `None` for a hosted step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_id: Option<uuid::Uuid>,
     },
 
     /// A chunk of a running step's output, as the temporal worker published

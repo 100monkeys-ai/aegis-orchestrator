@@ -330,6 +330,7 @@ impl ToolInvocationService {
             goal_service: None,
             schedule_service: None,
             host_state_service: None,
+            run_secrets: None,
             secret_writes: None,
             workload_identity: None,
             run_archive_renders: None,
@@ -5203,6 +5204,9 @@ fn edge_refusal(context: &str, e: crate::domain::edge::EdgeRouterError) -> SealS
         | EdgeRouterError::Timeout(_)
         | EdgeRouterError::EdgeDisconnected => {
             CallerAnswer::EdgeUnavailable(format!("Your edge did not answer: {e}."))
+        }
+        EdgeRouterError::DaemonTooOld { .. } => {
+            CallerAnswer::EdgeUnavailable(format!("Your edge cannot run this: {e}."))
         }
     };
     SealSessionError::InternalError(format!("{context}: {e}")).answered(answer)

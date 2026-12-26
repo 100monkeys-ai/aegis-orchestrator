@@ -20,6 +20,11 @@ use crate::domain::shared_kernel::{NodeId, TenantId};
 // EdgeCapabilities — daemon-advertised + operator-managed view
 // ──────────────────────────────────────────────────────────────────────────────
 
+/// The local tool an edge host advertises when it runs containers for its
+/// tenant's isolated runs (ADR-117, Update of 2026-12-23, item 1). A daemon
+/// older than the role never does.
+pub const EDGE_RUNNER_TOOL: &str = "runner";
+
 /// Capabilities advertised by an edge daemon (ADR-117 §A).
 ///
 /// `tags` are operator-managed server-side; the daemon never originates them.
@@ -255,6 +260,60 @@ pub enum EdgeRouterError {
     EdgeDisconnected,
     #[error("require_min_targets={required} but only {available} matched")]
     InsufficientTargets { required: usize, available: usize },
+    /// The edge's daemon has not declared that it can run the command, so
+    /// the command was not sent (zaru ITEM-818).
+    #[error(
+        "edge {node_id}'s daemon does not support {}, so nothing was sent to it: update it to the edge daemon of AEGIS {} or later",
+        .needs.what(),
+        EdgeSupport::VERSION
+    )]
+    DaemonTooOld { node_id: NodeId, needs: EdgeSupport },
+}
+
+/// What an edge daemon must declare, among its advertised `local_tools`,
+/// before a command that needs it is sent (zaru ITEM-818). A daemon from
+/// before it would take the command and do something else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeSupport {
+    /// A `cmd.run`'s `env_additions`, and the secrets they name.
+    CommandEnv,
+    /// A `host.checkout` in parts.
+    CheckoutParts,
+}
+
+impl EdgeSupport {
+    /// Everything a daemon of this build supports.
+    pub const ALL: [EdgeSupport; 2] = [EdgeSupport::CommandEnv, EdgeSupport::CheckoutParts];
+
+    /// A version whose daemon supports all of [`Self::ALL`]: this build's.
+    pub const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    /// How a daemon declares it.
+    pub fn declared_as(self) -> &'static str {
+        match self {
+            EdgeSupport::CommandEnv => "cmd.run/env",
+            EdgeSupport::CheckoutParts => "host.checkout/parts",
+        }
+    }
+
+    fn what(self) -> &'static str {
+        match self {
+            EdgeSupport::CommandEnv => "a cmd.run's env_additions",
+            EdgeSupport::CheckoutParts => "a host.checkout sent in parts",
+        }
+    }
+
+    /// What a command of `tool` needs, `gives` answering whether its
+    /// arguments hold a key.
+    pub fn needed_by(tool: &str, gives: impl Fn(&str) -> bool) -> Option<Self> {
+        match tool {
+            "cmd.run" if gives("env_additions") || gives("secrets") => {
+                Some(EdgeSupport::CommandEnv)
+            }
+            "host.checkout" if gives("part") => Some(EdgeSupport::CheckoutParts),
+            _ => None,
+        }
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

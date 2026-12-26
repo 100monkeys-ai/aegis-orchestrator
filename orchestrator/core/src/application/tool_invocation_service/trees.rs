@@ -1873,7 +1873,9 @@ impl ToolInvocationService {
     /// zaru ITEM-729 v14): the files of the run's tree the step's `paths`
     /// name, each read back from its volume and checked against the blob its
     /// start verified, with their modes and the digest of the set, so the
-    /// host writes the cut without holding a source credential. `step` is
+    /// host writes the cut without holding a source credential. Every file is
+    /// read and checked before any is sent, and a set too large for one
+    /// message comes back as the parts to send in order. `step` is
     /// the step's own `args`: `paths`, `dest` and an optional `owner`; it
     /// never carries files.
     pub(super) async fn run_tree_checkout(
@@ -1881,9 +1883,9 @@ impl ToolInvocationService {
         tenant_id: &TenantId,
         run: uuid::Uuid,
         step: &Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Vec<Value>, String> {
         use crate::domain::run_tree::{
-            checkout_blobs, checkout_digest, Checkout, CheckoutFile, CHECKOUT_MAX_BYTES,
+            checkout_blobs, checkout_digest, Checkout, CheckoutFile, CHECKOUT_TREE_MAX_BYTES,
         };
         use base64::Engine as _;
         let step = step
@@ -1935,9 +1937,9 @@ impl ToolInvocationService {
             let bytes = read_file(self.fsal.storage_provider().as_ref(), &at).await?;
             crate::domain::run_tree::verify_tree_file(blob, &bytes)?;
             total += bytes.len();
-            if total > CHECKOUT_MAX_BYTES {
+            if total > CHECKOUT_TREE_MAX_BYTES {
                 return Err(format!(
-                    "the files host.checkout would send pass {CHECKOUT_MAX_BYTES} bytes: name fewer paths"
+                    "the files host.checkout would send pass {CHECKOUT_TREE_MAX_BYTES} bytes: name fewer paths"
                 ));
             }
             files.push(CheckoutFile {
@@ -1962,9 +1964,15 @@ impl ToolInvocationService {
                 "path": tree.tree.path,
                 "revision": tree.tree.revision,
                 "lane": tree.tree.lane,
+                "composition_hash": tree.tree.composition_hash,
             })),
+            part: None,
         };
-        serde_json::to_value(&checkout).map_err(|e| e.to_string())
+        checkout
+            .in_parts()?
+            .iter()
+            .map(|part| serde_json::to_value(part).map_err(|e| e.to_string()))
+            .collect()
     }
 
     /// One of carbon-forge's own steps on the run's tree (AEGIS ADR-147 C3,

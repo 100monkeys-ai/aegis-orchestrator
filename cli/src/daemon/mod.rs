@@ -38,6 +38,7 @@ pub mod edge_host;
 mod edge_host_report;
 pub mod edge_hub;
 pub mod edge_lifecycle;
+pub mod edge_step_env;
 pub mod handlers;
 #[cfg(unix)]
 pub mod install;

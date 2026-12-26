@@ -2343,6 +2343,87 @@ mod tests {
         }
     }
 
+    /// zaru ITEM-818: an edge daemon from before a cmd.run's env, or before a
+    /// checkout in parts, would run the one without its env and could not make
+    /// the other whole. It is sent neither, and the refusal names the version
+    /// it needs.
+    #[tokio::test]
+    async fn an_edge_that_has_not_declared_support_is_sent_no_step_that_needs_it() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let env = serde_json::json!({ "command": "make", "env_additions": { "T": "1" } });
+        let secrets = serde_json::json!({ "command": "make", "secrets": { "a/b#c": "canary" } });
+        let part = serde_json::json!({ "dest": "/srv/cut-1", "part": { "first": true } });
+        for (tool, args, names) in [
+            ("cmd.run", env, "env_additions"),
+            ("cmd.run", secrets, "env_additions"),
+            ("host.checkout", part, "parts"),
+        ] {
+            let w = world();
+            let old = hub_edge(&tenant, &["shell"]);
+            w.edges.upsert(&old).await.unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(4);
+            let _guard = w.registry.register(old.node_id, tx);
+            let target = crate::domain::edge::EdgeTarget::Node(old.node_id);
+            let by = principal();
+            let run = w.service.invoke_fleet(
+                &tenant,
+                &target,
+                tool,
+                args,
+                "host-admin",
+                FleetMode::Sequential,
+                &by,
+            );
+            let run = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+                .await
+                .expect("the step was sent to a daemon that does not support it")
+                .unwrap();
+            assert!(!run.hosts[0].ok);
+            let why = run.hosts[0].error.clone().unwrap();
+            assert!(why.contains(names), "{why}");
+            assert!(why.contains(env!("CARGO_PKG_VERSION")), "{why}");
+            assert!(!why.contains("canary"), "{why}");
+            assert!(rx.try_recv().is_err(), "nothing is sent to the edge");
+        }
+    }
+
+    /// A daemon that declares support is sent the step, and one that does
+    /// not is still sent every step that needs none.
+    #[tokio::test]
+    async fn an_edge_is_sent_the_steps_it_supports() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let env = serde_json::json!({ "command": "make", "env_additions": { "T": "1" } });
+        let part = serde_json::json!({ "dest": "/srv/cut-1", "part": { "first": true } });
+        let whole = serde_json::json!({ "dest": "/srv/cut-1" });
+        for (declared, tool, args) in [
+            ("cmd.run/env", "cmd.run", env),
+            ("host.checkout/parts", "host.checkout", part),
+            ("shell", "host.checkout", whole),
+            ("shell", "cmd.run", serde_json::json!({ "command": "make" })),
+        ] {
+            let w = world();
+            let edge = hub_edge(&tenant, &[declared]);
+            w.edges.upsert(&edge).await.unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(4);
+            let _guard = w.registry.register(edge.node_id, tx);
+            let target = crate::domain::edge::EdgeTarget::Node(edge.node_id);
+            let by = principal();
+            let run = w.service.invoke_fleet(
+                &tenant,
+                &target,
+                tool,
+                args,
+                "host-admin",
+                FleetMode::Sequential,
+                &by,
+            );
+            tokio::select! {
+                run = run => panic!("{tool} was not sent: {run:?}"),
+                sent = rx.recv() => assert!(sent.is_some()),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_state_targeting_a_spoke_is_applied_by_its_hub_with_the_key_read_for_the_run() {
         let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();

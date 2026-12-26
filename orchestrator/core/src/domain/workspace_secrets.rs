@@ -102,6 +102,12 @@ fn only_plain_values(text: &str) -> bool {
     true
 }
 
+impl std::fmt::Display for SecretRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}#{}", self.path, self.field)
+    }
+}
+
 /// Every `((secret.PATH#FIELD))` in `text`, with its byte range; a
 /// malformed reference is an error naming it.
 pub fn references(text: &str) -> Result<Vec<(std::ops::Range<usize>, SecretRef)>, String> {
@@ -166,9 +172,33 @@ pub fn scrub(text: &str, values: &std::collections::HashMap<SecretRef, String>) 
     s
 }
 
-/// Where the network layer reads a secret it injects (AEGIS ADR-169 D3,
-/// ADR-172 D3): the run's own workspace, under the rules a step's
-/// `((secret.PATH#FIELD))` is read by.
+/// The argument of an edge's `cmd.run` that carries the values its
+/// `env_additions` name (AEGIS ADR-162 D10, zaru ITEM-818): an object of
+/// `PATH#FIELD` to value. Only the orchestrator sets it, inside the sealed
+/// command; a step that gives it is refused.
+pub const EDGE_STEP_SECRETS_ARG: &str = "secrets";
+
+/// `text` with every line of every value replaced by `[secret PATH#FIELD]`,
+/// longest first: for output read a line at a time, where a value of several
+/// lines never appears whole.
+pub fn scrub_lines(text: &str, values: &std::collections::HashMap<SecretRef, String>) -> String {
+    let mut lines: Vec<(&SecretRef, &str)> = values
+        .iter()
+        .flat_map(|(r, value)| value.lines().map(move |line| (r, line)))
+        .filter(|(_, line)| line.len() >= 4)
+        .collect();
+    lines.sort_by_key(|(_, line)| std::cmp::Reverse(line.len()));
+    let mut s = text.to_string();
+    for (r, line) in lines {
+        s = s.replace(line, &format!("[secret {r}]"));
+    }
+    s
+}
+
+/// Where a run's secret is read for a use outside its container's env: one
+/// the network layer injects (AEGIS ADR-169 D3, ADR-172 D3) or one a step on
+/// an edge names (ADR-162 D10): the run's own workspace, under the rules a
+/// step's `((secret.PATH#FIELD))` is read by.
 #[async_trait::async_trait]
 pub trait RunSecrets: Send + Sync {
     /// `reference`'s value now, read as `run` of `tenant`, never from a
@@ -245,6 +275,23 @@ mod tests {
             at.path(),
             "teams/t-465fa94f-36a6-464b-b82d-88f2bc07b03e/secrets/cloudflare/zaru"
         );
+    }
+
+    /// zaru ITEM-818: an edge sends a step's output a line at a time, so a
+    /// value of several lines is scrubbed line by line.
+    #[test]
+    fn each_line_of_a_value_is_scrubbed_from_a_line_of_output() {
+        let key = SecretRef::parse("deploy/key#pem").unwrap();
+        let values = HashMap::from([(key, "canary-first\r\ncanary-second\n\nab\n".to_string())]);
+        assert_eq!(
+            scrub_lines("read canary-second", &values),
+            "read [secret deploy/key#pem]"
+        );
+        assert_eq!(
+            scrub_lines("canary-first", &values),
+            "[secret deploy/key#pem]"
+        );
+        assert_eq!(scrub_lines("cab", &values), "cab");
     }
 
     #[test]

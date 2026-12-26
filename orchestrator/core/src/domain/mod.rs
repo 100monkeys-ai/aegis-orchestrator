@@ -64,6 +64,7 @@ pub mod edge;
 pub mod edge_enrollment;
 pub mod edge_fleet;
 pub mod edge_ring;
+pub mod edge_run;
 pub mod edge_spoke;
 pub mod env_guard;
 pub mod events;

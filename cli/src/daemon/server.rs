@@ -4140,6 +4140,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         tool_invocation_service_builder =
             tool_invocation_service_builder.with_host_state_service(hs);
     }
+    // AEGIS ADR-162 D10: a step on an edge names its workspace's secrets
+    // under the rules a hosted step does.
+    if let Some(secrets) = run_container_step_use_case.edge_step_secrets() {
+        tool_invocation_service_builder = tool_invocation_service_builder.with_run_secrets(secrets);
+    }
     if let Some(ps) = provider_state_service.clone() {
         tool_invocation_service_builder =
             tool_invocation_service_builder.with_provider_state_service(ps);

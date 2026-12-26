@@ -703,6 +703,10 @@ pub struct WorkflowExecutionInfo {
     /// at once (AEGIS ADR-015, Update of 2026-12-19, `needs`).
     #[serde(default)]
     pub running_states: Vec<String>,
+    /// The edge host the run was placed on; none for a run on the hosted
+    /// servers.
+    #[serde(default)]
+    pub edge_id: Option<Uuid>,
     #[serde(default)]
     pub started_at: Option<String>,
     #[serde(default)]

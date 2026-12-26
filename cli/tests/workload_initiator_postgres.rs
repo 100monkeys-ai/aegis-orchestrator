@@ -150,6 +150,7 @@ fn workflow_run(
     WorkflowExecution {
         initiating_identity_kind: kind,
         running_states: Vec::new(),
+        edge_id: None,
         workload_initiator: workload,
         seal_attestation: None,
         id: ExecutionId::new(),

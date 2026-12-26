@@ -809,6 +809,26 @@ impl TemporalEventListener {
     /// ADR-015's engine saves them on every transition. The worker's terminal
     /// events name no state, so the row ends at the last state entered. An
     /// execution already terminal is left alone: a late event changes nothing.
+    /// The edge host the run's record names. The worker does not know it. A
+    /// record that cannot be read costs a step's event its host, never the
+    /// event.
+    async fn edge_of(&self, execution_id: ExecutionId) -> Option<Uuid> {
+        let runs = &self.execution_repository;
+        let tenant_id = runs.find_tenant_id_by_execution(execution_id).await;
+        let run = match tenant_id {
+            Ok(Some(tenant_id)) => runs.find_by_id_for_tenant(&tenant_id, execution_id).await,
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match run {
+            Ok(run) => run?.edge_id,
+            Err(e) => {
+                tracing::warn!(run = %execution_id, error = %e, "a step's event does not say where it ran: its run was not read");
+                None
+            }
+        }
+    }
+
     /// Add `state_name` to the run's running states, or remove it (AEGIS
     /// ADR-015 Update of 2026-12-19, `needs`, item 9), each in one statement
     /// so states entered at once on parallel branches are all kept.
@@ -1028,6 +1048,7 @@ impl TemporalEventListener {
                 .context("Invalid timestamp for ContainerRun event")?
                 .with_timezone(&Utc);
             let state_name = payload.state_name.clone().unwrap_or_default();
+            let edge_id = self.edge_of(execution_id).await;
 
             let container_event = match payload.event_type.as_str() {
                 EVENT_TYPE_CONTAINER_RUN_STARTED => ContainerRunEvent::ContainerRunStarted {
@@ -1037,6 +1058,7 @@ impl TemporalEventListener {
                     image: payload.image.clone().unwrap_or_default(),
                     command: vec![],
                     started_at: timestamp,
+                    edge_id,
                 },
                 EVENT_TYPE_CONTAINER_RUN_COMPLETED => ContainerRunEvent::ContainerRunCompleted {
                     execution_id,
@@ -1047,6 +1069,7 @@ impl TemporalEventListener {
                     stderr_bytes: 0,
                     duration_ms: payload.duration_ms.unwrap_or(0),
                     completed_at: timestamp,
+                    edge_id,
                 },
                 EVENT_TYPE_CONTAINER_RUN_FAILED => {
                     let reason = match payload.exit_code {
@@ -1065,6 +1088,7 @@ impl TemporalEventListener {
                         step_name: payload.name.clone().unwrap_or_default(),
                         reason,
                         failed_at: timestamp,
+                        edge_id,
                     }
                 }
                 _ => unreachable!(),
@@ -1917,6 +1941,59 @@ mod tests {
         let repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
         repo.save_for_tenant(tenant_id, &execution).await.unwrap();
         (workflow, execution_id, repo)
+    }
+
+    /// The worker does not know where a step ran. The event that is published
+    /// of its word names the edge host the run's record does; a run with none,
+    /// or with no record, has none, and its event is published all the same.
+    #[tokio::test]
+    async fn a_steps_event_names_the_edge_of_its_runs_record() {
+        let tenant_id = TenantId::from_string("tenant-blue").unwrap();
+        let (workflow, on_edge, repo) = running_execution(&tenant_id).await;
+        let edge = Uuid::new_v4();
+        let mut run = WorkflowExecution::new(
+            &workflow,
+            on_edge,
+            json!({}),
+            "aegis-system-operator".to_string(),
+        );
+        run.edge_id = Some(edge);
+        repo.save_for_tenant(&tenant_id, &run).await.unwrap();
+        let hosted = ExecutionId::new();
+        run.id = hosted;
+        run.edge_id = None;
+        repo.save_for_tenant(&tenant_id, &run).await.unwrap();
+        let event_bus = Arc::new(EventBus::new(16));
+        let listener = TemporalEventListener::new(event_bus.clone(), repo);
+        let mut receiver = event_bus.subscribe();
+
+        let unknown = ExecutionId::new();
+        for (run, expected) in [(on_edge, Some(edge)), (hosted, None), (unknown, None)] {
+            for event_type in [
+                "ContainerRunStarted",
+                "ContainerRunCompleted",
+                "ContainerRunFailed",
+            ] {
+                let payload = TemporalEventPayload {
+                    event_type: event_type.to_string(),
+                    execution_id: run.0.to_string(),
+                    temporal_sequence_number: 7,
+                    state_name: Some("BUILD".to_string()),
+                    timestamp: "2026-12-25T12:00:00Z".to_string(),
+                    ..Default::default()
+                };
+                listener.handle_event(payload).await.unwrap();
+                let DomainEvent::ContainerRun(
+                    ContainerRunEvent::ContainerRunStarted { edge_id, .. }
+                    | ContainerRunEvent::ContainerRunCompleted { edge_id, .. }
+                    | ContainerRunEvent::ContainerRunFailed { edge_id, .. },
+                ) = receiver.recv().await.unwrap()
+                else {
+                    panic!("{event_type} was not published as a step's event");
+                };
+                assert_eq!(edge_id, expected, "{event_type}");
+            }
+        }
     }
 
     /// A state over its visit limit ends the workflow execution: the worker

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::domain::edge::{EdgeDaemonRepository, EdgeRouterError};
+use crate::domain::edge::{EdgeDaemonRepository, EdgeRouterError, EdgeSupport};
 use crate::domain::shared_kernel::{NodeId, TenantId};
 use crate::infrastructure::aegis_cluster_proto::{
     edge_command::Command as OutCmd, CancelCommand, EdgeCommand, EdgeResult, InvokeToolCommand,
@@ -109,6 +109,18 @@ impl DispatchToEdgeService {
                 node_id: req.node_id,
                 tenant: req.tenant_id.as_str().to_string(),
             });
+        }
+        // zaru ITEM-818: an older daemon ignores what it does not know, and
+        // would answer for a command it did not run as asked.
+        let gives = |key: &str| req.args.fields.contains_key(key);
+        if let Some(needs) = EdgeSupport::needed_by(&req.tool_name, gives) {
+            let declared = &edge.capabilities.local_tools;
+            if !declared.iter().any(|tool| tool == needs.declared_as()) {
+                return Err(EdgeRouterError::DaemonTooOld {
+                    node_id: req.node_id,
+                    needs,
+                });
+            }
         }
 
         // zaru ITEM-1480, ITEM-1864 (Q-79): the core a call starts in seals the

@@ -14,6 +14,7 @@ mod context_args;
 mod discovery;
 mod documents;
 mod edge_spokes;
+mod edge_step_secrets;
 mod execute;
 mod facade;
 mod gateway;
@@ -307,6 +308,9 @@ pub struct ToolInvocationService {
     /// AEGIS ADR-157 D2: host state, for the `aegis.host_state.*` tools.
     /// `None` answers every host state tool as unavailable.
     host_state_service: Option<Arc<crate::application::host_state_service::HostStateService>>,
+    /// AEGIS ADR-162 D10: where a secret a workflow's step on an edge names
+    /// in its env is read. `None` refuses every such step.
+    run_secrets: Option<Arc<dyn crate::domain::workspace_secrets::RunSecrets>>,
     /// The `aegis.secret.*` tools' store, and the values of writes waiting
     /// for their person. `None` answers every secret tool as unavailable.
     secret_writes: Option<Arc<crate::application::secret_write_service::SecretWriteService>>,

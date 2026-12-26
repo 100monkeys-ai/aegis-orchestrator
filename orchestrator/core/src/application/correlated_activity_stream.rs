@@ -1398,6 +1398,7 @@ mod tests {
                 image: "ghcr.io/100monkeys-ai/aegis-git:git-2.54.1".to_string(),
                 command: vec![],
                 started_at: Utc::now(),
+                edge_id: None,
             },
         );
         // Then tenant A's own agent.

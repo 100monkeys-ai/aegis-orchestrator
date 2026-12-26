@@ -36,9 +36,11 @@
 //! [`EDGE_COMMAND_TYP`] and `alg` RS256 whose `kid` is pinned; the signature
 //! verifies; `iss` is the pinned issuer, `aud` this edge, `exp` not passed;
 //! and every bound field equals the command's. The daemon then admits each
-//! `jti` once ([`ReplayGuard`]).
+//! `jti` once, across restarts ([`ReplayGuard`]).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -71,6 +73,10 @@ pub const CONTROLLER_KEYS_METADATA: &str = "aegis-controller-keys";
 
 /// The file in an edge's state directory holding the pinned keys document.
 pub const CONTROLLER_KEYS_FILE: &str = "controller.jwks";
+
+/// The file in an edge's state directory holding the ids of the commands it
+/// admitted.
+pub const USED_COMMANDS_FILE: &str = "commands.used";
 
 /// The claims of a controller's edge-command seal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +235,10 @@ pub enum CommandSealError {
     Mismatch(&'static str),
     #[error("the command was already admitted")]
     Replayed,
+    #[error("this edge cannot tell whether the command was already admitted, so it did not run; send it again in a minute")]
+    MayBeUsed,
+    #[error("the command did not run, because this edge could not record its id: {0}")]
+    NotRecorded(String),
 }
 
 /// The issuer and the keys of a pinned keys document.
@@ -325,26 +335,136 @@ pub fn verify_command(
     Ok(claims)
 }
 
+/// What a [`ReplayGuard`] keeps on disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UsedCommands {
+    /// No seal that ends at or before this is admitted: the last end of the
+    /// ids that left the record, or of what an earlier record may have held.
+    ended: i64,
+    /// Each id admitted, with the last second its seal verifies.
+    ids: BTreeMap<String, i64>,
+}
+
 /// The command ids an edge has admitted, each kept until its seal no longer
-/// verifies, so a sealed command is run at most once.
-#[derive(Default)]
+/// verifies, so a sealed command is run at most once, whether or not the
+/// daemon restarts in between.
+///
+/// The record is a file of the edge's state directory. An id is on disk
+/// before its command runs; one that cannot be put there is not admitted.
+/// An id leaves the record when its seal has ended, and from then on every
+/// seal that ends no later is refused, so a clock set back brings none back.
+///
+/// One guard per file: it reads the file once, when it is made.
 pub struct ReplayGuard {
-    seen: Mutex<HashMap<String, i64>>,
+    file: PathBuf,
+    used: Mutex<UsedCommands>,
 }
 
 impl ReplayGuard {
-    /// Record `jti` for as long as a seal that ends at `exp` verifies. False
-    /// when it is already recorded and its seal still does.
-    pub fn admit(&self, jti: &str, exp: i64, now: i64) -> bool {
-        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
-        seen.retain(|_, until| *until >= now);
-        if seen.contains_key(jti) {
-            return false;
+    /// The guard whose record is `file`, for a daemon that starts at `now`.
+    ///
+    /// Where the record is missing, damaged or cannot be read, any earlier
+    /// command may have been admitted. The guard then admits only what is
+    /// sealed more than [`EDGE_COMMAND_SEAL_LEEWAY_SECONDS`] after `now`, as
+    /// the controller's clock may be ahead by that much.
+    pub fn in_file(file: PathBuf, now: i64) -> Self {
+        let used = read_used(&file).unwrap_or_else(|why| {
+            tracing::warn!(
+                file = %file.display(),
+                why = %why,
+                "this edge has no usable record of the commands it admitted; it refuses every \
+                 command sealed before the next minute has passed"
+            );
+            let leeway = i64::from(EDGE_COMMAND_SEAL_LEEWAY_SECONDS);
+            UsedCommands {
+                ended: now + leeway + EDGE_COMMAND_SEAL_LIFETIME_SECONDS + leeway,
+                ids: BTreeMap::new(),
+            }
+        });
+        Self {
+            file,
+            used: Mutex::new(used),
+        }
+    }
+
+    /// Record `jti` for as long as a seal that ends at `exp` verifies, then
+    /// admit its command. Refused when it is recorded already, when its seal
+    /// is one the record no longer covers, and when it cannot be recorded.
+    pub fn admit(&self, jti: &str, exp: i64, now: i64) -> Result<(), CommandSealError> {
+        let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
+        let mut next = used.clone();
+        let mut ended = next.ended;
+        next.ids.retain(|_, until| {
+            let verifies = *until >= now;
+            if !verifies {
+                ended = ended.max(*until);
+            }
+            verifies
+        });
+        next.ended = ended;
+
+        if next.ids.contains_key(jti) {
+            return Err(CommandSealError::Replayed);
         }
         let until = exp.saturating_add(EDGE_COMMAND_SEAL_LEEWAY_SECONDS.into());
-        seen.insert(jti.to_string(), until);
-        true
+        if until <= next.ended {
+            return Err(CommandSealError::MayBeUsed);
+        }
+        next.ids.insert(jti.to_string(), until);
+        write_used(&self.file, &next).map_err(|e| CommandSealError::NotRecorded(e.to_string()))?;
+        *used = next;
+        Ok(())
     }
+}
+
+fn read_used(file: &Path) -> Result<UsedCommands, String> {
+    let text = std::fs::read(file).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&text).map_err(|e| e.to_string())
+}
+
+/// Replace `file` with `used`, readable by its owner alone, and on disk when
+/// this answers. A power cut leaves the old record or the new one, whole.
+fn write_used(file: &Path, used: &UsedCommands) -> std::io::Result<()> {
+    let contents = serde_json::to_vec(used)?;
+    let partial = file.with_extension("partial");
+    let written = write_partial(&partial, &contents).and_then(|()| std::fs::rename(&partial, file));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written?;
+    sync_parent(file)
+}
+
+fn write_partial(partial: &Path, contents: &[u8]) -> std::io::Result<()> {
+    // One an earlier daemon left may have another mode.
+    match std::fs::remove_file(partial) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut out = options.open(partial)?;
+    out.write_all(contents)?;
+    out.sync_all()
+}
+
+/// Put the name of `file` on disk, where its file system can.
+#[cfg(unix)]
+fn sync_parent(file: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
+    let Some(dir) = file.parent() else {
+        return Ok(());
+    };
+    match std::fs::File::open(dir)?.sync_all() {
+        Err(e) if matches!(e.kind(), InvalidInput | Unsupported) => Ok(()),
+        synced => synced,
+    }
+}
+#[cfg(not(unix))]
+fn sync_parent(_file: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -434,12 +554,128 @@ pub(crate) mod tests {
     /// remembered as long.
     #[test]
     fn a_command_id_is_admitted_once_for_as_long_as_its_seal_verifies() {
-        let guard = ReplayGuard::default();
-        assert!(guard.admit("c-1", 100, 50));
+        let dir = tempfile::tempdir().unwrap();
+        let guard = ReplayGuard::in_file(kept(dir.path()), 0);
+        assert_eq!(guard.admit("c-1", 100, 50), Ok(()));
         for now in [60, 100, 101, 160] {
-            assert!(!guard.admit("c-1", 100, now), "again at {now}");
+            assert_eq!(
+                guard.admit("c-1", 100, now),
+                Err(CommandSealError::Replayed),
+                "again at {now}"
+            );
         }
-        assert!(guard.admit("c-1", 200, 161));
+        assert_eq!(guard.admit("c-1", 200, 161), Ok(()));
+    }
+
+    /// The path of a record in `dir` that holds no id yet.
+    fn kept(dir: &Path) -> PathBuf {
+        let file = dir.join(USED_COMMANDS_FILE);
+        std::fs::write(&file, r#"{"ended":0,"ids":{}}"#).unwrap();
+        file
+    }
+
+    #[test]
+    fn a_command_id_is_admitted_once_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = kept(dir.path());
+        let before = ReplayGuard::in_file(file.clone(), 50);
+        assert_eq!(before.admit("c-1", 100, 50), Ok(()));
+        drop(before);
+        let after = ReplayGuard::in_file(file, 55);
+        assert_eq!(after.admit("c-1", 100, 55), Err(CommandSealError::Replayed));
+        assert_eq!(after.admit("c-2", 100, 55), Ok(()));
+    }
+
+    /// With no record it can use, an edge admits what was sealed more than a
+    /// minute after it started, and nothing sealed earlier.
+    #[test]
+    fn an_edge_without_a_usable_record_admits_only_later_seals() {
+        let start = 1_000;
+        for record in [None, Some(""), Some("{"), Some("{}"), Some("[1]")] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(USED_COMMANDS_FILE);
+            if let Some(text) = record {
+                std::fs::write(&file, text).unwrap();
+            }
+            let guard = ReplayGuard::in_file(file.clone(), start);
+            for sealed_at in [start - 119, start - 1, start, start + 60] {
+                let exp = sealed_at + EDGE_COMMAND_SEAL_LIFETIME_SECONDS;
+                assert_eq!(
+                    guard.admit("c-1", exp, start + 1),
+                    Err(CommandSealError::MayBeUsed),
+                    "{record:?}: sealed at {sealed_at}"
+                );
+            }
+            let exp = start + 61 + EDGE_COMMAND_SEAL_LIFETIME_SECONDS;
+            assert_eq!(guard.admit("c-2", exp, start + 61), Ok(()), "{record:?}");
+
+            // The next start still knows it.
+            let next = ReplayGuard::in_file(file, start + 62);
+            assert_eq!(
+                next.admit("c-1", start, start + 62),
+                Err(CommandSealError::MayBeUsed)
+            );
+            assert_eq!(
+                next.admit("c-2", exp, start + 62),
+                Err(CommandSealError::Replayed)
+            );
+        }
+    }
+
+    /// An id leaves the record when its seal has ended. A clock set back
+    /// does not bring that seal back.
+    #[test]
+    fn an_ended_seal_stays_refused_when_the_clock_is_set_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = kept(dir.path());
+        let guard = ReplayGuard::in_file(file.clone(), 50);
+        assert_eq!(guard.admit("c-1", 100, 50), Ok(()));
+        assert_eq!(guard.admit("c-2", 300, 250), Ok(()));
+        let record = std::fs::read_to_string(&file).unwrap();
+        assert!(!record.contains("c-1"), "{record}");
+        assert!(record.contains("c-2"), "{record}");
+
+        let restarted = ReplayGuard::in_file(file, 60);
+        for guard in [&guard, &restarted] {
+            assert_eq!(
+                guard.admit("c-1", 100, 60),
+                Err(CommandSealError::MayBeUsed)
+            );
+            assert_eq!(guard.admit("c-2", 300, 60), Err(CommandSealError::Replayed));
+        }
+    }
+
+    /// A command whose id cannot be put on disk is refused, each time.
+    #[test]
+    fn an_id_that_cannot_be_recorded_is_not_admitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(USED_COMMANDS_FILE);
+        std::fs::create_dir(&file).unwrap();
+        let guard = ReplayGuard::in_file(file.clone(), 0);
+        for _ in 0..2 {
+            assert!(matches!(
+                guard.admit("c-1", 1_000, 950),
+                Err(CommandSealError::NotRecorded(_))
+            ));
+        }
+        // It did not run, so it may once its id can be recorded.
+        std::fs::remove_dir(&file).unwrap();
+        assert_eq!(guard.admit("c-1", 1_000, 950), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_record_is_for_the_daemons_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = kept(dir.path());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let guard = ReplayGuard::in_file(file.clone(), 50);
+        assert_eq!(guard.admit("c-1", 100, 50), Ok(()));
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Nothing else is left beside it.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// The end the guard relies on: past `exp` and the leeway, no seal

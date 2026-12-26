@@ -787,6 +787,7 @@ async fn harness(setup: Setup) -> Harness {
                 initiating_identity_kind: None,
                 security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
+                edge_id: None,
             };
             crate::domain::repository::WorkflowExecutionRepository::save_for_tenant(
                 workflow_executions.as_ref(),

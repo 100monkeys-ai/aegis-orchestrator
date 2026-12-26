@@ -41,6 +41,9 @@ use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
     CommandResultEvent, EdgeCapabilities, EdgeEvent, EdgeResult, HeartbeatEvent, HelloEvent,
     InvokeToolCommand, SealEnvelope as ProtoSealEnvelope, SealNodeEnvelope,
 };
+use aegis_orchestrator_core::infrastructure::edge::command_seal::{
+    ReplayGuard, USED_COMMANDS_FILE,
+};
 
 /// Tool-name prefixes that are routed to a local builtin on the edge daemon
 /// but are **not yet implemented**. Surfacing them as a structured
@@ -166,6 +169,9 @@ struct EdgeCredentials {
 /// directly so a mid-run rotation is honoured.
 struct EdgeSession<'a> {
     cfg: &'a EdgeLifecycleConfig,
+    /// The commands this daemon admitted, on any of its connections and
+    /// before it last started.
+    admitted: &'a ReplayGuard,
     creds: EdgeCredentials,
 }
 
@@ -193,8 +199,9 @@ fn load_credentials_from_disk(state_dir: &Path) -> Result<EdgeCredentials> {
 
 pub async fn run_edge_daemon(cfg: EdgeLifecycleConfig) -> Result<()> {
     let mut attempt: usize = 0;
+    let admitted = admitted_commands(&cfg.state_dir);
     loop {
-        match connect_once(&cfg).await {
+        match connect_once(&cfg, &admitted).await {
             Ok(()) => {
                 attempt = 0;
             }
@@ -221,7 +228,7 @@ pub async fn run_edge_daemon(cfg: EdgeLifecycleConfig) -> Result<()> {
     }
 }
 
-async fn connect_once(cfg: &EdgeLifecycleConfig) -> Result<()> {
+async fn connect_once(cfg: &EdgeLifecycleConfig, admitted: &ReplayGuard) -> Result<()> {
     // 0. Re-load credentials from `state_dir` on every connect so that a
     //    rotation that landed while the daemon was running (via
     //    `aegis edge token refresh` / `keys rotate`) takes effect on the
@@ -231,6 +238,7 @@ async fn connect_once(cfg: &EdgeLifecycleConfig) -> Result<()> {
     let creds = load_credentials_from_disk(&cfg.state_dir)?;
     let session = EdgeSession {
         cfg,
+        admitted,
         creds: creds.clone(),
     };
     let signing_key = creds.signing_key.clone();
@@ -578,14 +586,10 @@ fn verify_inner_envelope(
     Ok(())
 }
 
-/// The command ids this daemon has admitted, each until its seal expires
+/// The commands this edge has admitted, as its state directory records them
 /// (zaru ITEM-1480): a sealed command runs at most once.
-fn admitted_commands(
-) -> &'static aegis_orchestrator_core::infrastructure::edge::command_seal::ReplayGuard {
-    static ADMITTED: std::sync::OnceLock<
-        aegis_orchestrator_core::infrastructure::edge::command_seal::ReplayGuard,
-    > = std::sync::OnceLock::new();
-    ADMITTED.get_or_init(Default::default)
+fn admitted_commands(state_dir: &Path) -> ReplayGuard {
+    ReplayGuard::in_file(state_dir.join(USED_COMMANDS_FILE), Utc::now().timestamp())
 }
 
 /// What `host.facts` says of the controller's keys on this edge (zaru
@@ -617,6 +621,7 @@ fn add_seal_facts(state_dir: &Path, facts: &mut serde_json::Value) {
 /// edge that lost its keys, [`pinned_keys::held`] restores them from the
 /// edge's own copy, or the command is refused.
 fn verify_controller_seal(
+    admitted: &ReplayGuard,
     state_dir: &Path,
     node_id: &str,
     inv: &InvokeToolCommand,
@@ -637,10 +642,9 @@ fn verify_controller_seal(
         return Ok(());
     };
     let claims = verify_command(Some(&pinned), node_id, inv).map_err(refuse)?;
-    if !admitted_commands().admit(&claims.jti, claims.exp, Utc::now().timestamp()) {
-        return Err(refuse(CommandSealError::Replayed));
-    }
-    Ok(())
+    admitted
+        .admit(&claims.jti, claims.exp, Utc::now().timestamp())
+        .map_err(refuse)
 }
 
 fn resolve_security_context<'a>(
@@ -706,7 +710,7 @@ async fn handle_invoke_tool(
     };
     // zaru ITEM-1480: admitted only under the controller's seal, once this
     // edge holds the keys to check it.
-    if let Err(e) = verify_controller_seal(&cfg.state_dir, node_id_str, inv) {
+    if let Err(e) = verify_controller_seal(session.admitted, &cfg.state_dir, node_id_str, inv) {
         return *e;
     }
     if let Err(e) = verify_inner_envelope(
@@ -932,6 +936,10 @@ async fn run_local_cmd(
                 .collect()
         })
         .unwrap_or_default();
+    let step_env = match crate::daemon::edge_step_env::StepEnv::from_args(args_json) {
+        Ok(env) => Arc::new(env),
+        Err(e) => return error_result("envelope_invalid", format!("cmd.run: {e}")),
+    };
     let cwd = args_json
         .get("cwd")
         .and_then(|v| v.as_str())
@@ -959,6 +967,7 @@ async fn run_local_cmd(
 
     let mut cmd = Command::new(&command);
     cmd.args(&extra_args)
+        .envs(step_env.vars())
         .current_dir(&cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -988,6 +997,8 @@ async fn run_local_cmd(
         cmd_id.clone(),
     );
     let parts_err = parts_out.clone();
+    let env_out = step_env.clone();
+    let env_err = step_env;
 
     // Stream stdout and stderr concurrently so the orchestrator sees progress.
     let stdout_task = tokio::spawn(async move {
@@ -996,7 +1007,7 @@ async fn run_local_cmd(
         let mut buf: Vec<u8> = Vec::new();
         let mut seq: u32 = 0;
         while let Ok(Some(line)) = reader.next_line().await {
-            let mut chunk = line.into_bytes();
+            let mut chunk = env_out.scrub(&line).into_bytes();
             chunk.push(b'\n');
             buf.extend_from_slice(&chunk);
             send_progress_inline(&tx_out, &parts_out, seq, chunk, false).await;
@@ -1010,7 +1021,7 @@ async fn run_local_cmd(
         let mut buf: Vec<u8> = Vec::new();
         let mut seq: u32 = 0;
         while let Ok(Some(line)) = reader.next_line().await {
-            let mut chunk = line.into_bytes();
+            let mut chunk = env_err.scrub(&line).into_bytes();
             chunk.push(b'\n');
             buf.extend_from_slice(&chunk);
             send_progress_inline(&tx_err, &parts_err, seq, chunk, true).await;
@@ -1330,7 +1341,17 @@ mod tests {
         inv.seal_envelope.as_mut().unwrap().signature = jws.into_bytes();
     }
 
+    /// Hand `inv` to a daemon that starts now on the state directory `dir`,
+    /// which holds a record of the commands it admitted.
     async fn admit(dir: &Path, inv: &InvokeToolCommand) -> EdgeResult {
+        let record = dir.join(USED_COMMANDS_FILE);
+        if !record.exists() {
+            std::fs::write(&record, r#"{"ended":0,"ids":{}}"#).unwrap();
+        }
+        admit_with_the_record_as_it_is(dir, inv).await
+    }
+
+    async fn admit_with_the_record_as_it_is(dir: &Path, inv: &InvokeToolCommand) -> EdgeResult {
         let mut probe = build_test_security_context("probe");
         probe.capabilities.push(Capability {
             tool_pattern: "host.facts".to_string(),
@@ -1346,8 +1367,10 @@ mod tests {
             security_contexts: vec![probe],
             ssh_hub: false,
         };
+        let admitted = admitted_commands(dir);
         let session = EdgeSession {
             cfg: &cfg,
+            admitted: &admitted,
             creds: EdgeCredentials {
                 signing_key: Arc::new(SigningKey::from_bytes(&[7u8; 32])),
                 node_security_token: "node-token".into(),
@@ -1357,6 +1380,79 @@ mod tests {
         };
         let (tx, _rx) = mpsc::channel::<EdgeEvent>(8);
         handle_invoke_tool(&session, &tx, SEAL_NODE, "stream-1480", inv).await
+    }
+
+    /// AEGIS ADR-162 D10 (zaru ITEM-818): a sealed cmd.run's secret reaches
+    /// the child's environment, and neither its progress nor its result
+    /// holds the value.
+    #[tokio::test]
+    async fn a_steps_secret_reaches_its_environment_and_none_of_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = seal_issuer(&seal_pems().0);
+        pin_controller_keys(dir.path(), &controller);
+        let mut inv = probe_command("81800000-0000-0000-0000-000000000001", None);
+        inv.tool_name = "cmd.run".into();
+        inv.args = Some(
+            aegis_orchestrator_core::application::edge::json_value_to_prost_struct(
+                serde_json::json!({
+                    "command": "/bin/sh",
+                    "args": ["-c", "echo ${#TOKEN} $TOKEN; echo $TOKEN >&2"],
+                    "env_additions": { "TOKEN": "((secret.registry/push#token))" },
+                    "secrets": { "registry/push#token": "canary-818" },
+                }),
+            )
+            .unwrap(),
+        );
+        controller_seal(&mut inv, &controller, SEAL_NODE);
+        let mut context = build_test_security_context("probe");
+        context.capabilities[0].command_allowlist = None;
+        let cfg = EdgeLifecycleConfig {
+            controller_endpoint: "controller.example.test:443".into(),
+            state_dir: dir.path().to_path_buf(),
+            heartbeat_interval: Duration::from_secs(30),
+            reconnect_backoff: vec![Duration::from_secs(1)],
+            capabilities: EdgeCapabilities::default(),
+            security_contexts: vec![context],
+            ssh_hub: false,
+        };
+        std::fs::write(
+            dir.path().join(USED_COMMANDS_FILE),
+            r#"{"ended":0,"ids":{}}"#,
+        )
+        .unwrap();
+        let admitted = admitted_commands(dir.path());
+        let session = EdgeSession {
+            cfg: &cfg,
+            admitted: &admitted,
+            creds: EdgeCredentials {
+                signing_key: Arc::new(SigningKey::from_bytes(&[7u8; 32])),
+                node_security_token: "node-token".into(),
+                node_id_str: SEAL_NODE.to_string(),
+                tenant_id: Some("t-1".to_string()),
+            },
+        };
+        let (tx, mut rx) = mpsc::channel::<EdgeEvent>(8);
+        let r = handle_invoke_tool(&session, &tx, SEAL_NODE, "stream-818", &inv).await;
+        assert!(r.ok, "{} {}", r.error_kind, r.error_message);
+        assert_eq!(
+            String::from_utf8(r.stdout).unwrap(),
+            "10 [secret registry/push#token]\n",
+            "the child was given the ten characters, and the answer was not"
+        );
+        assert_eq!(
+            String::from_utf8(r.stderr).unwrap(),
+            "[secret registry/push#token]\n"
+        );
+        drop(tx);
+        let mut chunks = 0;
+        while let Some(event) = rx.recv().await {
+            if let Some(OutEv::CommandProgress(progress)) = event.event {
+                chunks += 1;
+                let chunk = String::from_utf8(progress.chunk).unwrap();
+                assert!(!chunk.contains("canary-818"), "{chunk}");
+            }
+        }
+        assert_eq!(chunks, 2);
     }
 
     fn assert_refused(r: &EdgeResult, why: &str) {
@@ -1618,6 +1714,36 @@ mod tests {
         assert_refused(
             &admit(dir.path(), &inv).await,
             "the same sealed command again",
+        );
+    }
+
+    /// Without a usable record of its commands a daemon cannot tell one it
+    /// ran from a new one.
+    #[tokio::test]
+    async fn a_daemon_without_a_usable_record_refuses_a_command_sealed_before_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = seal_issuer(&seal_pems().0);
+        pin_controller_keys(dir.path(), &controller);
+        let mut inv = probe_command("14800000-0000-0000-0000-00000000000e", None);
+        controller_seal(&mut inv, &controller, SEAL_NODE);
+        assert_eq!(admit(dir.path(), &inv).await.error_kind, "policy_violation");
+
+        let record = dir.path().join(USED_COMMANDS_FILE);
+        std::fs::remove_file(&record).unwrap();
+        assert_refused(
+            &admit_with_the_record_as_it_is(dir.path(), &inv).await,
+            "no record",
+        );
+        std::fs::write(&record, "{").unwrap();
+        assert_refused(
+            &admit_with_the_record_as_it_is(dir.path(), &inv).await,
+            "a damaged record",
+        );
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        assert_refused(
+            &admit_with_the_record_as_it_is(dir.path(), &inv).await,
+            "a record it cannot read",
         );
     }
 

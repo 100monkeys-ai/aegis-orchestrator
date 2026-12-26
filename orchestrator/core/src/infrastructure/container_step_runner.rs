@@ -335,6 +335,7 @@ impl ContainerStepRunnerImpl {
                 step_name: config.name.clone(),
                 reason,
                 failed_at: Utc::now(),
+                edge_id: None,
             });
     }
 }
@@ -786,6 +787,7 @@ impl ContainerStepRunnerImpl {
                 image: config.image.clone(),
                 command: config.command.clone(),
                 started_at: Utc::now(),
+                edge_id: None,
             });
 
         // ─── 2. Resolve per-step registry credentials (ADR-050) ───────────────
@@ -1290,8 +1292,7 @@ impl ContainerStepRunnerImpl {
         // ─── 6b. Place the step's files before the process starts ────────────
         // (AEGIS ADR-005 O7c: an agent's program and its sample input.)
         if !config.files.is_empty() {
-            let archive = self
-                .with_image_roots(&container_id, &config.files)
+            let archive = with_image_roots(&self.docker, &container_id, &config.files)
                 .await
                 .and_then(|files| crate::infrastructure::runtime::container_files_archive(&files));
             let placed = match archive {
@@ -1672,6 +1673,7 @@ impl ContainerStepRunnerImpl {
                             stderr_bytes: captured.stderr.written,
                             duration_ms,
                             completed_at: Utc::now(),
+                            edge_id: None,
                         },
                     );
                 } else {
@@ -1699,13 +1701,13 @@ impl ContainerStepRunnerImpl {
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
-struct CapturedOutput {
-    exit_code: i32,
-    stdout: CapturedStream,
-    stderr: CapturedStream,
+pub(crate) struct CapturedOutput {
+    pub(crate) exit_code: i32,
+    pub(crate) stdout: CapturedStream,
+    pub(crate) stderr: CapturedStream,
 }
 
-enum CaptureError {
+pub(crate) enum CaptureError {
     Timeout { timeout_secs: u64 },
     Docker(String),
 }
@@ -1806,7 +1808,7 @@ async fn within<T>(
 /// driver (Podman 4.9.3, 420,000 short lines: from the journal 800 a second,
 /// from a file most of them left out). An attached stream carries every byte
 /// at the speed it is read, and the step waits for its reader.
-async fn capture_attached(
+pub(crate) async fn capture_attached(
     docker: &Docker,
     container_id: &str,
     attached: AttachContainerResults,
@@ -2101,7 +2103,7 @@ fn memory_text(bytes: i64) -> String {
 
 /// Parse Docker-style memory strings (e.g. `"512m"`, `"2g"`, `"1024k"`, `"1073741824"`).
 /// Returns `None` if the string cannot be parsed.
-fn parse_memory_string(s: &str) -> Option<i64> {
+pub(crate) fn parse_memory_string(s: &str) -> Option<i64> {
     let s = s.trim().to_lowercase();
     if let Some(num) = s.strip_suffix("gi") {
         num.trim().parse::<i64>().ok().map(|n| n * 1_073_741_824)
@@ -2161,7 +2163,7 @@ pub fn step_capabilities(run_as_user: Option<&str>) -> Vec<String> {
 /// The capabilities of a container that starts as `run_as_user`, else as its
 /// image does. `image_user` is the user the image names, or `None` where the
 /// image could not be read, and then there are none.
-fn capabilities_at_start(
+pub(crate) fn capabilities_at_start(
     run_as_user: Option<&str>,
     image_user: &Option<Option<String>>,
 ) -> Vec<String> {
@@ -2327,68 +2329,66 @@ fn trust_bundle(mut roots: Vec<u8>, run_ca: &[u8]) -> Vec<u8> {
     roots
 }
 
+/// `files`, with the image's own root certificates put in front of the
+/// run's CA in [`crate::domain::runtime::RUN_TRUST_FILE`] (AEGIS ADR-169
+/// D3), so a client that reads that file alone still verifies every host
+/// it did before. The image's bundle is read, never changed.
+pub(crate) async fn with_image_roots(
+    docker: &Docker,
+    container_id: &str,
+    files: &[crate::domain::runtime::ContainerStepFile],
+) -> Result<Vec<crate::domain::runtime::ContainerStepFile>, String> {
+    let mut files = files.to_vec();
+    for file in &mut files {
+        if file.path != crate::domain::runtime::RUN_TRUST_FILE {
+            continue;
+        }
+        let roots = image_roots(docker, container_id)
+            .await
+            .map_err(|e| format!("the image's root certificates could not be read: {e}"))?;
+        file.content = trust_bundle(roots, &file.content);
+    }
+    Ok(files)
+}
+
+/// The root certificates of the created container's image; empty for an
+/// image that has none.
+async fn image_roots(docker: &Docker, container_id: &str) -> Result<Vec<u8>, String> {
+    for path in IMAGE_ROOTS {
+        let mut stream = docker.download_from_container(
+            container_id,
+            Some(bollard::query_parameters::DownloadFromContainerOptions {
+                path: path.to_string(),
+            }),
+        );
+        let mut archive = Vec::new();
+        let mut absent = false;
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(chunk) => archive.extend_from_slice(&chunk),
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => {
+                    absent = true;
+                    break;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+            if archive.len() > MAX_IMAGE_ROOTS {
+                return Err(format!("{path} is larger than {MAX_IMAGE_ROOTS} bytes"));
+            }
+        }
+        if absent {
+            continue;
+        }
+        if let Some(roots) = first_file(&archive)? {
+            return Ok(roots);
+        }
+    }
+    Ok(Vec::new())
+}
+
 impl ContainerStepRunnerImpl {
-    /// `files`, with the image's own root certificates put in front of the
-    /// run's CA in [`crate::domain::runtime::RUN_TRUST_FILE`] (AEGIS ADR-169
-    /// D3), so a client that reads that file alone still verifies every host
-    /// it did before. The image's bundle is read, never changed.
-    async fn with_image_roots(
-        &self,
-        container_id: &str,
-        files: &[crate::domain::runtime::ContainerStepFile],
-    ) -> Result<Vec<crate::domain::runtime::ContainerStepFile>, String> {
-        let mut files = files.to_vec();
-        for file in &mut files {
-            if file.path != crate::domain::runtime::RUN_TRUST_FILE {
-                continue;
-            }
-            let roots = self
-                .image_roots(container_id)
-                .await
-                .map_err(|e| format!("the image's root certificates could not be read: {e}"))?;
-            file.content = trust_bundle(roots, &file.content);
-        }
-        Ok(files)
-    }
-
-    /// The root certificates of the created container's image; empty for an
-    /// image that has none.
-    async fn image_roots(&self, container_id: &str) -> Result<Vec<u8>, String> {
-        for path in IMAGE_ROOTS {
-            let mut stream = self.docker.download_from_container(
-                container_id,
-                Some(bollard::query_parameters::DownloadFromContainerOptions {
-                    path: path.to_string(),
-                }),
-            );
-            let mut archive = Vec::new();
-            let mut absent = false;
-            while let Some(chunk) = stream.next().await {
-                match chunk {
-                    Ok(chunk) => archive.extend_from_slice(&chunk),
-                    Err(bollard::errors::Error::DockerResponseServerError {
-                        status_code: 404,
-                        ..
-                    }) => {
-                        absent = true;
-                        break;
-                    }
-                    Err(e) => return Err(e.to_string()),
-                }
-                if archive.len() > MAX_IMAGE_ROOTS {
-                    return Err(format!("{path} is larger than {MAX_IMAGE_ROOTS} bytes"));
-                }
-            }
-            if absent {
-                continue;
-            }
-            if let Some(roots) = first_file(&archive)? {
-                return Ok(roots);
-            }
-        }
-        Ok(Vec::new())
-    }
-
     /// Put `archive` into the created container at its parent, making the
     /// parent's directories first, since the image may not have them.
     async fn restore_archive(

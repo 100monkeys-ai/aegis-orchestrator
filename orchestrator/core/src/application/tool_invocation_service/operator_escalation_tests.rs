@@ -505,6 +505,7 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
                 initiating_identity_kind: None,
                 security_context_name: "aegis-system-operator".to_string(),
                 running_states: Vec::new(),
+                edge_id: None,
             },
         )
         .await

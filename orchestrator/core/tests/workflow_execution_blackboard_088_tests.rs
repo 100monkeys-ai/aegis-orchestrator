@@ -15,9 +15,10 @@
 //! did, then applies 088. The store uses the current repository writer,
 //! which names `workload_initiator` (migration 095) and
 //! `initiating_identity_kind` (migration 097) and a workflow's
-//! `acknowledged_open_secrets` (migration 140). Those columns are unrelated
-//! to the blackboard, so the harness applies 095, 097 and 140 before the save
-//! and still applies 088 only after the old blackboard values are in place.
+//! `acknowledged_open_secrets` (migration 140) and `edge_id` (migration 158).
+//! Those columns are unrelated to the blackboard, so the harness applies 095,
+//! 097, 140 and 158 before the save and still applies 088 only after the old
+//! blackboard values are in place.
 //!
 //! # Architecture
 //!
@@ -50,6 +51,7 @@ const MIGRATION_097: &str =
     include_str!("../../../cli/migrations/097_workflow_execution_initiating_identity_kind.sql");
 const MIGRATION_140: &str =
     include_str!("../../../cli/migrations/140_acknowledged_open_secrets.sql");
+const MIGRATION_158: &str = include_str!("../../../cli/migrations/158_workflow_execution_edge.sql");
 
 /// A database holding every migration before 088.
 async fn before_088() -> Option<TestDb> {
@@ -70,8 +72,8 @@ async fn before_088() -> Option<TestDb> {
             .await
             .unwrap_or_else(|e| panic!("{}: {e}", migration.display()));
     }
-    // The writer this test uses to plant a row names columns 095, 097 and
-    // 140 add. 088 is applied later, after those rows hold the old blackboard.
+    // The writer this test uses to plant a row names columns 095, 097, 140 and
+    // 158 add. 088 is applied later, after those rows hold the old blackboard.
     db.apply(MIGRATION_095)
         .await
         .expect("migration 095, so the current writer can store a row");
@@ -81,6 +83,9 @@ async fn before_088() -> Option<TestDb> {
     db.apply(MIGRATION_140)
         .await
         .expect("migration 140, so the current writer can store a workflow");
+    db.apply(MIGRATION_158)
+        .await
+        .expect("migration 158, so the current writer can store a row");
     Some(db)
 }
 

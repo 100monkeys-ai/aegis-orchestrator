@@ -481,9 +481,18 @@ fn inside_tree(path: &str) -> bool {
 /// inside the sealed command, so the host holds no source credential.
 pub const HOST_CHECKOUT_TOOL: &str = "host.checkout";
 
-/// The most bytes of file content one `host.checkout` carries, under the
-/// edge stream's 4 MiB message limit with room for its envelope.
-pub const CHECKOUT_MAX_BYTES: usize = 3 * 1024 * 1024;
+/// The most bytes one `host.checkout` message carries, counted as they are
+/// sent (`CheckoutFile::sent_bytes`): under the edge stream's 4 MiB message
+/// limit with room for its envelope and seal. A larger checkout goes in
+/// parts ([`Checkout::in_parts`]).
+pub const CHECKOUT_MAX_BYTES: usize = 3 * 1024 * 1024 + 512 * 1024;
+
+/// The most bytes of file content one checkout carries, over all its parts:
+/// the orchestrator holds them in memory while it sends them.
+pub const CHECKOUT_TREE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// What a file's mode, digest and field names add to its message.
+const CHECKOUT_FILE_OVERHEAD: usize = 512;
 
 /// One file of a `host.checkout`: its path in the tree, its git mode, the
 /// SHA-256 of its bytes, and the bytes as base64.
@@ -494,6 +503,26 @@ pub struct CheckoutFile {
     pub mode: String,
     pub sha256: String,
     pub content_base64: String,
+}
+
+impl CheckoutFile {
+    /// The room this file takes in the message that carries it.
+    fn sent_bytes(&self) -> usize {
+        self.content_base64.len() + self.path.len() + CHECKOUT_FILE_OVERHEAD
+    }
+}
+
+/// Which part of a checkout too large for one message this is (AEGIS ADR-157
+/// D4, zaru ITEM-818). The daemon gathers the parts of one `id` beside
+/// `dest`, and makes `dest` of them at the last when they are the whole set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutPart {
+    pub id: uuid::Uuid,
+    pub first: bool,
+    pub last: bool,
+    /// The digest of every part's files together.
+    pub set_sha256: String,
 }
 
 /// A `host.checkout`'s arguments, as the orchestrator builds them from the
@@ -509,6 +538,9 @@ pub struct Checkout {
     pub files_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<Value>,
+    /// None when this message is the whole checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<CheckoutPart>,
 }
 
 /// The digest of a checkout's file set: the SHA-256 of one line
@@ -523,9 +555,19 @@ pub fn checkout_digest<'a>(files: impl IntoIterator<Item = (&'a str, &'a str, &'
     sha256_hex(lines.as_bytes())
 }
 
+/// [`checkout_digest`] of `files`.
+fn files_digest(files: &[CheckoutFile]) -> String {
+    checkout_digest(
+        files
+            .iter()
+            .map(|f| (f.path.as_str(), f.mode.as_str(), f.sha256.as_str())),
+    )
+}
+
 /// The blobs of `tree` a checkout of `paths` sends: each file at a path
-/// `paths` names, or under a directory it names, in path order. Refused when
-/// a path leaves the tree or names no file its start verified.
+/// `paths` names, or under a directory it names, in path order; `.` names the
+/// whole tree, its submodules' files included. Refused when a path leaves the
+/// tree or names no file its start verified.
 pub fn checkout_blobs<'a>(
     tree: &'a RunTree,
     paths: &[String],
@@ -536,7 +578,8 @@ pub fn checkout_blobs<'a>(
     let mut chosen: Vec<&TreeBlob> = Vec::new();
     for path in paths {
         let path = path.trim_end_matches('/');
-        if !inside_tree(path) {
+        let whole = path == ".";
+        if !whole && !inside_tree(path) {
             return Err(format!(
                 "'{path}' is not a path inside this run's tree {}",
                 tree.path
@@ -546,7 +589,7 @@ pub fn checkout_blobs<'a>(
         let named: Vec<&TreeBlob> = tree
             .blobs
             .iter()
-            .filter(|blob| blob.path == path || blob.path.starts_with(&under))
+            .filter(|blob| whole || blob.path == path || blob.path.starts_with(&under))
             .collect();
         if named.is_empty() {
             return Err(format!(
@@ -562,6 +605,58 @@ pub fn checkout_blobs<'a>(
 }
 
 impl Checkout {
+    /// This checkout as the messages that carry it, in the order to send
+    /// them: itself when it fits one, else parts of whole files. Refused when
+    /// one file alone is larger than a message.
+    pub fn in_parts(self) -> Result<Vec<Checkout>, String> {
+        let Checkout {
+            dest,
+            owner,
+            files,
+            files_sha256,
+            tree,
+            part: _,
+        } = self;
+        let mut groups: Vec<Vec<CheckoutFile>> = vec![Vec::new()];
+        let mut carried = 0;
+        for file in files {
+            let bytes = file.sent_bytes();
+            if bytes > CHECKOUT_MAX_BYTES {
+                return Err(format!(
+                    "'{}' takes {bytes} bytes to send, and one message to an edge carries at most {CHECKOUT_MAX_BYTES}: host.checkout cannot send it",
+                    file.path
+                ));
+            }
+            if carried + bytes > CHECKOUT_MAX_BYTES {
+                groups.push(Vec::new());
+                carried = 0;
+            }
+            carried += bytes;
+            if let Some(group) = groups.last_mut() {
+                group.push(file);
+            }
+        }
+        let count = groups.len();
+        let id = uuid::Uuid::new_v4();
+        Ok(groups
+            .into_iter()
+            .enumerate()
+            .map(|(i, files)| Checkout {
+                dest: dest.clone(),
+                owner: owner.clone(),
+                files_sha256: files_digest(&files),
+                files,
+                tree: tree.clone(),
+                part: (count > 1).then(|| CheckoutPart {
+                    id,
+                    first: i == 0,
+                    last: i + 1 == count,
+                    set_sha256: files_sha256.clone(),
+                }),
+            })
+            .collect())
+    }
+
     /// Every file decoded and checked before anything is written: a path
     /// inside the tree, mode `100644` or `100755`, bytes that hash to its
     /// SHA-256, and a set whose digest is `files_sha256`; `dest` an absolute
@@ -614,11 +709,7 @@ impl Checkout {
             }
             files.push((file.path.clone(), file_mode_of(&file.mode), bytes));
         }
-        let digest = checkout_digest(
-            self.files
-                .iter()
-                .map(|f| (f.path.as_str(), f.mode.as_str(), f.sha256.as_str())),
-        );
+        let digest = files_digest(&self.files);
         if digest != self.files_sha256 {
             return Err(format!(
                 "the files' digest is {digest}, not {}; nothing was written",
@@ -1381,6 +1472,8 @@ spec:
             .unwrap_err()
             .contains("docs"));
         assert!(checkout_blobs(&tree, &paths(&["../x"])).is_err());
+        let whole = checkout_blobs(&tree, &paths(&["."])).unwrap();
+        assert_eq!(whole.len(), 4, "'.' names the whole tree");
         assert!(checkout_blobs(&tree, &paths(&[])).is_err());
 
         let file = |path: &str, mode: &str, bytes: &[u8]| CheckoutFile {
@@ -1406,6 +1499,7 @@ spec:
             files_sha256: digest(&files),
             files: files.clone(),
             tree: None,
+            part: None,
         };
         let written = checkout.verified().unwrap();
         assert_eq!(written[1], ("bin/x".to_string(), 0o755, b"x\n".to_vec()));
@@ -1432,5 +1526,59 @@ spec:
         let mut mode = checkout;
         mode.files[0].mode = "120000".to_string();
         assert!(mode.verified().is_err());
+    }
+
+    /// AEGIS ADR-157 D4 (zaru ITEM-818): a tree larger than one message to
+    /// an edge goes in parts, each within the stream's 4 MiB as it is sent,
+    /// all of one checkout and each naming the whole set's digest. A tree
+    /// that fits goes as it always did.
+    #[test]
+    fn a_checkout_larger_than_a_message_is_sent_in_parts() {
+        use base64::Engine as _;
+        let checkout = |sizes: &[usize]| {
+            let files: Vec<CheckoutFile> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, size)| {
+                    let bytes = vec![b'a' + i as u8; *size];
+                    CheckoutFile {
+                        path: format!("src/{i}"),
+                        mode: "100644".to_string(),
+                        sha256: sha256_hex(&bytes),
+                        content_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    }
+                })
+                .collect();
+            Checkout {
+                dest: "/srv/cut-1".to_string(),
+                owner: None,
+                files_sha256: files_digest(&files),
+                files,
+                tree: None,
+                part: None,
+            }
+        };
+        let small = checkout(&[10, 20]);
+        assert_eq!(small.clone().in_parts().unwrap(), vec![small]);
+
+        let mib = 1024 * 1024;
+        let large = checkout(&[mib, mib, mib, mib, 10]);
+        let parts = large.clone().in_parts().unwrap();
+        assert!(parts.len() > 1);
+        let mut files = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            let sent = serde_json::to_vec(part).unwrap().len();
+            assert!(sent < 4 * mib - 64 * 1024, "part {i} is {sent} bytes");
+            part.verified().unwrap();
+            let of = part.part.as_ref().unwrap();
+            assert_eq!(of.id, parts[0].part.as_ref().unwrap().id);
+            assert_eq!((of.first, of.last), (i == 0, i + 1 == parts.len()));
+            assert_eq!(of.set_sha256, large.files_sha256);
+            files.extend(part.files.clone());
+        }
+        assert_eq!(files, large.files);
+
+        let refused = checkout(&[10, 4 * mib]).in_parts().unwrap_err();
+        assert!(refused.contains("src/1"), "{refused}");
     }
 }

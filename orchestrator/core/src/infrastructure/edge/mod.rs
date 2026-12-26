@@ -9,6 +9,7 @@
 pub mod command_seal;
 pub mod connection_registry;
 pub mod controller_keys;
+pub mod edge_runs;
 pub mod enrollment_issue_log;
 pub mod enrollment_token_repo;
 pub mod fleet_owners;
@@ -16,6 +17,11 @@ pub mod group_repo;
 pub mod grpc_stream;
 pub mod postgres_repo;
 pub mod ring_repo;
+pub mod run_host;
+pub mod run_network_mux;
+pub mod run_sockets;
+pub mod run_stand_in;
+pub mod runs_on_host;
 pub mod spoke_repo;
 pub mod stream_owners;
 

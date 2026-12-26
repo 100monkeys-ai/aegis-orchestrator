@@ -25,12 +25,15 @@ use std::time::Duration;
 use tokio::signal;
 use tracing::{info, warn};
 
+use aegis_orchestrator_core::domain::edge::EDGE_RUNNER_TOOL;
 use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
 use aegis_orchestrator_core::domain::secrets::SensitiveUrl;
 use aegis_orchestrator_core::domain::security_context::{
     Capability, SecurityContext, SecurityContextMetadata,
 };
 use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::EdgeCapabilities;
+use aegis_orchestrator_core::infrastructure::edge::run_host::is_rootless;
+use aegis_orchestrator_core::infrastructure::runtime::connect_container_runtime;
 
 use super::grpc;
 use crate::daemon::edge_lifecycle::{run_edge_daemon, EdgeLifecycleConfig};
@@ -141,10 +144,33 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
     //    is populated at bootstrap time by host detection (see
     //    `commands::edge::host_detection`); we surface those persisted
     //    values verbatim on the wire here.
+    let engine = if edge_cfg.runner {
+        let sockets = engine_sockets(
+            config.spec.runtime.container_socket_path.as_deref(),
+            std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        );
+        let engine = working_engine(sockets.clone()).await;
+        match &engine {
+            Some(socket) => info!(%socket, "edge daemon: this host runs containers"),
+            None => warn!(
+                asked = ?sockets,
+                "edge daemon: `cluster.edge.runner` is set, but no rootless container engine \
+                 answers on its socket, so this host is not declared a runner; for Podman, as \
+                 this daemon's user: systemctl --user enable --now podman.socket"
+            ),
+        }
+        engine
+    } else {
+        None
+    };
     let capabilities = EdgeCapabilities {
         os: edge_cfg.capabilities.os.clone(),
         arch: edge_cfg.capabilities.arch.clone(),
-        local_tools: advertised_tools(&edge_cfg.capabilities),
+        local_tools: declare_runner(
+            declared_tools(&edge_cfg.capabilities),
+            edge_cfg.runner,
+            engine.as_deref(),
+        ),
         mount_points: edge_cfg.capabilities.mount_points.clone(),
         custom_labels: edge_cfg.capabilities.custom_labels.clone(),
         ..Default::default()
@@ -320,6 +346,64 @@ fn advertised_tools(
     tools
 }
 
+/// The tools a daemon declares when it connects: [`advertised_tools`], and
+/// what this build supports, which the orchestrator reads before it sends a
+/// step that needs it (zaru ITEM-818).
+fn declared_tools(
+    caps: &aegis_orchestrator_core::domain::node_config::EdgeCapabilitiesConfig,
+) -> Vec<String> {
+    use aegis_orchestrator_core::domain::edge::EdgeSupport;
+    let supported = EdgeSupport::ALL.map(EdgeSupport::declared_as);
+    let mut tools = advertised_tools(caps);
+    tools.retain(|tool| !supported.contains(&tool.as_str()));
+    tools.extend(supported.map(String::from));
+    tools
+}
+
+/// `tools` with `runner` in it only when this host's own configuration turns
+/// the role on and a container `engine` works (ADR-117, Update of 2026-12-23).
+fn declare_runner(mut tools: Vec<String>, runner: bool, engine: Option<&str>) -> Vec<String> {
+    tools.retain(|t| t != EDGE_RUNNER_TOOL);
+    if runner && engine.is_some() {
+        tools.push(EDGE_RUNNER_TOOL.to_string());
+    }
+    tools
+}
+
+/// Where this host's container engine may be asked: at the `configured`
+/// socket alone, else at the user's own Podman, then their own Docker. The
+/// system's engines run as root and are not asked.
+fn engine_sockets(configured: Option<&str>, runtime_dir: Option<&str>) -> Vec<String> {
+    if let Some(socket) = configured {
+        return vec![socket.to_string()];
+    }
+    let Some(dir) = runtime_dir else {
+        return Vec::new();
+    };
+    ["podman/podman.sock", "docker.sock"]
+        .map(|socket| format!("{dir}/{socket}"))
+        .to_vec()
+}
+
+/// The first of `sockets` a rootless engine answers on.
+async fn working_engine(sockets: Vec<String>) -> Option<String> {
+    for socket in sockets {
+        let Ok(docker) = connect_container_runtime(Some(&socket)) else {
+            continue;
+        };
+        if matches!(
+            tokio::time::timeout(ENGINE_PROBE, is_rootless(&docker)).await,
+            Ok(Ok(true))
+        ) {
+            return Some(socket);
+        }
+    }
+    None
+}
+
+/// How long an engine has to say whether it is rootless.
+const ENGINE_PROBE: Duration = Duration::from_secs(20);
+
 /// Validate the configured heartbeat interval and convert to a `Duration`.
 /// Errors with a typed "exceeds maximum" message when over `MAX_HEARTBEAT_INTERVAL_SECS`;
 /// silently clamps zero up to `MIN_HEARTBEAT_INTERVAL_SECS`.
@@ -433,6 +517,79 @@ mod tests {
             advertised_tools(&hub),
             vec!["shell".to_string(), "ssh-hub".to_string()]
         );
+    }
+
+    /// zaru ITEM-818: what the orchestrator checks before it sends a step
+    /// comes from this build, once each, whatever the configuration lists.
+    #[test]
+    fn a_daemon_declares_the_steps_its_build_supports() {
+        let caps: aegis_orchestrator_core::domain::node_config::EdgeCapabilitiesConfig =
+            serde_yaml::from_str("local_tools: [shell, cmd.run/env]\nssh_hub: false\n").unwrap();
+        assert_eq!(
+            declared_tools(&caps),
+            ["shell", "cmd.run/env", "host.checkout/parts"].map(String::from)
+        );
+    }
+
+    /// ADR-117, Update of 2026-12-23, item 1: `cluster.edge.runner` and a
+    /// working engine, both, make a runner; a tool list alone never does.
+    #[test]
+    fn a_runner_is_declared_only_by_its_setting_and_a_working_engine() {
+        let listed = || vec!["shell".to_string(), "runner".to_string()];
+        let shell = vec!["shell".to_string()];
+        assert_eq!(declare_runner(listed(), false, Some("podman")), shell);
+        assert_eq!(declare_runner(listed(), true, None), shell);
+        assert_eq!(
+            declare_runner(shell.clone(), true, Some("docker")),
+            vec!["shell".to_string(), "runner".to_string()]
+        );
+    }
+
+    /// The runs' containers are driven through the engine's socket, so an
+    /// engine without one makes no runner: with rootless Podman `podman info`
+    /// succeeds while `podman.socket` is off. One that runs as root on the
+    /// host makes none either.
+    #[tokio::test]
+    async fn a_working_engine_is_a_rootless_one_whose_socket_answers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_string_lossy().to_string();
+        // A socket left by an engine that is gone.
+        drop(tokio::net::UnixListener::bind(at("dead")).unwrap());
+        for (name, option) in [("root", "name=seccomp"), ("live", "name=rootless")] {
+            let listener = tokio::net::UnixListener::bind(at(name)).unwrap();
+            let body = format!(r#"{{"SecurityOptions":["{option}"]}}"#);
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tokio::spawn(async move {
+                while let Ok((mut conn, _)) = listener.accept().await {
+                    let _ = conn.read(&mut [0u8; 1024]).await;
+                    let _ = conn.write_all(answer.as_bytes()).await;
+                }
+            });
+        }
+        let mut sockets = vec![at("absent"), at("dead"), at("root")];
+        assert_eq!(working_engine(sockets.clone()).await, None);
+        sockets.push(at("live"));
+        assert_eq!(working_engine(sockets).await, Some(at("live")));
+    }
+
+    /// The configured socket is the only one asked; with none, the user's own
+    /// engines are, and never the system's, which run as root.
+    #[test]
+    fn the_engine_sockets_asked_are_the_configured_one_or_the_usual_ones() {
+        assert_eq!(
+            engine_sockets(Some("/run/e.sock"), Some("/run/user/1")),
+            ["/run/e.sock"]
+        );
+        assert_eq!(
+            engine_sockets(None, Some("/run/user/1")),
+            ["/run/user/1/podman/podman.sock", "/run/user/1/docker.sock"]
+        );
+        assert!(engine_sockets(None, None).is_empty());
     }
 
     #[test]

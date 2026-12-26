@@ -123,6 +123,15 @@ impl ConnectEdgeService {
             // Allow connection but mark active on first heartbeat.
         }
 
+        // Persist any capabilities advertised in Hello (preserve server-side
+        // tags), before the edge can be sent a command: a dispatch reads from
+        // them what this daemon supports (zaru ITEM-818).
+        if let Some(caps_proto) = hello.capabilities {
+            let mut caps: EdgeCapabilities = proto_caps_to_domain(&caps_proto);
+            caps.tags = edge.capabilities.tags.clone();
+            self.edge_repo.update_capabilities(&node_id, &caps).await?;
+        }
+
         // The registry holds the only strong sender, so evicting it closes
         // the daemon's outbound stream; this task keeps a weak one only.
         let outbound = cmd_tx.downgrade();
@@ -134,13 +143,6 @@ impl ConnectEdgeService {
             if let Err(e) = owners.record(node_id, *member, stream_id).await {
                 tracing::warn!(error = %e, node_id = %node_id, "could not record the edge stream's member");
             }
-        }
-
-        // Persist any capabilities advertised in Hello (preserve server-side tags).
-        if let Some(caps_proto) = hello.capabilities {
-            let mut caps: EdgeCapabilities = proto_caps_to_domain(&caps_proto);
-            caps.tags = edge.capabilities.tags.clone();
-            let _ = self.edge_repo.update_capabilities(&node_id, &caps).await;
         }
 
         let driven = self.drive(node_id, &mut rest, outbound).await;

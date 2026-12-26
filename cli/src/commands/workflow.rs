@@ -1159,6 +1159,9 @@ async fn list_workflow_executions(
             if execution.running_states.len() > 1 {
                 println!("  Running:      {}", execution.running_states.join(", "));
             }
+            if let Some(edge) = execution.edge_id {
+                println!("  Edge host:    {edge}");
+            }
             if let Some(started) = execution.started_at.as_deref() {
                 println!("  Started:      {started}");
             }
@@ -1285,6 +1288,9 @@ async fn get_workflow_execution(
     }
     if execution.running_states.len() > 1 {
         println!("  Running: {}", execution.running_states.join(", "));
+    }
+    if let Some(edge) = execution.edge_id {
+        println!("  Edge host: {edge}");
     }
     if let Some(started_at) = execution.started_at.as_deref() {
         println!("  Started: {started_at}");

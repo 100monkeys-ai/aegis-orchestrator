@@ -194,6 +194,7 @@ async fn run_of(w: &World, sub: &str) -> uuid::Uuid {
         initiating_user_sub: Some(sub.to_string()),
         initiating_identity_kind: None,
         running_states: Vec::new(),
+        edge_id: None,
         workload_initiator: None,
         seal_attestation: None,
         security_context_name: "aegis-system-operator".to_string(),
