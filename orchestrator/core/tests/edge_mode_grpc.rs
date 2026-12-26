@@ -1955,6 +1955,38 @@ async fn attest_node_edge_past_challenge_cap_is_resource_exhausted() {
     );
 }
 
+/// A field past its limit is the caller's mistake: `InvalidArgument`, and no
+/// row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attest_node_field_past_its_limit_is_invalid_argument() {
+    let (url, _shutdown, challenge_repo) = spawn_attest_server().await;
+    let channel = tonic::transport::Channel::from_shared(url)
+        .unwrap()
+        .connect()
+        .await
+        .expect("connect to in-process server");
+    let mut client = NodeClusterServiceClient::new(channel);
+
+    let req = AttestNodeRequest {
+        node_id: NodeId::new().0.to_string(),
+        role: ProtoNodeRole::Edge as i32,
+        public_key: vec![0u8; 32],
+        capabilities: Some(ProtoNodeCapabilities::default()),
+        grpc_address: "a".repeat(301),
+        enrolment_token: String::new(),
+    };
+    let status = client
+        .attest_node(tonic::Request::new(req))
+        .await
+        .expect_err("an address past its limit must be refused");
+    assert_eq!(
+        status.code(),
+        tonic::Code::InvalidArgument,
+        "unexpected status: {status}"
+    );
+    assert!(challenge_repo.saved.lock().is_empty());
+}
+
 /// Regression: pins the worker admission gate. A Worker-role attest with an
 /// empty enrolment_token must surface `PermissionDenied("missing
 /// enrolment_token")`. Prior to the inbound-mapping fix this path was

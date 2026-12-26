@@ -31,6 +31,15 @@ use base64::Engine as _;
 /// The largest literal a session reads: one message, attachments included.
 pub const MAX_LITERAL: u64 = 20 * 1024 * 1024;
 
+/// The most text one answer of the server may have, its literals left out.
+const MAX_ANSWER_TEXT: usize = 256 * 1024;
+
+/// The most items (words, texts, literals and lists) one answer may have.
+const MAX_ANSWER_ITEMS: usize = 20_000;
+
+/// How many lists may stand inside each other in an answer.
+const MAX_LISTS_WITHIN: usize = 16;
+
 /// What `EXAMINE` or `SELECT` reported about a folder.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FolderStatus {
@@ -463,21 +472,42 @@ impl ImapSession {
     }
 
     /// One response: a line, and each literal it announces with the rest
-    /// of the line after it.
+    /// of the line after it. One past a limit fails the session.
     async fn read_response(&mut self) -> Result<Response, MailboxCheckFailure> {
         let mut segments = Vec::new();
+        let mut text = 0;
+        let mut literals = self.max_literal;
         loop {
             let line = self.wire.line().await?;
+            // The line's end counts too, so that an empty line is not free.
+            text += line.len() + 2;
+            if text > MAX_ANSWER_TEXT {
+                return Err(self.wire.fail(format!(
+                    "the server sent an answer longer than {} KiB",
+                    MAX_ANSWER_TEXT / 1024
+                )));
+            }
             match trailing_literal(&line) {
                 Some(n) => {
                     let open = line.rfind('{').unwrap_or(line.len());
                     segments.push(Segment::Text(line[..open].to_string()));
-                    let bytes = self.wire.literal(n, self.max_literal).await?;
+                    if n > literals && n <= self.max_literal {
+                        return Err(self.wire.fail(format!(
+                            "the literals of one answer are larger than {} bytes together",
+                            self.max_literal
+                        )));
+                    }
+                    let bytes = self.wire.literal(n, literals).await?;
+                    literals -= n;
                     segments.push(Segment::Literal(bytes));
                 }
                 None => {
                     segments.push(Segment::Text(line));
-                    return Ok(Response { segments });
+                    let response = Response { segments };
+                    if let Some(why) = response.refusal() {
+                        return Err(self.wire.fail(why));
+                    }
+                    return Ok(response);
                 }
             }
         }
@@ -522,6 +552,36 @@ impl Response {
             Some(Segment::Text(t)) => t,
             _ => "",
         }
+    }
+
+    /// Why this response is not read, `None` for one within the limits.
+    fn refusal(&self) -> Option<String> {
+        let mut tokens = Vec::new();
+        for segment in &self.segments {
+            match segment {
+                Segment::Text(t) => lex(t, &mut tokens),
+                Segment::Literal(_) => tokens.push(Token::Literal(Vec::new())),
+            }
+        }
+        if tokens.len() > MAX_ANSWER_ITEMS {
+            return Some(format!(
+                "the server sent an answer of more than {MAX_ANSWER_ITEMS} items"
+            ));
+        }
+        let mut within = 0_usize;
+        for token in &tokens {
+            match token {
+                Token::Open => within += 1,
+                Token::Close => within = within.saturating_sub(1),
+                _ => {}
+            }
+            if within > MAX_LISTS_WITHIN {
+                return Some(format!(
+                    "the server sent more than {MAX_LISTS_WITHIN} lists inside each other"
+                ));
+            }
+        }
+        None
     }
 
     /// The response's text, literals left out.
@@ -620,10 +680,13 @@ fn lex(text: &str, out: &mut Vec<Token>) {
     }
 }
 
-fn parse_item(tokens: &[Token], at: &mut usize) -> Option<Item> {
+/// The item at `at`, which moves past it; `within` is how many lists it
+/// stands in, at most [`MAX_LISTS_WITHIN`].
+fn parse_item(tokens: &[Token], at: &mut usize, within: usize) -> Option<Item> {
     let token = tokens.get(*at)?.clone();
     *at += 1;
     Some(match token {
+        Token::Open if within == MAX_LISTS_WITHIN => return None,
         Token::Open => {
             let mut list = Vec::new();
             while let Some(t) = tokens.get(*at) {
@@ -631,7 +694,7 @@ fn parse_item(tokens: &[Token], at: &mut usize) -> Option<Item> {
                     *at += 1;
                     break;
                 }
-                list.push(parse_item(tokens, at)?);
+                list.push(parse_item(tokens, at, within + 1)?);
             }
             Item::List(list)
         }
@@ -652,14 +715,14 @@ fn parse_list(response: &Response) -> Option<ListedFolder> {
         _ => return None,
     }
     let mut at = 2;
-    let Item::List(attributes) = parse_item(&tokens, &mut at)? else {
+    let Item::List(attributes) = parse_item(&tokens, &mut at, 0)? else {
         return None;
     };
-    let delimiter = match parse_item(&tokens, &mut at)? {
+    let delimiter = match parse_item(&tokens, &mut at, 0)? {
         Item::Str(d) => Some(d),
         _ => None,
     };
-    let name = match parse_item(&tokens, &mut at)? {
+    let name = match parse_item(&tokens, &mut at, 0)? {
         Item::Str(n) | Item::Atom(n) => n,
         Item::Bytes(b) => String::from_utf8_lossy(&b).to_string(),
         Item::List(_) => return None,
@@ -687,7 +750,7 @@ fn parse_fetch(response: &Response) -> Option<Fetched> {
         _ => return None,
     }
     let mut at = 3;
-    let Item::List(items) = parse_item(&tokens, &mut at)? else {
+    let Item::List(items) = parse_item(&tokens, &mut at, 0)? else {
         return None;
     };
     let mut fetched = Fetched::default();
@@ -1193,6 +1256,68 @@ mod tests {
             Some("06-Oct-2026 14:02:11 +0000")
         );
         assert_eq!(f.header.as_deref(), Some(&b"From: a@b\r\n\r\n"[..]));
+    }
+
+    #[test]
+    fn an_answer_is_held_to_its_lists_and_its_items() {
+        let answer = |text: String| Response {
+            segments: vec![Segment::Text(text)],
+        };
+        // The answer's own list is the first.
+        let nested = |n: usize| {
+            answer(format!(
+                "* 1 FETCH (UID 7 X {}{})",
+                "(".repeat(n - 1),
+                ")".repeat(n - 1)
+            ))
+        };
+        let whole = nested(MAX_LISTS_WITHIN);
+        assert_eq!(whole.refusal(), None);
+        assert_eq!(parse_fetch(&whole).map(|f| f.uid), Some(7));
+        let deeper = nested(MAX_LISTS_WITHIN + 1);
+        assert!(deeper.refusal().is_some());
+        assert_eq!(parse_fetch(&deeper), None);
+        // A bracket in a text opens nothing.
+        let text = answer(format!("* OK \"{}\"", "(".repeat(MAX_LISTS_WITHIN + 1)));
+        assert_eq!(text.refusal(), None);
+
+        assert_eq!(answer("x ".repeat(MAX_ANSWER_ITEMS)).refusal(), None);
+        assert!(answer("x ".repeat(MAX_ANSWER_ITEMS + 1))
+            .refusal()
+            .is_some());
+    }
+
+    /// The answers of a server that sends `sent` to one command.
+    async fn answers(sent: String, max_literal: u64) -> Result<usize, MailboxCheckFailure> {
+        let (near, far) = tokio::io::duplex(1024 * 1024);
+        let (_reads, mut writes) = tokio::io::split(far);
+        tokio::spawn(async move {
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut writes, sent.as_bytes()).await;
+        });
+        let mut session = ImapSession {
+            wire: Wire::new(Box::new(near), MailProtocol::Imap, Vec::new()),
+            next_tag: 1,
+            max_literal,
+        };
+        let response = session.read_response().await?;
+        Ok(response.segments.len())
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_held_to_its_length() {
+        let parts = |n: usize| "x {1}\r\ny".repeat(n) + "\r\n";
+        assert_eq!(answers(parts(3), 3).await.expect("three literals"), 7);
+        let refused = answers(parts(4), 3).await.expect_err("four literals");
+        assert!(
+            refused.reply.contains("3 bytes together"),
+            "{}",
+            refused.reply
+        );
+
+        let line = format!("{}{{0}}\r\n", "x".repeat(8 * 1024));
+        let long = line.repeat(MAX_ANSWER_TEXT / (8 * 1024) + 1);
+        let refused = answers(long, MAX_LITERAL).await.expect_err("a long answer");
+        assert!(refused.reply.contains("256 KiB"), "{}", refused.reply);
     }
 
     #[test]

@@ -4,6 +4,8 @@
 use crate::domain::cluster::{
     ClusterEnrolmentTokenError, ClusterEnrolmentTokenRepository, NodeCapabilityAdvertisement,
     NodeChallenge, NodeChallengeRepository, NodeClusterRepository, NodeId, NodeRole,
+    MAX_ATTESTED_ADDRESS_BYTES, MAX_ATTESTED_LABELS, MAX_ATTESTED_LABEL_BYTES,
+    NODE_PUBLIC_KEY_BYTES,
 };
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
@@ -12,6 +14,48 @@ use std::sync::Arc;
 /// challenges refuse a call (ITEM-23); the gRPC layer maps it to
 /// `ResourceExhausted`.
 pub const CHALLENGE_CAP_REFUSAL: &str = "Attestation refused: too many unredeemed challenges";
+
+/// Prefix of the error `AttestNode` answers when a field is outside its
+/// limits; the gRPC layer maps it to `InvalidArgument`.
+pub const ATTESTED_FIELD_REFUSAL: &str = "Attestation refused: field outside its limits";
+
+/// Refuse a request with a field the challenge row has no room for. The
+/// refusal names the field and its size, never its content.
+fn check_field_limits(req: &AttestNodeRequest) -> Result<()> {
+    if req.public_key.len() != NODE_PUBLIC_KEY_BYTES {
+        return Err(anyhow!(
+            "{ATTESTED_FIELD_REFUSAL}: public_key has {} bytes, not {NODE_PUBLIC_KEY_BYTES}",
+            req.public_key.len()
+        ));
+    }
+    if req.grpc_address.len() > MAX_ATTESTED_ADDRESS_BYTES {
+        return Err(anyhow!(
+            "{ATTESTED_FIELD_REFUSAL}: grpc_address has {} bytes, at most \
+             {MAX_ATTESTED_ADDRESS_BYTES} are taken",
+            req.grpc_address.len()
+        ));
+    }
+    for (field, labels) in [
+        ("supported_runtimes", &req.capabilities.supported_runtimes),
+        ("tags", &req.capabilities.tags),
+    ] {
+        if labels.len() > MAX_ATTESTED_LABELS {
+            return Err(anyhow!(
+                "{ATTESTED_FIELD_REFUSAL}: {field} has {} entries, at most \
+                 {MAX_ATTESTED_LABELS} are taken",
+                labels.len()
+            ));
+        }
+        if let Some(long) = labels.iter().find(|l| l.len() > MAX_ATTESTED_LABEL_BYTES) {
+            return Err(anyhow!(
+                "{ATTESTED_FIELD_REFUSAL}: {field} has an entry of {} bytes, at most \
+                 {MAX_ATTESTED_LABEL_BYTES} are taken",
+                long.len()
+            ));
+        }
+    }
+    Ok(())
+}
 
 pub struct AttestNodeRequest {
     pub node_id: NodeId,
@@ -52,6 +96,9 @@ impl AttestNodeUseCase {
     }
 
     pub async fn execute(&self, req: AttestNodeRequest) -> Result<AttestNodeResponse> {
+        // Before anything is read, redeemed or stored.
+        check_field_limits(&req)?;
+
         // ITEM-76 (ADR-059 §2.2, §8): a node `ChallengeNode` already admitted
         // re-attests to refresh its `NodeSecurityToken`. The enrolment token
         // is single-use and was redeemed at admission, so the re-attestation
@@ -471,6 +518,108 @@ mod tests {
             10_000,
             "a refused attest must not persist a challenge"
         );
+    }
+
+    /// Every field an attestation stores has a limit of its own: at the limit
+    /// the call is answered and stores its challenge, one past it the call is
+    /// refused and stores nothing.
+    #[tokio::test]
+    async fn attest_node_stores_each_field_up_to_its_limit() {
+        type Set = fn(&mut AttestNodeRequest, usize);
+        fn address_of(req: &mut AttestNodeRequest, bytes: usize) {
+            req.grpc_address = "a".repeat(bytes);
+        }
+        fn runtimes(req: &mut AttestNodeRequest, count: usize) {
+            req.capabilities.supported_runtimes = vec!["docker".to_string(); count];
+        }
+        fn runtime_of(req: &mut AttestNodeRequest, bytes: usize) {
+            req.capabilities.supported_runtimes = vec!["r".repeat(bytes)];
+        }
+        fn tags(req: &mut AttestNodeRequest, count: usize) {
+            req.capabilities.tags = vec!["gpu".to_string(); count];
+        }
+        fn tag_of(req: &mut AttestNodeRequest, bytes: usize) {
+            req.capabilities.tags = vec!["t".repeat(bytes)];
+        }
+        let fields: [(&str, usize, Set); 5] = [
+            ("grpc_address", 300, address_of),
+            ("supported_runtimes", 32, runtimes),
+            ("supported_runtimes", 128, runtime_of),
+            ("tags", 32, tags),
+            ("tags", 128, tag_of),
+        ];
+        for (field, limit, set) in fields {
+            let (repo, uc) = edge_use_case();
+            let mut at_limit = edge_req(NodeId(Uuid::new_v4()));
+            set(&mut at_limit, limit);
+            uc.execute(at_limit)
+                .await
+                .unwrap_or_else(|e| panic!("{field} at {limit} must be answered: {e}"));
+            assert_eq!(repo.saved.lock().len(), 1);
+
+            let mut past = edge_req(NodeId(Uuid::new_v4()));
+            set(&mut past, limit + 1);
+            let err = uc
+                .execute(past)
+                .await
+                .expect_err("one past the limit must be refused");
+            assert!(format!("{err}").contains(field), "unexpected error: {err}");
+            assert_eq!(repo.saved.lock().len(), 1, "a refusal stores nothing");
+        }
+    }
+
+    /// An Ed25519 public key is 32 bytes; no other length is stored.
+    #[tokio::test]
+    async fn attest_node_takes_a_public_key_of_32_bytes_only() {
+        let (repo, uc) = edge_use_case();
+        for len in [0, 31, 33] {
+            let mut req = edge_req(NodeId(Uuid::new_v4()));
+            req.public_key = vec![2u8; len];
+            let err = uc
+                .execute(req)
+                .await
+                .expect_err("a key of another length must be refused");
+            assert!(
+                format!("{err}").contains("public_key"),
+                "unexpected error: {err}"
+            );
+        }
+        assert!(repo.saved.lock().is_empty());
+        uc.execute(edge_req(NodeId(Uuid::new_v4())))
+            .await
+            .expect("a key of 32 bytes is answered");
+    }
+
+    /// The fields are checked before the single-use enrolment token is
+    /// redeemed, so a worker that corrects its settings can still use it.
+    #[tokio::test]
+    async fn attest_node_checks_the_fields_before_it_redeems_a_token() {
+        let node = NodeId(Uuid::new_v4());
+        let enrolment_repo = Arc::new(InMemoryEnrolmentRepo {
+            bound_node: node,
+            redeemed_tokens: Mutex::new(Default::default()),
+        });
+        let uc = AttestNodeUseCase::new(
+            Arc::new(InMemoryChallengeRepo {
+                saved: Mutex::new(HashMap::new()),
+            }),
+            enrolment_repo.clone(),
+            Arc::new(AdmittedPeers::default()),
+        );
+        let worker = |tags: usize| {
+            let mut req = edge_req(node);
+            req.role = NodeRole::Worker;
+            req.enrolment_token = "tid.secret".to_string();
+            req.capabilities.tags = vec!["gpu".to_string(); tags];
+            req
+        };
+        uc.execute(worker(33))
+            .await
+            .expect_err("33 tags are one too many");
+        assert!(enrolment_repo.redeemed_tokens.lock().is_empty());
+        uc.execute(worker(32))
+            .await
+            .expect("the same token admits the corrected call");
     }
 
     /// ITEM-23: expired challenges were deleted only when `ChallengeNode`

@@ -10,7 +10,7 @@
 //! An envelope is accepted only when, in this order:
 //!
 //! 1. its `issued_at_ms` lies within [`FRESHNESS_WINDOW`] of this node's
-//!    clock and its nonce is at least [`NONCE_LEN`] bytes;
+//!    clock and its nonce is [`NONCE_LEN`] bytes;
 //! 2. its `NodeSecurityToken` is an RS256 JWT whose signature the cluster's
 //!    OpenBao Transit key verifies, and it has not expired;
 //! 3. its Ed25519 signature over [`signed_bytes`] verifies against the key
@@ -46,7 +46,8 @@ pub const SIGNED_BYTES_DOMAIN: &[u8] = b"aegis-seal-node/v1";
 /// either way.
 pub const FRESHNESS_WINDOW: Duration = Duration::seconds(60);
 
-/// The length of the nonce a sender draws for each envelope.
+/// The length of the nonce a sender draws for each envelope, and the only one
+/// a receiver takes.
 pub const NONCE_LEN: usize = 16;
 
 /// The bytes the Ed25519 signature covers:
@@ -132,8 +133,8 @@ pub enum EnvelopeError {
     Missing,
     #[error("envelope issued outside the freshness window")]
     Stale,
-    #[error("envelope nonce shorter than {NONCE_LEN} bytes")]
-    ShortNonce,
+    #[error("envelope nonce is not {NONCE_LEN} bytes")]
+    NonceLength,
     #[error("malformed node security token: {0}")]
     Malformed(&'static str),
     #[error("node security token expired")]
@@ -360,7 +361,7 @@ struct NonceGuard {
 }
 
 /// A node's nonce.
-type NonceKey = (NodeId, Vec<u8>);
+type NonceKey = (NodeId, [u8; NONCE_LEN]);
 
 #[derive(Default)]
 struct NonceState {
@@ -372,7 +373,7 @@ struct NonceState {
 
 impl NonceGuard {
     /// True when `nonce` is new for `node_id`; it is then remembered.
-    fn admit(&self, node_id: NodeId, nonce: &[u8], now: DateTime<Utc>) -> bool {
+    fn admit(&self, node_id: NodeId, nonce: [u8; NONCE_LEN], now: DateTime<Utc>) -> bool {
         let mut state = self.state.lock().expect("nonce guard");
         while state
             .order
@@ -383,8 +384,8 @@ impl NonceGuard {
                 state.seen.remove(&key);
             }
         }
-        let key = (node_id, nonce.to_vec());
-        if !state.seen.insert(key.clone()) {
+        let key = (node_id, nonce);
+        if !state.seen.insert(key) {
             return false;
         }
         // An envelope accepted now was issued no later than now + window, so
@@ -430,9 +431,11 @@ impl NodeEnvelopeVerifier {
         if (now - issued_at).abs() > FRESHNESS_WINDOW {
             return Err(EnvelopeError::Stale);
         }
-        if envelope.nonce.len() < NONCE_LEN {
-            return Err(EnvelopeError::ShortNonce);
-        }
+        let nonce: [u8; NONCE_LEN] = envelope
+            .nonce
+            .as_slice()
+            .try_into()
+            .map_err(|_| EnvelopeError::NonceLength)?;
 
         let token = self
             .tokens
@@ -468,7 +471,7 @@ impl NodeEnvelopeVerifier {
             return Err(EnvelopeError::Revoked);
         }
 
-        if !self.nonces.admit(token.node_id, &envelope.nonce, now) {
+        if !self.nonces.admit(token.node_id, nonce, now) {
             return Err(EnvelopeError::Replayed);
         }
         Ok(token)
@@ -790,23 +793,43 @@ mod tests {
         env.nonce.truncate(NONCE_LEN - 1);
         assert!(matches!(
             f.verifier.open(&env, &f.keys).await,
-            Err(EnvelopeError::ShortNonce)
+            Err(EnvelopeError::NonceLength)
         ));
+    }
+
+    /// Every sender draws 16 bytes. A signed envelope with one byte more is
+    /// refused before its token is looked at.
+    #[tokio::test]
+    async fn a_nonce_of_another_length_is_refused() {
+        let f = fixture().await;
+        let before = f.transit.verifies.load(Ordering::SeqCst);
+        let env = seal_with_nonce(&f.signing_key, f.token.clone(), b"x".to_vec(), vec![7; 17]);
+        let refusal = f
+            .verifier
+            .open(&env, &f.keys)
+            .await
+            .expect_err("a nonce of 17 bytes must be refused");
+        assert!(refusal.to_string().contains("nonce"), "{refusal}");
+        assert_eq!(f.transit.verifies.load(Ordering::SeqCst), before);
+
+        let env = seal_with_nonce(&f.signing_key, f.token.clone(), b"x".to_vec(), vec![7; 16]);
+        f.verifier.open(&env, &f.keys).await.unwrap();
     }
 
     #[test]
     fn nonces_are_forgotten_only_after_they_could_no_longer_be_fresh() {
         let guard = NonceGuard::default();
         let node = NodeId(uuid::Uuid::new_v4());
+        let nonce = [7u8; NONCE_LEN];
         let t0 = Utc::now();
-        assert!(guard.admit(node, b"n", t0));
+        assert!(guard.admit(node, nonce, t0));
         assert!(!guard.admit(
             node,
-            b"n",
+            nonce,
             t0 + FRESHNESS_WINDOW * 2 - Duration::milliseconds(1)
         ));
-        assert!(guard.admit(node, b"n", t0 + FRESHNESS_WINDOW * 2));
+        assert!(guard.admit(node, nonce, t0 + FRESHNESS_WINDOW * 2));
         // Another node's identical nonce is its own.
-        assert!(guard.admit(NodeId(uuid::Uuid::new_v4()), b"n", t0));
+        assert!(guard.admit(NodeId(uuid::Uuid::new_v4()), nonce, t0));
     }
 }

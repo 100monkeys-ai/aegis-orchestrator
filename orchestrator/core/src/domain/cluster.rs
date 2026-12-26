@@ -599,6 +599,21 @@ pub const MAX_PENDING_EDGE_CHALLENGES_PER_NODE: u64 = 5;
 /// flood holds it full (daemons re-attest with backoff, ADR-117).
 pub const MAX_PENDING_CHALLENGES_TOTAL: u64 = 10_000;
 
+/// The length of an Ed25519 public key, the only kind a node attests with.
+pub const NODE_PUBLIC_KEY_BYTES: usize = 32;
+
+/// Most bytes of the address an attesting node names: a host name of 253, a
+/// port, and room for a scheme.
+pub const MAX_ATTESTED_ADDRESS_BYTES: usize = 300;
+
+/// Most entries of `supported_runtimes`, and of `tags`, in an attestation.
+pub const MAX_ATTESTED_LABELS: usize = 32;
+
+/// Most bytes of one runtime or tag in an attestation. With the limits above
+/// a stored challenge is at most about 9 KB, so
+/// [`MAX_PENDING_CHALLENGES_TOTAL`] of them are at most about 90 MB.
+pub const MAX_ATTESTED_LABEL_BYTES: usize = 128;
+
 /// Unredeemed, unexpired challenges, counted for the caps above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PendingChallengeCounts {

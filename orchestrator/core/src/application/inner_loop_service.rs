@@ -467,13 +467,14 @@ fn render_done_when(
     done_when: &crate::domain::agent::DoneWhen,
     input: &Value,
 ) -> Option<DoneCheck> {
-    let mut templates = handlebars::Handlebars::new();
-    templates.register_escape_fn(handlebars::no_escape);
     let context = input
         .get("context_overrides")
         .cloned()
         .unwrap_or_else(|| Value::Object(Default::default()));
-    let render = |template: &str| templates.render_template(template, &context);
+    let render = |template: &str| {
+        use crate::infrastructure::template_rendering::{render, MissingKey};
+        render(template, &context, MissingKey::IsBlank)
+    };
     let new_files = &done_when.new_files;
     match (render(&new_files.under), render(&new_files.count)) {
         (Ok(under), Ok(count)) => match count.trim().parse::<usize>() {

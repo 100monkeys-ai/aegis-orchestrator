@@ -15,7 +15,23 @@
 //! A source file that does not parse is not given a guessed declaration.
 
 use std::path::Path;
-use tree_sitter::{Language, Node, Parser};
+use std::time::{Duration, Instant};
+use tree_sitter::{Language, Node, ParseOptions, ParseState, Parser};
+
+/// The largest file whose declarations are read, in bytes: 1 MiB.
+const LARGEST_PARSED: usize = 1024 * 1024;
+
+/// How long one file may take to parse.
+const LONGEST_PARSE: Duration = Duration::from_secs(1);
+
+/// How many levels a parsed file may have.
+const MOST_LEVELS: usize = 500;
+
+/// How many symbols are read from one file.
+const MOST_SYMBOLS: usize = 200_000;
+
+/// How long the names a symbol is declared inside may be together, in bytes.
+const LONGEST_SCOPE: usize = 1_000;
 
 /// A citable declaration, import, or reference from a concrete syntax tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,22 +72,38 @@ impl Symbol {
     }
 }
 
-/// Parse one supported file and collect only tree-derived facts.
-pub(crate) fn collect(path: &Path, text: &str, symbols: &mut Vec<Symbol>) {
+/// Parse one supported file and collect only tree-derived facts. `false`,
+/// and nothing collected, for a file past one of the limits above.
+pub(crate) fn collect(path: &Path, text: &str, symbols: &mut Vec<Symbol>) -> bool {
     let Some(language) = language_for(path) else {
-        return;
+        return true;
     };
+    if text.len() > LARGEST_PARSED {
+        return false;
+    }
     let mut parser = Parser::new();
     if parser.set_language(&language).is_err() {
-        return;
+        return true;
     }
-    let Some(tree) = parser.parse(text, None) else {
-        return;
+    let bytes = text.as_bytes();
+    let started = Instant::now();
+    let mut too_long = |_: &ParseState| started.elapsed() > LONGEST_PARSE;
+    let Some(tree) = parser.parse_with_options(
+        &mut |at, _| bytes.get(at..).unwrap_or_default(),
+        None,
+        Some(ParseOptions::new().progress_callback(&mut too_long)),
+    ) else {
+        return false;
     };
     if tree.root_node().has_error() {
-        return;
+        return true;
     }
-    visit(tree.root_node(), text, path, "", symbols);
+    let before = symbols.len();
+    let whole = visit(tree.root_node(), text, path, symbols);
+    if !whole {
+        symbols.truncate(before);
+    }
+    whole
 }
 
 /// The declarations that share the most words with `query`, best first.
@@ -128,7 +160,43 @@ fn language_for(path: &Path) -> Option<Language> {
     })
 }
 
-fn visit(node: Node<'_>, text: &str, path: &Path, scope: &str, symbols: &mut Vec<Symbol>) {
+/// Read every node of the tree under `root`, a parent before its children.
+/// `false` when the tree is past one of the limits above.
+fn visit(root: Node<'_>, text: &str, path: &Path, symbols: &mut Vec<Symbol>) -> bool {
+    let most = symbols.len() + MOST_SYMBOLS;
+    let mut cursor = root.walk();
+    // The scope of the nodes at each level, down to the cursor's.
+    let mut scopes = vec![String::new()];
+    loop {
+        let scope = scopes.last().map_or("", String::as_str);
+        let within = read_node(cursor.node(), text, path, scope, symbols);
+        if symbols.len() > most || within.len() > LONGEST_SCOPE {
+            return false;
+        }
+        if cursor.goto_first_child() {
+            if scopes.len() == MOST_LEVELS {
+                return false;
+            }
+            scopes.push(within);
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return true;
+            }
+            scopes.pop();
+        }
+    }
+}
+
+/// Collect what `node` itself says, and answer the scope of its children.
+fn read_node(
+    node: Node<'_>,
+    text: &str,
+    path: &Path,
+    scope: &str,
+    symbols: &mut Vec<Symbol>,
+) -> String {
     let kind = node_kind(node.kind());
     // An `impl` block has no name; the type it is for scopes its methods.
     let name = node
@@ -139,31 +207,22 @@ fn visit(node: Node<'_>, text: &str, path: &Path, scope: &str, symbols: &mut Vec
                 .flatten()
         })
         .and_then(|node| node_text(node, text));
-    let next_scope = if let (Some(kind), Some(name)) = (kind, name) {
+    if let (Some(kind), Some(name)) = (kind, name) {
         push(path, node, kind, name, scope, text, symbols);
-        if matches!(kind, "import" | "reference") {
-            scope.to_owned()
-        } else {
-            join_scope(scope, name)
+        if !matches!(kind, "import" | "reference") {
+            return join_scope(scope, name);
         }
     } else if is_import(node.kind()) {
         let import = compact(node_text(node, text).unwrap_or_default());
         if !import.is_empty() {
             push(path, node, "import", &import, scope, text, symbols);
         }
-        scope.to_owned()
     } else if node.kind() == "identifier" && is_reference(node) {
         if let Some(name) = node_text(node, text) {
             push(path, node, "reference", name, scope, text, symbols);
         }
-        scope.to_owned()
-    } else {
-        scope.to_owned()
-    };
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        visit(child, text, path, &next_scope, symbols);
     }
+    scope.to_owned()
 }
 
 fn node_kind(kind: &str) -> Option<&'static str> {
@@ -252,14 +311,13 @@ fn excerpt(node: Node<'_>, text: &str) -> String {
         .collect();
     leading.reverse();
     leading.truncate(6);
-    format!(
-        "{} {}",
-        leading.join(" "),
-        node_text(node, text).map(compact).unwrap_or_default()
-    )
-    .chars()
-    .take(240)
-    .collect()
+    // 240 characters are kept, so 240 words are always enough.
+    let words = node_text(node, text).unwrap_or_default();
+    let words: Vec<&str> = words.split_whitespace().take(240).collect();
+    format!("{} {}", leading.join(" "), words.join(" "))
+        .chars()
+        .take(240)
+        .collect()
 }
 /// How well `symbol` answers `query`: `None` when fewer than half the words
 /// match, or when none matches its name, scope or comment.
@@ -352,8 +410,57 @@ fn terms(value: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect, query_terms, retrieve, same_word};
+    use super::{
+        collect, query_terms, retrieve, same_word, LARGEST_PARSED, LONGEST_SCOPE, MOST_LEVELS,
+    };
     use std::path::Path;
+
+    /// The declarations of a file within the limits are read, and one past a
+    /// limit gives none and says so.
+    #[test]
+    fn a_file_past_a_limit_gives_no_declarations() {
+        let levels = |n: usize| {
+            format!(
+                "fn first() {{}} fn sum() {{ let a = {}1{}; }}",
+                "(".repeat(n),
+                ")".repeat(n)
+            )
+        };
+        let long = |n: usize| format!("fn first() {{}}\n//{}\n", "x".repeat(n));
+        let named = |n: usize| format!("fn first() {{}} mod {} {{}}", "m".repeat(n));
+        for (text, whole) in [
+            (levels(MOST_LEVELS / 2), true),
+            (levels(MOST_LEVELS), false),
+            (long(LARGEST_PARSED / 2), true),
+            (long(LARGEST_PARSED), false),
+            (named(LONGEST_SCOPE), true),
+            (named(LONGEST_SCOPE + 1), false),
+        ] {
+            let mut symbols = Vec::new();
+            assert_eq!(collect(Path::new("a.rs"), &text, &mut symbols), whole);
+            assert_eq!(symbols.iter().any(|symbol| symbol.name == "first"), whole);
+            assert_eq!(symbols.is_empty(), !whole);
+        }
+    }
+
+    /// A name after a nested block is in the scope the block stands in.
+    #[test]
+    fn a_scope_ends_with_its_block() {
+        let mut symbols = Vec::new();
+        assert!(collect(
+            Path::new("a.rs"),
+            "mod outer { mod inner { fn deep() {} } fn after() {} } fn last() {}",
+            &mut symbols,
+        ));
+        let scope = |name: &str| {
+            let found = symbols.iter().find(|symbol| symbol.name == name);
+            found.map(|symbol| symbol.scope.as_str())
+        };
+        assert_eq!(scope("deep"), Some("outer::inner"));
+        assert_eq!(scope("after"), Some("outer"));
+        assert_eq!(scope("last"), Some(""));
+    }
+
     #[test]
     fn tree_sitter_returns_a_scoped_rust_declaration_and_keeps_its_uses_out_of_retrieval() {
         let mut symbols = Vec::new();

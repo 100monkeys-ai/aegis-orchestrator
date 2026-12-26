@@ -1556,6 +1556,27 @@ impl AgentManifest {
                 .map_err(|refusal| format!("spec.default_schedule: {refusal}"))?;
         }
 
+        // The parts and the depth of each template the orchestrator renders.
+        let shape = crate::domain::template_shape::refusal;
+        let task = self.spec.task.as_ref();
+        if let Some(refusal) = task
+            .and_then(|task| task.prompt_template.as_deref())
+            .and_then(shape)
+        {
+            return Err(format!("spec.task.prompt_template: {refusal}"));
+        }
+        let execution = self.spec.execution.as_ref();
+        if let Some(refusal) = execution
+            .and_then(|execution| execution.done_when.as_ref())
+            .and_then(|done| shape(&done.new_files.under).or_else(|| shape(&done.new_files.count)))
+        {
+            return Err(format!("spec.execution.done_when: {refusal}"));
+        }
+        let handler = self.spec.output_handler.as_ref();
+        if let Some(refusal) = handler.and_then(|handler| handler.template_refusal()) {
+            return Err(format!("spec.output_handler: {refusal}"));
+        }
+
         // spec.task is required — an agent without a task block has no instruction and cannot run
         match &self.spec.task {
             None => {
@@ -1935,6 +1956,43 @@ mod tests {
     fn test_manifest_valid() {
         let manifest = make_manifest("my-agent");
         assert!(manifest.validate().is_ok());
+    }
+
+    /// Every template of a manifest is held to its shape when the manifest is
+    /// checked, and the refusal names the field.
+    #[test]
+    fn a_manifests_templates_have_no_parts() {
+        const PARTS: &str = "{{#*inline \"note\"}}a note{{/inline}}{{> note}}";
+
+        let mut prompt = make_manifest("my-agent");
+        prompt.spec.task.as_mut().unwrap().prompt_template = Some(PARTS.to_string());
+        let err = prompt.validate().unwrap_err();
+        assert!(err.starts_with("spec.task.prompt_template: "), "{err}");
+
+        let mut handler = make_manifest("my-agent");
+        handler.spec.output_handler = Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "webhook",
+                "url": "https://example.com/hook",
+                "body_template": PARTS,
+            }))
+            .unwrap(),
+        );
+        let err = handler.validate().unwrap_err();
+        assert!(err.starts_with("spec.output_handler: "), "{err}");
+
+        for (under, count) in [(PARTS, "1"), ("/workspace", PARTS)] {
+            let mut done = make_manifest("my-agent");
+            let execution = done.spec.execution.get_or_insert_with(Default::default);
+            execution.done_when = Some(DoneWhen {
+                new_files: NewFilesDone {
+                    under: under.to_string(),
+                    count: count.to_string(),
+                },
+            });
+            let err = done.validate().unwrap_err();
+            assert!(err.starts_with("spec.execution.done_when: "), "{err}");
+        }
     }
 
     #[test]

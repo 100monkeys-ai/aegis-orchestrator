@@ -24,6 +24,21 @@ const MAX_FETCH_BODY_BYTES: usize = 5 * 1024 * 1024;
 /// trajectory and the LLM request, so it must stay small whatever the page.
 const MAX_FETCH_CONTENT_CHARS: usize = 200_000;
 
+/// The most levels of nesting of a page that is converted to Markdown,
+/// counted in the parsed document: `html`, `body` and the text are levels
+/// too.
+const MAX_CONVERT_DEPTH: usize = 128;
+
+/// The most bytes of a page that is converted to Markdown, counted after
+/// what is never shown (scripts, styles, comments) is taken out.
+const MAX_CONVERT_BYTES: usize = 1024 * 1024;
+
+/// The most `<` of a page that is converted to Markdown, counted as above.
+const MAX_CONVERT_TAGS: usize = 80_000;
+
+/// What stands before the HTML of a page past one of the limits above.
+const UNCONVERTED_PAGE_NOTE: &str = "[AEGIS] This page is too large or too deeply nested to convert to Markdown, so its HTML follows.\n\n";
+
 /// The most redirects one `web.fetch` follows. Each hop is admitted again
 /// before it is requested (zaru ITEM-1520).
 const MAX_FETCH_REDIRECTS: usize = 10;
@@ -535,6 +550,9 @@ fn truncate_chars(content: String, max_chars: usize) -> (String, bool) {
 /// preserve the original HTML, and report `content_format: "html"` so
 /// downstream consumers can adapt.
 ///
+/// A page past [`fits_conversion`] is not converted: its HTML comes back
+/// behind one sentence that says so.
+///
 /// Returns `(content, content_format)` where `content_format` is one of
 /// `"markdown"` or `"html"`.
 pub(super) fn html_to_markdown_or_fallback(html: &str) -> (String, &'static str) {
@@ -542,6 +560,10 @@ pub(super) fn html_to_markdown_or_fallback(html: &str) -> (String, &'static str)
         return (html.to_string(), "html");
     }
     let cleaned = strip_non_visible_tags(html);
+    if !fits_conversion(&cleaned) {
+        warn!("HTML page is past the limits of the Markdown conversion; returning its HTML");
+        return (format!("{UNCONVERTED_PAGE_NOTE}{html}"), "html");
+    }
     let markdown = html2md::parse_html(&cleaned);
     if markdown.trim().is_empty() {
         warn!("HTML to Markdown conversion produced empty output; returning original HTML content");
@@ -549,6 +571,52 @@ pub(super) fn html_to_markdown_or_fallback(html: &str) -> (String, &'static str)
     } else {
         (markdown, "markdown")
     }
+}
+
+/// Whether `html`, as [`strip_non_visible_tags`] leaves it, is within the
+/// limits of a page that is converted.
+fn fits_conversion(html: &str) -> bool {
+    html.len() <= MAX_CONVERT_BYTES
+        && html.bytes().filter(|byte| *byte == b'<').count() <= MAX_CONVERT_TAGS
+        && page_depth(html) <= MAX_CONVERT_DEPTH
+}
+
+/// How many levels the document `html` parses to has, read as `html2md`
+/// reads it: the same parser, the same options.
+fn page_depth(html: &str) -> usize {
+    use html5ever::tendril::TendrilSink;
+    use markup5ever_rcdom::{Handle, RcDom};
+
+    let dom =
+        html5ever::parse_document(RcDom::default(), html5ever::ParseOpts::default()).one(html);
+    let mut deepest = 0;
+    let mut waiting: Vec<(Handle, usize)> = vec![(dom.document.clone(), 0)];
+    while let Some((node, depth)) = waiting.pop() {
+        deepest = deepest.max(depth);
+        for child in node.children.borrow().iter() {
+            waiting.push((child.clone(), depth + 1));
+        }
+    }
+    deepest
+}
+
+/// Rewrite inline formatting plainly: bold, italic, struck and code text keep
+/// their tag without its attributes, and formatting Markdown does not have
+/// becomes a span. The text is kept.
+fn plain_formatting(html: &str) -> String {
+    use std::sync::OnceLock;
+    static UNUSED_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static KEPT_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let unused = UNUSED_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)<(/?)(?:big|font|nobr|small|tt|u)(?:[\s/][^>]*)?>")
+            .expect("static regex compiles")
+    });
+    let kept = KEPT_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)<(b|code|em|i|s|strike|strong)[\s/][^>]*>")
+            .expect("static regex compiles")
+    });
+    let stage1 = unused.replace_all(html, "<${1}span>");
+    kept.replace_all(&stage1, "<${1}>").into_owned()
 }
 
 /// Strip `<script>` and `<style>` blocks (and their contents) from an HTML
@@ -582,7 +650,7 @@ fn strip_non_visible_tags(html: &str) -> String {
     let stage1 = script.replace_all(html, "");
     let stage2 = style.replace_all(&stage1, "");
     let stage3 = comment.replace_all(&stage2, "");
-    flatten_tables(&stage3)
+    plain_formatting(&flatten_tables(&stage3))
 }
 
 /// Rewrite table markup as plain blocks before `html2md` sees it: each row a
@@ -1001,6 +1069,86 @@ mod tests {
             out,
             "<div><div><p><span>H</span> </p></div><div><p><span>C</span> </p></div></div><p>keep</p><tdx>"
         );
+    }
+
+    #[test]
+    fn web_fetch_plain_formatting_drops_attributes_and_keeps_the_text() {
+        let out = plain_formatting(
+            r#"<B class="x">b</B><i/>i</i><FONT size="2">f</FONT><u>u</u><b-tag a="1">t</b-tag><body id="m"><strong>s</strong>"#,
+        );
+        assert_eq!(
+            out,
+            r#"<B>b</B><i>i</i><span>f</span><span>u</span><b-tag a="1">t</b-tag><body id="m"><strong>s</strong>"#
+        );
+    }
+
+    /// A page of `levels` levels: `html`, `body`, the elements and the text.
+    fn nested_page(levels: usize) -> String {
+        let tags = ["div", "blockquote", "ul", "li", "section"];
+        let elements: Vec<&str> = tags.iter().copied().cycle().take(levels - 3).collect();
+        let open: String = elements.iter().map(|tag| format!("<{tag}>")).collect();
+        let close: String = elements
+            .iter()
+            .rev()
+            .map(|tag| format!("</{tag}>"))
+            .collect();
+        format!("<html><body>{open}innermost{close}</body></html>")
+    }
+
+    /// A page at the limit converts, also on a small thread.
+    #[test]
+    fn web_fetch_converts_a_page_at_the_nesting_limit() {
+        let page = nested_page(MAX_CONVERT_DEPTH);
+        assert_eq!(page_depth(&page), MAX_CONVERT_DEPTH);
+        let (content, format) = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || html_to_markdown_or_fallback(&page))
+            .expect("the thread starts")
+            .join()
+            .expect("the page converts");
+        assert_eq!(format, "markdown");
+        assert!(content.contains("innermost"), "{content}");
+    }
+
+    #[test]
+    fn web_fetch_gives_the_html_of_a_page_past_the_nesting_limit() {
+        for page in [nested_page(MAX_CONVERT_DEPTH + 1), "<span>".repeat(200)] {
+            let (content, format) = html_to_markdown_or_fallback(&page);
+            assert_eq!(format, "html");
+            assert_eq!(content, format!("{UNCONVERTED_PAGE_NOTE}{page}"));
+        }
+    }
+
+    #[test]
+    fn web_fetch_nesting_is_counted_as_it_is_parsed() {
+        for page in [
+            "<div></span>".repeat(200),
+            "<div><!--></div>-->".repeat(200),
+            r#"<div title="</div>">"#.repeat(200),
+            "<div><textarea></div></textarea>".repeat(200),
+        ] {
+            let depth = page_depth(&strip_non_visible_tags(&page));
+            assert!(depth > 200, "{depth}: {page}");
+        }
+    }
+
+    #[test]
+    fn web_fetch_gives_the_html_of_a_page_past_the_size_limits() {
+        for page in [
+            "<p>word</p>".repeat(MAX_CONVERT_TAGS / 2 + 1),
+            format!("<p>{}</p>", "word ".repeat(MAX_CONVERT_BYTES / 5 + 1)),
+        ] {
+            let (content, format) = html_to_markdown_or_fallback(&page);
+            assert_eq!(format, "html");
+            assert!(content.starts_with(UNCONVERTED_PAGE_NOTE));
+        }
+    }
+
+    #[test]
+    fn web_fetch_formatting_counts_for_few_levels() {
+        let bold: String = (0..40).map(|n| format!("<b id=\"{n}\"></p><p>")).collect();
+        let depth = page_depth(&strip_non_visible_tags(&format!("<p>{bold}word")));
+        assert!(depth < 12, "{depth}");
     }
 
     #[test]

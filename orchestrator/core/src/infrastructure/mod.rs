@@ -77,6 +77,7 @@ pub mod step_file_store;
 pub(crate) mod step_volumes;
 pub mod storage;
 pub mod telemetry;
+pub mod template_rendering;
 pub mod temporal_client;
 pub mod temporal_event_listener;
 pub mod temporal_proto;

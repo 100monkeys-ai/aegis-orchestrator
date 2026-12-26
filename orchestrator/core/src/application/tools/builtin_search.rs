@@ -28,7 +28,8 @@
 //!   skipped.
 //! - **Structure comes only from a parse** (S4): the module `codebase` parses
 //!   the project's own source, and gives no declaration for a file that does
-//!   not parse.
+//!   not parse. A file past the module's limits is searched as text only,
+//!   and the answer says so.
 //! - **The answer is bounded and stable** (S5, S6): at most [`SHOWN_LINES`]
 //!   lines, [`SHOWN_NAMES`] file names and [`SHOWN_DECLARATIONS`]
 //!   declarations within [`LONGEST_ANSWER`] bytes; the walk reads at most
@@ -458,6 +459,9 @@ struct Skipped {
     not_utf8: Vec<String>,
     other: Vec<String>,
     unreadable: Vec<String>,
+    /// Searched, but too large or too deeply nested to read its
+    /// declarations.
+    undeclared: Vec<String>,
 }
 
 /// Everything the walk found.
@@ -823,7 +827,9 @@ impl Search<'_> {
         // generated or an ignored file is never parsed.
         if tier == Tier::Source && (has_hits || self.words.len() >= 2) {
             let mut here = Vec::new();
-            codebase::collect(Path::new(path), &text, &mut here);
+            if !codebase::collect(Path::new(path), &text, &mut here) {
+                self.walked.skipped.undeclared.push(path.to_string());
+            }
             here.retain(Symbol::is_declaration);
             for hit in &mut self.walked.hits[first_hit..] {
                 for symbol in here.iter().filter(|symbol| symbol.line == hit.line) {
@@ -1078,6 +1084,13 @@ fn closing(walked: &Walked, options: &Options) -> String {
     if !not.is_empty() {
         said.push_str(&format!(" Not searched: {}.", not.join("; ")));
     }
+    if !skipped.undeclared.is_empty() {
+        said.push_str(&format!(
+            " Searched as text only, too large or too deeply nested to read declarations: {} ({}).",
+            counted(skipped.undeclared.len(), "file", "files"),
+            such_as(&skipped.undeclared)
+        ));
+    }
     if !options.include_ignored {
         said.push_str(
             " Set include_ignored to true to search ignored files, build output, dependency folders and lock files too.",
@@ -1287,6 +1300,27 @@ mod tests {
 
     fn rules(text: &str) -> Vec<IgnoreRule> {
         gitignore_rules("/workspace/repo", text)
+    }
+
+    #[test]
+    fn the_answer_names_a_file_searched_as_text_only() {
+        let options = Options {
+            exact_case: false,
+            whole_word: false,
+            file_type: None,
+            include_ignored: true,
+        };
+        let mut walked = Walked {
+            read: 1,
+            ..Walked::default()
+        };
+        assert!(!closing(&walked, &options).contains("as text only"));
+        walked
+            .skipped
+            .undeclared
+            .push("/workspace/a.rs".to_string());
+        let said = closing(&walked, &options);
+        assert!(said.contains("1 file (such as /workspace/a.rs)"), "{said}");
     }
 
     #[test]

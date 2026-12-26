@@ -33,6 +33,7 @@ use crate::domain::execution::{ExecutionId, ExecutionInput, ExecutionStatus};
 use crate::domain::output_handler::OutputHandlerConfig;
 use crate::domain::shared_kernel::TenantId;
 use crate::infrastructure::log_sanitizer::sanitize_url;
+use crate::infrastructure::template_rendering::{self, MissingKey, NotRendered};
 use anyhow::anyhow;
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -554,22 +555,11 @@ async fn invoke_agent_handler(
     // `extract_user_input` returns it as a `Value::String` for `{{input}}` rendering.
     let rendered_input = if let Some(template) = input_template {
         // Render the Handlebars template against `{ "output": final_output, "intent": ... }`.
-        let mut hb = handlebars::Handlebars::new();
-        // AEGIS DEC-31 c3 (CLAUSE-474): a missing key fails, and the agent is
-        // handed the error placeholder, never a blank or the raw output.
-        hb.set_strict_mode(true);
-        // Disable HTML escaping: the rendered template is fed to an LLM as plain
-        // text, so backticks, quotes, and angle brackets in `{{output}}` /
-        // `{{intent}}` must reach the agent verbatim. Mirrors the configuration
-        // in `PromptTemplateEngine`.
-        hb.register_escape_fn(handlebars::no_escape);
         let ctx = serde_json::json!({
             "output": final_output,
             "intent": intent.unwrap_or(""),
         });
-        hb.render_template(template, &ctx).unwrap_or_else(|e| {
-            crate::infrastructure::prompt_template_engine::render_error_placeholder(template, &e)
-        })
+        render_handler_template(template, &ctx)?
     } else {
         final_output.to_string()
     };
@@ -638,6 +628,22 @@ async fn invoke_agent_handler(
     ))
 }
 
+/// `template` rendered with `data`. A missing key fails (AEGIS DEC-31 c3,
+/// CLAUSE-474), and the handler is handed the error placeholder, never a blank
+/// or the raw output. A template over a limit ([`template_rendering`]) fails
+/// the handler.
+fn render_handler_template(template: &str, data: &serde_json::Value) -> anyhow::Result<String> {
+    match template_rendering::render(template, data, MissingKey::Fails) {
+        Ok(text) => Ok(text),
+        Err(NotRendered::Refused(refusal)) => Err(anyhow!(
+            "the output handler's template cannot be used: {refusal}"
+        )),
+        Err(NotRendered::Failed(e)) => Ok(
+            crate::infrastructure::prompt_template_engine::render_error_placeholder(template, &e),
+        ),
+    }
+}
+
 /// POST final output to a webhook URL using `reqwest`.
 async fn invoke_webhook_handler(
     url: &str,
@@ -649,18 +655,8 @@ async fn invoke_webhook_handler(
 ) -> anyhow::Result<Option<String>> {
     // Render the body template if provided.
     let body = if let Some(template) = body_template {
-        let mut hb = handlebars::Handlebars::new();
-        // AEGIS DEC-31 c3 (CLAUSE-474): a missing key fails, and the body is
-        // the error placeholder, never a blank or the raw output.
-        hb.set_strict_mode(true);
-        // Disable HTML escaping: webhook bodies are typically JSON or plain
-        // text and must not have backticks/quotes/angle brackets mangled into
-        // HTML entities.
-        hb.register_escape_fn(handlebars::no_escape);
         let ctx = serde_json::json!({ "output": final_output });
-        hb.render_template(template, &ctx).unwrap_or_else(|e| {
-            crate::infrastructure::prompt_template_engine::render_error_placeholder(template, &e)
-        })
+        render_handler_template(template, &ctx)?
     } else {
         final_output.to_string()
     };
@@ -1856,6 +1852,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A handler whose template is not taken fails with the sentence: no agent
+    /// is started and no address is looked up.
+    #[tokio::test]
+    async fn a_handlers_template_with_parts_fails_the_handler() {
+        const PARTS: &str = "{{#*inline \"note\"}}a note{{/inline}}{{> note}}";
+
+        let agent_name = "test-formatter";
+        let lifecycle: Arc<dyn AgentLifecycleService> = Arc::new(OneAgentLifecycle {
+            agent: test_agent(agent_name),
+            only_for: None,
+        });
+        let tenant = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");
+        let capturing = Arc::new(CapturingExecutionService::new(tenant.clone()));
+        let exec_svc: Arc<dyn ExecutionService> = capturing.clone();
+        let err = invoke_agent_handler(
+            &exec_svc,
+            &lifecycle,
+            agent_name,
+            Some(PARTS),
+            "the output",
+            None,
+            Some(5),
+            None,
+            &tenant,
+            None,
+        )
+        .await
+        .expect_err("a template with parts fails the handler");
+        assert!(err.to_string().contains("parts"), "{err}");
+        assert!(capturing.captured_inputs().is_empty());
+
+        let err = invoke_webhook_handler(
+            "http://127.0.0.1:9/hook",
+            "POST",
+            &std::collections::HashMap::new(),
+            Some(PARTS),
+            "the output",
+            Some(2),
+        )
+        .await
+        .expect_err("a template with parts fails the handler");
+        assert!(err.to_string().contains("parts"), "{err}");
     }
 }
 

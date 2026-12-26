@@ -543,6 +543,25 @@ impl WorkflowParser {
                 .map_err(|e| WorkflowParseError::ValidationError(e.to_string()))?;
 
             let kind = Self::convert_state_kind(state_yaml.kind)?;
+            if let StateKind::Agent {
+                output_handler: Some(handler),
+                ..
+            }
+            | StateKind::ContainerRun {
+                output_handler: Some(handler),
+                ..
+            }
+            | StateKind::ParallelAgents {
+                output_handler: Some(handler),
+                ..
+            } = &kind
+            {
+                if let Some(refusal) = handler.template_refusal() {
+                    return Err(WorkflowParseError::ValidationError(format!(
+                        "state {state_name}: output_handler: {refusal}"
+                    )));
+                }
+            }
 
             let transitions = state_yaml
                 .transitions
@@ -1241,6 +1260,36 @@ fn refuse_retired_volumes(manifest: &serde_yaml::Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_output_handlers_template_has_no_parts() {
+        let yaml = r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: test-workflow
+  version: "1.0.0"
+spec:
+  initial_state: START
+  states:
+    START:
+      kind: Agent
+      agent: coder-v1
+      input: "{{input}}"
+      output_handler:
+        type: agent
+        agent_id: formatter
+        input_template: "TEMPLATE"
+      transitions: []
+"#;
+        WorkflowParser::parse_yaml(&yaml.replace("TEMPLATE", "Format: {{output}}"))
+            .expect("a template that stands alone is taken");
+        let refused = WorkflowParser::parse_yaml(&yaml.replace("TEMPLATE", "{{> note}}"))
+            .expect_err("a template with parts is refused")
+            .to_string();
+        assert!(refused.contains("START"), "{refused}");
+        assert!(refused.contains("parts"), "{refused}");
+    }
 
     #[test]
     fn test_parse_simple_workflow() {

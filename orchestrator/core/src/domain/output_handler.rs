@@ -144,6 +144,17 @@ impl OutputHandlerConfig {
         }
     }
 
+    /// Why the handler's template is not taken, if it has one that is not
+    /// ([`crate::domain::template_shape::refusal`]).
+    pub fn template_refusal(&self) -> Option<String> {
+        let template = match self {
+            OutputHandlerConfig::Agent { input_template, .. } => input_template.as_deref(),
+            OutputHandlerConfig::Webhook { body_template, .. } => body_template.as_deref(),
+            OutputHandlerConfig::Container { .. } | OutputHandlerConfig::McpTool { .. } => None,
+        };
+        template.and_then(crate::domain::template_shape::refusal)
+    }
+
     /// Returns `true` when handler failure should mark the parent execution as failed.
     pub fn is_required(&self) -> bool {
         match self {

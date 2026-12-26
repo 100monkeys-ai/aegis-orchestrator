@@ -33,7 +33,8 @@
 //! ```
 
 use anyhow::{Context, Result};
-use handlebars::Handlebars;
+
+use crate::infrastructure::template_rendering::{self, MissingKey, NotRendered};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -156,30 +157,12 @@ impl Default for PromptContext {
 // Template Engine
 // ============================================================================
 
-pub struct PromptTemplateEngine {
-    handlebars: Handlebars<'static>,
-}
+pub struct PromptTemplateEngine;
 
 impl PromptTemplateEngine {
     /// Create a new template engine
     pub fn new() -> Self {
-        let mut handlebars = Handlebars::new();
-
-        // Configure Handlebars
-        // AEGIS DEC-31 c3 (CLAUSE-474): strict, so a missing key such as the
-        // typo `{{GENRATE.output}}` fails instead of rendering empty. A missing
-        // key inside a helper's parameter (`{{#if x}}`) stays falsy.
-        handlebars.set_strict_mode(true);
-
-        // LLM prompts are plain text — disable HTML escaping so that backticks,
-        // quotes, and angle brackets in `{{input}}` / `{{instruction}}` reach the
-        // model verbatim rather than as &quot;, &#x60;, &lt;, etc.
-        handlebars.register_escape_fn(handlebars::no_escape);
-
-        // Register custom helpers (if needed in future)
-        // handlebars.register_helper("uppercase", Box::new(uppercase_helper));
-
-        Self { handlebars }
+        Self
     }
 
     /// Render a template with context
@@ -198,11 +181,22 @@ impl PromptTemplateEngine {
     /// syntax) answers the error placeholder and logs the error with its
     /// template, so the execution goes on with a visible failure rather than
     /// failing or silently blanking (AEGIS DEC-31 c3).
+    ///
+    /// Rendering is strict (AEGIS DEC-31 c3, CLAUSE-474), so a missing key
+    /// such as the typo `{{GENRATE.output}}` fails; a missing key inside a
+    /// helper's parameter (`{{#if x}}`) stays falsy.
+    ///
+    /// A template over a limit ([`template_rendering`]) is an error.
     pub fn render(&self, template: &str, context: &PromptContext) -> Result<String> {
-        Ok(self
-            .handlebars
-            .render_template(template, context)
-            .unwrap_or_else(|e| render_error_placeholder(template, &e)))
+        match template_rendering::render(template, context, MissingKey::Fails) {
+            Ok(text) => Ok(text),
+            Err(NotRendered::Refused(refusal)) => Err(Self::refused(&refusal)),
+            Err(NotRendered::Failed(e)) => Ok(render_error_placeholder(template, &e)),
+        }
+    }
+
+    fn refused(refusal: &str) -> anyhow::Error {
+        anyhow::anyhow!("the prompt template cannot be used: {refusal}")
     }
 
     /// Render template from agent manifest (with fallback)
@@ -224,6 +218,9 @@ impl PromptTemplateEngine {
 
     /// Validate template syntax without rendering
     pub fn validate_template(&self, template: &str) -> Result<()> {
+        if let Some(refusal) = crate::domain::template_shape::refusal(template) {
+            return Err(Self::refused(&refusal));
+        }
         // Try to compile the template
         handlebars::template::Template::compile(template)
             .map(|_| ())
@@ -324,6 +321,35 @@ mod tests {
             result.contains("GENRATE"),
             "the placeholder names what failed, got: {result:?}"
         );
+    }
+
+    /// A stored template whose shape is not taken fails its own rendering,
+    /// with the sentence, and is never handed to the engine.
+    #[test]
+    fn a_prompt_template_with_parts_fails_its_rendering() {
+        let template = "{{#*inline \"note\"}}a note{{/inline}}{{> note}}";
+        let engine = PromptTemplateEngine::new();
+        let err = engine
+            .render(template, &PromptContext::new().instruction("Test"))
+            .expect_err("a template with parts is not rendered")
+            .to_string();
+        assert!(err.contains("parts"), "{err}");
+        assert!(engine.validate_template(template).is_err());
+    }
+
+    /// A prompt over a limit fails its rendering; it is no placeholder the
+    /// run goes on with.
+    #[test]
+    fn a_prompt_over_a_limit_fails_its_rendering() {
+        let input = serde_json::Value::String("x".repeat(1024 * 1024));
+        let err = PromptTemplateEngine::new()
+            .render(
+                &"{{input}}".repeat(9),
+                &PromptContext::new().instruction("Test").input(input),
+            )
+            .expect_err("a prompt of 9 MiB is not rendered")
+            .to_string();
+        assert!(err.contains("longer than 8 MiB"), "{err}");
     }
 
     /// A first-class variable left unset (no `intent`, no `previous_error` on

@@ -123,6 +123,7 @@ pub mod stimulus;
 pub mod storage;
 pub mod supervisor;
 pub mod team;
+pub mod template_shape;
 pub mod tenancy;
 pub mod tenant;
 pub mod tenant_schema;

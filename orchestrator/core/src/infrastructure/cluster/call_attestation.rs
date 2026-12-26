@@ -123,8 +123,8 @@ impl CallAttestor {
     pub async fn seal(&self, attestation: &CallAttestation) -> anyhow::Result<SealNodeEnvelope> {
         let nonce = hex::decode(&attestation.nonce)
             .map_err(|_| anyhow::anyhow!("the attestation's nonce is not hex"))?;
-        if nonce.len() < NONCE_LEN {
-            anyhow::bail!("the attestation's nonce is shorter than {NONCE_LEN} bytes");
+        if nonce.len() != NONCE_LEN {
+            anyhow::bail!("the attestation's nonce is not {NONCE_LEN} bytes");
         }
         Ok(node_envelope::seal_with_nonce(
             &self.signing_key,

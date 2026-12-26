@@ -102,6 +102,10 @@ libc = "0.2"
 
 url = "2.5.8"
 html2md = "0.2"
+# The parser html2md uses, in its versions; a page is measured with it. Move
+# the three together.
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
 # Content-based MIME sniffing (ADR-113 attachment uploads).
 infer = "0.16"
 

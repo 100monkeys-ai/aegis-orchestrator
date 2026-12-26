@@ -455,6 +455,8 @@ impl NodeClusterService for NodeClusterServiceHandler {
                 } else if msg.starts_with(crate::application::cluster::CHALLENGE_CAP_REFUSAL) {
                     // ITEM-23: the caps on unredeemed challenges refused it.
                     Status::resource_exhausted(msg)
+                } else if msg.starts_with(crate::application::cluster::ATTESTED_FIELD_REFUSAL) {
+                    Status::invalid_argument(msg)
                 } else {
                     Status::internal(msg)
                 }
