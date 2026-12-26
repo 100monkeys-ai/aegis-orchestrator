@@ -20,6 +20,10 @@
 //! the host's (D5). The state's timeout bounds the build and its wait for
 //! that address, and the build minutes are recorded on the run for its
 //! tenant (D7).
+//!
+//! A build uses no more memory and CPU than this node's configuration names,
+//! one build runs at a time, and a node whose engine does not hold a build to
+//! that limit builds nothing (D7, Update of 2026-12-24, second).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,7 +36,7 @@ use crate::application::run_container_step::StepNetworks;
 use crate::domain::image_build::check_remote_add;
 use crate::domain::image_build::{
     admit_build, check_build_file, check_build_file_name, check_run_networks, images_fetched,
-    BuildOutput, EngineMode, LocalImages,
+    shows_a_killed_program, BuildLimits, BuildOutput, EngineMode, LocalImages,
 };
 use crate::domain::network_policy::NetworkPolicy;
 use crate::domain::node_config::ImageBuildsConfig;
@@ -40,6 +44,10 @@ use crate::domain::run_tree::VerifiedFile;
 use crate::domain::runtime::RunEndpoint;
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{image_build_refusal, ImageBuildSource, StateName};
+
+/// How long the engine may take to show its limit, or a push to end, where the
+/// state names no timeout: every other build on the host waits meanwhile.
+const UNBOUNDED_TURN: Duration = Duration::from_secs(3600);
 
 /// The most of the engine's output a result carries: its last 1 MiB.
 pub const BUILD_LOG_LIMIT: usize = 1024 * 1024;
@@ -116,6 +124,8 @@ pub struct EngineBuild {
     /// The name the run owns the image under in the build host's store.
     pub tag: String,
     pub timeout: Option<Duration>,
+    /// The most each of the build's `RUN` containers may use (D7).
+    pub limits: BuildLimits,
 }
 
 /// An engine's build that ended.
@@ -128,7 +138,8 @@ pub enum EngineBuildResult {
     Failed {
         log: String,
     },
-    /// Stopped at its timeout; the engine removed what it had built.
+    /// Stopped at its timeout, what it was running ended; the engine removed
+    /// what it had built.
     TimedOut {
         log: String,
     },
@@ -163,6 +174,14 @@ impl std::fmt::Debug for PublishBinding {
 pub trait ImageEngine: Send + Sync {
     /// Whether the engine runs rootless.
     async fn mode(&self) -> Result<EngineMode, String>;
+    /// End what an earlier build of this host left running, also one a core
+    /// that has since started again asked for. `Ok` once nothing of it runs;
+    /// else what does.
+    async fn clear(&self) -> Result<(), String>;
+    /// `Ok` when a build under `limits` was seen to run under them; else
+    /// what was seen. An engine without root may pass over a limit it cannot
+    /// set and say nothing.
+    async fn holds(&self, limits: BuildLimits) -> Result<(), String>;
     async fn build(&self, build: EngineBuild) -> EngineBuildResult;
     /// Push `image_id` as `reference`, and as `reference:<source tag>` when
     /// the binding names one; answers the manifest digest.
@@ -388,6 +407,8 @@ pub struct RunImageBuildUseCase {
     /// This node's image store, which says which run built an unpushed base
     /// image. Unset: a build file naming one is refused.
     local_images: Option<Arc<dyn LocalImages>>,
+    /// Held by the one build that runs (D7).
+    turn: tokio::sync::Mutex<()>,
 }
 
 impl RunImageBuildUseCase {
@@ -412,6 +433,7 @@ impl RunImageBuildUseCase {
             networks,
             minutes,
             local_images: None,
+            turn: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -483,6 +505,13 @@ impl RunImageBuildUseCase {
         ) {
             return refused(sentence);
         }
+        let limits = match self.config.as_ref() {
+            Some(config) => match BuildLimits::of(&self.node_id, config) {
+                Ok(limits) => limits,
+                Err(sentence) => return refused(sentence),
+            },
+            None => BuildLimits::default(),
+        };
 
         let checkout = match self
             .sources
@@ -558,6 +587,67 @@ impl RunImageBuildUseCase {
             Ok(binding) => binding,
             Err(sentence) => return refused(sentence),
         };
+        // One build at a time, its push included: side by side, builds could
+        // take the limit as many times over (D7). The wait comes out of the
+        // state's bound.
+        let _turn = match input.timeout {
+            None => self.turn.lock().await,
+            Some(bound) => {
+                let left = bound.saturating_sub(started.elapsed());
+                match tokio::time::timeout(left, self.turn.lock()).await {
+                    Ok(turn) => turn,
+                    Err(_) => {
+                        let sentence = format!(
+                            "the build of {} waited for another build on node {} until its timeout and did not start",
+                            input.name, self.node_id
+                        );
+                        return self.answer(
+                            ImageBuildOutcome::TimedOut(sentence),
+                            started,
+                            String::new(),
+                        );
+                    }
+                }
+            }
+        };
+        let turn_began = Instant::now();
+        // What is left of the state's bound, for what holds the turn beside the
+        // build itself.
+        let bound = input.timeout;
+        let left = move || {
+            bound.map_or(UNBOUNDED_TURN, |bound| {
+                bound.saturating_sub(started.elapsed())
+            })
+        };
+        // The turn may be free while a build before it still runs: one whose
+        // caller went away, or that a core which has started again asked for.
+        let cleared = tokio::time::timeout(left(), self.engine.clear())
+            .await
+            .unwrap_or_else(|_| Err("the engine did not answer in time".to_string()));
+        if let Err(seen) = cleared {
+            return refused(format!(
+                "Node {} builds no image until what an earlier build left there has ended: {seen}.",
+                self.node_id
+            ));
+        }
+        let Ok(held) = tokio::time::timeout(left(), self.engine.holds(limits)).await else {
+            let sentence = format!(
+                "the build of {} did not start: the container engine on node {} did not show its limit before the build's timeout",
+                input.name, self.node_id
+            );
+            return self.answer(
+                ImageBuildOutcome::TimedOut(sentence),
+                started,
+                String::new(),
+            );
+        };
+        if let Err(seen) = held {
+            return refused(format!(
+                "Node {} builds no image: its container engine does not hold a build to its limit of {} of memory ({seen}).",
+                self.node_id,
+                limits.memory()
+            ));
+        }
         let network = if input.network == NetworkPolicy::deny_all() {
             BuildNetwork::None
         } else {
@@ -582,10 +672,12 @@ impl RunImageBuildUseCase {
                 build_args: input.build_args.clone(),
                 network: network.clone(),
                 tag: tag.clone(),
-                // What the wait for an address left of the state's bound.
+                // What the waits for its turn and for an address left of the
+                // state's bound.
                 timeout: input
                     .timeout
                     .map(|bound| bound.saturating_sub(started.elapsed())),
+                limits,
             })
             .await;
         if let BuildNetwork::Step(endpoint) = &network {
@@ -593,10 +685,17 @@ impl RunImageBuildUseCase {
         }
 
         let (outcome, log) = match built {
-            EngineBuildResult::Failed { log } => (
-                ImageBuildOutcome::Failed(format!("the build of {} failed", input.name)),
-                log,
-            ),
+            EngineBuildResult::Failed { log } => {
+                let mut sentence = format!("the build of {} failed", input.name);
+                if shows_a_killed_program(&log) {
+                    sentence.push_str(&format!(
+                        ": a program in it was killed, probably for passing the {} of memory a build may use on node {}. Make the build smaller, or ask an operator to raise spec.image_builds.memory there",
+                        limits.memory(),
+                        self.node_id
+                    ));
+                }
+                (ImageBuildOutcome::Failed(sentence), log)
+            }
             EngineBuildResult::TimedOut { log } => (
                 ImageBuildOutcome::TimedOut(format!(
                     "the build of {} ran past its timeout and was stopped",
@@ -618,8 +717,9 @@ impl RunImageBuildUseCase {
                     let registry = binding.registry.trim_end_matches('/');
                     let destination = input.destination.trim_matches('/');
                     let reference = format!("{registry}/{destination}");
-                    match self.engine.push(&image_id, &reference, binding).await {
-                        Ok(digest) => (
+                    let pushing = self.engine.push(&image_id, &reference, binding);
+                    match tokio::time::timeout(left(), pushing).await {
+                        Ok(Ok(digest)) => (
                             ImageBuildOutcome::Built {
                                 output: BuildOutput::Pushed {
                                     registry: registry.to_string(),
@@ -630,9 +730,16 @@ impl RunImageBuildUseCase {
                             },
                             log,
                         ),
-                        Err(e) => (
+                        Ok(Err(e)) => (
                             ImageBuildOutcome::Failed(format!(
                                 "{} was built but its push to {reference} failed: {e}",
+                                input.name
+                            )),
+                            log,
+                        ),
+                        Err(_) => (
+                            ImageBuildOutcome::TimedOut(format!(
+                                "{} was built but its push to {reference} did not end before the build's timeout",
                                 input.name
                             )),
                             log,
@@ -642,7 +749,13 @@ impl RunImageBuildUseCase {
             },
         };
         self.minutes
-            .record(&input.tenant_id, run, &input.state_name, started.elapsed())
+            .record(
+                &input.tenant_id,
+                run,
+                &input.state_name,
+                // Its wait for another build is not the tenant's to pay.
+                turn_began.elapsed(),
+            )
             .await;
         drop(checkout);
         self.answer(outcome, started, log)
@@ -666,12 +779,18 @@ mod tests {
         pushes: Mutex<Vec<(String, String, String)>>,
         /// The source tag each push was asked to carry.
         tags: Mutex<Vec<Option<String>>>,
+        /// What a build under a limit showed instead of it.
+        unheld: Mutex<Option<String>>,
+        /// What an earlier build left running, that does not end.
+        left: Mutex<Option<String>>,
     }
 
     impl Engine {
         fn new(mode: EngineMode, result: EngineBuildResult) -> Arc<Self> {
             Arc::new(Self {
                 mode,
+                unheld: Mutex::new(None),
+                left: Mutex::new(None),
                 result: Mutex::new(Some(result)),
                 builds: Mutex::new(Vec::new()),
                 pushes: Mutex::new(Vec::new()),
@@ -690,6 +809,18 @@ mod tests {
     impl ImageEngine for Engine {
         async fn mode(&self) -> Result<EngineMode, String> {
             Ok(self.mode)
+        }
+        async fn clear(&self) -> Result<(), String> {
+            match self.left.lock().unwrap().clone() {
+                Some(left) => Err(left),
+                None => Ok(()),
+            }
+        }
+        async fn holds(&self, _limits: BuildLimits) -> Result<(), String> {
+            match self.unheld.lock().unwrap().clone() {
+                Some(seen) => Err(seen),
+                None => Ok(()),
+            }
         }
         async fn build(&self, build: EngineBuild) -> EngineBuildResult {
             self.builds.lock().unwrap().push(build);
@@ -855,6 +986,7 @@ mod tests {
                 binding: None,
                 config: Some(ImageBuildsConfig {
                     tenant: "acme".to_string(),
+                    ..Default::default()
                 }),
                 state_kind: None,
             }
@@ -995,6 +1127,7 @@ mod tests {
                 Fixture::new(&text, Engine::new(EngineMode::Rootless, Engine::built()));
             fixture.config = Some(ImageBuildsConfig {
                 tenant: tenant.to_string(),
+                ..ImageBuildsConfig::default()
             });
             let mut build = input();
             build.tenant_id = TenantId::new(tenant).unwrap();
@@ -1370,6 +1503,254 @@ mod tests {
             "{output:?}"
         );
         assert!(output.log.contains("exit status 1"));
+    }
+
+    #[tokio::test]
+    async fn a_build_runs_under_what_its_host_names_and_one_it_cannot_read_refuses() {
+        let mut fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let named = |memory: &str| {
+            Some(ImageBuildsConfig {
+                tenant: "acme".to_string(),
+                memory: Some(memory.to_string()),
+                cpu: Some(500),
+            })
+        };
+        fixture.config = named("lots");
+        let output = fixture.use_case().run(input()).await;
+        assert!(refusal(&output).contains("'lots'"), "{output:?}");
+        assert!(fixture.engine.builds.lock().unwrap().is_empty());
+
+        fixture.config = named("512Mi");
+        let _ = fixture.use_case().run(input()).await;
+        assert_eq!(
+            fixture.engine.builds.lock().unwrap()[0].limits,
+            BuildLimits {
+                memory_bytes: 512 * 1_048_576,
+                cpu_millis: 500
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_whose_engine_does_not_hold_the_limit_builds_nothing() {
+        let engine = Engine::new(EngineMode::Rootless, Engine::built());
+        *engine.unheld.lock().unwrap() = Some("a build found the limit 'max'".to_string());
+        let fixture = Fixture::new(&pinned(), engine);
+        let output = fixture.use_case().run(input()).await;
+        for said in ["node-7", "2 GiB", "'max'"] {
+            assert!(refusal(&output).contains(said), "{output:?}");
+        }
+        assert!(fixture.engine.builds.lock().unwrap().is_empty());
+        assert!(fixture.networks.placed.lock().unwrap().is_empty());
+    }
+
+    /// No two builds at one time (D7): while what an earlier build ran cannot
+    /// be ended, the host builds nothing, and builds again once it is gone.
+    #[tokio::test]
+    async fn a_host_where_an_earlier_builds_program_runs_builds_nothing() {
+        let engine = Engine::new(EngineMode::Rootless, Engine::built());
+        *engine.left.lock().unwrap() = Some("holder 1 still runs".to_string());
+        let fixture = Fixture::new(&pinned(), engine);
+        let host = fixture.use_case();
+        let output = host.run(input()).await;
+        for said in ["node-7", "earlier build", "holder 1 still runs"] {
+            assert!(refusal(&output).contains(said), "{output:?}");
+        }
+        assert!(fixture.engine.builds.lock().unwrap().is_empty());
+        *fixture.engine.left.lock().unwrap() = None;
+        let _ = host.run(input()).await;
+        assert_eq!(fixture.engine.builds.lock().unwrap().len(), 1);
+    }
+
+    /// An engine whose builds take a while, and that counts how many it runs
+    /// at one time.
+    #[derive(Default)]
+    struct SlowEngine {
+        running: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ImageEngine for SlowEngine {
+        async fn mode(&self) -> Result<EngineMode, String> {
+            Ok(EngineMode::Rootless)
+        }
+        async fn clear(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn holds(&self, _limits: BuildLimits) -> Result<(), String> {
+            Ok(())
+        }
+        async fn build(&self, _build: EngineBuild) -> EngineBuildResult {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.running.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            self.running.fetch_sub(1, SeqCst);
+            Engine::built()
+        }
+        async fn push(&self, _: &str, _: &str, _: &PublishBinding) -> Result<String, String> {
+            unreachable!("no build here has a publish binding")
+        }
+    }
+
+    /// A build host whose engine is `engine`.
+    fn slow_host(fixture: &Fixture, engine: Arc<SlowEngine>) -> RunImageBuildUseCase {
+        RunImageBuildUseCase::new(
+            "node-7",
+            fixture.config.clone(),
+            Arc::new(States(None)),
+            engine,
+            Arc::new(Sources(fixture.dir.path().to_path_buf())),
+            Arc::new(Bindings(None)),
+            fixture.networks.clone(),
+            fixture.minutes.clone(),
+        )
+    }
+
+    /// ADR-174 D7, Update of 2026-12-24 (second): side by side, two builds
+    /// could take twice the limit.
+    #[tokio::test]
+    async fn two_builds_never_run_at_one_time_on_a_build_host() {
+        let fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let engine = Arc::new(SlowEngine::default());
+        let host = slow_host(&fixture, engine.clone());
+        let (first, second) = tokio::join!(host.run(input()), host.run(input()));
+        for output in [first, second] {
+            assert!(
+                matches!(output.outcome, ImageBuildOutcome::Built { .. }),
+                "{output:?}"
+            );
+        }
+        assert_eq!(engine.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_build_whose_time_runs_out_behind_another_build_says_so() {
+        let fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let engine = Arc::new(SlowEngine::default());
+        let host = slow_host(&fixture, engine.clone());
+        let mut hurried = input();
+        hurried.timeout = Some(Duration::from_millis(100));
+        let (_, behind) = tokio::join!(host.run(input()), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            host.run(hurried).await
+        });
+        assert!(
+            matches!(&behind.outcome, ImageBuildOutcome::TimedOut(s)
+                if s.contains("waited for another build") && s.contains("node-7")),
+            "{behind:?}"
+        );
+    }
+
+    /// An engine that never answers: when asked to show its limit, or, once
+    /// it has built, when asked to push.
+    struct SilentEngine {
+        shows_its_limit: bool,
+    }
+
+    #[async_trait]
+    impl ImageEngine for SilentEngine {
+        async fn mode(&self) -> Result<EngineMode, String> {
+            Ok(EngineMode::Rootless)
+        }
+        async fn clear(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn holds(&self, _limits: BuildLimits) -> Result<(), String> {
+            if self.shows_its_limit {
+                return Ok(());
+            }
+            std::future::pending().await
+        }
+        async fn build(&self, _build: EngineBuild) -> EngineBuildResult {
+            Engine::built()
+        }
+        async fn push(&self, _: &str, _: &str, _: &PublishBinding) -> Result<String, String> {
+            std::future::pending().await
+        }
+    }
+
+    /// Every later build on the host waits for the turn, so what holds it ends
+    /// at the state's timeout, whatever the engine does.
+    #[tokio::test]
+    async fn an_engine_that_never_answers_holds_the_turn_no_longer_than_the_timeout() {
+        let fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        for (shows_its_limit, said) in [(true, "its push to"), (false, "did not show")] {
+            let host = RunImageBuildUseCase::new(
+                "node-7",
+                fixture.config.clone(),
+                Arc::new(States(None)),
+                Arc::new(SilentEngine { shows_its_limit }),
+                Arc::new(Sources(fixture.dir.path().to_path_buf())),
+                Arc::new(Bindings(Some(PublishBinding {
+                    registry: "registry.example.com".to_string(),
+                    username: "ci".to_string(),
+                    password: "not-shown".to_string(),
+                    source_tag: None,
+                }))),
+                fixture.networks.clone(),
+                fixture.minutes.clone(),
+            );
+            // The second one is given the turn the first one held.
+            for _ in 0..2 {
+                let mut hurried = input();
+                hurried.timeout = Some(Duration::from_millis(300));
+                let output = tokio::time::timeout(Duration::from_secs(10), host.run(hurried))
+                    .await
+                    .expect("the build ends at its timeout");
+                assert!(
+                    matches!(&output.outcome, ImageBuildOutcome::TimedOut(s) if s.contains(said)),
+                    "{output:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_build_whose_program_was_killed_names_the_limit_and_the_field_to_raise() {
+        let failed = |log: &str| {
+            Engine::new(
+                EngineMode::Rootless,
+                EngineBuildResult::Failed {
+                    log: log.to_string(),
+                },
+            )
+        };
+        for log in [
+            "process didn't exit successfully: `rustc` (signal: 9, SIGKILL: kill)\n",
+            "error: building at STEP \"RUN make\": while running runtime: exit status 137\n",
+        ] {
+            let output = Fixture::new(&pinned(), failed(log))
+                .use_case()
+                .run(input())
+                .await;
+            assert!(
+                matches!(&output.outcome, ImageBuildOutcome::Failed(s)
+                    if s.contains("2 GiB") && s.contains("spec.image_builds.memory")),
+                "{output:?}"
+            );
+        }
+        let output = Fixture::new(&pinned(), failed("error: exit status 1\n"))
+            .use_case()
+            .run(input())
+            .await;
+        assert!(
+            matches!(&output.outcome, ImageBuildOutcome::Failed(s) if !s.contains("GiB")),
+            "a failure of another kind does not speak of memory: {output:?}"
+        );
     }
 
     fn file(bytes: &[u8], mode: u32) -> VerifiedFile {

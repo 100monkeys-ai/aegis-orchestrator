@@ -3867,6 +3867,15 @@ mod tests {
             async fn mode(&self) -> Result<crate::domain::image_build::EngineMode, String> {
                 unreachable!("the build is refused before the engine is asked")
             }
+            async fn clear(&self) -> Result<(), String> {
+                unreachable!("the build is refused before the engine is cleared")
+            }
+            async fn holds(
+                &self,
+                _limits: crate::domain::image_build::BuildLimits,
+            ) -> Result<(), String> {
+                unreachable!("the build is refused before the engine shows its limit")
+            }
             async fn build(&self, _build: EngineBuild) -> EngineBuildResult {
                 unreachable!("the build is refused before the engine builds")
             }

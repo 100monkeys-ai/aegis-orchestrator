@@ -8,8 +8,9 @@
 //!   API, which builds daemonless inside the engine's user namespace (D1);
 //!   it reports itself rootless or not, is never told to pull a tag (D4),
 //!   attaches the build's `RUN` containers to no network or to the run's
-//!   step network at the build's own address (D5), and pushes only what it
-//!   is asked to (D6);
+//!   step network at the build's own address (D5), holds each to the
+//!   build's memory and CPU, which it shows once before it builds, and ends
+//!   them all with the build (D7), and pushes only what it is asked to (D6);
 //! - [`RecordedRunStates`]: the state the worker names, read against the
 //!   run's registered workflow;
 //! - [`RegisteredPublishBindings`]: the publish binding of the Carbon tree
@@ -27,17 +28,20 @@
 //! The source is the run's tree as its start materialized it, read by the
 //! tool invocation service's `BuildSources` (D3).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bollard::auth::DockerCredentials;
-use bollard::models::{ContainerCreateBody, HostConfig, NetworkingConfig};
+use bollard::models::{
+    ContainerCreateBody, HostConfig, NetworkingConfig, SystemInfoCgroupVersionEnum,
+};
 use bollard::query_parameters::{
     BuildImageOptions, BuildImageOptionsBuilder, CreateContainerOptions, CreateImageOptionsBuilder,
-    InspectContainerOptions, InspectImageOptions, PushImageOptionsBuilder, RemoveContainerOptions,
+    InspectContainerOptions, InspectImageOptions, KillContainerOptions,
+    ListContainersOptionsBuilder, PushImageOptionsBuilder, RemoveContainerOptions,
     RemoveImageOptionsBuilder, StartContainerOptions, TagImageOptionsBuilder,
 };
 use bollard::Docker;
@@ -47,11 +51,11 @@ use serde_json::Value;
 use crate::application::run_container_step::StepNetworks;
 use crate::application::run_image_build::{
     BuildMinutes, BuildNetwork, EngineBuild, EngineBuildResult, ImageEngine, PublishBinding,
-    PublishBindings, RunStates,
+    PublishBindings, RunStates, SourceCheckout,
 };
 use crate::domain::execution::ExecutionId;
 use crate::domain::execution_token::CARBON_PIPELINE_INPUT_KEY;
-use crate::domain::image_build::EngineMode;
+use crate::domain::image_build::{BuildLimits, EngineMode};
 use crate::domain::network_policy::NetworkPolicy;
 use crate::domain::proposed_run::is_proposed;
 use crate::domain::publish_binding::{
@@ -59,6 +63,7 @@ use crate::domain::publish_binding::{
     USERNAME_FIELD,
 };
 use crate::domain::repository::{WorkflowExecutionRepository, WorkflowRepository};
+use crate::domain::run_tree::VerifiedFile;
 use crate::domain::runtime::RunEndpoint;
 use crate::domain::secrets::AccessContext;
 use crate::domain::tenant::TenantId;
@@ -91,7 +96,7 @@ pub fn engine_mode(security_options: Option<&[String]>) -> EngineMode {
 /// never told to pull. `networkmode` holds one of Podman's own words, for it
 /// reads any other, `none` and a network's name among them, as its default;
 /// an engine that is not Podman knows no network of that name and fails the
-/// build. Where they are attached is `network_query`'s.
+/// build. Where they are attached is `namespace_query`'s.
 pub fn build_options(build: &EngineBuild, dockerfile: &str) -> BuildImageOptions {
     let network = match &build.network {
         BuildNetwork::None => "NetworkDisabled",
@@ -130,20 +135,39 @@ pub fn build_options(build: &EngineBuild, dockerfile: &str) -> BuildImageOptions
 }
 
 /// What Podman's build API takes and [`BuildImageOptions`] cannot say, as a
-/// query (D5): the network namespace of the build's `RUN` containers, a new
-/// one with nothing in it or the one `held` names, and with it the network
-/// layer as their DNS server. A build that names no namespace has the
-/// host's.
-fn network_query(held: Option<&HeldNamespace>) -> String {
-    let mut namespace = serde_json::json!({"Name": "network", "Host": false});
+/// query: the process namespace of the build's `RUN` containers, `held`'s (D7),
+/// and their network namespace (D5), a new one with nothing in it or `held`'s,
+/// and with that the network layer as their DNS server. A build that names no
+/// network namespace has the host's.
+fn namespace_query(held: &HeldNamespaces) -> String {
+    let mut network = serde_json::json!({"Name": "network", "Host": false});
+    let processes = serde_json::json!({"Name": "pid", "Host": false, "Path": held.processes});
     let mut query = url::form_urlencoded::Serializer::new(String::new());
-    if let Some(held) = held {
-        namespace["Path"] = Value::from(held.path.as_str());
-        let servers = serde_json::json!([held.nal_address.to_string()]);
+    if let Some((path, nal_address)) = &held.network {
+        network["Path"] = Value::from(path.as_str());
+        let servers = serde_json::json!([nal_address.to_string()]);
         query.append_pair("dnsservers", &servers.to_string());
     }
-    query.append_pair("nsoptions", &Value::from(vec![namespace]).to_string());
+    let namespaces = Value::from(vec![network, processes]);
+    query.append_pair("nsoptions", &namespaces.to_string());
     query.finish()
+}
+
+/// The most each `RUN` container of a build may use, as a query (D7, Update
+/// of 2026-12-24, second); [`BuildImageOptions`] holds no memory of 2 GiB or
+/// more. `memswap` is memory and swap together, so no swap is added, and one
+/// job runs one `RUN` at a time.
+fn limits_query(limits: BuildLimits) -> String {
+    const PERIOD_MICROS: u64 = 100_000;
+    let memory = limits.memory_bytes.to_string();
+    let quota = u64::from(limits.cpu_millis) * PERIOD_MICROS / 1_000;
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("memory", &memory)
+        .append_pair("memswap", &memory)
+        .append_pair("cpuperiod", &PERIOD_MICROS.to_string())
+        .append_pair("cpuquota", &quota.to_string())
+        .append_pair("jobs", "1")
+        .finish()
 }
 
 /// `request` with `query` joined to its own.
@@ -158,6 +182,28 @@ fn with_query<B>(mut request: hyper::Request<B>, query: &str) -> hyper::Request<
     parts.path_and_query = Some(joined.parse().expect("an encoded query is a valid one"));
     *request.uri_mut() = hyper::Uri::from_parts(parts).expect("only the query has changed");
     request
+}
+
+/// The limit a build's output shows: a line that is a number of bytes, or
+/// `max`, which is no limit.
+fn shown_limit(log: &str) -> Option<&str> {
+    log.lines()
+        .map(str::trim)
+        .find(|line| *line == "max" || line.parse::<u64>().is_ok())
+}
+
+/// The end of a failed build's output, on one line: its last three lines that
+/// say anything, since an engine's error ends with an empty one.
+fn last_words(log: &str) -> String {
+    let said: Vec<&str> = log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if said.is_empty() {
+        return "the engine printed nothing".to_string();
+    }
+    said[said.len().saturating_sub(3)..].join("; ")
 }
 
 /// The manifest digest a registry's push status names (`<tag>: digest:
@@ -225,91 +271,256 @@ impl crate::domain::image_build::LocalImages for DockerLocalImages {
 /// no build daemon of its own.
 pub struct NodeImageEngine {
     docker: Docker,
-    /// The image whose `sleep` holds a networked build's namespace.
+    /// The image whose shell holds a build's namespaces, and shows a build's
+    /// limit.
     holder_image: String,
+    /// Whose holders these are: the node's id, the same after a restart.
+    owner: String,
+    /// How long what a build was running may take to end.
+    end_timeout: Duration,
+    /// The limits a build was last seen to run under.
+    held_limits: std::sync::Mutex<Option<BuildLimits>>,
 }
 
-/// How long a build with no timeout may have its namespace.
+/// The name of the image a build makes to show its limit.
+const LIMIT_TAG: &str = "localhost/aegis-build-limit";
+
+/// The longest such a build may take.
+const LIMIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a build with no timeout may have its namespaces.
 const UNBOUNDED_HOLD: Duration = Duration::from_secs(24 * 3600);
 
-/// How long past its build's timeout a namespace is held.
-const HOLD_MARGIN: Duration = Duration::from_secs(60);
+/// How long past its build's timeout its namespaces are held: they are made
+/// before the build context is packed, which may take minutes.
+const HOLD_MARGIN: Duration = Duration::from_secs(600);
 
-/// A network namespace on a run's step network, at the build's address, held
-/// by a container that only sleeps. A rootless Buildah joins no network by
-/// name, but it does join a namespace by its path (D5).
-struct HeldNamespace {
+/// How long what a build was running may take to end: a killed program ends at
+/// once, unless the kernel holds it.
+const END_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most memory, the most processes and the most of a CPU, a tenth, a
+/// build's holder may use: its shell and one `sleep`.
+const HOLDER_MEMORY_BYTES: i64 = 32 * 1_048_576;
+const HOLDER_PROCESSES: i64 = 16;
+const HOLDER_CPU_PERIOD_MICROS: i64 = 100_000;
+const HOLDER_CPU_QUOTA_MICROS: i64 = 10_000;
+
+/// The label of a build's holder; its value is the node whose core made it.
+const HOLDER_LABEL: &str = "aegis.build-holder";
+
+/// The namespaces a build's `RUN` containers join, held by a container that
+/// only waits. Podman offers no way to end a build: it goes on with one whose
+/// request was closed. But the kernel ends every program in a process namespace
+/// whose first process ends, here the holder's, and lets that one go only once
+/// the others are gone; and a `RUN` cannot join a namespace that has ended, so
+/// the build fails at its next (D7).
+struct HeldNamespaces {
     docker: Docker,
-    /// The holder's id, until it is removed.
-    holder: Option<String>,
-    path: String,
-    nal_address: std::net::Ipv4Addr,
+    holder: String,
+    /// Whether the holder was already asked to end.
+    released: bool,
+    end_timeout: Duration,
+    /// The process namespace, by its path on the engine's host.
+    processes: String,
+    /// The network namespace on the run's step network, at the build's address,
+    /// by its path, and the network layer's address there; `None`: the build
+    /// has no network. A rootless Buildah joins no network by name (D5).
+    network: Option<(String, std::net::Ipv4Addr)>,
 }
 
-impl HeldNamespace {
-    /// Remove the holder, and its namespace with it.
-    async fn release(mut self) {
-        if let Some(holder) = self.holder.take() {
-            remove_holder(&self.docker, &holder).await;
-        }
+impl HeldNamespaces {
+    /// End the holder, and with it all the build runs.
+    async fn release(mut self) -> Result<(), String> {
+        let ended = end_holder(&self.docker, &self.holder, self.end_timeout).await;
+        self.released = true;
+        ended
     }
 }
 
-impl Drop for HeldNamespace {
-    /// A build whose caller went away releases its namespace too.
+impl Drop for HeldNamespaces {
+    /// A build whose caller went away releases its namespaces too. The next
+    /// build waits for it ([`ImageEngine::clear`]).
     fn drop(&mut self) {
-        if let Some(holder) = self.holder.take() {
-            let docker = self.docker.clone();
-            tokio::spawn(async move { remove_holder(&docker, &holder).await });
+        if !self.released {
+            let (docker, holder) = (self.docker.clone(), self.holder.clone());
+            let end_timeout = self.end_timeout;
+            tokio::spawn(async move {
+                if let Err(e) = end_holder(&docker, &holder, end_timeout).await {
+                    tracing::warn!(error = %e, "a build whose caller went away was not ended");
+                }
+            });
         }
     }
 }
 
-async fn remove_holder(docker: &Docker, holder: &str) {
+/// End `holder`, and with it every program in its process namespace. `Ok` once
+/// the engine shows that it has ended, or knows it no more.
+async fn end_holder(docker: &Docker, holder: &str, within: Duration) -> Result<(), String> {
+    let ending = async {
+        loop {
+            let options = KillContainerOptions {
+                signal: "SIGKILL".to_string(),
+            };
+            // It may have ended already; what it is now is asked next.
+            let _ = docker.kill_container(holder, Some(options)).await;
+            match docker
+                .inspect_container(holder, None::<InspectContainerOptions>)
+                .await
+            {
+                Ok(shown) => {
+                    let state = shown.state.unwrap_or_default();
+                    if state.running == Some(false) && state.pid.unwrap_or(0) == 0 {
+                        return;
+                    }
+                }
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => return,
+                Err(e) => tracing::debug!(holder, error = %e, "a build's holder was not shown"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    if tokio::time::timeout(within, ending).await.is_err() {
+        return Err(format!(
+            "a program of the build that container {holder} holds still runs {} seconds after it was killed",
+            within.as_secs()
+        ));
+    }
     let options = RemoveContainerOptions {
         force: true,
         ..Default::default()
     };
+    // The engine removes an ended holder by itself, mostly first.
     if let Err(e) = docker.remove_container(holder, Some(options)).await {
-        tracing::warn!(holder, error = %e, "a build's network namespace was not removed");
+        tracing::debug!(holder, error = %e, "a build's holder was already removed");
     }
+    Ok(())
 }
 
 impl NodeImageEngine {
-    pub fn new(docker: Docker, holder_image: impl Into<String>) -> Self {
+    /// `owner` is the node's id: a core ends the builds left by an earlier core
+    /// of the same node, and no other's.
+    pub fn new(docker: Docker, holder_image: impl Into<String>, owner: impl Into<String>) -> Self {
         Self {
             docker,
             holder_image: holder_image.into(),
+            owner: owner.into(),
+            end_timeout: END_TIMEOUT,
+            held_limits: std::sync::Mutex::new(None),
         }
     }
 
-    /// Hold a namespace at `endpoint` for a build of at most `timeout`. The
+    /// The output of a build under `limits` whose one `RUN` prints the memory
+    /// limit of its own control group. `show` is new each time, so the engine
+    /// has no layer to answer from.
+    async fn show_limit(&self, limits: BuildLimits) -> Result<String, String> {
+        let show = uuid::Uuid::new_v4();
+        let text = format!(
+            "FROM {}\nUSER 0\nENV AEGIS_SHOW={show}\nRUN cat \"/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max\"\n",
+            self.holder_image
+        );
+        let file = VerifiedFile {
+            bytes: text.into_bytes(),
+            mode: 0o644,
+        };
+        let files = BTreeMap::from([("Dockerfile".to_string(), file)]);
+        let source = SourceCheckout::written(show, files).await?;
+        let architecture = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let build = EngineBuild {
+            context_dir: source.root.clone(),
+            file: source.root.join("Dockerfile"),
+            target: None,
+            platforms: vec![format!("linux/{architecture}")],
+            build_args: BTreeMap::new(),
+            network: BuildNetwork::None,
+            tag: LIMIT_TAG.to_string(),
+            timeout: Some(LIMIT_TIMEOUT),
+            limits,
+        };
+        let result = self.build(build).await;
+        self.remove(LIMIT_TAG).await;
+        match result {
+            EngineBuildResult::Built { log, .. } => Ok(log),
+            EngineBuildResult::Failed { log } => Err(format!(
+                "a build that shows its limit failed: {}",
+                last_words(&log)
+            )),
+            EngineBuildResult::TimedOut { .. } => {
+                Err("a build that shows its limit did not end in time".to_string())
+            }
+        }
+    }
+
+    /// Why the engine does not hold a limit: `seen`, after the name of its
+    /// host's cgroup version where that alone explains it.
+    async fn unheld(&self, seen: String) -> String {
+        let info = self.docker.info().await.ok();
+        match info.and_then(|info| info.cgroup_version) {
+            Some(SystemInfoCgroupVersionEnum::_1) => format!(
+                "it runs on cgroup v1, where a rootless engine has no memory controller, and needs a host with cgroup v2; {seen}"
+            ),
+            _ => seen,
+        }
+    }
+
+    /// Hold the namespaces of a build on `network` of at most `timeout`. The
     /// holder has no capability and ends by itself past that time, so one
-    /// this process could not remove does not stay.
+    /// this process could not end does not stay. Its shell is the first process
+    /// there, which no `RUN` can kill and which has to collect what a `RUN`
+    /// leaves; a `sleep` would not. It reads the time without a program of its
+    /// own, and sleeps again when a `RUN` kills its `sleep`.
     async fn hold(
         &self,
-        endpoint: &RunEndpoint,
+        network: &BuildNetwork,
         timeout: Option<Duration>,
-    ) -> Result<HeldNamespace, String> {
+    ) -> Result<HeldNamespaces, String> {
+        let endpoint = match network {
+            BuildNetwork::None => None,
+            BuildNetwork::Step(endpoint) => Some(endpoint),
+        };
         let limit = timeout.unwrap_or(UNBOUNDED_HOLD) + HOLD_MARGIN;
         let body = ContainerCreateBody {
             image: Some(self.holder_image.clone()),
-            entrypoint: Some(vec!["sleep".to_string(), limit.as_secs().to_string()]),
+            entrypoint: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "read -r up _ </proc/uptime; end=$((${{up%.*}} + {})); while [ \"${{up%.*}}\" -lt \"$end\" ]; do sleep 10 & wait; read -r up _ </proc/uptime; done",
+                    limit.as_secs()
+                ),
+            ]),
             cmd: Some(Vec::new()),
             user: Some("65534:65534".to_string()),
+            labels: Some(HashMap::from([(
+                HOLDER_LABEL.to_string(),
+                self.owner.clone(),
+            )])),
             host_config: Some(HostConfig {
-                network_mode: Some(endpoint.network.clone()),
+                network_mode: Some(
+                    endpoint.map_or_else(|| "none".to_string(), |step| step.network.clone()),
+                ),
                 privileged: Some(false),
                 cap_drop: Some(vec!["ALL".to_string()]),
                 security_opt: Some(vec!["no-new-privileges".to_string()]),
                 readonly_rootfs: Some(true),
+                memory: Some(HOLDER_MEMORY_BYTES),
+                memory_swap: Some(HOLDER_MEMORY_BYTES),
+                pids_limit: Some(HOLDER_PROCESSES),
+                cpu_period: Some(HOLDER_CPU_PERIOD_MICROS),
+                cpu_quota: Some(HOLDER_CPU_QUOTA_MICROS),
                 auto_remove: Some(true),
                 ..Default::default()
             }),
-            networking_config: Some(NetworkingConfig {
+            networking_config: endpoint.map(|step| NetworkingConfig {
                 endpoints_config: Some(HashMap::from([(
-                    endpoint.network.clone(),
-                    endpoint_settings(Some(endpoint.address)),
+                    step.network.clone(),
+                    endpoint_settings(Some(step.address)),
                 )])),
             }),
             ..Default::default()
@@ -328,34 +539,52 @@ impl NodeImageEngine {
         let id = created
             .map_err(|e| format!("its holder ({}): {e}", self.holder_image))?
             .id;
-        let mut held = HeldNamespace {
+        let mut held = HeldNamespaces {
             docker: docker.clone(),
-            holder: Some(id.clone()),
-            path: String::new(),
-            nal_address: endpoint.nal_address,
+            holder: id.clone(),
+            released: false,
+            end_timeout: self.end_timeout,
+            processes: String::new(),
+            network: None,
         };
-        let path = async {
+        let namespaces = async {
             docker
                 .start_container(&id, None::<StartContainerOptions>)
                 .await
                 .map_err(|e| format!("its holder did not start: {e}"))?;
-            docker
+            let shown = docker
                 .inspect_container(&id, None::<InspectContainerOptions>)
                 .await
-                .map_err(|e| format!("its holder could not be read: {e}"))?
+                .map_err(|e| format!("its holder could not be read: {e}"))?;
+            let pid = shown
+                .state
+                .and_then(|state| state.pid)
+                .filter(|pid| *pid > 0)
+                .ok_or_else(|| "the engine names no process of its holder".to_string())?;
+            let processes = format!("/proc/{pid}/ns/pid");
+            let Some(step) = endpoint else {
+                return Ok((processes, None));
+            };
+            let path = shown
                 .network_settings
                 .and_then(|settings| settings.sandbox_key)
                 .filter(|path| path.starts_with('/'))
-                .ok_or_else(|| "the engine names no network namespace for its holder".to_string())
+                .ok_or_else(|| {
+                    "the engine names no network namespace for its holder".to_string()
+                })?;
+            Ok::<_, String>((processes, Some((path, step.nal_address))))
         }
         .await;
-        match path {
-            Ok(path) => {
-                held.path = path;
+        match namespaces {
+            Ok((processes, network)) => {
+                held.processes = processes;
+                held.network = network;
                 Ok(held)
             }
             Err(e) => {
-                held.release().await;
+                if let Err(left) = held.release().await {
+                    tracing::warn!(error = %left, "a build's holder was not ended");
+                }
                 Err(e)
             }
         }
@@ -373,11 +602,12 @@ impl NodeImageEngine {
         Ok(())
     }
 
-    /// Remove `tag`'s image, as a build stopped at its timeout leaves it.
+    /// Remove `tag`'s image: what a build stopped at its timeout leaves, or
+    /// one that showed its limit.
     async fn remove(&self, tag: &str) {
         let options = RemoveImageOptionsBuilder::new().force(true).build();
         if let Err(e) = self.docker.remove_image(tag, Some(options), None).await {
-            tracing::debug!(tag, error = %e, "a timed-out build left no image to remove");
+            tracing::debug!(tag, error = %e, "the build left no image to remove");
         }
     }
 }
@@ -389,22 +619,71 @@ impl ImageEngine for NodeImageEngine {
         Ok(engine_mode(info.security_options.as_deref()))
     }
 
-    async fn build(&self, build: EngineBuild) -> EngineBuildResult {
-        let held = match &build.network {
-            BuildNetwork::None => None,
-            BuildNetwork::Step(endpoint) => match self.hold(endpoint, build.timeout).await {
-                Ok(held) => Some(held),
-                Err(e) => {
-                    let log = format!("the build's network could not be made: {e}\n");
-                    return EngineBuildResult::Failed { log };
-                }
-            },
+    /// Every build runs beside a holder that names this node, so what is left of
+    /// one is found by it.
+    async fn clear(&self) -> Result<(), String> {
+        let mine = format!("{HOLDER_LABEL}={}", self.owner);
+        let options = ListContainersOptionsBuilder::new()
+            .all(true)
+            .filters(&HashMap::from([("label".to_string(), vec![mine])]))
+            .build();
+        let left = self
+            .docker
+            .list_containers(Some(options))
+            .await
+            .map_err(|e| format!("the engine did not say what is left: {e}"))?;
+        for holder in left.into_iter().filter_map(|holder| holder.id) {
+            tracing::warn!(holder, "an earlier build is ended");
+            end_holder(&self.docker, &holder, self.end_timeout).await?;
+        }
+        Ok(())
+    }
+
+    /// Asked of the engine once for each limit while it holds; an engine that
+    /// did not hold it is asked again at the next build.
+    async fn holds(&self, limits: BuildLimits) -> Result<(), String> {
+        let known = *self.held_limits.lock().unwrap_or_else(|e| e.into_inner());
+        if known == Some(limits) {
+            return Ok(());
+        }
+        let log = match self.show_limit(limits).await {
+            Ok(log) => log,
+            Err(seen) => return Err(self.unheld(seen).await),
         };
-        let query = network_query(held.as_ref());
-        let result = self.build_in(build, query).await;
-        // Its address is another container's once the build is answered.
-        if let Some(held) = held {
-            held.release().await;
+        let expected = limits.memory_bytes.to_string();
+        if !log.lines().any(|line| line.trim() == expected) {
+            let seen = format!(
+                "a build under that limit found '{}' instead",
+                shown_limit(&log).unwrap_or("nothing")
+            );
+            return Err(self.unheld(seen).await);
+        }
+        *self.held_limits.lock().unwrap_or_else(|e| e.into_inner()) = Some(limits);
+        Ok(())
+    }
+
+    async fn build(&self, build: EngineBuild) -> EngineBuildResult {
+        let held = match self.hold(&build.network, build.timeout).await {
+            Ok(held) => held,
+            Err(e) => {
+                let log = format!("the build's namespaces could not be made: {e}\n");
+                return EngineBuildResult::Failed { log };
+            }
+        };
+        let tag = build.tag.clone();
+        let query = namespace_query(&held);
+        let mut result = self.build_in(build, query).await;
+        // Once the build is answered its address is another container's, and the
+        // next build may start.
+        let ended = held.release().await;
+        if let Err(left) = &ended {
+            tracing::warn!(error = %left, "a build has ended and its programs have not");
+        }
+        if let EngineBuildResult::TimedOut { log } = &mut result {
+            if let Err(left) = ended {
+                log.push_str(&format!("{left}\n"));
+            }
+            self.remove(&tag).await;
         }
         result
     }
@@ -453,6 +732,7 @@ impl NodeImageEngine {
             }
         };
         let options = build_options(&build, &dockerfile);
+        let query = format!("{query}&{}", limits_query(build.limits));
         let docker = &self.docker;
         // Only this request is sent through `builder`.
         let builder = docker
@@ -487,10 +767,7 @@ impl NodeImageEngine {
             None => Some(building.await),
         };
         match finished {
-            None => {
-                self.remove(&build.tag).await;
-                return EngineBuildResult::TimedOut { log };
-            }
+            None => return EngineBuildResult::TimedOut { log },
             Some(false) => return EngineBuildResult::Failed { log },
             Some(true) => {}
         }
@@ -817,6 +1094,7 @@ mod tests {
             network,
             tag: "localhost/aegis-run/x/app".to_string(),
             timeout: None,
+            limits: BuildLimits::default(),
         }
     }
 
@@ -857,8 +1135,39 @@ mod tests {
     type Sent = (String, String, HashMap<String, String>, Value);
 
     /// An engine on loopback that answers what Podman's API does and records
-    /// each request. Its holder container has the namespace `sandbox`.
+    /// each request. Its holder container has the network namespace `sandbox`
+    /// and ends when it is killed.
     async fn engine(sandbox: &'static str) -> (NodeImageEngine, Arc<std::sync::Mutex<Vec<Sent>>>) {
+        engine_showing(sandbox, None).await
+    }
+
+    /// [`engine`], whose builds print `shown` as their memory limit; `None`:
+    /// the limit they were asked for with.
+    async fn engine_showing(
+        sandbox: &'static str,
+        shown: Option<&'static str>,
+    ) -> (NodeImageEngine, Arc<std::sync::Mutex<Vec<Sent>>>) {
+        engine_on("2", sandbox, shown).await
+    }
+
+    /// [`engine_showing`] on a host of cgroup version `cgroup`. What it shows
+    /// after `error:` is the engine's error, and the build fails with it.
+    async fn engine_on(
+        cgroup: &'static str,
+        sandbox: &'static str,
+        shown: Option<&'static str>,
+    ) -> (NodeImageEngine, Arc<std::sync::Mutex<Vec<Sent>>>) {
+        engine_with(cgroup, sandbox, shown, true).await
+    }
+
+    /// [`engine_on`], whose holder container ends when it is killed only where
+    /// `ends` says so.
+    async fn engine_with(
+        cgroup: &'static str,
+        sandbox: &'static str,
+        shown: Option<&'static str>,
+        ends: bool,
+    ) -> (NodeImageEngine, Arc<std::sync::Mutex<Vec<Sent>>>) {
         use axum::http::{Method, StatusCode, Uri};
         let sent = Arc::new(std::sync::Mutex::new(Vec::<Sent>::new()));
         let seen = sent.clone();
@@ -867,7 +1176,7 @@ mod tests {
             async move {
                 let path = uri.path().to_string();
                 let query = uri.query().unwrap_or_default();
-                let query = url::form_urlencoded::parse(query.as_bytes())
+                let query: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
                     .into_owned()
                     .collect();
                 let asked = serde_json::from_slice(&asked).unwrap_or(Value::Null);
@@ -875,11 +1184,42 @@ mod tests {
                     let created = serde_json::json!({"Id": "holder", "Warnings": []});
                     (StatusCode::CREATED, created.to_string())
                 } else if path.ends_with("/containers/holder/json") {
-                    let network = serde_json::json!({"SandboxKey": sandbox});
-                    let shown = serde_json::json!({"Id": "holder", "NetworkSettings": network});
+                    // Each build has a holder of its own, under the same id.
+                    let killed = seen
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .rev()
+                        .map(|(_, path, _, _)| path)
+                        .find(|path| path.ends_with("/kill") || path.ends_with("/create"))
+                        .is_some_and(|path| path.ends_with("/kill"));
+                    let shown = if ends && killed {
+                        serde_json::json!({"Id": "holder", "State": {"Running": false, "Pid": 0}})
+                    } else {
+                        serde_json::json!({
+                            "Id": "holder",
+                            "State": {"Running": true, "Pid": 4242},
+                            "NetworkSettings": {"SandboxKey": sandbox}
+                        })
+                    };
                     (StatusCode::OK, shown.to_string())
+                } else if path.ends_with("/containers/json") {
+                    let left = serde_json::json!([{"Id": "holder"}]);
+                    (StatusCode::OK, left.to_string())
                 } else if path.ends_with("/build") {
-                    (StatusCode::OK, "{\"stream\":\"STEP 1/1\"}\n".to_string())
+                    let asked_for = query.get("memory").map(String::as_str);
+                    let limit = shown.or(asked_for).unwrap_or_default();
+                    let step = match limit.strip_prefix("error:") {
+                        Some(error) => serde_json::json!({
+                            "error": error,
+                            "errorDetail": {"message": error}
+                        }),
+                        None => serde_json::json!({"stream": format!("STEP 1/1\n{limit}\n")}),
+                    };
+                    (StatusCode::OK, format!("{step}\n"))
+                } else if path.ends_with("/info") {
+                    let info = serde_json::json!({ "CgroupVersion": cgroup });
+                    (StatusCode::OK, info.to_string())
                 } else if path.contains("/images/") {
                     let image = serde_json::json!({"Id": format!("sha256:{}", "2".repeat(64))});
                     (StatusCode::OK, image.to_string())
@@ -897,7 +1237,8 @@ mod tests {
         let app = axum::Router::new().fallback(answer);
         tokio::spawn(async move { axum::serve(listener, app).await });
         let docker = Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION).unwrap();
-        (NodeImageEngine::new(docker, "holder-image:1"), sent)
+        let engine = NodeImageEngine::new(docker, "holder-image:1", "node-7");
+        (engine, sent)
     }
 
     /// A build of an empty context, on `network`.
@@ -934,7 +1275,8 @@ mod tests {
         let started = at("POST", "/containers/holder/start");
         let built = at("POST", "/build");
         let removed = at("DELETE", "/containers/holder");
-        assert!(created < started && started < built && built < removed);
+        let ended = at("POST", "/containers/holder/kill");
+        assert!(created < started && started < built && built < ended && ended < removed);
 
         let holder = &sent[created].3;
         assert_eq!(holder["Image"], "holder-image:1");
@@ -950,11 +1292,14 @@ mod tests {
         let namespaces: Value = serde_json::from_str(&query["nsoptions"]).unwrap();
         assert_eq!(
             namespaces,
-            serde_json::json!([{
-                "Name": "network",
-                "Host": false,
-                "Path": "/run/user/1000/netns/netns-1"
-            }])
+            serde_json::json!([
+                {
+                    "Name": "network",
+                    "Host": false,
+                    "Path": "/run/user/1000/netns/netns-1"
+                },
+                {"Name": "pid", "Host": false, "Path": "/proc/4242/ns/pid"}
+            ])
         );
         assert_eq!(query["dnsservers"], "[\"10.9.0.1\"]");
         assert_eq!(query["networkmode"], "NetworkEnabled");
@@ -972,9 +1317,19 @@ mod tests {
             "{result:?}"
         );
         let sent = sent.lock().unwrap();
-        assert!(sent
+        let (_, _, _, holder) = sent
             .iter()
-            .all(|(_, path, _, _)| !path.contains("/containers/")));
+            .find(|(_, path, _, _)| path.ends_with("/containers/create"))
+            .expect("a build with no network has a holder too");
+        assert_eq!(holder["HostConfig"]["NetworkMode"], "none");
+        assert_eq!(holder["Labels"][HOLDER_LABEL], "node-7");
+        // A `RUN` may take the holder's user: what it could run in there is
+        // held too.
+        assert_eq!(holder["HostConfig"]["Memory"], 32 * 1_048_576);
+        assert_eq!(holder["HostConfig"]["MemorySwap"], 32 * 1_048_576);
+        assert_eq!(holder["HostConfig"]["PidsLimit"], 16);
+        assert_eq!(holder["HostConfig"]["CpuPeriod"], 100_000);
+        assert_eq!(holder["HostConfig"]["CpuQuota"], 10_000);
         let (_, _, query, _) = sent
             .iter()
             .find(|(_, path, _, _)| path.ends_with("/build"))
@@ -983,9 +1338,303 @@ mod tests {
         let namespaces: Value = serde_json::from_str(&query["nsoptions"]).unwrap();
         assert_eq!(
             namespaces,
-            serde_json::json!([{"Name": "network", "Host": false}])
+            serde_json::json!([
+                {"Name": "network", "Host": false},
+                {"Name": "pid", "Host": false, "Path": "/proc/4242/ns/pid"}
+            ])
         );
         assert!(!query.contains_key("dnsservers"));
+    }
+
+    #[tokio::test]
+    async fn what_an_earlier_build_left_is_ended_by_its_label() {
+        let (engine, sent) = engine("").await;
+        assert_eq!(engine.clear().await, Ok(()));
+        let sent = sent.lock().unwrap();
+        let (_, _, query, _) = sent
+            .iter()
+            .find(|(_, path, _, _)| path.ends_with("/containers/json"))
+            .expect("the engine is asked what is left");
+        let filters: Value = serde_json::from_str(&query["filters"]).unwrap();
+        assert_eq!(
+            filters,
+            serde_json::json!({"label": [format!("{HOLDER_LABEL}=node-7")]})
+        );
+        assert_eq!(query["all"], "true");
+        assert!(sent
+            .iter()
+            .any(|(_, path, _, _)| path.ends_with("/containers/holder/kill")));
+    }
+
+    /// Asking the engine to end it is not enough: it is seen to have ended.
+    #[tokio::test]
+    async fn a_program_that_does_not_end_is_said_to_run_still() {
+        let (mut engine, _) = engine_with("2", "", None, false).await;
+        engine.end_timeout = Duration::from_millis(300);
+        let left = engine.clear().await.unwrap_err();
+        assert!(left.contains("still runs"), "{left}");
+    }
+
+    /// A rootless Podman, for a test that needs one: where
+    /// `AEGIS_TEST_PODMAN_SOCKET` names its socket. It must where
+    /// `AEGIS_TEST_PODMAN` is set, as CI sets both.
+    fn podman() -> Option<Docker> {
+        let Ok(socket) = std::env::var("AEGIS_TEST_PODMAN_SOCKET") else {
+            assert!(
+                std::env::var_os("AEGIS_TEST_PODMAN").is_none(),
+                "AEGIS_TEST_PODMAN is set and AEGIS_TEST_PODMAN_SOCKET is not"
+            );
+            eprintln!("SKIPPED: AEGIS_TEST_PODMAN_SOCKET is not set. This test ran nothing.");
+            return None;
+        };
+        Some(Docker::connect_with_unix(&socket, 120, bollard::API_DEFAULT_VERSION).unwrap())
+    }
+
+    /// An engine on `docker` whose holders are `owner`'s.
+    fn podman_engine(docker: &Docker, owner: &str) -> NodeImageEngine {
+        let image = crate::application::git_test_server::STEP_TEST_IMAGE;
+        NodeImageEngine::new(docker.clone(), image, owner)
+    }
+
+    /// A build in `dir`, with no network, of one `RUN` after the other.
+    fn build_running(dir: &Path, runs: &[String]) -> EngineBuild {
+        let mut build = build_here(dir, BuildNetwork::None);
+        // The build file below has no stage of a name.
+        build.target = None;
+        build.tag = format!("localhost/aegis-test/{}", uuid::Uuid::new_v4());
+        let image = crate::application::git_test_server::STEP_TEST_IMAGE;
+        let mut text = format!("FROM {image}\nUSER 0\nENV AEGIS_TEST={}\n", build.tag);
+        for run in runs {
+            text.push_str(&format!("RUN {run}\n"));
+        }
+        std::fs::write(dir.join("Dockerfile"), text).unwrap();
+        build
+    }
+
+    /// Whether a `sleep` of `seconds` runs, as `/proc` shows it: the tests
+    /// must see the processes of the Podman they use.
+    fn sleeps(seconds: &str) -> bool {
+        let programs = std::fs::read_dir("/proc").unwrap().flatten();
+        programs
+            .filter_map(|program| std::fs::read(program.path().join("cmdline")).ok())
+            .any(|line| {
+                let mut words = line.split(|byte| *byte == 0);
+                words.next() == Some(b"sleep".as_slice())
+                    && words.next() == Some(seconds.as_bytes())
+            })
+    }
+
+    /// Wait until [`sleeps`]; false when it does not within 40 seconds.
+    async fn seen_to_sleep(seconds: &str) -> bool {
+        for _ in 0..400 {
+            if sleeps(seconds) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// ADR-174 D7: no two builds at one time, so what a build stopped at its
+    /// timeout was running has ended before its answer. Podman goes on with a
+    /// build whose request was closed.
+    #[tokio::test]
+    async fn a_build_stopped_at_its_timeout_leaves_no_program_running() {
+        let Some(docker) = podman() else { return };
+        let engine = podman_engine(&docker, "stopped");
+        engine.pull_holder().await.unwrap();
+        // It ends by itself after two minutes, and no other program sleeps so.
+        let seconds = format!("120.{}1", std::process::id());
+        let dir = tempfile::tempdir().unwrap();
+        let mut build = build_running(dir.path(), &[format!("sleep {seconds}")]);
+        build.timeout = Some(Duration::from_secs(20));
+        let (result, seen) = tokio::join!(engine.build(build), seen_to_sleep(&seconds));
+        assert!(seen, "the build's program was never seen: {result:?}");
+        assert!(
+            matches!(result, EngineBuildResult::TimedOut { .. }),
+            "{result:?}"
+        );
+        assert!(!sleeps(&seconds), "the stopped build's program still runs");
+    }
+
+    /// A core that starts again knows its earlier build by its node's name
+    /// alone, and ends no other node's.
+    #[tokio::test]
+    async fn a_build_an_earlier_core_left_is_ended_and_another_nodes_is_not() {
+        let Some(docker) = podman() else { return };
+        let engine = podman_engine(&docker, "left");
+        engine.pull_holder().await.unwrap();
+        let seconds = format!("120.{}2", std::process::id());
+        let dir = tempfile::tempdir().unwrap();
+        let build = build_running(dir.path(), &[format!("sleep {seconds}")]);
+        let restarting = async {
+            let seen = seen_to_sleep(&seconds).await;
+            podman_engine(&docker, "another").clear().await.unwrap();
+            let kept = sleeps(&seconds);
+            podman_engine(&docker, "left").clear().await.unwrap();
+            (seen, kept, sleeps(&seconds))
+        };
+        let (result, (seen, kept, runs)) = tokio::join!(engine.build(build), restarting);
+        assert!(seen, "the build's program was never seen: {result:?}");
+        assert!(kept, "another node's core ended the build's program");
+        assert!(!runs, "the earlier core's program still runs");
+        assert!(
+            matches!(result, EngineBuildResult::Failed { .. }),
+            "{result:?}"
+        );
+    }
+
+    /// A `RUN` sees its build's holder, and as root there may kill what it
+    /// runs. The holder stays, for the next `RUN` joins its namespace.
+    #[tokio::test]
+    async fn a_run_cannot_end_its_builds_holder() {
+        let Some(docker) = podman() else { return };
+        let engine = podman_engine(&docker, "killed");
+        engine.pull_holder().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runs = [
+            "kill -9 -1; kill -9 1; kill 1; sleep 2".to_string(),
+            "true".to_string(),
+        ];
+        let result = engine.build(build_running(dir.path(), &runs)).await;
+        assert!(
+            matches!(result, EngineBuildResult::Built { .. }),
+            "{result:?}"
+        );
+        if let EngineBuildResult::Built { image_id, .. } = &result {
+            engine.remove(image_id).await;
+        }
+    }
+
+    /// The `RUN`s of a build share one process namespace; what one leaves
+    /// running still ends with it.
+    #[tokio::test]
+    async fn a_program_one_run_leaves_is_gone_at_the_next() {
+        let Some(docker) = podman() else { return };
+        let engine = podman_engine(&docker, "two-runs");
+        engine.pull_holder().await.unwrap();
+        let seconds = format!("120.{}3", std::process::id());
+        let dir = tempfile::tempdir().unwrap();
+        let runs = [
+            format!("sleep {seconds} >/dev/null 2>&1 & sleep 1; ps | grep '[s]leep {seconds}'"),
+            format!("! ps | grep '[s]leep {seconds}'"),
+        ];
+        let result = engine.build(build_running(dir.path(), &runs)).await;
+        assert!(
+            matches!(result, EngineBuildResult::Built { .. }),
+            "{result:?}"
+        );
+        assert!(!sleeps(&seconds), "a finished build's program still runs");
+        if let EngineBuildResult::Built { image_id, .. } = &result {
+            engine.remove(image_id).await;
+        }
+    }
+
+    /// ADR-174 D7, Update of 2026-12-24 (second). Podman puts these on the
+    /// container of each `RUN`; `memswap` is memory and swap together.
+    #[tokio::test]
+    async fn a_build_is_asked_for_with_its_memory_and_cpu_and_no_added_swap() {
+        let (engine, sent) = engine("").await;
+        let dir = tempfile::tempdir().unwrap();
+        let _ = engine
+            .build(build_here(dir.path(), BuildNetwork::None))
+            .await;
+        let sent = sent.lock().unwrap();
+        let (_, _, query, _) = sent
+            .iter()
+            .find(|(_, path, _, _)| path.ends_with("/build"))
+            .expect("the build is asked for");
+        let asked = |key: &str| query.get(key).map(String::as_str);
+        assert_eq!(asked("memory"), Some("2147483648"));
+        assert_eq!(asked("memswap"), Some("2147483648"));
+        assert_eq!(asked("cpuperiod"), Some("100000"));
+        assert_eq!(asked("cpuquota"), Some("100000"));
+        assert_eq!(asked("jobs"), Some("1"), "one RUN at a time");
+    }
+
+    /// How many builds the engine was asked for.
+    fn builds(sent: &std::sync::Mutex<Vec<Sent>>) -> usize {
+        let sent = sent.lock().unwrap();
+        sent.iter()
+            .filter(|(_, path, _, _)| path.ends_with("/build"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_holds_a_limit_is_asked_to_show_it_once() {
+        let (engine, sent) = engine("").await;
+        let limits = BuildLimits::default();
+        assert_eq!(engine.holds(limits).await, Ok(()));
+        assert_eq!(engine.holds(limits).await, Ok(()));
+        assert_eq!(builds(&sent), 1);
+        let other = BuildLimits {
+            cpu_millis: 500,
+            ..limits
+        };
+        assert_eq!(engine.holds(other).await, Ok(()));
+        assert_eq!(builds(&sent), 2, "another limit is shown again");
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_passes_over_the_limit_is_found_out_and_asked_again() {
+        let (engine, sent) = engine_showing("", Some("max")).await;
+        for _ in 0..2 {
+            let seen = engine.holds(BuildLimits::default()).await.unwrap_err();
+            assert!(seen.contains("'max'"), "{seen}");
+        }
+        assert_eq!(builds(&sent), 2);
+    }
+
+    /// An engine's error ends with an empty line, which says nothing.
+    const NO_LIMIT_FILE: &str = "error:cat: can't open '/sys/fs/cgroup/memory.max': No such file or directory\nwhile running runtime: exit status 1\n";
+
+    #[tokio::test]
+    async fn a_limit_that_cannot_be_shown_is_refused_with_what_the_engine_printed() {
+        let (engine, _) = engine_showing("", Some(NO_LIMIT_FILE)).await;
+        let seen = engine.holds(BuildLimits::default()).await.unwrap_err();
+        for said in ["No such file or directory", "exit status 1"] {
+            assert!(seen.contains(said), "{seen}");
+        }
+        assert!(!seen.contains("cgroup v1"), "{seen}");
+    }
+
+    #[test]
+    fn a_failed_build_that_printed_nothing_is_said_to_have() {
+        assert_eq!(last_words(" \n\n"), "the engine printed nothing");
+        assert_eq!(last_words("a\nb\n\nc\nd\n\n"), "b; c; d");
+    }
+
+    /// An operator of their own server meets this one: a rootless engine has
+    /// no memory controller on cgroup v1, whatever its version.
+    #[tokio::test]
+    async fn an_engine_on_cgroup_v1_is_refused_by_that_name() {
+        for shown in [NO_LIMIT_FILE, "max"] {
+            let (engine, _) = engine_on("1", "", Some(shown)).await;
+            let seen = engine.holds(BuildLimits::default()).await.unwrap_err();
+            assert!(
+                seen.contains("cgroup v1") && seen.contains("memory controller"),
+                "{seen}"
+            );
+        }
+    }
+
+    /// The one test here that shows a real engine setting the limit.
+    #[tokio::test]
+    async fn a_rootless_podman_holds_a_build_to_its_memory() {
+        let Some(docker) = podman() else { return };
+        // Podman 3.4's Buildah drops every limit of a rootless build
+        // (`setupRootlessSpecChanges`), so there is nothing to show.
+        let version = docker.version().await.unwrap().version.unwrap_or_default();
+        if version.starts_with("3.") {
+            eprintln!("SKIPPED: Podman {version} is older than 4. This test proved nothing.");
+            return;
+        }
+        let engine = podman_engine(&docker, "limits");
+        let limits = BuildLimits {
+            memory_bytes: 64 * 1_048_576,
+            cpu_millis: 500,
+        };
+        assert_eq!(engine.holds(limits).await, Ok(()));
     }
 
     #[tokio::test]

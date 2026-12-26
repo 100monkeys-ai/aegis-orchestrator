@@ -10,13 +10,16 @@
 //! Without `AEGIS_TEST_POSTGRES_URL` and `AEGIS_TEST_PGBOUNCER_URL` the
 //! database tests do nothing and say so; in CI they fail instead.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use aegis_orchestrator::daemon::migrations::{apply_migrations, MIGRATOR};
+use aegis_orchestrator_core::application::step_room::{DeclaredStates, NoRoomForBuild, StepRooms};
 use aegis_orchestrator_core::domain::cluster::NodeId;
 use aegis_orchestrator_core::domain::cluster_membership::{NodeJoin, NodeLeaseRepository};
 use aegis_orchestrator_core::domain::step_room::{Choice, Room, StepAsk, StepRoomRepository};
 use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::domain::workflow::WorkflowState;
 use aegis_orchestrator_core::infrastructure::cluster::step_room_repo::{
     PgStepRoomRepository, STATEMENTS,
 };
@@ -232,6 +235,28 @@ async fn a_large_step_goes_to_the_large_server_or_waits_and_never_to_a_small_one
     db.drop().await;
 }
 
+/// zaru Q-139: production's three small servers name `0` CPUs and `0` GiB.
+#[tokio::test]
+async fn a_server_that_lends_nothing_is_never_given_a_step() {
+    let Some(db) = Db::new().await else { return };
+    for _ in 0..3 {
+        db.member(Some(gib(0, 0))).await;
+    }
+    let large = db.member(Some(gib(16, 7))).await;
+    let rooms = db.rooms();
+    let run = db.run().await;
+    for n in 0..7 {
+        let small = ask(run, &format!("SMALL_{n}"), gib(1, 1));
+        assert_eq!(rooms.take(&small).await.unwrap().choice, Choice::On(large));
+    }
+    let next = ask(run, "SMALL_7", gib(1, 1));
+    assert!(matches!(
+        rooms.take(&next).await.unwrap().choice,
+        Choice::Full { .. }
+    ));
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn steps_that_ask_at_the_same_moment_are_never_given_the_same_room() {
     let Some(db) = Db::new().await else { return };
@@ -406,6 +431,64 @@ async fn the_relay_is_given_no_step_however_much_it_has() {
             .choice,
         Choice::On(worker)
     );
+    db.drop().await;
+}
+
+/// zaru ITEM-2160: a build runs beside the steps of its server.
+#[tokio::test]
+async fn a_build_and_the_steps_of_its_server_never_take_more_than_it_lends() {
+    struct Unread;
+    #[async_trait::async_trait]
+    impl DeclaredStates for Unread {
+        async fn state(&self, _: &TenantId, _: Uuid, _: &str) -> Result<WorkflowState, String> {
+            Err("a build asks for no manifest".to_string())
+        }
+    }
+
+    let Some(db) = Db::new().await else { return };
+    let node = db.member(None).await;
+    let other = db.member(Some(gib(64, 32))).await;
+    let rooms = db.rooms();
+    let service = StepRooms::new(Arc::new(db.rooms()), Arc::new(Unread), false);
+    service.lend(node, Some(gib(16, 7)), None).await.unwrap();
+    let (stepping, building) = (db.run().await, db.run().await);
+    let step = StepAsk {
+        only: Some(node),
+        ..ask(stepping, "CHECK", gib(12, 3))
+    };
+    let tenant = tenant();
+    let build = |room, seconds| {
+        let within = Duration::from_secs(seconds);
+        service.take_for_build(&tenant, building, "IMAGE", room, within)
+    };
+
+    assert_eq!(rooms.take(&step).await.unwrap().choice, Choice::On(node));
+    assert!(
+        matches!(build(gib(6, 4), 1).await, Err(NoRoomForBuild::TimedOut(_))),
+        "4 GiB are left, and the room of {other} is no use to it"
+    );
+    assert!(matches!(
+        build(gib(20, 4), 1).await,
+        Err(NoRoomForBuild::Refused(_))
+    ));
+
+    rooms.give_back(&tenant, stepping, "CHECK").await.unwrap();
+    let running = build(gib(6, 4), 60).await.expect("the step ended");
+    assert_eq!(
+        rooms.held(&tenant, building, "IMAGE").await.unwrap(),
+        Some((node, gib(6, 4)))
+    );
+    assert!(
+        matches!(rooms.take(&step).await.unwrap().choice, Choice::Full { .. }),
+        "a step waits for a build as for a step"
+    );
+    drop(running);
+    let mut left = 50;
+    while rooms.take(&step).await.unwrap().choice != Choice::On(node) {
+        left -= 1;
+        assert!(left > 0, "a build that ended gives its room back");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     db.drop().await;
 }
 

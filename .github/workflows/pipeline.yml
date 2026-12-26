@@ -213,6 +213,11 @@ jobs:
         working-directory: aegis-orchestrator
         # --keep-going: one run reports every target's compile errors, not
         # only the first target's (one CI run per cut finds every failure).
+        env:
+          # The test binaries each hold the whole workspace: four compilers and
+          # linkers side by side took more memory than the runner has, and it
+          # died without a word (run 51880481155).
+          CARGO_BUILD_JOBS: '2'
         run: cargo build --workspace --tests --locked --keep-going
 
       # The workspace's test binaries each link the whole workspace: with full
@@ -248,6 +253,9 @@ jobs:
       - name: Run tests
         working-directory: aegis-orchestrator
         env:
+          # It builds what "Build the tests" left, the examples too, within the
+          # same memory. How many tests run side by side does not depend on it.
+          CARGO_BUILD_JOBS: '2'
           # With this set, the tests that need Keycloak fail when they cannot
           # reach it, instead of skipping.
           AEGIS_TEST_KEYCLOAK: "1"

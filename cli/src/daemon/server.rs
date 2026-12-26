@@ -5192,6 +5192,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         crate::daemon::run_networks::build_network_image(
                             config.spec.network_layer.as_ref(),
                         ),
+                        config.spec.node.id.clone(),
                     )),
                     tool_invocation_service.clone(),
                     publish_bindings,

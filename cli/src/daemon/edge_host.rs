@@ -7,7 +7,8 @@
 //! first and acts only when it differs, so applying a state twice changes
 //! nothing the second time. In check mode every resource reports what it
 //! would do and does nothing. Every resource reports `ok`, `changed` or
-//! `failed`, with a short diff.
+//! `failed`, with a short diff and, where core asks for it, what differs
+//! (`edge_host_report`).
 //!
 //! Resource kinds: `file`, `directory`, `package`, `service`, `user`,
 //! `group`, `sysctl`, `firewall`, `command`, `pod`, `certificate`. A
@@ -21,6 +22,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
+
+use super::edge_host_report;
 
 /// Where the daemon keeps what it needs between applies (pod fingerprints).
 pub const HOST_STATE_DIR: &str = "/var/lib/aegis-edge";
@@ -45,31 +48,56 @@ impl Outcome {
 struct Report {
     outcome: Outcome,
     diff: String,
+    /// The program that failed, when `diff` is what it said.
+    at: Option<FailedAt>,
+}
+
+/// Which step of a resource failed, in words of our own, and its exit code.
+/// Told even when what the program said is not.
+pub(super) struct FailedAt {
+    pub(super) step: &'static str,
+    pub(super) code: Option<i32>,
 }
 
 fn ok(diff: impl Into<String>) -> Report {
     Report {
         outcome: Outcome::Ok,
         diff: diff.into(),
+        at: None,
     }
 }
 fn changed(diff: impl Into<String>) -> Report {
     Report {
         outcome: Outcome::Changed,
         diff: diff.into(),
+        at: None,
     }
 }
 fn failed(diff: impl Into<String>) -> Report {
     Report {
         outcome: Outcome::Failed,
         diff: diff.into(),
+        at: None,
+    }
+}
+fn failed_at(step: &'static str, code: Option<i32>, diff: impl Into<String>) -> Report {
+    Report {
+        at: Some(FailedAt { step, code }),
+        ..failed(diff)
     }
 }
 
 /// Run a command, answering (success, stdout, stderr).
-async fn run(argv: &[String]) -> (bool, String, String) {
+pub(super) async fn run(argv: &[String]) -> (bool, String, String) {
+    let (code, out, err) = run_coded(argv).await;
+    (code == Some(0), out, err)
+}
+
+/// Run a command, answering (exit code, stdout, stderr); no code when it did
+/// not start or a signal ended it.
+async fn run_coded(argv: &[String]) -> (Option<i32>, String, String) {
     let Some((prog, rest)) = argv.split_first() else {
-        return (false, String::new(), "empty command".into());
+        return (None, String::new(), "empty command".into());
     };
     match Command::new(prog)
         .args(rest)
@@ -79,11 +107,11 @@ async fn run(argv: &[String]) -> (bool, String, String) {
         .await
     {
         Ok(o) => (
-            o.status.success(),
+            o.status.code(),
             String::from_utf8_lossy(&o.stdout).into_owned(),
             String::from_utf8_lossy(&o.stderr).into_owned(),
         ),
-        Err(e) => (false, String::new(), format!("spawn {prog}: {e}")),
+        Err(e) => (None, String::new(), format!("spawn {prog}: {e}")),
     }
 }
 
@@ -95,15 +123,15 @@ fn argv(v: &Value) -> Option<Vec<String>> {
     }
 }
 
-fn s<'a>(r: &'a Value, k: &str) -> Option<&'a str> {
+pub(super) fn s<'a>(r: &'a Value, k: &str) -> Option<&'a str> {
     r.get(k).and_then(Value::as_str)
 }
 
-fn want_present(r: &Value) -> bool {
+pub(super) fn want_present(r: &Value) -> bool {
     s(r, "state").map(|st| st != "absent").unwrap_or(true)
 }
 
-fn mode_of(r: &Value) -> Result<Option<u32>, String> {
+pub(super) fn mode_of(r: &Value) -> Result<Option<u32>, String> {
     match r.get("mode") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(m)) => u32::from_str_radix(m.trim_start_matches("0o"), 8)
@@ -113,12 +141,12 @@ fn mode_of(r: &Value) -> Result<Option<u32>, String> {
     }
 }
 
-async fn uid_of(user: &str) -> Option<u32> {
+pub(super) async fn uid_of(user: &str) -> Option<u32> {
     let (okay, out, _) = run(&["id".into(), "-u".into(), user.into()]).await;
     okay.then(|| out.trim().parse().ok()).flatten()
 }
 
-async fn gid_of(group: &str) -> Option<u32> {
+pub(super) async fn gid_of(group: &str) -> Option<u32> {
     let (okay, out, _) = run(&["getent".into(), "group".into(), group.into()]).await;
     if !okay {
         return None;
@@ -164,6 +192,39 @@ async fn ensure_attrs(path: &Path, r: &Value, check: bool) -> Result<Vec<String>
     Ok(diffs)
 }
 
+/// Put `content` at `path` with the owner, group and mode the resource
+/// names, all set before the file is there. What it does not name stays as
+/// the file it replaces had it.
+async fn place_file(path: &Path, content: &str, r: &Value) -> Result<(), String> {
+    let mode = mode_of(r)?;
+    let before = std::fs::metadata(path).ok();
+    // With no mode named and nothing to replace, a new file's usual mode.
+    let made_with = if mode.is_none() && before.is_none() {
+        0o666
+    } else {
+        0o600
+    };
+    let tmp = write_beside(path, content, made_with)?;
+    let placed = async {
+        if let Some(before) = &before {
+            std::os::unix::fs::chown(&tmp, Some(before.uid()), Some(before.gid()))
+                .map_err(|e| format!("chown: {e}"))?;
+        }
+        let owned = json!({ "owner": r.get("owner"), "group": r.get("group") });
+        ensure_attrs(&tmp, &owned, false).await?;
+        if let Some(mode) = mode.or(before.map(|b| b.permissions().mode() & 0o7777)) {
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("chmod: {e}"))?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    }
+    .await;
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    placed
+}
+
 async fn file(r: &Value, check: bool) -> Report {
     let Some(path) = s(r, "path").map(PathBuf::from) else {
         return failed("file needs path");
@@ -190,15 +251,8 @@ async fn file(r: &Value, check: bool) -> Report {
             Some(h) => format!("content {} -> {} bytes", h.len(), content.len()),
         });
         if !check {
-            if let Some(dir) = path.parent() {
-                if let Err(e) = std::fs::create_dir_all(dir) {
-                    return failed(format!("mkdir {}: {e}", dir.display()));
-                }
-            }
-            let tmp = path.with_extension("aegis-edge-tmp");
-            if let Err(e) = std::fs::write(&tmp, content).and_then(|_| std::fs::rename(&tmp, &path))
-            {
-                return failed(format!("write: {e}"));
+            if let Err(e) = place_file(&path, content, r).await {
+                return failed(e);
             }
         }
     }
@@ -522,11 +576,11 @@ async fn command(r: &Value, check: bool) -> Report {
     if check {
         return changed(format!("would run {}", cmd.join(" ")));
     }
-    let (okay, _, err) = run(&cmd).await;
-    if okay {
+    let (code, _, err) = run_coded(&cmd).await;
+    if code == Some(0) {
         changed("ran")
     } else {
-        failed(err.lines().last().unwrap_or("failed").to_string())
+        failed_at("its command", code, err.lines().last().unwrap_or("failed"))
     }
 }
 
@@ -611,14 +665,10 @@ async fn leaf_current(
     a && b && !from_cert.trim().is_empty() && from_cert.trim() == from_key.trim()
 }
 
-/// Write `content` to `path`: a new file made 0600 before any byte is in
-/// it, given to `uid` and `gid`, then renamed into place.
-fn write_private(
-    path: &Path,
-    content: &str,
-    uid: Option<u32>,
-    gid: Option<u32>,
-) -> Result<(), String> {
+/// Write `content` to a new file beside `path`, made with `mode` before any
+/// byte is in it, and answer where it is. A file or a link left at that name
+/// is removed, never written through.
+fn write_beside(path: &Path, content: &str, mode: u32) -> Result<PathBuf, String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
@@ -629,13 +679,25 @@ fn write_private(
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .open(&tmp)
         .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|_| f.sync_all()));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("write {}: {e}", path.display()));
     }
+    Ok(tmp)
+}
+
+/// Write `content` to `path`: a new file made 0600 before any byte is in
+/// it, given to `uid` and `gid`, then renamed into place.
+fn write_private(
+    path: &Path,
+    content: &str,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> Result<(), String> {
+    let tmp = write_beside(path, content, 0o600)?;
     if uid.is_some() || gid.is_some() {
         if let Err(e) = std::os::unix::fs::chown(&tmp, uid, gid) {
             let _ = std::fs::remove_file(&tmp);
@@ -912,7 +974,7 @@ async fn certificate(r: &Value, check: bool) -> Report {
     }
     let issued = match pki_issue(openbao, pki, role_id, secret_id, cn, &names, &ips).await {
         Ok(issued) => issued,
-        Err(e) => return failed(e),
+        Err(e) => return failed_at("issuing the certificate", None, e),
     };
     for (path, content) in [
         (Some(&key_path), &issued.private_key),
@@ -939,7 +1001,114 @@ fn watched(r: &Value, changed_ids: &HashSet<String>) -> bool {
     })
 }
 
+/// The folder of the pods' texts is the daemon's own and at most 0711, so a
+/// pod's user reaches its text and nobody lists the others; every file in it
+/// is 0600, and `text` belongs to `uid`. A folder a state closed further, to
+/// one group, is kept so. The changes needed, made unless `check`.
+fn keep_pods_private(
+    dir: &Path,
+    text: &Path,
+    uid: u32,
+    check: bool,
+) -> Result<Vec<String>, String> {
+    let shown = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let mut diffs = Vec::new();
+    if !dir.exists() {
+        if check {
+            return Ok(diffs);
+        }
+        std::fs::create_dir_all(dir).map_err(shown)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711)).map_err(shown)?;
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(shown)?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    let daemon = std::fs::metadata("/proc/self")
+        .map_err(|e| format!("/proc/self: {e}"))?
+        .uid();
+    if meta.uid() != daemon {
+        diffs.push(format!(
+            "{}: owner {} -> {daemon}",
+            dir.display(),
+            meta.uid()
+        ));
+        if !check {
+            std::os::unix::fs::chown(dir, Some(daemon), None).map_err(shown)?;
+        }
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    let mut want = (mode & 0o711) | 0o700;
+    if want & 0o011 == 0 {
+        want = 0o711;
+    }
+    if mode != want {
+        diffs.push(format!("{}: mode {mode:o} -> {want:o}", dir.display()));
+        if !check {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(want)).map_err(shown)?;
+        }
+    }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(shown)? {
+        let entry = entry.map_err(shown)?;
+        if entry.file_type().map_err(shown)?.is_file() {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    for path in files {
+        let owner = (path == text).then_some(uid);
+        diffs.append(&mut ensure_private_attrs(&path, owner, None, check)?);
+    }
+    Ok(diffs)
+}
+
+/// What podman said of a pod's text, without the values in it: those of its
+/// environment and of its secrets. Of a text that cannot be read, nothing
+/// podman said is passed on.
+fn without_pod_values(said: &str, spec: &str) -> String {
+    use serde::Deserialize;
+    fn values(v: &serde_yaml::Value, inside: bool, found: &mut Vec<String>) {
+        match v {
+            serde_yaml::Value::String(text) if inside => found.extend(
+                text.lines()
+                    .map(str::trim)
+                    .filter(|line| line.len() >= 4)
+                    .map(str::to_string),
+            ),
+            serde_yaml::Value::Number(number) if inside => found.push(number.to_string()),
+            serde_yaml::Value::Sequence(items) => {
+                items.iter().for_each(|item| values(item, inside, found));
+            }
+            serde_yaml::Value::Mapping(entries) => {
+                for (key, item) in entries {
+                    let holds = matches!(key.as_str(), Some("value" | "data" | "stringData"));
+                    values(item, inside || holds, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for document in serde_yaml::Deserializer::from_str(spec) {
+        match serde_yaml::Value::deserialize(document) {
+            Ok(document) => values(&document, false, &mut found),
+            Err(_) => return "kube play failed: the pod's text is not valid YAML".to_string(),
+        }
+    }
+    // The longest first, so no value is cut by a shorter one inside it.
+    found.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    found.iter().fold(said.to_string(), |said, value| {
+        said.replace(value, "[value]")
+    })
+}
+
 async fn pod(r: &Value, check: bool, restart: bool) -> Report {
+    pod_in(&Path::new(HOST_STATE_DIR).join("pods"), r, check, restart).await
+}
+
+/// [`pod`], its text and its fingerprint kept in `dir`.
+async fn pod_in(dir: &Path, r: &Value, check: bool, restart: bool) -> Report {
     let (Some(name), Some(spec), Some(as_user)) = (s(r, "name"), s(r, "spec"), s(r, "user")) else {
         return failed("pod needs name, spec and user");
     };
@@ -966,8 +1135,12 @@ async fn pod(r: &Value, check: bool, restart: bool) -> Report {
     let fingerprint = hex::encode(Sha256::digest(
         format!("{}\0{}", network.unwrap_or(""), spec).as_bytes(),
     ));
-    let dir = Path::new(HOST_STATE_DIR).join("pods");
     let marker = dir.join(format!("{name}.sha256"));
+    let spec_path = dir.join(format!("{name}.yaml"));
+    let mut diffs = match keep_pods_private(dir, &spec_path, uid, check) {
+        Ok(diffs) => diffs,
+        Err(e) => return failed(e),
+    };
     let running = run(&[
         "runuser".into(),
         "-u".into(),
@@ -986,50 +1159,61 @@ async fn pod(r: &Value, check: bool, restart: bool) -> Report {
         && !restart
         && std::fs::read_to_string(&marker).ok().as_deref() == Some(fingerprint.as_str())
     {
-        return ok("pod unchanged");
+        return if diffs.is_empty() {
+            ok("pod unchanged")
+        } else {
+            changed(format!("pod unchanged; {}", diffs.join("; ")))
+        };
     }
     if check {
-        return changed(if !running {
-            "would start"
-        } else if restart {
-            "would replace (a watched resource changed)"
-        } else {
-            "would replace (spec changed)"
-        });
+        diffs.insert(
+            0,
+            if !running {
+                "would start"
+            } else if restart {
+                "would replace (a watched resource changed)"
+            } else {
+                "would replace (spec changed)"
+            }
+            .to_string(),
+        );
+        return changed(diffs.join("; "));
     }
-    let spec_path = dir.join(format!("{name}.yaml"));
-    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&spec_path, spec)) {
-        return failed(format!("write pod spec: {e}"));
+    if let Err(e) = write_private(&spec_path, spec, Some(uid), None) {
+        return failed(e);
     }
-    let _ = std::os::unix::fs::chown(&spec_path, Some(uid), None);
-    let (okay, _, err) = run(&[
-        "runuser".into(),
-        "-u".into(),
-        as_user.into(),
-        "--".into(),
-        "env".into(),
-        format!("XDG_RUNTIME_DIR=/run/user/{uid}"),
-        "podman".into(),
-        "kube".into(),
-        "play".into(),
-        "--replace".into(),
-    ]
-    .into_iter()
-    .chain(
-        network
-            .into_iter()
-            .flat_map(|n| ["--network".to_string(), n.to_string()]),
+    let (code, _, err) = run_coded(
+        &[
+            "runuser".into(),
+            "-u".into(),
+            as_user.into(),
+            "--".into(),
+            "env".into(),
+            format!("XDG_RUNTIME_DIR=/run/user/{uid}"),
+            "podman".into(),
+            "kube".into(),
+            "play".into(),
+            "--replace".into(),
+        ]
+        .into_iter()
+        .chain(
+            network
+                .into_iter()
+                .flat_map(|n| ["--network".to_string(), n.to_string()]),
+        )
+        .chain([spec_path.display().to_string()])
+        .collect::<Vec<String>>(),
     )
-    .chain([spec_path.display().to_string()])
-    .collect::<Vec<String>>())
     .await;
-    if !okay {
-        return failed(err.lines().last().unwrap_or("kube play failed").to_string());
+    if code != Some(0) {
+        let words = err.lines().last().unwrap_or("kube play failed");
+        return failed_at("podman kube play", code, without_pod_values(words, spec));
     }
-    if let Err(e) = std::fs::write(&marker, &fingerprint) {
+    if let Err(e) = write_private(&marker, &fingerprint, None, None) {
         return failed(format!("record fingerprint: {e}"));
     }
-    changed(if running { "replaced" } else { "started" })
+    diffs.insert(0, if running { "replaced" } else { "started" }.to_string());
+    changed(diffs.join("; "))
 }
 
 /// Apply a state: `{"resources": [ {"id", "kind", ...} ]}`. Resources run in
@@ -1062,6 +1246,10 @@ pub async fn apply(state: &Value, check: bool) -> Value {
         .get("continue_on_failure")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let detailed = state
+        .get("detailed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut changed_ids: HashSet<String> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
@@ -1071,6 +1259,11 @@ pub async fn apply(state: &Value, check: bool) -> Value {
             .map(str::to_string)
             .unwrap_or_else(|| format!("#{i}"));
         let kind = s(r, "kind").unwrap_or("");
+        let started = std::time::Instant::now();
+        let look = edge_host_report::look(r, watched(r, &changed_ids)).await;
+        let kept = Path::new(HOST_STATE_DIR);
+        let path = s(r, "path").filter(|_| kind == "file").map(Path::new);
+        let word = path.and_then(|path| edge_host_report::on_server(kept, path));
         let report = if !seen.insert(id.clone()) {
             failed(format!("duplicate id {id}"))
         } else {
@@ -1097,7 +1290,17 @@ pub async fn apply(state: &Value, check: bool) -> Value {
             Outcome::Failed => n_failed += 1,
             Outcome::Ok => {}
         }
-        out.push(json!({ "id": id, "kind": kind, "status": report.outcome.as_str(), "diff": report.diff }));
+        let mut told = json!({ "id": id, "kind": kind, "status": report.outcome.as_str(), "diff": report.diff });
+        let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        edge_host_report::tell(&mut told, r, look, report.at, detailed, took_ms);
+        if let (Some(word), true) = (word, r.get("report").is_some()) {
+            told["on_server"] = json!(word);
+        }
+        if let (Some(path), false, true) = (path, check, report.outcome != Outcome::Failed) {
+            let written = s(r, "content").filter(|_| want_present(r));
+            edge_host_report::record(kept, path, written);
+        }
+        out.push(told);
         if report.outcome == Outcome::Failed && !keep_going {
             break;
         }
@@ -1327,6 +1530,370 @@ mod tests {
         .await;
         assert_eq!(gone["resources"][0]["status"], "changed");
         assert!(!p.exists());
+    }
+
+    fn mode_at(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    fn write_with_mode(path: &Path, content: &str, mode: u32) {
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A replaced file with no `mode` keeps the one it had, and nothing is
+    /// written through a link left at a temporary name.
+    #[tokio::test]
+    async fn a_replaced_file_keeps_its_mode_and_follows_no_leftover_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("app.conf");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "untouched").unwrap();
+        write_with_mode(&p, "old", 0o600);
+        for leftover in ["app.aegis-edge-tmp", "app.conf.aegis-edge-tmp"] {
+            std::os::unix::fs::symlink(&elsewhere, dir.path().join(leftover)).unwrap();
+        }
+        let state =
+            json!({ "resources": [{ "id": "x", "kind": "file", "path": p, "content": "new" }] });
+        let r = apply(&state, false).await;
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(mode_at(&p), 0o600);
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
+    }
+
+    const POD_VALUE: &str = "value-0c4b-never-shown";
+
+    /// A pod that podman refuses, for the user the tests run as.
+    async fn refused_pod() -> Value {
+        let (_, user, _) = run(&["id".into(), "-un".into()]).await;
+        json!({
+            "id": "p",
+            "kind": "pod",
+            "name": "edge-host-test-pod",
+            "user": user.trim(),
+            "spec": format!("kind: Nothing\nenv:\n- name: A\n  value: {POD_VALUE}\n"),
+        })
+    }
+
+    /// A pod's text is placed with its final mode and owner, in the daemon's
+    /// own folder, and nothing is written through a leftover link.
+    #[tokio::test]
+    async fn a_pods_text_is_placed_with_its_final_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let pods = dir.path().join("pods");
+        std::fs::create_dir(&pods).unwrap();
+        std::fs::set_permissions(&pods, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let text = pods.join("edge-host-test-pod.yaml");
+        write_with_mode(&text, "old", 0o644);
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "untouched").unwrap();
+        std::os::unix::fs::symlink(
+            &elsewhere,
+            pods.join("edge-host-test-pod.yaml.aegis-edge-tmp"),
+        )
+        .unwrap();
+
+        let r = refused_pod().await;
+        let report = pod_in(&pods, &r, false, false).await;
+        assert!(!report.diff.contains(POD_VALUE), "{}", report.diff);
+        assert_eq!(std::fs::read_to_string(&text).unwrap(), r["spec"]);
+        assert_eq!(mode_at(&text), 0o600);
+        assert_eq!(mode_at(&pods), 0o711);
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
+    }
+
+    /// A plan names the modes that differ, shows no text and changes nothing.
+    #[tokio::test]
+    async fn a_plan_names_a_pods_mode_differences_and_no_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let pods = dir.path().join("pods");
+        std::fs::create_dir(&pods).unwrap();
+        std::fs::set_permissions(&pods, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = refused_pod().await;
+        let text = pods.join("edge-host-test-pod.yaml");
+        write_with_mode(&text, r["spec"].as_str().unwrap(), 0o644);
+
+        let plan = pod_in(&pods, &r, true, false).await;
+        assert!(plan.outcome == Outcome::Changed);
+        for want in ["mode 755 -> 711", "mode 644 -> 600", "would start"] {
+            assert!(plan.diff.contains(want), "{want}: {}", plan.diff);
+        }
+        assert!(!plan.diff.contains(POD_VALUE), "{}", plan.diff);
+        assert_eq!(mode_at(&text), 0o644);
+        assert_eq!(mode_at(&pods), 0o755);
+    }
+
+    /// Every file in the pods' folder converges to its mode on each apply,
+    /// and the second time finds nothing to do.
+    #[tokio::test]
+    async fn the_pods_folder_converges_to_its_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pods = dir.path().join("pods");
+        std::fs::create_dir(&pods).unwrap();
+        for name in ["a.yaml", "a.sha256", "gone.yaml"] {
+            write_with_mode(&pods.join(name), "text", 0o644);
+        }
+        let uid = std::fs::metadata(&pods).unwrap().uid();
+        let first = keep_pods_private(&pods, &pods.join("a.yaml"), uid, false).unwrap();
+        assert!(first.len() >= 3, "{first:?}");
+        for name in ["a.yaml", "a.sha256", "gone.yaml"] {
+            assert_eq!(mode_at(&pods.join(name)), 0o600, "{name}");
+        }
+        assert_eq!(mode_at(&pods), 0o711);
+        let second = keep_pods_private(&pods, &pods.join("a.yaml"), uid, false).unwrap();
+        assert!(second.is_empty(), "{second:?}");
+    }
+
+    /// A folder that lets one group pass, as a state may set it, is kept; one
+    /// no pod's user could pass through is not.
+    #[test]
+    fn a_pods_folder_closed_further_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let pods = dir.path().join("pods");
+        std::fs::create_dir(&pods).unwrap();
+        let uid = std::fs::metadata(&pods).unwrap().uid();
+        for (before, after) in [
+            (0o710, 0o710),
+            (0o750, 0o710),
+            (0o700, 0o711),
+            (0o777, 0o711),
+        ] {
+            std::fs::set_permissions(&pods, std::fs::Permissions::from_mode(before)).unwrap();
+            keep_pods_private(&pods, &pods.join("a.yaml"), uid, false).unwrap();
+            assert_eq!(mode_at(&pods), after, "from {before:o}");
+        }
+    }
+
+    #[test]
+    fn a_pods_values_are_left_out_of_what_podman_says() {
+        let spec = "kind: Secret\nstringData:\n  k: first-value\n---\nkind: Pod\nenv:\n- name: A\n  value: other-value\n";
+        assert_eq!(
+            without_pod_values("Error: A: first-value and other-value are wrong", spec),
+            "Error: A: [value] and [value] are wrong"
+        );
+        let unreadable = without_pod_values("Error: near first-value", "a: [first-value");
+        assert!(!unreadable.contains("first-value"), "{unreadable}");
+    }
+
+    /// What core sends beside a file's content: how many lines it declares,
+    /// which of them hold a secret, and by that count that lines may be named.
+    fn marked_file(path: &Path, content: &str, secret_lines: &[usize]) -> Value {
+        json!({ "id": "conf", "kind": "file", "path": path, "content": content, "report": {
+            "private": if secret_lines.is_empty() { json!([]) } else { json!(["content"]) },
+            // As they arrive: a command carries every number as a float.
+            "secret_lines": secret_lines.iter().map(|n| *n as f64).collect::<Vec<_>>(),
+            "lines": content.lines().count() as f64,
+        }})
+    }
+
+    #[tokio::test]
+    async fn a_plan_names_the_lines_of_a_file_that_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("app.conf");
+        std::fs::write(&p, "a = 1\nb = 2\nby-hand = yes\nc = 3\n").unwrap();
+        let state = json!({ "resources": [marked_file(&p, "a = 1\nb = 5\nc = 3\n", &[])] });
+        let report = apply(&state, true).await;
+        assert_eq!(
+            report["resources"][0]["changes"],
+            json!([
+                { "what": "server_lines", "name": "2-3", "change": "removed" },
+                { "what": "line", "name": "2", "change": "added", "to": "b = 5" },
+            ]),
+            "{report}"
+        );
+        // What only the server holds is counted and placed, never shown.
+        assert!(!report.to_string().contains("by-hand"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn neither_side_of_a_line_that_holds_a_secret_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("app.conf");
+        std::fs::write(&p, "user = app\npassword = replaced-long-ago\n").unwrap();
+        let content = "user = app\npassword = the-new-one\nport = 1\n";
+        let state = json!({ "resources": [marked_file(&p, content, &[2])] });
+        for check in [true, false] {
+            let report = apply(&state, check).await;
+            assert_eq!(
+                report["resources"][0]["changes"],
+                json!([
+                    { "what": "server_lines", "name": "2", "change": "removed" },
+                    { "what": "line", "name": "2", "change": "added", "secret": true },
+                    { "what": "line", "name": "3", "change": "added", "to": "port = 1" },
+                ]),
+                "{report}"
+            );
+            assert_eq!(
+                report["resources"][0]["diff"], "content differs, holds a secret",
+                "its size is not told either"
+            );
+            let told = report.to_string();
+            assert!(!told.contains("replaced-long-ago"), "{told}");
+            assert!(!told.contains("the-new-one"), "{told}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_line_is_named_unless_core_says_that_it_may_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("app.conf");
+        std::fs::write(&p, "a = 1\n").unwrap();
+        let mut unmarked = marked_file(&p, "a = 2\n", &[]);
+        unmarked["report"].as_object_mut().unwrap().remove("lines");
+        let mut miscounted = marked_file(&p, "a = 2\n", &[]);
+        miscounted["report"]["lines"] = json!(7);
+        for resource in [unmarked, miscounted] {
+            let report = apply(&json!({ "resources": [resource] }), true).await;
+            assert_eq!(
+                report["resources"][0]["changes"],
+                json!([{ "what": "content", "change": "changed" }]),
+                "{report}"
+            );
+        }
+        // A core that sends no marks gets the report it knows.
+        let plain = json!({ "id": "conf", "kind": "file", "path": &p, "content": "a = 2\n" });
+        let report = apply(&json!({ "resources": [plain] }), true).await;
+        assert!(report["resources"][0].get("changes").is_none(), "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_detailed_report_also_says_what_is_equal_and_how_long_it_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("app.conf");
+        std::fs::write(&p, "a = 1\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut resource = marked_file(&p, "a = 1\n", &[]);
+        resource["mode"] = json!("0600");
+        let mut state = json!({ "resources": [resource] });
+        let normal = apply(&state, true).await;
+        assert_eq!(
+            normal["resources"][0]["changes"],
+            json!([{ "what": "mode", "change": "changed", "from": "640", "to": "600" }])
+        );
+        assert!(normal["resources"][0].get("equal").is_none(), "{normal}");
+        state["detailed"] = json!(true);
+        let detailed = apply(&state, true).await;
+        assert_eq!(detailed["resources"][0]["equal"], json!(["content"]));
+        assert!(detailed["resources"][0]["took_ms"].is_u64(), "{detailed}");
+    }
+
+    #[tokio::test]
+    async fn a_command_says_which_guard_let_it_run() {
+        let state = json!({ "resources": [
+            { "id": "c", "kind": "command", "run": ["true"], "unless": ["false"], "report": { "private": [] } },
+        ]});
+        let report = apply(&state, true).await;
+        assert_eq!(
+            report["resources"][0]["changes"],
+            json!([{ "what": "guard", "name": "unless", "change": "changed", "to": "did not hold" }])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_words_of_a_resource_that_holds_a_secret_stay_on_the_host() {
+        let failure = "failed; its words are not shown, because it holds a secret";
+        let command = json!({
+            "id": "c", "kind": "command", "unless": ["false"],
+            "run": ["sh", "-c", "echo the-value >&2; exit 1"],
+            "report": { "private": ["run"] },
+        });
+        let state = json!({ "resources": [command] });
+        let plan = apply(&state, true).await;
+        assert_eq!(
+            plan["resources"][0]["diff"],
+            "would run a command that holds a secret"
+        );
+        let ran = apply(&state, false).await;
+        assert_eq!(ran["resources"][0]["status"], "failed", "{ran}");
+        assert_eq!(
+            ran["resources"][0]["diff"],
+            "failed at its command, exit code 1; its words are not shown, because it holds a secret"
+        );
+        assert_eq!(
+            ran["resources"][0]["failed_at"],
+            json!({ "step": "its command", "exit_code": 1 })
+        );
+        let key = json!({
+            "id": "k", "kind": "sysctl", "key": "the-value/x", "value": "1",
+            "report": { "private": ["key"] },
+        });
+        let refused = apply(&json!({ "resources": [key] }), true).await;
+        assert_eq!(refused["resources"][0]["diff"], failure);
+        let dir = tempfile::tempdir().unwrap();
+        let made = json!({
+            "id": "m", "kind": "command", "run": ["true"], "creates": dir.path(),
+            "report": { "private": ["creates"] },
+        });
+        let held = apply(&json!({ "resources": [made] }), true).await;
+        assert_eq!(held["resources"][0]["status"], "ok", "{held}");
+        assert_eq!(held["resources"][0]["diff"], "in place");
+        for report in [plan, ran, refused] {
+            assert!(!report.to_string().contains("the-value"), "{report}");
+        }
+    }
+
+    /// Marks that cannot be read never count as "no secret here".
+    #[tokio::test]
+    async fn marks_that_cannot_be_read_leave_only_that_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("app.conf");
+        std::fs::write(&p, "a = 1\n").unwrap();
+        for marks in [
+            json!(null),
+            json!("private"),
+            json!({}),
+            json!({ "private": "content", "secret_lines": [1], "lines": 1 }),
+            json!({ "private": [1], "secret_lines": [], "lines": 1 }),
+            json!({ "private": [], "lines": 1 }),
+            json!({ "private": ["content"], "secret_lines": [], "lines": 1 }),
+            json!({ "private": [], "secret_lines": [1], "lines": 1 }),
+            json!({ "private": ["content"], "secret_lines": ["1"], "lines": 1 }),
+            json!({ "private": ["content"], "secret_lines": [0], "lines": 1 }),
+        ] {
+            let resource = json!({
+                "id": "conf", "kind": "file", "path": &p, "content": "a = the-value\n",
+                "report": marks,
+            });
+            let report = apply(&json!({ "resources": [resource] }), true).await;
+            let told = &report["resources"][0];
+            assert_eq!(told["status"], "changed", "{marks}: {report}");
+            assert_eq!(told["diff"], "changed", "{marks}: {report}");
+            assert!(told.get("changes").is_none(), "{marks}: {report}");
+        }
+    }
+
+    /// A look comes before the resource refuses a key that is a path.
+    #[tokio::test]
+    async fn a_sysctl_key_that_is_a_path_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("private");
+        std::fs::write(&p, "kept-here").unwrap();
+        let state = json!({ "resources": [
+            { "id": "k", "kind": "sysctl", "key": &p, "value": "1", "report": { "private": [] } },
+        ]});
+        let report = apply(&state, true).await;
+        assert_eq!(report["resources"][0]["status"], "failed", "{report}");
+        assert!(!report.to_string().contains("kept-here"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_field_that_holds_a_secret_is_told_as_one() {
+        let state = json!({ "resources": [
+            { "id": "k", "kind": "sysctl", "key": "kernel.ostype", "value": "a-secret",
+              "report": { "private": ["value"] } },
+        ]});
+        let report = apply(&state, true).await;
+        assert_eq!(report["resources"][0]["diff"], "differs, holds a secret");
+        assert_eq!(
+            report["resources"][0]["changes"],
+            json!([{ "what": "sysctl", "change": "changed", "secret": true }])
+        );
+        assert!(!report.to_string().contains("a-secret"), "{report}");
     }
 
     #[tokio::test]

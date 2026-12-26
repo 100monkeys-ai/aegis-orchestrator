@@ -35,6 +35,7 @@ mod credential_log_tests;
 pub mod db_timing;
 pub mod edge_checkout;
 pub mod edge_host;
+mod edge_host_report;
 pub mod edge_hub;
 pub mod edge_lifecycle;
 pub mod handlers;

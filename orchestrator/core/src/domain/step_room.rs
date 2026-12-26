@@ -318,6 +318,33 @@ pub fn waited_sentence(state: &str, ask: &Room, services: usize, most_free: Room
     )
 }
 
+/// The refusal of an image build that its server never has room for: `most` is
+/// what that server lends.
+pub fn build_too_large_sentence(state: &str, ask: &Room, most: Option<Room>) -> String {
+    let why = match most.filter(|most| *most != Room::default()) {
+        Some(most) => format!(
+            "The server that builds images lends at most {most}. Ask an operator for more room there, or for a smaller limit for builds."
+        ),
+        None => "The server that was to build it lends no room; ask an operator.".to_string(),
+    };
+    format!("The build in step {state} needs {ask}. {why}")
+}
+
+/// The end of an image build that waited for room for `waited` and did not
+/// start.
+pub fn build_waited_sentence(
+    state: &str,
+    ask: &Room,
+    waited: Duration,
+    most_free: Option<Room>,
+) -> String {
+    let now = most_free.map_or_else(String::new, |free| format!("; it has {free} free now"));
+    format!(
+        "The build in step {state} needs {ask}. Its server did not have that much free for {} minutes{now}. Run it again later.",
+        waited.as_secs().div_ceil(60)
+    )
+}
+
 /// The refusal of a step or a service on a server its state has no room on.
 pub fn elsewhere_sentence(state: &str) -> String {
     format!("Step {state} was given room on another server than the one it reached. Run it again.")
@@ -536,6 +563,30 @@ mod tests {
             too_large_sentence("CHECK", &ask, 0, most),
             "Step CHECK asks for 16 GiB and 8 CPUs. The most a server here lends to one step is 12 GiB and 6 CPUs. Ask for less, or ask an operator for a larger server."
         );
+    }
+
+    /// zaru Q-139: production's three small servers name `0` CPUs and `0` GiB.
+    #[test]
+    fn a_server_that_lends_nothing_is_never_given_a_step() {
+        let smallest = Room {
+            cpu_millis: 1,
+            memory_bytes: 1,
+        };
+        let refused = Choice::TooLarge {
+            most: Some(NOTHING),
+        };
+        let small = member(1, NOTHING, NOTHING);
+        let busy = servers(vec![small, member(2, room(16, 7), room(16, 7))]);
+        assert!(
+            matches!(busy.choose(&smallest, None), Choice::Full { .. }),
+            "the smallest step waits for the large server"
+        );
+        assert_eq!(
+            busy.choose(&smallest, Some(small.node_id)),
+            refused,
+            "nor a step whose image only the small server has"
+        );
+        assert_eq!(servers(vec![small]).choose(&smallest, None), refused);
     }
 
     #[test]

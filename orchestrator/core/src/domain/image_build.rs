@@ -58,6 +58,100 @@ pub fn admit_build(
     Ok(())
 }
 
+/// The most one build may use of its build host (D7, Update of 2026-12-24,
+/// second).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildLimits {
+    pub memory_bytes: u64,
+    /// In thousandths of a CPU.
+    pub cpu_millis: u32,
+}
+
+impl Default for BuildLimits {
+    /// What a build may use where the host's configuration names nothing.
+    fn default() -> Self {
+        Self {
+            memory_bytes: 2 * GIB,
+            cpu_millis: 1_000,
+        }
+    }
+}
+
+const MIB: u64 = 1_048_576;
+const GIB: u64 = 1_024 * MIB;
+
+impl BuildLimits {
+    /// What node `node`'s `spec.image_builds` allows a build. A value that
+    /// cannot be read is refused in its own sentence: it never means that a
+    /// build has no limit.
+    pub fn of(node: &str, config: &ImageBuildsConfig) -> Result<Self, String> {
+        let unnamed = Self::default();
+        let memory_bytes = match config.memory.as_deref() {
+            None => unnamed.memory_bytes,
+            Some(named) => memory_bytes(named).ok_or_else(|| {
+                format!(
+                    "Node {node} builds no image: its spec.image_builds.memory '{named}' is not a whole number of Mi or Gi above zero."
+                )
+            })?,
+        };
+        let cpu_millis = match config.cpu {
+            None => unnamed.cpu_millis,
+            Some(0) => {
+                return Err(format!(
+                    "Node {node} builds no image: its spec.image_builds.cpu is 0."
+                ))
+            }
+            Some(named) => named,
+        };
+        Ok(Self {
+            memory_bytes,
+            cpu_millis,
+        })
+    }
+
+    /// The memory, as a sentence names it: `2 GiB`, `1536 MiB`.
+    pub fn memory(&self) -> String {
+        if self.memory_bytes.is_multiple_of(GIB) {
+            format!("{} GiB", self.memory_bytes / GIB)
+        } else {
+            format!("{} MiB", self.memory_bytes / MIB)
+        }
+    }
+}
+
+/// The bytes `text` names, a whole number of `Mi` or `Gi` above zero.
+fn memory_bytes(text: &str) -> Option<u64> {
+    let (number, unit) = match text.strip_suffix("Gi") {
+        Some(number) => (number, GIB),
+        None => (text.strip_suffix("Mi")?, MIB),
+    };
+    let bytes = number.parse::<u64>().ok()?.checked_mul(unit)?;
+    (bytes > 0 && i64::try_from(bytes).is_ok()).then_some(bytes)
+}
+
+/// How many of a failed build's last lines are read for a killed program.
+const LAST_LINES: usize = 40;
+
+/// Whether the end of a failed build's output shows that a program was
+/// killed, as one that passes the memory limit is. The engine names no
+/// reason.
+pub fn shows_a_killed_program(log: &str) -> bool {
+    log.lines().rev().take(LAST_LINES).any(|line| {
+        let line = line.trim_end();
+        line.ends_with("Killed")
+            || [
+                "SIGKILL",
+                "signal: 9",
+                "signal: killed",
+                "exit status 137",
+                "exit code 137",
+                "exit code: 137",
+            ]
+            .iter()
+            .any(|sign| line.contains(sign))
+    })
+}
+
 /// The names a run owns its built images under in the build host's store,
 /// `localhost/aegis-run/<run>/` (D6; aegis-architecture ITEM-287).
 pub fn run_image_prefix(run: uuid::Uuid) -> String {
@@ -761,6 +855,7 @@ mod tests {
     fn host(slug: &str) -> ImageBuildsConfig {
         ImageBuildsConfig {
             tenant: slug.to_string(),
+            ..Default::default()
         }
     }
 
@@ -1125,10 +1220,68 @@ mod tests {
     }
 
     #[test]
-    fn spec_image_builds_names_its_tenant_and_nothing_else() {
+    fn spec_image_builds_needs_its_tenant_only_and_refuses_a_key_it_does_not_know() {
         let parsed: ImageBuildsConfig =
-            serde_yaml::from_str("tenant: acme\n").expect("the tenant is the whole block");
+            serde_yaml::from_str("tenant: acme\n").expect("the tenant is enough");
         assert_eq!(parsed, host("acme"));
         assert!(serde_yaml::from_str::<ImageBuildsConfig>("tenant: acme\nshared: true\n").is_err());
+    }
+
+    /// ADR-174 D7, Update of 2026-12-24 (second): the build host says how
+    /// much a build may use, never the pipeline.
+    #[test]
+    fn spec_image_builds_sets_the_most_a_build_may_use() {
+        let parsed =
+            serde_yaml::from_str::<ImageBuildsConfig>("tenant: acme\nmemory: 3Gi\ncpu: 1500\n");
+        assert!(parsed.is_ok(), "{parsed:?}");
+        assert_eq!(
+            BuildLimits::of("node-7", &parsed.unwrap()),
+            Ok(BuildLimits {
+                memory_bytes: 3 * GIB,
+                cpu_millis: 1_500
+            })
+        );
+    }
+
+    #[test]
+    fn a_build_host_that_names_no_limit_gives_a_build_two_gibibytes_and_one_cpu() {
+        let limits = BuildLimits::of("node-7", &host("acme")).unwrap();
+        assert_eq!((limits.memory_bytes, limits.cpu_millis), (2 * GIB, 1_000));
+        assert_eq!(limits.memory(), "2 GiB");
+        let odd = ImageBuildsConfig {
+            memory: Some("1536Mi".to_string()),
+            ..host("acme")
+        };
+        assert_eq!(
+            BuildLimits::of("node-7", &odd).unwrap().memory(),
+            "1536 MiB"
+        );
+    }
+
+    #[test]
+    fn a_limit_that_cannot_be_read_is_refused_and_never_means_no_limit() {
+        for memory in ["", "0Gi", "2", "2GB", "-1Gi", "1.5Gi", "99999999999Gi"] {
+            let config = ImageBuildsConfig {
+                memory: Some(memory.to_string()),
+                ..host("acme")
+            };
+            let refusal = BuildLimits::of("node-7", &config).expect_err(memory);
+            assert!(refusal.contains("node-7"), "{refusal}");
+            assert!(refusal.contains("spec.image_builds.memory"), "{refusal}");
+        }
+        let config = ImageBuildsConfig {
+            cpu: Some(0),
+            ..host("acme")
+        };
+        let refusal = BuildLimits::of("node-7", &config).expect_err("no CPU");
+        assert!(refusal.contains("spec.image_builds.cpu"), "{refusal}");
+    }
+
+    #[test]
+    fn a_killed_program_is_seen_only_at_the_end_of_a_builds_output() {
+        assert!(shows_a_killed_program("make: *** [all] Error 1\nKilled\n"));
+        assert!(!shows_a_killed_program("error: exit status 1\n"));
+        let long_ago = format!("Killed\n{}", "compiling\n".repeat(LAST_LINES));
+        assert!(!shows_a_killed_program(&long_ago));
     }
 }

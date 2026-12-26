@@ -2344,11 +2344,20 @@ pub struct SealGatewayConfig {
 /// `spec.image_builds` (AEGIS ADR-174 D1, D2): this node builds images
 /// through its own rootless engine, for one tenant only, because the
 /// engine's image store is a layer cache every build on the host shares.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImageBuildsConfig {
     /// The tenant whose `image.build` states this node runs, by its slug.
     pub tenant: String,
+    /// The most memory a build may use here, a whole number of `Mi` or `Gi`
+    /// (D7, Update of 2026-12-24, second). `None`: 2 GiB
+    /// ([`crate::domain::image_build::BuildLimits`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+    /// The most CPU a build may use here, in thousandths of a CPU. `None`:
+    /// one CPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<u32>,
 }
 
 /// `spec.step_images`: the registry paths kept for the platform's own

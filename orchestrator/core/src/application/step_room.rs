@@ -11,6 +11,10 @@
 //! What a state asks for is read from its run's own manifest, never from the
 //! worker.
 
+mod builds;
+
+pub use builds::{BuildInRoom, NoRoomForBuild};
+
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -57,20 +61,18 @@ impl DeclaredStates for RecordedStates {
         run: Uuid,
         state: &str,
     ) -> Result<WorkflowState, String> {
-        let execution = self
-            .executions
-            .find_by_id_for_tenant(tenant, ExecutionId(run))
-            .await
-            .map_err(|e| unread("the state's run", e))?
-            .ok_or_else(|| format!("no workflow run {run}"))?;
-        let workflow = self
-            .workflows
-            .find_by_id_visible(tenant, execution.workflow_id)
-            .await
-            .map_err(|e| unread("the run's workflow", e))?
-            .ok_or_else(|| {
-                "the run's workflow was not found, so its state was not run".to_string()
-            })?;
+        let execution = answered("the state's run", || {
+            self.executions
+                .find_by_id_for_tenant(tenant, ExecutionId(run))
+        })
+        .await?
+        .ok_or_else(|| format!("no workflow run {run}"))?;
+        let workflow = answered("the run's workflow", || {
+            self.workflows
+                .find_by_id_visible(tenant, execution.workflow_id)
+        })
+        .await?
+        .ok_or_else(|| "the run's workflow was not found, so its state was not run".to_string())?;
         StateName::new(state)
             .ok()
             .and_then(|name| workflow.spec.states.get(&name).cloned())
@@ -81,6 +83,35 @@ impl DeclaredStates for RecordedStates {
 fn unread(what: &str, e: impl std::fmt::Display) -> String {
     tracing::warn!(error = %e, what, "a state's room could not be decided");
     format!("{what} could not be read, so the state was not run")
+}
+
+/// How long the record has to answer. The worker gives one ask a minute.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(20);
+
+/// The pause before the record is asked again.
+const ASKED_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+/// What the record answers to `ask`, asked again while it fails: a refusal
+/// ends the state, and a connection that was closed is no reason for that.
+/// `ask` may be made twice, since an answer can be lost after it was given.
+async fn answered<T, E, F>(what: &str, ask: impl Fn() -> F) -> Result<T, String>
+where
+    E: std::fmt::Display,
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let until = tokio::time::Instant::now() + ANSWERS_WITHIN;
+    loop {
+        let e = match tokio::time::timeout_at(until, ask()).await {
+            Ok(Ok(answer)) => return Ok(answer),
+            Ok(Err(e)) => e,
+            Err(_) => return Err(unread(what, "no answer in time")),
+        };
+        if tokio::time::Instant::now() + ASKED_AGAIN_AFTER >= until {
+            return Err(unread(what, e));
+        }
+        tracing::warn!(error = %e, what, "the record did not answer; it is asked again");
+        tokio::time::sleep(ASKED_AGAIN_AFTER).await;
+    }
 }
 
 /// Where a state stands.
@@ -145,6 +176,8 @@ pub struct StepRooms {
     /// This node, once it has said what it lends.
     here: OnceLock<NodeId>,
     in_use: Arc<InUse>,
+    /// Held by the one image build that has room or waits for it.
+    builds: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// How long a state that has waited `waited` waits before it asks again:
@@ -172,6 +205,7 @@ impl StepRooms {
             alone,
             here: OnceLock::new(),
             in_use: Arc::default(),
+            builds: Arc::default(),
         }
     }
 
@@ -185,8 +219,8 @@ impl StepRooms {
         run: Uuid,
         state: &str,
     ) -> Result<Option<(WorkflowState, Room)>, String> {
-        let held = self.rooms.held(tenant, run, state).await;
-        let Some((node, room)) = held.map_err(|e| unread("the state's room", e))? else {
+        let held = answered("the state's room", || self.rooms.held(tenant, run, state)).await?;
+        let Some((node, room)) = held else {
             return Ok(None);
         };
         if self.here.get().is_some_and(|here| *here != node) {
@@ -343,9 +377,9 @@ impl StepRooms {
             room,
             only,
         };
-        let found = match self.rooms.take(&ask).await {
+        let found = match answered("the servers' room", || self.rooms.take(&ask)).await {
             Ok(found) => found,
-            Err(e) => return RoomAnswer::Refused(unread("the servers' room", e)),
+            Err(sentence) => return RoomAnswer::Refused(sentence),
         };
         let waits = matches!(found.choice, Choice::Full { .. }) && found.waited < WAITS_AT_MOST;
         let sentence = match found.choice {
@@ -486,6 +520,19 @@ spec:
         asked: Mutex<Vec<Room>>,
         lent: Mutex<Vec<Room>>,
         given_back: Mutex<Vec<String>>,
+        /// How many asks fail before one is answered.
+        failures: Mutex<usize>,
+    }
+
+    impl OneServer {
+        fn fails(&self) -> anyhow::Result<()> {
+            let mut failures = self.failures.lock();
+            if *failures > 0 {
+                *failures -= 1;
+                anyhow::bail!("the connection was closed");
+            }
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -499,6 +546,7 @@ spec:
         }
         async fn take(&self, ask: &StepAsk) -> anyhow::Result<Found> {
             self.asked.lock().push(ask.room);
+            self.fails()?;
             Ok(Found {
                 choice: self.servers.choose(&ask.room, ask.only),
                 waited: self.waited,
@@ -510,6 +558,7 @@ spec:
             _: Uuid,
             _: &str,
         ) -> anyhow::Result<Option<(NodeId, Room)>> {
+            self.fails()?;
             let here = NodeId(Uuid::from_u128(7));
             Ok(self.asked.lock().last().map(|room| (here, *room)))
         }
@@ -552,6 +601,7 @@ spec:
             asked: Mutex::default(),
             lent: Mutex::default(),
             given_back: Mutex::default(),
+            failures: Mutex::default(),
         });
         let service = StepRooms::new(one.clone(), Arc::new(Manifest(workflow())), false);
         (one, service)
@@ -579,6 +629,57 @@ spec:
             }],
             "8 GiB for the step, 1 for postgres, 2 for redis, which names no size"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ask_the_record_fails_to_answer_for_a_moment_is_made_again() {
+        let (one, service) = rooms(12, 0, 0);
+        *one.failures.lock() = 3;
+        assert_eq!(
+            check(&service).await,
+            RoomAnswer::On(NodeId(Uuid::from_u128(7)))
+        );
+        assert_eq!(one.asked.lock().len(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_starts_when_its_states_room_is_read_a_moment_later() {
+        let (one, service) = rooms(12, 0, 0);
+        check(&service).await;
+        *one.failures.lock() = 3;
+        assert!(admit(&service, 4_000, "8Gi").await.unwrap().is_some());
+        assert_eq!(*one.failures.lock(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ask_the_record_does_not_answer_in_time_is_refused() {
+        let (one, service) = rooms(12, 0, 0);
+        *one.failures.lock() = usize::MAX;
+        let began = tokio::time::Instant::now();
+        assert_eq!(
+            check(&service).await,
+            RoomAnswer::Refused(
+                "the servers' room could not be read, so the state was not run".to_string()
+            )
+        );
+        // The worker's own limit for one ask is a minute.
+        assert!(began.elapsed() <= Duration::from_secs(20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_that_never_answers_is_not_waited_for_for_ever() {
+        let asked = Mutex::new(0);
+        let answer = answered("the state's run", || {
+            *asked.lock() += 1;
+            std::future::pending::<Result<(), String>>()
+        });
+        let limit = Duration::from_secs(21);
+        let answer = tokio::time::timeout(limit, answer).await;
+        assert_eq!(
+            answer.expect("it ends by itself").unwrap_err(),
+            "the state's run could not be read, so the state was not run"
+        );
+        assert_eq!(*asked.lock(), 1);
     }
 
     #[tokio::test]
