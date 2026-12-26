@@ -10,7 +10,8 @@
 //! - the build host, its rootless engine and its one tenant (D1, D2);
 //! - the source, the run's tree at its revision, with no symbolic link
 //!   leaving the context (D3);
-//! - every `FROM` pinned (D4), and no `ADD` the engine would fetch (D5);
+//! - every `FROM` pinned (D4) and one the tenant may name, and no `ADD` the
+//!   engine would fetch (D5);
 //! - the publish binding (D6).
 //!
 //! The build's `RUN` containers join the run's step network at the one
@@ -30,8 +31,8 @@ use async_trait::async_trait;
 use crate::application::run_container_step::StepNetworks;
 use crate::domain::image_build::check_remote_add;
 use crate::domain::image_build::{
-    admit_build, check_build_file, check_build_file_name, check_pinned_from, check_run_networks,
-    BuildOutput, EngineMode,
+    admit_build, check_build_file, check_build_file_name, check_run_networks, images_fetched,
+    BuildOutput, EngineMode, LocalImages,
 };
 use crate::domain::network_policy::NetworkPolicy;
 use crate::domain::node_config::ImageBuildsConfig;
@@ -384,6 +385,9 @@ pub struct RunImageBuildUseCase {
     bindings: Arc<dyn PublishBindings>,
     networks: Arc<dyn StepNetworks>,
     minutes: Arc<dyn BuildMinutes>,
+    /// This node's image store, which says which run built an unpushed base
+    /// image. Unset: a build file naming one is refused.
+    local_images: Option<Arc<dyn LocalImages>>,
 }
 
 impl RunImageBuildUseCase {
@@ -407,7 +411,15 @@ impl RunImageBuildUseCase {
             bindings,
             networks,
             minutes,
+            local_images: None,
         }
+    }
+
+    /// Read which run built each unpushed image from `images`, this node's
+    /// store.
+    pub fn with_local_images(mut self, images: Arc<dyn LocalImages>) -> Self {
+        self.local_images = Some(images);
+        self
     }
 
     fn answer(
@@ -520,8 +532,17 @@ impl RunImageBuildUseCase {
         if let Err(sentence) = check_build_file(&input.file, &text) {
             return refused(sentence);
         }
-        if let Err(sentence) = check_pinned_from(&input.file, &text, &input.build_args) {
-            return refused(sentence);
+        let fetched = match images_fetched(&input.file, &text, &input.build_args) {
+            Ok(fetched) => fetched,
+            Err(sentence) => return refused(sentence),
+        };
+        for (line, image) in &fetched {
+            if let Err(sentence) = crate::domain::step_image::of_this_node()
+                .admit_in_build_file(self.local_images.as_deref(), image, &input.tenant_id, run)
+                .await
+            {
+                return refused(format!("{}, line {line}: {sentence}", input.file));
+            }
         }
         if let Err(sentence) = check_run_networks(&input.file, &text) {
             return refused(sentence);
@@ -944,6 +965,49 @@ mod tests {
             "{output:?}"
         );
         assert!(fixture.engine.builds.lock().unwrap().is_empty());
+    }
+
+    /// A content address names an image in this node's store: a build starts
+    /// from one its own run built, and from no other.
+    #[tokio::test]
+    async fn a_base_image_no_state_of_the_run_built_is_refused_before_the_build() {
+        let fixture = Fixture::new(
+            &format!("# app\nFROM sha256:{DIGEST}\n"),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let output = fixture.use_case().run(input()).await;
+        assert!(
+            refusal(&output).starts_with("deploy/Dockerfile, line 2:"),
+            "{output:?}"
+        );
+        assert!(fixture.engine.builds.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_base_image_under_a_kept_path_is_built_on_only_by_its_own_workspace() {
+        crate::domain::step_image::tests::hold_this_process();
+        let text = format!(
+            "FROM docker.io/library/alpine@sha256:{DIGEST}\n\
+             COPY --from=registry.kept.test/base/app@sha256:{DIGEST} /app /app\n"
+        );
+        for (tenant, builds) in [(crate::domain::step_image::tests::OWN, 1), ("globex", 0)] {
+            let mut fixture =
+                Fixture::new(&text, Engine::new(EngineMode::Rootless, Engine::built()));
+            fixture.config = Some(ImageBuildsConfig {
+                tenant: tenant.to_string(),
+            });
+            let mut build = input();
+            build.tenant_id = TenantId::new(tenant).unwrap();
+            let output = fixture.use_case().run(build).await;
+            assert_eq!(
+                fixture.engine.builds.lock().unwrap().len(),
+                builds,
+                "{tenant}: {output:?}"
+            );
+            if builds == 0 {
+                assert!(refusal(&output).contains("line 2"), "{output:?}");
+            }
+        }
     }
 
     #[tokio::test]

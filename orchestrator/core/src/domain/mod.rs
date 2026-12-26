@@ -115,6 +115,7 @@ pub mod seal_session_repository;
 pub mod secrets;
 pub mod security_context;
 pub mod shared_kernel;
+pub mod step_image;
 pub mod step_output;
 pub mod step_room;
 pub mod stimulus;

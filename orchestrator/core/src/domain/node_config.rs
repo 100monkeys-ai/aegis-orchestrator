@@ -91,11 +91,11 @@ pub struct ManifestMetadata {
 /// Credentials for pulling container images from a private container registry (ADR-045).
 ///
 /// Sourced from `spec.registry_credentials` in `aegis-config.yaml`.
-/// The `registry` field is matched as a **prefix** of the resolved image reference
-/// (e.g. `"ghcr.io"` matches `"ghcr.io/myorg/agent:v1.0"`).
+/// The `registry` field is compared with the resolved image reference by whole
+/// parts (`"ghcr.io"` matches `"ghcr.io/myorg/agent:v1.0"`, and no longer host name).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryCredentials {
-    /// Registry hostname prefix to match against image references
+    /// The registry's host name with its port, alone or with a path in it
     /// (e.g. `"ghcr.io"`, `"registry.example.com:5000"`).
     pub registry: String,
     /// Username for HTTP Basic authentication with the Docker registry API.
@@ -244,6 +244,12 @@ pub struct NodeConfigSpec {
     /// image, and such a state is refused before any work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_builds: Option<ImageBuildsConfig>,
+
+    /// Which images a workspace's steps, services, agents and builds may name
+    /// on this node. Absent: no registry path is kept, which the start log
+    /// says once; an image is named in full all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_images: Option<StepImagesConfig>,
 
     /// Whether to deploy vendored built-in agent and workflow templates on startup.
     /// Includes agent-creator-agent, workflow-generator-planner-agent, judge agents, etc.
@@ -2345,6 +2351,24 @@ pub struct ImageBuildsConfig {
     pub tenant: String,
 }
 
+/// `spec.step_images`: the registry paths kept for the platform's own
+/// workspaces ([`crate::domain::step_image`]). A path is a registry's host
+/// name, alone or with a path in it, and holds everything under it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepImagesConfig {
+    /// The paths only a workspace in `tenants`, or the platform itself, may
+    /// name an image under.
+    #[serde(default)]
+    pub kept: Vec<String>,
+    /// The paths under them that every workspace may name.
+    #[serde(default)]
+    pub shared: Vec<String>,
+    /// The platform's own workspaces, by their tenants' slugs.
+    #[serde(default)]
+    pub tenants: Vec<String>,
+}
+
 /// `spec.trees` (AEGIS ADR-147): where workflow runs' code trees live.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3230,6 +3254,7 @@ impl Default for NodeConfigSpec {
             seal_gateway: None,
             trees: None,
             image_builds: None,
+            step_images: None,
             image_tag: None,
             deploy_builtins: false,
             force_deploy_builtins: None,
@@ -3641,6 +3666,9 @@ impl NodeConfigManifest {
             harness.validate()?;
         }
 
+        crate::domain::step_image::StepImages::new(self.spec.step_images.as_ref())
+            .map_err(anyhow::Error::msg)?;
+
         // Validate node ID is not empty
         if self.spec.node.id.is_empty() {
             anyhow::bail!("spec.node.id cannot be empty");
@@ -4045,6 +4073,7 @@ mod tests {
                 seal_gateway: None,
                 trees: None,
                 image_builds: None,
+                step_images: None,
                 image_tag: None,
                 deploy_builtins: false,
                 force_deploy_builtins: None,

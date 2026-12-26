@@ -1202,15 +1202,19 @@ impl RunContainerStepUseCase {
                 "a container step names no workflow run, so it has no run network".to_string(),
             ));
         };
-        // aegis-architecture ITEM-287: an image only this node's store holds
-        // runs only for the run whose image.build tagged it there.
-        crate::domain::image_build::admit_local_image(
-            self.local_images.get().map(|images| images.as_ref()),
-            &input.image,
-            run,
-        )
-        .await
-        .map_err(RunContainerStepError::Refused)?;
+        // The image is named in full from here on, so what is checked is what
+        // runs. One only this node's store holds runs only for the run whose
+        // image.build tagged it there (aegis-architecture ITEM-287).
+        let image = crate::domain::step_image::of_this_node()
+            .admit_in_run(
+                self.local_images.get().map(|images| images.as_ref()),
+                &input.image,
+                &input.tenant_id,
+                run,
+            )
+            .await
+            .map_err(RunContainerStepError::Refused)?;
+        let input = RunContainerStepInput { image, ..input };
         // Carbon Forge ADR-0217 D3.9: a state in an environment its run has
         // not entered is refused here, before its place, its mounts and its
         // secrets.
@@ -2522,6 +2526,70 @@ mod tests {
             _endpoint: &crate::domain::runtime::RunEndpoint,
         ) {
         }
+    }
+
+    /// A step's image is named in full: core writes a short name out itself,
+    /// and what it checked is what runs.
+    #[tokio::test]
+    async fn a_steps_image_is_written_out_in_full_before_it_runs() {
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "test".to_string(),
+            vec![StubOutcome::Success(ok_result(0))],
+        )]));
+        let use_case = placed(runner.clone());
+        for image in [
+            "",
+            "a3f",
+            "222222222222",
+            "sha256:a3f",
+            "oci:/srv/app",
+            "docker://alpine",
+        ] {
+            let mut input = make_input("test");
+            input.image = image.to_string();
+            let refused = use_case.run(input).await;
+            assert!(
+                matches!(refused, Err(RunContainerStepError::Refused(_))),
+                "{image:?} is not refused"
+            );
+        }
+        use_case
+            .run(make_input("test"))
+            .await
+            .expect("a short name runs");
+        let ran: Vec<String> = runner
+            .recorded_configs()
+            .into_iter()
+            .map(|config| config.image)
+            .collect();
+        assert_eq!(ran, ["docker.io/library/rust:1.88"]);
+    }
+
+    #[tokio::test]
+    async fn a_step_names_an_image_under_a_kept_path_only_for_its_own_workspace() {
+        use crate::domain::step_image::tests::{hold_this_process, OWN};
+        hold_this_process();
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "test".to_string(),
+            vec![StubOutcome::Success(ok_result(0))],
+        )]));
+        let use_case = placed(runner.clone());
+        let input = |tenant_id| RunContainerStepInput {
+            image: "registry.kept.test/base/app:1".to_string(),
+            tenant_id,
+            ..make_input("test")
+        };
+        let other = crate::domain::tenant::TenantId::consumer();
+        assert!(matches!(
+            use_case.run(input(other)).await,
+            Err(RunContainerStepError::Refused(_))
+        ));
+        assert!(runner.recorded_configs().is_empty());
+        let own = crate::domain::tenant::TenantId::new(OWN).unwrap();
+        use_case
+            .run(input(own))
+            .await
+            .expect("its own workspace's step");
     }
 
     /// zaru ITEM-1978: for two days no container step ran and no metric said

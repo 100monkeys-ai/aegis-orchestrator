@@ -107,8 +107,8 @@ pub trait CredentialResolver: Send + Sync {
 /// Phase 1 credential resolver backed by the static `registry_credentials` list
 /// in `aegis-config.yaml` (`NodeConfigSpec::registry_credentials`).
 ///
-/// Matches credentials by comparing the `registry` field as a prefix of the
-/// fully-qualified image reference (e.g. `"ghcr.io"` matches
+/// Matches credentials by comparing the `registry` field with the
+/// fully-qualified image reference by whole parts (e.g. `"ghcr.io"` matches
 /// `"ghcr.io/myorg/agent:v1.0"`). The first matching entry wins; order in
 /// the config file is therefore the priority order.
 ///
@@ -130,7 +130,7 @@ impl CredentialResolver for NodeConfigCredentialResolver {
     async fn resolve(&self, image: &str) -> Option<RegistryCredentials> {
         self.credentials
             .iter()
-            .find(|cred| image.starts_with(&cred.registry))
+            .find(|cred| crate::domain::step_image::login_is_for(&cred.registry, image))
             .cloned()
     }
 }
@@ -503,6 +503,38 @@ mod tests {
             let pulls = pulls.lock().unwrap();
             assert_eq!(pulls.len(), asked, "{case}: {pulls:?}");
             assert!(pulls.iter().all(|(image, _)| image == IMAGE), "{pulls:?}");
+        }
+    }
+
+    /// A registry's credentials are found by its whole name, and by whole
+    /// parts of a path under it.
+    #[tokio::test]
+    async fn a_registrys_credentials_are_found_by_its_whole_name() {
+        let found = |registry: &str, image: &'static str| {
+            let resolver = NodeConfigCredentialResolver::new(vec![RegistryCredentials {
+                registry: registry.to_string(),
+                username: "node".to_string(),
+                password: crate::domain::secrets::SensitiveString::new("node-password"),
+            }]);
+            async move { resolver.resolve(image).await.is_some() }
+        };
+        for (registry, image) in [
+            ("registry.test", "registry.test/acme/app:1"),
+            ("registry.test:5000", "registry.test:5000/acme/app:1"),
+            ("registry.test/acme", "registry.test/acme/app:1"),
+            ("registry.test/acme/app", "registry.test/acme/app:1"),
+            ("registry.test/acme/", "registry.test/acme/app@sha256:1"),
+        ] {
+            assert!(found(registry, image).await, "{registry}: {image}");
+        }
+        for (registry, image) in [
+            ("registry.test", "registry.test.example/acme/app:1"),
+            ("registry.test", "registry.test:5000/acme/app:1"),
+            ("registry.test:500", "registry.test:5000/acme/app:1"),
+            ("registry.test/acme", "registry.test/acme-other/app:1"),
+            ("", "registry.test/acme/app:1"),
+        ] {
+            assert!(!found(registry, image).await, "{registry}: {image}");
         }
     }
 

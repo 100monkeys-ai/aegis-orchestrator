@@ -8417,6 +8417,47 @@ mod tests {
         }
     }
 
+    /// An agent's image is named in full, as a step's is, and under no path
+    /// kept for another workspace; one named otherwise starts no container.
+    #[tokio::test]
+    async fn an_agent_whose_image_is_not_named_in_full_starts_no_container() {
+        crate::domain::step_image::tests::hold_this_process();
+        let tenant_id = CoreTenantId::consumer();
+        for image in [
+            "registry.kept.test/base/app:1",
+            "oci:/srv/app",
+            "docker://example/custom:v1",
+            "localhost/aegis-run/8c4e7f3a-1d2b-4c5e-9f6a-7b8c9d0e1f2a/app",
+        ] {
+            let mut agent = make_agent("custom", None, None);
+            agent.manifest.spec.runtime.image = Some(image.to_string());
+            let (service, runtime, _execution_repo, _event_bus) =
+                refusal_service(&tenant_id, &[&agent], &[]).await;
+            let service = service.shared();
+            let started = service
+                .start_execution(
+                    agent.id,
+                    input_with(serde_json::json!({
+                        "tenant_id": "zaru-consumer",
+                        "task": "say hello",
+                    })),
+                    "test-ctx".to_string(),
+                    Some(&repository_person()),
+                )
+                .await;
+            // The start answers before the image is read, or with its refusal.
+            let sentence = match started {
+                Ok(id) => failed_record(&service, &tenant_id, id)
+                    .await
+                    .error
+                    .unwrap_or_default(),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(sentence.contains("image "), "{image}: {sentence}");
+            assert!(runtime.spawned.lock().unwrap().is_empty(), "{image}");
+        }
+    }
+
     /// G4: a run whose start fails after its repositories were prepared
     /// releases them (here, no image can be resolved for the agent), and
     /// the run is `Failed`.
@@ -12088,11 +12129,14 @@ impl StandardExecutionService {
                 .map(|v| v.to_lowercase() == "true")
                 .unwrap_or(false),
             // Resolve container image (ADR-043: StandardRuntime, ADR-044: CustomRuntime).
-            // CustomRuntime: use spec.runtime.image verbatim.
+            // CustomRuntime: spec.runtime.image, named in full, where the
+            // tenant may name it.
             // StandardRuntime: registry maps language+version → slim tag (e.g. python:3.11-slim).
             image: if let Some(custom_image) = agent.manifest.spec.runtime.image.as_deref() {
                 tracing::info!("CustomRuntime image: {}", custom_image);
-                custom_image.to_string()
+                crate::domain::step_image::of_this_node()
+                    .admit(custom_image, &tenant_id)
+                    .map_err(anyhow::Error::msg)?
             } else {
                 let language = agent
                     .manifest
@@ -12811,7 +12855,9 @@ impl ExecutionService for StandardExecutionService {
         };
 
         let image = if let Some(custom_image) = agent.manifest.spec.runtime.image.as_deref() {
-            custom_image.to_string()
+            crate::domain::step_image::of_this_node()
+                .admit(custom_image, &tenant_id)
+                .map_err(anyhow::Error::msg)?
         } else {
             let language = agent
                 .manifest

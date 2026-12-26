@@ -2572,6 +2572,7 @@ mod tests {
                 seal_gateway: None,
                 trees: None,
                 image_builds: None,
+                step_images: None,
                 image_tag: None,
                 deploy_builtins: false,
                 force_deploy_builtins: None,

@@ -509,6 +509,17 @@ pub fn check_pinned_from(
     text: &str,
     build_args: &BTreeMap<String, String>,
 ) -> Result<(), String> {
+    images_fetched(path, text, build_args).map(|_| ())
+}
+
+/// The images the build file `path` fetches, each with its line, once every
+/// one is pinned ([`check_pinned_from`]): neither `scratch` nor a stage.
+pub fn images_fetched(
+    path: &str,
+    text: &str,
+    build_args: &BTreeMap<String, String>,
+) -> Result<Vec<(usize, String)>, String> {
+    let mut fetched: Vec<(usize, String)> = Vec::new();
     let mut args: HashMap<String, Option<String>> = HashMap::new();
     let mut stages: HashSet<String> = HashSet::new();
     // The stage being read, by name once it has one, and those begun so far.
@@ -539,11 +550,15 @@ pub fn check_pinned_from(
                     Ok(number) => number + 1 < begun,
                     Err(_) => stages.contains(&image.to_ascii_lowercase()),
                 };
-                if !earlier && !is_digest_reference(&image) {
+                if earlier {
+                    continue;
+                }
+                if !is_digest_reference(&image) {
                     return Err(format!(
                         "{path}, line {line}: {instruction} reads files from {image}, which is neither an image by digest nor a stage built earlier in the file, so the build would fetch a moving reference."
                     ));
                 }
+                fetched.push((line, image));
             }
             continue;
         }
@@ -557,11 +572,13 @@ pub fn check_pinned_from(
         let operands: Vec<&str> = words.skip_while(|w| w.starts_with("--")).collect();
         let image = operands.first().copied().ok_or_else(refused)?;
         let resolved = substitute(image, &args).ok_or_else(refused)?;
-        let pinned = resolved.eq_ignore_ascii_case("scratch")
-            || (!image.contains('$') && stages.contains(&resolved.to_ascii_lowercase()))
-            || is_digest_reference(&resolved);
-        if !pinned {
-            return Err(refused());
+        let fetches = !resolved.eq_ignore_ascii_case("scratch")
+            && (image.contains('$') || !stages.contains(&resolved.to_ascii_lowercase()));
+        if fetches {
+            if !is_digest_reference(&resolved) {
+                return Err(refused());
+            }
+            fetched.push((line, resolved));
         }
         if let [_, keyword, name] = operands.as_slice() {
             if keyword.eq_ignore_ascii_case("AS") {
@@ -569,7 +586,7 @@ pub fn check_pinned_from(
             }
         }
     }
-    Ok(())
+    Ok(fetched)
 }
 
 /// No `RUN` of the build file `path`, whose text is `text`, leaves the

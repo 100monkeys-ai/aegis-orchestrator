@@ -240,18 +240,17 @@ impl StateServicesUseCase {
             format!("service {name} of state {state} did not start: {reason}")
         };
 
-        // aegis-architecture ITEM-287: a service's image that only this
-        // node's store holds starts only for the run that built it, checked
-        // for every service before any starts.
+        // Every service's image is named in full, as a step's is, before any
+        // starts. One only this node's store holds starts only for the run
+        // that built it (aegis-architecture ITEM-287).
         let local_images = self.local_images.read().clone();
+        let mut images = Vec::with_capacity(services.len());
         for service in services {
-            crate::domain::image_build::admit_local_image(
-                local_images.as_deref(),
-                &service.image,
-                run,
-            )
-            .await
-            .map_err(|e| did_not_start(&service.name, e))?;
+            let image = crate::domain::step_image::of_this_node()
+                .admit_in_run(local_images.as_deref(), &service.image, tenant_id, run)
+                .await
+                .map_err(|e| did_not_start(&service.name, e))?;
+            images.push(image);
         }
 
         let mut left = self.ready_within;
@@ -270,7 +269,9 @@ impl StateServicesUseCase {
         };
         let services: Vec<ContainerService> = services
             .iter()
-            .map(|service| ContainerService {
+            .zip(images)
+            .map(|(service, image)| ContainerService {
+                image,
                 resources: sizes.get(&service.name).cloned(),
                 ..service.clone()
             })
@@ -1050,6 +1051,63 @@ mod tests {
         assert_eq!(*containers.removed.lock(), vec!["ctr-postgres"]);
     }
 
+    /// A service's image is named in full, as a step's is, and every one is
+    /// checked before any service starts.
+    #[tokio::test]
+    async fn a_services_image_is_named_in_full_or_no_service_starts() {
+        for image in ["a3f", "222222222222", "sha256:a3f", "dir:/srv/app"] {
+            let containers = Arc::new(FakeContainers::default());
+            let services = use_case(
+                containers.clone(),
+                Arc::new(FakeNetworks::new(vec![], vec![])),
+            );
+            let other = ContainerService {
+                image: image.to_string(),
+                ..redis()
+            };
+            let error = services
+                .start(
+                    uuid::Uuid::new_v4(),
+                    &TenantId::consumer(),
+                    &test_state(),
+                    &[postgres(), other],
+                )
+                .await
+                .expect_err("the service is refused");
+            assert!(
+                error.starts_with("service redis of state TEST did not start: image "),
+                "{image}: {error}"
+            );
+            assert!(containers.started.lock().is_empty(), "{image}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_service_names_an_image_under_a_kept_path_only_for_its_own_workspace() {
+        use crate::domain::step_image::tests::{hold_this_process, OWN};
+        hold_this_process();
+        let kept = ContainerService {
+            image: "registry.kept.test/base/app:1".to_string(),
+            ..redis()
+        };
+        for (tenant, starts) in [
+            (TenantId::consumer(), false),
+            (TenantId::new(OWN).unwrap(), true),
+        ] {
+            let containers = Arc::new(FakeContainers::default());
+            let services = use_case(
+                containers.clone(),
+                Arc::new(FakeNetworks::new(vec![], vec![])),
+            );
+            let run = uuid::Uuid::new_v4();
+            let started = services
+                .start(run, &tenant, &test_state(), std::slice::from_ref(&kept))
+                .await;
+            assert_eq!(started.is_ok(), starts, "{tenant}: {started:?}");
+            assert_eq!(containers.started.lock().is_empty(), !starts, "{tenant}");
+        }
+    }
+
     #[tokio::test]
     async fn a_service_that_does_not_start_removes_the_ones_before_it() {
         let containers = Arc::new(FakeContainers {
@@ -1072,7 +1130,7 @@ mod tests {
 
         assert_eq!(
             error,
-            "service redis of state TEST did not start: image redis:7 could not be pulled"
+            "service redis of state TEST did not start: image docker.io/library/redis:7 could not be pulled"
         );
         assert_eq!(*containers.removed.lock(), vec!["ctr-postgres"]);
         assert_eq!(

@@ -75,7 +75,7 @@ impl ToolInvocationService {
 
         // AEGIS ADR-005 O7c: the program runs on its sample input before the
         // agent is deployed.
-        let program_check = match self.check_program(&manifest).await {
+        let program_check = match self.check_program(&manifest, &tenant_id).await {
             Ok(check) => check,
             Err(refusal) => {
                 return Ok(ToolInvocationResult::Direct(refusal.answer(
@@ -443,7 +443,7 @@ impl ToolInvocationService {
 
         // AEGIS ADR-005 O7c: the program runs on its sample input before the
         // agent is updated.
-        let program_check = match self.check_program(&manifest).await {
+        let program_check = match self.check_program(&manifest, &tenant_id).await {
             Ok(check) => check,
             Err(refusal) => {
                 return Ok(ToolInvocationResult::Direct(refusal.answer(
@@ -889,6 +889,7 @@ impl ToolInvocationService {
     pub(crate) async fn check_program(
         &self,
         manifest: &crate::domain::agent::AgentManifest,
+        tenant_id: &TenantId,
     ) -> Result<Option<Value>, ProgramRefusal> {
         use crate::domain::runtime::{
             program_container_files, ContainerResources, ContainerStepConfig, ContainerStepError,
@@ -909,7 +910,9 @@ impl ToolInvocationService {
         };
         let runtime = &manifest.spec.runtime;
         let image = match &runtime.image {
-            Some(image) => image.clone(),
+            Some(image) => crate::domain::step_image::of_this_node()
+                .admit(image, tenant_id)
+                .map_err(cannot)?,
             None => {
                 let language = runtime.language.as_deref().unwrap_or("");
                 let version = runtime.version.as_deref().unwrap_or("");
@@ -2249,6 +2252,25 @@ spec:
             Some(&json!("7.5\n")),
             "{answer}"
         );
+    }
+
+    /// A program is checked in an image named in full, as a step's is.
+    #[tokio::test]
+    async fn a_program_is_not_checked_in_an_image_not_named_in_full() {
+        crate::domain::step_image::tests::hold_this_process();
+        let h = harness().await;
+        let runner = ScriptedRunner::exits(0, "7.5\n", "");
+        let service = h.service.with_program_runner(runner.clone());
+        for registry in ["docker://", "registry.kept.test/base/"] {
+            let yaml = program_yaml("sum-agent", "1.0.0").replace("ghcr.io/", registry);
+            let answer = create(&service, &yaml, None).await;
+            assert_eq!(
+                answer.get("deployed"),
+                Some(&Value::Bool(false)),
+                "{answer}"
+            );
+            assert!(runner.seen.lock().unwrap().is_empty(), "{answer}");
+        }
     }
 
     /// C2: a node with no program runner refuses a manifest carrying a

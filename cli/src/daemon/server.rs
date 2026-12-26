@@ -1053,6 +1053,17 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .validate()
         .context("Configuration validation failed")?;
 
+    // Before any work is taken: which images a workspace may name here.
+    aegis_orchestrator_core::domain::step_image::hold_this_node_to(
+        aegis_orchestrator_core::domain::step_image::StepImages::new(
+            config.spec.step_images.as_ref(),
+        )
+        .map_err(anyhow::Error::msg)?,
+    );
+    if config.spec.step_images.is_none() {
+        warn!("spec.step_images is not set: no registry path is kept on this node");
+    }
+
     // Initialize metrics if enabled (ADR-058 Step 2)
     if config
         .spec
@@ -5186,7 +5197,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     publish_bindings,
                     image_build_networks,
                     Arc::new(image_build::LoggedBuildMinutes),
-                ),
+                )
+                .with_local_images(local_images.clone()),
             ))
         }
         None => {
