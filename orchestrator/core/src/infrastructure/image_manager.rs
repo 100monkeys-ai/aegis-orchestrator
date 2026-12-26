@@ -411,7 +411,7 @@ mod tests {
     /// and password sent with it.
     type Pulls = Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>>;
 
-    const IMAGE: &str = "registry.example.test/acme/agent:1";
+    const ASKED: &str = "registry.example.test/acme/agent:1";
 
     /// The username and password of a pull's `X-Registry-Auth` header.
     fn sent_credentials(headers: &axum::http::HeaderMap) -> Option<(String, String)> {
@@ -431,7 +431,7 @@ mod tests {
         ))
     }
 
-    /// An image manager over an engine on loopback that holds [`IMAGE`] or
+    /// An image manager over an engine on loopback that holds [`ASKED`] or
     /// not, whose registry answers a pull or refuses it, and the pulls the
     /// engine was asked for.
     async fn manager(
@@ -498,11 +498,11 @@ mod tests {
         for (policy, held, registry_answers, source, asked) in cases {
             let case = format!("{policy:?}, held {held}, registry answers {registry_answers}");
             let (images, pulls) = manager(held, registry_answers, Vec::new()).await;
-            let got = images.ensure_image(IMAGE, policy, None).await;
+            let got = images.ensure_image(ASKED, policy, None).await;
             assert_eq!(got.as_ref().ok().copied(), source, "{case}: {got:?}");
             let pulls = pulls.lock().unwrap();
             assert_eq!(pulls.len(), asked, "{case}: {pulls:?}");
-            assert!(pulls.iter().all(|(image, _)| image == IMAGE), "{pulls:?}");
+            assert!(pulls.iter().all(|(image, _)| image == ASKED), "{pulls:?}");
         }
     }
 
@@ -554,7 +554,7 @@ mod tests {
 
         let (images, pulls) = manager(false, true, node()).await;
         images
-            .ensure_image(IMAGE, ImagePullPolicy::Always, None)
+            .ensure_image(ASKED, ImagePullPolicy::Always, None)
             .await
             .expect("pulled with the node's credentials");
         let step = DockerCredentials {
@@ -563,7 +563,7 @@ mod tests {
             ..Default::default()
         };
         images
-            .ensure_image(IMAGE, ImagePullPolicy::Always, Some(step))
+            .ensure_image(ASKED, ImagePullPolicy::Always, Some(step))
             .await
             .expect("pulled with the step's credentials");
         let elsewhere = "other.example.test/acme/agent:1";
@@ -575,8 +575,8 @@ mod tests {
         assert_eq!(
             *pulls.lock().unwrap(),
             [
-                (IMAGE.to_string(), sent("node")),
-                (IMAGE.to_string(), sent("step")),
+                (ASKED.to_string(), sent("node")),
+                (ASKED.to_string(), sent("step")),
                 (elsewhere.to_string(), None),
             ]
         );
