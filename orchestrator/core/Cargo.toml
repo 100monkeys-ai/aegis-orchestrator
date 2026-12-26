@@ -125,7 +125,7 @@ opendal = "0.58"
 vaultrs = "0.7"
 
 # Secrets Manager (ADR-034)
-lru = "0.18"
+lru = "0.19"
 
 # Git Repository Volumes (ADR-081).
 # Vendored features keep the build self-contained and consistent with the
