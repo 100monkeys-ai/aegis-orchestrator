@@ -736,6 +736,22 @@ pub struct WorkloadInitiator {
     pub src: Value,
 }
 
+/// The part of a Carbon Forge workload's subject that names the pipeline;
+/// what stands before it names the tree and its workspace.
+const PIPELINE_OF_SUBJECT: &str = ":pipeline:";
+
+/// Where the files of a Carbon Forge pipeline run come from, as its token
+/// signed it ([`WorkloadInitiator::signed_origin`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedOrigin {
+    /// The trunk, or a cut that is taken.
+    Trunk,
+    /// A cut that is prepared and not taken.
+    Candidate,
+    /// A lane: files that have not landed.
+    Lane,
+}
+
 impl WorkloadInitiator {
     /// The initiator of a verified machine token's claims, for the binding
     /// and issuer it was verified against.
@@ -823,6 +839,37 @@ impl WorkloadInitiator {
     /// the token named none.
     pub fn cut(&self) -> Option<&str> {
         self.src_str("run_cut")
+    }
+
+    /// The tree whose pipeline the run is, with its workspace, as Carbon
+    /// Forge's token names it in its subject; `None` for any other issuer.
+    pub fn signed_tree(&self) -> Option<&str> {
+        if self.src_str("iss") != Some(crate::domain::workload_identity::CARBON_FORGE_ISSUER) {
+            return None;
+        }
+        self.src_str("sub")?
+            .split_once(PIPELINE_OF_SUBJECT)
+            .map(|(tree, _)| tree)
+            .filter(|tree| tree.contains(":tree:"))
+    }
+
+    /// Where the run's files come from, by its token alone; never by the
+    /// run's input, which any starter writes. A run that another run starts
+    /// keeps that run's workload, and so its origin. `None` when the token
+    /// does not say it, and for any other issuer.
+    pub fn signed_origin(&self) -> Option<SignedOrigin> {
+        self.signed_tree()?;
+        let event = self.src_str("run_event")?;
+        match self.src_str(RUN_ON_CLAIM)? {
+            "lane" => Some(SignedOrigin::Lane),
+            "trunk" if event == crate::domain::execution_token::CUT_PREPARED_EVENT => {
+                Some(SignedOrigin::Candidate)
+            }
+            "trunk" if event == "manual" || STARTED_BY_ITSELF_EVENTS.contains(&event) => {
+                Some(SignedOrigin::Trunk)
+            }
+            _ => None,
+        }
     }
 
     /// Whether a person or their agent started the run by hand and its token
@@ -1226,6 +1273,51 @@ mod tests {
         assert!(landed.started_by_itself_from_landed_files());
         assert!(!initiator("manual", "trunk").started_by_itself_from_landed_files());
         assert!(!initiator("lane.updated", "lane").started_by_itself_from_landed_files());
+    }
+
+    /// AEGIS ADR-050 E10: where a run's files come from is read from its
+    /// token's claims, and a claim that is missing says nothing.
+    #[test]
+    fn a_runs_origin_is_what_its_token_signed() {
+        let tree = "carbon-forge:instance:i:workspace:w:tree:t";
+        let run = |claims: Value| {
+            let mut src = json!({
+                "iss": "https://carbonforge.dev",
+                "sub": format!("{tree}:pipeline:ci"),
+                "run_on": "trunk",
+                "run_event": "lane.landed",
+            });
+            for (name, value) in claims.as_object().expect("claims") {
+                src[name.as_str()] = value.clone();
+            }
+            WorkloadInitiator {
+                binding: MachineTokenBinding {
+                    id: Uuid::new_v4(),
+                    revision: 1,
+                },
+                issuer: Uuid::new_v4(),
+                src,
+            }
+        };
+        assert_eq!(run(json!({})).signed_tree(), Some(tree));
+        let trunk = Some(SignedOrigin::Trunk);
+        let candidate = Some(SignedOrigin::Candidate);
+        let lane = Some(SignedOrigin::Lane);
+        for (claims, origin) in [
+            (json!({}), trunk),
+            (json!({ "run_event": "cut.taken" }), trunk),
+            (json!({ "run_event": "schedule" }), trunk),
+            (json!({ "run_event": "manual" }), trunk),
+            (json!({ "run_event": "cut.prepared" }), candidate),
+            (json!({ "run_on": "lane" }), lane),
+            (json!({ "run_event": "pipeline.concluded" }), None),
+            (json!({ "run_on": null }), None),
+            (json!({ "run_event": null }), None),
+            (json!({ "sub": tree }), None),
+            (json!({ "iss": "https://ci.example.com" }), None),
+        ] {
+            assert_eq!(run(claims.clone()).signed_origin(), origin, "{claims}");
+        }
     }
 
     /// zaru ITEM-1436 (Carbon Forge ADR-0229 D1.3, D1.6): a Carbon Forge

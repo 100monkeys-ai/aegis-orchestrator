@@ -8,9 +8,12 @@
 //! tenant beyond the run. A cache entry is restored into a later step's
 //! container before it starts. Each kept path is one archive in a tenant's
 //! persistent AEGIS volume (`ci-cache` or `run-artifacts`), and an index in
-//! PostgreSQL says what is kept where. A cache never fails a step, and an
+//! PostgreSQL says what is kept where. A run saves its cache in its own pool
+//! and restores from that and the trusted one (E10). A cache never fails a
+//! step, and an
 //! artifact that cannot be kept never does either.
 
+use crate::domain::cache_pool::{CachePool, CachePools};
 use crate::domain::runtime::{CollectRequest, CollectedArchive, RestoreArchive};
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{artifact_days, is_step_file_name, StepArtifacts, StepCache};
@@ -57,6 +60,8 @@ pub struct KeptPath {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheEntry {
     pub tenant_id: TenantId,
+    /// The pool of the run that saved it (E10).
+    pub pool: CachePool,
     pub key: String,
     /// The entry's directory in the tenant's `ci-cache` volume.
     pub location: String,
@@ -87,24 +92,39 @@ pub struct RunArtifact {
 /// What is kept where.
 #[async_trait::async_trait]
 pub trait StepFileIndex: Send + Sync {
-    /// The entry with exactly `key`.
-    async fn cache_entry(&self, tenant: &TenantId, key: &str)
-        -> Result<Option<CacheEntry>, String>;
-    /// The most recently saved entry whose key starts with `prefix`.
+    /// The entry of `pool` with exactly `key`.
+    async fn cache_entry(
+        &self,
+        tenant: &TenantId,
+        pool: &CachePool,
+        key: &str,
+    ) -> Result<Option<CacheEntry>, String>;
+    /// The most recently saved entry of `pool` whose key starts with `prefix`.
     async fn newest_cache_entry(
         &self,
         tenant: &TenantId,
+        pool: &CachePool,
         prefix: &str,
     ) -> Result<Option<CacheEntry>, String>;
-    /// Add `entry`; false when one with its key is already there.
+    /// Add `entry`; false when its pool already has one with its key.
     async fn add_cache_entry(&self, entry: &CacheEntry) -> Result<bool, String>;
     /// Mark the entry restored now.
-    async fn touch_cache_entry(&self, tenant: &TenantId, key: &str) -> Result<(), String>;
-    /// Every entry of `tenant`, least recently used first.
+    async fn touch_cache_entry(
+        &self,
+        tenant: &TenantId,
+        pool: &CachePool,
+        key: &str,
+    ) -> Result<(), String>;
+    /// Every entry of `tenant`, whatever its pool, least recently used first.
     async fn cache_entries(&self, tenant: &TenantId) -> Result<Vec<CacheEntry>, String>;
     /// The tenants that hold any entry.
     async fn cache_tenants(&self) -> Result<Vec<TenantId>, String>;
-    async fn remove_cache_entry(&self, tenant: &TenantId, key: &str) -> Result<(), String>;
+    async fn remove_cache_entry(
+        &self,
+        tenant: &TenantId,
+        pool: &CachePool,
+        key: &str,
+    ) -> Result<(), String>;
 
     async fn add_artifact(&self, artifact: &RunArtifact) -> Result<(), String>;
     async fn artifacts(
@@ -154,7 +174,7 @@ pub struct StepFilePlan {
     pub collect: Vec<CollectRequest>,
     /// The cache key restored, if any.
     pub restored_key: Option<String>,
-    cache_save: Option<(usize, String)>,
+    cache_save: Option<(usize, CachePool, String)>,
     artifacts: Option<(usize, StepArtifacts)>,
     work: WorkDir,
 }
@@ -201,6 +221,7 @@ pub struct StepIdentity<'a> {
 pub struct StepFilesUseCase {
     store: Arc<dyn StepFileStore>,
     index: Arc<dyn StepFileIndex>,
+    pools: Arc<dyn CachePools>,
     limits: CacheLimits,
 }
 
@@ -208,11 +229,13 @@ impl StepFilesUseCase {
     pub fn new(
         store: Arc<dyn StepFileStore>,
         index: Arc<dyn StepFileIndex>,
+        pools: Arc<dyn CachePools>,
         limits: CacheLimits,
     ) -> Self {
         Self {
             store,
             index,
+            pools,
             limits,
         }
     }
@@ -248,12 +271,24 @@ impl StepFilesUseCase {
             artifacts: None,
             work,
         };
-        if let Some(cache) = cache {
-            let exact = self.index.cache_entry(step.tenant, &cache.key).await;
+        // A run that cannot be read has no pool, so its step has no cache.
+        let pool = match cache {
+            None => None,
+            Some(_) => match self.pools.pool_of(step.tenant, step.execution_id).await {
+                Ok(pool) => Some(pool),
+                Err(e) => {
+                    warn!(step = %step.step_name, error = %e, "a step's run could not be read; the step runs without its cache");
+                    None
+                }
+            },
+        };
+        if let (Some(cache), Some(pool)) = (cache, pool) {
+            let readable = pool.read_from();
+            let exact = self.exact(step.tenant, &readable, &cache.key).await;
             let found = match &exact {
                 Ok(Some(entry)) => Some(entry.clone()),
                 Ok(None) => {
-                    self.newest_for_restore_keys(step.tenant, &cache.restore_keys)
+                    self.newest_for_restore_keys(step.tenant, &readable, &cache.restore_keys)
                         .await
                 }
                 Err(e) => {
@@ -272,9 +307,10 @@ impl StepFilesUseCase {
                     }
                 }
             }
-            // An entry never changes once saved (E7 item 4).
+            // An entry never changes once saved (E7 item 4), and it is saved
+            // in the run's own pool alone (E10).
             if matches!(exact, Ok(None)) {
-                plan.cache_save = Some((plan.collect.len(), cache.key.clone()));
+                plan.cache_save = Some((plan.collect.len(), pool, cache.key.clone()));
                 plan.collect.push(CollectRequest {
                     paths: cache.paths.clone(),
                     into: plan.work.path().join("cache"),
@@ -293,18 +329,36 @@ impl StepFilesUseCase {
         Ok(plan)
     }
 
+    /// The entry with exactly `key` in the first of `pools` that has one.
+    async fn exact(
+        &self,
+        tenant: &TenantId,
+        pools: &[CachePool],
+        key: &str,
+    ) -> Result<Option<CacheEntry>, String> {
+        for pool in pools {
+            if let Some(entry) = self.index.cache_entry(tenant, pool, key).await? {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+
     async fn newest_for_restore_keys(
         &self,
         tenant: &TenantId,
+        pools: &[CachePool],
         prefixes: &[String],
     ) -> Option<CacheEntry> {
         for prefix in prefixes {
-            match self.index.newest_cache_entry(tenant, prefix).await {
-                Ok(Some(entry)) => return Some(entry),
-                Ok(None) => {}
-                Err(e) => {
-                    warn!(error = %e, "the cache index could not be read; the step runs without its cache");
-                    return None;
+            for pool in pools {
+                match self.index.newest_cache_entry(tenant, pool, prefix).await {
+                    Ok(Some(entry)) => return Some(entry),
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(error = %e, "the cache index could not be read; the step runs without its cache");
+                        return None;
+                    }
                 }
             }
         }
@@ -337,7 +391,11 @@ impl StepFilesUseCase {
                 tar: local,
             });
         }
-        if let Err(e) = self.index.touch_cache_entry(tenant, &entry.key).await {
+        if let Err(e) = self
+            .index
+            .touch_cache_entry(tenant, &entry.pool, &entry.key)
+            .await
+        {
             warn!(key = %entry.key, error = %e, "a restored cache entry's use was not recorded");
         }
         Ok(restore)
@@ -354,10 +412,10 @@ impl StepFilesUseCase {
             restored_key: plan.restored_key.clone(),
             ..Default::default()
         };
-        if let Some((index, key)) = &plan.cache_save {
+        if let Some((index, pool, key)) = &plan.cache_save {
             let archives = collected.get(*index).map(Vec::as_slice).unwrap_or_default();
             if !archives.is_empty() {
-                match self.save_cache(step.tenant, key, archives).await {
+                match self.save_cache(step.tenant, pool, key, archives).await {
                     Ok(saved) => outcome.cache_saved = saved,
                     Err(e) => {
                         warn!(step = %step.step_name, key = %key, error = %e, "a step's cache was not saved")
@@ -408,6 +466,7 @@ impl StepFilesUseCase {
     async fn save_cache(
         &self,
         tenant: &TenantId,
+        pool: &CachePool,
         key: &str,
         archives: &[CollectedArchive],
     ) -> Result<bool, String> {
@@ -427,6 +486,7 @@ impl StepFilesUseCase {
         let now = Utc::now();
         let entry = CacheEntry {
             tenant_id: tenant.clone(),
+            pool: pool.clone(),
             key: key.to_string(),
             location: location.clone(),
             paths,
@@ -485,15 +545,18 @@ impl StepFilesUseCase {
     }
 
     /// Remove `tenant`'s entries unused for the limit's days, then the least
-    /// recently used while the rest exceed its bytes (E7 item 7).
+    /// recently used while the rest exceed its bytes (E7 item 7), those of
+    /// the trusted pool last (E10).
     pub async fn evict(&self, tenant: &TenantId, now: DateTime<Utc>) -> usize {
-        let entries = match self.index.cache_entries(tenant).await {
+        let mut entries = match self.index.cache_entries(tenant).await {
             Ok(entries) => entries,
             Err(e) => {
                 warn!(tenant = %tenant, error = %e, "the cache could not be swept");
                 return 0;
             }
         };
+        // A stable sort: each part keeps its order, least recently used first.
+        entries.sort_by_key(|e| e.pool.is_trusted());
         let cutoff = now - ChronoDuration::days(i64::from(self.limits.evict_after_days));
         let mut total: u64 = entries.iter().map(|e| e.size_bytes).sum();
         let mut removed = 0;
@@ -504,7 +567,7 @@ impl StepFilesUseCase {
             }
             if self
                 .index
-                .remove_cache_entry(tenant, &entry.key)
+                .remove_cache_entry(tenant, &entry.pool, &entry.key)
                 .await
                 .is_ok()
             {
@@ -682,25 +745,27 @@ impl StepFileIndex for InMemoryStepFileIndex {
     async fn cache_entry(
         &self,
         tenant: &TenantId,
+        pool: &CachePool,
         key: &str,
     ) -> Result<Option<CacheEntry>, String> {
         Ok(self
             .cache
             .lock()
             .iter()
-            .find(|e| &e.tenant_id == tenant && e.key == key)
+            .find(|e| &e.tenant_id == tenant && &e.pool == pool && e.key == key)
             .cloned())
     }
     async fn newest_cache_entry(
         &self,
         tenant: &TenantId,
+        pool: &CachePool,
         prefix: &str,
     ) -> Result<Option<CacheEntry>, String> {
         Ok(self
             .cache
             .lock()
             .iter()
-            .filter(|e| &e.tenant_id == tenant && e.key.starts_with(prefix))
+            .filter(|e| &e.tenant_id == tenant && &e.pool == pool && e.key.starts_with(prefix))
             .max_by_key(|e| e.saved_at)
             .cloned())
     }
@@ -708,19 +773,24 @@ impl StepFileIndex for InMemoryStepFileIndex {
         let mut cache = self.cache.lock();
         if cache
             .iter()
-            .any(|e| e.tenant_id == entry.tenant_id && e.key == entry.key)
+            .any(|e| e.tenant_id == entry.tenant_id && e.pool == entry.pool && e.key == entry.key)
         {
             return Ok(false);
         }
         cache.push(entry.clone());
         Ok(true)
     }
-    async fn touch_cache_entry(&self, tenant: &TenantId, key: &str) -> Result<(), String> {
+    async fn touch_cache_entry(
+        &self,
+        tenant: &TenantId,
+        pool: &CachePool,
+        key: &str,
+    ) -> Result<(), String> {
         if let Some(e) = self
             .cache
             .lock()
             .iter_mut()
-            .find(|e| &e.tenant_id == tenant && e.key == key)
+            .find(|e| &e.tenant_id == tenant && &e.pool == pool && e.key == key)
         {
             e.last_used_at = Utc::now();
         }
@@ -748,10 +818,15 @@ impl StepFileIndex for InMemoryStepFileIndex {
         tenants.dedup();
         Ok(tenants)
     }
-    async fn remove_cache_entry(&self, tenant: &TenantId, key: &str) -> Result<(), String> {
+    async fn remove_cache_entry(
+        &self,
+        tenant: &TenantId,
+        pool: &CachePool,
+        key: &str,
+    ) -> Result<(), String> {
         self.cache
             .lock()
-            .retain(|e| !(&e.tenant_id == tenant && e.key == key));
+            .retain(|e| !(&e.tenant_id == tenant && &e.pool == pool && e.key == key));
         Ok(())
     }
     async fn add_artifact(&self, artifact: &RunArtifact) -> Result<(), String> {
@@ -799,7 +874,7 @@ impl StepFileIndex for InMemoryStepFileIndex {
     }
 }
 
-/// [`StepFileIndex`] in PostgreSQL (migration 108).
+/// [`StepFileIndex`] in PostgreSQL (migrations 108 and 119).
 pub struct PostgresStepFileIndex {
     pool: sqlx::PgPool,
 }
@@ -815,8 +890,10 @@ fn cache_entry_of(row: &sqlx::postgres::PgRow) -> Result<CacheEntry, String> {
     let tenant: String = row.try_get("tenant_id").map_err(|e| e.to_string())?;
     let paths: serde_json::Value = row.try_get("paths").map_err(|e| e.to_string())?;
     let size: i64 = row.try_get("size_bytes").map_err(|e| e.to_string())?;
+    let pool: String = row.try_get("pool").map_err(|e| e.to_string())?;
     Ok(CacheEntry {
         tenant_id: TenantId::new(tenant).map_err(|e| e.to_string())?,
+        pool: CachePool::named(pool),
         key: row.try_get("key").map_err(|e| e.to_string())?,
         location: row.try_get("location").map_err(|e| e.to_string())?,
         paths: serde_json::from_value(paths).map_err(|e| e.to_string())?,
@@ -845,7 +922,8 @@ fn artifact_of(row: &sqlx::postgres::PgRow) -> Result<RunArtifact, String> {
     })
 }
 
-const CACHE_COLUMNS: &str = "tenant_id, key, location, paths, size_bytes, saved_at, last_used_at";
+const CACHE_COLUMNS: &str =
+    "tenant_id, pool, key, location, paths, size_bytes, saved_at, last_used_at";
 const ARTIFACT_COLUMNS: &str =
     "tenant_id, execution_id, state_name, step_name, name, location, paths, size_bytes, created_at, expires_at";
 
@@ -854,12 +932,14 @@ impl StepFileIndex for PostgresStepFileIndex {
     async fn cache_entry(
         &self,
         tenant: &TenantId,
+        pool: &CachePool,
         key: &str,
     ) -> Result<Option<CacheEntry>, String> {
         let row = sqlx::query(&format!(
-            "SELECT {CACHE_COLUMNS} FROM ci_cache_entries WHERE tenant_id = $1 AND key = $2"
+            "SELECT {CACHE_COLUMNS} FROM ci_cache_entries WHERE tenant_id = $1 AND pool = $2 AND key = $3"
         ))
         .bind(tenant.as_str())
+        .bind(pool.as_str())
         .bind(key)
         .fetch_optional(&self.pool)
         .await
@@ -869,14 +949,16 @@ impl StepFileIndex for PostgresStepFileIndex {
     async fn newest_cache_entry(
         &self,
         tenant: &TenantId,
+        pool: &CachePool,
         prefix: &str,
     ) -> Result<Option<CacheEntry>, String> {
         // `starts_with`, not LIKE: a key's '_' is not a wildcard.
         let row = sqlx::query(&format!(
-            "SELECT {CACHE_COLUMNS} FROM ci_cache_entries WHERE tenant_id = $1 AND starts_with(key, $2) \
-             ORDER BY saved_at DESC LIMIT 1"
+            "SELECT {CACHE_COLUMNS} FROM ci_cache_entries WHERE tenant_id = $1 AND pool = $2 \
+             AND starts_with(key, $3) ORDER BY saved_at DESC LIMIT 1"
         ))
         .bind(tenant.as_str())
+        .bind(pool.as_str())
         .bind(prefix)
         .fetch_optional(&self.pool)
         .await
@@ -885,10 +967,11 @@ impl StepFileIndex for PostgresStepFileIndex {
     }
     async fn add_cache_entry(&self, entry: &CacheEntry) -> Result<bool, String> {
         let added = sqlx::query(
-            "INSERT INTO ci_cache_entries (tenant_id, key, location, paths, size_bytes, saved_at, last_used_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (tenant_id, key) DO NOTHING",
+            "INSERT INTO ci_cache_entries (tenant_id, pool, key, location, paths, size_bytes, saved_at, last_used_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (tenant_id, pool, key) DO NOTHING",
         )
         .bind(entry.tenant_id.as_str())
+        .bind(entry.pool.as_str())
         .bind(&entry.key)
         .bind(&entry.location)
         .bind(serde_json::to_value(&entry.paths).map_err(|e| e.to_string())?)
@@ -900,11 +983,18 @@ impl StepFileIndex for PostgresStepFileIndex {
         .map_err(|e| e.to_string())?;
         Ok(added.rows_affected() == 1)
     }
-    async fn touch_cache_entry(&self, tenant: &TenantId, key: &str) -> Result<(), String> {
+    async fn touch_cache_entry(
+        &self,
+        tenant: &TenantId,
+        pool: &CachePool,
+        key: &str,
+    ) -> Result<(), String> {
         sqlx::query(
-            "UPDATE ci_cache_entries SET last_used_at = now() WHERE tenant_id = $1 AND key = $2",
+            "UPDATE ci_cache_entries SET last_used_at = now() \
+             WHERE tenant_id = $1 AND pool = $2 AND key = $3",
         )
         .bind(tenant.as_str())
+        .bind(pool.as_str())
         .bind(key)
         .execute(&self.pool)
         .await
@@ -935,9 +1025,15 @@ impl StepFileIndex for PostgresStepFileIndex {
             })
             .collect()
     }
-    async fn remove_cache_entry(&self, tenant: &TenantId, key: &str) -> Result<(), String> {
-        sqlx::query("DELETE FROM ci_cache_entries WHERE tenant_id = $1 AND key = $2")
+    async fn remove_cache_entry(
+        &self,
+        tenant: &TenantId,
+        pool: &CachePool,
+        key: &str,
+    ) -> Result<(), String> {
+        sqlx::query("DELETE FROM ci_cache_entries WHERE tenant_id = $1 AND pool = $2 AND key = $3")
             .bind(tenant.as_str())
+            .bind(pool.as_str())
             .bind(key)
             .execute(&self.pool)
             .await
@@ -1138,8 +1234,18 @@ mod tests {
         s
     }
 
+    /// Every run is a trusted one.
+    struct AllTrusted;
+
+    #[async_trait::async_trait]
+    impl CachePools for AllTrusted {
+        async fn pool_of(&self, _: &TenantId, _: uuid::Uuid) -> anyhow::Result<CachePool> {
+            Ok(CachePool::trusted())
+        }
+    }
+
     fn use_case(store: Arc<DirStore>, index: Arc<InMemoryStepFileIndex>) -> StepFilesUseCase {
-        StepFilesUseCase::new(store, index, CacheLimits::default())
+        StepFilesUseCase::new(store, index, Arc::new(AllTrusted), CacheLimits::default())
     }
 
     #[tokio::test]
@@ -1229,6 +1335,7 @@ mod tests {
         index
             .add_cache_entry(&CacheEntry {
                 tenant_id: t.clone(),
+                pool: CachePool::trusted(),
                 key: "npm-a".into(),
                 location: "entries/x".into(),
                 paths: vec![KeptPath {
@@ -1285,6 +1392,7 @@ mod tests {
         let files = StepFilesUseCase::new(
             store,
             index.clone(),
+            Arc::new(AllTrusted),
             CacheLimits {
                 max_bytes_per_tenant: 250,
                 evict_after_days: 7,
@@ -1296,6 +1404,7 @@ mod tests {
             index
                 .add_cache_entry(&CacheEntry {
                     tenant_id: t.clone(),
+                    pool: CachePool::trusted(),
                     key: key.into(),
                     location: format!("entries/{key}"),
                     paths: vec![],
@@ -1366,6 +1475,194 @@ mod tests {
         assert_eq!(expired, 1);
         assert!(files.list_artifacts(&t, run).await.unwrap().is_empty());
         let _unused: HashMap<(), ()> = HashMap::new();
+    }
+
+    /// What the runs of a test are, by id; a run it does not name has no
+    /// record.
+    #[derive(Default)]
+    struct Pools(parking_lot::Mutex<HashMap<uuid::Uuid, CachePool>>);
+
+    impl Pools {
+        fn run(&self, pool: CachePool) -> uuid::Uuid {
+            let run = uuid::Uuid::new_v4();
+            self.0.lock().insert(run, pool);
+            run
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CachePools for Pools {
+        async fn pool_of(&self, _: &TenantId, run: uuid::Uuid) -> anyhow::Result<CachePool> {
+            self.0
+                .lock()
+                .get(&run)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("workflow execution {run} has no record"))
+        }
+    }
+
+    /// Run a step that caches under `key` and leaves `content`: the key it
+    /// restored, what that held, and whether it saved.
+    async fn run_step(
+        files: &StepFilesUseCase,
+        tenant: &TenantId,
+        run: uuid::Uuid,
+        key: &str,
+        content: &str,
+    ) -> (Option<String>, Option<String>, bool) {
+        let plan = files
+            .plan(&step(tenant, run), Some(&npm(key)), None)
+            .await
+            .unwrap();
+        let held = plan.restore.first().map(|r| content_of(&r.tar));
+        let left = leave(&plan, 0, content);
+        let outcome = files.keep(&step(tenant, run), plan, &left).await;
+        (outcome.restored_key, held, outcome.cache_saved)
+    }
+
+    /// AEGIS ADR-050 E10: a run restores from its own pool, then from the
+    /// trusted one, by its key or by a restore key.
+    #[tokio::test]
+    async fn a_run_restores_from_its_own_pool_then_from_the_common_one() {
+        let pools = Arc::new(Pools::default());
+        let files = StepFilesUseCase::new(
+            Arc::new(DirStore::new()),
+            Arc::new(InMemoryStepFileIndex::default()),
+            pools.clone(),
+            CacheLimits::default(),
+        );
+        let t = tenant();
+        for own in ["proposed|t|lane:feat/x", "run|t|lane:feat/x"] {
+            let own = CachePool::named(own);
+            let key = format!("npm-{}", uuid::Uuid::new_v4());
+            let (_, _, saved) =
+                run_step(&files, &t, pools.run(own.clone()), &key, "the lane").await;
+            assert!(saved, "a run keeps a cache of its own");
+
+            let trusted = pools.run(CachePool::trusted());
+            let (restored, held, saved) = run_step(&files, &t, trusted, &key, "trunk").await;
+            assert_ne!(held.as_deref(), Some("the lane"), "restored {restored:?}");
+            assert_ne!(restored.as_ref(), Some(&key));
+            assert!(saved, "another pool's entry does not stand for the key");
+
+            let again = pools.run(CachePool::trusted());
+            let (_, held, _) = run_step(&files, &t, again, &key, "x").await;
+            assert_eq!(held.as_deref(), Some("trunk"));
+
+            // Each pool keeps its own entry, and falls back on the trusted one.
+            let (_, held, _) = run_step(&files, &t, pools.run(own.clone()), &key, "x").await;
+            assert_eq!(held.as_deref(), Some("the lane"));
+            let lane = CachePool::named("run|t|lane:another");
+            let (_, held, saved) = run_step(&files, &t, pools.run(lane), &key, "x").await;
+            assert_eq!(held.as_deref(), Some("trunk"));
+            assert!(!saved, "a key that can be restored is not saved again");
+        }
+    }
+
+    /// E7 item 2: no pool, the trusted one included, crosses a tenant.
+    #[tokio::test]
+    async fn no_pool_crosses_a_tenant() {
+        let pools = Arc::new(Pools::default());
+        let (alice, bob) = (tenant(), TenantId::new("u-bob").unwrap());
+        let common = CachePool::trusted();
+        let lane = CachePool::named("run|t|lane:feat/x");
+        // The pool alice's entry is in, and the pool of bob's run.
+        for (saved_in, asked_from) in [(&common, &common), (&lane, &lane), (&common, &lane)] {
+            // Nothing is kept from one case to the next: a run also restores
+            // what its tenant has in the common pool.
+            let files = StepFilesUseCase::new(
+                Arc::new(DirStore::new()),
+                Arc::new(InMemoryStepFileIndex::default()),
+                pools.clone(),
+                CacheLimits::default(),
+            );
+            let run = pools.run(saved_in.clone());
+            let (_, _, saved) = run_step(&files, &alice, run, "npm-a", "alice's").await;
+            assert!(saved, "{saved_in:?}");
+            let run = pools.run(asked_from.clone());
+            let (restored, held, _) = run_step(&files, &bob, run, "npm-a", "bob's").await;
+            assert_eq!((restored, held), (None, None), "{asked_from:?}");
+            let run = pools.run(saved_in.clone());
+            let (_, held, _) = run_step(&files, &alice, run, "npm-a", "x").await;
+            assert_eq!(held.as_deref(), Some("alice's"));
+        }
+    }
+
+    /// A run that cannot be read is given no cache, and still runs and keeps
+    /// its artifacts.
+    #[tokio::test]
+    async fn a_run_with_no_record_reads_and_writes_no_cache() {
+        let index = Arc::new(InMemoryStepFileIndex::default());
+        let files = StepFilesUseCase::new(
+            Arc::new(DirStore::new()),
+            index.clone(),
+            Arc::new(Pools::default()),
+            CacheLimits::default(),
+        );
+        let t = tenant();
+        let run = uuid::Uuid::new_v4();
+        let report = StepArtifacts {
+            name: "report".into(),
+            paths: vec!["/out/report".into()],
+            expire_in: None,
+        };
+        let plan = files
+            .plan(&step(&t, run), Some(&npm("npm-a")), Some(&report))
+            .await
+            .expect("a cache never fails a step");
+        let left = leave(&plan, 0, "x");
+        let outcome = files.keep(&step(&t, run), plan, &left).await;
+        assert!(!outcome.cache_saved);
+        assert!(outcome.artifacts_kept);
+        assert!(index.cache_entries(&t).await.unwrap().is_empty());
+    }
+
+    /// Past the tenant's bytes, the trusted pool's entries go last, however
+    /// recently the others were used.
+    #[tokio::test]
+    async fn eviction_by_size_takes_the_common_pool_last() {
+        let index = Arc::new(InMemoryStepFileIndex::default());
+        let files = StepFilesUseCase::new(
+            Arc::new(DirStore::new()),
+            index.clone(),
+            Arc::new(Pools::default()),
+            CacheLimits {
+                max_bytes_per_tenant: 250,
+                evict_after_days: 7,
+            },
+        );
+        let t = tenant();
+        let now = Utc::now();
+        let lane = CachePool::named("run|t|lane:feat/x");
+        for (pool, key, used_days_ago) in [
+            (CachePool::trusted(), "old", 3),
+            (CachePool::trusted(), "mid", 2),
+            (lane.clone(), "new", 1),
+            (lane, "newest", 0),
+        ] {
+            index
+                .add_cache_entry(&CacheEntry {
+                    tenant_id: t.clone(),
+                    pool,
+                    key: key.into(),
+                    location: format!("entries/{key}"),
+                    paths: vec![],
+                    size_bytes: 100,
+                    saved_at: now - ChronoDuration::days(used_days_ago),
+                    last_used_at: now - ChronoDuration::days(used_days_ago),
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(files.evict(&t, now).await, 2);
+        let left: Vec<String> = index
+            .cache_entries(&t)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        assert_eq!(left, vec!["old", "mid"]);
     }
 
     #[test]

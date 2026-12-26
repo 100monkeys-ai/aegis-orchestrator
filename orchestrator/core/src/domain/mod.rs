@@ -51,6 +51,7 @@ pub mod agent;
 pub mod api_key;
 pub mod api_scope;
 pub mod billing;
+pub mod cache_pool;
 pub mod canvas;
 pub mod client_address;
 pub mod cluster;

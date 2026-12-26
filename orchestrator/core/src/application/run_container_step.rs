@@ -621,6 +621,41 @@ impl crate::domain::proposed_run::ProposedRuns for RecordedProposedRuns {
     }
 }
 
+/// [`CachePools`](crate::domain::cache_pool::CachePools) read from the
+/// workflow execution's record: its input and the workload that started it
+/// (AEGIS ADR-050 E10). A run with no record is an error.
+pub struct RecordedCachePools {
+    workflow_executions: Arc<dyn WorkflowExecutionRepository>,
+}
+
+impl RecordedCachePools {
+    pub fn new(workflow_executions: Arc<dyn WorkflowExecutionRepository>) -> Self {
+        Self {
+            workflow_executions,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::domain::cache_pool::CachePools for RecordedCachePools {
+    async fn pool_of(
+        &self,
+        tenant: &crate::domain::tenant::TenantId,
+        run: uuid::Uuid,
+    ) -> anyhow::Result<crate::domain::cache_pool::CachePool> {
+        let execution = self
+            .workflow_executions
+            .find_by_id_for_tenant(tenant, ExecutionId(run))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .ok_or_else(|| anyhow::anyhow!("workflow execution {run} has no record"))?;
+        Ok(crate::domain::cache_pool::CachePool::of_run(
+            &execution.input,
+            execution.workload_initiator.as_ref(),
+        ))
+    }
+}
+
 /// [`StepRepositories`] read from the workflow execution's record: its
 /// `repositories`, as its person, through the git repository service's
 /// [`RunRepositories`], which checks and holds them as for an agent state.
@@ -3552,6 +3587,75 @@ spec:
             sub: &str,
         ) -> anyhow::Result<bool> {
             Ok(self.0.contains(&sub))
+        }
+    }
+
+    /// AEGIS ADR-050 E10: a run that another run starts keeps that run's
+    /// workload and has an input of its own. Its pool follows the workload.
+    #[tokio::test]
+    async fn a_run_started_from_another_has_no_wider_pool() {
+        use crate::domain::cache_pool::{CachePool, CachePools};
+        use crate::domain::workflow::WorkflowExecution;
+        use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+        use crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        let tenant = crate::domain::tenant::TenantId::consumer();
+        let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let pools = RecordedCachePools::new(executions.clone());
+        let workflow = WorkflowParser::parse_yaml(SHADOW_RUN_WORKFLOW).unwrap();
+        let signed = |run_on: &str, run_event: &str| WorkloadInitiator {
+            binding: MachineTokenBinding {
+                id: uuid::Uuid::new_v4(),
+                revision: 1,
+            },
+            issuer: uuid::Uuid::new_v4(),
+            src: serde_json::json!({
+                "iss": "https://carbonforge.dev",
+                "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:ci",
+                "run_on": run_on,
+                "run_event": run_event,
+                "deploy_environment": true,
+            }),
+        };
+        let input =
+            |pipeline: serde_json::Value| serde_json::json!({ "carbon_pipeline": pipeline });
+        let trunk = input(serde_json::json!({ "tree": "repos/app", "event": "lane.landed" }));
+        let cut = input(serde_json::json!({ "tree": "repos/app", "cut": "v1" }));
+        let prepared = input(serde_json::json!({ "tree": "repos/app", "event": "cut.prepared" }));
+        let lane = input(serde_json::json!({ "tree": "repos/app", "lane": "feat/x" }));
+        let candidate = signed("trunk", "cut.prepared");
+        let candidates = CachePool::of_run(&prepared, Some(&candidate));
+
+        for (first, first_input, started_inputs) in [
+            (
+                signed("lane", "lane.updated"),
+                &lane,
+                vec![&trunk, &cut, &prepared],
+            ),
+            (candidate, &prepared, vec![&trunk, &cut]),
+        ] {
+            let mut found = Vec::new();
+            for input in std::iter::once(first_input).chain(started_inputs) {
+                let run = uuid::Uuid::new_v4();
+                let mut execution = WorkflowExecution::new(
+                    &workflow,
+                    ExecutionId(run),
+                    input.clone(),
+                    "zaru-pro".to_string(),
+                );
+                execution.tenant_id = tenant.clone();
+                execution.workload_initiator = Some(first.clone());
+                executions
+                    .save_for_tenant(&tenant, &execution)
+                    .await
+                    .unwrap();
+                found.push(pools.pool_of(&tenant, run).await.unwrap());
+            }
+            assert!(!found[0].is_trusted());
+            for pool in &found[1..] {
+                assert!(!pool.is_trusted(), "{pool:?}");
+                assert_ne!(pool, &candidates);
+            }
         }
     }
 

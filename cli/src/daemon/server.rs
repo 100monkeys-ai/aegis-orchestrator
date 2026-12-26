@@ -2914,7 +2914,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 limits.max_bytes_per_tenant,
             ),
         );
-        Arc::new(StepFilesUseCase::new(store, index, limits))
+        // Which pool a run's cache is saved in and restored from (E10).
+        let pools = Arc::new(
+            aegis_orchestrator_core::application::run_container_step::RecordedCachePools::new(
+                workflow_execution_repo.clone(),
+            ),
+        );
+        Arc::new(StepFilesUseCase::new(store, index, pools, limits))
     };
     {
         // The daily sweep (E7 item 7, E8 item 5).
