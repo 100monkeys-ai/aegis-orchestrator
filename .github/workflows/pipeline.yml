@@ -91,7 +91,9 @@ jobs:
 
   test:
     name: Test
-    runs-on: ubuntu-22.04
+    # Ubuntu 24.04 has the Podman of our servers, 4.9.3. The binaries are
+    # built on 22.04.
+    runs-on: ubuntu-24.04
     # Line tables only in the debug info of the test build (the test profile
     # inherits dev): backtraces keep file and line, and the workspace's test
     # binaries, each linking the whole workspace, no longer fill the runner
@@ -141,7 +143,7 @@ jobs:
       - name: Cache cargo registry & build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          prefix-key: "v2-ubuntu22"
+          prefix-key: "v2-ubuntu24"
           workspaces: aegis-orchestrator -> target
 
       # The Keycloak the deployment moves to under AEGIS ADR-128
@@ -243,12 +245,12 @@ jobs:
 
       # Rootless Podman's Docker-compatible API, for the network layer's
       # runtime isolation tests (AEGIS ADR-169 D8), which run on Docker and
-      # on Podman alike.
+      # on Podman alike. It may limit a container's CPU, as on our servers, or
+      # the step fails and says so.
       - name: Start rootless Podman's API socket
         run: |
-          systemctl --user start podman.socket
+          aegis-orchestrator/scripts/ci/start-podman.sh
           echo "AEGIS_TEST_PODMAN_SOCKET=unix://${XDG_RUNTIME_DIR}/podman/podman.sock" >> "$GITHUB_ENV"
-          podman info --format 'rootless={{.Host.Security.Rootless}} version={{.Version.Version}}'
 
       - name: Run tests
         working-directory: aegis-orchestrator

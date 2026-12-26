@@ -1621,12 +1621,12 @@ mod tests {
     /// The one test here that shows a real engine setting the limit.
     #[tokio::test]
     async fn a_rootless_podman_holds_a_build_to_its_memory() {
+        use crate::infrastructure::test_podman::podman_4;
         let Some(docker) = podman() else { return };
         // Podman 3.4's Buildah drops every limit of a rootless build
         // (`setupRootlessSpecChanges`), so there is nothing to show.
-        let version = docker.version().await.unwrap().version.unwrap_or_default();
-        if version.starts_with("3.") {
-            eprintln!("SKIPPED: Podman {version} is older than 4. This test proved nothing.");
+        let version = docker.version().await.unwrap().version;
+        if !podman_4("a_rootless_podman_holds_a_build_to_its_memory", version) {
             return;
         }
         let engine = podman_engine(&docker, "limits");

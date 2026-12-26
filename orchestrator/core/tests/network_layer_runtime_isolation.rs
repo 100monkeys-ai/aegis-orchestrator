@@ -18,6 +18,9 @@ use aegis_orchestrator_core::infrastructure::network_layer::{
 use bollard::Docker;
 use std::process::Command;
 
+#[path = "../src/infrastructure/test_podman.rs"]
+mod test_podman;
+
 /// A mirrored image with sh, curl and getent, pinned by digest.
 const PROBE_IMAGE: &str = "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/buildpack-deps:bookworm-curl@sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755";
 
@@ -68,6 +71,25 @@ impl Runtime {
             }
         }
     }
+
+    /// The provider of a run's networks, built as a node builds it: on Podman
+    /// with the socket of Podman's own API. None where the runtime is absent,
+    /// or a Podman older than 4, and not required.
+    async fn provider(&self, test: &str) -> Option<EngineRunNetworkProvider> {
+        let engine = self.engine(test)?;
+        let Runtime::Podman = self else {
+            return Some(EngineRunNetworkProvider::new(engine));
+        };
+        // Podman 3 has no `isolate` for a network and refuses the request.
+        let version = engine.version().await.unwrap().version;
+        if !test_podman::podman_4(test, version) {
+            return None;
+        }
+        let socket = std::env::var("AEGIS_TEST_PODMAN_SOCKET").unwrap();
+        // The API is called on the socket's path, as the daemon strips the scheme.
+        let path = socket.strip_prefix("unix://").unwrap_or(&socket);
+        Some(EngineRunNetworkProvider::new(engine).with_podman_api(Some(path.into())))
+    }
 }
 
 /// A place on `network`. The probe is handed neither of its addresses.
@@ -114,10 +136,9 @@ fn probe(runtime: &Runtime, network: &RunNetwork) -> String {
 }
 
 async fn a_run_container_has_no_way_out(runtime: Runtime, test: &str) {
-    let Some(engine) = runtime.engine(test) else {
+    let Some(provider) = runtime.provider(test).await else {
         return;
     };
-    let provider = EngineRunNetworkProvider::new(engine);
     let execution = uuid::Uuid::new_v4();
     let network = provider
         .create(execution, RunNetworkKind::Steps, None)
@@ -158,30 +179,9 @@ async fn on_rootless_podman_a_run_container_cannot_reach_the_internet_directly()
 #[tokio::test]
 async fn on_rootless_podman_a_run_network_has_no_name_server_of_podmans_own() {
     let test = "on_rootless_podman_a_run_network_has_no_name_server_of_podmans_own";
-    let Some(engine) = Runtime::Podman.engine(test) else {
+    let Some(provider) = Runtime::Podman.provider(test).await else {
         return;
     };
-    // Podman 3 has no `isolate` for a network and refuses the request. Our
-    // nodes run 4.9; the runner's own Podman may still be 3.4.
-    let version = engine
-        .version()
-        .await
-        .unwrap()
-        .version
-        .unwrap_or_else(|| panic!("{test}: the engine names no version"));
-    let major: u32 = version
-        .split('.')
-        .next()
-        .and_then(|major| major.parse().ok())
-        .unwrap_or_else(|| panic!("{test}: the engine's version {version}"));
-    if major < 4 {
-        eprintln!("{test}: skipped, Podman {version} is older than 4");
-        return;
-    }
-    let socket = std::env::var("AEGIS_TEST_PODMAN_SOCKET").unwrap();
-    // The API is called on the socket's path, as the daemon strips the scheme.
-    let path = socket.strip_prefix("unix://").unwrap_or(&socket);
-    let provider = EngineRunNetworkProvider::new(engine).with_podman_api(Some(path.into()));
     let network = provider
         .create(uuid::Uuid::new_v4(), RunNetworkKind::Steps, None)
         .await
@@ -224,10 +224,9 @@ fn run_cli(runtime: &Runtime, args: &[&str]) -> (bool, String) {
 /// port of a container on another. One on the same network can, which shows
 /// that the port was open and the probe works.
 async fn a_service_cannot_open_anothers_port(runtime: Runtime, test: &str) {
-    let Some(engine) = runtime.engine(test) else {
+    let Some(provider) = runtime.provider(test).await else {
         return;
     };
-    let provider = EngineRunNetworkProvider::new(engine);
     let execution = uuid::Uuid::new_v4();
     let mut networks = Vec::new();
     for kind in [RunNetworkKind::Services, RunNetworkKind::FurtherServices(2)] {
