@@ -1,10 +1,11 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! # The room servers have for steps, in PostgreSQL (migration 128)
+//! # The room servers have for steps, in PostgreSQL (migrations 128 and 146)
 //!
-//! What each node lends (`step_room_lent`) and what is taken of it
-//! (`step_room`), for AEGIS ADR-152, Update `steps-by-size-2026-12-23`. Asks
-//! are answered one at a time under one advisory lock of their transaction,
+//! What each node lends (`step_room_lent`), what is taken of it
+//! (`step_room`) and who was given room when (`step_room_turn`), for AEGIS
+//! ADR-152, Update `steps-by-size-2026-12-23`. Asks are answered one at a
+//! time under one advisory lock of their transaction,
 //! so two members never give the same room away; it works through PgBouncer
 //! in transaction pooling mode. All times are the database's.
 
@@ -17,7 +18,7 @@ use uuid::Uuid;
 
 use crate::domain::cluster::NodeId;
 use crate::domain::step_room::{
-    Ahead, Choice, Found, Machine, Member, Room, Servers, StepAsk, StepRoomRepository, Waiting,
+    Choice, Found, InLine, Machine, Member, Room, Servers, StepAsk, StepRoomRepository, Waiting,
 };
 use crate::domain::tenant::TenantId;
 
@@ -87,18 +88,63 @@ ON CONFLICT (execution_id, state_name) DO UPDATE SET
 RETURNING node_id, EXTRACT(EPOCH FROM now() - asked_at)::float8 AS waited
 "#;
 
-/// The states of unfinished runs that wait since before this one and asked
-/// again a moment ago.
-pub const AHEAD_SQL: &str = r#"
-SELECT r.cpu_millis, r.memory_bytes, r.only_node_id
-FROM step_room r
-JOIN workflow_executions w ON w.id = r.execution_id
-JOIN step_room mine ON mine.execution_id = $1 AND mine.state_name = $2
-WHERE r.node_id IS NULL
-  AND w.status IN ('pending', 'running')
-  AND r.last_asked_at > now() - interval '2 minutes'
-  AND (r.asked_at, r.execution_id, r.state_name)
-      < (mine.asked_at, mine.execution_id, mine.state_name)
+/// This state and the ones of unfinished runs that wait and asked again a
+/// moment ago, the oldest first, each with what its customer holds and when
+/// that customer was last given room. A team's workspace counts for the
+/// person who owns the team, under the slug of that person's own workspace
+/// (`TenantId::for_consumer_user`).
+pub const LINE_SQL: &str = r#"
+WITH live AS (
+    SELECT r.execution_id, r.state_name, r.cpu_millis, r.memory_bytes,
+           r.only_node_id, r.node_id, r.asked_at, r.last_asked_at,
+           r.execution_id = $1::uuid AND r.state_name = $2::text AS mine,
+           COALESCE(
+               (SELECT 'u-' || replace(t.owner_user_id, '-', '')
+                FROM teams t
+                WHERE t.tenant_id = r.tenant_id
+                ORDER BY t.created_at, t.id
+                LIMIT 1),
+               r.tenant_id
+           ) AS customer
+    FROM step_room r
+    JOIN workflow_executions w ON w.id = r.execution_id
+    WHERE w.status IN ('pending', 'running')
+       OR (r.execution_id = $1 AND r.state_name = $2)
+), held AS (
+    SELECT customer,
+           sum(cpu_millis)::bigint   AS cpu_millis,
+           sum(memory_bytes)::bigint AS memory_bytes
+    FROM live
+    WHERE node_id IS NOT NULL
+    GROUP BY customer
+)
+SELECT live.customer, live.mine,
+       live.cpu_millis, live.memory_bytes, live.only_node_id,
+       EXTRACT(EPOCH FROM now() - live.asked_at)::float8     AS waited,
+       COALESCE(held.cpu_millis, 0)                          AS held_cpu_millis,
+       COALESCE(held.memory_bytes, 0)                        AS held_memory_bytes,
+       EXTRACT(EPOCH FROM now() - turn.given_at)::float8     AS given,
+       EXTRACT(EPOCH FROM now() - turn.early_at)::float8     AS early
+FROM live
+LEFT JOIN held ON held.customer = live.customer
+LEFT JOIN step_room_turn turn ON turn.customer = live.customer
+WHERE live.node_id IS NULL
+  AND (live.mine OR live.last_asked_at > now() - interval '2 minutes')
+ORDER BY live.asked_at, live.execution_id, live.state_name
+"#;
+
+/// The customer was given room now, `$2` for a long wait.
+pub const TURN_SQL: &str = r#"
+INSERT INTO step_room_turn (customer, given_at, early_at)
+VALUES ($1, now(), CASE WHEN $2::boolean THEN now() END)
+ON CONFLICT (customer) DO UPDATE SET
+    given_at = EXCLUDED.given_at,
+    early_at = COALESCE(EXCLUDED.early_at, step_room_turn.early_at)
+"#;
+
+/// A customer that was given no room for a day is as one that never was.
+pub const FORGET_SQL: &str = r#"
+DELETE FROM step_room_turn WHERE given_at < now() - interval '1 day'
 "#;
 
 /// The state has its room on `$3`, or none.
@@ -129,13 +175,15 @@ ORDER BY asked_at, state_name
 "#;
 
 /// Every statement of this module, for the `pg_strict` regression test.
-pub const STATEMENTS: [(&str, &str); 8] = [
+pub const STATEMENTS: [(&str, &str); 10] = [
     ("lock", LOCK_SQL),
     ("lend", LEND_SQL),
     ("members", MEMBERS_SQL),
     ("ask", ASK_SQL),
-    ("ahead", AHEAD_SQL),
+    ("line", LINE_SQL),
     ("settle", SETTLE_SQL),
+    ("turn", TURN_SQL),
+    ("forget", FORGET_SQL),
     ("give_back", GIVE_BACK_SQL),
     ("waiting", WAITING_SQL),
 ];
@@ -149,6 +197,48 @@ fn room(cpu_millis: i64, memory_bytes: i64) -> Room {
         cpu_millis: cpu_millis.max(0) as u64,
         memory_bytes: memory_bytes.max(0) as u64,
     }
+}
+
+fn seconds(seconds: f64) -> Duration {
+    Duration::from_secs_f64(seconds.max(0.0))
+}
+
+/// Every state that waits, and the place of `ask` among them.
+async fn read_line(
+    connection: &mut PgConnection,
+    ask: &StepAsk,
+) -> anyhow::Result<(Vec<InLine>, usize)> {
+    let rows = sqlx::query(LINE_SQL)
+        .bind(ask.run)
+        .bind(&ask.state)
+        .fetch_all(connection)
+        .await?;
+    let mut line = Vec::with_capacity(rows.len());
+    let mut place = None;
+    for row in rows {
+        if row.try_get::<bool, _>("mine")? {
+            place = Some(line.len());
+        }
+        let only: Option<Uuid> = row.try_get("only_node_id")?;
+        let given: Option<f64> = row.try_get("given")?;
+        let early: Option<f64> = row.try_get("early")?;
+        line.push(InLine {
+            customer: row.try_get("customer")?,
+            ask: room(row.try_get("cpu_millis")?, row.try_get("memory_bytes")?),
+            only: only.map(NodeId),
+            waited: seconds(row.try_get("waited")?),
+            holds: room(
+                row.try_get("held_cpu_millis")?,
+                row.try_get("held_memory_bytes")?,
+            ),
+            given: given.map(seconds),
+            early: early.map(seconds),
+        });
+    }
+    let Some(place) = place else {
+        anyhow::bail!("{} of {} does not wait", ask.state, ask.run);
+    };
+    Ok((line, place))
 }
 
 pub struct PgStepRoomRepository {
@@ -222,8 +312,7 @@ impl StepRoomRepository for PgStepRoomRepository {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| anyhow::anyhow!("workflow execution {} has no record", ask.run))?;
-        let waited: f64 = mine.try_get("waited")?;
-        let waited = Duration::from_secs_f64(waited.max(0.0));
+        let waited = seconds(mine.try_get("waited")?);
         let has: Option<Uuid> = mine.try_get("node_id")?;
 
         let mut servers = self.read_servers(&mut tx).await?;
@@ -246,20 +335,9 @@ impl StepRoomRepository for PgStepRoomRepository {
                 .execute(&mut *tx)
                 .await?;
         }
-        servers.ahead = sqlx::query(AHEAD_SQL)
-            .bind(ask.run)
-            .bind(&ask.state)
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .map(|row| {
-                let only: Option<Uuid> = row.try_get("only_node_id")?;
-                Ok(Ahead {
-                    ask: room(row.try_get("cpu_millis")?, row.try_get("memory_bytes")?),
-                    only: only.map(NodeId),
-                })
-            })
-            .collect::<Result<_, sqlx::Error>>()?;
+        let (line, place) = read_line(&mut tx, ask).await?;
+        let turn = servers.turn(&line, place);
+        servers.ahead = turn.ahead;
         let choice = servers.choose(&ask.room, ask.only);
         if let Choice::On(node) = choice {
             sqlx::query(SETTLE_SQL)
@@ -268,6 +346,12 @@ impl StepRoomRepository for PgStepRoomRepository {
                 .bind(node.0)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query(TURN_SQL)
+                .bind(&line[place].customer)
+                .bind(turn.early)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(FORGET_SQL).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(Found { choice, waited })

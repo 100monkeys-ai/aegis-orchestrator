@@ -28,6 +28,8 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use uuid::Uuid;
 
 const TENANT: &str = "u-1";
+/// The workspace of another customer.
+const OTHER: &str = "u-2";
 
 /// The UPDATE or DELETE statements of `sql` that carry no WHERE clause.
 fn unbounded_writes(sql: &str) -> Vec<String> {
@@ -46,15 +48,19 @@ fn unbounded_writes(sql: &str) -> Vec<String> {
 }
 
 #[test]
-fn every_step_room_statement_and_migration_128_passes_pg_strict() {
-    let migration = MIGRATOR
-        .iter()
-        .find(|m| m.version == 128)
-        .expect("migration 128 ships");
-    for (name, sql) in STATEMENTS
-        .into_iter()
-        .chain([("migration 128", migration.sql.as_ref())])
-    {
+fn every_step_room_statement_and_migration_passes_pg_strict() {
+    let migration = |version: i64| -> &'static str {
+        MIGRATOR
+            .iter()
+            .find(|m| m.version == version)
+            .expect("the migration ships")
+            .sql
+            .as_ref()
+    };
+    for (name, sql) in STATEMENTS.into_iter().chain([
+        ("migration 128", migration(128)),
+        ("migration 146", migration(146)),
+    ]) {
         assert!(unbounded_writes(sql).is_empty(), "{name}: {sql}");
     }
 }
@@ -141,6 +147,48 @@ impl Db {
 
     /// A running run of [`TENANT`], with no workflow of its own.
     async fn run(&self) -> Uuid {
+        self.run_of(TENANT).await
+    }
+
+    /// The workspace of a new team that the person `owner` owns.
+    async fn team(&self, owner: &str) -> String {
+        let id = Uuid::new_v4();
+        let tenant = format!("t-{id}");
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO teams (id, slug, display_name, owner_user_id, tier, tenant_id) \
+             VALUES ($1, $2, 'Team', $3, 'business', $2)",
+        )
+        .bind(id)
+        .bind(&tenant)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        tenant
+    }
+
+    /// `state` of `run` has waited for `minutes`.
+    async fn waited(&self, run: Uuid, state: &str, minutes: i32) {
+        sqlx::query(
+            "UPDATE step_room SET asked_at = now() - make_interval(mins => $3) \
+             WHERE execution_id = $1 AND state_name = $2",
+        )
+        .bind(run)
+        .bind(state)
+        .bind(minutes)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    /// A running run of `tenant`.
+    async fn run_of(&self, tenant: &str) -> Uuid {
         let id = Uuid::new_v4();
         let mut tx = self.pool.begin().await.unwrap();
         sqlx::query("SET LOCAL session_replication_role = replica")
@@ -153,7 +201,7 @@ impl Db {
              VALUES ($1, $2, $3, 'w', 'r', 'running', 'zaru-free')",
         )
         .bind(id)
-        .bind(TENANT)
+        .bind(tenant)
         .bind(Uuid::new_v4())
         .execute(&mut *tx)
         .await
@@ -182,6 +230,124 @@ fn ask(run: Uuid, state: &str, room: Room) -> StepAsk {
         room,
         only: None,
     }
+}
+
+fn ask_of(tenant: &str, run: Uuid, state: &str, room: Room) -> StepAsk {
+    StepAsk {
+        tenant_id: TenantId::new(tenant).unwrap(),
+        ..ask(run, state, room)
+    }
+}
+
+/// Whether `ask` finds no room for it now.
+async fn waits(rooms: &PgStepRoomRepository, ask: &StepAsk) -> bool {
+    matches!(rooms.take(ask).await.unwrap().choice, Choice::Full { .. })
+}
+
+#[tokio::test]
+async fn freed_room_goes_to_the_customer_that_holds_the_least_however_many_runs_wait() {
+    let Some(db) = Db::new().await else { return };
+    let only = db.member(Some(gib(8, 4))).await;
+    let rooms = db.rooms();
+    let busy = db.run().await;
+    for state in ["A", "B", "C", "D"] {
+        let taken = rooms.take(&ask(busy, state, gib(2, 1))).await.unwrap();
+        assert_eq!(
+            taken.choice,
+            Choice::On(only),
+            "one customer may use it all"
+        );
+    }
+    let mut more = Vec::new();
+    for _ in 0..3 {
+        let next = ask(db.run().await, "TEST", gib(2, 1));
+        assert!(waits(&rooms, &next).await);
+        more.push(next);
+    }
+    let other = ask_of(OTHER, db.run_of(OTHER).await, "TEST", gib(2, 1));
+    assert!(waits(&rooms, &other).await);
+
+    rooms.give_back(&tenant(), busy, "A").await.unwrap();
+    for next in &more {
+        assert!(
+            waits(&rooms, next).await,
+            "the room is the other customer's"
+        );
+    }
+    assert_eq!(rooms.take(&other).await.unwrap().choice, Choice::On(only));
+
+    rooms.give_back(&tenant(), busy, "B").await.unwrap();
+    assert!(
+        waits(&rooms, &more[1]).await,
+        "within a customer the oldest"
+    );
+    assert_eq!(rooms.take(&more[0]).await.unwrap().choice, Choice::On(only));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_person_and_the_teams_they_own_are_one_customer() {
+    let Some(db) = Db::new().await else { return };
+    let only = db.member(Some(gib(8, 4))).await;
+    let rooms = db.rooms();
+    let person = Uuid::new_v4().to_string();
+    let own = TenantId::for_consumer_user(&person).unwrap();
+    let busy = db.run_of(own.as_str()).await;
+    for state in ["A", "B"] {
+        let taken = rooms
+            .take(&ask_of(own.as_str(), busy, state, gib(4, 2)))
+            .await
+            .unwrap();
+        assert_eq!(taken.choice, Choice::On(only));
+    }
+    let mut teams = Vec::new();
+    for _ in 0..2 {
+        let team = db.team(&person).await;
+        let next = ask_of(&team, db.run_of(&team).await, "TEST", gib(4, 2));
+        assert!(waits(&rooms, &next).await);
+        teams.push(next);
+    }
+    let other = ask_of(OTHER, db.run_of(OTHER).await, "TEST", gib(4, 2));
+    assert!(waits(&rooms, &other).await);
+
+    rooms.give_back(&own, busy, "A").await.unwrap();
+    for next in &teams {
+        assert!(waits(&rooms, next).await, "its owner holds room already");
+    }
+    assert_eq!(rooms.take(&other).await.unwrap().choice, Choice::On(only));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_large_step_that_waited_long_has_its_turn_and_its_customer_no_second_one_soon() {
+    let Some(db) = Db::new().await else { return };
+    let only = db.member(Some(gib(8, 4))).await;
+    let rooms = db.rooms();
+    let busy = db.run().await;
+    let small = ask(busy, "SMALL", gib(4, 2));
+    let large = ask(busy, "LARGE", gib(8, 4));
+    let other = ask_of(OTHER, db.run_of(OTHER).await, "TEST", gib(2, 1));
+
+    assert_eq!(rooms.take(&small).await.unwrap().choice, Choice::On(only));
+    assert!(waits(&rooms, &large).await);
+    db.waited(busy, "LARGE", 11).await;
+    assert!(
+        waits(&rooms, &other).await,
+        "the free room is kept for the step that waited long"
+    );
+    rooms.give_back(&tenant(), busy, "SMALL").await.unwrap();
+    assert_eq!(rooms.take(&large).await.unwrap().choice, Choice::On(only));
+
+    rooms.give_back(&tenant(), busy, "LARGE").await.unwrap();
+    assert_eq!(rooms.take(&small).await.unwrap().choice, Choice::On(only));
+    assert!(waits(&rooms, &large).await);
+    db.waited(busy, "LARGE", 11).await;
+    assert_eq!(
+        rooms.take(&other).await.unwrap().choice,
+        Choice::On(only),
+        "a customer goes ahead for a long wait once in ten minutes"
+    );
+    db.drop().await;
 }
 
 #[tokio::test]
