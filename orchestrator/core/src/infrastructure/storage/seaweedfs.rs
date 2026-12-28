@@ -72,6 +72,15 @@ const USAGE_LISTINGS_AT_ONCE: usize = 4;
 const USAGE_PAGE_TRIES: usize = 4;
 const USAGE_PAGE_FIRST_WAIT: Duration = Duration::from_millis(100);
 
+/// How often a read is asked of the filer before the step that made it sees
+/// an error, and the wait before the second time; each further wait is four
+/// times as long. None is asked again once `READ_ASKED_AGAIN_WITHIN` has
+/// passed: a mount gives one call 30 seconds, and a filer that was silent for
+/// that long is not merely slow for a moment.
+const READ_TRIES: usize = 4;
+const READ_FIRST_WAIT: Duration = Duration::from_millis(100);
+const READ_ASKED_AGAIN_WITHIN: Duration = Duration::from_secs(10);
+
 /// Why a page of a listing could not be read.
 struct PageError {
     why: String,
@@ -101,7 +110,7 @@ async fn read_capped_body(response: Response, max_bytes: u64) -> Result<Vec<u8>,
     let mut total: u64 = 0;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| StorageError::Unknown(format!("body stream error: {e}")))?;
+        let chunk = chunk.map_err(|e| StorageError::Network(format!("body stream error: {e}")))?;
         total = total.saturating_add(chunk.len() as u64);
         if total > max_bytes {
             drop(buf);
@@ -525,6 +534,53 @@ impl SeaweedFSAdapter {
         answer
     }
 
+    /// The filer's answer to the read `ask` builds: its status, and its body
+    /// when it succeeded, of at most `most` bytes. A read changes nothing, so
+    /// one whose answer was lost, or that the filer could not serve at that
+    /// moment, is asked again (ITEM-566). The last answer is given as it is.
+    async fn read_answer(
+        &self,
+        path: &str,
+        most: u64,
+        ask: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<(StatusCode, Vec<u8>), StorageError> {
+        let started = std::time::Instant::now();
+        let mut wait = READ_FIRST_WAIT;
+        let mut tries = 1;
+        loop {
+            let (answer, may_pass) = match ask().send().await {
+                Err(e) => (Err(StorageError::from(e)), true),
+                Ok(response) if response.status().is_success() => {
+                    let status = response.status();
+                    match read_capped_body(response, most).await {
+                        Ok(body) => (Ok((status, body)), false),
+                        Err(e) => {
+                            let lost = matches!(e, StorageError::Network(_));
+                            (Err(e), lost)
+                        }
+                    }
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    let may_pass =
+                        status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+                    (Ok((status, Vec::new())), may_pass)
+                }
+            };
+            if !may_pass || tries == READ_TRIES || started.elapsed() >= READ_ASKED_AGAIN_WITHIN {
+                return answer;
+            }
+            let cause = match &answer {
+                Ok((status, _)) => format!("HTTP {status}"),
+                Err(e) => e.to_string(),
+            };
+            tracing::warn!(path, tries, %cause, "the filer did not serve a read; it is asked again");
+            tokio::time::sleep(wait).await;
+            wait *= 4;
+            tries += 1;
+        }
+    }
+
     /// The filer's own entry for `path`, asked of the filer, never of the
     /// cache: what a write decides on (`write_at` at 0, `truncate`).
     async fn filer_entry_metadata(&self, path: &str) -> Result<FilerEntryMetadata, StorageError> {
@@ -536,20 +592,19 @@ impl SeaweedFSAdapter {
             });
         }
 
-        let response = self
-            .client
-            .get(self.build_url(path)?)
-            .header("Accept", "application/json")
-            .query(&[("metadata", "true")])
-            .send()
+        let url = self.build_url(path)?;
+        let (status, body) = self
+            .read_answer(path, SEAWEEDFS_MAX_RESPONSE_BYTES, || {
+                self.client
+                    .get(&url)
+                    .header("Accept", "application/json")
+                    .query(&[("metadata", "true")])
+            })
             .await?;
 
-        match response.status() {
-            StatusCode::OK => {
-                let body = read_capped_body(response, SEAWEEDFS_MAX_RESPONSE_BYTES).await?;
-                serde_json::from_slice(&body)
-                    .map_err(|e| StorageError::Serialization(format!("metadata of {path}: {e}")))
-            }
+        match status {
+            StatusCode::OK => serde_json::from_slice(&body)
+                .map_err(|e| StorageError::Serialization(format!("metadata of {path}: {e}"))),
             StatusCode::NOT_FOUND => Err(StorageError::FileNotFound(path.to_string())),
             status => Err(StorageError::Unknown(format!(
                 "Failed to stat {path}: HTTP {status}"
@@ -869,23 +924,20 @@ impl StorageProvider for SeaweedFSAdapter {
         // Use HTTP Range header for partial reads
         let range_header = format!("bytes={}-{}", offset, offset + length as u64 - 1);
 
-        let response = self
-            .client
-            .get(&url)
-            .header("Range", range_header)
-            .send()
+        // 4.22: cap the read at min(requested length + slack, hard cap).
+        // The caller-requested `length` is the natural limit; we
+        // additionally clamp at `SEAWEEDFS_MAX_RESPONSE_BYTES` so a
+        // compromised filer cannot exceed it even if it ignores the
+        // Range header.
+        let cap = std::cmp::min(length as u64, SEAWEEDFS_MAX_RESPONSE_BYTES);
+        let (status, body) = self
+            .read_answer(&path, cap, || {
+                self.client.get(&url).header("Range", &range_header)
+            })
             .await?;
 
-        match response.status() {
-            StatusCode::OK | StatusCode::PARTIAL_CONTENT => {
-                // 4.22: cap the read at min(requested length + slack, hard cap).
-                // The caller-requested `length` is the natural limit; we
-                // additionally clamp at `SEAWEEDFS_MAX_RESPONSE_BYTES` so a
-                // compromised filer cannot exceed it even if it ignores the
-                // Range header.
-                let cap = std::cmp::min(length as u64, SEAWEEDFS_MAX_RESPONSE_BYTES);
-                read_capped_body(response, cap).await
-            }
+        match status {
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT => Ok(body),
             StatusCode::NOT_FOUND => Err(StorageError::FileNotFound(path)),
             // The range starts at or past the file's end, an empty file's
             // included (RFC 9110 15.5.17): there is nothing to read there,
@@ -1054,18 +1106,15 @@ impl SeaweedFSAdapter {
     async fn filer_readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
         let url = self.build_url(path)?;
 
-        let response = self
-            .client
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
+        let (status, body) = self
+            .read_answer(path, SEAWEEDFS_MAX_RESPONSE_BYTES, || {
+                self.client.get(&url).header("Accept", "application/json")
+            })
             .await?;
 
-        match response.status() {
+        match status {
             StatusCode::OK => {
-                let listing: DirectoryListing = response
-                    .json()
-                    .await
+                let listing: DirectoryListing = serde_json::from_slice(&body)
                     .map_err(|e| StorageError::Serialization(e.to_string()))?;
 
                 let entries = listing
@@ -2194,6 +2243,142 @@ mod tests {
             .create_async()
             .await;
         server
+    }
+
+    /// How a filer loses its first answer.
+    #[derive(Debug, Clone, Copy)]
+    enum Lost {
+        /// The connection closes before any answer.
+        Whole,
+        /// The connection closes in the middle of the body.
+        InTheBody,
+        /// The filer answers 503.
+        Unavailable,
+    }
+
+    /// A filer that loses its first answer as `lost` says and answers every
+    /// later request 200 with `body`. Returns its URL and the number of
+    /// requests it was sent.
+    async fn filer_losing_its_first_answer(
+        lost: Lost,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut connection, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut part = [0u8; 1024];
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match connection.read(&mut part).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&part[..read]),
+                    }
+                }
+                if request.is_empty() {
+                    continue;
+                }
+                let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+                let whole = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let answer = match lost {
+                    _ if !first => whole.as_str(),
+                    Lost::Whole => "",
+                    Lost::InTheBody => &whole[..whole.len() - 2],
+                    Lost::Unavailable => {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                };
+                let _ = connection.write_all(answer.as_bytes()).await;
+                let _ = connection.shutdown().await;
+            }
+        });
+        (url, asked)
+    }
+
+    const EVERY_LOSS: [Lost; 3] = [Lost::Whole, Lost::InTheBody, Lost::Unavailable];
+
+    /// ITEM-566: the filer was asked once, so one lost answer reached a step
+    /// that read its own files as "Input/output error".
+    #[tokio::test]
+    async fn a_read_survives_one_lost_answer() {
+        for lost in EVERY_LOSS {
+            let (url, asked) = filer_losing_its_first_answer(lost, "hello").await;
+            let handle = FileHandle(b"/tenant/vol/f".to_vec());
+            let read = SeaweedFSAdapter::new(url).read_at(&handle, 0, 5).await;
+            assert_eq!(read, Ok(b"hello".to_vec()), "{lost:?}");
+            assert_eq!(asked.load(Ordering::SeqCst), 2, "{lost:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stat_survives_one_lost_answer() {
+        for lost in EVERY_LOSS {
+            let (url, asked) = filer_losing_its_first_answer(lost, DIRECTORY_METADATA).await;
+            let stat = SeaweedFSAdapter::new(url)
+                .stat("/tenant/vol/repo/.git")
+                .await;
+            assert_eq!(
+                stat.map(|attributes| attributes.file_type),
+                Ok(FileType::Directory),
+                "{lost:?}"
+            );
+            assert_eq!(asked.load(Ordering::SeqCst), 2, "{lost:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_survives_one_lost_answer() {
+        for lost in EVERY_LOSS {
+            let (url, asked) = filer_losing_its_first_answer(lost, GIT_DIRECTORY_LISTING).await;
+            let listed = SeaweedFSAdapter::new(url)
+                .readdir("/tenant/vol/repo/.git")
+                .await;
+            assert_eq!(listed.map(|entries| entries.len()), Ok(2), "{lost:?}");
+            assert_eq!(asked.load(Ordering::SeqCst), 2, "{lost:?}");
+        }
+    }
+
+    /// An answer that will not change is asked for once, and a filer that
+    /// goes on failing is named with its status after a few tries.
+    #[tokio::test]
+    async fn a_read_is_not_asked_again_without_end() {
+        let mut server = mockito::Server::new_async().await;
+        let absent = server
+            .mock("GET", "/tenant/vol/absent")
+            .with_status(404)
+            .expect(1)
+            .create_async()
+            .await;
+        let failing = server
+            .mock("GET", "/tenant/vol/failing")
+            .with_status(500)
+            .expect(4)
+            .create_async()
+            .await;
+        let adapter = SeaweedFSAdapter::new(server.url());
+
+        let read = |path: &str| {
+            let handle = FileHandle(path.as_bytes().to_vec());
+            let adapter = &adapter;
+            async move { adapter.read_at(&handle, 0, 5).await }
+        };
+        assert_eq!(
+            read("/tenant/vol/absent").await,
+            Err(StorageError::FileNotFound("/tenant/vol/absent".into()))
+        );
+        let refused = read("/tenant/vol/failing").await.unwrap_err().to_string();
+        assert!(
+            refused.contains("/tenant/vol/failing") && refused.contains("500"),
+            "{refused}"
+        );
+        absent.assert_async().await;
+        failing.assert_async().await;
     }
 
     /// Regression (seaweedfs-readdir-isdirectory-key): the listing's kind was
