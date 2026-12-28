@@ -363,6 +363,98 @@ fn a_refused_zone_setting_change_fails_with_cloudflares_errors() {
     assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
 }
 
+const DATABASE: &str = "{ id: db, kind: d1_database, name: game-dev, primary_location_hint: enam }";
+const BUCKET: &str = "{ id: b, kind: r2_bucket, name: game-bundles-dev, locationHint: enam }";
+const DATABASE_ID: &str = "00000000-0000-4000-8000-0000000000d1";
+
+/// Cloudflare answers a database's list as a list, and a bucket's list under
+/// `buckets`; both filters match a part of a name.
+fn data_rules(databases: Value, buckets: Value, created: Value) -> Value {
+    let d1 = format!("/accounts/{ACCOUNT}/d1/database");
+    let r2 = format!("/accounts/{ACCOUNT}/r2/buckets");
+    json!([
+        { "path": d1, "query": { "name": "game-dev" }, "answer": ok(databases) },
+        { "path": r2, "query": { "name_contains": "game-bundles-dev" }, "answer": ok(json!({ "buckets": buckets })) },
+        { "method": "POST", "path": d1, "answer": created },
+        { "method": "POST", "path": r2, "answer": created },
+    ])
+}
+
+/// A database that is there is in place, whatever its placement, and its id
+/// is named: a Worker's configuration needs it. A bucket has no id.
+#[test]
+fn a_database_and_a_bucket_that_are_there_are_in_place() {
+    let rules = data_rules(
+        json!([{ "uuid": DATABASE_ID, "name": "game-dev" }]),
+        json!([{ "name": "game-bundles-dev", "location": "WEUR" }]),
+        refused(),
+    );
+    for check in [true, false] {
+        let db = run(&code_of(DATABASE, check), rules.clone());
+        assert_eq!(db.status(), "ok", "{}", db.out);
+        assert_eq!(db.diff(), format!("in place, id {DATABASE_ID}"));
+        let bucket = run(&code_of(BUCKET, check), rules.clone());
+        assert_eq!(
+            (bucket.status(), bucket.diff()),
+            ("ok", "in place"),
+            "{}",
+            bucket.out
+        );
+        assert!(!db.wrote() && !bucket.wrote());
+    }
+}
+
+/// One whose name only contains the declared name is another object: a plan
+/// says it would create the declared one, and an apply creates it.
+#[test]
+fn a_database_and_a_bucket_are_created_when_only_a_longer_name_is_there() {
+    let rules = data_rules(
+        json!([{ "uuid": "other", "name": "game-dev-2" }]),
+        json!([{ "name": "old-game-bundles-dev" }]),
+        ok(json!({ "uuid": DATABASE_ID, "name": "x" })),
+    );
+    for (resource, name, path, id) in [
+        (
+            DATABASE,
+            "game-dev",
+            "d1/database",
+            format!(", id {DATABASE_ID}"),
+        ),
+        (BUCKET, "game-bundles-dev", "r2/buckets", String::new()),
+    ] {
+        let plan = run(&code_of(resource, true), rules.clone());
+        assert_eq!(
+            (plan.status(), plan.diff()),
+            ("changed", format!("would create {name}").as_str()),
+            "{}",
+            plan.out
+        );
+        assert!(!plan.wrote(), "a plan wrote {:?}", plan.sent);
+        let apply = run(&code_of(resource, false), rules.clone());
+        assert_eq!(apply.diff(), format!("created {name}{id}"), "{}", apply.out);
+        let writes: Vec<_> = apply
+            .sent
+            .iter()
+            .filter(|s| !s.starts_with("GET "))
+            .collect();
+        assert_eq!(writes, [&format!("POST /accounts/{ACCOUNT}/{path}")]);
+    }
+}
+
+/// A create Cloudflare refuses fails the object with its errors: it is never
+/// answered as created.
+#[test]
+fn a_refused_create_fails_with_cloudflares_errors() {
+    for resource in [DATABASE, BUCKET] {
+        let ran = run(
+            &code_of(resource, false),
+            data_rules(json!([]), json!([]), refused()),
+        );
+        assert_eq!(ran.status(), "failed", "{}", ran.out);
+        assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
+    }
+}
+
 /// A refused zone lookup fails the object with Cloudflare's errors, not
 /// "no zone".
 #[test]

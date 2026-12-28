@@ -274,7 +274,7 @@ fn generate(
         (
             "cloudflare",
             "worker_route" | "worker_domain" | "worker_settings" | "pages_project" | "pages_domain"
-            | "zone_setting",
+            | "zone_setting" | "d1_database" | "r2_bucket",
         ) => Ok(CfObject::from_resource(r, spec)?.code(check)),
         _ => Err(format!(
             "generator {generator:?} does not generate {kind:?}"
@@ -556,9 +556,13 @@ const ZONE_SETTINGS: &[(&str, &[&str])] = &[
     ("tls_client_auth", &["on", "off"]),
 ];
 
-/// A Workers or Pages object or a zone's setting a state declares
-/// (`worker_route`, `worker_domain`, `worker_settings`, `pages_project`,
-/// `pages_domain`, `zone_setting`): read from its collection (every page of
+/// Where Cloudflare may be asked to place a D1 database or an R2 bucket.
+const LOCATION_HINTS: &[&str] = &["wnam", "enam", "weur", "eeur", "apac", "oc"];
+
+/// A Workers or Pages object, a zone's setting, a D1 database or an R2
+/// bucket a state declares (`worker_route`, `worker_domain`,
+/// `worker_settings`, `pages_project`, `pages_domain`, `zone_setting`,
+/// `d1_database`, `r2_bucket`): read from its collection (every page of
 /// it) by the fields that name it, or, for a Worker's settings and a zone's
 /// setting, read as one object. Only the declared fields
 /// are compared; a change sends the declared body with the kind's own
@@ -583,6 +587,9 @@ pub struct CfObject {
     /// The field whose value a write's `{id}` is.
     id_field: &'static str,
     body: Value,
+    /// Fields sent only when the object is created and never compared,
+    /// because Cloudflare does not answer them back.
+    create_only: Value,
     create: Option<(&'static str, &'static str)>,
     update: Option<(&'static str, &'static str)>,
     delete: Option<&'static str>,
@@ -598,6 +605,25 @@ fn script_ok(s: &str) -> bool {
             .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         && s.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// A D1 database's name: letters, digits, '-' or '_'.
+fn database_ok(s: &str) -> bool {
+    s.len() <= 63
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// An R2 bucket's name: 3 to 63 lowercase letters, digits and '-', with a
+/// letter or digit at both ends.
+fn bucket_ok(s: &str) -> bool {
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    (3..=63).contains(&s.len())
+        && edge(s.chars().next())
+        && edge(s.chars().last())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 /// A Pages project's name: lowercase letters, digits and '-'.
@@ -628,7 +654,7 @@ impl CfObject {
         };
         let account = || {
             spec.account_id.clone().ok_or_else(|| {
-                "needs spec.account_id: Workers and Pages objects belong to an account".to_string()
+                "needs spec.account_id: the object belongs to an account".to_string()
             })
         };
         let zone_of = || -> Result<String, String> {
@@ -674,6 +700,7 @@ impl CfObject {
                     filter: Value::Null,
                     id_field: "id",
                     body: declared(&["zone"]),
+                    create_only: json!({}),
                     create: Some(("POST", "")),
                     update: Some(("PUT", "/{id}")),
                     delete: Some("/{id}"),
@@ -708,6 +735,7 @@ impl CfObject {
                     filter: json!({ "hostname": hostname }),
                     id_field: "id",
                     body,
+                    create_only: json!({}),
                     create: Some(("PUT", "")),
                     update: Some(("PUT", "")),
                     delete: Some("/{id}"),
@@ -729,6 +757,7 @@ impl CfObject {
                     filter: Value::Null,
                     id_field: "id",
                     body: declared(&["script"]),
+                    create_only: json!({}),
                     create: None,
                     update: Some(("PATCH", "")),
                     delete: None,
@@ -755,6 +784,7 @@ impl CfObject {
                     filter: Value::Null,
                     id_field: "name",
                     body: declared(&[]),
+                    create_only: json!({}),
                     create: Some(("POST", "")),
                     update: Some(("PATCH", "/{id}")),
                     delete: Some("/{id}"),
@@ -783,6 +813,7 @@ impl CfObject {
                     filter: Value::Null,
                     id_field: "name",
                     body: declared(&["project"]),
+                    create_only: json!({}),
                     create: Some(("POST", "")),
                     update: None,
                     delete: Some("/{id}"),
@@ -822,14 +853,69 @@ impl CfObject {
                     filter: Value::Null,
                     id_field: "id",
                     body: json!({ "value": value }),
+                    create_only: json!({}),
                     create: None,
                     update: Some(("PATCH", "")),
                     delete: None,
                     present,
                 })
             }
+            "d1_database" | "r2_bucket" => {
+                let database = kind == "d1_database";
+                let (what, hint) = if database {
+                    ("a D1 database's name", "primary_location_hint")
+                } else {
+                    ("an R2 bucket's name", "locationHint")
+                };
+                let name = str_field(r, "name").ok_or_else(|| format!("needs name, {what}"))?;
+                let named = if database {
+                    database_ok(name)
+                } else {
+                    bucket_ok(name)
+                };
+                if !named {
+                    return Err(format!("name {name:?} is not {what}"));
+                }
+                if !present {
+                    return Err("cannot be absent: it holds data, which no state deletes".into());
+                }
+                let given = declared(&["name", hint]);
+                if let Some(field) = given.as_object().and_then(|o| o.keys().next()) {
+                    return Err(format!("does not take {field}: only name and {hint}"));
+                }
+                let mut create_only = json!({});
+                if let Some(place) = r.get(hint) {
+                    if !place.as_str().is_some_and(|p| LOCATION_HINTS.contains(&p)) {
+                        return Err(format!(
+                            "{hint} must be one of {}",
+                            LOCATION_HINTS.join(", ")
+                        ));
+                    }
+                    create_only[hint] = place.clone();
+                }
+                Ok(Self {
+                    scope: "account",
+                    account: Some(account()?),
+                    zone: None,
+                    list: if database { "d1/database" } else { "r2/buckets" }.into(),
+                    single: false,
+                    key: json!({ "name": name }),
+                    filter: if database {
+                        json!({ "name": name })
+                    } else {
+                        json!({ "name_contains": name, "per_page": "1000" })
+                    },
+                    id_field: if database { "uuid" } else { "name" },
+                    body: json!({ "name": name }),
+                    create_only,
+                    create: Some(("POST", "")),
+                    update: None,
+                    delete: None,
+                    present,
+                })
+            }
             other => Err(format!(
-                "kind {other:?} is not a Workers or Pages object or a zone's setting"
+                "kind {other:?} is not a Workers or Pages object, a zone's setting, a D1 database or an R2 bucket"
             )),
         }
     }
@@ -853,6 +939,11 @@ impl CfObject {
             "filter": self.filter,
             "id_field": self.id_field,
             "body": self.body,
+            "create_only": self.create_only,
+            // R2 answers its list of buckets under this field of the result.
+            "items": (self.list == "r2/buckets").then_some("buckets"),
+            // A Worker's configuration names its database by this id.
+            "show_id": self.id_field == "uuid",
             "create": request(self.create),
             "update": request(self.update),
             "delete": self.delete,
@@ -884,7 +975,7 @@ impl CfObject {
     const seen = new Set();
     for (let page = 1; page <= 100; page++) {{
       const answer = await cloudflare.request({{ method: "GET", path: page === 1 ? path : path + (path.includes("?") ? "&" : "?") + "page=" + page }});
-      const items = listed(want.list, answer);
+      const items = listed(want.list, want.items && answer && answer.result ? {{ ...answer, result: answer.result[want.items] }} : answer);
       if (!items) return null;
       const fresh = items.filter((o) => !seen.has(JSON.stringify(o)));
       if (fresh.length === 0) break;
@@ -918,14 +1009,17 @@ impl CfObject {
     if (!have) return {{ status: "ok", diff: "absent" }};
     if (!want.delete) return {{ status: "failed", diff: label + " cannot be deleted here" }};
     if (want.check) return {{ status: "changed", diff: "would delete " + label }};
-    await cloudflare.request({{ method: "DELETE", path: at(want.delete) }});
+    const gone = await cloudflare.request({{ method: "DELETE", path: at(want.delete) }});
+    if (gone && gone.success === false) return {{ status: "failed", diff: ("deleting " + label + " failed: " + JSON.stringify(gone.errors)).slice(0, 600) }};
     return {{ status: "changed", diff: "deleted " + label }};
   }}
+  const idOf = (o) => (want.show_id && o && o[want.id_field] ? ", id " + o[want.id_field] : "");
   if (!have) {{
     if (!want.create) return {{ status: "failed", diff: label + " does not exist and cannot be created here" }};
     if (want.check) return {{ status: "changed", diff: "would create " + label }};
-    await cloudflare.request({{ method: want.create.method, path: at(want.create.path), body: want.body }});
-    return {{ status: "changed", diff: "created " + label }};
+    const made = await cloudflare.request({{ method: want.create.method, path: at(want.create.path), body: {{ ...want.body, ...want.create_only }} }});
+    if (made && made.success === false) return {{ status: "failed", diff: ("creating " + label + " failed: " + JSON.stringify(made.errors)).slice(0, 600) }};
+    return {{ status: "changed", diff: "created " + label + idOf(made && made.result) }};
   }}
   const project = (h, w) => {{
     if (Array.isArray(w)) return (Array.isArray(h) ? h : []).map((x, i) => project(x, w[i] === undefined ? w[0] : w[i]));
@@ -937,7 +1031,7 @@ impl CfObject {
     return h === undefined ? null : h;
   }};
   const diffs = Object.keys(want.body).filter((k) => JSON.stringify(project(have[k], want.body[k])) !== JSON.stringify(want.body[k]));
-  if (diffs.length === 0) return {{ status: "ok", diff: "in place" }};
+  if (diffs.length === 0) return {{ status: "ok", diff: "in place" + idOf(have) }};
   if (!want.update) return {{ status: "failed", diff: diffs.join(", ") + " differs and cannot be updated here; delete and recreate it" }};
   const change = want.setting ? want.setting + " from " + JSON.stringify(have.value) + " to " + JSON.stringify(want.body.value) : diffs.join(", ");
   if (want.check) return {{ status: "changed", diff: "would set " + change }};

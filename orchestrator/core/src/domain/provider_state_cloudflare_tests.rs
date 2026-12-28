@@ -261,6 +261,94 @@ spec:
     }
 }
 
+const DATA_STATE: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: game-dev }
+spec:
+  provider: cloudflare
+  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  resources:
+    - { id: db, kind: d1_database, name: game-dev, primary_location_hint: enam }
+    - { id: bundles, kind: r2_bucket, name: game-bundles-dev, locationHint: enam }
+"#;
+
+/// A database and a bucket are found by their exact names and created; they
+/// are never updated or deleted, and where they are placed is said only when
+/// they are created, because Cloudflare takes it as a hint.
+#[test]
+fn a_database_and_a_bucket_are_created_by_name_and_never_deleted() {
+    let m = parse(DATA_STATE).expect("valid");
+    let all = wants(&m, true);
+    let hints = [
+        json!({ "primary_location_hint": "enam" }),
+        json!({ "locationHint": "enam" }),
+    ];
+    for (i, list, name) in [
+        (0, "d1/database", "game-dev"),
+        (1, "r2/buckets", "game-bundles-dev"),
+    ] {
+        let w = &all[i].1;
+        assert_eq!(w["scope"], "account");
+        assert_eq!(w["account"], "7f696bea9939feff1d6d2d902be9bc3c");
+        assert_eq!(w["list"], list);
+        assert_eq!(w["key"], json!({ "name": name }));
+        assert_eq!(w["body"], json!({ "name": name }));
+        assert_eq!(w["create_only"], hints[i]);
+        assert_eq!(w["create"], json!({ "method": "POST", "path": "" }));
+        assert_eq!(w["update"], Value::Null);
+        assert_eq!(w["delete"], Value::Null);
+    }
+}
+
+/// A database or bucket holds data, so a state cannot declare it absent; an
+/// unknown field is refused rather than sent or ignored.
+#[test]
+fn bad_databases_and_buckets_are_refused_with_every_problem() {
+    let bad = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: bad-data }
+spec:
+  provider: cloudflare
+  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  resources:
+    - { id: a, kind: d1_database }
+    - { id: b, kind: d1_database, name: "../workers" }
+    - { id: c, kind: d1_database, name: game, state: absent }
+    - { id: d, kind: d1_database, name: game, primary_location_hint: mars }
+    - { id: e, kind: d1_database, name: game, colour: red }
+    - { id: f, kind: r2_bucket }
+    - { id: g, kind: r2_bucket, name: Game_Bundles }
+    - { id: h, kind: r2_bucket, name: game-bundles, state: absent }
+    - { id: i, kind: r2_bucket, name: game-bundles, locationHint: mars }
+    - { id: j, kind: r2_bucket, name: game-bundles, public: true }
+"#;
+    let p = parse(bad).unwrap_err();
+    for needle in [
+        "[0] (d1_database): needs name",
+        "[1] (d1_database): name \"../workers\"",
+        "[2] (d1_database): cannot be absent",
+        "[3] (d1_database): primary_location_hint must be one of",
+        "[4] (d1_database): does not take colour",
+        "[5] (r2_bucket): needs name",
+        "[6] (r2_bucket): name \"Game_Bundles\"",
+        "[7] (r2_bucket): cannot be absent",
+        "[8] (r2_bucket): locationHint must be one of",
+        "[9] (r2_bucket): does not take public",
+    ] {
+        assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
+    }
+    let no_account = DATA_STATE.replace("  account_id: 7f696bea9939feff1d6d2d902be9bc3c\n", "");
+    let p = parse(&no_account).unwrap_err();
+    for at in ["[0] (d1_database)", "[1] (r2_bucket)"] {
+        assert!(
+            p.iter().any(|x| x.contains(at) && x.contains("account_id")),
+            "{at}: {p:?}"
+        );
+    }
+}
+
 #[test]
 fn bad_workers_and_pages_resources_are_refused_with_every_problem() {
     let bad = r#"
