@@ -185,7 +185,14 @@ pub fn platform_members() -> &'static [&'static str] {
 /// at each call, so changing the set is this one change and every enabled
 /// profile follows. The one place the set is written; a client shows it
 /// from `available-tools` and never restates it.
-pub const CARBON_PIPELINE_TOOLS: &[&str] = &["aegis.workflow.run", "aegis.workflow.status"];
+///
+/// `aegis.workflow.cancel` reaches only a run the calling workload started
+/// (ADR-140, Update of 2026-12-23 (2)).
+pub const CARBON_PIPELINE_TOOLS: &[&str] = &[
+    "aegis.workflow.cancel",
+    "aegis.workflow.run",
+    "aegis.workflow.status",
+];
 
 /// The presets a person with no `aegis` entry at all is offered together.
 pub const FIRST_TIME_PRESETS: &[&str] = &["platform", "run"];

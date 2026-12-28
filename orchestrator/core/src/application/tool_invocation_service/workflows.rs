@@ -1254,6 +1254,29 @@ impl ToolInvocationService {
             }
         }
 
+        // AEGIS ADR-140, Update of 2026-12-23 (2): a workload cancels only a
+        // run its own binding started, by the run's record. Any other run,
+        // and one whose record cannot be read, is answered as a run that does
+        // not exist.
+        if let Some(caller) = scope.workload_binding() {
+            let run = match &self.workflow_execution_repo {
+                Some(repo) => repo.find_by_id_for_tenant(&tenant_id, exec_id).await,
+                None => Ok(None),
+            };
+            let started_by = run
+                .ok()
+                .flatten()
+                .and_then(|run| run.workload_initiator)
+                .map(|workload| (workload.binding.id, workload.issuer));
+            if started_by != Some(caller) {
+                return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                    "tool": "aegis.workflow.cancel",
+                    "cancelled": false,
+                    "error": format!("Workflow execution '{exec_id_str}' not found")
+                })));
+            }
+        }
+
         let port = match &self.workflow_execution_control {
             Some(p) => p,
             None => {

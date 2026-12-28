@@ -94,6 +94,22 @@ impl TenantScope {
         self
     }
 
+    /// The workload identity binding the dispatch acts for and its issuer,
+    /// whether the scope names the workload or its caller's kind does alone.
+    /// The binding is what tells two workloads apart: every binding of an
+    /// issuer has the same subject.
+    pub fn workload_binding(&self) -> Option<(uuid::Uuid, uuid::Uuid)> {
+        if let Some(workload) = &self.workload {
+            return Some((workload.binding.id, workload.issuer));
+        }
+        match &self.identity_kind {
+            IdentityKind::Workload {
+                binding, issuer, ..
+            } => Some((*binding, *issuer)),
+            _ => None,
+        }
+    }
+
     /// Whether the dispatch runs under an active operator escalation
     /// (AEGIS ADR-129 D17: reads of any tenant's execution by its id, and
     /// the all-tenant list).

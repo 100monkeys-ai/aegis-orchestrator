@@ -6576,6 +6576,117 @@ async fn aegis_workflow_signal_names_who_answered() {
     }
 }
 
+/// Records each run a cancel reached.
+#[derive(Default)]
+struct RecordedCancels(std::sync::Mutex<Vec<ExecutionId>>);
+
+#[async_trait]
+impl crate::application::ports::WorkflowExecutionControlPort for RecordedCancels {
+    async fn cancel_workflow_execution(
+        &self,
+        _: &TenantId,
+        execution_id: ExecutionId,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.0.lock().unwrap().push(execution_id);
+        Ok(())
+    }
+    async fn signal_workflow_execution(
+        &self,
+        _: &TenantId,
+        _: ExecutionId,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err("not exercised".into())
+    }
+    async fn remove_workflow_execution(
+        &self,
+        _: &TenantId,
+        _: ExecutionId,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err("not exercised".into())
+    }
+}
+
+/// A workload cancels only a run its own binding started (AEGIS ADR-140,
+/// Update of 2026-12-23 (2)). Any other run of its tenant is answered as one
+/// that does not exist: a person's, a schedule's, and another binding's of the
+/// same issuer, whose subject is the same.
+#[tokio::test]
+async fn a_workload_cancels_only_the_runs_its_own_binding_started() {
+    use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+    let tenant = TenantId::for_consumer_user("user-a-sub").unwrap();
+    let issuer = uuid::Uuid::new_v4();
+    let workload = |binding: uuid::Uuid, revision: i64| WorkloadInitiator {
+        binding: MachineTokenBinding {
+            id: binding,
+            revision,
+        },
+        issuer,
+        src: serde_json::json!({}),
+    };
+    let binding = uuid::Uuid::new_v4();
+    let caller = workload(binding, 2);
+    let subject = caller.subject(&tenant);
+    let kind = caller.identity(&subject, &tenant).identity_kind;
+    // A session names its workload; an agent such a session started directly
+    // is recorded with the workload's kind alone.
+    let scopes = [
+        crate::domain::iam::TenantScope::new(tenant.clone(), kind.clone())
+            .with_workload(Some(caller)),
+        crate::domain::iam::TenantScope::new(tenant.clone(), kind),
+    ];
+
+    for scope in &scopes {
+        for (whose, starter, initiator, cancelled) in [
+            ("its own", Some(&subject), Some(workload(binding, 1)), true),
+            (
+                "another binding's",
+                Some(&subject),
+                Some(workload(uuid::Uuid::new_v4(), 1)),
+                false,
+            ),
+            ("a person's", Some(&"user-a-sub".to_string()), None, false),
+            ("a schedule's", None, None, false),
+        ] {
+            let mut run = crate::domain::workflow::WorkflowExecution::new(
+                &build_test_workflow("ci"),
+                ExecutionId::new(),
+                serde_json::json!({}),
+                "zaru-business".to_string(),
+            );
+            run.initiating_user_sub = starter.cloned();
+            run.workload_initiator = initiator;
+            let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+            runs.save_for_tenant(&tenant, &run).await.expect("saved");
+            let cancels = Arc::new(RecordedCancels::default());
+            let service = build_minimal_tool_invocation_service()
+                .with_workflow_execution_repo(runs)
+                .with_workflow_execution_control(cancels.clone());
+            let mut answers = Vec::new();
+            for id in [run.id, ExecutionId::new()] {
+                let mut args = serde_json::json!({ "execution_id": id.to_string() });
+                let answer = service
+                    .invoke_aegis_workflow_cancel_tool(&mut args, scope)
+                    .await
+                    .expect("answered");
+                let ToolInvocationResult::Direct(answer) = answer else {
+                    panic!("expected a direct answer, got {answer:?}");
+                };
+                answers.push(answer.to_string().replace(&id.to_string(), "<id>"));
+            }
+
+            let reached = cancels.0.lock().unwrap().clone();
+            let expected = if cancelled { vec![run.id] } else { vec![] };
+            assert_eq!(reached, expected, "{whose}: {answers:?}");
+            // `answers[1]` is for a run that does not exist.
+            let unknown = answers[0] == answers[1];
+            assert_eq!(unknown, !cancelled, "{whose}: {answers:?}");
+        }
+    }
+}
+
 /// A Human gate is answered by the person who started the run, or by an
 /// operator (security W93): in a team tenant several people share, another
 /// member's `aegis.workflow.signal` is answered as a run it cannot see, and
