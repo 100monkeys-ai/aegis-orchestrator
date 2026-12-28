@@ -15,11 +15,13 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{ask_again_after, unread, StepRooms};
+use crate::domain::cluster::NodeId;
 use crate::domain::step_room::{
     build_too_large_sentence, build_waited_sentence, Choice, Found, Room, StepAsk,
     StepRoomRepository,
 };
 use crate::domain::tenant::TenantId;
+use crate::domain::workflow::StateKind;
 
 /// How long the record has to answer one ask.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(20);
@@ -90,6 +92,38 @@ impl Drop for BuildInRoom {
 }
 
 impl StepRooms {
+    /// Give back the room that builds of an earlier core have on `here`, this
+    /// server, beside the build of `state` of `run`. The caller holds the turn
+    /// of builds, so no other build runs or has room by right. `false` when a
+    /// room was not decided and this is to be tried again.
+    async fn give_back_left(&self, here: NodeId, run: Uuid, state: &str) -> bool {
+        let giving = async {
+            let mut decided = true;
+            for (tenant, its_run, its_state) in self.rooms.taken_on(here).await? {
+                if its_run == run && its_state == state {
+                    continue;
+                }
+                match self.states.state(&tenant, its_run, &its_state).await {
+                    Ok(declared) if matches!(declared.kind, StateKind::ImageBuild { .. }) => {
+                        tracing::info!(execution_id = %its_run, state = its_state, "an earlier core's build gives its room back");
+                        self.rooms.give_back(&tenant, its_run, &its_state).await?;
+                    }
+                    Ok(_) => {}
+                    Err(_) => decided = false,
+                }
+            }
+            anyhow::Ok(decided)
+        };
+        match tokio::time::timeout(ANSWERS_WITHIN, giving).await {
+            Ok(Ok(decided)) => decided,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "the room builds left on this server was not given back");
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Take `room` of what this server lends, for the image build of `state`
     /// of `run`, and wait at most `within` for it. One build has room at a
     /// time.
@@ -130,7 +164,9 @@ impl StepRooms {
         };
         let mut answered = Instant::now();
         let mut most_free = None;
+        let mut only_steps = false;
         loop {
+            only_steps = only_steps || self.give_back_left(here, run, state).await;
             let asked = tokio::time::timeout(ANSWERS_WITHIN, self.rooms.take(&ask)).await;
             let ask_again = match asked {
                 Ok(Ok(Found { choice, waited })) => {
@@ -179,6 +215,7 @@ mod tests {
     use crate::domain::cluster::NodeId;
     use crate::domain::step_room::{Servers, Waiting};
     use crate::domain::workflow::WorkflowState;
+    use crate::infrastructure::workflow_parser::WorkflowParser;
 
     const GIB: u64 = 1_073_741_824;
 
@@ -200,6 +237,8 @@ mod tests {
         /// "ask" and "back", in the order they came.
         heard: Mutex<Vec<&'static str>>,
         asked: Mutex<Vec<StepAsk>>,
+        /// The states that have room there, by their runs.
+        taken: Mutex<Vec<(Uuid, String)>>,
         gives_back_after: Duration,
     }
 
@@ -240,10 +279,20 @@ mod tests {
         ) -> anyhow::Result<Option<(NodeId, Room)>> {
             Ok(None)
         }
-        async fn give_back(&self, _: &TenantId, _: Uuid, _: &str) -> anyhow::Result<()> {
+        async fn give_back(&self, _: &TenantId, run: Uuid, state: &str) -> anyhow::Result<()> {
             tokio::time::sleep(self.gives_back_after).await;
             self.heard.lock().push("back");
+            self.taken
+                .lock()
+                .retain(|(its_run, its_state)| (*its_run, its_state.as_str()) != (run, state));
             Ok(())
+        }
+        async fn taken_on(&self, _: NodeId) -> anyhow::Result<Vec<(TenantId, Uuid, String)>> {
+            let taken = self.taken.lock().clone();
+            Ok(taken
+                .into_iter()
+                .map(|(run, state)| (TenantId::consumer(), run, state))
+                .collect())
         }
         async fn waiting(&self, _: &TenantId, _: Uuid) -> anyhow::Result<Vec<Waiting>> {
             Ok(Vec::new())
@@ -265,6 +314,7 @@ mod tests {
             answers: Mutex::new(answers.iter().copied().collect()),
             heard: Mutex::default(),
             asked: Mutex::default(),
+            taken: Mutex::default(),
             gives_back_after: Duration::from_secs(3),
         });
         let service = StepRooms::new(answers.clone(), Arc::new(Unread), false);
@@ -375,6 +425,68 @@ mod tests {
         assert!(gone.is_err());
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(answers.heard().last(), Some(&"back"));
+    }
+
+    /// A server's states: `IMAGE` builds an image, `CHECK` is a step.
+    struct Kinds;
+
+    #[async_trait]
+    impl DeclaredStates for Kinds {
+        async fn state(&self, _: &TenantId, _: Uuid, state: &str) -> Result<WorkflowState, String> {
+            const WORKFLOW: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: builds
+  version: "1.0.0"
+spec:
+  initial_state: CHECK
+  states:
+    CHECK:
+      kind: ContainerRun
+      name: check
+      image: "docker.io/library/busybox:1"
+      command: ["true"]
+      transitions: []
+    IMAGE:
+      kind: image.build
+      name: image
+      needs: [CHECK]
+      source: { tree: repos/app, revision: '{{input.revision}}' }
+      context: .
+      file: Dockerfile
+      platforms: [linux/amd64]
+      destination: acme/app
+      transitions: []
+"#;
+            let workflow = WorkflowParser::parse_yaml(WORKFLOW).expect("the workflow parses");
+            let (_, declared) = workflow
+                .spec
+                .states
+                .into_iter()
+                .find(|(name, _)| name.as_str() == state)
+                .ok_or_else(|| format!("no state {state}"))?;
+            Ok(declared)
+        }
+    }
+
+    /// Core has started again, and another run's build is sent first. With the
+    /// room of the build before still taken, both would wait for each other.
+    #[tokio::test(start_paused = true)]
+    async fn a_build_gives_back_the_room_builds_of_an_earlier_core_left_and_no_steps() {
+        let (answers, _) = server(&[HAS_ROOM]).await;
+        *answers.taken.lock() = vec![
+            (Uuid::from_u128(2), "IMAGE".to_string()),
+            (Uuid::from_u128(3), "CHECK".to_string()),
+        ];
+        let service = StepRooms::new(answers.clone(), Arc::new(Kinds), false);
+        service.lend(here(), Some(room(16, 7)), None).await.unwrap();
+        let _running = build(&service, 60).await.unwrap();
+        assert_eq!(answers.heard(), ["back", "ask"]);
+        assert_eq!(
+            *answers.taken.lock(),
+            [(Uuid::from_u128(3), "CHECK".to_string())]
+        );
     }
 
     /// The worker may ask for a build again whose first answer was lost.

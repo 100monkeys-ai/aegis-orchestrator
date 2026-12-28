@@ -571,6 +571,9 @@ pub trait StepRoomRepository: Send + Sync {
     ) -> anyhow::Result<Option<(NodeId, Room)>>;
     /// Give back what a state took, or its place among the waiting.
     async fn give_back(&self, tenant: &TenantId, run: Uuid, state: &str) -> anyhow::Result<()>;
+    /// The states of unfinished runs that have room on `node`, each with its
+    /// workspace and its run.
+    async fn taken_on(&self, node: NodeId) -> anyhow::Result<Vec<(TenantId, Uuid, String)>>;
     /// The states of `run` that wait now, the longest first.
     async fn waiting(&self, tenant: &TenantId, run: Uuid) -> anyhow::Result<Vec<Waiting>>;
 }

@@ -3636,6 +3636,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // AEGIS ADR-152, Update `steps-by-size-2026-12-23`: this node says what
     // it lends to steps, and a state runs on a server that has the room. A
     // node with no database places nothing.
+    let mut build_rooms: Option<
+        Arc<dyn aegis_orchestrator_core::application::run_image_build::BuildRooms>,
+    > = None;
     if let Some(pool) = db_pool.as_ref() {
         use aegis_orchestrator_core::application::step_room::{RecordedStates, StepRooms};
         use aegis_orchestrator_core::domain::cluster::NodeId;
@@ -3675,6 +3678,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         start_workflow_execution_use_case.set_step_rooms(step_rooms.clone());
         state_services.set_service_resources(step_rooms.clone());
         run_container_step_use_case.set_step_rooms(step_rooms.clone());
+        build_rooms = Some(step_rooms.clone());
         tool_invocation_service_builder =
             tool_invocation_service_builder.with_step_rooms(step_rooms);
         if temporal_required {
@@ -5210,7 +5214,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     image_build_networks,
                     Arc::new(image_build::LoggedBuildMinutes),
                 )
-                .with_local_images(local_images.clone()),
+                .with_local_images(local_images.clone())
+                .with_rooms(build_rooms),
             ))
         }
         None => {

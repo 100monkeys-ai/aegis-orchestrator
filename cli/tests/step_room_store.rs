@@ -600,6 +600,32 @@ async fn the_relay_is_given_no_step_however_much_it_has() {
     db.drop().await;
 }
 
+/// The rooms on a server that count, by the state that has each: a build ends
+/// those an earlier core's builds left (zaru ITEM-2160).
+#[tokio::test]
+async fn the_states_that_have_room_on_a_server_are_named() {
+    let Some(db) = Db::new().await else { return };
+    let node = db.member(Some(gib(8, 4))).await;
+    let rooms = db.rooms();
+    let (has, ended, waits) = (db.run().await, db.run().await, db.run().await);
+    for run in [has, ended] {
+        let took = rooms.take(&ask(run, "IMAGE", gib(4, 2))).await.unwrap();
+        assert_eq!(took.choice, Choice::On(node));
+    }
+    rooms.take(&ask(waits, "IMAGE", gib(4, 2))).await.unwrap();
+    sqlx::query("UPDATE workflow_executions SET status = 'failed' WHERE id = $1")
+        .bind(ended)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rooms.taken_on(node).await.unwrap(),
+        [(tenant(), has, "IMAGE".to_string())]
+    );
+    assert!(rooms.taken_on(NodeId::new()).await.unwrap().is_empty());
+    db.drop().await;
+}
+
 /// zaru ITEM-2160: a build runs beside the steps of its server.
 #[tokio::test]
 async fn a_build_and_the_steps_of_its_server_never_take_more_than_it_lends() {

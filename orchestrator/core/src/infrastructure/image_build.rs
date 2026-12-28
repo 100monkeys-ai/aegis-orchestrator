@@ -53,7 +53,7 @@ use crate::application::run_image_build::{
     BuildMinutes, BuildNetwork, EngineBuild, EngineBuildResult, ImageEngine, PublishBinding,
     PublishBindings, RunStates, SourceCheckout,
 };
-use crate::domain::execution::ExecutionId;
+use crate::domain::execution::{ExecutionId, ExecutionStatus};
 use crate::domain::execution_token::CARBON_PIPELINE_INPUT_KEY;
 use crate::domain::image_build::{BuildLimits, EngineMode};
 use crate::domain::network_policy::NetworkPolicy;
@@ -834,8 +834,18 @@ pub fn image_build_state_of(workflow: &Workflow, state: &StateName) -> Result<()
     }
 }
 
-/// The state the worker names, read against the run's own record and the
-/// workflow version it was started with.
+/// Whether run `run` goes on: `Ok`, or the sentence its build is refused with.
+fn goes_on(run: uuid::Uuid, status: &ExecutionStatus) -> Result<(), String> {
+    match status {
+        ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled => Err(
+            format!("workflow execution {run} has ended, so nothing is built for it"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// The state the worker names, read against the run's own record, which must
+/// not have ended, and the workflow version it was started with.
 pub struct RecordedRunStates {
     executions: Arc<dyn WorkflowExecutionRepository>,
     workflows: Arc<dyn WorkflowRepository>,
@@ -867,6 +877,7 @@ impl RunStates for RecordedRunStates {
             .await
             .map_err(|e| format!("workflow execution {run} could not be read: {e}"))?
             .ok_or_else(|| format!("workflow execution {run} has no record"))?;
+        goes_on(run, &execution.status)?;
         let workflow = self
             .workflows
             .find_by_id_for_tenant(tenant_id, execution.workflow_id)
@@ -1129,6 +1140,21 @@ mod tests {
 
         let step = build_options(&build(BuildNetwork::Step(endpoint())), "Dockerfile");
         assert_eq!(step.networkmode.as_deref(), Some("NetworkEnabled"));
+    }
+
+    #[test]
+    fn a_run_that_has_ended_builds_nothing() {
+        let run = uuid::Uuid::nil();
+        for status in [ExecutionStatus::Pending, ExecutionStatus::Running] {
+            assert_eq!(goes_on(run, &status), Ok(()));
+        }
+        for status in [
+            ExecutionStatus::Completed,
+            ExecutionStatus::Failed,
+            ExecutionStatus::Cancelled,
+        ] {
+            assert!(goes_on(run, &status).unwrap_err().contains("has ended"));
+        }
     }
 
     /// One request the engine double was sent: method, path, query, body.

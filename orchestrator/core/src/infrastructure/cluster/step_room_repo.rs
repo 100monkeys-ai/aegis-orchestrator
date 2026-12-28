@@ -166,6 +166,16 @@ WHERE execution_id = $1 AND state_name = $2 AND tenant_id = $3
   AND node_id IS NOT NULL
 "#;
 
+/// The states that have room on a node, of the runs that count there.
+pub const TAKEN_ON_SQL: &str = r#"
+SELECT r.tenant_id, r.execution_id, r.state_name
+FROM step_room r
+JOIN workflow_executions w ON w.id = r.execution_id
+WHERE r.node_id = $1
+  AND w.status IN ('pending', 'running')
+ORDER BY r.execution_id, r.state_name
+"#;
+
 /// The states of a run that have no room yet.
 pub const WAITING_SQL: &str = r#"
 SELECT state_name, cpu_millis, memory_bytes, asked_at
@@ -175,7 +185,7 @@ ORDER BY asked_at, state_name
 "#;
 
 /// Every statement of this module, for the `pg_strict` regression test.
-pub const STATEMENTS: [(&str, &str); 10] = [
+pub const STATEMENTS: [(&str, &str); 11] = [
     ("lock", LOCK_SQL),
     ("lend", LEND_SQL),
     ("members", MEMBERS_SQL),
@@ -185,6 +195,7 @@ pub const STATEMENTS: [(&str, &str); 10] = [
     ("turn", TURN_SQL),
     ("forget", FORGET_SQL),
     ("give_back", GIVE_BACK_SQL),
+    ("taken_on", TAKEN_ON_SQL),
     ("waiting", WAITING_SQL),
 ];
 
@@ -384,6 +395,21 @@ impl StepRoomRepository for PgStepRoomRepository {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn taken_on(&self, node: NodeId) -> anyhow::Result<Vec<(TenantId, Uuid, String)>> {
+        sqlx::query(TAKEN_ON_SQL)
+            .bind(node.0)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let tenant: String = row.try_get("tenant_id")?;
+                let tenant = TenantId::new(tenant).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let run = row.try_get("execution_id")?;
+                Ok((tenant, run, row.try_get("state_name")?))
+            })
+            .collect()
     }
 
     async fn waiting(&self, tenant: &TenantId, run: Uuid) -> anyhow::Result<Vec<Waiting>> {

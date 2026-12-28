@@ -19,7 +19,9 @@
 //! layer as their DNS server and proxy, or have no network at all; none has
 //! the host's (D5). The state's timeout bounds the build and its wait for
 //! that address, and the build minutes are recorded on the run for its
-//! tenant (D7).
+//! tenant (D7). Its wait for another build, and for room on its server, does
+//! not count against it; after that the run must still go on, and only then is
+//! its publish binding read.
 //!
 //! A build uses no more memory and CPU than this node's configuration names,
 //! one build runs at a time, and a node whose engine does not hold a build to
@@ -33,6 +35,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 
 use crate::application::run_container_step::StepNetworks;
+use crate::application::step_room::{NoRoomForBuild, StepRooms};
 use crate::domain::image_build::check_remote_add;
 use crate::domain::image_build::{
     admit_build, check_build_file, check_build_file_name, check_run_networks, images_fetched,
@@ -42,12 +45,18 @@ use crate::domain::network_policy::NetworkPolicy;
 use crate::domain::node_config::ImageBuildsConfig;
 use crate::domain::run_tree::VerifiedFile;
 use crate::domain::runtime::RunEndpoint;
+use crate::domain::step_room::Room;
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{image_build_refusal, ImageBuildSource, StateName};
 
 /// How long the engine may take to show its limit, or a push to end, where the
 /// state names no timeout: every other build on the host waits meanwhile.
 const UNBOUNDED_TURN: Duration = Duration::from_secs(3600);
+
+/// The longest a build waits for the others on its host and for room there, as
+/// long as a step waits for room. The temporal worker keeps the call open for this and the
+/// state's bound (IMAGE_BUILD_TURN_WAIT_SECONDS in its aegis-workflow.ts).
+const TURN_WAIT: Duration = Duration::from_secs(6 * 3600);
 
 /// The most of the engine's output a result carries: its last 1 MiB.
 pub const BUILD_LOG_LIMIT: usize = 1024 * 1024;
@@ -295,6 +304,45 @@ pub trait PublishBindings: Send + Sync {
     ) -> Result<Option<PublishBinding>, String>;
 }
 
+/// The room of a build on its server, given back when it is dropped.
+pub type BuildRoom = Box<dyn Send + Sync>;
+
+/// What this host lends to steps, of which a build takes its limit (D7).
+#[async_trait]
+pub trait BuildRooms: Send + Sync {
+    /// Take `limits` as room for the build of `state`, waiting at most
+    /// `within` for it.
+    async fn take(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        state: &StateName,
+        limits: BuildLimits,
+        within: Duration,
+    ) -> Result<BuildRoom, NoRoomForBuild>;
+}
+
+#[async_trait]
+impl BuildRooms for StepRooms {
+    async fn take(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        state: &StateName,
+        limits: BuildLimits,
+        within: Duration,
+    ) -> Result<BuildRoom, NoRoomForBuild> {
+        let room = Room {
+            cpu_millis: u64::from(limits.cpu_millis),
+            memory_bytes: limits.memory_bytes,
+        };
+        let taken = self
+            .take_for_build(tenant_id, run, state.as_str(), room, within)
+            .await?;
+        Ok(Box::new(taken))
+    }
+}
+
 #[async_trait]
 pub trait BuildMinutes: Send + Sync {
     /// Record `duration` of build on the run, for its tenant (D7).
@@ -394,6 +442,47 @@ fn link_leaving(context: &Path) -> Option<PathBuf> {
     None
 }
 
+/// How long the engine has to end what a build left: longer than it gives a
+/// killed program.
+const CLEARED_WITHIN: Duration = Duration::from_secs(60);
+
+/// The pause before the engine is asked again to end what a build left.
+const CLEARED_AGAIN_AFTER: Duration = Duration::from_secs(5);
+
+/// [`ImageEngine::clear`], with an end of its own.
+async fn cleared(engine: &dyn ImageEngine) -> Result<(), String> {
+    tokio::time::timeout(CLEARED_WITHIN, engine.clear())
+        .await
+        .unwrap_or_else(|_| Err("the engine did not answer in time".to_string()))
+}
+
+/// What a build has on its server: its room, and that no other build runs.
+/// Dropped, also when the build's caller went away, it gives both back once
+/// the engine has ended all the build ran, however long that takes (D7).
+struct BuildPlace {
+    engine: Arc<dyn ImageEngine>,
+    room: Option<BuildRoom>,
+    alone: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for BuildPlace {
+    fn drop(&mut self) {
+        // Without a runtime core is ending, and with it all it holds.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (engine, room, alone) = (self.engine.clone(), self.room.take(), self.alone.take());
+        runtime.spawn(async move {
+            while let Err(seen) = cleared(engine.as_ref()).await {
+                tracing::warn!(error = %seen, "a build that is over still runs; its room stays taken");
+                tokio::time::sleep(CLEARED_AGAIN_AFTER).await;
+            }
+            drop(room);
+            drop(alone);
+        });
+    }
+}
+
 /// Use case: run one `image.build` state on this node (AEGIS ADR-174).
 pub struct RunImageBuildUseCase {
     node_id: String,
@@ -409,6 +498,14 @@ pub struct RunImageBuildUseCase {
     local_images: Option<Arc<dyn LocalImages>>,
     /// Held by the one build that runs (D7).
     turn: tokio::sync::Mutex<()>,
+    /// Held from a build's room to the end of all it ran, which may come
+    /// after its turn.
+    place: Arc<tokio::sync::Mutex<()>>,
+    /// How long a build waits for these, and then for room.
+    turn_wait: Duration,
+    /// What this host lends to steps. Unset, on a node with no database: a
+    /// build takes no room.
+    rooms: Option<Arc<dyn BuildRooms>>,
 }
 
 impl RunImageBuildUseCase {
@@ -434,6 +531,9 @@ impl RunImageBuildUseCase {
             minutes,
             local_images: None,
             turn: tokio::sync::Mutex::new(()),
+            place: Arc::default(),
+            turn_wait: TURN_WAIT,
+            rooms: None,
         }
     }
 
@@ -441,6 +541,12 @@ impl RunImageBuildUseCase {
     /// store.
     pub fn with_local_images(mut self, images: Arc<dyn LocalImages>) -> Self {
         self.local_images = Some(images);
+        self
+    }
+
+    /// Take each build's limit as room of what `rooms` lends.
+    pub fn with_rooms(mut self, rooms: Option<Arc<dyn BuildRooms>>) -> Self {
+        self.rooms = rooms;
         self
     }
 
@@ -579,57 +685,96 @@ impl RunImageBuildUseCase {
         if let Err(sentence) = check_remote_add(&input.file, &text) {
             return refused(sentence);
         }
-        let binding = match self
-            .bindings
-            .binding_for(&input.tenant_id, run, &input.destination)
-            .await
-        {
-            Ok(binding) => binding,
-            Err(sentence) => return refused(sentence),
-        };
         // One build at a time, its push included: side by side, builds could
-        // take the limit as many times over (D7). The wait comes out of the
-        // state's bound.
-        let _turn = match input.timeout {
-            None => self.turn.lock().await,
-            Some(bound) => {
-                let left = bound.saturating_sub(started.elapsed());
-                match tokio::time::timeout(left, self.turn.lock()).await {
-                    Ok(turn) => turn,
-                    Err(_) => {
-                        let sentence = format!(
-                            "the build of {} waited for another build on node {} until its timeout and did not start",
-                            input.name, self.node_id
-                        );
-                        return self.answer(
-                            ImageBuildOutcome::TimedOut(sentence),
-                            started,
-                            String::new(),
-                        );
-                    }
-                }
-            }
+        // take the limit as many times over (D7). The wait does not count
+        // against the state's bound: the other builds' length is not its own.
+        let asked = Instant::now();
+        let waited_too_long = || {
+            let sentence = format!(
+                "the build of {} waited for another build on node {} for {} minutes, the longest a build waits, and did not start",
+                input.name,
+                self.node_id,
+                self.turn_wait.as_secs() / 60
+            );
+            self.answer(
+                ImageBuildOutcome::TimedOut(sentence),
+                started,
+                String::new(),
+            )
         };
-        let turn_began = Instant::now();
-        // What is left of the state's bound, for what holds the turn beside the
-        // build itself.
-        let bound = input.timeout;
-        let left = move || {
-            bound.map_or(UNBOUNDED_TURN, |bound| {
-                bound.saturating_sub(started.elapsed())
-            })
+        let Ok(_turn) = tokio::time::timeout(self.turn_wait, self.turn.lock()).await else {
+            return waited_too_long();
         };
         // The turn may be free while a build before it still runs: one whose
         // caller went away, or that a core which has started again asked for.
-        let cleared = tokio::time::timeout(left(), self.engine.clear())
-            .await
-            .unwrap_or_else(|_| Err("the engine did not answer in time".to_string()));
-        if let Err(seen) = cleared {
+        if let Err(seen) = cleared(self.engine.as_ref()).await {
             return refused(format!(
                 "Node {} builds no image until what an earlier build left there has ended: {seen}.",
                 self.node_id
             ));
         }
+        let within = || self.turn_wait.saturating_sub(asked.elapsed());
+        let Ok(alone) = tokio::time::timeout(within(), self.place.clone().lock_owned()).await
+        else {
+            return waited_too_long();
+        };
+        // Its limit is taken as room of what this server lends to steps, and
+        // given back once the engine runs nothing of it any more.
+        let mut place = BuildPlace {
+            engine: self.engine.clone(),
+            room: None,
+            alone: Some(alone),
+        };
+        if let Some(rooms) = &self.rooms {
+            let taken = rooms
+                .take(&input.tenant_id, run, &input.state_name, limits, within())
+                .await;
+            match taken {
+                Ok(room) => place.room = Some(room),
+                Err(NoRoomForBuild::Refused(sentence)) => return refused(sentence),
+                Err(NoRoomForBuild::TimedOut(sentence)) => {
+                    return self.answer(
+                        ImageBuildOutcome::TimedOut(sentence),
+                        started,
+                        String::new(),
+                    )
+                }
+            }
+        }
+        let turn_began = Instant::now();
+        let waited = turn_began.duration_since(asked);
+        // What is left of the state's bound, for the build and for what holds
+        // the turn beside it.
+        let bound = input.timeout;
+        let bound_left = move || {
+            bound.map(|bound| bound.saturating_sub(started.elapsed().saturating_sub(waited)))
+        };
+        let left = move || bound_left().unwrap_or(UNBOUNDED_TURN);
+        // The run may have ended while its build waited, and its publish binding
+        // may have been changed or taken away.
+        let read_again = async {
+            self.states
+                .image_build_state(&input.tenant_id, run, &input.state_name)
+                .await?;
+            self.bindings
+                .binding_for(&input.tenant_id, run, &input.destination)
+                .await
+        };
+        let binding = match tokio::time::timeout(left(), read_again).await {
+            Ok(Ok(binding)) => binding,
+            Ok(Err(sentence)) => return refused(sentence),
+            Err(_) => {
+                let sentence = format!(
+                    "the build of {} did not start: its run and its publish binding could not be read before the build's timeout",
+                    input.name
+                );
+                return self.answer(
+                    ImageBuildOutcome::TimedOut(sentence),
+                    started,
+                    String::new(),
+                );
+            }
+        };
         let Ok(held) = tokio::time::timeout(left(), self.engine.holds(limits)).await else {
             let sentence = format!(
                 "the build of {} did not start: the container engine on node {} did not show its limit before the build's timeout",
@@ -672,11 +817,8 @@ impl RunImageBuildUseCase {
                 build_args: input.build_args.clone(),
                 network: network.clone(),
                 tag: tag.clone(),
-                // What the waits for its turn and for an address left of the
-                // state's bound.
-                timeout: input
-                    .timeout
-                    .map(|bound| bound.saturating_sub(started.elapsed())),
+                // What the wait for an address left of the state's bound.
+                timeout: bound_left(),
                 limits,
             })
             .await;
@@ -1571,6 +1713,8 @@ mod tests {
     struct SlowEngine {
         running: std::sync::atomic::AtomicUsize,
         most: std::sync::atomic::AtomicUsize,
+        /// The time each build was given.
+        timeouts: std::sync::Mutex<Vec<Option<Duration>>>,
     }
 
     #[async_trait]
@@ -1584,8 +1728,9 @@ mod tests {
         async fn holds(&self, _limits: BuildLimits) -> Result<(), String> {
             Ok(())
         }
-        async fn build(&self, _build: EngineBuild) -> EngineBuildResult {
+        async fn build(&self, build: EngineBuild) -> EngineBuildResult {
             use std::sync::atomic::Ordering::SeqCst;
+            self.timeouts.lock().unwrap().push(build.timeout);
             let now = self.running.fetch_add(1, SeqCst) + 1;
             self.most.fetch_max(now, SeqCst);
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1631,8 +1776,10 @@ mod tests {
         assert_eq!(engine.most.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// Builds that start together run one after another, so a limit that also
+    /// counted the wait would end a healthy build for the length of the others.
     #[tokio::test]
-    async fn a_build_whose_time_runs_out_behind_another_build_says_so() {
+    async fn a_builds_wait_for_another_build_does_not_count_against_its_timeout() {
         let fixture = Fixture::new(
             &pinned(),
             Engine::new(EngineMode::Rootless, Engine::built()),
@@ -1640,16 +1787,338 @@ mod tests {
         let engine = Arc::new(SlowEngine::default());
         let host = slow_host(&fixture, engine.clone());
         let mut hurried = input();
-        hurried.timeout = Some(Duration::from_millis(100));
+        hurried.timeout = Some(Duration::from_millis(400));
         let (_, behind) = tokio::join!(host.run(input()), async {
             tokio::time::sleep(Duration::from_millis(50)).await;
             host.run(hurried).await
+        });
+        assert!(
+            matches!(behind.outcome, ImageBuildOutcome::Built { .. }),
+            "{behind:?}"
+        );
+        let given = engine.timeouts.lock().unwrap().clone();
+        assert!(
+            given.len() == 2 && given.iter().all(|t| t.is_some_and(|t| !t.is_zero())),
+            "{given:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_build_that_waits_too_long_behind_another_build_says_so() {
+        let fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let mut host = slow_host(&fixture, Arc::new(SlowEngine::default()));
+        assert_eq!(host.turn_wait, Duration::from_secs(6 * 3600));
+        host.turn_wait = Duration::from_millis(100);
+        let (_, behind) = tokio::join!(host.run(input()), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            host.run(input()).await
         });
         assert!(
             matches!(&behind.outcome, ImageBuildOutcome::TimedOut(s)
                 if s.contains("waited for another build") && s.contains("node-7")),
             "{behind:?}"
         );
+    }
+
+    /// A run that ends while its build waits, and how often a publish binding
+    /// was read.
+    #[derive(Default)]
+    struct EndingRun {
+        ended: std::sync::atomic::AtomicBool,
+        bindings_read: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl RunStates for EndingRun {
+        async fn image_build_state(
+            &self,
+            _tenant_id: &TenantId,
+            _run: uuid::Uuid,
+            _state: &StateName,
+        ) -> Result<(), String> {
+            if self.ended.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the run has ended".to_string());
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl PublishBindings for EndingRun {
+        async fn binding_for(
+            &self,
+            _tenant_id: &TenantId,
+            _run: uuid::Uuid,
+            _destination: &str,
+        ) -> Result<Option<PublishBinding>, String> {
+            self.bindings_read
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    /// Hours may pass before a build's turn. A run cancelled meanwhile builds
+    /// nothing, and one that goes on pushes under the binding of now.
+    #[tokio::test]
+    async fn a_run_that_ended_while_its_build_waited_builds_nothing() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let engine = Arc::new(SlowEngine::default());
+        let run = Arc::new(EndingRun::default());
+        let host = RunImageBuildUseCase::new(
+            "node-7",
+            fixture.config.clone(),
+            run.clone(),
+            engine.clone(),
+            Arc::new(Sources(fixture.dir.path().to_path_buf())),
+            run.clone(),
+            fixture.networks.clone(),
+            fixture.minutes.clone(),
+        );
+        let (_, behind, read_before) = tokio::join!(
+            host.run(input()),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                host.run(input()).await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                run.ended.store(true, SeqCst);
+                run.bindings_read.load(SeqCst)
+            }
+        );
+        assert!(refusal(&behind).contains("has ended"), "{behind:?}");
+        assert_eq!(engine.timeouts.lock().unwrap().len(), 1);
+        assert_eq!(read_before, 1, "the waiting build read its binding early");
+        assert_eq!(run.bindings_read.load(SeqCst), 1);
+    }
+
+    /// Room for a build, and an engine that sees whether it is held.
+    #[derive(Default)]
+    struct OneRoom {
+        none: Option<NoRoomForBuild>,
+        asked: Mutex<Vec<(BuildLimits, Duration)>>,
+        held: Arc<std::sync::atomic::AtomicBool>,
+        seen: Mutex<Vec<(&'static str, bool)>>,
+    }
+
+    struct GivenBack(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for GivenBack {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl OneRoom {
+        fn sees(&self, at: &'static str) {
+            let held = self.held.load(std::sync::atomic::Ordering::SeqCst);
+            self.seen.lock().unwrap().push((at, held));
+        }
+    }
+
+    #[async_trait]
+    impl BuildRooms for OneRoom {
+        async fn take(
+            &self,
+            _tenant_id: &TenantId,
+            _run: uuid::Uuid,
+            _state: &StateName,
+            limits: BuildLimits,
+            within: Duration,
+        ) -> Result<BuildRoom, NoRoomForBuild> {
+            self.asked.lock().unwrap().push((limits, within));
+            if let Some(none) = &self.none {
+                return Err(none.clone());
+            }
+            self.held.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(GivenBack(self.held.clone())))
+        }
+    }
+
+    #[async_trait]
+    impl ImageEngine for OneRoom {
+        async fn mode(&self) -> Result<EngineMode, String> {
+            Ok(EngineMode::Rootless)
+        }
+        async fn clear(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn holds(&self, _limits: BuildLimits) -> Result<(), String> {
+            self.sees("holds");
+            Ok(())
+        }
+        async fn build(&self, _build: EngineBuild) -> EngineBuildResult {
+            self.sees("build");
+            Engine::built()
+        }
+        async fn push(&self, _: &str, _: &str, _: &PublishBinding) -> Result<String, String> {
+            self.sees("push");
+            Ok(PUSHED.to_string())
+        }
+    }
+
+    /// A build host that lends `room`, and builds in it.
+    fn host_with(fixture: &Fixture, room: Arc<OneRoom>) -> RunImageBuildUseCase {
+        RunImageBuildUseCase::new(
+            "node-7",
+            fixture.config.clone(),
+            Arc::new(States(None)),
+            room.clone(),
+            Arc::new(Sources(fixture.dir.path().to_path_buf())),
+            Arc::new(Bindings(Some(PublishBinding {
+                registry: "ghcr.io/acme".to_string(),
+                username: "robot".to_string(),
+                password: "hunter2".to_string(),
+                source_tag: None,
+            }))),
+            fixture.networks.clone(),
+            fixture.minutes.clone(),
+        )
+        .with_rooms(Some(room))
+    }
+
+    /// A build uses the memory its server lends to steps, so it takes its
+    /// limit as room, as a step does (zaru ITEM-2160).
+    #[tokio::test]
+    async fn a_build_has_room_on_its_server_until_its_push_has_ended() {
+        let fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let room = Arc::new(OneRoom::default());
+        let output = host_with(&fixture, room.clone()).run(input()).await;
+        assert!(
+            matches!(output.outcome, ImageBuildOutcome::Built { .. }),
+            "{output:?}"
+        );
+        let seen = room.seen.lock().unwrap().clone();
+        assert_eq!(seen, [("holds", true), ("build", true), ("push", true)]);
+        let given_back = async {
+            while room.held.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), given_back)
+            .await
+            .expect("a build that ended gives its room back");
+        let asked = room.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, BuildLimits::default());
+        // The wait for the other builds comes out of the same six hours.
+        assert!(asked[0].1 < TURN_WAIT, "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_build_with_no_room_does_not_start_and_says_why() {
+        for (none, waited) in [
+            (NoRoomForBuild::TimedOut("no room".to_string()), true),
+            (NoRoomForBuild::Refused("no room".to_string()), false),
+        ] {
+            let fixture = Fixture::new(
+                &pinned(),
+                Engine::new(EngineMode::Rootless, Engine::built()),
+            );
+            let room = Arc::new(OneRoom {
+                none: Some(none),
+                ..Default::default()
+            });
+            let output = host_with(&fixture, room.clone()).run(input()).await;
+            let said = if waited {
+                ImageBuildOutcome::TimedOut("no room".to_string())
+            } else {
+                ImageBuildOutcome::Refused("no room".to_string())
+            };
+            assert_eq!(output.outcome, said);
+            assert!(room.seen.lock().unwrap().is_empty());
+        }
+    }
+
+    /// An engine that runs a program of its build until `ended`, also when the
+    /// build has answered, or its caller has gone away.
+    struct LeavingEngine {
+        answers: bool,
+        runs: std::sync::atomic::AtomicBool,
+        ended: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl ImageEngine for LeavingEngine {
+        async fn mode(&self) -> Result<EngineMode, String> {
+            Ok(EngineMode::Rootless)
+        }
+        async fn clear(&self) -> Result<(), String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.runs.load(SeqCst) && !self.ended.load(SeqCst) {
+                return Err("a program of the build still runs".to_string());
+            }
+            Ok(())
+        }
+        async fn holds(&self, _limits: BuildLimits) -> Result<(), String> {
+            Ok(())
+        }
+        async fn build(&self, _build: EngineBuild) -> EngineBuildResult {
+            self.runs.store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.answers {
+                return Engine::built();
+            }
+            std::future::pending().await
+        }
+        async fn push(&self, _: &str, _: &str, _: &PublishBinding) -> Result<String, String> {
+            unreachable!("no build here has a publish binding")
+        }
+    }
+
+    /// A step that got the room while the build's program still ran would
+    /// take the server past what it lends.
+    #[tokio::test(start_paused = true)]
+    async fn a_build_keeps_its_room_until_the_engine_has_ended_all_it_ran() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for answers in [false, true] {
+            let fixture = Fixture::new(
+                &pinned(),
+                Engine::new(EngineMode::Rootless, Engine::built()),
+            );
+            let engine = Arc::new(LeavingEngine {
+                answers,
+                runs: Default::default(),
+                ended: Default::default(),
+            });
+            let room = Arc::new(OneRoom::default());
+            let host = RunImageBuildUseCase::new(
+                "node-7",
+                fixture.config.clone(),
+                Arc::new(States(None)),
+                engine.clone(),
+                Arc::new(Sources(fixture.dir.path().to_path_buf())),
+                Arc::new(Bindings(None)),
+                fixture.networks.clone(),
+                fixture.minutes.clone(),
+            )
+            .with_rooms(Some(room.clone()));
+
+            let answer = tokio::time::timeout(Duration::from_secs(30), host.run(input())).await;
+            assert_eq!(answer.is_ok(), answers, "{answer:?}");
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            assert!(room.held.load(SeqCst), "its program still runs");
+            // The next build says so at once.
+            let next = host.run(input()).await;
+            assert!(refusal(&next).contains("still runs"), "{next:?}");
+            assert_eq!(room.asked.lock().unwrap().len(), 1);
+
+            engine.ended.store(true, SeqCst);
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            assert!(
+                !room.held.load(SeqCst),
+                "nothing of the build runs any more"
+            );
+        }
     }
 
     /// An engine that never answers: when asked to show its limit, or, once

@@ -566,6 +566,9 @@ spec:
             self.given_back.lock().push(state.to_string());
             Ok(())
         }
+        async fn taken_on(&self, _: NodeId) -> anyhow::Result<Vec<(TenantId, Uuid, String)>> {
+            Ok(Vec::new())
+        }
         async fn waiting(&self, _: &TenantId, _: Uuid) -> anyhow::Result<Vec<Waiting>> {
             Ok(vec![Waiting {
                 state: "CHECK".to_string(),
