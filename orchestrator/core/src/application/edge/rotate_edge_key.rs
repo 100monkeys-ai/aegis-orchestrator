@@ -200,6 +200,7 @@ impl RotateEdgeKeyService {
         self.edge_repo
             .rotate_key(
                 &node_id,
+                &edge.public_key,
                 &inner.new_public_key,
                 old_token_id.as_deref().unwrap_or(""),
                 old_token_until,
@@ -366,6 +367,7 @@ mod tests {
         async fn rotate_key(
             &self,
             node_id: &NodeId,
+            _: &[u8],
             public_key: &[u8],
             old_token_id: &str,
             _: chrono::DateTime<chrono::Utc>,

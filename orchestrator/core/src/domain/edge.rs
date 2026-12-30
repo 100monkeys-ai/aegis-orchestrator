@@ -352,6 +352,13 @@ impl EdgeSupport {
     }
 }
 
+/// The refusal of an enrollment for builds under a node id that another key
+/// holds. Pipelines and groups name a machine by its node id, so the id stays
+/// with its key until somebody has revoked the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("This node id is enrolled with another key, and a machine that runs builds keeps its node id until it is revoked. Revoke it among the workspace's edge hosts, then enroll it again with `--force`. A group that had pinned it has to pin it again")]
+pub struct NodeHeldByAnotherKey;
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Repository traits
 // ──────────────────────────────────────────────────────────────────────────────
@@ -400,8 +407,12 @@ pub trait EdgeDaemonRepository: Send + Sync {
 
     /// An enrollment: the edge and, in the same write, who had its token
     /// issued and whether the token was made for a machine that runs builds,
-    /// so that no key is ever held under another's name or choice. The default
-    /// serves the same doubles: it keeps neither.
+    /// so that no key is ever held under another's name or choice. Refused with
+    /// [`NodeHeldByAnotherKey`] where another key holds the node and either
+    /// enrollment is for builds. A node that is enrolled with another key, or
+    /// again after a revocation, leaves the pinned members of its workspace's
+    /// groups in the same write. The default serves the same doubles: it keeps
+    /// neither and refuses nothing.
     async fn enroll(
         &self,
         edge: &EdgeDaemon,
@@ -445,18 +456,20 @@ pub trait EdgeDaemonRepository: Send + Sync {
         self.delete(node_id).await
     }
 
-    /// A key rotation: in one write, replace the key of an enrolled edge and
-    /// blacklist the token the rotation was presented with (`old_token_id`)
-    /// until it expires. An empty `old_token_id`, a rotation that presented
-    /// no token, blacklists nothing. Refused for an edge that is not enrolled.
+    /// A key rotation: in one write, replace `old_public_key`, which signed
+    /// the rotation, by `public_key` and blacklist the token the rotation was
+    /// presented with (`old_token_id`) until it expires. An empty
+    /// `old_token_id`, a rotation that presented no token, blacklists nothing.
+    /// Refused for an edge that is not enrolled with `old_public_key`.
     async fn rotate_key(
         &self,
         node_id: &NodeId,
+        old_public_key: &[u8],
         public_key: &[u8],
         old_token_id: &str,
         old_token_expires_at: DateTime<Utc>,
     ) -> anyhow::Result<()> {
-        let _ = (old_token_id, old_token_expires_at);
+        let _ = (old_public_key, old_token_id, old_token_expires_at);
         self.update_public_key(node_id, public_key).await
     }
 

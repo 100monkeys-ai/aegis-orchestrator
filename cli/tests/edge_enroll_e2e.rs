@@ -888,6 +888,66 @@ async fn enroll_can_be_tried_again_after_a_failure() {
     assert_eq!(read_persisted_node_id(tmp.path()), node_id);
 }
 
+/// `--force` on an enrolled host makes a new key and a new config. Until the
+/// controller has taken the key, the host keeps the ones it is enrolled with,
+/// so a refusal leaves it as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_new_enrollment_leaves_the_host_enrolled_as_it_was() {
+    use aegis_orchestrator::commands::edge::grpc::load_signing_key;
+
+    let stub = ScriptedStub::default();
+    let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let read = |file: &str| std::fs::read(tmp.path().join(file)).expect(file);
+    let try_with = |answer: Result<ChallengeNodeResponse, Status>, force: bool| {
+        stub.script_attest(Ok(AttestNodeResponse {
+            challenge_nonce: vec![8u8; 32],
+            challenge_id: Uuid::new_v4().to_string(),
+        }));
+        stub.script_challenge(answer);
+        let token = make_enrollment_jwt("BEASTLY1", "tenant-a", &endpoint);
+        let mut args = enroll_args(token, tmp.path());
+        args.flags.force = force;
+        enroll_run(args, OutputFormat::Text)
+    };
+    let issued = |tenant: &str| {
+        Ok(ChallengeNodeResponse {
+            node_security_token: make_node_security_token(&Uuid::new_v4().to_string(), tenant),
+            expires_at: None,
+        })
+    };
+    const HELD: [&str; 3] = ["node.key", "node.token", "aegis-config.yaml"];
+
+    try_with(issued("tenant-a"), false)
+        .await
+        .expect("the first enrollment");
+    let before = HELD.map(read);
+    let node_id = read_persisted_node_id(tmp.path());
+
+    let refusal = Status::failed_precondition("revoke it first");
+    let refused = try_with(Err(refusal), true).await;
+    let refused = format!("{:#}", refused.expect_err("a refusal"));
+    assert!(refused.contains("revoke it first"), "{refused}");
+    for (file, before) in HELD.iter().zip(&before) {
+        assert_eq!(&read(file), before, "{file} changed");
+    }
+
+    try_with(issued("tenant-b"), true)
+        .await
+        .expect("the new enrollment");
+    for (file, before) in HELD.iter().zip(&before) {
+        assert_ne!(&read(file), before, "{file} is the old one");
+    }
+    let key = load_signing_key(tmp.path()).expect("node.key");
+    let shown = stub.snapshot().last_attest_public_key;
+    assert_eq!(shown, Some(key.verifying_key().to_bytes().to_vec()));
+    assert_eq!(read_persisted_node_id(tmp.path()), node_id);
+    assert_eq!(
+        read_persisted_tenant_id(tmp.path()).as_deref(),
+        Some("tenant-b")
+    );
+}
+
 /// `--dry-run` must skip the wire flow entirely.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enroll_dry_run_skips_network() {

@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 use base64::Engine;
+use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -203,9 +204,11 @@ pub async fn run_bootstrap(
 
     // Without a node.token this host is not enrolled: a key or a config here
     // was left by a try that did not finish, and this one goes on with it.
+    // One that is enrolled keeps its key and config until the controller has
+    // answered; what `--force` replaces is stored then (`replace_identity`).
+    let enrolled = plan.state_dir.join("node.token").exists();
     let policy = &BootstrapPolicy {
-        keep_existing: policy.keep_existing
-            || (!policy.force && !plan.state_dir.join("node.token").exists()),
+        keep_existing: policy.keep_existing || (!policy.force && !enrolled),
         ..policy.clone()
     };
 
@@ -226,7 +229,7 @@ pub async fn run_bootstrap(
             }
             Ok(())
         })?;
-        if resolution == ConflictResolution::Overwrite {
+        if resolution == ConflictResolution::Overwrite && !enrolled {
             generate_ed25519_keypair(&key_path)?;
         }
     } else {
@@ -283,16 +286,13 @@ pub async fn run_bootstrap(
             }
             Ok(())
         })?;
-        resolution == ConflictResolution::Overwrite
+        // The handshake needs a node id, so a config without one is not kept.
+        let kept = enrolled && !existing_node_id.is_empty();
+        resolution == ConflictResolution::Overwrite && !kept
     } else {
         true
     };
     if should_write_cfg {
-        let body = if policy.minimal_config {
-            include_str!("../../../templates/edge-config-minimal.yaml")
-        } else {
-            include_str!("../../../templates/edge-config-with-examples.yaml")
-        };
         // Reuse an existing UUID if present (re-enroll persistence contract);
         // otherwise mint a fresh one for first enrollment.
         let node_id = if !existing_node_id.is_empty() {
@@ -300,36 +300,12 @@ pub async fn run_bootstrap(
         } else {
             uuid::Uuid::new_v4().to_string()
         };
-        // Host-aware capability detection (BUG 3 fix). The minimal template
-        // intentionally skips probing — operators who pass `--minimal` know
-        // what they're doing and the template ships static `[shell]` /
-        // `["/"]` defaults. The annotated template gets the full probe so a
-        // first-time operator's daemon advertises real capabilities instead
-        // of a static lie.
-        let body = if policy.minimal_config {
-            // Minimal: still substitute OS/arch so the wire frame carries
-            // truthful values, but local_tools / mount_points stay static.
-            body.replace("{{CONTROLLER_ENDPOINT}}", &plan.controller_endpoint)
-                .replace("{{NODE_ID}}", &node_id)
-                .replace("{{OS}}", std::env::consts::OS)
-                .replace("{{ARCH}}", std::env::consts::ARCH)
-        } else {
-            let det = super::host_detection::HostDetection::detect();
-            body.replace("{{CONTROLLER_ENDPOINT}}", &plan.controller_endpoint)
-                .replace("{{NODE_ID}}", &node_id)
-                .replace("{{OS}}", &det.os)
-                .replace("{{ARCH}}", &det.arch)
-                .replace(
-                    "{{LOCAL_TOOLS}}",
-                    &yaml_inline_string_list(&det.local_tools),
-                )
-                .replace(
-                    "{{MOUNT_POINTS}}",
-                    &yaml_inline_string_list(&det.mount_points),
-                )
-        };
-        fs::write(&cfg_path, body).with_context(|| format!("write {}", cfg_path.display()))?;
-        set_file_perms(&cfg_path, 0o600)?;
+        write_config(
+            &cfg_path,
+            &plan.controller_endpoint,
+            &node_id,
+            policy.minimal_config,
+        )?;
     }
 
     match output {
@@ -350,6 +326,56 @@ pub async fn run_bootstrap(
         }
     }
     Ok(())
+}
+
+/// Write a config from the template, for `node_id` at the controller
+/// `endpoint`.
+fn write_config(cfg_path: &Path, endpoint: &str, node_id: &str, minimal: bool) -> Result<()> {
+    // Host-aware capability detection (BUG 3 fix). The minimal template
+    // intentionally skips probing — operators who pass `--minimal` know
+    // what they're doing and the template ships static `[shell]` /
+    // `["/"]` defaults. The annotated template gets the full probe so a
+    // first-time operator's daemon advertises real capabilities instead
+    // of a static lie.
+    let body = if minimal {
+        // Minimal: still substitute OS/arch so the wire frame carries
+        // truthful values, but local_tools / mount_points stay static.
+        include_str!("../../../templates/edge-config-minimal.yaml")
+            .replace("{{CONTROLLER_ENDPOINT}}", endpoint)
+            .replace("{{NODE_ID}}", node_id)
+            .replace("{{OS}}", std::env::consts::OS)
+            .replace("{{ARCH}}", std::env::consts::ARCH)
+    } else {
+        let det = super::host_detection::HostDetection::detect();
+        include_str!("../../../templates/edge-config-with-examples.yaml")
+            .replace("{{CONTROLLER_ENDPOINT}}", endpoint)
+            .replace("{{NODE_ID}}", node_id)
+            .replace("{{OS}}", &det.os)
+            .replace("{{ARCH}}", &det.arch)
+            .replace(
+                "{{LOCAL_TOOLS}}",
+                &yaml_inline_string_list(&det.local_tools),
+            )
+            .replace(
+                "{{MOUNT_POINTS}}",
+                &yaml_inline_string_list(&det.mount_points),
+            )
+    };
+    super::grpc::atomic_write_secret(cfg_path, body.as_bytes())
+}
+
+/// Store the key and the config of a host that was enrolled and has enrolled
+/// again with `--force`, once the controller has taken `key`.
+pub(super) fn replace_identity(
+    state_dir: &Path,
+    key: &SigningKey,
+    endpoint: &str,
+    node_id: &str,
+    minimal: bool,
+) -> Result<()> {
+    store_keypair(&state_dir.join("node.key"), key)?;
+    let cfg_path = state_dir.join("aegis-config.yaml");
+    write_config(&cfg_path, endpoint, node_id, minimal)
 }
 
 fn default_state_dir() -> PathBuf {
@@ -435,14 +461,11 @@ fn extract_cep_claim(token: &str) -> Result<String> {
 }
 
 fn generate_ed25519_keypair(path: &Path) -> Result<()> {
-    use ed25519_dalek::rand_core::UnwrapErr;
-    use ed25519_dalek::SigningKey;
-    use getrandom::SysRng;
-    let mut csprng = UnwrapErr(SysRng);
-    let signing_key = SigningKey::generate(&mut csprng);
-    let secret_bytes = signing_key.to_bytes();
-    fs::write(path, secret_bytes).with_context(|| format!("write key to {}", path.display()))?;
-    set_file_perms(path, 0o600)?;
+    store_keypair(path, &super::grpc::generate_signing_key())
+}
+
+fn store_keypair(path: &Path, signing_key: &SigningKey) -> Result<()> {
+    super::grpc::atomic_write_secret(path, &signing_key.to_bytes())?;
     let pub_bytes = signing_key.verifying_key().to_bytes();
     let pub_path = path.with_extension("pub");
     fs::write(&pub_path, pub_bytes)

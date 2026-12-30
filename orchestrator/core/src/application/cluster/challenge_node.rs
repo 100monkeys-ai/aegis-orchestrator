@@ -162,6 +162,9 @@ impl ChallengeNodeUseCase {
                         "Node is already enrolled under another tenant; revoke it first"
                     ));
                 }
+                Err(EnrollEdgeError::NodeHeld(held)) => {
+                    return Err(anyhow!("{held}. This token was not used"));
+                }
                 Err(EnrollEdgeError::Other(e)) => {
                     return Err(anyhow!("Edge enrollment failed: {e}"));
                 }

@@ -10,6 +10,7 @@ use sqlx::Row;
 use crate::domain::cluster::NodePeerStatus;
 use crate::domain::edge::{
     EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeStatus,
+    NodeHeldByAnotherKey,
 };
 use crate::domain::edge_enrollment::TokenIssuedBy;
 use crate::domain::shared_kernel::{NodeId, TenantId};
@@ -71,6 +72,48 @@ pub async fn revoke_tenant_edges(
         .fetch_all(&mut *conn)
         .await?;
     Ok(revoked.into_iter().map(NodeId).collect())
+}
+
+/// Whether `edge` is the machine that its node is enrolled as, by its key. The
+/// enrollments of one node take turns from here to their commit, also while
+/// the node has no row yet. Refused where another key holds the node and
+/// either of the two machines is for builds.
+async fn is_the_enrolled_machine(
+    conn: &mut sqlx::PgConnection,
+    edge: &EdgeDaemon,
+    runs_builds: bool,
+) -> anyhow::Result<bool> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("edge-enrollment:{}", edge.node_id.0))
+        .execute(&mut *conn)
+        .await?;
+    let enrolled: Option<(Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT public_key, runs_builds FROM edge_daemons \
+         WHERE node_id = $1 AND tenant_id = $2 AND revoked_at IS NULL FOR UPDATE",
+    )
+    .bind(edge.node_id.0)
+    .bind(edge.tenant_id.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+    match enrolled {
+        Some((key, _)) if key == edge.public_key => Ok(true),
+        Some((_, ran_builds)) if runs_builds || ran_builds => Err(NodeHeldByAnotherKey.into()),
+        _ => Ok(false),
+    }
+}
+
+/// Take the node of `edge` out of its workspace's groups. A pin is for the
+/// machine that somebody chose, and `edge` is the next one under its node.
+async fn unpin(conn: &mut sqlx::PgConnection, edge: &EdgeDaemon) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE edge_groups SET pinned_members = array_remove(pinned_members, $1::uuid) \
+         WHERE tenant_id = $2 AND $1::uuid = ANY(pinned_members)",
+    )
+    .bind(edge.node_id.0)
+    .bind(edge.tenant_id.as_str())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 pub struct PgEdgeDaemonRepository {
@@ -139,6 +182,7 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
     ) -> anyhow::Result<()> {
         let caps_json = serde_json::to_value(&edge.capabilities)?;
         let mut tx = self.pool.begin().await?;
+        let same_machine = is_the_enrolled_machine(&mut tx, edge, runs_builds).await?;
         let result = sqlx::query(
             r#"
             INSERT INTO edge_daemons (
@@ -204,6 +248,9 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
             .bind(node_blacklist_id(&edge.node_id))
             .execute(&mut *tx)
             .await?;
+        if !same_machine {
+            unpin(&mut tx, edge).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -386,21 +433,24 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
     async fn rotate_key(
         &self,
         node_id: &NodeId,
+        old_public_key: &[u8],
         public_key: &[u8],
         old_token_id: &str,
         old_token_expires_at: DateTime<Utc>,
     ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         let updated = sqlx::query(
-            "UPDATE edge_daemons SET public_key = $1 WHERE node_id = $2 AND revoked_at IS NULL",
+            "UPDATE edge_daemons SET public_key = $1 \
+             WHERE node_id = $2 AND public_key = $3 AND revoked_at IS NULL",
         )
         .bind(public_key)
         .bind(node_id.0)
+        .bind(old_public_key)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() == 0 {
             anyhow::bail!(
-                "edge {} is not enrolled; refusing the key rotation",
+                "edge {} is not enrolled with the key that signed this; refusing the key rotation",
                 node_id.0
             );
         }

@@ -11,7 +11,8 @@ use clap::Args;
 use std::path::Path;
 
 use super::bootstrap::{
-    run_bootstrap, BootstrapPlan, BootstrapPolicy, OutputFormat as BootstrapOutputFormat,
+    replace_identity, run_bootstrap, BootstrapPlan, BootstrapPolicy,
+    OutputFormat as BootstrapOutputFormat,
 };
 use super::grpc;
 use super::handshake::{
@@ -184,8 +185,15 @@ pub async fn enroll_with(
     }
 
     // Steps 2-4 (wire): AttestNode → ChallengeNode → persist NodeSecurityToken.
-    let signing_key = grpc::load_signing_key(&resolved_state_dir)
-        .context("load freshly-bootstrapped node.key")?;
+    // A host that is enrolled already (`--force`) shows a new key and stores it
+    // once the controller has taken it: a refusal leaves the host as it was.
+    let replaces = node_token_path.exists();
+    let signing_key = if replaces {
+        grpc::generate_signing_key()
+    } else {
+        grpc::load_signing_key(&resolved_state_dir)
+            .context("load freshly-bootstrapped node.key")?
+    };
 
     // The cep claim of the enrollment JWT pins which controller to dial.
     // The bootstrap step already validated the JWT is well-formed; we
@@ -204,6 +212,16 @@ pub async fn enroll_with(
 
     let outcome =
         run_attest_and_challenge(&claims.cep, &node_id, &signing_key, enrollment_jwt).await?;
+    if replaces {
+        replace_identity(
+            &resolved_state_dir,
+            &signing_key,
+            &claims.cep,
+            &node_id,
+            policy.minimal_config,
+        )
+        .context("store the new key and config")?;
+    }
 
     // zaru ITEM-1480, ITEM-1864: the edge has the controller's keys before it
     // has a token, or it is not enrolled.

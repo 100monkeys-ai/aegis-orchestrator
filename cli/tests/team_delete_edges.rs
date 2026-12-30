@@ -13,7 +13,9 @@
 //!   losing nothing else;
 //! - an enrolment token issued to the team before the delete, and redeemed
 //!   after it, enrols nothing: no edge is written under a deleted tenant;
-//! - another tenant's edges are untouched.
+//! - another tenant's edges are untouched;
+//! - a node id stays with the key of a machine that runs builds until it is
+//!   revoked, and a group's pin with the machine that was pinned.
 //!
 //! CI sets `AEGIS_TEST_POSTGRES_URL`; elsewhere the tests say they were
 //! skipped and pass.
@@ -22,12 +24,13 @@ use std::collections::HashMap;
 
 use aegis_orchestrator_core::domain::cluster::NodePeerStatus;
 use aegis_orchestrator_core::domain::edge::{
-    EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeStatus,
+    EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeGroup,
+    EdgeGroupId, EdgeGroupRepository, EdgeSelector, EdgeStatus,
 };
 use aegis_orchestrator_core::domain::edge_enrollment::TokenIssuedBy;
 use aegis_orchestrator_core::domain::shared_kernel::{NodeId, TenantId};
 use aegis_orchestrator_core::domain::team::{TeamId, TeamRepository};
-use aegis_orchestrator_core::infrastructure::edge::PgEdgeDaemonRepository;
+use aegis_orchestrator_core::infrastructure::edge::{PgEdgeDaemonRepository, PgEdgeGroupRepository};
 use aegis_orchestrator_core::infrastructure::repositories::postgres_team::PgTeamRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository;
 use chrono::{DateTime, Utc};
@@ -324,7 +327,7 @@ async fn revoking_an_edge_marks_it_revoked_and_blacklists_its_tokens() {
     assert!(enrolled(&edges, &other.node_id).await);
     assert!(
         edges
-            .rotate_key(&edge.node_id, &[8; 32], "a-token", until)
+            .rotate_key(&edge.node_id, &[7; 32], &[8; 32], "a-token", until)
             .await
             .is_err(),
         "a revoked edge cannot rotate its key"
@@ -359,7 +362,7 @@ async fn a_machine_names_who_enrolled_it_until_it_is_revoked_or_enrolled_again()
         .await
         .expect("enroll");
     edges
-        .rotate_key(&edge.node_id, &[8; 32], "a-token", until)
+        .rotate_key(&edge.node_id, &[7; 32], &[8; 32], "a-token", until)
         .await
         .expect("rotate");
     edges
@@ -416,7 +419,7 @@ async fn a_machine_runs_builds_while_it_is_enrolled_by_a_token_made_for_it() {
 
     edges.enroll(&edge, None, true).await.expect("enroll");
     edges
-        .rotate_key(&edge.node_id, &[8; 32], "a-token", until)
+        .rotate_key(&edge.node_id, &[7; 32], &[8; 32], "a-token", until)
         .await
         .expect("rotate");
     assert!(edges.runs_builds(&edge.node_id).await.unwrap());
@@ -442,6 +445,222 @@ async fn a_machine_runs_builds_while_it_is_enrolled_by_a_token_made_for_it() {
     db.remove().await;
 }
 
+/// Return once `count` statements on this database wait for a lock.
+async fn waiting_for_a_lock(pool: &PgPool, count: i64) {
+    for _ in 0..400 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read what waits");
+        if waiting >= count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("fewer than {count} statements wait for a lock");
+}
+
+/// `edge` as it is enrolled by the key of the byte `key`.
+fn with_key(edge: &EdgeDaemon, key: u8) -> EdgeDaemon {
+    EdgeDaemon {
+        public_key: vec![key; 32],
+        ..edge.clone()
+    }
+}
+
+/// A group `name` of the edge's workspace that pins it and one other node.
+async fn pinning(pool: &PgPool, edge: &EdgeDaemon, name: &str) -> EdgeGroup {
+    let group = EdgeGroup {
+        id: EdgeGroupId::new(),
+        tenant_id: edge.tenant_id.clone(),
+        name: name.to_string(),
+        selector: EdgeSelector::default(),
+        pinned_members: vec![edge.node_id, NodeId::new()],
+        created_by: "person-1".to_string(),
+        created_at: Utc::now(),
+    };
+    let groups = PgEdgeGroupRepository::new(pool.clone());
+    groups.create(&group).await.expect("store a group");
+    group
+}
+
+/// The members that `group` pins now.
+async fn pinned(pool: &PgPool, group: &EdgeGroup) -> Vec<NodeId> {
+    let groups = PgEdgeGroupRepository::new(pool.clone());
+    let read = groups.get(&group.id).await.expect("read the group");
+    read.expect("the group").pinned_members
+}
+
+/// DEC-117 clause 10: a node id stays with its key until the machine is
+/// revoked, when the enrolled machine or the next one is for builds. The same
+/// key enrolls again, and after a revocation any key does.
+#[tokio::test]
+async fn a_machine_that_runs_builds_keeps_its_node_until_it_is_revoked() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let until = Utc::now() + chrono::Duration::hours(1);
+    for (runs, next_runs) in [(true, true), (true, false), (false, true)] {
+        let said = format!("runs builds: {runs}, then {next_runs}");
+        let edge = edge_of("t-4d5e6f7a-8b9c-4d0e-9f2a-3b4c5d6e7f80");
+        edges.enroll(&edge, None, runs).await.expect("enroll");
+        edges.enroll(&edge, None, runs).await.expect("enroll again");
+        let group = pinning(&db.pool, &edge, &said).await;
+
+        let next = with_key(&edge, 9);
+        let refused = edges.enroll(&next, None, next_runs).await;
+        let refused = refused.expect_err(&said).to_string();
+        assert!(refused.contains("Revoke it"), "{said}: {refused}");
+        let stored = edges.get(&edge.node_id).await.unwrap().expect("the edge");
+        assert_eq!(stored.public_key, edge.public_key, "{said}");
+        assert_eq!(edges.runs_builds(&edge.node_id).await.unwrap(), runs);
+        assert_eq!(pinned(&db.pool, &group).await, group.pinned_members);
+
+        edges.revoke(&edge.node_id, until).await.expect("revoke");
+        edges.enroll(&next, None, next_runs).await.expect("enroll");
+        let stored = edges.get(&edge.node_id).await.unwrap().expect("the edge");
+        assert_eq!(stored.public_key, next.public_key, "{said}");
+        assert_eq!(edges.runs_builds(&edge.node_id).await.unwrap(), next_runs);
+    }
+    db.remove().await;
+}
+
+/// DEC-117 clause 18: a machine that runs no builds may take a new key. It is
+/// then in no group of its workspace until somebody pins it; the group's other
+/// members and another workspace's group stay as they are.
+#[tokio::test]
+async fn a_pin_ends_when_its_node_is_enrolled_with_another_key() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let edge = edge_of("t-5e6f7a8b-9c0d-4e1f-8a3b-4c5d6e7f8091");
+    edges.enroll(&edge, None, false).await.expect("enroll");
+    let group = pinning(&db.pool, &edge, "builders").await;
+    let mut elsewhere = edge.clone();
+    elsewhere.tenant_id = TenantId::new("t-6f7a8b9c-0d1e-4f2a-9b4c-5d6e7f8091a2").unwrap();
+    let elsewhere = pinning(&db.pool, &elsewhere, "builders").await;
+
+    edges.enroll(&edge, None, false).await.expect("enroll");
+    assert_eq!(pinned(&db.pool, &group).await, group.pinned_members);
+
+    let next = with_key(&edge, 9);
+    edges.enroll(&next, None, false).await.expect("enroll");
+    assert_eq!(pinned(&db.pool, &group).await, group.pinned_members[1..]);
+    assert_eq!(pinned(&db.pool, &elsewhere).await, elsewhere.pinned_members);
+
+    db.remove().await;
+}
+
+/// DEC-117 clause 18: a revocation ends the enrollment that was pinned, so the
+/// next one is pinned by nobody yet, also with the same key.
+#[tokio::test]
+async fn a_pin_ends_when_its_node_is_enrolled_after_a_revocation() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let until = Utc::now() + chrono::Duration::hours(1);
+    let edge = edge_of("t-7a8b9c0d-1e2f-4a3b-8c5d-6e7f8091a2b3");
+    edges.enroll(&edge, None, true).await.expect("enroll");
+    let group = pinning(&db.pool, &edge, "builders").await;
+
+    edges.revoke(&edge.node_id, until).await.expect("revoke");
+    edges.enroll(&edge, None, true).await.expect("enroll");
+    assert_eq!(pinned(&db.pool, &group).await, group.pinned_members[1..]);
+
+    db.remove().await;
+}
+
+/// Two first enrollments of one node take turns: the second sees the first,
+/// although that was not committed yet when the second began.
+#[tokio::test]
+async fn two_first_enrollments_of_one_node_take_turns() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    for (runs, next_runs) in [(true, true), (true, false), (false, true)] {
+        let said = format!("runs builds: {runs}, then {next_runs}");
+        let edge = edge_of("t-8b9c0d1e-2f3a-4b4c-9d6e-7f8091a2b3c4");
+        let next = with_key(&edge, 9);
+        // An enrollment writes its row and then this table, so the first one
+        // stops between the two.
+        let mut hold = db.pool.begin().await.expect("begin");
+        sqlx::query("LOCK TABLE edge_token_blacklist IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *hold)
+            .await
+            .expect("hold the table");
+        let second = async {
+            waiting_for_a_lock(&db.pool, 1).await;
+            edges.enroll(&next, None, next_runs).await
+        };
+        let release = async {
+            waiting_for_a_lock(&db.pool, 2).await;
+            hold.commit().await.expect("let the table go");
+        };
+        let (first, second, ()) = tokio::join!(edges.enroll(&edge, None, runs), second, release);
+
+        first.expect(&said);
+        let refused = second.expect_err(&said).to_string();
+        assert!(refused.contains("another key"), "{said}: {refused}");
+        let stored = edges.get(&edge.node_id).await.unwrap().expect("the edge");
+        assert_eq!(stored.public_key, edge.public_key, "{said}");
+    }
+    db.remove().await;
+}
+
+/// DEC-117 clause 6: a rotation replaces the key that signed it. When the edge
+/// has got another key since the rotation read it, that one stays.
+#[tokio::test]
+async fn a_rotation_replaces_only_the_key_that_signed_it() {
+    use aegis_orchestrator::commands::edge::grpc::{build_rotate_request, generate_signing_key};
+    use aegis_orchestrator_core::application::edge::rotate_edge_key::RotateEdgeKeyService;
+    use aegis_orchestrator_core::infrastructure::secrets_manager::TestSecretStore;
+    use std::sync::Arc;
+
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edges = Arc::new(PgEdgeDaemonRepository::new(db.pool.clone()));
+    let (old, new) = (generate_signing_key(), generate_signing_key());
+    let mut edge = edge_of("t-9c0d1e2f-3a4b-4c5d-8e7f-8091a2b3c4d5");
+    edge.public_key = old.verifying_key().to_bytes().to_vec();
+    edges.enroll(&edge, None, false).await.expect("enroll");
+    let rotations = RotateEdgeKeyService::with_default_ttl(
+        edges.clone(),
+        Arc::new(TestSecretStore::new()),
+        "transit/keys/test".to_string(),
+    );
+    let node = edge.node_id.0.to_string();
+    let request = build_rotate_request(&old, &new, &node, "").expect("a request");
+
+    // The rotation reads the old key, and waits to write until this has.
+    let mut other = db.pool.begin().await.expect("begin");
+    sqlx::query("UPDATE edge_daemons SET public_key = $1 WHERE node_id = $2")
+        .bind(vec![9u8; 32])
+        .bind(edge.node_id.0)
+        .execute(&mut *other)
+        .await
+        .expect("another key");
+    let release = async {
+        waiting_for_a_lock(&db.pool, 1).await;
+        other.commit().await.expect("commit the other key");
+    };
+    let (rotated, ()) = tokio::join!(rotations.rotate(request), release);
+
+    let stored = edges.get(&edge.node_id).await.unwrap().expect("the edge");
+    assert_eq!(stored.public_key, vec![9u8; 32]);
+    let refused = rotated.map(|_| ()).expect_err("the rotation").to_string();
+    assert!(refused.contains("refusing the key rotation"), "{refused}");
+
+    db.remove().await;
+}
+
 /// DEC-117 clause 6 (CLAUSE-935): a rotation replaces the key and blacklists
 /// the token it was presented with until that token expires, and no other.
 #[tokio::test]
@@ -456,6 +675,7 @@ async fn rotating_a_key_blacklists_the_presented_token_only() {
     edges
         .rotate_key(
             &edge.node_id,
+            &[7; 32],
             &[9; 32],
             "old-token",
             Utc::now() + chrono::Duration::hours(1),
@@ -481,6 +701,7 @@ async fn rotating_a_key_blacklists_the_presented_token_only() {
     edges
         .rotate_key(
             &edge.node_id,
+            &[9; 32],
             &[9; 32],
             "expired-token",
             Utc::now() - chrono::Duration::seconds(1),

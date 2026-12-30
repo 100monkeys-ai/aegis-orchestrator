@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::domain::cluster::NodePeerStatus;
 use crate::domain::edge::{
     EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EnrollmentTokenClaims,
-    EnrollmentTokenError, EnrollmentTokenRepository,
+    EnrollmentTokenError, EnrollmentTokenRepository, NodeHeldByAnotherKey,
 };
 use crate::domain::secrets::SecretStore;
 use crate::domain::shared_kernel::{NodeId, TenantId};
@@ -37,6 +37,8 @@ pub enum EnrollEdgeError {
     /// another tenant. A node changes tenant only by being revoked first.
     #[error("node already enrolled under another tenant")]
     NodeEnrolledToAnotherTenant,
+    #[error(transparent)]
+    NodeHeld(#[from] NodeHeldByAnotherKey),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -102,10 +104,16 @@ impl EnrollEdgeService {
         // fresh enrollment (ITEM-1474): the other tenant would receive the
         // edge's tool calls. Checked before the token is redeemed, so a
         // refused enrollment consumes nothing. Same-tenant re-enrollment
-        // (reinstall, key loss) stays allowed.
+        // (reinstall, key loss) stays allowed, for a machine that runs builds
+        // once it is revoked. The store checks that again as it writes.
         if let Some(existing) = self.edge_repo.get(&node_id).await? {
             if existing.tenant_id.as_str() != tenant_id.as_str() {
                 return Err(EnrollEdgeError::NodeEnrolledToAnotherTenant);
+            }
+            if existing.public_key != public_key
+                && (claims.machine.runs_builds || self.edge_repo.runs_builds(&node_id).await?)
+            {
+                return Err(NodeHeldByAnotherKey.into());
             }
         }
 
@@ -596,6 +604,57 @@ mod tests {
             !*token_repo.called.lock().unwrap(),
             "the refusal comes before the enrollment token is redeemed"
         );
+    }
+
+    /// A machine that is enrolled for builds under a node id of another key is
+    /// told to have that one revoked first, and its token is not used up. The
+    /// machine that holds the key enrolls again.
+    #[tokio::test]
+    async fn a_node_is_enrolled_for_builds_by_the_key_that_holds_it() {
+        let raw = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let jwt = make_jwt(&serde_json::json!({
+            "tid": "t-owner",
+            "sub": "builder-1",
+            "jti": uuid::Uuid::new_v4(),
+            "exp": (now + chrono::Duration::minutes(5)).timestamp(),
+            "nbf": (now - chrono::Duration::minutes(1)).timestamp(),
+            "aud": "edge-enrollment",
+            "iss": "issuer.test",
+            "cep": "controller.test:443",
+            "runs_builds": true,
+            "labels": ["linux"],
+        }));
+        for (key, same) in [(vec![2u8; 32], false), (vec![1u8; 32], true)] {
+            let edge_repo = std::sync::Arc::new(CapturingEdgeRepo {
+                preexisting: Some(enrolled_edge(raw, "t-owner")),
+                ..Default::default()
+            });
+            let token_repo = std::sync::Arc::new(AcceptOnceTokenRepo {
+                called: StdMutex::new(false),
+            });
+            let svc = EnrollEdgeService::new(
+                edge_repo.clone(),
+                token_repo.clone(),
+                std::sync::Arc::new(AlwaysVerifyStore),
+                "transit/keys/test".into(),
+                "issuer.test".into(),
+            );
+            let enrolled = svc
+                .enroll(&jwt, NodeId(raw), key, EdgeCapabilities::default())
+                .await;
+            assert_eq!(edge_repo.last.lock().await.is_some(), same);
+            assert_eq!(*token_repo.called.lock().unwrap(), same);
+            match enrolled {
+                Ok(_) => assert!(same),
+                Err(refused) => {
+                    let refused = refused.to_string();
+                    for part in ["another key", "Revoke it", "--force", "pin"] {
+                        assert!(refused.contains(part), "{refused}");
+                    }
+                }
+            }
+        }
     }
 
     /// Re-enrolling an edge under the tenant that already owns it stays allowed.
