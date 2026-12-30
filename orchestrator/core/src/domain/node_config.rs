@@ -1937,8 +1937,9 @@ pub struct EdgeConfig {
     #[serde(default)]
     pub capabilities: EdgeCapabilitiesConfig,
     /// This host runs containers for its tenant's isolated runs (ADR-117,
-    /// Update of 2026-12-23). Its owner turns it on, here and nowhere else:
-    /// nothing the controller sends changes it.
+    /// Update of 2026-12-30). `aegis edge enroll` turns it on for a token made
+    /// for a machine that runs builds, and its owner turns it off here:
+    /// nothing the controller sends after that changes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub runner: bool,
 }

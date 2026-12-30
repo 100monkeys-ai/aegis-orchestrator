@@ -12,7 +12,8 @@
 //! They cover: an execution's recorded kind round-trips through the
 //! repository, and a row with none (written before migration 094) reads
 //! with none; a SEAL session's recorded kind round-trips through its body,
-//! and a body written before it was recorded reads with none.
+//! and a body written before it was recorded reads with none; the client a
+//! person signed in with is kept the same way.
 
 use aegis_orchestrator::daemon::migrations::apply_migrations;
 use aegis_orchestrator_core::domain::agent::AgentId;
@@ -185,6 +186,29 @@ fn session(kind: Option<IdentityKind>) -> SealSession {
     )
     .with_principal_metadata(None, Some("operator-sub".to_string()), None, None)
     .with_caller_identity_kind(kind)
+}
+
+#[tokio::test]
+async fn a_sessions_sign_in_client_round_trips_and_a_body_without_one_reads_none() {
+    let Some(db) = Db::new().await else { return };
+    let repo = PostgresSealSessionRepository::new(db.pool.clone());
+
+    let recorded = session(None).with_sign_in_client(Some("zaru-client".to_string()));
+    let id = recorded.id;
+    repo.save(recorded).await.unwrap();
+    let read = repo.find_by_id(&id).await.unwrap().expect("stored");
+    assert_eq!(read.sign_in_client.as_deref(), Some("zaru-client"));
+
+    // A body written before the client was recorded has no such key.
+    sqlx::query("UPDATE seal_sessions SET body = body - 'sign_in_client' WHERE id = $1")
+        .bind(id.0)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let read = repo.find_by_id(&id).await.unwrap().expect("stored");
+    assert_eq!(read.sign_in_client, None);
+
+    db.drop().await;
 }
 
 #[tokio::test]

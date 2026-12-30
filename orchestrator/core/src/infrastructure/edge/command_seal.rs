@@ -37,6 +37,12 @@
 //! verifies; `iss` is the pinned issuer, `aud` this edge, `exp` not passed;
 //! and every bound field equals the command's. The daemon then admits each
 //! `jti` once, across restarts ([`ReplayGuard`]).
+//!
+//! **A cancel is sealed too** (zaru ITEM-819): it stops a running command, so
+//! it is a controller command like the one it names. Its seal is a JWS of its
+//! own `typ`, [`EDGE_CANCEL_TYP`], in `CancelCommand.seal`, checked the same
+//! way ([`verify_cancel`]). It is not admitted once only, because cancelling
+//! a command twice does what cancelling it once does.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -50,13 +56,17 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::infrastructure::aegis_cluster_proto::{InvokeToolCommand, SealEnvelope};
+use crate::infrastructure::aegis_cluster_proto::{CancelCommand, InvokeToolCommand, SealEnvelope};
 use crate::infrastructure::seal::signature::SecurityTokenIssuer;
 
 /// The JWS `typ` of a controller's edge-command seal: it keeps the seal and
 /// any other token the SEAL issuer key signs from being presented as each
 /// other.
 pub const EDGE_COMMAND_TYP: &str = "aegis-edge-command+jwt";
+
+/// The JWS `typ` of the seal on a cancel, so that neither seal passes for the
+/// other.
+pub const EDGE_CANCEL_TYP: &str = "aegis-edge-cancel+jwt";
 
 /// How long a seal is valid after the controller signs it, in seconds. The
 /// edge checks it when the command arrives, so this covers transit and
@@ -100,6 +110,19 @@ pub struct EdgeCommandClaims {
     /// SHA-256 (hex) of the protobuf encoding of the inner envelope with its
     /// `signature` emptied.
     pub env: String,
+}
+
+/// The claims of the controller's seal on a cancel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeCancelClaims {
+    /// The SEAL issuer, as its security tokens name it.
+    pub iss: String,
+    /// `edge:<node id>`: the one edge the cancel is for.
+    pub aud: String,
+    /// The id of the command it cancels.
+    pub jti: String,
+    pub iat: i64,
+    pub exp: i64,
 }
 
 /// The audience naming one edge.
@@ -218,6 +241,25 @@ impl EdgeCommandSigner {
             .signature = jws.into_bytes();
         Ok(())
     }
+
+    /// The sealed cancel of `command_id` on the edge `node_id`.
+    pub fn cancel(&self, command_id: &str, node_id: &str) -> anyhow::Result<CancelCommand> {
+        let now = chrono::Utc::now().timestamp();
+        let claims = EdgeCancelClaims {
+            iss: self.issuer.issuer().to_string(),
+            aud: edge_audience(node_id),
+            jti: command_id.to_string(),
+            iat: now,
+            exp: now + EDGE_COMMAND_SEAL_LIFETIME_SECONDS,
+        };
+        Ok(CancelCommand {
+            command_id: command_id.to_string(),
+            seal: self
+                .issuer
+                .sign_typed(EDGE_CANCEL_TYP, &claims)?
+                .into_bytes(),
+        })
+    }
 }
 
 /// Why an edge refuses a command's seal.
@@ -265,34 +307,29 @@ pub fn check_keys_document(document: &str) -> Result<(), CommandSealError> {
     Ok(())
 }
 
-/// Verify the controller's seal on `inv` for this edge, `node_id`, against
-/// `pinned`, the pinned keys document (`None` when the edge has none).
-/// Answers the seal's claims; the caller admits each `jti` once.
-pub fn verify_command(
+/// The claims of `seal`, a controller's seal of `typ` for this edge,
+/// `node_id`, verified against `pinned`, the pinned keys document (`None`
+/// when the edge has none).
+pub(super) fn open_seal<C: serde::de::DeserializeOwned>(
     pinned: Option<&str>,
     node_id: &str,
-    inv: &InvokeToolCommand,
-) -> Result<EdgeCommandClaims, CommandSealError> {
+    seal: &[u8],
+    typ: &str,
+) -> Result<C, CommandSealError> {
     let pinned = pinned
         .filter(|p| !p.trim().is_empty())
         .ok_or(CommandSealError::NoPinnedKey)?;
     let (iss, keys) = read_keys_document(pinned)?;
 
-    let envelope = inv
-        .seal_envelope
-        .as_ref()
-        .ok_or(CommandSealError::Unsealed)?;
-    if envelope.signature.is_empty() {
+    if seal.is_empty() {
         return Err(CommandSealError::Unsealed);
     }
-    let token = std::str::from_utf8(&envelope.signature)
+    let token = std::str::from_utf8(seal)
         .map_err(|_| CommandSealError::Invalid("the seal is not a JWS".to_string()))?;
     let header =
         jsonwebtoken::decode_header(token).map_err(|e| CommandSealError::Invalid(e.to_string()))?;
-    if header.typ.as_deref() != Some(EDGE_COMMAND_TYP) {
-        return Err(CommandSealError::Invalid(format!(
-            "typ is not {EDGE_COMMAND_TYP}"
-        )));
+    if header.typ.as_deref() != Some(typ) {
+        return Err(CommandSealError::Invalid(format!("typ is not {typ}")));
     }
     if header.alg != Algorithm::RS256 {
         return Err(CommandSealError::Invalid("alg is not RS256".to_string()));
@@ -310,9 +347,43 @@ pub fn verify_command(
     validation.set_required_spec_claims(&["exp", "iss", "aud"]);
     validation.set_issuer(&[iss.as_str()]);
     validation.set_audience(&[edge_audience(node_id)]);
-    let claims = jsonwebtoken::decode::<EdgeCommandClaims>(token, &key, &validation)
+    Ok(jsonwebtoken::decode::<C>(token, &key, &validation)
         .map_err(|e| CommandSealError::Invalid(e.to_string()))?
-        .claims;
+        .claims)
+}
+
+/// Verify the controller's seal on `cancel` for this edge, `node_id`, against
+/// `pinned`, the pinned keys document (`None` when the edge has none).
+pub fn verify_cancel(
+    pinned: Option<&str>,
+    node_id: &str,
+    cancel: &CancelCommand,
+) -> Result<(), CommandSealError> {
+    let claims: EdgeCancelClaims = open_seal(pinned, node_id, &cancel.seal, EDGE_CANCEL_TYP)?;
+    if claims.jti != cancel.command_id {
+        return Err(CommandSealError::Mismatch("command id"));
+    }
+    Ok(())
+}
+
+/// Verify the controller's seal on `inv` for this edge, `node_id`, against
+/// `pinned`, the pinned keys document (`None` when the edge has none).
+/// Answers the seal's claims; the caller admits each `jti` once.
+pub fn verify_command(
+    pinned: Option<&str>,
+    node_id: &str,
+    inv: &InvokeToolCommand,
+) -> Result<EdgeCommandClaims, CommandSealError> {
+    let seal = inv
+        .seal_envelope
+        .as_ref()
+        .map(|e| e.signature.as_slice())
+        .unwrap_or_default();
+    let claims: EdgeCommandClaims = open_seal(pinned, node_id, seal, EDGE_COMMAND_TYP)?;
+    let envelope = inv
+        .seal_envelope
+        .as_ref()
+        .ok_or(CommandSealError::Unsealed)?;
 
     if claims.jti != inv.command_id {
         return Err(CommandSealError::Mismatch("command id"));
@@ -480,6 +551,12 @@ pub(crate) mod tests {
         TEST_RSA_PRIVATE_PEM.to_string()
     }
 
+    /// A controller's signer for tests elsewhere in the crate.
+    pub(crate) fn test_signer() -> Arc<EdgeCommandSigner> {
+        let issuer = SecurityTokenIssuer::new(&pem(), "https://c.example", &SealConfig::default());
+        Arc::new(EdgeCommandSigner::new(Arc::new(issuer.unwrap())))
+    }
+
     fn command() -> InvokeToolCommand {
         InvokeToolCommand {
             command_id: "c-1".into(),
@@ -530,6 +607,61 @@ pub(crate) mod tests {
             verify_command(Some(&doc), "n-1", &unsealed),
             Err(CommandSealError::Unsealed)
         );
+    }
+
+    /// zaru ITEM-819: a cancel verifies for the one edge and the one command
+    /// it was sealed for, and no other seal passes for a cancel's.
+    #[test]
+    fn a_cancel_verifies_only_for_its_edge_and_its_command() {
+        let issuer = Arc::new(
+            SecurityTokenIssuer::new(&pem(), "https://c.example", &SealConfig::default()).unwrap(),
+        );
+        let signer = EdgeCommandSigner::new(issuer);
+        let doc = signer.pinned_keys_document();
+        let sealed = signer.cancel("c-1", "n-1").unwrap();
+        assert_eq!(verify_cancel(Some(&doc), "n-1", &sealed), Ok(()));
+
+        assert_eq!(
+            verify_cancel(None, "n-1", &sealed),
+            Err(CommandSealError::NoPinnedKey)
+        );
+        assert!(matches!(
+            verify_cancel(Some(&doc), "n-2", &sealed),
+            Err(CommandSealError::Invalid(_))
+        ));
+        let another = CancelCommand {
+            command_id: "c-2".into(),
+            ..sealed.clone()
+        };
+        assert_eq!(
+            verify_cancel(Some(&doc), "n-1", &another),
+            Err(CommandSealError::Mismatch("command id"))
+        );
+        let unsealed = CancelCommand {
+            command_id: "c-1".into(),
+            ..CancelCommand::default()
+        };
+        assert_eq!(
+            verify_cancel(Some(&doc), "n-1", &unsealed),
+            Err(CommandSealError::Unsealed)
+        );
+
+        // The seal on the command itself does not cancel it, nor the reverse.
+        let mut inv = command();
+        signer.seal(&mut inv, "n-1").unwrap();
+        let borrowed = CancelCommand {
+            command_id: "c-1".into(),
+            seal: inv.seal_envelope.as_ref().unwrap().signature.clone(),
+        };
+        assert!(matches!(
+            verify_cancel(Some(&doc), "n-1", &borrowed),
+            Err(CommandSealError::Invalid(_))
+        ));
+        inv.seal_envelope.as_mut().unwrap().signature = sealed.seal;
+        assert!(matches!(
+            verify_command(Some(&doc), "n-1", &inv),
+            Err(CommandSealError::Invalid(_))
+        ));
     }
 
     #[test]

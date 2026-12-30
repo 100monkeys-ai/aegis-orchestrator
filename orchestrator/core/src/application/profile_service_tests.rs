@@ -1724,9 +1724,9 @@ async fn available_tools_offers_the_live_plumbing_preset() {
 /// `available-tools` offers `@aegis:carbon-pipelines` with no binding chosen,
 /// its members the pipeline tools. A profile enabled for Carbon pipelines and
 /// holding nothing else saves without `confirm_none`, and at a call admits
-/// exactly `aegis.workflow.cancel`, `aegis.workflow.run` and
-/// `aegis.workflow.status` of the `aegis` family; a profile not enabled admits
-/// none.
+/// exactly `aegis.workflow.cancel`, `aegis.workflow.logs`,
+/// `aegis.workflow.run` and `aegis.workflow.status` of the `aegis` family; a
+/// profile not enabled admits none.
 #[tokio::test]
 async fn a_profile_enabled_for_carbon_pipelines_admits_exactly_the_pipeline_tools() {
     use super::RunProfiles;
@@ -1734,6 +1734,7 @@ async fn a_profile_enabled_for_carbon_pipelines_admits_exactly_the_pipeline_tool
     let (owner, tenant) = (person(OWNER), tenant_of(OWNER));
     let pipeline = [
         "aegis.workflow.cancel",
+        "aegis.workflow.logs",
         "aegis.workflow.run",
         "aegis.workflow.status",
     ];

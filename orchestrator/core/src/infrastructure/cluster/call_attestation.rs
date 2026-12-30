@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use tonic::metadata::{BinaryMetadataValue, MetadataMap};
 
 use crate::domain::cluster::{NodeClusterRepository, NodeId, NodeRole};
+use crate::domain::edge_enrollment::MachineChoice;
 use crate::domain::shared_kernel::TenantId;
 use crate::infrastructure::aegis_cluster_proto::SealNodeEnvelope;
 use crate::infrastructure::cluster::node_envelope::{
@@ -80,6 +81,9 @@ pub struct CallAttestation {
     /// becomes the enrolled host's display name. The principal is who asks;
     /// this is what they asked for.
     pub issued_to: String,
+    /// What they chose for that machine.
+    #[serde(default, skip_serializing_if = "MachineChoice::is_none")]
+    pub machine: MachineChoice,
 }
 
 impl CallAttestation {
@@ -104,7 +108,14 @@ impl CallAttestation {
             expires_at_ms: (Utc::now() + MAX_LIFETIME).timestamp_millis(),
             nonce: hex::encode(nonce),
             issued_to: issued_to.to_string(),
+            machine: MachineChoice::default(),
         }
+    }
+
+    /// The same call, with what was chosen for the machine.
+    pub fn for_machine(mut self, machine: MachineChoice) -> Self {
+        self.machine = machine;
+        self
     }
 }
 
@@ -511,6 +522,25 @@ mod tests {
             }
             other => panic!("expected admission, got {other:?}"),
         }
+    }
+
+    /// What was chosen for the machine is attested with the call; an
+    /// attestation that names no choice makes none.
+    #[tokio::test]
+    async fn an_attestation_keeps_what_was_chosen_for_the_machine() {
+        let (f, _, _) = fixture();
+        let chosen = MachineChoice::new(true, vec!["linux".to_string()]).unwrap();
+        let a = attestation(ISSUE_ENROLLMENT_TOKEN_METHOD).for_machine(chosen.clone());
+        let metadata = sealed(&f.orchestrator, &a).await;
+        match admit_for(&f, &metadata).await {
+            Ok(Admission::Attested(v)) => assert_eq!(v.claims.machine, chosen),
+            other => panic!("expected admission, got {other:?}"),
+        }
+
+        let plain = serde_json::to_value(attestation(ISSUE_ENROLLMENT_TOKEN_METHOD)).unwrap();
+        assert!(plain.get("machine").is_none(), "{plain}");
+        let read: CallAttestation = serde_json::from_value(plain).unwrap();
+        assert!(read.machine.is_none());
     }
 
     #[tokio::test]

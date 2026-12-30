@@ -28,7 +28,9 @@ use aegis_orchestrator_core::domain::cluster::NodeId;
 use aegis_orchestrator_core::domain::iam::IdentityProvider;
 use aegis_orchestrator_core::domain::node_config::{resolve_env_value, NodeConfigManifest};
 use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::node_cluster_service_server::NodeClusterServiceServer;
+use aegis_orchestrator_core::infrastructure::aegis_edge_run_proto::edge_run_network_server::EdgeRunNetworkServer;
 use aegis_orchestrator_core::infrastructure::cluster::NodeClusterServiceHandler;
+use aegis_orchestrator_core::infrastructure::edge::service_transit::EdgeRunRelay;
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager;
 use aegis_orchestrator_core::presentation::grpc::health::{
@@ -120,6 +122,7 @@ pub async fn run_relay_coordinator(
 
     let RelayCluster {
         handler,
+        edge_runs,
         cluster_repo,
     } = build_relay_cluster(
         &config,
@@ -152,6 +155,7 @@ pub async fn run_relay_coordinator(
         if let Err(e) = serve_relay_cluster(
             listener,
             handler,
+            edge_runs,
             tls,
             readiness,
             RELAY_READINESS_INTERVAL,
@@ -250,6 +254,8 @@ pub(crate) async fn forget_own_streams(config: &NodeConfigManifest, pool: &PgPoo
 /// sweeper reads.
 pub(crate) struct RelayCluster {
     pub(crate) handler: NodeClusterServiceHandler,
+    /// The streams of the runs on edge hosts (ADR-117, Update of 2026-12-23).
+    pub(crate) edge_runs: EdgeRunRelay,
     pub(crate) cluster_repo:
         Arc<dyn aegis_orchestrator_core::domain::cluster::NodeClusterRepository>,
 }
@@ -398,8 +404,11 @@ pub(crate) fn build_relay_cluster(
     use aegis_orchestrator_core::application::edge::rotate_edge_key::RotateEdgeKeyService;
 
     let conn_registry = EdgeConnectionRegistry::new();
-    let mut connect_edge =
-        ConnectEdgeService::new(edge_repo.clone(), conn_registry.clone(), envelope_verifier);
+    let mut connect_edge = ConnectEdgeService::new(
+        edge_repo.clone(),
+        conn_registry.clone(),
+        envelope_verifier.clone(),
+    );
     // A production cluster member's replica records each stream it holds as
     // that member's (ADR-152 D8), so an execution on any member reaches the
     // edge through this replica.
@@ -416,6 +425,19 @@ pub(crate) fn build_relay_cluster(
         tracing::info!(member = %member, "Edge streams recorded as this member's");
     }
     let connect_edge_service = Arc::new(connect_edge);
+    // This member's core collects the streams of its runs here. A relay that
+    // names no member has nobody to give them to, and refuses them.
+    let edge_runs = EdgeRunRelay::new(
+        aegis_orchestrator_core::infrastructure::edge::service_tickets::EnrolledHosts::new(
+            edge_repo.clone(),
+        ),
+        envelope_verifier,
+        Arc::new(
+            aegis_orchestrator_core::infrastructure::cluster::ClusterNodeKeys(cluster_repo.clone()),
+        ),
+        member,
+        aegis_orchestrator_core::infrastructure::edge::service_runs::LOOK_EVERY,
+    );
     // InvokeEdgeTool from this member's core runs on the streams this
     // replica holds (ADR-152 D8).
     handler = handler.with_edge_dispatch(Arc::new(
@@ -507,6 +529,7 @@ pub(crate) fn build_relay_cluster(
 
     RelayCluster {
         handler,
+        edge_runs,
         cluster_repo,
     }
 }
@@ -564,6 +587,7 @@ pub(crate) fn relay_cluster_tls(config: &NodeConfigManifest) -> Result<Option<Se
 pub(crate) async fn serve_relay_cluster(
     listener: TcpListener,
     handler: NodeClusterServiceHandler,
+    edge_runs: EdgeRunRelay,
     tls: Option<ServerTlsConfig>,
     readiness: Vec<ReadinessCheck>,
     readiness_interval: Duration,
@@ -579,6 +603,7 @@ pub(crate) async fn serve_relay_cluster(
     let result = builder
         .add_service(health_server)
         .add_service(cluster_server)
+        .add_service(EdgeRunNetworkServer::new(edge_runs))
         .serve_with_incoming_shutdown(
             TcpIncoming::from(listener).with_nodelay(Some(true)),
             shutdown,
@@ -899,8 +924,9 @@ spec:
             Arc::new(TestSecretStore::new()),
             Arc::new(EventBus::new(16)),
         );
-        let RelayCluster { handler, .. } =
-            build_relay_cluster(&config, &pool, &secrets_manager, &None, "127.0.0.1:0");
+        let RelayCluster {
+            handler, edge_runs, ..
+        } = build_relay_cluster(&config, &pool, &secrets_manager, &None, "127.0.0.1:0");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind an ephemeral loopback port");
@@ -909,6 +935,7 @@ spec:
         tokio::spawn(serve_relay_cluster(
             listener,
             handler,
+            edge_runs,
             Some(tls),
             relay_readiness(&pool),
             Duration::from_millis(25),
@@ -973,8 +1000,9 @@ spec:
             Arc::new(TestSecretStore::new()),
             Arc::new(EventBus::new(16)),
         );
-        let RelayCluster { handler, .. } =
-            build_relay_cluster(&config, pool, &secrets_manager, &None, "127.0.0.1:0");
+        let RelayCluster {
+            handler, edge_runs, ..
+        } = build_relay_cluster(&config, pool, &secrets_manager, &None, "127.0.0.1:0");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind an ephemeral loopback port");
@@ -983,6 +1011,7 @@ spec:
         tokio::spawn(serve_relay_cluster(
             listener,
             handler,
+            edge_runs,
             None,
             readiness,
             Duration::from_millis(25),

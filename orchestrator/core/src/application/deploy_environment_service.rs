@@ -30,8 +30,8 @@ use uuid::Uuid;
 use crate::application::tool_approval_service::{GateOutcome, GatedCall, ToolApprovalService};
 use crate::domain::deploy_environment::{
     scope_refusal, EntryStatus, EnvironmentEntry, EnvironmentRecord, EnvironmentRepository,
-    RunOrigin, DIRECT_RUN_HAS_NO_ENVIRONMENT, PROPOSED_RUN_HAS_NO_ENVIRONMENT,
-    RUN_HAS_NO_DEPLOY_ENVIRONMENT,
+    RunOrigin, DIRECT_RUN_HAS_NO_ENVIRONMENT, LANE_RUN_HAS_NO_ENVIRONMENT,
+    PROPOSED_RUN_HAS_NO_ENVIRONMENT, RUN_HAS_NO_DEPLOY_ENVIRONMENT,
 };
 use crate::domain::execution::ExecutionId;
 use crate::domain::repository::{WorkflowExecutionRepository, WorkflowRepository};
@@ -123,6 +123,12 @@ fn unread(what: &str, e: impl std::fmt::Display) -> String {
 fn run_refusal(execution: &WorkflowExecution) -> Option<&'static str> {
     if crate::domain::proposed_run::is_proposed(&execution.input) {
         return Some(PROPOSED_RUN_HAS_NO_ENVIRONMENT);
+    }
+    if crate::domain::proposed_run::carries_lane_code(
+        &execution.input,
+        execution.workload_initiator.as_ref(),
+    ) {
+        return Some(LANE_RUN_HAS_NO_ENVIRONMENT);
     }
     let Some(workload) = &execution.workload_initiator else {
         return Some(DIRECT_RUN_HAS_NO_ENVIRONMENT);

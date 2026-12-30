@@ -17,43 +17,36 @@
 //! compile, naming where it stands and what it names, and the compile itself
 //! uses a retriever that refuses every URI, so nothing outside the schema is
 //! fetched or read even through a base URI the check does not see.
+//!
+//! [`check_tenant_value`] is the one check of a value by such a schema. The
+//! work of both is bounded before it begins ([`super::schema_limits`]).
+
+use std::fmt::{self, Display, Write};
 
 use serde_json::Value;
 
-/// The keywords whose string value is a reference to another schema.
-const REFERENCE_KEYWORDS: [&str; 3] = ["$ref", "$dynamicRef", "$recursiveRef"];
+use super::schema_limits::{steps, work};
 
-/// The first reference in `schema` that is not local (does not start with
-/// `#`): the JSON pointer to it and the reference as written.
-pub fn first_external_reference(schema: &Value) -> Option<(String, String)> {
-    find_external(schema, String::new())
-}
+/// The most a pattern in a schema may compile to, in bytes: enough for forty
+/// `\w` in a row.
+const PATTERN_BYTES: usize = 2 * 1024 * 1024;
 
-fn find_external(value: &Value, pointer: String) -> Option<(String, String)> {
-    match value {
-        Value::Object(map) => {
-            for keyword in REFERENCE_KEYWORDS {
-                if let Some(Value::String(reference)) = map.get(keyword) {
-                    if !reference.starts_with('#') {
-                        return Some((format!("{pointer}/{}", escape(keyword)), reference.clone()));
-                    }
-                }
-            }
-            map.iter()
-                .find_map(|(key, child)| find_external(child, format!("{pointer}/{}", escape(key))))
-        }
-        Value::Array(items) => items
-            .iter()
-            .enumerate()
-            .find_map(|(index, child)| find_external(child, format!("{pointer}/{index}"))),
-        _ => None,
-    }
-}
+/// How often a pattern may go back and try again in one text.
+const PATTERN_RETRIES: usize = 100_000;
 
-/// A JSON pointer token (RFC 6901: `~` as `~0`, `/` as `~1`).
-fn escape(token: &str) -> String {
-    token.replace('~', "~0").replace('/', "~1")
-}
+/// The stack of a check: 32 KB for each level a schema that contains itself may
+/// take. Only what is used of it takes memory.
+const STACK_BYTES: usize = 32 * 1024 * 1024;
+
+/// The most steps the check of one value may take.
+const MOST_WORK: u64 = 20_000_000;
+
+/// The most steps for which every mismatch is looked for.
+const MOST_WORK_TO_LIST: u64 = 250_000;
+
+/// The most mismatches that are told, and the longest text of one in bytes.
+const MOST_MISMATCHES: usize = 20;
+const LONGEST_MISMATCH: usize = 2_000;
 
 /// The retriever of every tenant schema: it fetches and reads nothing.
 struct NoRetrieval;
@@ -73,19 +66,124 @@ impl jsonschema::Retrieve for NoRetrieval {
 }
 
 /// Compile a tenant's schema: local references only, nothing fetched or
-/// read. The refusal is a sentence for the schema's author.
+/// read, and no more work than [`steps`] admits. The refusal is a sentence for
+/// the schema's author.
 pub fn compile_tenant_schema(schema: &Value) -> Result<jsonschema::Validator, String> {
-    if let Some((at, reference)) = first_external_reference(schema) {
-        return Err(format!(
-            "the reference at {at} names {reference:?}, which is outside the schema; only a \
-             local reference (one starting with #) is allowed, and nothing outside the schema \
-             is fetched or read"
-        ));
-    }
+    steps(schema)?;
     jsonschema::options()
         .with_retriever(NoRetrieval)
+        .with_pattern_options(
+            jsonschema::PatternOptions::fancy_regex()
+                .size_limit(PATTERN_BYTES)
+                .backtrack_limit(PATTERN_RETRIES),
+        )
         .build(schema)
-        .map_err(|e| e.to_string())
+        .map_err(|e| cut(&e))
+}
+
+/// Why a value is not accepted under a tenant's schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unmet {
+    /// The schema itself is refused.
+    Schema(String),
+    /// The value does not match it, or is too large to be checked by it.
+    Value(String),
+}
+
+impl Unmet {
+    /// The sentence for the person who started `whose` run.
+    pub fn told(self, whose: &str) -> String {
+        match self {
+            Self::Schema(why) => format!("{whose} input_schema is invalid: {why}"),
+            Self::Value(why) => format!("Input validation failed: {why}"),
+        }
+    }
+}
+
+/// Check `value` against a tenant's `schema`. It may take a second and never
+/// gives the thread back, so a server runs it apart from the threads that serve
+/// everybody (`application::work_apart`).
+pub fn check_tenant_value(schema: &Value, value: &Value) -> Result<(), Unmet> {
+    let checked = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("tenant-schema".to_string())
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(scope, || check(schema, value))
+            .map(|thread| thread.join())
+    });
+    match checked {
+        Ok(Ok(checked)) => checked,
+        Ok(Err(_)) => Err(Unmet::Schema(
+            "a check by it broke off; declare a simpler schema".to_string(),
+        )),
+        Err(error) => {
+            tracing::error!(%error, "no thread for the check of a value by its schema");
+            Err(Unmet::Value(
+                "the server could not check it now; try again in a moment".to_string(),
+            ))
+        }
+    }
+}
+
+fn check(schema: &Value, value: &Value) -> Result<(), Unmet> {
+    let work = work(schema, value).map_err(Unmet::Schema)?;
+    if work > MOST_WORK {
+        return Err(Unmet::Value(
+            "it is too large to be checked against its schema; send less, or declare a simpler \
+             schema"
+                .to_string(),
+        ));
+    }
+    let compiled = compile_tenant_schema(schema).map_err(Unmet::Schema)?;
+    if compiled.is_valid(value) {
+        return Ok(());
+    }
+    // Every mismatch is held before the first is told.
+    if work > MOST_WORK_TO_LIST {
+        return Err(Unmet::Value(
+            "it does not match its schema, and it is too large for each mismatch to be named"
+                .to_string(),
+        ));
+    }
+    Err(Unmet::Value(mismatches(&compiled, value).join("; ")))
+}
+
+/// What of `value` does not match, the first of it and each text cut.
+pub fn mismatches(compiled: &jsonschema::Validator, value: &Value) -> Vec<String> {
+    let mut found: Vec<String> = compiled
+        .iter_errors(value)
+        .take(MOST_MISMATCHES + 1)
+        .map(|e| cut(&e))
+        .collect();
+    if found.len() > MOST_MISMATCHES {
+        found[MOST_MISMATCHES] = "and more".to_string();
+    }
+    found
+}
+
+/// A text that takes no more than [`LONGEST_MISMATCH`] bytes: a mismatch quotes
+/// the value it is about, whatever its size.
+struct Cut(String);
+
+impl Write for Cut {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let room = LONGEST_MISMATCH - self.0.len();
+        if text.len() <= room {
+            self.0.push_str(text);
+            return Ok(());
+        }
+        let end = (0..=room).rev().find(|at| text.is_char_boundary(*at));
+        self.0.push_str(&text[..end.unwrap_or(0)]);
+        Err(fmt::Error)
+    }
+}
+
+fn cut(told: &dyn Display) -> String {
+    let mut text = Cut(String::new());
+    if write!(text, "{told}").is_err() {
+        text.0.push('…');
+    }
+    text.0
 }
 
 #[cfg(test)]

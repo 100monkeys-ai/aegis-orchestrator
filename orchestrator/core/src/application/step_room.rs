@@ -24,9 +24,11 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::application::edge::run_placement::EDGE_RUN_MEMBER_INPUT_KEY;
 use crate::domain::cluster::NodeId;
 use crate::domain::execution::ExecutionId;
 use crate::domain::repository::{WorkflowExecutionRepository, WorkflowRepository};
+use crate::domain::runner_choice::names_a_runner;
 use crate::domain::runtime::ContainerResources;
 use crate::domain::step_room::{
     asked_by, elsewhere_sentence, full_sentence, one_server_sentence, outside_its_room_sentence,
@@ -45,6 +47,16 @@ pub trait DeclaredStates: Send + Sync {
         run: Uuid,
         state: &str,
     ) -> Result<WorkflowState, String>;
+
+    /// The member that holds the run's stream, where the run is on an edge
+    /// host; `None` for a run on our servers. By default, none is on one.
+    async fn holder_of_edge_run(
+        &self,
+        _tenant: &TenantId,
+        _run: Uuid,
+    ) -> Result<Option<NodeId>, String> {
+        Ok(None)
+    }
 }
 
 /// [`DeclaredStates`] of the recorded runs.
@@ -77,6 +89,30 @@ impl DeclaredStates for RecordedStates {
             .ok()
             .and_then(|name| workflow.spec.states.get(&name).cloned())
             .ok_or_else(|| format!("the run's workflow has no state {state:?}"))
+    }
+
+    async fn holder_of_edge_run(
+        &self,
+        tenant: &TenantId,
+        run: Uuid,
+    ) -> Result<Option<NodeId>, String> {
+        let execution = answered("the state's run", || {
+            self.executions
+                .find_by_id_for_tenant(tenant, ExecutionId(run))
+        })
+        .await?;
+        let Some(execution) = execution.filter(|run| run.edge_id.is_some()) else {
+            return Ok(None);
+        };
+        execution
+            .input
+            .get(EDGE_RUN_MEMBER_INPUT_KEY)
+            .and_then(|member| serde_json::from_value(member.clone()).ok())
+            .map(|member| Some(NodeId(member)))
+            .ok_or_else(|| {
+                "the run is on an edge host, and its record names no server that holds it"
+                    .to_string()
+            })
     }
 }
 
@@ -369,6 +405,19 @@ impl StepRooms {
         let Some(room) = asked_by(&declared) else {
             return RoomAnswer::NotNeeded;
         };
+        // The containers of a run on an edge host are there, and only the
+        // server that holds the run reaches it.
+        match self.states.holder_of_edge_run(tenant, run).await {
+            Ok(None) if names_a_runner(&declared.kind) => {
+                return RoomAnswer::Refused(format!(
+                    "State {state} is for a runner and its run is on none, so it was not run; it is not run hosted instead"
+                ));
+            }
+            Ok(None) => {}
+            Ok(Some(_)) if self.alone => return RoomAnswer::Here,
+            Ok(Some(holder)) => return RoomAnswer::On(holder),
+            Err(sentence) => return RoomAnswer::Refused(sentence),
+        }
         let services = declared.services.len();
         let ask = StepAsk {
             tenant_id: tenant.clone(),
@@ -632,6 +681,54 @@ spec:
             }],
             "8 GiB for the step, 1 for postgres, 2 for redis, which names no size"
         );
+    }
+
+    /// Every run is on an edge host, held by member 9.
+    struct OnEdge(Workflow);
+
+    #[async_trait]
+    impl DeclaredStates for OnEdge {
+        async fn state(&self, t: &TenantId, r: Uuid, state: &str) -> Result<WorkflowState, String> {
+            Manifest(self.0.clone()).state(t, r, state).await
+        }
+        async fn holder_of_edge_run(
+            &self,
+            _: &TenantId,
+            _: Uuid,
+        ) -> Result<Option<NodeId>, String> {
+            Ok(Some(NodeId(Uuid::from_u128(9))))
+        }
+    }
+
+    /// A state that names a runner, of a run that is on none, takes no room
+    /// on a server.
+    #[tokio::test]
+    async fn a_state_for_a_runner_is_not_run_on_a_server() {
+        let kind = "kind: ContainerRun\n";
+        let placed = format!("{kind}      placement: edge\n      edge: {{ labels: [linux] }}\n");
+        let manifest = WORKFLOW.replace(kind, &placed);
+        let manifest = WorkflowParser::parse_yaml(&manifest).expect("the workflow parses");
+        let (one, _) = rooms(12, 0, 0);
+        let rooms = StepRooms::new(one.clone(), Arc::new(Manifest(manifest)), false);
+        match check(&rooms).await {
+            RoomAnswer::Refused(why) => assert!(why.contains("not run hosted instead"), "{why}"),
+            answer => panic!("it was answered {answer:?}"),
+        }
+        assert!(one.asked.lock().is_empty());
+    }
+
+    /// A state of a run on an edge host takes no room on a server, and is run
+    /// by the member that holds the run's stream.
+    #[tokio::test]
+    async fn a_state_on_an_edge_host_takes_no_servers_room() {
+        let (one, _) = rooms(1, 0, 0);
+        let states = Arc::new(OnEdge(workflow()));
+        let cluster = StepRooms::new(one.clone(), states.clone(), false);
+        let holder = NodeId(Uuid::from_u128(9));
+        assert_eq!(check(&cluster).await, RoomAnswer::On(holder));
+        let alone = StepRooms::new(one.clone(), states, true);
+        assert_eq!(check(&alone).await, RoomAnswer::Here);
+        assert!(one.asked.lock().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

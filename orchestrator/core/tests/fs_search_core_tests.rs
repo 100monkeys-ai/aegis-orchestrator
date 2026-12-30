@@ -439,6 +439,30 @@ async fn fs_search_core_t1h_the_walk_stops_at_ten_thousand_files_and_says_where(
     );
 }
 
+/// A search that finds more than it keeps answers with what it found until
+/// then, and says that it stopped and in which folder.
+#[tokio::test]
+async fn fs_search_core_a_search_that_finds_too_much_says_where_it_stopped() {
+    let run = Run::with_mounts(&["/workspace", "/workspace/repo"]).await;
+    let line = format!("word {}\n", "x".repeat(100));
+    for folder in ["a", "b", "c", "d"] {
+        run.write(
+            &format!("/workspace/repo/{folder}/many.txt"),
+            line.repeat(50_000),
+        );
+    }
+    let answer = run.answer(json!({"needle": "word"})).await;
+    assert!(
+        answer.contains("\n/workspace/repo/a/many.txt\n  1: word x"),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("The walk stopped with as much found as one search keeps, in /workspace/repo/"),
+        "the stop is not said:\n{answer}"
+    );
+    assert!(!answer.contains("/workspace/repo/d"), "{answer}");
+}
+
 /// T2: the seven grammars are pinned exactly in the core crate's manifest,
 /// and the search's modules name no network client.
 #[test]

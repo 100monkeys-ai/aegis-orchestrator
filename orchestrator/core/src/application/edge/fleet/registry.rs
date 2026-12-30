@@ -5,7 +5,6 @@
 use dashmap::DashMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
-use uuid::Uuid;
 
 use crate::domain::cluster::FleetCommandId;
 use crate::domain::shared_kernel::{NodeId, TenantId};
@@ -16,11 +15,9 @@ pub struct FleetCommandHandle {
     /// against it (ADR-117 §F; ADR-073 §3e for the operator exception).
     pub tenant_id: TenantId,
     /// Broadcast channel used to fan out cancel signals to every per-node
-    /// task driving an in-flight `InvokeToolCommand`.
+    /// task driving an in-flight `InvokeToolCommand`. Each drops its dispatch,
+    /// and the process holding the edge's stream cancels the call there.
     pub cancel_tx: broadcast::Sender<()>,
-    /// `command_id`s of the per-node InvokeTool dispatches, for direct
-    /// `CancelCommand` broadcasts via the connection registry.
-    pub per_node_command_ids: dashmap::DashMap<NodeId, Uuid>,
 }
 
 /// The record of which member runs each command, and this member (ADR-152

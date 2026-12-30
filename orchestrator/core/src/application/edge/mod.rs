@@ -16,6 +16,7 @@
 //! | [`manage_groups`]          | Edge group CRUD with tenant scope. |
 //! | [`rotate_edge_key`]        | Atomic dual-signature key rotation. |
 //! | [`run_placement`]          | Which edge host may run a run's containers. |
+//! | [`run_services`]           | Which services an edge host may run. |
 //! | [`fleet`]                  | Multi-target fan-out (resolver/dispatcher/registry). |
 
 pub mod connect_edge;
@@ -30,6 +31,7 @@ pub mod manage_tags;
 pub mod revoke_edge;
 pub mod rotate_edge_key;
 pub mod run_placement;
+pub mod run_services;
 pub mod transit;
 
 /// Convert a `serde_json::Value` into a `prost_types::Struct` (the wire form

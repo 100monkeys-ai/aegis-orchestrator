@@ -13,11 +13,17 @@
 //!   whose input and token do not agree has a pool apart from all of these. A
 //!   proposed run (Carbon Forge ADR-0217 D2.4) and a shadow run (ADR-0229
 //!   D1.3) have pools apart from an ordinary run of the same lane.
+//! - **A run that carries a lane's code** ([`carries_lane_code`]) shares no
+//!   pool with one that carries none, also where its pipeline names no lane.
+
+use std::collections::BTreeSet;
 
 use serde_json::Value;
 
 use crate::domain::deploy_environment::RunOrigin;
-use crate::domain::proposed_run::is_proposed;
+use crate::domain::execution::STARTED_FROM_INPUT_KEY;
+use crate::domain::proposed_run::{carries_lane_code, is_proposed};
+use crate::domain::run_tree::TREES_INPUT_KEY;
 use crate::domain::tenant::TenantId;
 use crate::domain::workload_identity_exchange::{SignedOrigin, WorkloadInitiator};
 
@@ -40,13 +46,16 @@ impl CachePool {
 
     /// The pool the run with this `input`, started by `workload` if one
     /// started it, writes. Where the run's files come from is what its
-    /// workload's token signed. A run whose input says anything else, or whose
-    /// token does not say it, has a pool apart.
+    /// workload's token signed, and the lane is the one it names. A run whose
+    /// input says anything else, or whose token does not say it, has a pool
+    /// apart. A run of a lane's own pipeline file is a proposed run here.
     pub fn of_run(input: &Value, workload: Option<&WorkloadInitiator>) -> Self {
         let origin = RunOrigin::of_input(input);
+        let unlanded = carries_lane_code(input, workload);
         let on = match &origin {
-            RunOrigin::Trunk | RunOrigin::Cut(_) => "trunk".to_string(),
             RunOrigin::Lane(lane) => format!("lane:{lane}"),
+            _ if unlanded => format!("unlanded:{}", other_lanes(input)),
+            RunOrigin::Trunk | RunOrigin::Cut(_) => "trunk".to_string(),
             RunOrigin::Candidate => "candidate".to_string(),
             RunOrigin::NoTree => "none".to_string(),
         };
@@ -60,14 +69,34 @@ impl CachePool {
                 }
             },
         };
-        if is_proposed(input) {
+        let signed = workload.and_then(WorkloadInitiator::signed_origin);
+        let signed_lane = workload.and_then(WorkloadInitiator::signed_lane);
+        match (signed, &origin) {
+            (Some(SignedOrigin::Lane), RunOrigin::Lane(lane))
+                if signed_lane == Some(lane.as_str()) => {}
+            (Some(SignedOrigin::Lane), _) => {
+                let lane = signed_lane.unwrap_or_default();
+                return Self(format!("apart|{by}|lane:{lane}"));
+            }
+            (Some(SignedOrigin::Candidate), RunOrigin::Candidate) => {}
+            (Some(SignedOrigin::Candidate), _) if unlanded => {
+                return Self(format!("apart|{by}|candidate|{on}"));
+            }
+            (Some(SignedOrigin::Candidate), _) => {
+                return Self(format!("apart|{by}|candidate"));
+            }
+            _ => {}
+        }
+        if is_proposed(input) || workload.is_some_and(WorkloadInitiator::runs_a_lanes_own_file) {
             return Self(format!("proposed|{by}|{on}"));
         }
         if workload.is_some_and(WorkloadInitiator::shadows) {
             return Self(format!("shadow|{by}|{on}"));
         }
-        match (workload.and_then(|w| w.signed_origin()), &origin) {
-            (Some(SignedOrigin::Trunk), RunOrigin::Trunk | RunOrigin::Cut(_)) => Self::trusted(),
+        match (signed, &origin) {
+            (Some(SignedOrigin::Trunk), RunOrigin::Trunk | RunOrigin::Cut(_)) if !unlanded => {
+                Self::trusted()
+            }
             (Some(SignedOrigin::Candidate), RunOrigin::Candidate)
             | (Some(SignedOrigin::Lane), RunOrigin::Lane(_)) => Self(format!("run|{by}|{on}")),
             _ => Self(format!("other|{by}|{on}")),
@@ -89,6 +118,19 @@ impl CachePool {
         }
         vec![self.clone(), Self::trusted()]
     }
+}
+
+/// The lanes `input` names for its files and for the run it was started from,
+/// each once and in order, as a JSON list.
+fn other_lanes(input: &Value) -> String {
+    let trees = input.get(TREES_INPUT_KEY).and_then(Value::as_array);
+    let of_files = trees.into_iter().flatten();
+    let started_from = input.get(STARTED_FROM_INPUT_KEY);
+    let lanes: BTreeSet<&str> = of_files
+        .chain(started_from)
+        .filter_map(|from| from.get("lane")?.as_str())
+        .collect();
+    serde_json::json!(lanes).to_string()
 }
 
 /// The pool of a run, read from its record.
@@ -134,6 +176,11 @@ mod tests {
             workload.src[name.as_str()] = value.clone();
         }
         workload
+    }
+
+    /// The workload of a run on the lane `lane`, as its token names it.
+    fn on_lane(lane: &str) -> WorkloadInitiator {
+        signed(json!({ "run_on": "lane", "run_event": "lane.updated", "lane": lane }))
     }
 
     fn pool(pipeline: Value, workload: Option<&WorkloadInitiator>) -> CachePool {
@@ -209,7 +256,7 @@ mod tests {
 
         // Another issuer's run shares no pool with the tree it names.
         let lane = json!({ "tree": "repos/app", "lane": "feat/x" });
-        let own = signed(json!({ "run_on": "lane", "run_event": "lane.updated" }));
+        let own = on_lane("feat/x");
         let mut other = own.clone();
         other.src["iss"] = json!("https://ci.example.com");
         assert_ne!(pool(lane.clone(), Some(&own)), pool(lane, Some(&other)));
@@ -217,7 +264,7 @@ mod tests {
 
     #[test]
     fn runs_that_run_different_code_write_different_pools() {
-        let forge = signed(json!({ "run_on": "lane", "run_event": "lane.updated" }));
+        let forge = on_lane("feat/x");
         let other = workload(
             "carbon-forge:instance:i:workspace:v:tree:t:pipeline:ci",
             Some(true),
@@ -228,7 +275,7 @@ mod tests {
         proposed["proposed"] = json!(true);
         let pools = [
             pool(lane("feat/x"), Some(&forge)),
-            pool(lane("feat/y"), Some(&forge)),
+            pool(lane("feat/y"), Some(&on_lane("feat/y"))),
             pool(lane("feat/x"), Some(&other)),
             pool(lane("feat/x"), Some(&shadow)),
             pool(proposed, Some(&forge)),
@@ -242,6 +289,120 @@ mod tests {
         let mut deploy = forge.clone();
         deploy.src["sub"] = json!(format!("{TREE}:pipeline:deploy"));
         assert_eq!(pool(lane("feat/x"), Some(&deploy)), pools[0]);
+    }
+
+    /// A run keeps to the lane, and to the cut, its token names: an input that
+    /// names another place shares no pool with the runs of that place.
+    #[test]
+    fn a_run_whose_input_names_another_place_has_a_pool_apart() {
+        let trunk = json!({ "tree": "repos/app", "event": "lane.landed" });
+        let prepared = json!({ "tree": "repos/app", "event": "cut.prepared", "cut": "v2" });
+        let lane = |name: &str| json!({ "tree": "repos/app", "lane": name });
+        let mut proposed = lane("feat/y");
+        proposed["proposed"] = json!(true);
+
+        let y = on_lane("feat/y");
+        let candidate = signed(json!({ "run_event": "cut.prepared" }));
+        let concluded = signed(json!({ "run_event": "pipeline.concluded" }));
+        let of_each_place = [
+            pool(lane("feat/y"), Some(&y)),
+            pool(proposed.clone(), Some(&y)),
+            pool(prepared.clone(), Some(&candidate)),
+            pool(trunk.clone(), Some(&concluded)),
+            CachePool::trusted(),
+        ];
+        let x = on_lane("feat/x");
+        for input in [&trunk, &prepared, &lane("feat/y"), &proposed] {
+            let apart = pool(input.clone(), Some(&x));
+            assert!(!of_each_place.contains(&apart), "{input}");
+            assert_ne!(apart, pool(lane("feat/x"), Some(&x)), "{input}");
+        }
+        for input in [&trunk, &lane("feat/y"), &proposed] {
+            let apart = pool(input.clone(), Some(&candidate));
+            assert!(!of_each_place.contains(&apart), "{input}");
+        }
+        // A token that names no lane is not taken for the lane of the input.
+        let unnamed = signed(json!({ "run_on": "lane", "run_event": "manual" }));
+        assert_ne!(pool(lane("feat/y"), Some(&unnamed)), of_each_place[0]);
+    }
+
+    /// A run of a lane's own pipeline file has the pool of a proposed run of
+    /// that lane, also when its input does not say that it is one.
+    #[test]
+    fn a_run_of_a_lanes_own_file_has_a_proposed_runs_pool() {
+        let lane = json!({ "tree": "repos/app", "lane": "feat/x" });
+        let mut proposed = lane.clone();
+        proposed["proposed"] = json!(true);
+        let trunks_file = on_lane("feat/x");
+        let mut own_file = trunks_file.clone();
+        own_file.src["pipeline_from"] = json!("lane");
+        let mut said = trunks_file.clone();
+        said.src["pipeline_from"] = json!("trunk");
+
+        let of_own_file = pool(lane.clone(), Some(&own_file));
+        assert_eq!(of_own_file, pool(proposed, Some(&own_file)));
+        assert_ne!(of_own_file, pool(lane.clone(), Some(&trunks_file)));
+        assert_eq!(
+            pool(lane.clone(), Some(&said)),
+            pool(lane, Some(&trunks_file))
+        );
+    }
+
+    /// A run that carries a lane's code by its files, or because of the run
+    /// it was started from, shares no pool with one that carries none,
+    /// whatever its pipeline input and its token say.
+    #[test]
+    fn a_run_that_carries_a_lanes_code_shares_no_pool_with_one_that_carries_none() {
+        use crate::domain::execution::STARTED_FROM_INPUT_KEY;
+        use std::collections::HashSet;
+        let landed = workload(&format!("{TREE}:pipeline:ci"), Some(true));
+        let candidate = signed(json!({ "run_event": "cut.prepared" }));
+        let concluded = signed(json!({ "run_event": "pipeline.concluded" }));
+        let pools = |more: Option<(&str, Value)>| {
+            let mut pools = HashSet::new();
+            for pipeline in [
+                None,
+                Some(json!({ "tree": "repos/app" })),
+                Some(json!({ "tree": "repos/app", "event": "cut.prepared" })),
+            ] {
+                let mut input = json!({ "topic": "units" });
+                if let Some(pipeline) = pipeline {
+                    input["carbon_pipeline"] = pipeline;
+                }
+                if let Some((key, value)) = &more {
+                    input[*key] = value.clone();
+                }
+                for by in [None, Some(&landed), Some(&candidate), Some(&concluded)] {
+                    pools.insert(CachePool::of_run(&input, by));
+                }
+            }
+            pools
+        };
+        let files = |lane: &str| json!([{ "workspace": "w", "path": "app", "lane": lane }]);
+        let of_none = pools(None);
+        assert!(of_none.contains(&CachePool::trusted()));
+        for (key, value) in [
+            (STARTED_FROM_INPUT_KEY, json!({ "as": "lane" })),
+            (STARTED_FROM_INPUT_KEY, json!({ "as": "proposed" })),
+            ("trees", files("feat/x")),
+            ("trees", json!("app")),
+        ] {
+            let said = format!("{key}: {value}");
+            let shared = pools(Some((key, value)));
+            assert!(shared.is_disjoint(&of_none), "{said}: {shared:?}");
+        }
+
+        // By hand, each lane's files have a pool of their own.
+        let by_hand = |lane: &str| CachePool::of_run(&json!({ "trees": files(lane) }), None);
+        assert_ne!(by_hand("feat/x"), by_hand("feat/y"));
+        // A run Carbon Forge dispatched on a lane keeps its lane's pool.
+        let lane = json!({ "tree": "repos/app", "lane": "feat/x" });
+        let with_files = json!({ "carbon_pipeline": lane, "trees": files("feat/x") });
+        let own = on_lane("feat/x");
+        assert_eq!(
+            CachePool::of_run(&with_files, Some(&own)),
+            pool(lane, Some(&own))
+        );
     }
 
     /// A lane's run has its lane's pool, whatever the lane is called.

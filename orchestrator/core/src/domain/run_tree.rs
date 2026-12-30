@@ -201,9 +201,9 @@ pub struct RunTree {
     /// `None`: the run writes to its own lane, [`tree_lane`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<String>,
-    /// The lane's composition hash as its start read it from
-    /// `lanes.export`, before the mint and again after the tree: what the
-    /// run's tree is, and what Carbon Forge's attested gates compare.
+    /// The lane's composition hash as its start read it from `lanes.get`,
+    /// before the mint and again after the tree: what the run's tree is, and
+    /// what Carbon Forge's attested gates compare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composition_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -555,8 +555,68 @@ pub fn checkout_digest<'a>(files: impl IntoIterator<Item = (&'a str, &'a str, &'
     sha256_hex(lines.as_bytes())
 }
 
+/// `files` as the messages that carry them, in order, each of whole files
+/// and of at most `most` bytes as they are sent. Refused when one file alone
+/// is larger than a message.
+pub fn files_in_messages(
+    files: Vec<CheckoutFile>,
+    most: usize,
+) -> Result<Vec<Vec<CheckoutFile>>, String> {
+    let mut groups: Vec<Vec<CheckoutFile>> = vec![Vec::new()];
+    let mut carried = 0;
+    for file in files {
+        let bytes = file.sent_bytes();
+        if bytes > most {
+            return Err(format!(
+                "'{}' takes {bytes} bytes to send, and one message to an edge carries at most {most}: it cannot be sent",
+                file.path
+            ));
+        }
+        if carried + bytes > most {
+            groups.push(Vec::new());
+            carried = 0;
+        }
+        carried += bytes;
+        if let Some(group) = groups.last_mut() {
+            group.push(file);
+        }
+    }
+    Ok(groups)
+}
+
+/// Every file of `files` decoded and checked before anything is written: a
+/// path inside the tree, mode `100644` or `100755`, and bytes that hash to
+/// its SHA-256. Answers each file's path, its file mode and its bytes.
+pub fn verified_files(files: &[CheckoutFile]) -> Result<Vec<(String, u32, Vec<u8>)>, String> {
+    use base64::Engine as _;
+    let mut verified = Vec::with_capacity(files.len());
+    for file in files {
+        if !inside_tree(&file.path) {
+            return Err(format!("'{}' is not a path inside the tree", file.path));
+        }
+        if file.mode != "100644" && file.mode != "100755" {
+            return Err(format!(
+                "'{}' has mode {}, not 100644 or 100755",
+                file.path, file.mode
+            ));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&file.content_base64)
+            .map_err(|e| format!("'{}' is not base64: {e}", file.path))?;
+        let actual = sha256_hex(&bytes);
+        if actual != file.sha256 {
+            return Err(format!(
+                "'{}' does not hash to its SHA-256: it was sent as {}, its bytes hash to {actual}; nothing was written",
+                file.path, file.sha256
+            ));
+        }
+        verified.push((file.path.clone(), file_mode_of(&file.mode), bytes));
+    }
+    Ok(verified)
+}
+
 /// [`checkout_digest`] of `files`.
-fn files_digest(files: &[CheckoutFile]) -> String {
+pub fn files_digest(files: &[CheckoutFile]) -> String {
     checkout_digest(
         files
             .iter()
@@ -617,25 +677,7 @@ impl Checkout {
             tree,
             part: _,
         } = self;
-        let mut groups: Vec<Vec<CheckoutFile>> = vec![Vec::new()];
-        let mut carried = 0;
-        for file in files {
-            let bytes = file.sent_bytes();
-            if bytes > CHECKOUT_MAX_BYTES {
-                return Err(format!(
-                    "'{}' takes {bytes} bytes to send, and one message to an edge carries at most {CHECKOUT_MAX_BYTES}: host.checkout cannot send it",
-                    file.path
-                ));
-            }
-            if carried + bytes > CHECKOUT_MAX_BYTES {
-                groups.push(Vec::new());
-                carried = 0;
-            }
-            carried += bytes;
-            if let Some(group) = groups.last_mut() {
-                group.push(file);
-            }
-        }
+        let groups = files_in_messages(files, CHECKOUT_MAX_BYTES)?;
         let count = groups.len();
         let id = uuid::Uuid::new_v4();
         Ok(groups
@@ -657,13 +699,9 @@ impl Checkout {
             .collect())
     }
 
-    /// Every file decoded and checked before anything is written: a path
-    /// inside the tree, mode `100644` or `100755`, bytes that hash to its
-    /// SHA-256, and a set whose digest is `files_sha256`; `dest` an absolute
-    /// path with no `.` or `..`, and `owner` a plain user name. Answers each
-    /// file's path, its file mode and its bytes.
+    /// [`verified_files`] of a set whose digest is `files_sha256`; `dest` an
+    /// absolute path with no `.` or `..`, and `owner` a plain user name.
     pub fn verified(&self) -> Result<Vec<(String, u32, Vec<u8>)>, String> {
-        use base64::Engine as _;
         let dest_ok = self.dest.starts_with('/')
             && self.dest[1..]
                 .split('/')
@@ -686,29 +724,7 @@ impl Checkout {
         if self.files.is_empty() {
             return Err("a checkout carries at least one file".to_string());
         }
-        let mut files = Vec::with_capacity(self.files.len());
-        for file in &self.files {
-            if !inside_tree(&file.path) {
-                return Err(format!("'{}' is not a path inside the tree", file.path));
-            }
-            if file.mode != "100644" && file.mode != "100755" {
-                return Err(format!(
-                    "'{}' has mode {}, not 100644 or 100755",
-                    file.path, file.mode
-                ));
-            }
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&file.content_base64)
-                .map_err(|e| format!("'{}' is not base64: {e}", file.path))?;
-            let actual = sha256_hex(&bytes);
-            if actual != file.sha256 {
-                return Err(format!(
-                    "'{}' does not hash to its SHA-256: it was sent as {}, its bytes hash to {actual}; nothing was written",
-                    file.path, file.sha256
-                ));
-            }
-            files.push((file.path.clone(), file_mode_of(&file.mode), bytes));
-        }
+        let files = verified_files(&self.files)?;
         let digest = files_digest(&self.files);
         if digest != self.files_sha256 {
             return Err(format!(
@@ -731,6 +747,20 @@ pub enum RunTreeError {
     Failed(String),
 }
 
+/// Where the files of a run's tree are read for an edge host that runs its
+/// containers (AEGIS ADR-117, Update of 2026-12-23, item 5): the host is
+/// given the files and never a right to read their source.
+#[async_trait]
+pub trait RunTreeFiles: Send + Sync {
+    /// Every file of `run`'s tree, each checked against the blob its start
+    /// verified, or why they cannot be sent, in a sentence.
+    async fn verified_files_of(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+    ) -> Result<Vec<CheckoutFile>, String>;
+}
+
 /// Where a run's tree is materialized and mounted (C4): the interpreter's
 /// tool invocation service, which reaches Carbon Forge through the SEAL
 /// gateway as the run's person, with the binding the run's `contexts` chose.
@@ -738,9 +768,9 @@ pub enum RunTreeError {
 pub trait RunTrees: Send + Sync {
     /// AEGIS ADR-149 C2: pin a tree a start names on a lane to that lane's
     /// composition, with the person's binding, before the run's token is
-    /// minted: refused unless the lane is open (`lanes.get`), answered with
-    /// its `composition_hash` from `lanes.export`. A tree named by a trunk
-    /// revision is answered as it is.
+    /// minted: refused unless the lane is open and free of conflict
+    /// (`lanes.get`), answered with the `composition_hash` of that same read.
+    /// A tree named by a trunk revision is answered as it is.
     async fn pin_lane(
         &self,
         tenant_id: &TenantId,

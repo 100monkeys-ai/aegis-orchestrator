@@ -87,6 +87,11 @@ fn read_token(input: &mut dyn std::io::BufRead) -> Result<SensitiveString> {
              it asks, or pipe the token to its standard input."
         );
     }
+    if token.contains(char::is_whitespace) {
+        anyhow::bail!(
+            "That is more than a token. Run `aegis edge enroll` again and paste only the token."
+        );
+    }
     Ok(token.to_string().into())
 }
 
@@ -119,6 +124,23 @@ pub async fn enroll_with(
     let enrollment_jwt = token.expose();
     let plan = BootstrapPlan::detect(args.state_dir.clone(), enrollment_jwt, &policy)?;
     let resolved_state_dir = plan.state_dir.clone();
+
+    // Asked before anything is written or the token is used. A host that keeps
+    // its enrollment below does not use the token, so it is not asked.
+    let keeps_its_enrollment =
+        policy.keep_existing && resolved_state_dir.join("node.token").exists();
+    if !policy.dry_run
+        && !keeps_its_enrollment
+        && super::handshake::decode_enrollment_claims(enrollment_jwt)?.runs_builds
+    {
+        let configured = if policy.force {
+            None
+        } else {
+            configured_engine_socket(&resolved_state_dir)
+        };
+        require_rootless_engine(configured.as_deref()).await?;
+    }
+
     run_bootstrap(plan, &policy, bootstrap_output, enrollment_jwt).await?;
 
     // --dry-run terminates before the wire flow per BootstrapPolicy contract.
@@ -145,6 +167,13 @@ pub async fn enroll_with(
         )?;
         remove_enrollment_token(&resolved_state_dir);
         emit_output(&outcome, &node_token_path, output, /*reused=*/ true)?;
+        if super::handshake::decode_enrollment_claims(enrollment_jwt)?.runs_builds {
+            eprintln!(
+                "aegis edge: `--keep-existing` kept this host's enrollment, so \"Runs builds\" \
+                 and the labels of the new token were not taken. Enrol again without \
+                 `--keep-existing` to take them."
+            );
+        }
         // Even on the keep-existing short-circuit, the supervisor may not be
         // installed yet (the bug being fixed: prior CLI never installed it).
         // Run the same install path to make this idempotent.
@@ -219,6 +248,32 @@ pub async fn enroll_with(
         );
     }
     Ok(())
+}
+
+/// The engine socket this host's own configuration names, if it has one.
+fn configured_engine_socket(state_dir: &Path) -> Option<String> {
+    let body = std::fs::read_to_string(state_dir.join("aegis-config.yaml")).ok()?;
+    let config: serde_yaml::Value = serde_yaml::from_str(&body).ok()?;
+    config
+        .get("spec")?
+        .get("runtime")?
+        .get("container_socket_path")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// A machine that runs builds is enrolled only where its daemon will find a
+/// rootless container engine to run them in.
+async fn require_rootless_engine(configured: Option<&str>) -> Result<()> {
+    if super::daemon::rootless_engine(configured).await.is_some() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "This token is for a machine that runs builds, and no rootless container engine answers \
+         here, so this machine was not enrolled and the token was not used. Start rootless Podman \
+         with `systemctl --user enable --now podman.socket`, or rootless Docker 28 or newer, and \
+         run `aegis edge enroll` again while the token is valid."
+    )
 }
 
 /// Remove `enrollment.jwt` once the edge is enrolled: the daemon presents
@@ -385,6 +440,8 @@ fn build_outcome_from_existing(state_dir: &Path, enrollment_jwt: &str) -> Result
         expires_at: None,
         // The keys pinned at the first enrolment stay as they are.
         controller_keys: None,
+        // The token was not used, so it chose nothing for this machine.
+        runs_builds: false,
     })
 }
 
@@ -406,6 +463,7 @@ fn emit_output(
                 "controller_endpoint": outcome.controller_endpoint,
                 "node_token_path": path_str,
                 "expires_at": expires_str,
+                "runs_builds": outcome.runs_builds,
             });
             println!("{}", serde_json::to_string(&body)?);
         }
@@ -421,6 +479,13 @@ fn emit_output(
             println!("  node_token_path:     {path_str}");
             if let Some(exp) = expires_str {
                 println!("  expires_at:          {exp}");
+            }
+            if outcome.runs_builds {
+                println!(
+                    "  runs_builds:         yes, for this workspace, in its rootless container \
+                     engine. To stop, set `cluster.edge.runner: false` in aegis-config.yaml and \
+                     restart the daemon."
+                );
             }
         }
     }

@@ -115,7 +115,10 @@ async fn fixture() -> Fixture {
 }
 
 fn workload(deploy_environment: Option<bool>) -> WorkloadInitiator {
-    let mut src = json!({ "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:deploy" });
+    let mut src = json!({
+        "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:deploy",
+        "run_on": "trunk",
+    });
     if let Some(flag) = deploy_environment {
         src["deploy_environment"] = json!(flag);
     }
@@ -294,6 +297,76 @@ async fn a_proposed_or_shadow_run_is_given_no_environment() {
             .await
             .unwrap()
             .is_none());
+    }
+}
+
+/// Carbon Forge ADR-0217, Update of 2026-12-23, C1, C4: a
+/// run that carries a lane's code enters no environment, also one whose
+/// `deploys_from` names its lane, and no reviewer is asked.
+#[tokio::test]
+async fn a_run_that_carries_a_lanes_code_is_given_no_environment() {
+    let f = fixture().await;
+    f.environment(json!({
+        "deploys_from": ["trunk", "cut:*", "lane:*"],
+        "reviewers": [REVIEWER],
+    }))
+    .await;
+    let mut on_a_lane = cut_input();
+    on_a_lane["carbon_pipeline"] = json!({
+        "run_id": "r-2",
+        "tree": "repos/app",
+        "event": "manual",
+        "lane": "feat/x",
+        "composition_hash": "c",
+    });
+    let saying = |run_on: Option<&str>| {
+        let mut workload = workload(Some(true));
+        match run_on {
+            Some(on) => workload.src["run_on"] = json!(on),
+            None => {
+                workload
+                    .src
+                    .as_object_mut()
+                    .expect("an object")
+                    .remove("run_on");
+            }
+        }
+        workload
+    };
+    let runs = [
+        f.run(on_a_lane.clone(), Err(saying(Some("lane")))).await,
+        f.run(on_a_lane, Err(saying(Some("trunk")))).await,
+        f.run(cut_input(), Err(saying(Some("lane")))).await,
+        f.run(cut_input(), Err(saying(None))).await,
+    ];
+    for run in runs {
+        let refused = refusal(f.enter(run, "MIGRATE").await);
+        assert!(refused.contains("carries a lane's code"), "{refused}");
+        assert!(f.gate.admitted(&f.tenant, run, "MIGRATE").await.is_err());
+        assert!(f
+            .environments
+            .entry(&f.tenant, run, "production")
+            .await
+            .unwrap()
+            .is_none());
+    }
+}
+
+/// C4 of the same Update: so is a run whose `trees` names a lane, and one that
+/// a lane's run started, whatever its token says.
+#[tokio::test]
+async fn a_run_on_a_lanes_files_or_started_from_one_is_given_no_environment() {
+    let f = fixture().await;
+    f.environment(json!({})).await;
+    let mut on_a_lane = cut_input();
+    on_a_lane["trees"] = json!([{ "workspace": "w", "path": "app", "lane": "feat/x" }]);
+    let mut started = cut_input();
+    started[crate::domain::execution::STARTED_FROM_INPUT_KEY] = json!({ "as": "lane" });
+    for input in [on_a_lane, started] {
+        let run = f.run(input, Err(workload(Some(true)))).await;
+        let refused = refusal(f.enter(run, "MIGRATE").await);
+        assert!(refused.contains("carries a lane's code"), "{refused}");
+        assert!(f.gate.admitted(&f.tenant, run, "MIGRATE").await.is_err());
     }
 }
 

@@ -402,6 +402,7 @@ impl GrpcPeerTransport {
                 seconds: req.deadline.as_secs() as i64,
                 nanos: 0,
             }),
+            stop_if_abandoned: req.stop_if_abandoned,
         };
         let envelope = self
             .envelope(inner.encode_to_vec())

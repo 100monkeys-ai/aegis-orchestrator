@@ -793,6 +793,8 @@ impl TemporalWorkflowMapper {
                 run_as_user,
                 network,
                 output_handler,
+                // Where a run is, core settles at its start and at each step.
+                runner: _,
             } => {
                 let pull_policy_str = image_pull_policy.as_ref().map(|p| match p {
                     crate::domain::agent::ImagePullPolicy::Always => "always".to_string(),
@@ -866,7 +868,11 @@ impl TemporalWorkflowMapper {
                 })
             }
 
-            StateKind::ParallelContainerRun { steps, completion } => {
+            StateKind::ParallelContainerRun {
+                steps,
+                completion,
+                runner: _,
+            } => {
                 let completion_str = match completion {
                     ParallelCompletionStrategy::AllSucceed => "all_succeed",
                     ParallelCompletionStrategy::AnySucceed => "any_succeed",
@@ -1526,6 +1532,7 @@ mod tests {
                     run_as_user: None,
                     network: None,
                     output_handler: None,
+                    runner: None,
                 },
                 transitions: vec![],
                 timeout: None,

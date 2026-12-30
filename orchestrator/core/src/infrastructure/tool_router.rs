@@ -252,7 +252,7 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.workflow.export", "Exports a Workflow manifest by name.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.run", "Executes a registered workflow by name with optional input parameters."),
     BuiltinToolDefinition::new("aegis.workflow.generate", "Generates a Workflow manifest from a natural-language objective."),
-    BuiltinToolDefinition::new("aegis.workflow.logs", "Returns paginated workflow execution events.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.logs", "Returns paginated workflow execution events, or what one step printed, also while it runs.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.wait", "Polls a workflow execution until it reaches a terminal state and returns the result.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.cancel", "Cancel one running workflow execution by its id. The person's goal stays open, so you can start the corrected run next. To end the whole request, call aegis.goal.cancel.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.signal", "Send human input response to a paused workflow execution.").skip_judge(),
@@ -310,7 +310,7 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.edge.ring.list", "Lists your hub rings: each with its members in order, and for each member whether the ring counts it live and the hub that reaches it now.").skip_judge(),
     BuiltinToolDefinition::new("aegis.edge.ring.get", "Returns one of your hub rings by ring_id, with each member's live state and the hub that reaches it now.").skip_judge(),
     BuiltinToolDefinition::new("aegis.edge.ring.delete", "Removes one of your hub rings by ring_id. Its members stay hubs and spokes; only the ring's healing stops."),
-    BuiltinToolDefinition::new("aegis.edge.enrollment.issue", "Issues an enrollment token for a new edge daemon in your workspace (issued_to names the host). The token admits one enrollment and expires within minutes; it is returned with the controller endpoint and the command that uses it."),
+    BuiltinToolDefinition::new("aegis.edge.enrollment.issue", "Adds a new edge host to your workspace (issued_to names the host). Only a person can, on Zaru's Edge Hosts page: called by an agent it issues no token and answers where that page is, for you to pass on."),
     BuiltinToolDefinition::new("aegis.edge.host.update", "Renames one of your enrolled edges by node_id (name) and sets its tags: tags replaces them, add_tags and remove_tags change them."),
     BuiltinToolDefinition::new("aegis.edge.host.revoke", "Revokes one of your enrolled edges by node_id: its record is removed and its connection closed. The host itself is not touched."),
     BuiltinToolDefinition::new("aegis.edge.group.create", "Creates an edge group in your workspace: a name, a selector over your edges (os, arch, tools, labels, tags) and optional pinned_members by node id."),
@@ -659,7 +659,11 @@ impl ToolRouter {
             }),
             "aegis.edge.enrollment.issue" => json!({
                 "type": "object",
-                "properties": { "issued_to": { "type": "string", "description": "The host the token is for, as its enrollment record names it." } },
+                "properties": {
+                    "issued_to": { "type": "string", "description": "The host the token is for, as its enrollment record names it." },
+                    "runs_builds": { "type": "boolean", "description": "Whether the host runs your workspace's builds. It then needs a rootless container engine." },
+                    "labels": { "type": "array", "items": { "type": "string" }, "description": "What a pipeline picks the host by, up to 16. They become its tags." }
+                },
                 "required": ["issued_to"]
             }),
             "aegis.edge.host.update" => json!({
@@ -2130,6 +2134,18 @@ impl ToolRouter {
                     "type": "string",
                     "description": "Optional semantic version of the workflow to execute. When omitted, the latest deployed version is used."
                 },
+                "edge": {
+                    "type": "object",
+                    "description": "Optional: the one machine of the workspace, registered for builds, that every container step of the run is run on. The run waits up to 24 hours while the machine is off or busy.",
+                    "properties": {
+                        "node": {
+                            "type": "string",
+                            "description": "The machine's node id."
+                        }
+                    },
+                    "required": ["node"],
+                    "additionalProperties": false
+                },
                 "tenant_id": {
                     "type": "string",
                     "description": "Optional tenant identifier. Defaults to the local tenant."
@@ -2157,6 +2173,11 @@ impl ToolRouter {
                 "workflow_id": {
                     "type": "string",
                     "description": "Optional workflow UUID or workflow name filter."
+                },
+                "active": {
+                    "type": "boolean",
+                    "description": "True lists only the runs that are pending or running.",
+                    "default": false
                 },
                 "tenant_id": {
                     "type": "string",
@@ -2192,6 +2213,11 @@ impl ToolRouter {
                 "execution_id": {
                     "type": "string",
                     "description": "UUID of the workflow execution to inspect."
+                },
+                "view": {
+                    "type": "string",
+                    "enum": ["steps"],
+                    "description": "`steps`: every step of the run with its state, what it does now, its server, image, times and exit code, and the `log` id of each try, which `aegis.workflow.logs` follows. Without the run's input, blackboard and outputs."
                 },
                 "tenant_id": {
                     "type": "string",
@@ -2836,6 +2862,34 @@ impl ToolRouter {
                     "description": "Number of events to skip from the run's first event.",
                     "default": 0,
                     "minimum": 0
+                },
+                "log": {
+                    "type": "string",
+                    "description": "The `log` of one try of a step, from `aegis.workflow.status` with `view: \"steps\"`. Answers what that step printed, also while it runs, instead of the run's events. To follow it, ask again with `from` set to the answer's `next` until `ended` is true."
+                },
+                "from": {
+                    "type": "integer",
+                    "description": "With `log`: the position to read from, 0 or an answer's `next`.",
+                    "minimum": 0
+                },
+                "tail_bytes": {
+                    "type": "integer",
+                    "description": "With `log` and without `from`: read only the last bytes.",
+                    "minimum": 0
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "description": "With `log`: the most output in one answer.",
+                    "default": 262144,
+                    "minimum": 1,
+                    "maximum": 1048576
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "description": "With `log`: how long to wait for more output when there is none.",
+                    "default": 0,
+                    "minimum": 0,
+                    "maximum": 20
                 },
                 "tenant_id": {
                     "type": "string",

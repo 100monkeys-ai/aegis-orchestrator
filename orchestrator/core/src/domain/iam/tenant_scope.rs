@@ -46,6 +46,11 @@ pub struct TenantScope {
     /// run this call starts keeps it on its start record. `None` for a call
     /// no envelope carried, a run's own agents' calls among them.
     pub seal_attestation: Option<crate::domain::seal_session::SealStartAttestation>,
+    /// Whether a person makes the call on their own sign-in to Zaru, at the
+    /// action's own REST route, as a page of Zaru's does. `false` for every
+    /// other call: a chat's, an API key's, a machine's, a run's and one on a
+    /// sign-in with another client among them.
+    pub own_sign_in_at_route: bool,
 }
 
 /// What an active operator escalation adds to a dispatch (AEGIS ADR-129
@@ -66,6 +71,7 @@ impl TenantScope {
             operator_escalation: None,
             workload: None,
             seal_attestation: None,
+            own_sign_in_at_route: false,
         }
     }
 
@@ -85,6 +91,13 @@ impl TenantScope {
         attestation: Option<crate::domain::seal_session::SealStartAttestation>,
     ) -> Self {
         self.seal_attestation = attestation;
+        self
+    }
+
+    /// The same scope, for a call a person makes on their own sign-in at the
+    /// action's own REST route, or not.
+    pub fn with_own_sign_in_at_route(mut self, own_sign_in_at_route: bool) -> Self {
+        self.own_sign_in_at_route = own_sign_in_at_route;
         self
     }
 

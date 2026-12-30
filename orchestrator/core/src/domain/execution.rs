@@ -284,6 +284,16 @@ pub const CONVERSATION_INPUT_KEY: &str = "conversation_id";
 /// rendered prompt never see it.
 pub const INPUT_CHOOSER_UNKNOWN_KEY: &str = "input_chooser_unknown";
 
+/// The reserved key of an execution's or a workflow run's `input` that says it
+/// was started from a run whose files have not landed (Carbon Forge ADR-0217
+/// D2.4 and its Update of 2026-12-23; ADR-0229 D1.3): `{"as": "proposed" |
+/// "shadow" | "lane", "run": "<id>", "lane": "<name>"}`. Written by a starting
+/// tool, or one that saves a schedule, called from such a run or from what one
+/// started. A starter who writes it only narrows what it starts. Like
+/// `contexts`, it is the platform's: the input schema and the rendered prompt
+/// never see it.
+pub const STARTED_FROM_INPUT_KEY: &str = "aegis_started_from";
+
 /// The reserved key of an execution's `input` that names the person's
 /// profile the run carries (AEGIS ADR-140 D6): one profile id. Like
 /// `contexts`, it is the platform's and never the agent's: the input schema

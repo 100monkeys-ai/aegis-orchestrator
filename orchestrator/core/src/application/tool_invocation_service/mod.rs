@@ -15,6 +15,8 @@ mod discovery;
 mod documents;
 mod edge_spokes;
 mod edge_step_secrets;
+#[cfg(test)]
+mod enrollment_door_tests;
 mod execute;
 mod facade;
 mod gateway;
@@ -52,6 +54,7 @@ mod tasks;
 mod tests;
 mod tree_links;
 mod trees;
+mod unlanded_runs;
 mod workflows;
 #[cfg(test)]
 mod workload_gate_tests;
@@ -182,6 +185,9 @@ pub struct ToolInvocationService {
     /// The node's harness children, whose calls are held to their root run's
     /// limits; `None` on a node that runs none.
     harness_children: Option<Arc<dyn crate::domain::harness::HarnessRepository>>,
+    /// Reads a run's steps and their output for `aegis.workflow.status` and
+    /// `aegis.workflow.logs` (zaru ITEM-2054).
+    run_steps: Option<Arc<crate::application::run_steps::RunStepsReader>>,
     /// Optional workflow execution use case.
     start_workflow_execution_use_case: Option<Arc<dyn StartWorkflowExecutionUseCase>>,
     /// Optional root directory for persisting generated manifests on disk.
@@ -328,6 +334,9 @@ pub struct ToolInvocationService {
     /// AEGIS ADR-152, Update `steps-by-size-2026-12-23`: where a run's state
     /// takes room on a server. `None` places no state.
     step_rooms: Option<Arc<crate::application::step_room::StepRooms>>,
+    /// The runs that wait for a runner (DEC-117 clause 16). Set once at the
+    /// composition root; unset, no run waits for one.
+    waiting_runs: std::sync::OnceLock<Arc<crate::application::edge::run_placement::WaitingRuns>>,
     /// ADR-157 D11: the provider states a workflow plans and applies.
     provider_state_service:
         Option<Arc<crate::application::provider_state_service::ProviderStateService>>,

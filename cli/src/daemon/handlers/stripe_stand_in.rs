@@ -240,6 +240,31 @@ pub(crate) fn list(data: Vec<Value>) -> Value {
     json!({"object": "list", "url": "/v1/list", "has_more": false, "data": data})
 }
 
+/// The product `name`, with an id made of it: `prod_zaru_business`.
+pub(crate) fn product(name: &str) -> Value {
+    json!({
+        "id": format!("prod_{}", name.to_lowercase().replace(' ', "_")),
+        "object": "product",
+        "active": true,
+        "created": 1_700_000_000,
+        "default_price": null,
+        "description": null,
+        "images": [],
+        "livemode": false,
+        "marketing_features": [],
+        "metadata": {},
+        "name": name,
+        "package_dimensions": null,
+        "shippable": null,
+        "statement_descriptor": null,
+        "tax_code": null,
+        "type": "service",
+        "unit_label": null,
+        "updated": 1_700_000_000,
+        "url": null
+    })
+}
+
 /// `price_base_pro_month` and the like, marked as the bootstrap script marks
 /// the platform's prices.
 pub(crate) fn price(kind: &str, tier: &str, interval: &str, cents: i64) -> Value {

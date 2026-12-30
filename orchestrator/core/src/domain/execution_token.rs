@@ -100,8 +100,8 @@ pub const NO_DISPATCHED_PIPELINE_RUN: &str = "A run a workload starts reaches Ca
 
 /// The tools a workload-started run's grant asks for: the run's declared
 /// reach `tools`, the lane's re-read with the granted token for a run on a
-/// lane (`lanes.get`, `lanes.export`), the candidate's revision for a run
-/// checking one (`trees.get`), and the token's own revoke at the run's end.
+/// lane (`lanes.get`), the candidate's revision for a run checking one
+/// (`trees.get`), and the token's own revoke at the run's end.
 /// A reach naming a tool Carbon Forge never grants the issuer is refused
 /// with the sentence returned, before anything is asked for.
 pub fn issuer_grant_scope(
@@ -120,7 +120,6 @@ pub fn issuer_grant_scope(
     let mut scope: BTreeSet<String> = tools.iter().map(|tool| tool.to_string()).collect();
     if lane {
         scope.insert("lanes.get".to_string());
-        scope.insert("lanes.export".to_string());
     }
     if candidate {
         scope.insert(CANDIDATE_REVISION_TOOL.to_string());
@@ -469,10 +468,12 @@ mod tests {
     fn a_workload_started_runs_grant_asks_only_for_what_the_issuer_is_granted() {
         let reach = ["blobs.get", "cortex.ground", "trees.materialize"];
         let scope = issuer_grant_scope(&reach, true, false).unwrap();
-        for tool in ["lanes.get", "lanes.export", "tokens.revoke_execution"] {
+        for tool in ["lanes.get", "tokens.revoke_execution"] {
             assert!(scope.iter().any(|t| t == tool), "{tool}: {scope:?}");
         }
-        assert!(!scope.iter().any(|t| t == "trees.get"), "{scope:?}");
+        for tool in ["trees.get", "lanes.export"] {
+            assert!(!scope.iter().any(|t| t == tool), "{tool}: {scope:?}");
+        }
         let refused = issuer_grant_scope(&["lanes.approve"], true, false).unwrap_err();
         assert!(refused.contains("lanes.approve"), "{refused}");
     }

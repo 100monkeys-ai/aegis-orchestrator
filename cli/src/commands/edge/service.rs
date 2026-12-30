@@ -1202,6 +1202,24 @@ mod tests {
         );
     }
 
+    /// The unit hides the user's runtime directory, where a rootless engine
+    /// listens. It shows the daemon the engine's sockets and nothing else of
+    /// that directory, and starts where there is none.
+    #[test]
+    fn systemd_template_shows_the_daemon_the_rootless_engines_sockets() {
+        let body = render_unit_template(
+            template_for(ServiceKind::SystemdUser),
+            "/usr/local/bin/aegis",
+            "/home/jeshua",
+        );
+        let shown: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("BindReadOnlyPaths="))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert_eq!(shown, ["-%t/podman", "-%t/docker.sock"], "{body}");
+    }
+
     #[test]
     fn install_creates_edge_state_dir_before_handing_to_manager() {
         // Regression: the install path must materialize `$HOME/.aegis/edge`

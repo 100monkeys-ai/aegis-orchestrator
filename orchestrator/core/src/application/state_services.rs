@@ -153,6 +153,7 @@ pub struct StateServicesUseCase {
     /// Unset: every service counts as one that names no size.
     resources: std::sync::OnceLock<Arc<dyn ServiceResources>>,
     peers: Arc<StatePeers>,
+    runs: std::sync::OnceLock<Arc<dyn crate::domain::proposed_run::ProposedRuns>>,
     ready_within: Duration,
     running: tokio::sync::Mutex<HashMap<(uuid::Uuid, String), StateSlot>>,
     /// This node's image store, which says which run built an unpushed
@@ -168,6 +169,7 @@ impl StateServicesUseCase {
             networks: parking_lot::RwLock::new(None),
             resources: std::sync::OnceLock::new(),
             peers,
+            runs: std::sync::OnceLock::new(),
             ready_within: SERVICES_READY_WITHIN,
             running: tokio::sync::Mutex::new(HashMap::new()),
             local_images: parking_lot::RwLock::new(None),
@@ -189,6 +191,13 @@ impl StateServicesUseCase {
     /// Read the services' sizes from `resources`. Wired once at startup.
     pub fn set_service_resources(&self, resources: Arc<dyn ServiceResources>) {
         let _ = self.resources.set(resources);
+    }
+
+    /// Which runs read no vault: a service of one that names registry
+    /// credentials is refused, as a step is (Carbon Forge ADR-0217, Update of
+    /// 2026-12-23, C1). Wired once at startup; a second call is ignored.
+    pub fn set_proposed_runs(&self, runs: Arc<dyn crate::domain::proposed_run::ProposedRuns>) {
+        let _ = self.runs.set(runs);
     }
 
     /// The peers every step's binding reads.
@@ -239,6 +248,17 @@ impl StateServicesUseCase {
         let did_not_start = |name: &str, reason: String| {
             format!("service {name} of state {state} did not start: {reason}")
         };
+        if let Some(service) = services.iter().find(|s| s.registry_credentials.is_some()) {
+            if let Some(runs) = self.runs.get() {
+                crate::application::run_container_step::may_read_the_vault(
+                    runs.as_ref(),
+                    tenant_id,
+                    run,
+                )
+                .await
+                .map_err(|e| did_not_start(&service.name, e))?;
+            }
+        }
 
         // Every service's image is named in full, as a step's is, before any
         // starts. One only this node's store holds starts only for the run
@@ -1175,6 +1195,57 @@ mod tests {
             1,
             "another run's are kept"
         );
+    }
+
+    /// A run that carries a lane's code, as the record would say.
+    struct OnALane;
+
+    #[async_trait::async_trait]
+    impl crate::domain::proposed_run::ProposedRuns for OnALane {
+        async fn vault_refusal(
+            &self,
+            _: &TenantId,
+            _: uuid::Uuid,
+        ) -> anyhow::Result<Option<&'static str>> {
+            Ok(Some(crate::domain::proposed_run::LANE_RUN_READS_NO_VAULT))
+        }
+    }
+
+    /// A service's image is pulled with no vault credential
+    /// in a run that reads no vault; one that names none starts.
+    #[tokio::test]
+    async fn a_lane_runs_service_is_pulled_with_no_vault_credential() {
+        let containers = Arc::new(FakeContainers::default());
+        let networks = Arc::new(FakeNetworks::new(vec![], vec![]));
+        let services = use_case(containers.clone(), networks.clone());
+        services.set_proposed_runs(Arc::new(OnALane));
+        let mut private = postgres();
+        private.registry_credentials = Some("secret:ci/registry".to_string());
+        let refused = services
+            .start(
+                uuid::Uuid::new_v4(),
+                &TenantId::consumer(),
+                &test_state(),
+                &[redis(), private],
+            )
+            .await
+            .expect_err("refused");
+        assert!(refused.contains("service postgres"), "{refused}");
+        assert!(refused.contains("carries a lane's code"), "{refused}");
+        assert_eq!(
+            networks.next.load(Ordering::SeqCst),
+            2,
+            "no service was given a place"
+        );
+        services
+            .start(
+                uuid::Uuid::new_v4(),
+                &TenantId::consumer(),
+                &test_state(),
+                &[postgres()],
+            )
+            .await
+            .expect("a service that names no credential starts");
     }
 
     #[tokio::test]

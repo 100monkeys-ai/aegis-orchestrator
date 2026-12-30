@@ -28,6 +28,11 @@ use std::path::PathBuf;
 pub const RUN_NETWORK_EXECUTION_LABEL: &str = "aegis.ai/execution";
 /// The label naming which of a run's networks it is: `steps` or `services`.
 pub const RUN_NETWORK_KIND_LABEL: &str = "aegis.ai/run-network";
+/// The label naming the edge host whose daemon made a network, a container or
+/// a volume. What carries it is that daemon's to remove, and no
+/// orchestrator's on the same engine (AEGIS ADR-117, Update of 2026-12-30 on
+/// services, item 7).
+pub const EDGE_HOST_LABEL: &str = "aegis.ai/edge-host";
 
 /// [`RunNetworkProvider`] on a Docker-API engine: Docker, or Podman's
 /// compatible API, rootful or rootless.
@@ -37,6 +42,8 @@ pub const RUN_NETWORK_KIND_LABEL: &str = "aegis.ai/run-network";
 pub struct EngineRunNetworkProvider {
     docker: Docker,
     podman_socket: Option<PathBuf>,
+    /// What each network is labelled with beside its run and its kind.
+    labels: HashMap<String, String>,
 }
 
 impl EngineRunNetworkProvider {
@@ -44,7 +51,14 @@ impl EngineRunNetworkProvider {
         Self {
             docker,
             podman_socket: None,
+            labels: HashMap::new(),
         }
+    }
+
+    /// Label each network with `labels` too.
+    pub fn labelled(mut self, labels: HashMap<String, String>) -> Self {
+        self.labels = labels;
+        self
     }
 
     /// Ask the engine at `socket` for a run's networks through Podman's own
@@ -65,7 +79,9 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
         kind: RunNetworkKind,
         subnet: Option<Subnet>,
     ) -> Result<RunNetwork, RunNetworkError> {
-        let request = network_request(execution_id, kind, subnet);
+        let mut request = network_request(execution_id, kind, subnet);
+        let labels = request.labels.get_or_insert_default();
+        labels.extend(self.labels.clone());
         let name = request.name.clone();
         if let Some(socket) = &self.podman_socket {
             if podman_api::create_network(socket, &request).await? {
@@ -114,6 +130,8 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
         }))
     }
 
+    /// Those of the runs on an edge host are none of an orchestrator's: that
+    /// host's daemon removes them.
     async fn left(&self) -> Result<Vec<RunNetwork>, RunNetworkError> {
         let listed = self
             .docker
@@ -124,6 +142,9 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
             .into_iter()
             .filter_map(|network| {
                 let labels = network.labels?;
+                if labels.contains_key(EDGE_HOST_LABEL) {
+                    return None;
+                }
                 let execution_id = labels.get(RUN_NETWORK_EXECUTION_LABEL)?.parse().ok()?;
                 let kind = match labels.get(RUN_NETWORK_KIND_LABEL)?.as_str() {
                     "steps" => RunNetworkKind::Steps,
@@ -240,11 +261,22 @@ pub fn network_request(
 /// it listen below 1024 in its own network namespace.
 pub struct EngineSidecars {
     docker: Docker,
+    /// What each sidecar is labelled with beside its run.
+    labels: HashMap<String, String>,
 }
 
 impl EngineSidecars {
     pub fn new(docker: Docker) -> Self {
-        Self { docker }
+        Self {
+            docker,
+            labels: HashMap::new(),
+        }
+    }
+
+    /// Label each sidecar with `labels` too.
+    pub fn labelled(mut self, labels: HashMap<String, String>) -> Self {
+        self.labels = labels;
+        self
     }
 
     /// The sidecar's runtime name for `execution_id`.
@@ -293,6 +325,11 @@ impl run::SidecarRuntime for EngineSidecars {
         let refused = |what: &str, e: bollard::errors::Error| {
             RunNetworkError::Runtime(format!("the network layer's sidecar: {what}: {e}"))
         };
+        let mut labels = self.labels.clone();
+        labels.insert(
+            RUN_NETWORK_EXECUTION_LABEL.to_string(),
+            execution_id.to_string(),
+        );
         let body = ContainerCreateBody {
             image: Some(image.to_string()),
             entrypoint: Some(vec![
@@ -302,10 +339,7 @@ impl run::SidecarRuntime for EngineSidecars {
             ]),
             cmd: Some(Vec::new()),
             user: Some(user.to_string()),
-            labels: Some(HashMap::from([(
-                RUN_NETWORK_EXECUTION_LABEL.to_string(),
-                execution_id.to_string(),
-            )])),
+            labels: Some(labels),
             host_config: Some(sidecar_host_config(&steps.name, run_dir)),
             networking_config: Some(NetworkingConfig {
                 endpoints_config: Some(HashMap::from([(

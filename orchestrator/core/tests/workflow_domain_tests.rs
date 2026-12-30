@@ -169,6 +169,7 @@ fn container_run_state(
         run_as_user: None,
         network: None,
         output_handler: None,
+        runner: None,
     }
 }
 
@@ -545,6 +546,7 @@ fn state_kind_parallel_container_run_variant() {
             cache: None,
         }],
         completion: ParallelCompletionStrategy::AllSucceed,
+        runner: None,
     };
     assert!(matches!(kind, StateKind::ParallelContainerRun { .. }));
 }
@@ -1312,6 +1314,7 @@ fn parallel_container_run_rejects_empty_steps() {
             kind: StateKind::ParallelContainerRun {
                 steps: vec![],
                 completion: ParallelCompletionStrategy::AllSucceed,
+                runner: None,
             },
             transitions: vec![],
             timeout: None,
@@ -1369,6 +1372,7 @@ fn parallel_container_run_rejects_duplicate_step_names() {
             kind: StateKind::ParallelContainerRun {
                 steps: vec![step("lint"), step("lint")],
                 completion: ParallelCompletionStrategy::AllSucceed,
+                runner: None,
             },
             transitions: vec![],
             timeout: None,
@@ -1429,6 +1433,7 @@ fn parallel_container_run_rejects_non_absolute_step_mount() {
                     cache: None,
                 }],
                 completion: ParallelCompletionStrategy::AnySucceed,
+                runner: None,
             },
             transitions: vec![],
             timeout: None,
@@ -1485,6 +1490,7 @@ fn parallel_container_run_rejects_empty_step_image() {
                     cache: None,
                 }],
                 completion: ParallelCompletionStrategy::AllSucceed,
+                runner: None,
             },
             transitions: vec![],
             timeout: None,
@@ -1541,6 +1547,7 @@ fn parallel_container_run_rejects_empty_step_command() {
                     cache: None,
                 }],
                 completion: ParallelCompletionStrategy::AllSucceed,
+                runner: None,
             },
             transitions: vec![],
             timeout: None,
@@ -1977,6 +1984,7 @@ fn parallel_container_run_mount_rejects_undeclared_volume() {
                     cache: None,
                 }],
                 completion: ParallelCompletionStrategy::AllSucceed,
+                runner: None,
             },
             transitions: vec![],
             timeout: None,

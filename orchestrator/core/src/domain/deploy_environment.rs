@@ -65,6 +65,11 @@ pub const FROM_LANE: &str = "lane:";
 /// The refusal of a proposed run's state that names an environment.
 pub const PROPOSED_RUN_HAS_NO_ENVIRONMENT: &str = "This run is a proposed change, and a proposed run is given no environment, so its state was not run.";
 
+/// The refusal of a state that names an environment in a run that carries a
+/// lane's code (Carbon Forge ADR-0217, Update of 2026-12-23, C1): such a run
+/// enters none, also one whose `deploys_from` names its lane.
+pub const LANE_RUN_HAS_NO_ENVIRONMENT: &str = "This run carries a lane's code, which has not been reviewed, and such a run is given no environment, so its state was not run. Deploy from the trunk or from a cut.";
+
 /// The refusal of a state that names an environment in a run whose
 /// workload's token does not say it may have one.
 pub const RUN_HAS_NO_DEPLOY_ENVIRONMENT: &str = "This run was started without a deploy environment (an automatic run of a tree that has not cut over is given none), so its state was not run.";

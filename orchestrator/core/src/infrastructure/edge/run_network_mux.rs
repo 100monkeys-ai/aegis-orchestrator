@@ -12,12 +12,15 @@
 //!
 //! **One slow connection holds up no other.** Each end may have [`WINDOW`]
 //! bytes of a connection unanswered and then waits for credit, which the other
-//! end gives as it writes them on. So [`Mux::receive`] never waits, and what a
-//! connection can make this end hold is bounded.
+//! end gives as it writes them on. A frame of data counts for a fixed size
+//! beside its bytes, in the window and in its credit. So [`Mux::receive`] never
+//! waits, and what a connection can make this end hold is bounded, however
+//! small its frames are.
 //!
 //! **The other end is not trusted.** One that sends past its window, credits
-//! what was not sent, or opens a number that is not its to open has broken the
-//! protocol ([`Violation`]), and its stream is to be closed.
+//! what was not sent, opens a number that is not its to open, or sends data
+//! after it finished has broken the protocol ([`Violation`]), and its stream
+//! is to be closed.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -26,9 +29,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 /// The bytes of one connection an end may have sent and not seen credited.
 pub const WINDOW: usize = 256 * 1024;
+/// What a frame of data counts for beside its bytes: more than the memory a
+/// frame takes that waits to be written on.
+const FRAME: usize = 128;
 /// The connections one run may have open at once.
 pub const MAX_CONNECTIONS: usize = 1024;
 /// The most bytes one frame carries.
@@ -48,7 +55,8 @@ pub enum Socket {
 pub enum Act {
     Open(Socket),
     Data(Vec<u8>),
-    /// So many bytes were written on, and as many more may be sent.
+    /// Data that counted for so many bytes was written on, and as many more
+    /// may be sent.
     Credit(u32),
     /// The sender sends no more; the other end still may.
     Finish,
@@ -101,6 +109,12 @@ pub enum Violation {
     PastItsWindow(u32),
     #[error("connection {0} was credited with more than was sent")]
     CreditNotOwed(u32),
+    #[error("connection {0} sent data that holds no byte")]
+    EmptyData(u32),
+    #[error("connection {0} sent more after its last frame")]
+    PastItsEnd(u32),
+    #[error("containers' ends came faster than their answers were taken")]
+    TooManyEnds,
 }
 
 /// A connection the other end opened, to be answered with [`Mux::accept`] or
@@ -132,16 +146,47 @@ impl Line {
     }
 }
 
+/// What the other end may still send of a connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaySend {
+    Data,
+    /// It has finished: credit, or that it gives the connection up.
+    NoData,
+    /// It has given the connection up.
+    Nothing,
+}
+
 struct Entry {
     line: Arc<Line>,
-    /// Unbounded, and bounded in fact: `held` never passes [`WINDOW`].
+    may_send: MaySend,
+    /// Unbounded, and bounded in fact: `held` never passes [`WINDOW`], to
+    /// which each frame of data adds [`FRAME`] at least, and one `Finish` and
+    /// one `Abort` come beside them.
     inbox: mpsc::UnboundedSender<Act>,
+}
+
+impl Entry {
+    fn new(line: &Arc<Line>, inbox: mpsc::UnboundedSender<Act>) -> Self {
+        Self {
+            line: line.clone(),
+            may_send: MaySend::Data,
+            inbox,
+        }
+    }
+}
+
+/// What a frame of `bytes` bytes of data counts for.
+fn counted(bytes: usize) -> usize {
+    bytes + FRAME
 }
 
 struct Table {
     next: Option<u32>,
     /// The highest number the other end has opened. Each is used once.
     last_opened: u32,
+    /// Each connection until nothing of it is left at this end, what the
+    /// other end is still to be told of it included. So the number of them
+    /// bounds what the other end can make this one hold.
     open: HashMap<u32, Entry>,
     closed: bool,
 }
@@ -152,6 +197,9 @@ pub struct Mux {
     end: End,
     out: mpsc::Sender<Frame>,
     table: Arc<Mutex<Table>>,
+    /// Cancelled when the stream is gone: whatever a connection waits for
+    /// then, it ends.
+    closed: CancellationToken,
 }
 
 impl Mux {
@@ -167,6 +215,16 @@ impl Mux {
                 open: HashMap::new(),
                 closed: false,
             })),
+            closed: CancellationToken::new(),
+        }
+    }
+
+    /// Send a frame of `connection`, unless this end is closed first.
+    async fn send(&self, connection: u32, act: Act) -> io::Result<()> {
+        tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => Err(gone()),
+            sent = self.out.send(Frame { connection, act }) => sent.map_err(|_| gone()),
         }
     }
 
@@ -191,22 +249,12 @@ impl Mux {
             }
             let connection = table.next.ok_or_else(gone)?;
             table.next = connection.checked_add(2);
-            table.open.insert(
-                connection,
-                Entry {
-                    line: line.clone(),
-                    inbox: sender,
-                },
-            );
+            table.open.insert(connection, Entry::new(&line, sender));
             connection
         };
-        let open = Frame {
-            connection,
-            act: Act::Open(socket),
-        };
-        if self.out.send(open).await.is_err() {
+        if let Err(e) = self.send(connection, Act::Open(socket)).await {
             self.table.lock().open.remove(&connection);
-            return Err(gone());
+            return Err(e);
         }
         self.carry(connection, line, inbox, stream);
         Ok(())
@@ -230,13 +278,7 @@ impl Mux {
             table.last_opened = connection;
             let line = Line::new();
             let (sender, inbox) = mpsc::unbounded_channel();
-            table.open.insert(
-                connection,
-                Entry {
-                    line: line.clone(),
-                    inbox: sender,
-                },
-            );
+            table.open.insert(connection, Entry::new(&line, sender));
             return Ok(Some(Opened {
                 socket,
                 connection,
@@ -245,13 +287,24 @@ impl Mux {
             }));
         }
         // One that has ended here may still have frames on their way.
-        let Some(entry) = table.open.get(&connection) else {
+        let Some(entry) = table.open.get_mut(&connection) else {
             return Ok(None);
         };
+        let may_send = match &act {
+            Act::Data(_) | Act::Finish => entry.may_send == MaySend::Data,
+            Act::Open(_) | Act::Credit(_) | Act::Abort => entry.may_send != MaySend::Nothing,
+        };
+        if !may_send {
+            return Err(Violation::PastItsEnd(connection));
+        }
         match &act {
+            Act::Data(bytes) if bytes.is_empty() => {
+                return Err(Violation::EmptyData(connection));
+            }
             Act::Data(bytes) => {
-                let held = entry.line.held.fetch_add(bytes.len(), Ordering::AcqRel);
-                if held + bytes.len() > WINDOW {
+                let counted = counted(bytes.len());
+                let held = entry.line.held.fetch_add(counted, Ordering::AcqRel);
+                if held + counted > WINDOW {
                     return Err(Violation::PastItsWindow(connection));
                 }
             }
@@ -267,7 +320,9 @@ impl Mux {
                 entry.line.credit.add_permits(bytes);
                 return Ok(None);
             }
-            Act::Open(_) | Act::Finish | Act::Abort => {}
+            Act::Finish => entry.may_send = MaySend::NoData,
+            Act::Abort => entry.may_send = MaySend::Nothing,
+            Act::Open(_) => {}
         }
         // Its task may have just ended.
         let _ = entry.inbox.send(act);
@@ -284,12 +339,8 @@ impl Mux {
 
     /// End a connection the other end opened and this one could not connect.
     pub async fn refuse(&self, opened: Opened) {
+        let _ = self.send(opened.connection, Act::Abort).await;
         self.table.lock().open.remove(&opened.connection);
-        let abort = Frame {
-            connection: opened.connection,
-            act: Act::Abort,
-        };
-        let _ = self.out.send(abort).await;
     }
 
     /// End every connection: the stream is gone.
@@ -297,6 +348,12 @@ impl Mux {
         let mut table = self.table.lock();
         table.closed = true;
         table.open.clear();
+        self.closed.cancel();
+    }
+
+    /// Answers once this end is closed.
+    pub async fn closed(&self) {
+        self.closed.cancelled().await;
     }
 
     fn carry<S>(
@@ -310,17 +367,25 @@ impl Mux {
     {
         let out = self.out.clone();
         let table = self.table.clone();
+        let closed = self.closed.clone();
         tokio::spawn(async move {
-            let (read, write) = tokio::io::split(stream);
-            let done = tokio::try_join!(
-                send_on(connection, &line, read, &out),
-                write_on(connection, &line, write, inbox, &out),
-            );
-            table.lock().open.remove(&connection);
-            if done.is_err() {
-                let act = Act::Abort;
-                let _ = out.send(Frame { connection, act }).await;
+            let carried = async {
+                let (read, write) = tokio::io::split(stream);
+                let done = tokio::try_join!(
+                    send_on(connection, &line, read, &out),
+                    write_on(connection, &line, write, inbox, &out),
+                );
+                if done.is_err() {
+                    let act = Act::Abort;
+                    let _ = out.send(Frame { connection, act }).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = closed.cancelled() => {}
+                _ = carried => {}
             }
+            table.lock().open.remove(&connection);
         });
     }
 }
@@ -351,9 +416,10 @@ async fn send_on<R: AsyncRead>(
         let act = if n == 0 {
             Act::Finish
         } else {
-            let credit = line.credit.acquire_many(n as u32).await;
+            let counted = counted(n);
+            let credit = line.credit.acquire_many(counted as u32).await;
             credit.map_err(|_| gone())?.forget();
-            line.unanswered.fetch_add(n, Ordering::AcqRel);
+            line.unanswered.fetch_add(counted, Ordering::AcqRel);
             Act::Data(buf[..n].to_vec())
         };
         let frame = Frame { connection, act };
@@ -376,8 +442,9 @@ async fn write_on<W: AsyncWrite>(
         match inbox.recv().await {
             Some(Act::Data(bytes)) => {
                 write.write_all(&bytes).await?;
-                line.held.fetch_sub(bytes.len(), Ordering::AcqRel);
-                let act = Act::Credit(bytes.len() as u32);
+                let counted = counted(bytes.len());
+                line.held.fetch_sub(counted, Ordering::AcqRel);
+                let act = Act::Credit(counted as u32);
                 let frame = Frame { connection, act };
                 out.send(frame).await.map_err(|_| gone())?;
             }

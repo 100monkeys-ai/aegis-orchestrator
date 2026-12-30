@@ -189,10 +189,7 @@ impl SchemaRegistry {
             }
         };
 
-        let mut errors: Vec<String> = compiled
-            .iter_errors(&instance)
-            .map(|e| e.to_string())
-            .collect();
+        let mut errors = crate::domain::tenant_schema::mismatches(&compiled, &instance);
         // A workflow the schema admits is also held to what its parse
         // refuses, so validating says what registering would: an `approval`
         // on an action that touches nothing, a pattern that names no tool.

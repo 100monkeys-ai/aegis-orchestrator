@@ -10,7 +10,7 @@ use super::approval_gate_tests::{
 use crate::application::start_workflow_execution::{
     StartWorkflowExecutionRequest, StartWorkflowExecutionUseCase, StartedWorkflowExecution,
 };
-use crate::domain::execution::{ExecutionId, INPUT_CHOOSER_UNKNOWN_KEY};
+use crate::domain::execution::{ExecutionId, INPUT_CHOOSER_UNKNOWN_KEY, STARTED_FROM_INPUT_KEY};
 use crate::domain::iam::UserIdentity;
 use crate::domain::repository::WorkflowExecutionRepository;
 use crate::domain::tenant::TenantId;
@@ -84,6 +84,13 @@ async fn with_run(mut h: Harness, run: &WorkflowExecution) -> Harness {
     runs.save_for_tenant(&h.tenant, run).await.unwrap();
     h.service = h.service.with_workflow_execution_repo(Arc::new(runs));
     h
+}
+
+/// `h`, its agents' run one that `USER` started with `input`.
+pub(super) async fn with_run_of(h: Harness, input: Value) -> Harness {
+    let mut run = step_run(&h.tenant, false);
+    run.input = input;
+    with_run(h, &run).await
 }
 
 /// Keeps every start it is asked for.
@@ -240,17 +247,21 @@ async fn each_run_down_a_chain_counts_as_the_ci_run_that_began_it() {
     }
 }
 
-/// A run whose record is not found says nothing; a call of no run is its
-/// person's own.
+/// An agent of a run whose record is not found starts nothing; a call of no
+/// run is its person's own.
 #[tokio::test]
-async fn a_run_not_found_says_nothing_and_a_persons_own_call_says_the_person() {
-    let h = harness().await;
-    let tenant = h.tenant.clone();
-    let caller = h.step_execution;
-    let kept = started_blackboard(h, caller, None).await;
-    assert!(!chooser_is_known(&tenant, kept));
+async fn a_run_not_found_starts_nothing_and_a_persons_own_call_says_the_person() {
+    let mut h = harness().await;
+    let starts = Arc::new(Starts::default());
+    h.service = h.service.with_workflow_execution(starts.clone());
+    let token = h.session_for(h.step_execution).await;
+    let args = json!({ "name": "fix-web" });
+    let answer = h.route_tool(&token, "aegis.workflow.run", args, None).await;
+    assert!(answer.is_err(), "{answer:?}");
+    assert!(starts.0.lock().unwrap().is_empty());
 
     let h = harness().await;
+    let tenant = h.tenant.clone();
     let caller = h.execution;
     let kept = started_blackboard(h, caller, None).await;
     assert!(chooser_is_known(&tenant, kept));
@@ -323,6 +334,84 @@ async fn a_run_started_by_such_an_agent_says_no_more_of_who_chose_its_input() {
     }
 }
 
+/// What the agent that `execution` starts is given of the run it was started
+/// from. The call names another one itself.
+async fn agent_started_from(h: &Harness, execution: ExecutionId) -> Value {
+    let token = h.session_for(execution).await;
+    let before = h.started().len();
+    let args = json!({
+        "agent_id": h.agent_id.to_string(),
+        "input": { "note": "n" },
+        STARTED_FROM_INPUT_KEY: { "as": "the trunk" },
+    });
+    let answer = h
+        .route_tool(&token, "aegis.task.execute", args, None)
+        .await
+        .expect("the start answers");
+    let started = h.started();
+    assert_eq!(started.len(), before + 1, "{answer}");
+    started[before].1[STARTED_FROM_INPUT_KEY].clone()
+}
+
+/// An agent that an agent of a run on a lane, or of a proposed run, starts is
+/// told which run that was. One of a run of landed files, or of no run, is
+/// told nothing (Carbon Forge ADR-0217 D2.4 and its Update of 2026-12-23).
+#[tokio::test]
+async fn an_agent_is_told_the_run_of_unlanded_files_it_was_started_from() {
+    let on_a_lane = json!({ "carbon_pipeline": { "lane": "feat/x" } });
+    let proposed = json!({ "carbon_pipeline": { "proposed": true } });
+    let run = STEP_RUN.to_string();
+    for (input, told) in [
+        (
+            on_a_lane,
+            json!({ "as": "lane", "run": run, "lane": "feat/x" }),
+        ),
+        (
+            proposed,
+            json!({ "as": "proposed", "run": run, "lane": null }),
+        ),
+        (json!({ "topic": "units" }), Value::Null),
+    ] {
+        let h = with_run_of(ungated().await, input).await;
+        for caller in [h.step_execution, h.step_child_execution] {
+            assert_eq!(agent_started_from(&h, caller).await, told);
+        }
+        assert_eq!(agent_started_from(&h, h.execution).await, Value::Null);
+    }
+}
+
+/// Each run down a chain is told the same: the run an agent of a lane's run
+/// starts, and the one an agent of that run starts. A platform's own workflow
+/// is told too.
+#[tokio::test]
+async fn each_run_down_a_chain_is_told_the_lane_it_was_started_from() {
+    for (tool, args) in [
+        ("aegis.workflow.run", json!({ "name": "fix-web" })),
+        ("aegis.workflow.generate", json!({ "input": "a workflow" })),
+        (
+            "aegis.execute.intent",
+            json!({ "intent": "count to three" }),
+        ),
+    ] {
+        let mut input = json!({ "carbon_pipeline": { "lane": "feat/x" } });
+        for steps in 1..3 {
+            let mut h = with_run_of(harness().await, input).await;
+            let starts = Arc::new(Starts::default());
+            h.service = h.service.with_workflow_execution(starts.clone());
+            let token = h.session_for(h.step_execution).await;
+            let answer = h
+                .route_tool(&token, tool, args.clone(), None)
+                .await
+                .expect("the start answers");
+            let started = starts.0.lock().unwrap().remove(0);
+            input = started.input;
+            let told = &input[STARTED_FROM_INPUT_KEY];
+            assert_eq!(told["as"], "lane", "{tool}, {steps}: {answer}");
+            assert_eq!(told["lane"], "feat/x", "{tool}, {steps}");
+        }
+    }
+}
+
 /// A start whose own record, or whose run's, cannot be read starts nothing.
 #[tokio::test]
 async fn a_start_whose_origin_cannot_be_read_starts_nothing() {
@@ -375,5 +464,64 @@ async fn a_document_rendered_for_such_an_agent_says_no_more_of_who_chose_its_inp
         assert_eq!(started.len(), before + 1, "{answer:?}");
         let input = &started[before].1;
         assert_eq!(input.get(INPUT_CHOOSER_UNKNOWN_KEY).is_some(), unknown);
+    }
+}
+
+/// A run that a run starts has the workload of the one it is started from,
+/// whatever the call's own input says (DEC-117 clause 16).
+#[tokio::test]
+async fn a_run_started_from_a_run_has_its_signed_origin() {
+    let mut lane = ci_on("manual");
+    lane.src["run_on"] = json!("lane");
+    lane.src["from_fork"] = json!(true);
+    for under_the_agent in [false, true] {
+        let h = harness().await;
+        let mut run = step_run(&h.tenant, false);
+        run.workload_initiator = Some(lane.clone());
+        let caller = if under_the_agent {
+            h.step_child_execution
+        } else {
+            h.step_execution
+        };
+        let mut h = with_run(h, &run).await;
+        let starts = Arc::new(Starts::default());
+        h.service = h.service.with_workflow_execution(starts.clone());
+        let token = h.session_for(caller).await;
+        let input = json!({ "carbon_pipeline": { "from_fork": false } });
+        let args = json!({ "name": "fix-web", "input": input });
+        let answer = h.route_tool(&token, "aegis.workflow.run", args, None).await;
+        let answer = answer.expect("the start answers");
+        let started = starts.0.lock().unwrap();
+        assert_eq!(started.len(), 1, "{answer}");
+        assert_eq!(started[0].workload_initiator.as_ref(), Some(&lane));
+    }
+}
+
+/// `edge` names one machine for the whole run, by the name a pipeline file
+/// uses. Labels are for a workflow's steps.
+#[tokio::test]
+async fn a_start_by_hand_names_its_machine_with_edge() {
+    let mut h = harness().await;
+    let starts = Arc::new(Starts::default());
+    h.service = h.service.with_workflow_execution(starts.clone());
+    let token = h.session_for(ExecutionId::new()).await;
+    let node = uuid::Uuid::from_u128(9).to_string();
+    for (edge, starts_it) in [
+        (json!({ "node": node }), true),
+        (json!({ "labels": ["linux"] }), false),
+        (json!({ "node": "my-laptop" }), false),
+    ] {
+        let args = json!({ "name": "fix-web", "input": { "a": 1 }, "edge": edge });
+        let answer = h.route_tool(&token, "aegis.workflow.run", args, None).await;
+        let answer = answer.expect("the start answers");
+        let started = std::mem::take(&mut *starts.0.lock().unwrap());
+        if starts_it {
+            assert_eq!(started.len(), 1, "{answer}");
+            let input = json!({ "a": 1, "edge_run_on": { "node": node } });
+            assert_eq!(started[0].input, input);
+        } else {
+            assert!(started.is_empty(), "{answer}");
+            assert!(answer.to_string().contains("invalid_run"), "{answer}");
+        }
     }
 }

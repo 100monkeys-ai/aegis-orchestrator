@@ -50,7 +50,9 @@ use aegis_orchestrator_core::domain::credential::{
     GrantTarget, MailSecurity, MailboxSettings,
 };
 use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
-use aegis_orchestrator_core::domain::secrets::{AccessContext, SensitiveString};
+use aegis_orchestrator_core::domain::secrets::{
+    is_path_segment, AccessContext, SecretsError, SensitiveString,
+};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::vault_audit::{
     append_after_act, BindingAuditState, VaultAction, VaultAuditRow, VaultAuditSink, VaultCaller,
@@ -2452,13 +2454,30 @@ pub(crate) struct ListSecretsQuery {
     prefix: String,
 }
 
-/// Whether `prefix` names a folder of the engine: no leading `/` and no `.`
-/// or `..` segment, so a listing never leaves the engine it names.
+/// Whether `prefix` names a folder of the engine: the root (empty), or names
+/// ([`is_path_segment`]) separated by `/`, with at most one trailing `/`.
+///
+/// The store's own rule (`check_store_path`) is wider: it also takes `:`,
+/// `@`, `+`, `=`, `,` and `~`. A path with one of these is read, written and
+/// deleted at `/v1/secrets/{path}`, but a folder with one is not listed by
+/// its own prefix.
 fn is_secret_prefix(prefix: &str) -> bool {
-    !prefix.starts_with('/')
-        && prefix
+    prefix.is_empty()
+        || prefix
+            .strip_suffix('/')
+            .unwrap_or(prefix)
             .split('/')
-            .all(|segment| segment != "." && segment != "..")
+            .all(is_path_segment)
+}
+
+/// The answer to a `/v1/secrets` call the secret store did not carry out: 400
+/// for a path it does not take, else 500.
+fn secret_failure_answer(error: SecretsError) -> Response {
+    let status = match &error {
+        SecretsError::InvalidPath(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({"error": error.to_string()}))).into_response()
 }
 
 /// `GET /v1/secrets?prefix=<prefix>` — the platform's secret paths directly
@@ -2497,11 +2516,7 @@ pub(crate) async fn list_secrets_handler(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => secret_failure_answer(e),
     }
 }
 
@@ -2519,10 +2534,14 @@ pub(crate) async fn get_secret_handler(
         Err(r) => return r,
     };
 
-    let sm = &state.secrets_manager;
     let ctx = AccessContext::system(&identity.sub);
+    secret_fields_answer(&state.secrets_manager, &path, &ctx).await
+}
 
-    match sm.read_secret(PLATFORM_SECRETS_ENGINE, &path, &ctx).await {
+/// What `GET /v1/secrets/{path}` answers an operator: the field names at
+/// `path`.
+async fn secret_fields_answer(sm: &SecretsManager, path: &str, ctx: &AccessContext) -> Response {
+    match sm.read_secret(PLATFORM_SECRETS_ENGINE, path, ctx).await {
         Ok(data) => {
             // Return field keys only — never expose raw secret values over REST.
             let fields: Vec<&String> = data.keys().collect();
@@ -2535,16 +2554,12 @@ pub(crate) async fn get_secret_handler(
             )
                 .into_response()
         }
-        Err(aegis_orchestrator_core::domain::secrets::SecretsError::SecretNotFound { .. }) => (
+        Err(SecretsError::SecretNotFound { .. }) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "Secret not found", "path": path})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => secret_failure_answer(e),
     }
 }
 
@@ -2628,11 +2643,7 @@ pub(crate) async fn write_secret_handler(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => secret_failure_answer(e),
     }
 }
 
@@ -2669,11 +2680,7 @@ pub(crate) async fn delete_secret_handler(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => secret_failure_answer(e),
     }
 }
 
@@ -4494,6 +4501,61 @@ mod oauth_callback_answer_tests {
 }
 
 #[cfg(test)]
+mod secret_prefix_tests {
+    use super::is_secret_prefix;
+
+    /// A prefix is a folder of the engine: segments of letters, digits, `_`,
+    /// `-` and `.`, as a `secret:` reference names them. Anything else is
+    /// answered 400 at `GET /v1/secrets?prefix=`.
+    #[test]
+    fn a_prefix_names_a_folder_in_plain_segments() {
+        for prefix in [
+            "%2e%2e/x/",
+            "a/%2E%2E/",
+            "a/%2e/",
+            "a%2fb/",
+            "a\\..\\b/",
+            "../a/",
+            "./",
+            "/a/",
+            "/",
+            "a//b/",
+            "a//",
+            ".\t./",
+            ".\n./",
+            ".\r./",
+            "\t../",
+            "..\t/",
+            ".\t/",
+            "a/.\t./b/",
+            "a\0b/",
+            "a\u{7f}b/",
+            "a\u{85}b/",
+            "a b/",
+            "a?b/",
+            "a#b/",
+            "a\u{ff0e}\u{ff0e}/",
+            // The store takes these two in a path; a folder to list does not.
+            "repo:org/",
+            "org@host/",
+        ] {
+            assert!(!is_secret_prefix(prefix), "{prefix:?} was admitted");
+        }
+        for prefix in [
+            "",
+            "mcp-tools",
+            "mcp-tools/",
+            "mcp-tools/gmail/",
+            "a.b/c-d_e/",
+            "...",
+            ".a/a./",
+        ] {
+            assert!(is_secret_prefix(prefix), "{prefix:?} was refused");
+        }
+    }
+}
+
+#[cfg(test)]
 mod vault_value_route_tests {
     //! `POST /v1/credentials/{id}/value` (AEGIS ADR-150 V3) and the vault's
     //! audit rows (V7), driven through the daemon's real authentication
@@ -4502,9 +4564,9 @@ mod vault_value_route_tests {
 
     use super::tests::{InMemoryBindings, InMemoryMemberships};
     use super::{
-        credentials_api_keys_router, credentials_by_id_router, secrets_by_path_router,
-        secrets_list_router, CredentialsApiKeysState, CredentialsByIdState, SecretsByPathState,
-        SecretsListState, PLATFORM_SECRETS_ENGINE,
+        credentials_api_keys_router, credentials_by_id_router, secret_fields_answer,
+        secrets_by_path_router, secrets_list_router, CredentialsApiKeysState, CredentialsByIdState,
+        SecretsByPathState, SecretsListState, PLATFORM_SECRETS_ENGINE,
     };
     use crate::daemon::handlers::test_support::{
         consumer, identity_provider, operator, send, send_with_headers, serve, service_account,
@@ -5215,6 +5277,56 @@ mod vault_value_route_tests {
             assert_eq!(row.after_state["caller"], json!("operator"));
             assert!(!format!("{row:?}").contains(VALUE));
         }
+    }
+
+    /// A path that is not made of names is the caller's mistake: `GET`, `PUT`
+    /// and `DELETE /v1/secrets/{path}` answer 400 without repeating it, as
+    /// the listing does for its prefix, and no row is written. A path the
+    /// store takes is written, read and deleted as before.
+    #[tokio::test]
+    async fn a_secret_path_that_is_not_names_is_answered_400() {
+        let sm = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(EventBus::new(16)),
+        ));
+        let audit = Arc::new(InMemoryVaultAuditSink::new());
+        let router = secrets_by_path_router(SecretsByPathState {
+            secrets_manager: sm.clone(),
+            audit: audit.clone(),
+        });
+        let rows: Vec<_> = tokens()
+            .into_iter()
+            .map(|(token, id)| (token, id, SCOPES))
+            .collect();
+        let base = serve(router, Some(identity_provider(&rows)), None).await;
+        let ctx = aegis_orchestrator_core::domain::secrets::AccessContext::system("test");
+        let write = Some(json!({"data": {"field": VALUE}}));
+
+        for (sent, path) in [
+            ("odd%20name", "odd name"),
+            ("folder%2F%2Fname", "folder//name"),
+            ("folder%2F", "folder/"),
+            ("50%25", "50%"),
+        ] {
+            let route = format!("/v1/secrets/{sent}");
+            for (method, body) in [(Method::PUT, &write), (Method::DELETE, &None)] {
+                let (status, body) = send(&base, &method, &route, body, Some("admin-token")).await;
+                assert_eq!(status, 400, "{method} {path:?}: {body}");
+                let error = body["error"].as_str().expect("a sentence");
+                assert!(!error.contains(path), "{method} repeats it: {error}");
+            }
+            let read = secret_fields_answer(&sm, path, &ctx).await;
+            assert_eq!(read.status(), 400, "GET {path:?}");
+        }
+        assert!(audit.rows().await.is_empty(), "a refused act wrote a row");
+
+        let route = "/v1/secrets/repo:org@host";
+        let (status, body) = send(&base, &Method::PUT, route, &write, Some("admin-token")).await;
+        assert_eq!(status, 200, "{body}");
+        let read = secret_fields_answer(&sm, "repo:org@host", &ctx).await;
+        assert_eq!(read.status(), 200);
+        let (status, body) = send(&base, &Method::DELETE, route, &None, Some("admin-token")).await;
+        assert_eq!(status, 200, "{body}");
     }
 
     /// `GET /v1/secrets?prefix=` (AEGIS ADR-150 V8), merged the way

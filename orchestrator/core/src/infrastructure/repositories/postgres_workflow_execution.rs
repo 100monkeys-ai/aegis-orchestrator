@@ -175,15 +175,15 @@ impl PostgresWorkflowExecutionRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
-}
 
-#[async_trait]
-impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
-    async fn save_for_tenant(
+    /// Save `execution`, with `only_pending` over no record but a pending
+    /// one. Answers whether it was saved.
+    async fn upsert(
         &self,
         tenant_id: &TenantId,
         execution: &WorkflowExecution,
-    ) -> Result<(), RepositoryError> {
+        only_pending: bool,
+    ) -> Result<bool, RepositoryError> {
         let input_json = serde_json::to_value(&execution.input)
             .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
 
@@ -207,7 +207,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         let final_output_json = execution.final_output.clone();
 
         // Only the saving tenant's own run is updated (ADR-056;
-        // aegis-architecture ITEM-315): the last line of the statement.
+        // aegis-architecture ITEM-315): the end of the statement.
         let saved = sqlx::query(
             r#"
             INSERT INTO workflow_executions (
@@ -269,6 +269,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 -- The context the run started under is never changed, nor is
                 -- what its version's registration had acknowledged by then.
             WHERE workflow_executions.tenant_id = EXCLUDED.tenant_id
+              AND (NOT $21::boolean OR workflow_executions.status = 'pending')
             "#,
         )
         .bind(execution.id.0)
@@ -312,14 +313,34 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         )
         .bind(&execution.security_context_name)
         .bind(execution.edge_id)
+        .bind(only_pending)
         .execute(&self.pool)
         .await
         .map_err(|e| {
             RepositoryError::Database(format!("Failed to save workflow execution: {e}"))
         })?;
+        Ok(saved.rows_affected() != 0)
+    }
+}
+
+#[async_trait]
+impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
+    async fn save_started(
+        &self,
+        tenant_id: &TenantId,
+        execution: &WorkflowExecution,
+    ) -> Result<bool, RepositoryError> {
+        self.upsert(tenant_id, execution, true).await
+    }
+
+    async fn save_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        execution: &WorkflowExecution,
+    ) -> Result<(), RepositoryError> {
         // An id of another tenant's run affects no row: refused, never a
         // silent success (aegis-architecture ITEM-315).
-        if saved.rows_affected() == 0 {
+        if !self.upsert(tenant_id, execution, false).await? {
             return Err(RepositoryError::NotFound(format!(
                 "workflow execution {} is not tenant {}'s; nothing was saved",
                 execution.id,
@@ -375,6 +396,45 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         .await
         .map_err(|e| RepositoryError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    async fn claim_edge_host(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        edge: uuid::Uuid,
+    ) -> Result<bool, RepositoryError> {
+        let failed = |e: sqlx::Error| RepositoryError::Database(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // One claim of a host at a time: two runs that ask at once would each
+        // see it free.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("edge-host:{edge}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        let claimed = sqlx::query(
+            r#"
+            UPDATE workflow_executions
+            SET edge_id = $3, last_transition_at = NOW()
+            WHERE tenant_id = $1 AND id = $2 AND status = 'pending'
+              -- Its own claim again, when the first one's answer was lost.
+              AND (edge_id IS NULL OR edge_id = $3)
+              AND NOT EXISTS (
+                  SELECT 1 FROM workflow_executions other
+                  WHERE other.edge_id = $3 AND other.id <> $2 AND other.tenant_id = $1
+                    AND other.status IN ('pending', 'running')
+              )
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(execution_id.0)
+        .bind(edge)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(claimed.rows_affected() == 1)
     }
 
     async fn update_temporal_linkage_for_tenant(
@@ -823,6 +883,53 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         Ok(records)
     }
 
+    async fn find_step_events(
+        &self,
+        id: ExecutionId,
+    ) -> Result<Vec<crate::domain::workflow::WorkflowExecutionEventRecord>, RepositoryError> {
+        // A page follows a run by asking every few seconds, and an event can
+        // hold the whole blackboard: only what the steps say is read.
+        let rows = sqlx::query(
+            r#"
+            SELECT sequence_number, event_type, iteration_number, created_at,
+                   jsonb_build_object(
+                       'timestamp', event_payload->'timestamp',
+                       'state_name', event_payload->'state_name',
+                       'parent_state_name', event_payload->'parent_state_name',
+                       'child_execution_id', event_payload->'child_execution_id',
+                       'error', event_payload->'error',
+                       'output', jsonb_build_object(
+                           'status', event_payload->'output'->'status',
+                           'error', event_payload->'output'->'error'
+                       )
+                   ) AS event_payload
+            FROM execution_events
+            WHERE execution_id = $1 AND sequence_number < $2 AND event_type = ANY($3)
+            ORDER BY sequence_number ASC
+            "#,
+        )
+        .bind(id.0)
+        .bind(crate::domain::repository::LOCAL_SEQUENCE_START)
+        .bind(crate::domain::repository::STEP_EVENT_TYPES.to_vec())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(format!("Failed to query step events: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let iteration_number: Option<i16> = row.get("iteration_number");
+                crate::domain::workflow::WorkflowExecutionEventRecord {
+                    sequence: row.get("sequence_number"),
+                    event_type: row.get("event_type"),
+                    state_name: None,
+                    iteration_number: iteration_number.map(|n| n as u8),
+                    payload: row.get("event_payload"),
+                    recorded_at: row.get("created_at"),
+                }
+            })
+            .collect())
+    }
+
     async fn find_running_with_latest_event_for_tenant(
         &self,
         tenant_id: &TenantId,
@@ -1172,6 +1279,45 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             });
         }
         Ok(executions)
+    }
+
+    async fn list_active(
+        &self,
+        tenant_id: Option<&TenantId>,
+        workflow_id: Option<WorkflowId>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, tenant_id
+            FROM workflow_executions
+            WHERE status IN ('pending', 'running')
+              AND ($1::text IS NULL OR tenant_id = $1)
+              AND ($2::uuid IS NULL OR workflow_id = $2)
+            ORDER BY started_at DESC
+            LIMIT $3 OFFSET $4
+            "#,
+        )
+        .bind(tenant_id.map(|tenant| tenant.as_str()))
+        .bind(workflow_id.map(|workflow| workflow.0))
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut active = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: uuid::Uuid = row.get("id");
+            let tenant: String = row.get("tenant_id");
+            let tenant = TenantId::from_string(&tenant).map_err(|e| {
+                RepositoryError::Serialization(format!("Invalid tenant_id in database: {e}"))
+            })?;
+            // A run that ended in between is answered as it now is.
+            active.extend(self.find_by_id_for_tenant(&tenant, ExecutionId(id)).await?);
+        }
+        Ok(active)
     }
 
     async fn list_paginated_all(

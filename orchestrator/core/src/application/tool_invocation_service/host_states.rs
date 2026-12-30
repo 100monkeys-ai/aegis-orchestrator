@@ -553,6 +553,28 @@ const HOST_ACTION_GATE_TOOLS: [(&str, &str); 3] = [
 const TEAM_HOST_STATE_STEP_REFUSED: &str =
     "In a team's workspace only a run of the team's owner or an admin can apply a host state.";
 
+/// Why a proposed run's step applying a host state is refused (Carbon Forge
+/// ADR-0217 D2.4).
+const PROPOSED_RUN_APPLIES_NO_HOST_STATE: &str =
+    "This run is a proposed change, and a proposed run applies no host state: land it first.";
+
+/// Why a step is refused that makes a version of a host state, or applies one
+/// that names a secret, in a run that carries a lane's code or whose token does
+/// not say where its files come from (Carbon Forge ADR-0217, Update of
+/// 2026-12-23, C1, C4).
+const LANE_RUN_KEEPS_TO_SAVED_STATES: &str =
+    "This run is not known to run landed files. Such a run makes no version of a host state, \
+     and applies none that names a secret: land the lane, then run it from the trunk or a cut.";
+
+/// Why a shadow run's step applying a host state is refused (Carbon Forge
+/// ADR-0229 D1.3).
+const SHADOW_RUN_APPLIES_NO_HOST_STATE: &str =
+    "This run shadows its tree's old CI, and a shadow run applies no host state.";
+
+/// Why an approved step whose run's record could not be read is not run.
+const APPROVED_RUN_NOT_READ: &str =
+    "nothing was changed: the run this approval is for could not be read; ask for it again";
+
 fn host_action_gate_tool(action: &str) -> Option<&'static str> {
     HOST_ACTION_GATE_TOOLS
         .iter()
@@ -765,6 +787,25 @@ impl ToolInvocationService {
         }
     }
 
+    /// Say in a run's status what it waits for, through `waiting` (DEC-117
+    /// clause 16). Wired once at startup; a second call is ignored.
+    pub fn set_waiting_runs(
+        &self,
+        waiting: Arc<crate::application::edge::run_placement::WaitingRuns>,
+    ) {
+        let _ = self.waiting_runs.set(waiting);
+    }
+
+    /// `{since, sentence}` while `run` waits for a runner that is off or
+    /// busy, as a run's status answers it, else `None`.
+    pub async fn waiting_for_runner(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+    ) -> Option<Value> {
+        self.waiting_runs.get()?.of(tenant, run).await
+    }
+
     /// The states of `run` that have no room on a server yet, as a run's
     /// status answers them. A state waits as a whole, so `step`, which names
     /// one of its containers, is null.
@@ -897,6 +938,12 @@ impl ToolInvocationService {
         if action == HOST_ACTION_OUTCOME {
             return self.host_action_outcome(tenant, run, &person, &args).await;
         }
+        if let Some(refused) = self
+            .refuse_apply_by_origin(tenant, action, &args, &execution)
+            .await
+        {
+            return refused;
+        }
         if let Some(refused) = self.refuse_team_release(tenant, action, &execution).await {
             return refused;
         }
@@ -926,6 +973,46 @@ impl ToolInvocationService {
             &principal,
         )
         .await
+    }
+
+    /// The refusal of `action` when it applies a host state its run may not, by
+    /// where the run's files come from; `None` when it may go on. A proposed
+    /// run and a shadow run apply none. A run that carries a lane's code makes
+    /// no version of one, by a file of its tree or by `vars`, and applies none
+    /// that names a secret or that cannot be read.
+    async fn refuse_apply_by_origin(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        action: &str,
+        args: &serde_json::Map<String, Value>,
+        execution: &crate::domain::workflow::WorkflowExecution,
+    ) -> Option<HostActionAnswer> {
+        use crate::domain::proposed_run::{carries_lane_code, is_proposed};
+        if action != "host_state_apply" {
+            return None;
+        }
+        let workload = execution.workload_initiator.as_ref();
+        if is_proposed(&execution.input) {
+            return Some(HostActionAnswer::refused(
+                PROPOSED_RUN_APPLIES_NO_HOST_STATE,
+            ));
+        }
+        if workload.is_some_and(|workload| workload.shadows()) {
+            return Some(HostActionAnswer::refused(SHADOW_RUN_APPLIES_NO_HOST_STATE));
+        }
+        if !carries_lane_code(&execution.input, workload) {
+            return None;
+        }
+        let refused = Some(HostActionAnswer::refused(LANE_RUN_KEEPS_TO_SAVED_STATES));
+        if args.contains_key("path") || args.contains_key("vars") {
+            return refused;
+        }
+        let name = args.get("name").and_then(Value::as_str)?;
+        match self.host_state_service.as_ref()?.get(tenant, name).await {
+            Ok(state) if state.manifest.spec.secrets.is_empty() => None,
+            Ok(_) => refused,
+            Err(e) => Some(HostActionAnswer::refused(apply_refusal(e))),
+        }
     }
 
     /// ADR-111 clause 8: in a team's workspace a daemon release step is the
@@ -1293,12 +1380,20 @@ impl ToolInvocationService {
             .iter()
             .find(|(_, tool)| *tool == request.tool_name)
             .map(|(action, _)| *action)?;
-        let execution = self
+        let found = self
             .workflow_execution_repo
             .as_ref()?
             .find_by_id_for_tenant(&request.tenant_id, request.execution_id)
-            .await
-            .ok()??;
+            .await;
+        let execution = match found {
+            Ok(found) => found?,
+            // Whose step it is cannot be told, so it is not run.
+            Err(e) => {
+                tracing::warn!(error = %e, "the run of an approved step could not be read");
+                let refused = HostActionAnswer::refused(APPROVED_RUN_NOT_READ);
+                return Some(Ok(refused.to_value()));
+            }
+        };
         if execution.initiating_user_sub.as_deref() != Some(request.user_sub.as_str()) {
             return None;
         }
@@ -1309,6 +1404,12 @@ impl ToolInvocationService {
                 .await
         {
             let refused = HostActionAnswer::refused(HOST_ADMIN_STEP_ASKS_A_MANAGER);
+            return Some(Ok(refused.to_value()));
+        }
+        if let Some(refused) = self
+            .refuse_apply_by_origin(&request.tenant_id, action, step, &execution)
+            .await
+        {
             return Some(Ok(refused.to_value()));
         }
         // The role is the person's now, not when the step was stored.

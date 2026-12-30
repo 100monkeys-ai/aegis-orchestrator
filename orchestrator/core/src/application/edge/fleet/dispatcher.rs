@@ -103,7 +103,6 @@ impl FleetDispatcher {
             fleet_command_id: inv.fleet_command_id,
             tenant_id: inv.tenant_id.clone(),
             cancel_tx: cancel_tx.clone(),
-            per_node_command_ids: dashmap::DashMap::new(),
         }
     }
 
@@ -262,6 +261,9 @@ impl FleetDispatcher {
             security_context_name: inv.security_context_name.clone(),
             user_seal_envelope: inv.user_seal_envelope.clone(),
             deadline: inv.policy.per_target_deadline,
+            // A cancel, or a sibling's failure under FailFast, drops the
+            // dispatch below; the edge is then told to stop.
+            stop_if_abandoned: true,
         };
         let dispatch = self.dispatch.clone();
         let dispatch_fut = async move { dispatch.dispatch(req).await };
@@ -367,6 +369,167 @@ fn accumulate(s: &mut FleetSummary, o: &NodeOutcome, fp: &FailurePolicy) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::edge::fleet::cancel::{CancelFleetService, FleetCancelAuthority};
+    use crate::domain::cluster::NodePeerStatus;
+    use crate::domain::edge::{
+        EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository,
+    };
+    use crate::infrastructure::aegis_cluster_proto::edge_command::Command as OutCmd;
+    use crate::infrastructure::aegis_cluster_proto::EdgeCommand;
+    use crate::infrastructure::edge::command_seal::tests::test_signer;
+    use crate::infrastructure::edge::command_seal::verify_cancel;
+    use crate::infrastructure::edge::EdgeConnectionRegistry;
+    use std::time::Duration;
+
+    /// The one edge these tests dispatch to.
+    struct OneEdge(EdgeDaemon);
+
+    #[async_trait::async_trait]
+    impl EdgeDaemonRepository for OneEdge {
+        async fn upsert(&self, _: &EdgeDaemon) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get(&self, id: &NodeId) -> anyhow::Result<Option<EdgeDaemon>> {
+            Ok((&self.0.node_id == id).then(|| self.0.clone()))
+        }
+        async fn list_by_tenant(&self, _: &TenantId) -> anyhow::Result<Vec<EdgeDaemon>> {
+            Ok(vec![self.0.clone()])
+        }
+        async fn list_all(&self) -> anyhow::Result<Vec<EdgeDaemon>> {
+            Ok(vec![self.0.clone()])
+        }
+        async fn update_status(&self, _: &NodeId, _: NodePeerStatus) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn record_heartbeat(&self, _: &NodeId) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn update_tags(&self, _: &NodeId, _: &[String]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn update_display_name(&self, _: &NodeId, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn update_capabilities(
+            &self,
+            _: &NodeId,
+            _: &EdgeCapabilities,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn update_public_key(&self, _: &NodeId, _: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete(&self, _: &NodeId) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn one_edge(tenant: &TenantId) -> OneEdge {
+        OneEdge(EdgeDaemon {
+            node_id: NodeId::new(),
+            tenant_id: tenant.clone(),
+            public_key: vec![0; 32],
+            capabilities: EdgeCapabilities::default(),
+            status: NodePeerStatus::Active,
+            connection: EdgeConnectionState::Disconnected {
+                since: chrono::Utc::now(),
+            },
+            last_heartbeat_at: None,
+            enrolled_at: chrono::Utc::now(),
+            display_name: "edge".into(),
+        })
+    }
+
+    async fn next(commands: &mut mpsc::Receiver<EdgeCommand>) -> OutCmd {
+        tokio::time::timeout(Duration::from_secs(5), commands.recv())
+            .await
+            .expect("the edge was sent nothing")
+            .expect("the edge's stream closed")
+            .command
+            .expect("an empty command")
+    }
+
+    /// zaru ITEM-819 (ADR-117: a fleet cancel is broadcast to every
+    /// in-flight per-node command): the host running the command is sent a
+    /// cancel naming it. It used to be sent nothing, and ran on.
+    #[tokio::test]
+    async fn a_cancelled_fleet_command_is_cancelled_on_the_edge_running_it() {
+        let tenant = TenantId::from_realm_slug("owner").unwrap();
+        let edge = one_edge(&tenant);
+        let node_id = edge.0.node_id;
+        let streams = EdgeConnectionRegistry::new();
+        let (to_edge, mut commands) = mpsc::channel(8);
+        let _stream = streams.register(node_id, to_edge);
+        let dispatch = DispatchToEdgeService::new(Arc::new(edge), streams.clone());
+        dispatch.set_command_signer(test_signer());
+        let fleets = FleetRegistry::new();
+        let dispatcher = Arc::new(FleetDispatcher::new(Arc::new(dispatch), fleets.clone()));
+        let fleet_command_id = FleetCommandId(uuid::Uuid::new_v4());
+        let _events = dispatcher.spawn(FleetInvocation {
+            fleet_command_id,
+            tenant_id: tenant.clone(),
+            tool_name: "cmd.run".into(),
+            args: Struct::default(),
+            security_context_name: "build".into(),
+            user_seal_envelope: SealEnvelope::default(),
+            resolved: vec![node_id],
+            policy: FleetDispatchPolicy::default(),
+        });
+        let OutCmd::InvokeTool(running) = next(&mut commands).await else {
+            panic!("the first command is not the tool call");
+        };
+
+        let service = CancelFleetService::new(fleets);
+        assert!(
+            service
+                .cancel(fleet_command_id, FleetCancelAuthority::Tenant(&tenant))
+                .await
+        );
+        let OutCmd::Cancel(cancel) = next(&mut commands).await else {
+            panic!("the edge was sent something other than a cancel");
+        };
+        assert_eq!(cancel.command_id, running.command_id);
+        assert_eq!(
+            verify_cancel(
+                Some(&test_signer().pinned_keys_document()),
+                &node_id.to_string(),
+                &cancel
+            ),
+            Ok(()),
+            "the edge acts only on a sealed cancel"
+        );
+    }
+
+    /// A call that is not a fleet's keeps running when its caller goes away:
+    /// only a fleet command asks to be stopped with its caller.
+    #[tokio::test]
+    async fn a_dropped_call_that_is_not_a_fleets_is_left_to_finish() {
+        let tenant = TenantId::from_realm_slug("owner").unwrap();
+        let edge = one_edge(&tenant);
+        let node_id = edge.0.node_id;
+        let streams = EdgeConnectionRegistry::new();
+        let (to_edge, mut commands) = mpsc::channel(8);
+        let _stream = streams.register(node_id, to_edge);
+        let dispatch = DispatchToEdgeService::new(Arc::new(edge), streams.clone());
+        dispatch.set_command_signer(test_signer());
+        let call = dispatch.dispatch(DispatchRequest {
+            node_id,
+            tenant_id: tenant,
+            tool_name: "cmd.run".into(),
+            args: Struct::default(),
+            security_context_name: "build".into(),
+            user_seal_envelope: SealEnvelope::default(),
+            deadline: Duration::from_secs(60),
+            stop_if_abandoned: false,
+        });
+        tokio::select! {
+            _ = call => panic!("nothing answered the call"),
+            sent = next(&mut commands) => assert!(matches!(sent, OutCmd::InvokeTool(_))),
+        }
+        let more = tokio::time::timeout(Duration::from_millis(200), commands.recv()).await;
+        assert!(more.is_err(), "a dropped call sent the edge {more:?}");
+    }
 
     #[test]
     fn fail_fast_aborts_on_first_failure() {

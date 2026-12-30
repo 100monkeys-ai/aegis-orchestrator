@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::domain::cluster::NodePeerStatus;
+use crate::domain::edge_enrollment::{MachineChoice, TokenIssuedBy};
 use crate::domain::shared_kernel::{NodeId, TenantId};
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -24,6 +25,11 @@ use crate::domain::shared_kernel::{NodeId, TenantId};
 /// tenant's isolated runs (ADR-117, Update of 2026-12-23, item 1). A daemon
 /// older than the role never does.
 pub const EDGE_RUNNER_TOOL: &str = "runner";
+
+/// The local tool a runner advertises when it also runs the services of a
+/// run's states (ADR-117, Update of 2026-12-30 on services, item 6). A daemon
+/// older than that never does.
+pub const EDGE_SERVICES_TOOL: &str = "runner.services";
 
 /// Capabilities advertised by an edge daemon (ADR-117 §A).
 ///
@@ -202,6 +208,27 @@ pub struct EdgeDaemon {
     pub display_name: String,
 }
 
+/// One enrolment of an edge host. A machine that is revoked and enrolled anew
+/// has the same `node_id`, and may be another tenant's: what was given to it
+/// under one enrolment is not for the next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Enrolment {
+    pub node_id: NodeId,
+    pub tenant_id: TenantId,
+    pub enrolled_at: DateTime<Utc>,
+}
+
+impl EdgeDaemon {
+    /// The enrolment this record is of.
+    pub fn enrolment(&self) -> Enrolment {
+        Enrolment {
+            node_id: self.node_id,
+            tenant_id: self.tenant_id.clone(),
+            enrolled_at: self.enrolled_at,
+        }
+    }
+}
+
 /// Whether an edge may still act (ADR-117 §C; DEC-117 clause 4, DEC-97
 /// clause 7, DEC-111 clause 8). A revoked edge keeps its row, since stored
 /// tenant state is never removed, and is refused on every call: its
@@ -228,7 +255,7 @@ pub struct EnrollmentToken(pub crate::domain::secrets::SensitiveString);
 pub struct EnrollmentTokenClaims {
     /// Tenant id this token enrolls for.
     pub tid: String,
-    /// Subject issuing the token (Keycloak `sub` of the operator).
+    /// The name typed for the machine: its display name, never a person.
     pub sub: String,
     /// JWT id; one-time-use, redeemed atomically server-side.
     pub jti: Uuid,
@@ -238,6 +265,13 @@ pub struct EnrollmentTokenClaims {
     pub iss: String,
     /// Controller endpoint the daemon should connect to (host:port).
     pub cep: String,
+    /// Who had the token issued; `None` when its signer had verified no
+    /// caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_by: Option<TokenIssuedBy>,
+    /// What they chose for the machine.
+    #[serde(flatten)]
+    pub machine: MachineChoice,
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -268,6 +302,8 @@ pub enum EdgeRouterError {
         EdgeSupport::VERSION
     )]
     DaemonTooOld { node_id: NodeId, needs: EdgeSupport },
+    #[error(transparent)]
+    SecretsNotRecorded(#[from] crate::domain::edge_secrets::NotRecorded),
 }
 
 /// What an edge daemon must declare, among its advertised `local_tools`,
@@ -322,6 +358,7 @@ impl EdgeSupport {
 
 #[async_trait::async_trait]
 pub trait EdgeDaemonRepository: Send + Sync {
+    /// Write the edge as enrolled by nobody known; see [`Self::enroll`].
     async fn upsert(&self, edge: &EdgeDaemon) -> anyhow::Result<()>;
     async fn get(&self, node_id: &NodeId) -> anyhow::Result<Option<EdgeDaemon>>;
     async fn list_by_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<EdgeDaemon>>;
@@ -338,6 +375,8 @@ pub trait EdgeDaemonRepository: Send + Sync {
     /// existence of an inbound heartbeat is the canonical evidence that the
     /// daemon is alive.
     async fn record_heartbeat(&self, node_id: &NodeId) -> anyhow::Result<()>;
+    /// Replace the tags of an edge that runs no builds; those of one that does
+    /// are its enrollment's, and the write is refused.
     async fn update_tags(&self, node_id: &NodeId, tags: &[String]) -> anyhow::Result<()>;
     async fn update_display_name(&self, node_id: &NodeId, display_name: &str)
         -> anyhow::Result<()>;
@@ -358,6 +397,35 @@ pub trait EdgeDaemonRepository: Send + Sync {
     // removes it, a rotation replaces the key alone and nothing is
     // blacklisted. The Postgres store keeps the row, marks it and keeps the
     // blacklist.
+
+    /// An enrollment: the edge and, in the same write, who had its token
+    /// issued and whether the token was made for a machine that runs builds,
+    /// so that no key is ever held under another's name or choice. The default
+    /// serves the same doubles: it keeps neither.
+    async fn enroll(
+        &self,
+        edge: &EdgeDaemon,
+        by: Option<&TokenIssuedBy>,
+        runs_builds: bool,
+    ) -> anyhow::Result<()> {
+        let _ = (by, runs_builds);
+        self.upsert(edge).await
+    }
+
+    /// Whether `node_id` is enrolled with a token made for a machine that runs
+    /// its workspace's builds (DEC-117 clause 10). The host has a say of its
+    /// own: it runs them only while it also declares [`EDGE_RUNNER_TOOL`].
+    async fn runs_builds(&self, node_id: &NodeId) -> anyhow::Result<bool> {
+        let _ = node_id;
+        Ok(false)
+    }
+
+    /// Who had the token issued that `node_id` is enrolled with; `None` when
+    /// it is not enrolled, or when that is not known.
+    async fn enrolled_by(&self, node_id: &NodeId) -> anyhow::Result<Option<TokenIssuedBy>> {
+        let _ = node_id;
+        Ok(None)
+    }
 
     /// The edge's status; `None` when no row exists.
     async fn edge_status(&self, node_id: &NodeId) -> anyhow::Result<Option<EdgeStatus>> {

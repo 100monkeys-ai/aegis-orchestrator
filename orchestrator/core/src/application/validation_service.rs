@@ -77,6 +77,7 @@
 
 use crate::application::agent::AgentLifecycleService;
 use crate::application::execution::ExecutionService;
+use crate::application::work_apart;
 use crate::domain::agent::{AgentId, AgentManifest, ValidatorSpec};
 use crate::domain::execution::{Execution, ExecutionId, ExecutionInput, ExecutionStatus};
 use crate::domain::goal::{
@@ -1493,6 +1494,32 @@ impl GradientValidator for MultiJudgeAgentValidator {
     }
 }
 
+// ── A tenant's own checks ─────────────────────────────────────────────────────
+
+/// A manifest's own schema or pattern over the output, run apart from the
+/// threads that serve everybody.
+struct ApartValidator {
+    tenant_id: TenantId,
+    checks: Arc<OutputGradientValidator>,
+}
+
+impl ApartValidator {
+    fn new(tenant_id: &TenantId, checks: OutputGradientValidator) -> Self {
+        Self {
+            tenant_id: tenant_id.clone(),
+            checks: Arc::new(checks),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl GradientValidator for ApartValidator {
+    async fn validate(&self, ctx: &ValidationContext) -> Result<GradientResult> {
+        let (checks, output) = (self.checks.clone(), ctx.output.clone());
+        work_apart::run(&self.tenant_id, move || checks.check(&output)).await?
+    }
+}
+
 // ── Pipeline factory ──────────────────────────────────────────────────────────
 
 /// Build a [`ValidationPipeline`] from an agent manifest's `validation` list
@@ -1531,10 +1558,13 @@ pub fn build_validation_pipeline(
             ValidatorSpec::JsonSchema { schema, min_score } => {
                 entries.push(ValidatorEntry {
                     kind: ValidatorKind::Output,
-                    validator: Box::new(OutputGradientValidator::new(
-                        "json".to_string(),
-                        Some(schema.clone()),
-                        None,
+                    validator: Box::new(ApartValidator::new(
+                        &tenant_id,
+                        OutputGradientValidator::new(
+                            "json".to_string(),
+                            Some(schema.clone()),
+                            None,
+                        ),
                     )),
                     min_score: *min_score,
                     min_confidence: 0.0,
@@ -1547,10 +1577,9 @@ pub fn build_validation_pipeline(
             } => {
                 entries.push(ValidatorEntry {
                     kind: ValidatorKind::Output,
-                    validator: Box::new(OutputGradientValidator::new(
-                        target.clone(),
-                        None,
-                        Some(pattern.clone()),
+                    validator: Box::new(ApartValidator::new(
+                        &tenant_id,
+                        OutputGradientValidator::new(target.clone(), None, Some(pattern.clone())),
                     )),
                     min_score: *min_score,
                     min_confidence: 0.0,

@@ -138,14 +138,23 @@ impl EnrollEdgeService {
             node_id,
             tenant_id: tenant_id.clone(),
             public_key,
-            capabilities,
+            capabilities: EdgeCapabilities {
+                tags: claims.machine.labels.clone(),
+                ..capabilities
+            },
             status: NodePeerStatus::Active,
             connection: EdgeConnectionState::Disconnected { since: Utc::now() },
             last_heartbeat_at: None,
             enrolled_at: Utc::now(),
             display_name,
         };
-        self.edge_repo.upsert(&edge).await?;
+        self.edge_repo
+            .enroll(
+                &edge,
+                claims.issued_by.as_ref(),
+                claims.machine.runs_builds,
+            )
+            .await?;
         Ok(claims)
     }
 
@@ -191,6 +200,7 @@ mod tests {
     use super::*;
     use crate::domain::cluster::NodePeerStatus;
     use crate::domain::edge::EdgeCapabilities;
+    use crate::domain::edge_enrollment::TokenIssuedBy;
     use crate::domain::secrets::{SecretStore, SecretsError, SensitiveString};
     use async_trait::async_trait;
     use base64::Engine;
@@ -203,6 +213,10 @@ mod tests {
     #[derive(Default)]
     struct CapturingEdgeRepo {
         last: Mutex<Option<crate::domain::edge::EdgeDaemon>>,
+        /// Who the last enrollment was recorded for.
+        by: Mutex<Option<TokenIssuedBy>>,
+        /// Whether the last enrollment was for builds.
+        runs_builds: Mutex<bool>,
         /// The row `get` answers: an edge already enrolled before this call.
         preexisting: Option<crate::domain::edge::EdgeDaemon>,
     }
@@ -219,6 +233,16 @@ mod tests {
         async fn upsert(&self, edge: &crate::domain::edge::EdgeDaemon) -> anyhow::Result<()> {
             *self.last.lock().await = Some(edge.clone());
             Ok(())
+        }
+        async fn enroll(
+            &self,
+            edge: &crate::domain::edge::EdgeDaemon,
+            by: Option<&TokenIssuedBy>,
+            runs_builds: bool,
+        ) -> anyhow::Result<()> {
+            *self.by.lock().await = by.cloned();
+            *self.runs_builds.lock().await = runs_builds;
+            self.upsert(edge).await
         }
         async fn get(
             &self,
@@ -432,6 +456,101 @@ mod tests {
             "iss": "issuer.test",
             "cep": "controller.test:443",
         }))
+    }
+
+    /// zaru ITEM-907: the machine's record names who had its token issued. The
+    /// name typed for the machine is never taken for a person, and a token
+    /// that names nobody records nobody.
+    #[tokio::test]
+    async fn the_enrolled_machine_is_recorded_for_who_had_its_token_issued() {
+        let now = chrono::Utc::now();
+        let mut claims = serde_json::json!({
+            "tid": "t-owner",
+            "sub": "person-2",
+            "jti": uuid::Uuid::new_v4(),
+            "exp": (now + chrono::Duration::minutes(5)).timestamp(),
+            "nbf": (now - chrono::Duration::minutes(1)).timestamp(),
+            "aud": "edge-enrollment",
+            "iss": "issuer.test",
+            "cep": "controller.test:443",
+        });
+        let person = TokenIssuedBy {
+            caller: "person-1".into(),
+            door: "seal_session".into(),
+        };
+        for by in [Some(person), None] {
+            if let Some(by) = &by {
+                claims["issued_by"] = serde_json::to_value(by).unwrap();
+            } else {
+                claims.as_object_mut().unwrap().remove("issued_by");
+            }
+            let edge_repo = std::sync::Arc::new(CapturingEdgeRepo::default());
+            let svc = EnrollEdgeService::new(
+                edge_repo.clone(),
+                std::sync::Arc::new(AcceptOnceTokenRepo {
+                    called: StdMutex::new(false),
+                }),
+                std::sync::Arc::new(AlwaysVerifyStore),
+                "transit/keys/test".into(),
+                "issuer.test".into(),
+            );
+            svc.enroll(
+                &make_jwt(&claims),
+                NodeId::new(),
+                vec![0u8; 32],
+                EdgeCapabilities::default(),
+            )
+            .await
+            .map(|_| ())
+            .expect("the enrollment");
+            assert_eq!(*edge_repo.by.lock().await, by);
+        }
+    }
+
+    /// DEC-117 clause 10: the machine is recorded for builds, with its labels
+    /// as its tags, when its token says so, and not otherwise.
+    #[tokio::test]
+    async fn the_enrolled_machine_is_recorded_with_what_its_token_chose() {
+        let now = chrono::Utc::now();
+        let mut claims = serde_json::json!({
+            "tid": "t-owner",
+            "sub": "builder-1",
+            "jti": uuid::Uuid::new_v4(),
+            "exp": (now + chrono::Duration::minutes(5)).timestamp(),
+            "nbf": (now - chrono::Duration::minutes(1)).timestamp(),
+            "aud": "edge-enrollment",
+            "iss": "issuer.test",
+            "cep": "controller.test:443",
+        });
+        for chosen in [false, true] {
+            if chosen {
+                claims["runs_builds"] = true.into();
+                claims["labels"] = serde_json::json!(["linux", "gpu"]);
+            }
+            let edge_repo = std::sync::Arc::new(CapturingEdgeRepo::default());
+            let svc = EnrollEdgeService::new(
+                edge_repo.clone(),
+                std::sync::Arc::new(AcceptOnceTokenRepo {
+                    called: StdMutex::new(false),
+                }),
+                std::sync::Arc::new(AlwaysVerifyStore),
+                "transit/keys/test".into(),
+                "issuer.test".into(),
+            );
+            svc.enroll(
+                &make_jwt(&claims),
+                NodeId::new(),
+                vec![0u8; 32],
+                EdgeCapabilities::default(),
+            )
+            .await
+            .map(|_| ())
+            .expect("the enrollment");
+            assert_eq!(*edge_repo.runs_builds.lock().await, chosen);
+            let stored = edge_repo.last.lock().await.clone().expect("a row");
+            let labels: &[&str] = if chosen { &["linux", "gpu"] } else { &[] };
+            assert_eq!(stored.capabilities.tags, labels);
+        }
     }
 
     /// Regression (ITEM-1474, ADR-117 clause 4): tenant B, holding its own

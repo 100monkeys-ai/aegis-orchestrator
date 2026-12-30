@@ -17,16 +17,28 @@
 //! - **Layer:** Application Layer
 //! - **Purpose:** Implements internal responsibilities for start workflow execution
 
+use crate::application::edge::run_placement::{
+    NoRunner, RunPlaces, WaitingPlace, EDGE_RUN_MEMBER_INPUT_KEY, LOOKS_BEFORE_READING_AGAIN,
+    LOOK_EVERY, NOT_STARTED, WAITING_AT_MOST, WAITS_AT_MOST,
+};
 use crate::application::ports::WorkflowEnginePort;
 use crate::application::run_start::Starting;
+use crate::application::work_apart;
+use crate::domain::edge::Enrolment;
 use crate::domain::execution::ExecutionId;
 use crate::domain::iam::UserIdentity;
+use crate::domain::proposed_run::{carries_lane_code, is_proposed};
 use crate::domain::rate_limit::{
     RateLimitEnforcer, RateLimitExceeded, RateLimitPolicy, RateLimitResourceType, RateLimitScope,
 };
 use crate::domain::repository::{ArchivedTarget, WorkflowExecutionRepository, WorkflowRepository};
 use crate::domain::run_start::{RunStarts, StartPhase};
+use crate::domain::runner_choice::{
+    named_machine, run_on, runs_on, what_not_carried, RunsOn, NAMED_MACHINE_INPUT_KEY,
+};
+use crate::domain::shared_kernel::NodeId;
 use crate::domain::tenant::TenantId;
+use crate::domain::tenant_schema::check_tenant_value;
 use crate::domain::workflow::{
     Workflow, WorkflowExecution, WorkflowId, WorkflowScope, WorkflowStatus,
 };
@@ -202,10 +214,39 @@ pub struct StandardStartWorkflowExecutionUseCase {
     /// `steps-by-size-2026-12-23`, P4). Set once at the composition root via
     /// `set_step_rooms()`; unset, no run is refused for its steps' size.
     step_rooms: std::sync::OnceLock<Arc<crate::application::step_room::StepRooms>>,
+    /// Where a run whose steps name a runner is placed (DEC-117 clause 10),
+    /// and this use case itself, which a waiting run is started by. Set once
+    /// at the composition root via `set_run_places()`; unset, such a run is
+    /// refused.
+    run_places: std::sync::OnceLock<(RunPlaces, std::sync::Weak<Self>)>,
+}
+
+/// The machines a run may be placed on, found at its start.
+struct Placing<'a> {
+    places: &'a RunPlaces,
+    starts: Arc<StandardStartWorkflowExecutionUseCase>,
+    runs_on: RunsOn,
+    found: Vec<Enrolment>,
+    /// Its place among the runs that wait, should it have to.
+    place: WaitingPlace,
+}
+
+/// A run that is on record and waits for its runner.
+struct WaitingRun {
+    tenant_id: TenantId,
+    request: StartWorkflowExecutionRequest,
+    identity: Option<UserIdentity>,
+    charge: StartCharge,
+    accepted: Accepted,
+    starting: Starting,
+    runs_on: RunsOn,
+    /// The machines it may run on, as they were read last.
+    found: Vec<Enrolment>,
+    place: WaitingPlace,
 }
 
 /// A run whose request passed every check that needs nothing prepared.
-struct Accepted<'a> {
+struct Accepted {
     workflow: Workflow,
     execution_id: ExecutionId,
     /// The run's input as it is kept, with its profiles resolved.
@@ -216,8 +257,51 @@ struct Accepted<'a> {
     connections_dropped: Vec<crate::domain::execution::DroppedConnection>,
     /// The context the run is recorded under, or why it has none.
     context: Result<String, String>,
-    /// Its record while it starts, where this node keeps one.
-    starting: Option<&'a mut Starting>,
+    /// The edge host the run has taken; `None` for a run on our servers.
+    edge: Option<Enrolment>,
+}
+
+/// Whether `input` says that the run's files are a fork's. What does not read
+/// as a no is a yes.
+fn says_fork(input: &serde_json::Value) -> bool {
+    use crate::domain::execution_token::CARBON_PIPELINE_INPUT_KEY;
+    let said = input
+        .get(CARBON_PIPELINE_INPUT_KEY)
+        .and_then(|pipeline| pipeline.get("from_fork"));
+    !matches!(
+        said,
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))
+    )
+}
+
+/// Write into `input` that `member` holds the run, whose steps go there.
+fn held_by(member: NodeId, input: &mut serde_json::Value) {
+    if !input.is_object() {
+        // As the workflow engine is given an input that is no object.
+        let given = input.take();
+        *input = match given {
+            serde_json::Value::Null => serde_json::json!({}),
+            given => serde_json::json!({ "input": given }),
+        };
+    }
+    input[EDGE_RUN_MEMBER_INPUT_KEY] = serde_json::json!(member.0);
+}
+
+/// The workflows that `workflow` starts, each with the state that does, by
+/// the state's name. One named by a template is known only when it runs.
+fn children_of(workflow: &Workflow) -> Vec<(crate::domain::workflow::StateName, String)> {
+    use crate::domain::workflow::StateKind;
+    let states = workflow.spec.states.iter();
+    let mut children: Vec<_> = states
+        .filter_map(|(name, state)| match &state.kind {
+            StateKind::Subworkflow { workflow_id, .. } if !workflow_id.contains("{{") => {
+                Some((name.clone(), workflow_id.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    children.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+    children
 }
 
 impl StandardStartWorkflowExecutionUseCase {
@@ -300,6 +384,241 @@ impl StandardStartWorkflowExecutionUseCase {
             run_contexts: std::sync::OnceLock::new(),
             run_starts: std::sync::OnceLock::new(),
             step_rooms: std::sync::OnceLock::new(),
+            run_places: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Place a run whose steps name a runner through `places` (DEC-117 clause
+    /// 10). Wired once at startup, on a server that holds edge runs.
+    pub fn set_run_places(self: &Arc<Self>, places: RunPlaces) {
+        // OnceLock silently ignores a second set; it is wired once at startup.
+        let _ = self.run_places.set((places, Arc::downgrade(self)));
+    }
+
+    /// The machines the run `request` starts may be placed on, or `None` when
+    /// its steps name no runner. Whatever keeps it off every one of them
+    /// refuses it here, before anything is on record.
+    async fn placing(
+        &self,
+        tenant_id: &TenantId,
+        workflow: &Workflow,
+        request: &StartWorkflowExecutionRequest,
+        identity: Option<&UserIdentity>,
+    ) -> Result<Option<Placing<'_>>> {
+        use crate::domain::execution::ExecutionError;
+        use crate::domain::run_tree::TREES_INPUT_KEY;
+        let refused = |why: String| {
+            anyhow::Error::new(ExecutionError::Refused(format!("{why}; {NOT_STARTED}")))
+        };
+        if let Some(why) = self.child_on_a_runner(tenant_id, workflow).await? {
+            return Err(refused(why));
+        }
+        let named = named_machine(&request.input).map_err(refused)?;
+        let Some(runs_on) = run_on(&workflow.spec, named).map_err(refused)? else {
+            return Ok(None);
+        };
+        // A run that waits is on record, so a server that keeps no starts
+        // places none.
+        let keeps_starts = self.run_starts.get().is_some();
+        let places = self.run_places.get().filter(|_| keeps_starts);
+        let places = places.and_then(|(places, me)| Some((places, me.upgrade()?)));
+        let Some((places, starts)) = places else {
+            return Err(refused(
+                "This server places no run on an edge host".to_string(),
+            ));
+        };
+        // A run that another run starts has that run's workload, so its claims
+        // speak for this one too, and its input does not.
+        let workload = request.workload_initiator.as_ref();
+        if workload.is_none() && workload_started(identity) {
+            return Err(refused(
+                "The run does not name the workload that starts it, so where its files come from is not known"
+                    .to_string(),
+            ));
+        }
+        let from_fork = workload.and_then(|workload| workload.signed_from_fork());
+        let input = &request.input;
+        if says_fork(input) || from_fork == Some(true) {
+            return Err(refused(
+                "The files of this run are a fork's, and a fork's code is run on no runner"
+                    .to_string(),
+            ));
+        }
+        let of_no_fork = workload.is_some_and(|workload| workload.on_a_lane_of_no_fork());
+        // A proposed run is a lane's, also where it names none.
+        let of_a_lane = is_proposed(input) || carries_lane_code(input, workload);
+        if of_a_lane && !of_no_fork {
+            return Err(refused(
+                "A lane's run is run on a runner only when Carbon Forge signed that the lane is no fork's, and nothing says so for this one"
+                    .to_string(),
+            ));
+        }
+        // A tree is read as the workload alone, whose grant Carbon Forge
+        // checks against the lane the token is for.
+        let has_trees = input.get(TREES_INPUT_KEY).is_some();
+        if has_trees && carries_lane_code(input, None) && !workload_started(identity) {
+            return Err(refused(
+                "A run on a lane's files is run on a runner only when Carbon Forge started it"
+                    .to_string(),
+            ));
+        }
+        if let Some(why) = what_not_carried(&workflow.spec) {
+            return Err(refused(why));
+        }
+        let found = places.runners.matching(tenant_id, workflow, &runs_on).await;
+        let found = found.map_err(|none| refused(none.why()))?;
+        let place = places.runners.place_to_wait(tenant_id).ok_or_else(|| {
+            refused(format!(
+                "{WAITING_AT_MOST} runs of this workspace wait for a runner already"
+            ))
+        })?;
+        Ok(Some(Placing {
+            places,
+            starts,
+            runs_on,
+            found,
+            place,
+        }))
+    }
+
+    /// Why `workflow` is not started: a workflow it starts, or one that this
+    /// one starts, is for a runner, and a child run is given none.
+    async fn child_on_a_runner(
+        &self,
+        tenant_id: &TenantId,
+        workflow: &Workflow,
+    ) -> Result<Option<String>> {
+        let mut children = children_of(workflow);
+        let mut seen = std::collections::HashSet::new();
+        let mut at = 0;
+        while let Some((state, id)) = children.get(at).cloned() {
+            at += 1;
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            // One that is not there fails at its state, as before.
+            let Some(child) = self.resolve_workflow(tenant_id, &id, None).await? else {
+                continue;
+            };
+            if !matches!(runs_on(&child.spec), Ok(None)) {
+                return Ok(Some(format!(
+                    "State {state} starts the workflow {}, whose steps are for a runner, and a run that another run starts is given none",
+                    child.metadata.name
+                )));
+            }
+            let further = children_of(&child).into_iter();
+            children.extend(further.map(|(_, id)| (state.clone(), id)));
+        }
+        Ok(None)
+    }
+
+    /// Wait until `run` has its runner, then start it, or leave it failed
+    /// with the reason.
+    async fn start_when_free(self: Arc<Self>, run: WaitingRun) {
+        let WaitingRun {
+            tenant_id,
+            request,
+            identity,
+            mut charge,
+            mut accepted,
+            mut starting,
+            runs_on,
+            found,
+            place,
+        } = run;
+        let free = self
+            .free_runner(&tenant_id, &accepted, &starting, &runs_on, found)
+            .await;
+        drop(place);
+        let started = match free {
+            Ok(edge) => {
+                starting.enter(StartPhase::Accepted);
+                accepted.edge = Some(edge);
+                self.start_accepted(
+                    &tenant_id,
+                    request,
+                    identity.as_ref(),
+                    &mut charge,
+                    accepted,
+                    Some(&mut starting),
+                )
+                .await
+                .map(|_| ())
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = started {
+            tracing::warn!(tenant_id = %tenant_id, error = %error, "a run that waited for its runner did not start");
+            starting.failed(&error.to_string()).await;
+        }
+        charge.settle().await;
+    }
+
+    /// The runner `accepted` has taken, once one was on and free; an error
+    /// when it was ended, has waited too long, or has no runner any more. The
+    /// runs that wait here ask for a machine one at a time, so many of them
+    /// ask the database no more often than one; `found` are the machines as
+    /// they were read last.
+    async fn free_runner(
+        &self,
+        tenant_id: &TenantId,
+        accepted: &Accepted,
+        starting: &Starting,
+        runs_on: &RunsOn,
+        mut found: Vec<Enrolment>,
+    ) -> Result<Enrolment> {
+        let refused = |why: String| {
+            anyhow::Error::new(crate::domain::execution::ExecutionError::Refused(why))
+        };
+        let (places, _) = self.run_places.get().context("no runner can be taken")?;
+        let runners = &places.runners;
+        let (workflow, run) = (&accepted.workflow, accepted.execution_id);
+        let until = tokio::time::Instant::now() + WAITS_AT_MOST;
+        let mut looks_before_reading = 0;
+        loop {
+            tokio::time::sleep(LOOK_EVERY).await;
+            let mut read_again = looks_before_reading == 0;
+            let to_ask_for = runners.to_ask_for(&found);
+            if read_again || !to_ask_for.is_empty() {
+                // Read just before it asks: a machine may have been revoked or
+                // turned off since.
+                match runners.matching(tenant_id, workflow, runs_on).await {
+                    Ok(now) => found = now,
+                    Err(NoRunner::Refused(why)) => {
+                        return Err(refused(format!(
+                            "{why}; the run was not started, and it is not run hosted instead"
+                        )));
+                    }
+                    Err(NoRunner::Unread(_)) => found.clear(),
+                }
+                let mut asks = to_ask_for;
+                asks.retain(|edge| found.contains(edge));
+                let runs = self.execution_repository.as_ref();
+                match runners.claim(runs, tenant_id, run, &asks).await {
+                    Ok(Some(edge)) => return Ok(edge),
+                    // The machine is busy, or this run was ended and keeps
+                    // the others from asking.
+                    Ok(None) => read_again |= !asks.is_empty(),
+                    Err(error) => {
+                        tracing::warn!(execution_id = %run, %error, "a waiting run could not ask for its runner; it asks again");
+                    }
+                }
+            }
+            if read_again {
+                if starting.over().await {
+                    return Err(refused(
+                        "This run was ended while it waited for its runner.".to_string(),
+                    ));
+                }
+                looks_before_reading = LOOKS_BEFORE_READING_AGAIN;
+            }
+            looks_before_reading -= 1;
+            if tokio::time::Instant::now() >= until {
+                return Err(refused(format!(
+                    "This run waited 24 hours for {}, which was off or busy; the run was not started, and it is not run hosted instead",
+                    runs_on.said()
+                )));
+            }
         }
     }
 
@@ -1055,11 +1374,16 @@ impl StandardStartWorkflowExecutionUseCase {
     async fn start_charged(
         &self,
         tenant_id: &TenantId,
-        request: StartWorkflowExecutionRequest,
+        mut request: StartWorkflowExecutionRequest,
         identity: Option<&UserIdentity>,
         normalized_blackboard: Option<HashMap<String, serde_json::Value>>,
         charge: &mut StartCharge,
     ) -> Result<StartedWorkflowExecution> {
+        // Which server holds a run on an edge host is core's to write.
+        if let serde_json::Value::Object(input) = &mut request.input {
+            input.remove(EDGE_RUN_MEMBER_INPUT_KEY);
+        }
+
         // Step 1: Load workflow from repository
         let workflow = self
             .resolve_workflow(tenant_id, &request.workflow_id, request.version.as_deref())
@@ -1093,9 +1417,16 @@ impl StandardStartWorkflowExecutionUseCase {
         // sentence before the run is on record.
         Self::refuse_repository_count(&workflow, &request.input)?;
 
+        // DEC-117 clause 10: a run whose steps name a runner is placed on one
+        // of its workspace's own machines, or refused.
+        let placing = self
+            .placing(tenant_id, &workflow, &request, identity)
+            .await?;
+
         // AEGIS ADR-152, Update `steps-by-size-2026-12-23`, P4: a step that
         // no server could hold is said to be before the run's tree is copied.
-        if let Some(rooms) = self.step_rooms.get() {
+        // A runner's steps take no room on a server.
+        if let (None, Some(rooms)) = (&placing, self.step_rooms.get()) {
             if let Some(sentence) = rooms.refuse_start(&workflow).await {
                 return Err(crate::domain::execution::ExecutionError::Refused(sentence).into());
             }
@@ -1111,19 +1442,23 @@ impl StandardStartWorkflowExecutionUseCase {
         let input_without_contexts = match &request.input {
             serde_json::Value::Object(map)
                 if map.contains_key(crate::domain::execution::CONTEXTS_INPUT_KEY)
+                    || map.contains_key(crate::domain::execution::STARTED_FROM_INPUT_KEY)
                     || map.contains_key(crate::domain::git_repo::REPOSITORIES_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::CONVERSATION_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::PROFILE_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY)
-                    || map.contains_key(crate::domain::run_tree::TREES_INPUT_KEY) =>
+                    || map.contains_key(crate::domain::run_tree::TREES_INPUT_KEY)
+                    || map.contains_key(NAMED_MACHINE_INPUT_KEY) =>
             {
                 let mut map = map.clone();
+                map.remove(NAMED_MACHINE_INPUT_KEY);
                 map.remove(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY);
                 map.remove(crate::domain::execution::CONTEXTS_INPUT_KEY);
                 map.remove(crate::domain::git_repo::REPOSITORIES_INPUT_KEY);
                 map.remove(crate::domain::execution::CONVERSATION_INPUT_KEY);
                 map.remove(crate::domain::execution::PROFILE_INPUT_KEY);
                 map.remove(crate::domain::run_tree::TREES_INPUT_KEY);
+                map.remove(crate::domain::execution::STARTED_FROM_INPUT_KEY);
                 serde_json::Value::Object(map)
             }
             other => other.clone(),
@@ -1133,27 +1468,15 @@ impl StandardStartWorkflowExecutionUseCase {
         if let Some(schema) = &workflow.metadata.input_schema {
             // aegis-architecture ITEM-229: local references only, nothing
             // outside the schema fetched or read.
-            let compiled =
-                crate::domain::tenant_schema::compile_tenant_schema(schema).map_err(|e| {
-                    anyhow::anyhow!(
-                        "{}",
-                        crate::domain::execution::ExecutionError::InvalidExecutionInput(format!(
-                            "Workflow input_schema is invalid: {e}"
-                        ))
+            let (schema, value) = (schema.clone(), input_without_contexts.clone());
+            let check = move || check_tenant_value(&schema, &value);
+            if let Err(unmet) = work_apart::run(tenant_id, check).await? {
+                return Err(
+                    crate::domain::execution::ExecutionError::InvalidExecutionInput(
+                        unmet.told("Workflow"),
                     )
-                })?;
-            let errors: Vec<String> = compiled
-                .iter_errors(&input_without_contexts)
-                .map(|e| e.to_string())
-                .collect();
-            if !errors.is_empty() {
-                return Err(anyhow::anyhow!(
-                    "{}",
-                    crate::domain::execution::ExecutionError::InvalidExecutionInput(format!(
-                        "Input validation failed: {}",
-                        errors.join("; ")
-                    ))
-                ));
+                    .into(),
+                );
             }
         }
 
@@ -1208,7 +1531,7 @@ impl StandardStartWorkflowExecutionUseCase {
             ),
             _ => None,
         };
-        let accepted = Accepted {
+        let mut accepted = Accepted {
             workflow,
             execution_id,
             input: persisted_input,
@@ -1216,10 +1539,55 @@ impl StandardStartWorkflowExecutionUseCase {
             blackboard: normalized_blackboard,
             connections_dropped,
             context,
-            starting: starting.as_mut(),
+            edge: None,
         };
+        // A run with no context is on no record and is refused below, before
+        // it is saved.
+        if let (Some(placing), true) = (placing, starting.is_some()) {
+            let runs = self.execution_repository.as_ref();
+            let runners = &placing.places.runners;
+            // A claim that failed is made again by the run as it waits.
+            accepted.edge = runners
+                .claim(runs, tenant_id, execution_id, &placing.found)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(execution_id = %execution_id, %error, "a run could not ask for its runner; it waits");
+                    None
+                });
+            let waits = starting.take_if(|_| accepted.edge.is_none());
+            if let Some(waits) = waits {
+                waits.enter(StartPhase::WaitingForRunner);
+                let answer = StartedWorkflowExecution {
+                    execution_id: execution_id.0.to_string(),
+                    workflow_id: accepted.workflow.id.to_string(),
+                    workflow: started_version(&accepted.workflow),
+                    temporal_run_id: String::new(),
+                    status: "pending".to_string(),
+                    started_at: waits.accepted_at(),
+                };
+                tokio::spawn(placing.starts.start_when_free(WaitingRun {
+                    tenant_id: tenant_id.clone(),
+                    request,
+                    identity: identity.cloned(),
+                    charge: std::mem::take(charge),
+                    accepted,
+                    starting: waits,
+                    runs_on: placing.runs_on,
+                    found: placing.found,
+                    place: placing.place,
+                }));
+                return Ok(answer);
+            }
+        }
         let started = self
-            .start_accepted(tenant_id, request, identity, charge, accepted)
+            .start_accepted(
+                tenant_id,
+                request,
+                identity,
+                charge,
+                accepted,
+                starting.as_mut(),
+            )
             .await;
         if let (Err(error), Some(starting)) = (&started, &mut starting) {
             starting.failed(&error.to_string()).await;
@@ -1228,14 +1596,16 @@ impl StandardStartWorkflowExecutionUseCase {
     }
 
     /// Prepare what the run `accepted` needs and hand it to the workflow
-    /// engine.
+    /// engine. `starting` is its record while it starts, where this node keeps
+    /// one.
     async fn start_accepted(
         &self,
         tenant_id: &TenantId,
         request: StartWorkflowExecutionRequest,
         identity: Option<&UserIdentity>,
         charge: &mut StartCharge,
-        accepted: Accepted<'_>,
+        accepted: Accepted,
+        mut starting: Option<&mut Starting>,
     ) -> Result<StartedWorkflowExecution> {
         let Accepted {
             workflow,
@@ -1245,7 +1615,7 @@ impl StandardStartWorkflowExecutionUseCase {
             blackboard: mut normalized_blackboard,
             connections_dropped,
             context,
-            mut starting,
+            edge,
         } = accepted;
         let enter = |starting: &Option<&mut Starting>, phase| {
             if let Some(starting) = starting {
@@ -1318,6 +1688,14 @@ impl StandardStartWorkflowExecutionUseCase {
                 "the run's security context cannot be determined: {why}"
             )))
         })?;
+        let placed = match edge {
+            None => None,
+            Some(edge) => {
+                let (places, _) = self.run_places.get().context("no run can be placed")?;
+                held_by(places.member, &mut persisted_input);
+                Some((places, edge))
+            }
+        };
         let mut workflow_execution = Self::run_record(
             &workflow,
             execution_id,
@@ -1329,6 +1707,7 @@ impl StandardStartWorkflowExecutionUseCase {
         if let Some(starting) = &starting {
             workflow_execution.started_at = starting.accepted_at();
         }
+        workflow_execution.edge_id = placed.as_ref().map(|(_, edge)| edge.node_id.0);
 
         // Step 3: Merge initial blackboard if provided
         if let Some(blackboard_map) = normalized_blackboard.clone() {
@@ -1337,19 +1716,16 @@ impl StandardStartWorkflowExecutionUseCase {
             }
         }
 
-        if let Some(starting) = &starting {
-            if starting.cancelled().await {
-                return Err(crate::domain::execution::ExecutionError::Refused(
-                    "This run was cancelled while it was starting.".to_string(),
-                )
-                .into());
-            }
-        }
-
-        // Step 4: Persist execution to repository (establishes idempotency key)
-        self.execution_repository
-            .save_for_tenant(tenant_id, &workflow_execution)
-            .await
+        // Step 4: Persist execution to repository (establishes idempotency key).
+        // A run that was ended while it was starting stays ended.
+        let runs = &self.execution_repository;
+        let saved = if starting.is_some() {
+            runs.save_started(tenant_id, &workflow_execution).await
+        } else {
+            let saved = runs.save_for_tenant(tenant_id, &workflow_execution).await;
+            saved.map(|()| true)
+        };
+        let saved = saved
             .map_err(|error| {
                 error!(
                     tenant_id = %tenant_id.as_str(),
@@ -1361,6 +1737,12 @@ impl StandardStartWorkflowExecutionUseCase {
                 anyhow::Error::new(error)
             })
             .context("Failed to persist workflow execution to repository")?;
+        if !saved {
+            return Err(crate::domain::execution::ExecutionError::Refused(
+                "This run was ended while it was starting.".to_string(),
+            )
+            .into());
+        }
 
         // Step 5: Start execution in Temporal via gRPC
         let engine = {
@@ -1369,12 +1751,13 @@ impl StandardStartWorkflowExecutionUseCase {
                 .ok_or_else(|| anyhow::anyhow!("Workflow engine not connected yet"))?
         };
 
+        // Known here before the engine sends the run's first step.
+        if let Some((places, edge)) = placed {
+            places.runs.place(execution_id.0, edge);
+        }
+
         let workflow_id = workflow.id.to_string();
-        let started_version = format!(
-            "{}@{}",
-            workflow.metadata.name,
-            workflow.metadata.version.as_deref().unwrap_or_default()
-        );
+        let started_version = started_version(&workflow);
         let temporal_workflow_id = execution_id.0.to_string();
 
         let engine_started = engine
@@ -1469,6 +1852,15 @@ impl StandardStartWorkflowExecutionUseCase {
             started_at: Utc::now(),
         })
     }
+}
+
+/// The version a run is started with, `<name>@<version>` (AEGIS ADR-173 D7).
+fn started_version(workflow: &Workflow) -> String {
+    format!(
+        "{}@{}",
+        workflow.metadata.name,
+        workflow.metadata.version.as_deref().unwrap_or_default()
+    )
 }
 
 /// A run's execution token minted at its start, released when dropped

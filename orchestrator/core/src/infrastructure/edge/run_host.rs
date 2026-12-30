@@ -9,13 +9,25 @@
 //! [`RunHost::open`] hands to whatever carries them to the orchestrator.
 //!
 //! A container is given nothing of the host: no path, no engine socket, no
-//! credential. Its one mount is a volume made for it and removed with it.
+//! credential. Its mounts are volumes of the engine: one made for it and
+//! removed with it, one of its run's files, which it only reads, and those
+//! that containers of its run share, removed with the run.
 //!
 //! The run's directory is also the host's record that the run is here. It is
 //! made before anything else and removed after everything else, so the
-//! directories a daemon finds when it starts name what a dead one left.
+//! directories a daemon finds when it starts name what a dead one left. When
+//! they are gone too, the labels do: whatever is made here carries its run
+//! and this host ([`RunHost::of_host`]).
+//!
+//! A service is a container as a step's is, on a service network of its own
+//! (Update of 2026-12-30 on services).
 
-use crate::domain::edge_run::{ContainerEnd, ContainerOrder, RunOrder};
+mod files;
+
+use self::files::{tree_mount, FilesHere, Taking};
+use crate::domain::edge_run::{
+    ContainerEnd, ContainerOrder, OrderedShared, RunOrder, ServiceNetworkOrder,
+};
 use crate::domain::network_layer::{
     RunNetwork, RunNetworkError, RunNetworkKind, RunNetworkProvider,
 };
@@ -28,10 +40,13 @@ use crate::infrastructure::network_layer::forwarder::{CONN_SOCKET, CONTROL_SOCKE
 use crate::infrastructure::network_layer::nal::PROXY_PORT;
 use crate::infrastructure::network_layer::run::SidecarRuntime;
 use crate::infrastructure::network_layer::{
-    endpoint_settings, EngineRunNetworkProvider, EngineSidecars,
+    endpoint_settings, EngineRunNetworkProvider, EngineSidecars, EDGE_HOST_LABEL,
+    RUN_NETWORK_EXECUTION_LABEL,
 };
+use crate::infrastructure::runtime::{ContainerEngine, AGENT_PIDS_LIMIT};
 use bollard::models::{
-    ContainerCreateBody, HostConfig, Mount, MountType, NetworkingConfig, VolumeCreateRequest,
+    ContainerCreateBody, HostConfig, Mount, MountType, MountVolumeOptions, NetworkingConfig,
+    VolumeCreateRequest,
 };
 use bollard::query_parameters::{
     AttachContainerOptions, CreateContainerOptions, CreateImageOptions, InspectImageOptions,
@@ -41,7 +56,7 @@ use bollard::query_parameters::{
 use bollard::Docker;
 use futures::StreamExt;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -78,11 +93,53 @@ const SIDECAR_USER: &str = "0:0";
 /// as root still gives the network an address of the host, and a container
 /// reaches what listens there; and root in a container is the host's root. A
 /// rootless engine keeps both in a namespace of its own.
-pub async fn is_rootless(docker: &Docker) -> Result<bool, bollard::errors::Error> {
+async fn is_rootless(docker: &Docker) -> Result<bool, bollard::errors::Error> {
     let options = docker.info().await?.security_options.unwrap_or_default();
     Ok(options
         .iter()
         .any(|option| option.split(',').any(|part| part == "name=rootless")))
+}
+
+/// The oldest Docker a run's containers are given to.
+const OLDEST_DOCKER: u32 = 28;
+
+/// Why `docker`'s engine is given no run's containers, in a sentence, or
+/// `None` when it is: it is rootless, and Podman or a Docker that is not older
+/// than [`OLDEST_DOCKER`]. An engine that does not say is refused.
+pub async fn engine_refusal(docker: &Docker) -> Option<String> {
+    match is_rootless(docker).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Some(
+                "this host's container engine runs as root: runs need a rootless one".to_string(),
+            )
+        }
+        Err(e) => {
+            return Some(format!(
+                "this host's container engine does not say whether it is rootless: {e}"
+            ))
+        }
+    }
+    let said = match docker.version().await {
+        Ok(version) => serde_json::to_value(&version).unwrap_or_default(),
+        Err(e) => {
+            return Some(format!(
+                "this host's container engine does not say its version: {e}"
+            ))
+        }
+    };
+    let version = match ContainerEngine::detect_from_version_payload(&said) {
+        ContainerEngine::Podman { .. } => return None,
+        ContainerEngine::Docker { version } => version,
+        ContainerEngine::Unknown => "of an unknown version".to_string(),
+    };
+    let major = version.split('.').next().and_then(|n| n.parse::<u32>().ok());
+    if major.is_some_and(|major| major >= OLDEST_DOCKER) {
+        return None;
+    }
+    Some(format!(
+        "this host's container engine is Docker {version}: runs need Docker {OLDEST_DOCKER} or newer, or Podman"
+    ))
 }
 
 /// A run's sockets on this host, for whatever carries them.
@@ -103,13 +160,24 @@ pub struct RunHost {
     sidecars: EngineSidecars,
     sidecar_image: String,
     root: PathBuf,
-    /// The containers taken: each one's run, and what stops it.
+    /// The containers and the parts of files taken: each one's run, and what
+    /// stops it.
     running: Mutex<HashMap<Uuid, (Uuid, CancellationToken)>>,
+    /// The runs that are being removed, for which nothing more is taken.
+    /// Looked at and changed with `running` held.
+    ending: Mutex<HashSet<Uuid>>,
+    /// The files each run was sent.
+    files: Mutex<HashMap<Uuid, Arc<FilesHere>>>,
+    /// The label with this host's own id; empty until it is known.
+    host_label: HashMap<String, String>,
+    /// Held while a further service network is made or removed, so that the
+    /// removal of one still being made comes after it.
+    further: tokio::sync::Mutex<()>,
 }
 
 impl RunHost {
     /// The runs of `docker`, their directories under `root`; an error when its
-    /// engine is not rootless ([`is_rootless`]). `sidecar_image`
+    /// engine is given none ([`engine_refusal`]). `sidecar_image`
     /// is this daemon's own choice and never an order's: that container is
     /// given the run's directory. `socket` is where `docker` listens: on
     /// Podman a run's networks are made through its own API there, as a
@@ -120,20 +188,8 @@ impl RunHost {
         sidecar_image: String,
         socket: Option<PathBuf>,
     ) -> std::io::Result<Self> {
-        let refused = |why: String| std::io::Error::new(std::io::ErrorKind::Unsupported, why);
-        match is_rootless(&docker).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(refused(
-                    "this host's container engine runs as root: runs need a rootless one"
-                        .to_string(),
-                ))
-            }
-            Err(e) => {
-                return Err(refused(format!(
-                    "this host's container engine does not say whether it is rootless: {e}"
-                )))
-            }
+        if let Some(why) = engine_refusal(&docker).await {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, why));
         }
         tokio::fs::create_dir_all(&root).await?;
         tokio::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).await?;
@@ -144,7 +200,28 @@ impl RunHost {
             sidecar_image,
             root,
             running: Mutex::new(HashMap::new()),
+            ending: Mutex::new(HashSet::new()),
+            files: Mutex::new(HashMap::new()),
+            host_label: HashMap::new(),
+            further: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Label whatever is made here with `host`, this edge host's own id. The
+    /// engine may serve another daemon or an orchestrator too, and by this a
+    /// daemon knows its own.
+    pub fn of_host(mut self, host: &str) -> Self {
+        self.host_label = HashMap::from([(EDGE_HOST_LABEL.to_string(), host.to_string())]);
+        self.networks = self.networks.labelled(self.host_label.clone());
+        self.sidecars = self.sidecars.labelled(self.host_label.clone());
+        self
+    }
+
+    /// What a container or a volume of `run` is labelled with.
+    fn labels(&self, run: Uuid) -> HashMap<String, String> {
+        let mut labels = self.host_label.clone();
+        labels.insert(EDGE_RUN_LABEL.to_string(), run.to_string());
+        labels
     }
 
     fn dir(&self, run: Uuid) -> PathBuf {
@@ -225,6 +302,62 @@ impl RunHost {
         })
     }
 
+    /// Make `order`'s further service network and join the run's sidecar to
+    /// it. One that could not be joined is removed again, and the run stays.
+    pub async fn join(&self, order: &ServiceNetworkOrder) -> Result<(), String> {
+        let kind = further_network(order.service)?;
+        // The run's end waits for this, and then removes what it made.
+        let taking = Taking::of(self, order.run)?;
+        let _one_at_a_time = self.further.lock().await;
+        // An order whose answer was lost may have left one.
+        self.remove_service_network(order.run, kind).await?;
+        let made = self.make_service_network(order, kind).await;
+        let ended = taking.stop.is_cancelled();
+        if made.is_err() || ended {
+            if let Err(left) = self.remove_service_network(order.run, kind).await {
+                warn!(run = %order.run, error = %left, "a service network that was not joined was not removed");
+            }
+        }
+        if ended {
+            return Err(is_ending(order.run));
+        }
+        made.map_err(|e| e.to_string())
+    }
+
+    /// Remove the `service`th service network of `run`, whether or not it is
+    /// here. The first is removed with the run alone.
+    pub async fn leave(&self, run: Uuid, service: u32) -> Result<(), String> {
+        let kind = further_network(service)?;
+        let _one_at_a_time = self.further.lock().await;
+        self.remove_service_network(run, kind).await
+    }
+
+    async fn make_service_network(
+        &self,
+        order: &ServiceNetworkOrder,
+        kind: RunNetworkKind,
+    ) -> Result<(), RunNetworkError> {
+        let subnet = Some(order.subnet);
+        let network = self.networks.create(order.run, kind, subnet).await?;
+        let sidecar = EngineSidecars::name_for(order.run);
+        let address = Some(order.subnet.nal_address());
+        self.networks.connect(&network, &sidecar, address).await
+    }
+
+    async fn remove_service_network(&self, run: Uuid, kind: RunNetworkKind) -> Result<(), String> {
+        let network = RunNetwork {
+            name: RunNetwork::name_of(kind, run),
+            execution_id: run,
+            kind,
+            subnet: None,
+        };
+        // An engine keeps a network that has a member. The sidecar may not be
+        // on it, or be gone already.
+        let sidecar = EngineSidecars::name_for(run);
+        let _ = self.networks.disconnect(&network, &sidecar).await;
+        self.remove_network(&network.name).await
+    }
+
     /// Take `order`, or say in a sentence why this host does not. Nothing is
     /// asked of the engine yet, but a stop of the step is heard from here on.
     pub fn accept(self: &Arc<Self>, order: ContainerOrder) -> Result<AcceptedContainer, String> {
@@ -234,19 +367,38 @@ impl RunHost {
         if !self.dir(order.run).is_dir() {
             return Err(format!("this host has no run {}", order.run));
         }
-        let stop = CancellationToken::new();
-        let mut running = self.running.lock();
-        // A second call for a step would end by removing the first one's
-        // container.
-        if running.contains_key(&order.step) {
-            return Err(format!("step {} is already running here", order.step));
+        if let Some(tree) = &order.tree {
+            if !self.has_files(order.run, &tree.sha256) {
+                return Err("this host does not have the files the container is to see".to_string());
+            }
         }
-        running.insert(order.step, (order.run, stop.clone()));
+        let stop = self.begin(order.run, order.step)?;
         Ok(AcceptedContainer {
             host: self.clone(),
             order,
             stop,
         })
+    }
+
+    /// Know `id`, a container or a part of the files of `run`, among what
+    /// runs here, and answer what stops it. Refused for a run that is being
+    /// removed: its removal may already have looked for what this would make.
+    fn begin(&self, run: Uuid, id: Uuid) -> Result<CancellationToken, String> {
+        let mut running = self.running.lock();
+        if self.ending.lock().contains(&run) {
+            return Err(is_ending(run));
+        }
+        if !self.dir(run).is_dir() {
+            return Err(format!("this host has no run {run}"));
+        }
+        // A second call for a step would end by removing the first one's
+        // container.
+        if running.contains_key(&id) {
+            return Err(format!("step {id} is already running here"));
+        }
+        let stop = CancellationToken::new();
+        running.insert(id, (run, stop.clone()));
+        Ok(stop)
     }
 
     /// Stop the container of `step`, if this host has it. The call that runs
@@ -280,11 +432,22 @@ impl RunHost {
             self.docker
                 .create_volume(VolumeCreateRequest {
                     name: Some(volume_name(order.step)),
-                    labels: Some(labels(order.run)),
+                    labels: Some(self.labels(order.run)),
                     ..Default::default()
                 })
                 .await
                 .map_err(|e| format!("make its volume: {e}"))?;
+        }
+        for shared in &order.shared {
+            // The engine answers with the volume where it has it already.
+            self.docker
+                .create_volume(VolumeCreateRequest {
+                    name: Some(shared_name(order.run, shared.volume)),
+                    labels: Some(self.labels(order.run)),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| format!("make the shared volume at {}: {e}", shared.path))?;
         }
         self.docker
             .create_container(
@@ -292,7 +455,7 @@ impl RunHost {
                     name: Some(name.clone()),
                     platform: String::new(),
                 }),
-                container_body(order, capabilities),
+                container_body(order, capabilities, self.labels(order.run)),
             )
             .await
             .map_err(|e| format!("create it: {e}"))?;
@@ -421,6 +584,12 @@ impl RunHost {
                 .map_err(|e| format!("own its volume: {e}"))?;
             self.upload(name, path, archive).await?;
         }
+        for shared in order.shared.iter().filter(|shared| !shared.read_only) {
+            // The run's steps may run as different users.
+            let archive = owned_directory(None)
+                .map_err(|e| format!("open the shared volume at {}: {e}", shared.path))?;
+            self.upload(name, &shared.path, archive).await?;
+        }
         Ok(())
     }
 
@@ -440,11 +609,16 @@ impl RunHost {
 
     /// End `run`: stop its containers, then remove them, their volumes, its
     /// sidecar and its networks, and last its directory. The directory stays
-    /// when any of it could not be removed, so the next start tries again.
+    /// when any of it could not be removed, so the next start tries again,
+    /// and until then nothing is taken for the run.
     pub async fn close(&self, run: Uuid) -> Result<(), String> {
-        for (of, stop) in self.running.lock().values() {
-            if *of == run {
-                stop.cancel();
+        {
+            let running = self.running.lock();
+            self.ending.lock().insert(run);
+            for (of, stop) in running.values() {
+                if *of == run {
+                    stop.cancel();
+                }
             }
         }
         let waited = Instant::now();
@@ -453,6 +627,7 @@ impl RunHost {
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        self.files.lock().remove(&run);
         let mut tried = 0;
         loop {
             tried += 1;
@@ -466,15 +641,21 @@ impl RunHost {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(directory_error("remove", e).to_string())
             }
-            _ => Ok(()),
+            _ => {
+                // Without its directory the run is not here at all.
+                let _running = self.running.lock();
+                self.ending.lock().remove(&run);
+                Ok(())
+            }
         }
     }
 
     /// Remove every run a daemon before this one left here: each has a
-    /// directory, and none has a stream any more. Called before the daemon
-    /// takes a command. Answers how many were removed.
+    /// directory, or something on the engine that is labelled as this host's,
+    /// and none has a stream any more. Called before the daemon takes a
+    /// command. Answers how many were removed.
     pub async fn remove_left_runs(&self) -> usize {
-        let mut left = Vec::new();
+        let mut left = self.labelled_runs().await;
         match tokio::fs::read_dir(&self.root).await {
             Ok(mut entries) => {
                 while let Ok(Some(entry)) = entries.next_entry().await {
@@ -484,7 +665,7 @@ impl RunHost {
                         .to_str()
                         .and_then(|name| Uuid::try_parse(name).ok())
                     {
-                        left.push(run);
+                        left.insert(run);
                     }
                 }
             }
@@ -503,6 +684,52 @@ impl RunHost {
             }
         }
         removed
+    }
+
+    /// The runs that something on the engine is labelled with beside this
+    /// host's own id. What cannot be listed is passed over with a warning.
+    async fn labelled_runs(&self) -> HashSet<Uuid> {
+        let Some(host) = self.host_label.get(EDGE_HOST_LABEL) else {
+            return HashSet::new();
+        };
+        let of_host =
+            HashMap::from([("label".to_string(), vec![format!("{EDGE_HOST_LABEL}={host}")])]);
+        let unread = |what: &str, error: bollard::errors::Error| {
+            warn!(what, error = %error, "what an earlier daemon left on this host's engine could not all be listed");
+        };
+        let mut found: Vec<HashMap<String, String>> = Vec::new();
+        let containers = self.docker.list_containers(Some(ListContainersOptions {
+            all: true,
+            filters: Some(of_host.clone()),
+            ..Default::default()
+        }));
+        match containers.await {
+            Ok(listed) => found.extend(listed.into_iter().filter_map(|c| c.labels)),
+            Err(e) => unread("containers", e),
+        }
+        let volumes = self.docker.list_volumes(Some(ListVolumesOptions {
+            filters: Some(of_host),
+        }));
+        match volumes.await {
+            Ok(listed) => {
+                let volumes = listed.volumes.unwrap_or_default();
+                found.extend(volumes.into_iter().map(|v| v.labels));
+            }
+            Err(e) => unread("volumes", e),
+        }
+        match self.docker.list_networks(None).await {
+            Ok(listed) => found.extend(listed.into_iter().filter_map(|n| n.labels)),
+            Err(e) => unread("networks", e),
+        }
+        found
+            .iter()
+            .filter(|labels| labels.get(EDGE_HOST_LABEL) == Some(host))
+            .filter_map(|labels| {
+                let run = labels.get(EDGE_RUN_LABEL);
+                let run = run.or_else(|| labels.get(RUN_NETWORK_EXECUTION_LABEL))?;
+                Uuid::try_parse(run).ok()
+            })
+            .collect()
     }
 
     async fn remove_all_of(&self, run: Uuid) -> Result<(), String> {
@@ -533,11 +760,21 @@ impl RunHost {
             self.remove_volume(&volume.name).await?;
         }
         for kind in [RunNetworkKind::Steps, RunNetworkKind::Services] {
-            let network = RunNetwork::name_of(kind, run);
-            already_gone(self.docker.remove_network(&network).await)
-                .map_err(|e| format!("remove network {network}: {e}"))?;
+            self.remove_network(&RunNetwork::name_of(kind, run)).await?;
+        }
+        let networks = self.docker.list_networks(None).await;
+        let networks = networks.map_err(|e| format!("list its networks: {e}"))?;
+        for network in networks.into_iter().filter_map(|n| n.name) {
+            if RunNetwork::service_of(&network, run).is_some_and(|n| n > 1) {
+                self.remove_network(&network).await?;
+            }
         }
         Ok(())
+    }
+
+    async fn remove_network(&self, name: &str) -> Result<(), String> {
+        already_gone(self.docker.remove_network(name).await)
+            .map_err(|e| format!("remove network {name}: {e}"))
     }
 
     async fn remove_step(&self, step: Uuid) -> Result<(), String> {
@@ -612,6 +849,19 @@ impl Drop for AcceptedContainer {
     }
 }
 
+fn is_ending(run: Uuid) -> String {
+    format!("run {run} is ending on this host")
+}
+
+/// The network of a run's `service`th service, where that one comes and goes
+/// by itself.
+fn further_network(service: u32) -> Result<RunNetworkKind, String> {
+    match RunNetworkKind::of_service(service) {
+        kind @ RunNetworkKind::FurtherServices(_) => Ok(kind),
+        _ => Err("a run's first service network comes and goes with the run".to_string()),
+    }
+}
+
 fn directory_error(what: &str, e: std::io::Error) -> RunNetworkError {
     RunNetworkError::Runtime(format!("the run's directory on this host: {what}: {e}"))
 }
@@ -634,29 +884,63 @@ fn volume_name(step: Uuid) -> String {
     format!("aegis-edge-work-{}", step.simple())
 }
 
-fn labels(run: Uuid) -> HashMap<String, String> {
-    HashMap::from([(EDGE_RUN_LABEL.to_string(), run.to_string())])
+fn shared_name(run: Uuid, volume: Uuid) -> String {
+    format!("aegis-edge-shared-{}-{}", run.simple(), volume.simple())
 }
 
-/// The engine's request for `order`'s container, as a hosted step's is made:
-/// on its run's step network alone, the network layer its DNS server and
+/// The mount of a volume that containers of `run` share. It begins empty:
+/// what an image has at the path is not copied into it.
+fn shared_mount(run: Uuid, shared: &OrderedShared) -> Mount {
+    Mount {
+        typ: Some(MountType::VOLUME),
+        source: Some(shared_name(run, shared.volume)),
+        target: Some(shared.path.clone()),
+        read_only: Some(shared.read_only),
+        volume_options: Some(MountVolumeOptions {
+            no_copy: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The engine's request for `order`'s container, as a hosted one is made: on
+/// its own network of its run alone, the network layer its DNS server and
 /// proxy, every capability dropped but `capabilities`.
-fn container_body(order: &ContainerOrder, capabilities: Vec<String>) -> ContainerCreateBody {
-    let network = RunNetwork::name_of(RunNetworkKind::Steps, order.run);
+fn container_body(
+    order: &ContainerOrder,
+    capabilities: Vec<String>,
+    labels: HashMap<String, String>,
+) -> ContainerCreateBody {
+    let network = RunNetwork::name_of(order.network(), order.run);
+    // A service that names no command keeps its image's.
+    let keeps_command = order.service.is_some() && order.command.is_empty();
     let proxy = format!("http://{}:{PROXY_PORT}", order.nal_address);
     let mut env = order.env.clone();
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
         env.entry(key.to_string()).or_insert_with(|| proxy.clone());
     }
     let takes_stdin = order.stdin.is_some().then_some(true);
+    let own = order.volume.as_ref().map(|path| Mount {
+        typ: Some(MountType::VOLUME),
+        source: Some(volume_name(order.step)),
+        target: Some(path.clone()),
+        read_only: Some(false),
+        ..Default::default()
+    });
+    let of_run = order.tree.as_ref();
+    let of_run = of_run.map(|tree| tree_mount(order.run, &tree.path, true));
+    let shared = order.shared.iter();
+    let shared = shared.map(|shared| shared_mount(order.run, shared));
+    let mounts: Vec<Mount> = own.into_iter().chain(of_run).chain(shared).collect();
     ContainerCreateBody {
         image: Some(order.image.clone()),
         entrypoint: order.entrypoint.clone(),
-        cmd: Some(order.command.clone()),
+        cmd: (!keeps_command).then(|| order.command.clone()),
         env: Some(env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
         working_dir: order.workdir.clone(),
         user: order.run_as_user.clone(),
-        labels: Some(labels(order.run)),
+        labels: Some(labels),
         open_stdin: takes_stdin,
         stdin_once: takes_stdin,
         attach_stdin: takes_stdin,
@@ -677,19 +961,12 @@ fn container_body(order: &ContainerOrder, capabilities: Vec<String>) -> Containe
             tmpfs: order
                 .read_only_root_filesystem
                 .then(|| HashMap::from([("/tmp".to_string(), "size=64m".to_string())])),
+            pids_limit: Some(AGENT_PIDS_LIMIT),
             nano_cpus: order.cpu_millis.map(|millis| i64::from(millis) * 1_000_000),
             memory: order
                 .memory_bytes
                 .map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX)),
-            mounts: order.volume.as_ref().map(|path| {
-                vec![Mount {
-                    typ: Some(MountType::VOLUME),
-                    source: Some(volume_name(order.step)),
-                    target: Some(path.clone()),
-                    read_only: Some(false),
-                    ..Default::default()
-                }]
-            }),
+            mounts: Some(mounts),
             ..Default::default()
         }),
         networking_config: Some(NetworkingConfig {
@@ -704,7 +981,7 @@ fn container_body(order: &ContainerOrder, capabilities: Vec<String>) -> Containe
 
 /// An archive of one directory, `./`, which unpacked at a volume's path gives
 /// the volume to `user`. A user given by name, or none, is known only to the
-/// image, so the volume, which no other container has, is open to any.
+/// image, so the volume, which no other run has, is open to any.
 fn owned_directory(user: Option<&str>) -> std::io::Result<Vec<u8>> {
     let ids = user.and_then(|user| {
         let (uid, gid) = user.split_once(':').unwrap_or((user, "0"));

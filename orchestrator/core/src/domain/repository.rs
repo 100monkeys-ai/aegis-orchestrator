@@ -1058,6 +1058,43 @@ pub trait WorkflowExecutionRepository: Send + Sync {
         offset: usize,
     ) -> Result<Vec<crate::domain::workflow::WorkflowExecution>, RepositoryError>;
 
+    /// The runs that are pending or running, newest first (zaru ITEM-2054):
+    /// of `tenant_id`, or of every tenant when it is none, which only an
+    /// operator may ask; and of `workflow_id` alone when one is given.
+    ///
+    /// The default implementation pages every run; the Postgres repository
+    /// asks for the active ones.
+    async fn list_active(
+        &self,
+        tenant_id: Option<&TenantId>,
+        workflow_id: Option<crate::domain::workflow::WorkflowId>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
+        const PAGE: usize = 500;
+        let mut active = Vec::new();
+        let mut from = 0;
+        loop {
+            let page = match tenant_id {
+                Some(tenant_id) => self.list_paginated_for_tenant(tenant_id, PAGE, from).await?,
+                None => self.list_paginated_all(PAGE, from).await?,
+            };
+            let read = page.len();
+            active.extend(page.into_iter().filter(|run| {
+                matches!(
+                    run.status,
+                    crate::domain::execution::ExecutionStatus::Pending
+                        | crate::domain::execution::ExecutionStatus::Running
+                ) && workflow_id.is_none_or(|id| id == run.workflow_id)
+            }));
+            if read < PAGE || active.len() >= offset.saturating_add(limit) {
+                break;
+            }
+            from += read;
+        }
+        Ok(active.into_iter().skip(offset).take(limit).collect())
+    }
+
     async fn count_by_workflow_for_tenant(
         &self,
         tenant_id: &TenantId,
@@ -1096,6 +1133,32 @@ pub trait WorkflowExecutionRepository: Send + Sync {
         state: &crate::domain::workflow::StateName,
     ) -> Result<(), RepositoryError>;
 
+    /// [`Self::save_for_tenant`] for a run whose start is done, unless its
+    /// record is no longer pending: ended meanwhile, it stays ended. Answers
+    /// whether it was saved. By default a store saves it either way.
+    async fn save_started(
+        &self,
+        tenant_id: &TenantId,
+        execution: &crate::domain::workflow::WorkflowExecution,
+    ) -> Result<bool, RepositoryError> {
+        self.save_for_tenant(tenant_id, execution).await?;
+        Ok(true)
+    }
+
+    /// Give the edge host `edge` to `execution_id`, a run that is pending and
+    /// has no other, unless another run of the tenant that has not ended has it (DEC-117
+    /// clause 16: a runner takes one run at a time). Answers whether the run
+    /// has it now. Of two runs that ask at once, on any server, one gets it. By
+    /// default a store gives none.
+    async fn claim_edge_host(
+        &self,
+        _tenant_id: &TenantId,
+        _execution_id: ExecutionId,
+        _edge: uuid::Uuid,
+    ) -> Result<bool, RepositoryError> {
+        Ok(false)
+    }
+
     /// Persist Temporal workflow/run linkage for an already-created workflow execution.
     async fn update_temporal_linkage_for_tenant(
         &self,
@@ -1126,6 +1189,32 @@ pub trait WorkflowExecutionRepository: Send + Sync {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<crate::domain::workflow::WorkflowExecutionEventRecord>, RepositoryError>;
+
+    /// The worker's events of the run `id` that say how its states went
+    /// ([`STEP_EVENT_TYPES`]), in sequence order. Their payloads may lack
+    /// what a step's view never shows: a run's blackboard and outputs.
+    ///
+    /// The default implementation reads the trail page by page.
+    async fn find_step_events(
+        &self,
+        id: ExecutionId,
+    ) -> Result<Vec<crate::domain::workflow::WorkflowExecutionEventRecord>, RepositoryError> {
+        const PAGE: usize = 500;
+        let mut found = Vec::new();
+        let mut offset = 0;
+        loop {
+            let events = self.find_events_by_execution(id, PAGE, offset).await?;
+            let read = events.len();
+            found.extend(events.into_iter().filter(|event| {
+                event.sequence < LOCAL_SEQUENCE_START
+                    && STEP_EVENT_TYPES.contains(&event.event_type.as_str())
+            }));
+            if read < PAGE {
+                return Ok(found);
+            }
+            offset += read;
+        }
+    }
 
     /// Resolve the owning tenant for a workflow execution by its ID.
     ///
@@ -1398,6 +1487,19 @@ pub const GATE_TRAIL_EVENT_TYPES: [&str; 7] = [
     "WorkflowStateExited",
     "WorkflowStateEntered",
     "WorkflowStateVisitLimitExceeded",
+    "WorkflowExecutionCompleted",
+    "WorkflowExecutionFailed",
+    "WorkflowExecutionCancelled",
+];
+
+/// The events that say how a run's states went.
+pub const STEP_EVENT_TYPES: [&str; 9] = [
+    "WorkflowExecutionStarted",
+    "WorkflowConcurrencyWaiting",
+    "WorkflowStateEntered",
+    "WorkflowStateExited",
+    "HumanInputRequested",
+    "SubworkflowTriggered",
     "WorkflowExecutionCompleted",
     "WorkflowExecutionFailed",
     "WorkflowExecutionCancelled",

@@ -513,7 +513,9 @@ impl AttestationServiceImpl {
         // caller's identity kind, as the route resolved it.
         session = session.with_caller_identity_kind(request.caller_identity_kind.clone());
         // Zaru ADR-0071 D1 (c): the credential that attested the session.
-        session = session.with_attesting_credential(request.attested_by);
+        session = session
+            .with_attesting_credential(request.attested_by)
+            .with_sign_in_client(request.sign_in_client.clone());
         if let Some(escalation) = operator_escalation {
             session = session.with_operator_escalation(escalation);
         }
@@ -807,6 +809,7 @@ mod tests {
                 realm: RealmKind::Consumer,
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
+                sign_in_client: None,
             })
             .await
             .unwrap();
@@ -878,6 +881,7 @@ mod tests {
                 realm: RealmKind::System,
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
+                sign_in_client: None,
             })
             .await
             .unwrap();
@@ -922,6 +926,7 @@ mod tests {
                 realm: RealmKind::Consumer,
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
+                sign_in_client: None,
             })
             .await;
 
@@ -964,6 +969,7 @@ mod tests {
                 realm: RealmKind::System,
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
+                sign_in_client: None,
             })
             .await;
 
@@ -1011,6 +1017,7 @@ mod tests {
                 realm: RealmKind::Consumer,
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
+                sign_in_client: None,
             })
             .await;
 
@@ -1062,6 +1069,7 @@ mod tests {
                 },
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
+                sign_in_client: None,
             })
             .await;
 
@@ -1113,6 +1121,7 @@ mod tests {
                 },
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
+                sign_in_client: None,
             })
             .await;
 
@@ -1166,6 +1175,7 @@ mod tests {
                     realm: RealmKind::Consumer,
                     task_summary: Some(summary),
                     attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
+                    sign_in_client: None,
                 })
                 .await
                 .unwrap();
@@ -1271,6 +1281,7 @@ mod tests {
                 profile: uuid::Uuid::new_v4(),
                 binding: initiator.binding.id,
             },
+            sign_in_client: None,
         };
 
         let token_exp = chrono::Utc::now() + chrono::Duration::seconds(300);

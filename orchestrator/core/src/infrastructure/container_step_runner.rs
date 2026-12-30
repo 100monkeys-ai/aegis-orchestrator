@@ -29,6 +29,7 @@ use crate::domain::runtime::{
     ContainerVolumeMount, InstanceId,
 };
 use crate::domain::secrets::AccessContext;
+use crate::domain::step_log::{LogStream, StepPhase};
 use crate::domain::step_output::{CapturedStream, KeptOutput, StreamCapture};
 use crate::domain::volume::VolumeId;
 use crate::infrastructure::event_bus::EventBus;
@@ -810,6 +811,10 @@ impl ContainerStepRunnerImpl {
         };
 
         // ─── 3. Pull image ─────────────────────────────────────────────────────
+        let live = config.output.live.as_ref();
+        if let Some(live) = live {
+            live.phase(StepPhase::PullingImage);
+        }
         if let Err(e) = self
             .image_manager
             .ensure_image(
@@ -825,6 +830,10 @@ impl ContainerStepRunnerImpl {
             };
             self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
             return Err(error);
+        }
+
+        if let Some(live) = live {
+            live.phase(StepPhase::Preparing);
         }
 
         // ─── 4. Build NFS volume mounts (ADR-036) ─────────────────────────────────
@@ -1385,6 +1394,9 @@ impl ContainerStepRunnerImpl {
             step_name = %config.name,
             "Container step started"
         );
+        if let Some(live) = live {
+            live.container(&container_id);
+        }
 
         // ─── 8. Hand it its input, read its output, wait for its end ──────────
         let timeout_duration = config.resources.as_ref().and_then(|r| r.timeout);
@@ -1397,6 +1409,10 @@ impl ContainerStepRunnerImpl {
             &config.output,
         )
         .await;
+
+        if let Some(live) = live {
+            live.phase(StepPhase::SavingResults);
+        }
 
         // ─── 9. Read the paths the step keeps (E7 item 4, E8 item 2) ────────
         let collected = match &capture_result {
@@ -1576,9 +1592,16 @@ impl ContainerStepRunnerImpl {
             .iter()
             .map(|volume| (mounts.0.to_string(), volume.name.clone()))
             .collect();
+        let live = config.output.live.as_ref();
+        if let Some(live) = live {
+            live.container(container);
+        }
         let timeout_duration = config.resources.as_ref().and_then(|r| r.timeout);
         let capture_result =
             capture_left(&self.docker, container, timeout_duration, &config.output).await;
+        if let Some(live) = live {
+            live.phase(StepPhase::SavingResults);
+        }
         let collected = match &capture_result {
             Ok(captured) => {
                 self.collect_paths(container, &config, captured.exit_code)
@@ -1738,8 +1761,8 @@ struct StepStreams {
 impl StepStreams {
     fn new(keep: &KeptOutput) -> Self {
         Self {
-            stdout: StreamCapture::new(keep),
-            stderr: StreamCapture::new(keep),
+            stdout: StreamCapture::of(keep, LogStream::Stdout),
+            stderr: StreamCapture::of(keep, LogStream::Stderr),
         }
     }
 
@@ -1943,6 +1966,9 @@ async fn capture_left(
     keep: &KeptOutput,
 ) -> Result<CapturedOutput, CaptureError> {
     let exit_code = within(limit, exit_code_of(docker, container_id, limit)).await?;
+    if let Some(live) = &keep.live {
+        live.from_the_beginning();
+    }
     let mut streams = StepStreams::new(keep);
     // The step's own limit no longer counts: it has ended within it.
     let reader = docker.clone().with_timeout(LEFT_LOG_LIMIT);
@@ -1963,6 +1989,9 @@ async fn capture_left(
         warn!(container_id = %container_id, error = %why, "the log of a step taken over after a restart was not read to its end");
         for stream in [&mut captured.stdout, &mut captured.stderr] {
             stream.text.push_str(UNREAD_LOG_LINE);
+        }
+        if let Some(live) = &keep.live {
+            live.text(LogStream::Aegis, UNREAD_LOG_LINE);
         }
     }
     note_memory(docker, container_id, &mut captured).await;
@@ -2197,11 +2226,15 @@ fn registry_secret_location(
     engine: &str,
     path: &str,
 ) -> Result<(String, String), String> {
+    use crate::domain::secrets::is_path_segment;
+    if !is_path_segment(engine) || !path.split('/').all(is_path_segment) {
+        return Err(
+            "registry_credentials must be secret:engine/path, each name of letters, digits, '-', '_' and '.', none empty, '.' or '..'"
+                .to_string(),
+        );
+    }
     match tenant {
         Some(t) if !t.is_system() => {
-            if path.split('/').any(|seg| seg == ".." || seg == ".") {
-                return Err("registry_credentials must not name '.' or '..'".to_string());
-            }
             if t.as_str().starts_with("u-") {
                 let own = format!("users/{}/", t.as_str());
                 if !path.starts_with(&own) {
@@ -3759,6 +3792,65 @@ mod tests {
         }
     }
 
+    /// A step that prints and then hangs ends at its time limit without a
+    /// result. What it printed was told to whoever follows it before that
+    /// (zaru ITEM-2054).
+    #[tokio::test]
+    async fn a_step_that_runs_out_of_time_has_told_what_it_printed() {
+        use crate::domain::step_log::{LiveOutput, LogStream, StepPhase};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct Told(std::sync::Mutex<String>);
+        impl LiveOutput for Told {
+            fn text(&self, _stream: LogStream, text: &str) {
+                self.0.lock().unwrap().push_str(text);
+            }
+            fn from_the_beginning(&self) {}
+            fn phase(&self, _phase: StepPhase) {}
+            fn container(&self, _id: &str) {}
+        }
+
+        let socket =
+            std::env::temp_dir().join(format!("aegis-hung-step-{}.sock", uuid::Uuid::new_v4()));
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind the engine socket");
+        let engine = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.expect("the attach");
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(conn.read_u8().await.expect("the attach's head"));
+            }
+            let reply = "HTTP/1.1 101 UPGRADED\r\nContent-Type: tcp\r\nConnection: Upgrade\r\nUpgrade: application/vnd.docker.multiplexed-stream\r\n\r\n";
+            conn.write_all(reply.as_bytes()).await.expect("the reply");
+            conn.write_all(&frame(b"test 1 ok\n")).await.expect("output");
+            // The step hangs: its output stays open and nothing more comes.
+            std::future::pending::<()>().await;
+        });
+        let docker = bollard::Docker::connect_with_unix(
+            socket.to_str().expect("a UTF-8 socket path"),
+            10,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("a client on the engine socket");
+        let attached = docker
+            .attach_container("step", None)
+            .await
+            .expect("the engine attaches");
+        let told = std::sync::Arc::new(Told::default());
+        let keep = KeptOutput::of_a_run_step(Default::default()).told_to(told.clone());
+        let limit = Some(std::time::Duration::from_secs(1));
+
+        let captured = capture_attached(&docker, "step", attached, None, limit, &keep).await;
+
+        engine.abort();
+        let _ = std::fs::remove_file(&socket);
+        assert!(matches!(
+            captured,
+            Err(super::CaptureError::Timeout { timeout_secs: 1 })
+        ));
+        assert_eq!(*told.0.lock().unwrap(), "test 1 ok\n");
+    }
+
     /// What is captured of a step that writes `output` to its stdout.
     async fn captured_of(output: Vec<u8>, keep: &KeptOutput) -> super::CapturedOutput {
         let socket = engine_writing(std::time::Duration::ZERO, output).await;
@@ -4150,6 +4242,24 @@ mod tests {
             )
         );
         assert!(super::registry_secret_location(Some(&team), "kv", "../t-other/cicd").is_err());
+        // Each segment is a name, for every run; the refusal says which field
+        // it is about and does not repeat the value.
+        for odd in [
+            ".\t.", ".\n.", ".\r.", "\t..", "%2e%2e", ".%2E", "..\\x", "a?b", "a#b", "",
+        ] {
+            let person = TenantId::from_realm_slug("u-abc").unwrap();
+            for (tenant, path) in [
+                (Some(&team), format!("cicd/{odd}/ghcr")),
+                (Some(&person), format!("users/u-abc/{odd}/ghcr")),
+                (None, format!("cicd/{odd}/ghcr")),
+            ] {
+                let refusal = super::registry_secret_location(tenant, "kv", &path)
+                    .expect_err(&format!("{path:?} was admitted"));
+                assert!(refusal.contains("registry_credentials"), "{refusal}");
+                assert!(!refusal.contains("ghcr"), "{refusal}");
+            }
+            assert!(super::registry_secret_location(Some(&team), odd, "cicd/ghcr").is_err());
+        }
         assert_eq!(
             super::registry_secret_location(None, "kv", "cicd/ghcr").unwrap(),
             ("kv".to_string(), "cicd/ghcr".to_string())

@@ -7,6 +7,7 @@ pub mod builtin_schema;
 pub mod builtin_search;
 pub mod builtin_web;
 mod codebase;
+mod pattern_search;
 
 use crate::application::nfs_gateway::NfsVolumeRegistry;
 pub use crate::application::ports::ExternalWebToolPort;

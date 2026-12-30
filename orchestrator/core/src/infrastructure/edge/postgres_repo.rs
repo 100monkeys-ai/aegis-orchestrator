@@ -11,6 +11,7 @@ use crate::domain::cluster::NodePeerStatus;
 use crate::domain::edge::{
     EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeStatus,
 };
+use crate::domain::edge_enrollment::TokenIssuedBy;
 use crate::domain::shared_kernel::{NodeId, TenantId};
 
 /// The blacklist entry of one token (see `node_envelope::node_token_id`).
@@ -27,7 +28,7 @@ fn node_blacklist_id(node_id: &NodeId) -> String {
 /// until `$2`, in one statement.
 const REVOKE_EDGE: &str = r#"
     WITH revoked AS (
-        UPDATE edge_daemons SET revoked_at = NOW()
+        UPDATE edge_daemons SET revoked_at = NOW(), runs_builds = FALSE
         WHERE node_id = $1 AND revoked_at IS NULL
         RETURNING node_id
     )
@@ -41,7 +42,7 @@ const REVOKE_EDGE: &str = r#"
 /// The same for every enrolled edge of the tenant `$1`.
 const REVOKE_TENANT_EDGES: &str = r#"
     WITH revoked AS (
-        UPDATE edge_daemons SET revoked_at = NOW()
+        UPDATE edge_daemons SET revoked_at = NOW(), runs_builds = FALSE
         WHERE tenant_id = $1 AND revoked_at IS NULL
         RETURNING node_id
     )
@@ -127,16 +128,27 @@ fn row_to_edge(row: &sqlx::postgres::PgRow) -> anyhow::Result<EdgeDaemon> {
 #[async_trait]
 impl EdgeDaemonRepository for PgEdgeDaemonRepository {
     async fn upsert(&self, edge: &EdgeDaemon) -> anyhow::Result<()> {
+        self.enroll(edge, None, false).await
+    }
+
+    async fn enroll(
+        &self,
+        edge: &EdgeDaemon,
+        by: Option<&TokenIssuedBy>,
+        runs_builds: bool,
+    ) -> anyhow::Result<()> {
         let caps_json = serde_json::to_value(&edge.capabilities)?;
         let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             r#"
             INSERT INTO edge_daemons (
                 node_id, tenant_id, public_key, capabilities_json, tags, status,
-                enrolled_at, last_heartbeat_at, display_name
+                enrolled_at, last_heartbeat_at, display_name, enrolled_by, enrolled_door,
+                runs_builds
             )
             SELECT $1::uuid, $2::text, $3::bytea, $4::jsonb, $5::text[], $6::text,
-                   $7::timestamptz, $8::timestamptz, $9::text
+                   $7::timestamptz, $8::timestamptz, $9::text, $10::text, $11::text,
+                   $12::boolean
             WHERE NOT EXISTS (
                 SELECT 1 FROM tenants WHERE slug = $2::text AND status = 'deleted'
             )
@@ -148,6 +160,9 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
                 status = EXCLUDED.status,
                 last_heartbeat_at = EXCLUDED.last_heartbeat_at,
                 display_name = EXCLUDED.display_name,
+                enrolled_by = EXCLUDED.enrolled_by,
+                enrolled_door = EXCLUDED.enrolled_door,
+                runs_builds = EXCLUDED.runs_builds,
                 enrolled_at = CASE WHEN edge_daemons.revoked_at IS NULL
                                     AND edge_daemons.public_key = EXCLUDED.public_key
                                    THEN edge_daemons.enrolled_at
@@ -166,6 +181,9 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
         .bind(edge.enrolled_at)
         .bind(edge.last_heartbeat_at)
         .bind(&edge.display_name)
+        .bind(by.map(|by| by.caller.as_str()))
+        .bind(by.map(|by| by.door.as_str()))
+        .bind(runs_builds)
         .execute(&mut *tx)
         .await?;
         // An edge's tenant is immutable while it is enrolled (ITEM-1474): a
@@ -255,11 +273,19 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
     }
 
     async fn update_tags(&self, node_id: &NodeId, tags: &[String]) -> anyhow::Result<()> {
-        sqlx::query("UPDATE edge_daemons SET tags = $1 WHERE node_id = $2")
-            .bind(tags)
-            .bind(node_id.0)
-            .execute(&self.pool)
-            .await?;
+        let updated = sqlx::query(
+            "UPDATE edge_daemons SET tags = $1 WHERE node_id = $2 AND NOT runs_builds",
+        )
+        .bind(tags)
+        .bind(node_id.0)
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() == 0 {
+            anyhow::bail!(
+                "edge {} runs builds, or is gone; its tags were not changed",
+                node_id.0
+            );
+        }
         Ok(())
     }
 
@@ -305,6 +331,30 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn enrolled_by(&self, node_id: &NodeId) -> anyhow::Result<Option<TokenIssuedBy>> {
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT enrolled_by, enrolled_door FROM edge_daemons \
+             WHERE node_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(node_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some((Some(caller), Some(door))) => Some(TokenIssuedBy { caller, door }),
+            _ => None,
+        })
+    }
+
+    async fn runs_builds(&self, node_id: &NodeId) -> anyhow::Result<bool> {
+        let runs: Option<bool> = sqlx::query_scalar(
+            "SELECT runs_builds FROM edge_daemons WHERE node_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(node_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(runs.unwrap_or(false))
     }
 
     async fn edge_status(&self, node_id: &NodeId) -> anyhow::Result<Option<EdgeStatus>> {

@@ -16,6 +16,7 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
 use uuid::Uuid;
 
+use crate::domain::edge_enrollment::{MachineChoice, TokenIssuedBy};
 use crate::domain::secrets::{SecretStore, SensitiveString};
 use crate::domain::shared_kernel::TenantId;
 use crate::infrastructure::aegis_cluster_proto::{
@@ -31,6 +32,10 @@ use crate::infrastructure::cluster::call_attestation::{CallAttestation, CallAtte
 /// regression test can assert the wiring at compile-time references this
 /// exact name and not a stale literal like `aegis-node-controller-key`.
 pub const EDGE_ENROLLMENT_SIGNING_KEY: &str = "edge-enrollment-token";
+
+/// The door of a person's own sign-in on Zaru's Edge Hosts page, the one place
+/// where something is chosen for a machine (DEC-117 clause 10).
+const CHOOSING_DOOR: &str = "own_sign_in";
 
 /// Behavior contract for issuing edge enrollment tokens.
 ///
@@ -108,6 +113,10 @@ struct Claims {
     aud: &'static str,
     iss: String,
     cep: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issued_by: Option<TokenIssuedBy>,
+    #[serde(flatten)]
+    machine: MachineChoice,
 }
 
 #[derive(Serialize)]
@@ -143,12 +152,21 @@ impl IssueEnrollmentToken {
 
     /// Direct signing path. Use this when this process holds the
     /// signing capability. The trait method [`EnrollmentTokenIssuer::issue`]
-    /// is the recommended entry point.
+    /// is the recommended entry point. `issued_by` is a caller the process
+    /// has verified; the machine is recorded as enrolled by them, and as
+    /// `machine` says.
     pub async fn issue(
         &self,
         tenant_id: &TenantId,
         issued_to_sub: &str,
+        issued_by: Option<&TokenIssuedBy>,
+        machine: &MachineChoice,
     ) -> Result<IssuedEnrollmentToken> {
+        if !machine.is_none() && issued_by.is_none_or(|by| by.door != CHOOSING_DOOR) {
+            anyhow::bail!(
+                "a machine is registered for builds, and given labels, by a person on Zaru's Edge Hosts page"
+            );
+        }
         let now = Utc::now();
         let expires_at = now + Duration::minutes(15);
         let claims = Claims {
@@ -160,6 +178,8 @@ impl IssueEnrollmentToken {
             aud: "edge-enrollment",
             iss: self.issuer.clone(),
             cep: self.controller_endpoint.clone(),
+            issued_by: issued_by.cloned(),
+            machine: machine.clone(),
         };
         let header = JwtHeader {
             alg: "RS256",
@@ -212,9 +232,30 @@ impl EnrollmentTokenIssuer for IssueEnrollmentToken {
         &self,
         tenant_id: &TenantId,
         issued_to_sub: &str,
-        _caller: EnrollmentCaller<'_>,
+        caller: EnrollmentCaller<'_>,
     ) -> Result<IssuedEnrollmentToken> {
-        IssueEnrollmentToken::issue(self, tenant_id, issued_to_sub).await
+        // An attestation is this orchestrator's own word for the caller. A
+        // bearer token is not verified here, so it names nobody.
+        let (issued_by, machine) = match caller {
+            EnrollmentCaller::Attested(a) => (
+                Some(TokenIssuedBy {
+                    caller: a.principal.clone(),
+                    door: a.via.clone(),
+                }),
+                a.machine.clone(),
+            ),
+            EnrollmentCaller::Bearer(_) | EnrollmentCaller::Unauthenticated => {
+                (None, MachineChoice::default())
+            }
+        };
+        IssueEnrollmentToken::issue(
+            self,
+            tenant_id,
+            issued_to_sub,
+            issued_by.as_ref(),
+            &machine,
+        )
+        .await
     }
 }
 
@@ -471,7 +512,7 @@ mod tests {
             );
             let tenant = TenantId::new("t-test").unwrap();
             let err = svc
-                .issue(&tenant, "operator")
+                .issue(&tenant, "operator", None, &MachineChoice::default())
                 .await
                 .expect_err(&format!("expected error for malformed input {malformed:?}"));
             let msg = format!("{err}");
@@ -480,6 +521,123 @@ mod tests {
                     || msg.contains("unexpected transit_sign format"),
                 "unexpected error for {malformed:?}: {msg}"
             );
+        }
+    }
+
+    fn claims_of(token: &SensitiveString) -> serde_json::Value {
+        let claims = token.expose().split('.').nth(1).expect("a JWT").to_string();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(claims)
+            .expect("base64 claims");
+        serde_json::from_slice(&bytes).expect("JSON claims")
+    }
+
+    /// zaru ITEM-907: the token carries who had it issued beside the name
+    /// typed for the machine, and names nobody where the caller was not
+    /// verified.
+    #[tokio::test]
+    async fn a_token_carries_its_verified_caller_beside_the_machines_name() {
+        use crate::infrastructure::cluster::call_attestation::ISSUE_ENROLLMENT_TOKEN_METHOD;
+
+        let svc = IssueEnrollmentToken::new(
+            Arc::new(MalformedTransitStore {
+                raw: "vault:v1:c2ln",
+            }),
+            "issuer".to_string(),
+            "endpoint".to_string(),
+            "transit/keys/test".to_string(),
+        );
+        let tenant = TenantId::new("t-test").unwrap();
+        let attestation = CallAttestation::new(
+            "person-1",
+            "seal_session",
+            "a-session",
+            &tenant,
+            ISSUE_ENROLLMENT_TOKEN_METHOD,
+            "web-1",
+        );
+        let issued = EnrollmentTokenIssuer::issue(
+            &svc,
+            &tenant,
+            "web-1",
+            EnrollmentCaller::Attested(&attestation),
+        )
+        .await
+        .expect("a token");
+        let claims = claims_of(&issued.token);
+        assert_eq!(claims["sub"], "web-1");
+        assert_eq!(
+            claims["issued_by"],
+            serde_json::json!({ "caller": "person-1", "door": "seal_session" })
+        );
+
+        for unverified in [
+            EnrollmentCaller::Bearer("not-verified-here"),
+            EnrollmentCaller::Unauthenticated,
+        ] {
+            let issued = EnrollmentTokenIssuer::issue(&svc, &tenant, "web-1", unverified)
+                .await
+                .expect("a token");
+            assert!(claims_of(&issued.token).get("issued_by").is_none());
+        }
+    }
+
+    /// DEC-117 clause 10: what a person chose on the page is signed into the
+    /// token. A request by any other door gets a token that chooses nothing.
+    #[tokio::test]
+    async fn a_token_carries_what_was_chosen_on_the_page_for_the_machine() {
+        use crate::domain::edge::EnrollmentTokenClaims;
+        use crate::infrastructure::cluster::call_attestation::ISSUE_ENROLLMENT_TOKEN_METHOD;
+
+        let svc = IssueEnrollmentToken::new(
+            Arc::new(MalformedTransitStore {
+                raw: "vault:v1:c2ln",
+            }),
+            "issuer".to_string(),
+            "endpoint".to_string(),
+            "transit/keys/test".to_string(),
+        );
+        let tenant = TenantId::new("t-test").unwrap();
+        let chosen = MachineChoice::new(true, vec!["linux".into(), "gpu".into()]).unwrap();
+        let attested = |door: &str, machine: MachineChoice| {
+            CallAttestation::new(
+                "person-1",
+                door,
+                "a-session",
+                &tenant,
+                ISSUE_ENROLLMENT_TOKEN_METHOD,
+                "web-1",
+            )
+            .for_machine(machine)
+        };
+
+        let page = attested("own_sign_in", chosen.clone());
+        let caller = EnrollmentCaller::Attested(&page);
+        let issued = EnrollmentTokenIssuer::issue(&svc, &tenant, "web-1", caller)
+            .await
+            .expect("a token");
+        let claims = claims_of(&issued.token);
+        assert_eq!(claims["runs_builds"], true, "{claims}");
+        assert_eq!(claims["labels"], serde_json::json!(["linux", "gpu"]));
+        let read: EnrollmentTokenClaims = serde_json::from_value(claims).unwrap();
+        assert_eq!(read.machine, chosen);
+
+        let labels_only = MachineChoice::new(false, vec!["linux".into()]).unwrap();
+        for door in ["seal_session", "workflow_run"] {
+            for machine in [&chosen, &labels_only] {
+                let other = attested(door, machine.clone());
+                let caller = EnrollmentCaller::Attested(&other);
+                let refused = EnrollmentTokenIssuer::issue(&svc, &tenant, "web-1", caller).await;
+                assert!(refused.is_err(), "{door}: {machine:?}");
+            }
+            let plain = attested(door, MachineChoice::default());
+            let caller = EnrollmentCaller::Attested(&plain);
+            let issued = EnrollmentTokenIssuer::issue(&svc, &tenant, "web-1", caller)
+                .await
+                .expect("a token");
+            let claims = claims_of(&issued.token);
+            assert!(claims.get("runs_builds").is_none(), "{claims}");
+            assert!(claims.get("labels").is_none(), "{claims}");
         }
     }
 

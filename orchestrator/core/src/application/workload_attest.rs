@@ -130,6 +130,7 @@ impl AdmittedWorkload {
             realm: RealmKind::Consumer,
             task_summary,
             attested_by: self.credential(),
+            sign_in_client: None,
             workload: Some(AttestedWorkload {
                 initiator: self.initiator.clone(),
                 not_after: self.not_after(),

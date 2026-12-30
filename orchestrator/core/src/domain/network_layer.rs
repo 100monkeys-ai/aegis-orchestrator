@@ -35,6 +35,15 @@ pub enum RunNetworkKind {
 }
 
 impl RunNetworkKind {
+    /// A run's `n`th service network, counted from 1.
+    pub fn of_service(n: u32) -> Self {
+        if n < 2 {
+            RunNetworkKind::Services
+        } else {
+            RunNetworkKind::FurtherServices(n)
+        }
+    }
+
     fn prefix(self) -> &'static str {
         match self {
             RunNetworkKind::Steps => "aegis-run",
@@ -70,6 +79,19 @@ impl RunNetwork {
         match kind {
             RunNetworkKind::FurtherServices(n) => format!("{name}-{n}"),
             RunNetworkKind::Steps | RunNetworkKind::Services => name,
+        }
+    }
+
+    /// Which of `execution_id`'s service networks is named `name`, counted
+    /// from 1; `None` for a name that is none of them.
+    pub fn service_of(name: &str, execution_id: uuid::Uuid) -> Option<u32> {
+        let first = Self::name_of(RunNetworkKind::Services, execution_id);
+        match name.strip_prefix(&first)? {
+            "" => Some(1),
+            further => {
+                let n = further.strip_prefix('-')?.parse().ok()?;
+                (n > 1).then_some(n)
+            }
         }
     }
 }
@@ -304,6 +326,25 @@ mod tests {
         let said = RunNetworkError::Runtime("network name already used".to_string()).to_string();
         assert!(said.contains("network name already used"), "{said}");
         assert!(said.contains("Run the workflow again"), "{said}");
+    }
+
+    #[test]
+    fn a_service_networks_name_says_which_of_its_run_it_is() {
+        let (run, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for n in [1, 2, 13] {
+            let name = RunNetwork::name_of(RunNetworkKind::of_service(n), run);
+            assert_eq!(RunNetwork::service_of(&name, run), Some(n));
+            assert_eq!(RunNetwork::service_of(&name, other), None);
+        }
+        let first = RunNetwork::name_of(RunNetworkKind::Services, run);
+        for none in [
+            RunNetwork::name_for(run),
+            format!("{first}-1"),
+            format!("{first}-x"),
+            format!("{first}2"),
+        ] {
+            assert_eq!(RunNetwork::service_of(&none, run), None, "{none}");
+        }
     }
 
     #[test]

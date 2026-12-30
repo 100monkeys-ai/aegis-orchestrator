@@ -7,7 +7,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aegis_orchestrator_core::domain::edge_run::{ContainerEnd, ContainerOrder, RunOrder};
+use aegis_orchestrator_core::domain::edge_run::{
+    ContainerEnd, ContainerOrder, RunFiles, RunOrder, ServiceNetworkOrder,
+};
 use aegis_orchestrator_core::domain::network_layer::Subnet;
 use aegis_orchestrator_core::infrastructure::edge::edge_runs::{FromEdge, ToEdge};
 use aegis_orchestrator_core::infrastructure::edge::run_host::OpenRun;
@@ -32,6 +34,8 @@ struct Engine {
     asked: Mutex<Vec<String>>,
     /// The sidecar's end of each run's control socket.
     sidecars: Mutex<Vec<UnixStream>>,
+    /// While a test holds this, no run is made: an image is pulled slowly.
+    pulling: tokio::sync::Mutex<()>,
 }
 
 impl Engine {
@@ -46,7 +50,10 @@ impl Engine {
 
 #[async_trait::async_trait]
 impl HostEngine for Engine {
-    async fn open(&self, _: &RunOrder) -> Result<OpenRun, String> {
+    async fn open(&self, order: &RunOrder) -> Result<OpenRun, String> {
+        self.asked.lock().push(format!("open {}", order.run));
+        let _pulled = self.pulling.lock().await;
+        let _ = std::fs::remove_file(self.dir.path().join("conn"));
         let (control, sidecar) = UnixStream::pair().unwrap();
         self.sidecars.lock().push(sidecar);
         Ok(OpenRun {
@@ -54,6 +61,11 @@ impl HostEngine for Engine {
             conn: UnixListener::bind(self.dir.path().join("conn")).unwrap(),
             dial: self.dir.path().join("dial"),
         })
+    }
+
+    async fn take_files(&self, part: RunFiles) -> Result<(), String> {
+        self.asked.lock().push(format!("files {}", part.run));
+        Ok(())
     }
 
     fn accept(&self, order: ContainerOrder) -> Result<BoxFuture<'static, ContainerEnd>, String> {
@@ -74,6 +86,17 @@ impl HostEngine for Engine {
 
     async fn close(&self, run: Uuid) -> Result<(), String> {
         self.asked.lock().push(format!("close {run}"));
+        Ok(())
+    }
+
+    async fn join(&self, order: &ServiceNetworkOrder) -> Result<(), String> {
+        let asked = format!("join {} {}", order.run, order.service);
+        self.asked.lock().push(asked);
+        Ok(())
+    }
+
+    async fn leave(&self, run: Uuid, service: u32) -> Result<(), String> {
+        self.asked.lock().push(format!("leave {run} {service}"));
         Ok(())
     }
 }
@@ -116,6 +139,7 @@ async fn kept() -> Kept {
         dir: tempfile::tempdir().unwrap(),
         asked: Mutex::default(),
         sidecars: Mutex::default(),
+        pulling: tokio::sync::Mutex::default(),
     });
     let (taken, streams) = mpsc::channel(1);
     let dialer = Arc::new(Orchestrator(taken));
@@ -240,6 +264,72 @@ async fn a_run_is_removed_when_the_orchestrator_ends_it() {
     let step = Uuid::new_v4();
     kept.keeper.stop(step);
     assert_eq!(engine.heard(&format!("stop {step}")), 1);
+}
+
+/// A run is ended while its host still pulls an image for it: the end is
+/// taken at once, and what is made after it is removed again.
+#[tokio::test]
+async fn a_run_ended_while_it_is_made_does_not_stay() {
+    let kept = kept().await;
+    let engine = kept.engine.clone();
+    let pulling = engine.pulling.lock().await;
+    let order = RunOrder {
+        run: Uuid::new_v4(),
+        steps: Subnet::parse("10.90.0.32/28").unwrap(),
+        services: Subnet::parse("10.90.0.48/28").unwrap(),
+    };
+    let run = order.run;
+    let keeper = kept.keeper.clone();
+    let opening = tokio::spawn(async move { keeper.open(&order, "the ticket".to_string()).await });
+    until(|| engine.heard(&format!("open {run}")) == 1).await;
+
+    kept.keeper.close(run);
+    drop(pulling);
+    let refused = within(opening).await.unwrap().unwrap_err();
+    assert!(refused.contains("was ended"), "{refused}");
+    // Asked for after the run was made, so nothing of it is left.
+    assert_eq!(engine.heard(&format!("close {run}")), 1);
+    let late = kept.keeper.run(container(run)).unwrap_err();
+    assert!(late.contains("has no run"), "{late}");
+}
+
+/// A service network is made for a run that is here, and for no other. One is
+/// removed whether or not its run is still here.
+#[tokio::test]
+async fn a_service_network_is_made_for_a_run_that_is_here() {
+    let kept = kept().await;
+    let order = |run| ServiceNetworkOrder {
+        run,
+        service: 2,
+        subnet: Subnet::parse("10.90.0.32/28").unwrap(),
+    };
+    kept.keeper.join(&order(kept.run)).await.unwrap();
+    assert_eq!(kept.engine.heard(&format!("join {} 2", kept.run)), 1);
+    let other = Uuid::new_v4();
+    let refused = kept.keeper.join(&order(other)).await.unwrap_err();
+    assert!(refused.contains("has no run"), "{refused}");
+    assert_eq!(kept.engine.heard(&format!("join {other} 2")), 0);
+    kept.keeper.leave(other, 2).await.unwrap();
+    assert_eq!(kept.engine.heard(&format!("leave {other} 2")), 1);
+}
+
+/// Files are taken for a run that is here, and for no other.
+#[tokio::test]
+async fn files_are_taken_for_a_run_that_is_here() {
+    let kept = kept().await;
+    let part = |run| RunFiles {
+        run,
+        tree: "a".repeat(64),
+        first: true,
+        last: true,
+        files: Vec::new(),
+    };
+    kept.keeper.take_files(part(kept.run)).await.unwrap();
+    assert_eq!(kept.engine.heard(&format!("files {}", kept.run)), 1);
+    let other = Uuid::new_v4();
+    let refused = kept.keeper.take_files(part(other)).await.unwrap_err();
+    assert!(refused.contains("has no run"), "{refused}");
+    assert_eq!(kept.engine.heard(&format!("files {other}")), 0);
 }
 
 /// A container's connection goes out on the run's stream, and a message that

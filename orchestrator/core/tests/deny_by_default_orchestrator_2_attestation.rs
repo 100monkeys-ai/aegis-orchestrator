@@ -98,6 +98,7 @@ async fn attested(attested_by: AttestingCredential) -> SealSession {
             realm: RealmKind::Consumer,
             task_summary: None,
             attested_by,
+            sign_in_client: Some("zaru-client".to_string()),
         })
         .await
         .expect("the attestation was refused");
@@ -112,6 +113,7 @@ async fn attested(attested_by: AttestingCredential) -> SealSession {
 async fn a_session_attested_by_the_persons_own_token_records_interactive() {
     let session = attested(AttestingCredential::Interactive).await;
     assert_eq!(session.attested_by, AttestingCredential::Interactive);
+    assert_eq!(session.sign_in_client.as_deref(), Some("zaru-client"));
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aegis_orchestrator_core::infrastructure::edge::run_network_mux::{
-    Act, End, Frame, Mux, Opened, Socket, Violation, WINDOW,
+    Act, End, Frame, Mux, Opened, Socket, Violation, MAX_CONNECTIONS, WINDOW,
 };
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc;
@@ -143,6 +143,77 @@ async fn closing_an_end_ends_its_connections_and_opens_no_more() {
     assert!(pair.edge.open(Socket::Conn, carried).await.is_err());
 }
 
+/// An end that is closed keeps nothing of a connection whose reader takes
+/// nothing: what was not written on by then is dropped.
+#[tokio::test]
+async fn closing_an_end_lets_go_of_a_connection_nobody_reads() {
+    let mut pair = pair();
+    let (mut container, mut layer) = connected(&mut pair).await;
+    let half = vec![0u8; WINDOW / 2];
+    let sent = tokio::time::timeout(Duration::from_secs(10), container.write_all(&half));
+    sent.await.expect("half a window is taken").unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    pair.orchestrator.close();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut rest = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(10), layer.read_to_end(&mut rest));
+    ended.await.expect("it ends").unwrap();
+    // What the reader's own pipe held.
+    assert!(rest.len() <= 1024, "{} bytes were still held", rest.len());
+}
+
+/// A connection that was refused counts as open until the other end is told,
+/// so what waits to be told is bounded as the connections are.
+#[tokio::test]
+async fn a_refused_connection_counts_until_the_other_end_is_told() {
+    let (out, _unread) = mpsc::channel(1);
+    let orchestrator = Arc::new(Mux::new(End::Orchestrator, out));
+    let mut taken = 0;
+    let refused = loop {
+        let open = Frame {
+            connection: 2 * taken + 1,
+            act: Act::Open(Socket::Dial),
+        };
+        match orchestrator.receive(open) {
+            Ok(opened) => {
+                let (mux, opened) = (orchestrator.clone(), opened.expect("a connection"));
+                tokio::spawn(async move { mux.refuse(opened).await });
+                tokio::task::yield_now().await;
+            }
+            Err(violation) => break violation,
+        }
+        taken += 1;
+        assert!(taken < 3 * MAX_CONNECTIONS as u32, "nothing bounds them");
+    };
+    assert_eq!(refused, Violation::TooManyConnections);
+}
+
+/// A connection's frames are bounded in number as in bytes while nothing is
+/// written on: one with no byte is refused, a small one counts for more than
+/// its bytes, and nothing follows the last one. An end that has finished may
+/// still give the connection up.
+#[tokio::test]
+async fn the_frames_of_a_connection_are_bounded_however_small() {
+    let taken = |acts: &dyn Fn(usize) -> Act| {
+        let (out, _unread) = mpsc::channel(1);
+        let orchestrator = Mux::new(End::Orchestrator, out);
+        let frame = |act| Frame { connection: 1, act };
+        let open = frame(Act::Open(Socket::Conn));
+        let _waiting = orchestrator.receive(open).unwrap().expect("it is opened");
+        (0..100_000)
+            .take_while(|i| orchestrator.receive(frame(acts(*i))).is_ok())
+            .count()
+    };
+    assert_eq!(taken(&|_| Act::Data(Vec::new())), 0);
+    assert_eq!(taken(&|_| Act::Finish), 1);
+    assert_eq!(taken(&|_| Act::Abort), 1);
+    let finish_then_abort = |i: usize| if i == 0 { Act::Finish } else { Act::Abort };
+    assert_eq!(taken(&finish_then_abort), 2);
+    let of_one_byte = taken(&|_| Act::Data(vec![0]));
+    assert!((100..=WINDOW / 64).contains(&of_one_byte), "{of_one_byte}");
+}
+
 #[tokio::test]
 async fn an_end_that_breaks_the_protocol_is_caught() {
     let frame = |connection, act| Frame { connection, act };
@@ -169,10 +240,11 @@ async fn an_end_that_breaks_the_protocol_is_caught() {
         refused(frame(1, Act::Credit(1))),
         Some(Violation::CreditNotOwed(1))
     );
-    // Nothing is written on yet: one window fits, and not a byte more.
-    assert_eq!(refused(frame(1, Act::Data(vec![0; WINDOW]))), None);
+    // Nothing is written on yet. Half a window fits, and not another: a frame
+    // counts for more than its bytes.
+    assert_eq!(refused(frame(1, Act::Data(vec![0; WINDOW / 2]))), None);
     assert_eq!(
-        refused(frame(1, Act::Data(vec![0]))),
+        refused(frame(1, Act::Data(vec![0; WINDOW / 2]))),
         Some(Violation::PastItsWindow(1))
     );
 

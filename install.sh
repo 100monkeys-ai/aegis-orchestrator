@@ -11,11 +11,16 @@
 #   curl -fsSL https://get.100monkeys.ai | bash
 #   # or
 #   chmod +x install.sh && ./install.sh
+#
+# On a machine that only joins as an edge host, install the program alone: no
+# Docker, no local stack.
+#   curl -fsSL https://get.100monkeys.ai | AEGIS_CLI_ONLY=1 bash
 
 set -euo pipefail
 
 PINNED_VERSION="1.2.0-beta"
 AEGIS_VERSION="${AEGIS_VERSION:-$PINNED_VERSION}"
+AEGIS_CLI_ONLY="${AEGIS_CLI_ONLY:-0}"
 
 # ── Colours ───────────────────────────────────────────────────────────────────
 RED='\033[0;31m'
@@ -202,7 +207,9 @@ ensure_docker_engine() {
 }
 
 # ── Step 2: Docker ────────────────────────────────────────────────────────────
-info "Checking Docker..."
+if [[ "$AEGIS_CLI_ONLY" != "1" ]]; then
+    info "Checking Docker..."
+fi
 
 # Detect WSL2
 IS_WSL=false
@@ -210,7 +217,9 @@ if grep -qiE 'microsoft|WSL' /proc/version 2>/dev/null; then
     IS_WSL=true
 fi
 
-if command -v docker &>/dev/null; then
+if [[ "$AEGIS_CLI_ONLY" == "1" ]]; then
+    info "AEGIS_CLI_ONLY=1: installing the aegis program only, without Docker."
+elif command -v docker &>/dev/null; then
     ensure_docker_engine
     success "Docker is running ($(docker --version 2>/dev/null || sudo docker --version))."
 elif [[ "$PLATFORM" == "linux" ]]; then
@@ -331,6 +340,12 @@ install_aegis_from_release() {
 
 # ── Step 3: Install aegis release binary ──────────────────────────────────────
 install_aegis_from_release
+
+if [[ "$AEGIS_CLI_ONLY" == "1" ]]; then
+    success "The aegis program is installed. No local stack was started."
+    info "To add this machine as an edge host, run 'aegis edge enroll' and paste the token from Zaru."
+    exit 0
+fi
 
 # ── Step 4: Start the AEGIS stack ─────────────────────────────────────────────
 # Socket access is resolved dynamically inside the aegis-runtime container at startup.

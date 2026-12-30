@@ -484,6 +484,39 @@ pub fn to_redacted_json<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<
     serde_json::to_value(value)
 }
 
+/// Whether `segment` is one name of a secret's path as a person, an agent or
+/// a manifest writes it: ASCII letters, digits, `_`, `-` and `.`, and not
+/// empty, `.` or `..`.
+pub fn is_path_segment(segment: &str) -> bool {
+    !matches!(segment, "" | "." | "..")
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Refuse a text the secret store must not be asked for: an engine, a path, a
+/// role or a key name is segments separated by `/`, none empty, `.` or `..`,
+/// each of the characters a store path is made of today and that a URL
+/// carries unchanged: those of [`is_path_segment`] and `:`, `@`, `+`, `=`,
+/// `,` and `~`, which a machine's subject may hold. The refusal does not
+/// repeat the text.
+pub fn check_store_path(text: &str) -> Result<(), SecretsError> {
+    let is_store_segment = |segment: &str| {
+        !matches!(segment, "" | "." | "..")
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-.:@+=,~".contains(c))
+    };
+    if text.split('/').all(is_store_segment) {
+        Ok(())
+    } else {
+        Err(SecretsError::InvalidPath(
+            "an engine, a path, a role or a key name is names separated by '/', of letters, digits and _-.:@+=,~, none empty, '.' or '..'"
+                .to_string(),
+        ))
+    }
+}
+
 /// The value as a reference to where a secret is kept, when it is one.
 ///
 /// Two forms are references, the two the orchestrator resolves:
@@ -503,15 +536,9 @@ pub fn secret_reference(raw: &str) -> Option<&str> {
             Some((path, field)) => (path, Some(field)),
             None => (path, None),
         };
-        let segment_ok = |seg: &str| {
-            !seg.is_empty()
-                && seg
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        };
         path.split('/').count() >= 2
-            && path.split('/').all(segment_ok)
-            && field.is_none_or(segment_ok)
+            && path.split('/').all(is_path_segment)
+            && field.is_none_or(is_path_segment)
     }
     let is_reference = match raw.split_once(':') {
         Some(("env", name)) => is_env_name(name),

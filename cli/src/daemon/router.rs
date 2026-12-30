@@ -103,8 +103,8 @@ use crate::daemon::handlers::volumes;
 use crate::daemon::handlers::workflow_executions::{
     cancel_workflow_execution_handler, download_run_artifact_handler,
     get_workflow_execution_handler, get_workflow_logs_handler, list_run_artifacts_handler,
-    list_workflow_executions_handler, remove_workflow_execution_handler,
-    signal_workflow_execution_handler, stream_workflow_logs_handler,
+    list_workflow_executions_handler, remove_workflow_execution_handler, run_steps_router,
+    signal_workflow_execution_handler, stream_workflow_logs_handler, RunStepsState,
 };
 use crate::daemon::handlers::workflow_gates::{workflow_gates_router, WorkflowGatesState};
 use crate::daemon::handlers::workflows::{
@@ -479,6 +479,12 @@ pub(crate) fn create_router(
     // (aegis-architecture ITEM-83).
     let router = router.merge(workflow_run_router(WorkflowRunState {
         start_workflow_execution: app_state.start_workflow_execution_use_case.clone(),
+    }));
+
+    // A run's steps and one step's output (zaru ITEM-2054), over their own
+    // narrow state: the reader of both.
+    let router = router.merge(run_steps_router(RunStepsState {
+        reader: app_state.run_steps.clone(),
     }));
 
     // Tool approvals (AEGIS ADR-126 D4): a user answers a gated tool call

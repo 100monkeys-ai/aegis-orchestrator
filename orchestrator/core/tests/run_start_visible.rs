@@ -164,22 +164,24 @@ async fn a_start_that_was_taken_over_does_not_fail_the_run() {
 }
 
 #[tokio::test]
-async fn a_cancelled_start_knows_it_and_stays_cancelled() {
-    let stores = Stores::new();
-    let id = ExecutionId::new();
-    let mut starting = stores.begin(id).await;
-    assert!(!starting.cancelled().await);
-    let run = stores.runs.find_by_id_for_tenant(&stores.tenant, id).await;
-    let mut run = run.unwrap().unwrap();
-    run.status = ExecutionStatus::Cancelled;
-    stores
-        .runs
-        .save_for_tenant(&stores.tenant, &run)
-        .await
-        .unwrap();
-    assert!(starting.cancelled().await);
-    starting.failed("cancelled").await;
-    assert_eq!(stores.status(id).await, ExecutionStatus::Cancelled);
+async fn a_start_whose_run_was_ended_knows_it_and_leaves_it_so() {
+    for ended in [ExecutionStatus::Cancelled, ExecutionStatus::Failed] {
+        let stores = Stores::new();
+        let id = ExecutionId::new();
+        let mut starting = stores.begin(id).await;
+        assert!(!starting.over().await);
+        let run = stores.runs.find_by_id_for_tenant(&stores.tenant, id).await;
+        let mut run = run.unwrap().unwrap();
+        run.status = ended.clone();
+        stores
+            .runs
+            .save_for_tenant(&stores.tenant, &run)
+            .await
+            .unwrap();
+        assert!(starting.over().await);
+        starting.failed("it was ended").await;
+        assert_eq!(stores.status(id).await, ended);
+    }
 }
 
 #[tokio::test]

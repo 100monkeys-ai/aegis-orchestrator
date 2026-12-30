@@ -535,7 +535,18 @@ pub(crate) async fn list_workflow_executions_handler(
     // Operator cross-tenant aggregation (ADR-097): when no workflow_id
     // filter is supplied, return executions across every tenant — each
     // carries its own `tenant_id` in the projection.
-    let repo_result = if is_operator(identity_ref) && workflow_id.is_none() {
+    let every_tenant = is_operator(identity_ref) && workflow_id.is_none();
+    let repo_result = if params.get("active").is_some_and(|value| value == "true") {
+        state
+            .workflow_execution_repo
+            .list_active(
+                (!every_tenant).then_some(&tenant_id),
+                workflow_id,
+                limit,
+                offset,
+            )
+            .await
+    } else if every_tenant {
         state
             .workflow_execution_repo
             .list_paginated_all(limit, offset)
@@ -564,19 +575,8 @@ pub(crate) async fn list_workflow_executions_handler(
             let list: Vec<serde_json::Value> = executions
                 .iter()
                 .map(|e| {
-                    let workflow_name = workflow_name_map.get(&e.workflow_id.0).cloned();
-                    serde_json::json!({
-                        "execution_id": e.id.0,
-                        "workflow_id": e.workflow_id.0,
-                        "workflow_name": workflow_name,
-                        "status": format!("{:?}", e.status).to_lowercase(),
-                        "current_state": e.current_state.as_str(),
-                        "running_states": e.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                        "edge_id": e.edge_id,
-                        "started_at": e.started_at,
-                        "last_transition_at": e.last_transition_at,
-                        "tenant_id": e.tenant_id.as_str(),
-                    })
+                    let workflow_name = workflow_name_map.get(&e.workflow_id.0);
+                    run_row(e, workflow_name.map(String::as_str))
                 })
                 .collect();
             Ok((StatusCode::OK, Json(list)).into_response())
@@ -587,6 +587,27 @@ pub(crate) async fn list_workflow_executions_handler(
         )
             .into_response()),
     }
+}
+
+/// A run as a row of `GET /v1/workflows/executions`. `origin` says where it
+/// came from; nothing else of its input is answered.
+fn run_row(
+    execution: &aegis_orchestrator_core::domain::workflow::WorkflowExecution,
+    workflow_name: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "execution_id": execution.id.0,
+        "workflow_id": execution.workflow_id.0,
+        "workflow_name": workflow_name,
+        "status": format!("{:?}", execution.status).to_lowercase(),
+        "current_state": execution.current_state.as_str(),
+        "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        "edge_id": execution.edge_id,
+        "started_at": execution.started_at,
+        "last_transition_at": execution.last_transition_at,
+        "origin": aegis_orchestrator_core::application::run_steps::origin_view(execution),
+        "tenant_id": execution.tenant_id.as_str(),
+    })
 }
 
 /// GET /v1/workflows/executions/:execution_id - Get execution details
@@ -650,6 +671,10 @@ pub(crate) async fn get_workflow_execution_handler(
         .tool_invocation_service
         .waiting_for_room(&tenant_id, execution_id)
         .await;
+    let waiting_for_runner = state
+        .tool_invocation_service
+        .waiting_for_runner(&tenant_id, execution_id)
+        .await;
 
     Ok((
         StatusCode::OK,
@@ -658,6 +683,7 @@ pub(crate) async fn get_workflow_execution_handler(
             workflow_name,
             temporal_linkage.as_ref(),
             waiting_for_room,
+            waiting_for_runner,
         )),
     )
         .into_response())
@@ -665,13 +691,15 @@ pub(crate) async fn get_workflow_execution_handler(
 
 /// What `GET /v1/workflows/executions/{id}` answers of a run.
 /// `waiting_for_room` names its states that have no room on a server yet, as
-/// `aegis.workflow.status` answers them. `edge_id` is the edge host it was
-/// placed on, null for a run on the hosted servers.
+/// `aegis.workflow.status` answers them. `waiting_for_runner` is null, or
+/// since when and for which runner the whole run waits. `edge_id` is the edge
+/// host it was placed on, null for a run on the hosted servers.
 fn run_answer(
     execution: &aegis_orchestrator_core::domain::workflow::WorkflowExecution,
     workflow_name: Option<String>,
     temporal_linkage: Option<&WorkflowExecutionTemporalLinkage>,
     waiting_for_room: Vec<serde_json::Value>,
+    waiting_for_runner: Option<serde_json::Value>,
 ) -> serde_json::Value {
     serde_json::json!({
         "execution_id": execution.id.0,
@@ -681,6 +709,7 @@ fn run_answer(
         "current_state": execution.current_state.as_str(),
         "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
         "waiting_for_room": waiting_for_room,
+        "waiting_for_runner": waiting_for_runner,
         "edge_id": execution.edge_id,
         "started_at": execution.started_at,
         "last_transition_at": execution.last_transition_at,
@@ -689,6 +718,100 @@ fn run_answer(
         "temporal_workflow_id": temporal_linkage.map(|linkage| &linkage.temporal_workflow_id),
         "temporal_run_id": temporal_linkage.map(|linkage| &linkage.temporal_run_id),
     })
+}
+
+/// What was read of a run of the caller's tenant; a run or a log it cannot
+/// see answers 404.
+fn run_read(
+    read: Result<
+        Option<serde_json::Value>,
+        aegis_orchestrator_core::domain::repository::RepositoryError,
+    >,
+) -> axum::response::Response {
+    match read {
+        Ok(Some(answer)) => Json(answer).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "workflow execution not found"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// State of the sub-router of a run's steps.
+#[derive(Clone)]
+pub(crate) struct RunStepsState {
+    pub(crate) reader: Arc<aegis_orchestrator_core::application::run_steps::RunStepsReader>,
+}
+
+/// The two routes of a run's steps, merged into the daemon router by
+/// `router::create_router` beneath the same authentication layers as every
+/// other route.
+pub(crate) fn run_steps_router(state: RunStepsState) -> axum::Router {
+    use axum::routing::get;
+    axum::Router::new()
+        .route(
+            "/v1/workflows/executions/{execution_id}/steps",
+            get(get_run_steps_handler),
+        )
+        .route(
+            "/v1/workflows/executions/{execution_id}/steps/logs/{log}",
+            get(get_step_output_handler),
+        )
+        .with_state(state)
+}
+
+/// GET /v1/workflows/executions/:execution_id/steps - Every step of a run,
+/// what it does and the log of each of its tries (zaru ITEM-2054)
+async fn get_run_steps_handler(
+    State(state): State<RunStepsState>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
+    Path(execution_id): Path<Uuid>,
+) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    scope_guard.require("workflow:read")?;
+    let tenant_id = tenant_for_request(
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    );
+    Ok(run_read(
+        state
+            .reader
+            .steps(&tenant_id, ExecutionId(execution_id))
+            .await,
+    ))
+}
+
+/// GET /v1/workflows/executions/:execution_id/steps/logs/:log - What one try
+/// of a step printed, from a position, also while it runs (zaru ITEM-2054)
+async fn get_step_output_handler(
+    State(state): State<RunStepsState>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
+    Path((execution_id, log)): Path<(Uuid, Uuid)>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    scope_guard.require("workflow:logs")?;
+    let tenant_id = tenant_for_request(
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    );
+    let ask = aegis_orchestrator_core::application::run_steps::OutputAsk::of(|name| {
+        params.get(name).and_then(|value| value.parse().ok())
+    });
+    Ok(run_read(
+        state
+            .reader
+            .output(&tenant_id, ExecutionId(execution_id), log, &ask)
+            .await,
+    ))
 }
 
 /// The run's tenant may read its artifacts; any other request, and a run it
@@ -2086,22 +2209,30 @@ spec:
             "sentence": "Step CHECK waits for a server with 8 GiB and 4 CPUs free.",
         })];
 
-        let answer = run_answer(&run, Some("ci".to_string()), None, waiting.clone());
+        let answer = run_answer(&run, Some("ci".to_string()), None, waiting.clone(), None);
         println!("GET /v1/workflows/executions/{{id}}: {answer}");
         assert_eq!(answer["waiting_for_room"], serde_json::json!(waiting));
         assert_eq!(answer["workflow_name"], "ci");
         assert_eq!(answer["current_state"], "CHECK");
+        let runner = answer.get("waiting_for_runner");
+        assert_eq!(runner, Some(&serde_json::Value::Null));
 
-        let answer = run_answer(&run, None, None, Vec::new());
+        let off = serde_json::json!({ "since": "2026-12-29T00:00:00Z", "sentence": "off" });
+        let answer = run_answer(&run, None, None, Vec::new(), Some(off.clone()));
+        assert_eq!(answer["waiting_for_runner"], off);
         assert_eq!(answer["waiting_for_room"], serde_json::json!([]));
         assert_eq!(answer.get("edge_id"), Some(&serde_json::Value::Null));
 
         let edge = Uuid::new_v4();
         run.edge_id = Some(edge);
-        let answer = run_answer(&run, None, None, Vec::new());
+        let answer = run_answer(&run, None, None, Vec::new(), None);
         assert_eq!(answer["edge_id"], edge.to_string());
     }
 }
+
+#[cfg(test)]
+#[path = "run_steps_routes_tests.rs"]
+mod run_steps_routes_tests;
 
 /// zaru ITEM-1461 follow-up: the workflow execution handlers query on the
 /// daemon's core pool (`AppState::db_pool`) and never open a pool of their

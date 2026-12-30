@@ -133,6 +133,15 @@ fn timeout_to_fsal_error(_: tokio::time::error::Elapsed) -> FsalError {
     ))
 }
 
+/// A fresh id for one FSAL call (zaru ITEM-1462). It is inside the message
+/// the call's SEAL envelope signs, so two otherwise identical calls (the
+/// same Getattr of the same path, twice in a second) have different replay
+/// keys (ADR-167 D2 check 4: the token's `jti` plus the digest of the signed
+/// message), and neither is refused as a replay of the other.
+fn request_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// Convert an optional workflow execution UUID to the proto string field.
 /// Empty string signals "not set" (proto3 default).
 fn wf_id_to_proto(wf_id: Option<uuid::Uuid>) -> String {
@@ -159,6 +168,7 @@ impl FsalBackend for GrpcFsalBackend {
                 container_uid: uid,
                 container_gid: gid,
                 workflow_execution_id: wf_id_to_proto(workflow_execution_id),
+                request_id: request_id(),
             }),
         )
         .await
@@ -196,6 +206,7 @@ impl FsalBackend for GrpcFsalBackend {
                 parent_path: parent_path.to_string(),
                 name: name.to_string(),
                 workflow_execution_id: wf_id_to_proto(handle.workflow_execution_id()),
+                request_id: request_id(),
             }),
         )
         .await
@@ -222,6 +233,7 @@ impl FsalBackend for GrpcFsalBackend {
                 path: path.to_string(),
                 policy: policy_to_proto(policy),
                 workflow_execution_id: wf_id_to_proto(workflow_execution_id),
+                request_id: request_id(),
             }),
         )
         .await
@@ -260,6 +272,7 @@ impl FsalBackend for GrpcFsalBackend {
                 offset,
                 size: size as u32,
                 workflow_execution_id: wf_id_to_proto(handle.workflow_execution_id()),
+                request_id: request_id(),
             }),
         )
         .await
@@ -289,6 +302,8 @@ impl FsalBackend for GrpcFsalBackend {
             offset,
             data: data.to_vec(),
             workflow_execution_id: wf_id_to_proto(handle.workflow_execution_id()),
+            // Set per attempt below.
+            request_id: String::new(),
         };
 
         // A write lost with the connection under it (`storage-faults` (a),
@@ -300,7 +315,13 @@ impl FsalBackend for GrpcFsalBackend {
         let resp = loop {
             let sent = tokio::time::timeout(
                 GRPC_CALL_TIMEOUT,
-                self.client.clone().write(request.clone()),
+                // Each attempt is a call of its own with its own request_id:
+                // the same envelope sent again is a replay, which the
+                // orchestrator refuses (ADR-167 D2 check 4).
+                self.client.clone().write(FsalWriteRequest {
+                    request_id: request_id(),
+                    ..request.clone()
+                }),
             )
             .await
             .map_err(timeout_to_fsal_error)?;
@@ -341,6 +362,7 @@ impl FsalBackend for GrpcFsalBackend {
                 policy: policy_to_proto(policy),
                 size,
                 workflow_execution_id: wf_id_to_proto(handle.workflow_execution_id()),
+                request_id: request_id(),
             }),
         )
         .await
@@ -369,6 +391,7 @@ impl FsalBackend for GrpcFsalBackend {
                 policy: policy_to_proto(policy),
                 mode,
                 workflow_execution_id: wf_id_to_proto(handle.workflow_execution_id()),
+                request_id: request_id(),
             }),
         )
         .await
@@ -396,6 +419,7 @@ impl FsalBackend for GrpcFsalBackend {
                 policy: policy_to_proto(policy),
                 workflow_execution_id: wf_id_to_proto(workflow_execution_id),
                 mode,
+                request_id: request_id(),
             }),
         )
         .await
@@ -422,6 +446,7 @@ impl FsalBackend for GrpcFsalBackend {
                 path: path.to_string(),
                 policy: policy_to_proto(policy),
                 workflow_execution_id: wf_id_to_proto(workflow_execution_id),
+                request_id: request_id(),
             }),
         )
         .await
@@ -446,6 +471,7 @@ impl FsalBackend for GrpcFsalBackend {
                 path: path.to_string(),
                 policy: policy_to_proto(policy),
                 workflow_execution_id: wf_id_to_proto(workflow_execution_id),
+                request_id: request_id(),
             }),
         )
         .await
@@ -470,6 +496,7 @@ impl FsalBackend for GrpcFsalBackend {
                 path: path.to_string(),
                 policy: policy_to_proto(policy),
                 workflow_execution_id: wf_id_to_proto(workflow_execution_id),
+                request_id: request_id(),
             }),
         )
         .await
@@ -496,6 +523,7 @@ impl FsalBackend for GrpcFsalBackend {
                 to_path: to_path.to_string(),
                 policy: policy_to_proto(policy),
                 workflow_execution_id: wf_id_to_proto(workflow_execution_id),
+                request_id: request_id(),
             }),
         )
         .await
@@ -516,6 +544,7 @@ impl FsalBackend for GrpcFsalBackend {
                 execution_id: execution_id.0.to_string(),
                 volume_id: volume_id.0.to_string(),
                 workflow_execution_id: wf_id_to_proto(workflow_execution_id),
+                request_id: request_id(),
             }),
         )
         .await

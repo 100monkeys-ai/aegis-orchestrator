@@ -1037,6 +1037,7 @@ impl AegisRuntime for AegisRuntimeService {
             // here; an agent's session is a run, and with no profile it
             // reaches no connection.
             attested_by: crate::domain::seal_session::AttestingCredential::ApiKey { profile: None },
+            sign_in_client: None,
         };
 
         match attestation_service.attest(attestation_req).await {
@@ -1703,6 +1704,13 @@ impl AegisRuntime for AegisRuntimeService {
         // volume in the tenant its request names (ITEM-73).
         Self::service_account_only(&auth, "CreateWorkspaceVolume")?;
         let req = request.into_inner();
+        // This core writes no files into a new volume. aegis-architecture
+        // ITEM-104 brings that, and takes this refusal away.
+        if !req.initial_files.is_empty() {
+            return Err(Status::unimplemented(
+                "This node cannot write initial_files: no workspace volume was created",
+            ));
+        }
 
         let execution_id =
             crate::domain::execution::ExecutionId::from_string(&req.workflow_execution_id)
@@ -4710,6 +4718,7 @@ mod tests {
             execution_id: execution_id.to_string(),
             volume_id: volume_id.to_string(),
             workflow_execution_id: workflow_execution_id.to_string(),
+            request_id: uuid::Uuid::new_v4().to_string(),
         }
     }
 
@@ -5441,9 +5450,30 @@ mod tests {
                     tenant_id: "tenant-b".to_string(),
                     ttl_hours,
                     size_limit_mb,
+                    initial_files: Default::default(),
                 }))
                 .await;
             code(&result)
+        }
+
+        /// zaru ITEM-907: a workspace without the files its request brought is
+        /// not made in silence. The stub volume service answers Internal to a
+        /// creation, so this refusal comes before one.
+        #[tokio::test]
+        async fn a_workspace_volume_request_that_brings_files_is_refused() {
+            let service = service(
+                worker_service_account(),
+                Some(workspace_volume(uuid::Uuid::new_v4())),
+            );
+            let result = service
+                .create_workspace_volume(with_token(CreateWorkspaceVolumeRequest {
+                    workflow_execution_id: uuid::Uuid::new_v4().to_string(),
+                    tenant_id: "tenant-b".to_string(),
+                    initial_files: [("params.json".to_string(), b"{}".to_vec())].into(),
+                    ..Default::default()
+                }))
+                .await;
+            assert_eq!(code(&result), Some(tonic::Code::Unimplemented));
         }
 
         /// aegis-architecture ITEM-73: the worker's workspace volume is bounded

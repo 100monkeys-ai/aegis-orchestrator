@@ -33,9 +33,10 @@
 //! - **The answer is bounded and stable** (S5, S6): at most [`SHOWN_LINES`]
 //!   lines, [`SHOWN_NAMES`] file names and [`SHOWN_DECLARATIONS`]
 //!   declarations within [`LONGEST_ANSWER`] bytes; the walk reads at most
-//!   [`MOST_FILES_READ`] files. Nothing in the answer depends on anything but
-//!   the tree and the arguments, so two identical calls answer byte for byte
-//!   the same.
+//!   [`MOST_FILES_READ`] files, for at most [`LONGEST_SEARCH`], and keeps at
+//!   most [`MOST_KEPT`] bytes; one that stops early answers with what it found
+//!   and says so. Nothing else in the answer depends on anything but the tree
+//!   and the arguments, so two identical calls answer byte for byte the same.
 //! - **Nothing is stored and nothing leaves the orchestrator** (S7): the
 //!   index lives for one call, and this module opens no network client.
 //!
@@ -47,16 +48,20 @@ use super::builtin_fsal::{fsal_refusal, resolve_volume, to_volume_relative};
 use super::codebase::{self, Symbol};
 use crate::application::nfs_gateway::NfsVolumeRegistry;
 use crate::application::tool_invocation_service::ToolInvocationResult;
+use crate::application::work_apart::{self, NotDone};
 use crate::domain::execution::ExecutionId;
 use crate::domain::fsal::{AegisFSAL, AegisFileHandle};
 use crate::domain::seal_session::SealSessionError;
+use crate::domain::shared_kernel::TenantId;
 use crate::domain::storage::{DirEntry, FileType};
+use crate::domain::text_pattern::compile_within;
 use crate::infrastructure::nfs::server::NfsVolumeContext;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// How many matching lines an answer shows at most.
 pub const SHOWN_LINES: usize = 40;
@@ -82,8 +87,31 @@ pub const MOST_FILES_READ: usize = 10_000;
 /// The largest file read, the bound `fs.read` holds.
 pub const LARGEST_FILE: u64 = 10 * 1024 * 1024;
 
+/// The most `.gitignore` rules that hold in one folder, those of the folders
+/// above it included.
+const MOST_RULES: usize = 2_000;
+
+/// The most one `.gitignore` rule may compile to, in bytes. A longer one is
+/// left out.
+const LARGEST_RULE: usize = 64 * 1024;
+
 /// How many characters of the needle an answer repeats.
 const SHOWN_NEEDLE: usize = 200;
+
+/// How long one call searches. It answers with what it found until then.
+pub const LONGEST_SEARCH: Duration = Duration::from_secs(30);
+
+/// How long past [`LONGEST_SEARCH`] a step under way may take to end.
+const LAST_STEP: Duration = Duration::from_secs(3);
+
+/// How much one call keeps of what it finds, in bytes: 16 MiB.
+pub const MOST_KEPT: usize = 16 * 1024 * 1024;
+
+/// How many words a needle may have for the declarations part to be given.
+const MOST_WORDS: usize = 32;
+
+/// How many names of one kind an answer gives as examples.
+const EXAMPLES: usize = 3;
 
 /// Folders skipped by default: repository metadata, build output and
 /// dependencies. `.git` is skipped even with `include_ignored`.
@@ -362,10 +390,13 @@ fn glob_regex(glob: &str) -> String {
     out
 }
 
-/// The rules of the `.gitignore` read in `folder`.
-fn gitignore_rules(folder: &str, text: &str) -> Vec<IgnoreRule> {
+/// The rules of the `.gitignore` read in `folder`, `most` of them at most.
+fn gitignore_rules(folder: &str, text: &str, most: usize) -> Vec<IgnoreRule> {
     let mut rules = Vec::new();
     for raw in text.lines() {
+        if rules.len() >= most {
+            break;
+        }
         let mut line = raw.trim_end_matches('\r');
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -392,7 +423,7 @@ fn gitignore_rules(folder: &str, text: &str) -> Vec<IgnoreRule> {
         }
         let anchored = line.contains('/');
         let glob = line.trim_start_matches('/');
-        if let Ok(pattern) = Regex::new(&glob_regex(glob)) {
+        if let Ok(pattern) = compile_within(&glob_regex(glob), LARGEST_RULE) {
             rules.push(IgnoreRule {
                 folder: folder.to_string(),
                 pattern,
@@ -424,6 +455,26 @@ fn is_ignored(rules: &[IgnoreRule], path: &str, name: &str, is_folder: bool) -> 
     ignored
 }
 
+/// Each entry of `folder` with whether the rules ignore it, as far as the
+/// time until `until` goes.
+fn judged(
+    entries: Vec<DirEntry>,
+    folder: &str,
+    rules: &[IgnoreRule],
+    until: Instant,
+) -> Vec<(DirEntry, bool)> {
+    entries
+        .into_iter()
+        .take_while(|_| Instant::now() < until)
+        .map(|entry| {
+            let path = join(folder, &entry.name);
+            let is_folder = entry.file_type == FileType::Directory;
+            let ignored = is_ignored(rules, &path, &entry.name, is_folder);
+            (entry, ignored)
+        })
+        .collect()
+}
+
 /// How a matching line ranks. Lower comes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Tier {
@@ -440,7 +491,7 @@ enum Tier {
     Generated,
 }
 
-/// One matching line.
+/// One matching line, its text as the answer shows it.
 struct Hit {
     file: usize,
     line: usize,
@@ -448,20 +499,47 @@ struct Hit {
     tier: Tier,
 }
 
+/// Names of one kind: the first few, and how many there are.
+#[derive(Default)]
+struct Noted {
+    first: Vec<String>,
+    count: usize,
+}
+
+impl Noted {
+    fn push(&mut self, name: String) {
+        self.count += 1;
+        if self.first.len() < EXAMPLES {
+            self.first.push(name);
+        }
+    }
+}
+
 /// What was not looked at, and why.
 #[derive(Default)]
 struct Skipped {
     folders: BTreeSet<String>,
-    ignored: Vec<String>,
-    generated: Vec<String>,
-    binary: Vec<String>,
-    large: Vec<String>,
-    not_utf8: Vec<String>,
-    other: Vec<String>,
-    unreadable: Vec<String>,
+    ignored: Noted,
+    generated: Noted,
+    binary: Noted,
+    large: Noted,
+    not_utf8: Noted,
+    other: Noted,
+    unreadable: Noted,
     /// Searched, but too large or too deeply nested to read its
     /// declarations.
-    undeclared: Vec<String>,
+    undeclared: Noted,
+}
+
+/// Why a walk ended before its last file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// It had read [`MOST_FILES_READ`] files.
+    Files,
+    /// It had taken [`LONGEST_SEARCH`].
+    Time,
+    /// It had found [`MOST_KEPT`] bytes.
+    Kept,
 }
 
 /// Everything the walk found.
@@ -472,8 +550,119 @@ struct Walked {
     names: Vec<String>,
     symbols: Vec<Symbol>,
     read: usize,
-    stopped_in: Option<String>,
+    /// How many bytes `files`, `hits`, `names` and `symbols` hold.
+    kept: usize,
+    /// Why the walk ended early, and in which folder.
+    stopped: Option<(Stop, String)>,
     skipped: Skipped,
+}
+
+/// The work on one file's bytes.
+struct Reading {
+    path: String,
+    /// The file's place in [`Walked::files`].
+    file: usize,
+    bytes: Vec<u8>,
+    /// Whether its name or its folder says that a tool wrote it.
+    generated: bool,
+    matcher: Arc<Matcher>,
+    /// Whether the answer has a declarations part.
+    declarations: bool,
+    until: Instant,
+    /// How many bytes of what it finds may be kept.
+    room: usize,
+}
+
+/// What one file holds.
+#[derive(Default)]
+struct Found {
+    hits: Vec<Hit>,
+    symbols: Vec<Symbol>,
+    kept: usize,
+    /// Whether the file was past a limit of [`codebase::collect`].
+    undeclared: bool,
+    stop: Option<Stop>,
+}
+
+enum Looked {
+    Binary,
+    NotUtf8,
+    Text(Found),
+}
+
+impl Reading {
+    /// Match the file's lines, and read its declarations where they are used.
+    fn look(self) -> Looked {
+        if self.bytes[..self.bytes.len().min(HEAD_BYTES)].contains(&0) {
+            return Looked::Binary;
+        }
+        let Ok(text) = String::from_utf8(self.bytes) else {
+            return Looked::NotUtf8;
+        };
+        let head: String = text.chars().take(HEAD_BYTES).collect();
+        let tier = if self.generated || GENERATED_MARKS.iter().any(|mark| head.contains(mark)) {
+            Tier::Generated
+        } else if is_test(&self.path) {
+            Tier::Test
+        } else {
+            Tier::Source
+        };
+
+        let mut found = Found::default();
+        for (at, line) in text.lines().enumerate() {
+            if at % 1_024 == 0 && Instant::now() >= self.until {
+                found.stop = Some(Stop::Time);
+                return Looked::Text(found);
+            }
+            if !self.matcher.matches(line) {
+                continue;
+            }
+            let shown = cut(line.trim(), LONGEST_SHOWN_LINE);
+            found.kept += std::mem::size_of::<Hit>() + shown.len();
+            if found.kept > self.room {
+                found.stop = Some(Stop::Kept);
+                return Looked::Text(found);
+            }
+            found.hits.push(Hit {
+                file: self.file,
+                line: at + 1,
+                text: shown,
+                tier,
+            });
+        }
+        // Parsed only where the result is used: to lift a source line that
+        // declares the needle, or for the declarations part. A test, a
+        // generated or an ignored file is never parsed.
+        if tier != Tier::Source || (found.hits.is_empty() && !self.declarations) {
+            return Looked::Text(found);
+        }
+        let mut here = Vec::new();
+        found.undeclared = !codebase::collect(Path::new(&self.path), &text, &mut here);
+        here.retain(Symbol::is_declaration);
+        for hit in &mut found.hits {
+            // The symbols stand in the order of their lines.
+            let first = here.partition_point(|symbol| symbol.line < hit.line);
+            let on_line = |symbol: &&Symbol| symbol.line == hit.line;
+            for symbol in here[first..].iter().take_while(on_line) {
+                if self.matcher.is(&symbol.name) {
+                    hit.tier = Tier::Named;
+                } else if self.matcher.matches(&symbol.name) && hit.tier != Tier::Named {
+                    hit.tier = Tier::Definition;
+                }
+            }
+        }
+        if self.declarations {
+            for symbol in here {
+                found.kept += symbol.size();
+                if found.kept > self.room {
+                    found.stop = Some(Stop::Kept);
+                    break;
+                }
+                found.symbols.push(symbol);
+            }
+        }
+        Looked::Text(found)
+    }
 }
 
 /// One folder still to walk, with the `.gitignore` rules that reach it.
@@ -491,12 +680,57 @@ struct Search<'a> {
     mounts: Vec<String>,
     root: String,
     options: Options,
-    matcher: Matcher,
+    matcher: Arc<Matcher>,
     words: Vec<String>,
+    /// Whose volume is searched: a tenant's searches take turns.
+    tenant: TenantId,
+    until: Instant,
+    /// The folder the walk is in.
+    at: String,
     walked: Walked,
 }
 
 impl Search<'_> {
+    /// End the walk in the folder it is in. The first reason stands.
+    fn stop(&mut self, why: Stop) {
+        if self.walked.stopped.is_none() {
+            self.walked.stopped = Some((why, self.at.clone()));
+        }
+    }
+
+    /// Do `work` apart from the serving threads, in this tenant's turn.
+    /// `None` when it was not done; no turn in time ends the walk.
+    async fn apart<T, F>(&mut self, work: F) -> Option<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        match work_apart::run(&self.tenant, work).await {
+            Ok(done) => Some(done),
+            Err(NotDone::Busy) => {
+                self.stop(Stop::Time);
+                None
+            }
+            Err(NotDone::BrokeOff) => None,
+        }
+    }
+
+    /// Whether the walk has ended, or its time has.
+    fn has_ended(&mut self) -> bool {
+        if Instant::now() >= self.until {
+            self.stop(Stop::Time);
+        }
+        self.walked.stopped.is_some()
+    }
+
+    /// Count `bytes` more as kept.
+    fn keep(&mut self, bytes: usize) {
+        self.walked.kept += bytes;
+        if self.walked.kept > MOST_KEPT {
+            self.stop(Stop::Kept);
+        }
+    }
+
     /// The volume a container path is read from, as every `fs.*` tool
     /// resolves it.
     fn volume_of(&self, path: &str) -> Option<NfsVolumeContext> {
@@ -628,7 +862,9 @@ impl Search<'_> {
                 .read(&join(&folder, ".gitignore"), HEAD_BYTES * 8)
                 .await
             {
-                rules.extend(gitignore_rules(&folder, &String::from_utf8_lossy(&bytes)));
+                let room = MOST_RULES - rules.len();
+                let text = String::from_utf8_lossy(&bytes);
+                rules.extend(gitignore_rules(&folder, &text, room));
             }
         }
         rules
@@ -643,10 +879,11 @@ impl Search<'_> {
             ignored_by_default: false,
         }];
         while let Some(pending) = stack.pop() {
-            if self.walked.stopped_in.is_some() {
+            let folder = pending.folder;
+            self.at = folder.clone();
+            if self.has_ended() {
                 return;
             }
-            let folder = pending.folder;
             if let Some(mount) = self
                 .registry
                 .unregistered_mount_of_path(self.execution_id, &folder)
@@ -671,12 +908,23 @@ impl Search<'_> {
                     .await
                 {
                     let mut more = rules.as_ref().clone();
-                    more.extend(gitignore_rules(&folder, &String::from_utf8_lossy(&bytes)));
+                    let room = MOST_RULES - more.len();
+                    let text = String::from_utf8_lossy(&bytes);
+                    more.extend(gitignore_rules(&folder, &text, room));
                     rules = Arc::new(more);
                 }
             }
+            let (within, by, until) = (folder.clone(), Arc::clone(&rules), self.until);
+            let judging = move || judged(entries, &within, &by, until);
+            let Some(entries) = self.apart(judging).await else {
+                self.walked.skipped.unreadable.push(folder);
+                continue;
+            };
+            if self.has_ended() {
+                return;
+            }
             let mut folders = Vec::new();
-            for entry in entries {
+            for (entry, ignored) in entries {
                 let path = join(&folder, &entry.name);
                 match entry.file_type {
                     FileType::Directory => {
@@ -685,7 +933,6 @@ impl Search<'_> {
                             continue;
                         }
                         let skipped_folder = SKIPPED_FOLDERS.contains(&entry.name.as_str());
-                        let ignored = is_ignored(&rules, &path, &entry.name, true);
                         if !self.options.include_ignored {
                             if skipped_folder {
                                 self.walked.skipped.folders.insert(entry.name);
@@ -705,7 +952,6 @@ impl Search<'_> {
                         });
                     }
                     FileType::File => {
-                        let ignored = is_ignored(&rules, &path, &entry.name, false);
                         if ignored && !self.options.include_ignored {
                             self.walked.skipped.ignored.push(path);
                             continue;
@@ -717,7 +963,7 @@ impl Search<'_> {
                             false,
                         )
                         .await;
-                        if self.walked.stopped_in.is_some() {
+                        if self.walked.stopped.is_some() {
                             return;
                         }
                     }
@@ -742,6 +988,9 @@ impl Search<'_> {
                 return;
             }
         }
+        if self.has_ended() {
+            return;
+        }
         let generated_name = GENERATED_NAMES.contains(&name)
             || GENERATED_ENDINGS
                 .iter()
@@ -752,6 +1001,7 @@ impl Search<'_> {
         }
         if self.matcher.matches(name) {
             self.walked.names.push(path.to_string());
+            self.keep(std::mem::size_of::<String>() + path.len());
         }
         let size = match self.size(path).await {
             Ok(size) if size > LARGEST_FILE => {
@@ -768,11 +1018,7 @@ impl Search<'_> {
             }
         };
         if self.walked.read == MOST_FILES_READ {
-            let folder = match path.rsplit_once('/') {
-                Some(("", _)) | None => "/".to_string(),
-                Some((folder, _)) => folder.to_string(),
-            };
-            self.walked.stopped_in = Some(folder);
+            self.stop(Stop::Files);
             return;
         }
         self.walked.read += 1;
@@ -788,63 +1034,41 @@ impl Search<'_> {
                 return;
             }
         };
-        if bytes[..bytes.len().min(HEAD_BYTES)].contains(&0) {
-            self.walked.skipped.binary.push(path.to_string());
-            return;
-        }
-        let Ok(text) = String::from_utf8(bytes) else {
-            self.walked.skipped.not_utf8.push(path.to_string());
-            return;
+        let reading = Reading {
+            path: path.to_string(),
+            file: self.walked.files.len(),
+            bytes,
+            generated: generated_name || ignored_by_default,
+            matcher: Arc::clone(&self.matcher),
+            declarations: self.words.len() >= 2,
+            until: self.until,
+            room: MOST_KEPT.saturating_sub(self.walked.kept),
         };
-
-        let head: String = text.chars().take(HEAD_BYTES).collect();
-        let tier = if generated_name
-            || ignored_by_default
-            || GENERATED_MARKS.iter().any(|mark| head.contains(mark))
-        {
-            Tier::Generated
-        } else if is_test(path) {
-            Tier::Test
-        } else {
-            Tier::Source
+        let found = match self.apart(move || reading.look()).await {
+            Some(Looked::Text(found)) => found,
+            Some(Looked::Binary) => {
+                self.walked.skipped.binary.push(path.to_string());
+                return;
+            }
+            Some(Looked::NotUtf8) => {
+                self.walked.skipped.not_utf8.push(path.to_string());
+                return;
+            }
+            None => {
+                self.walked.skipped.unreadable.push(path.to_string());
+                return;
+            }
         };
-
-        let file = self.walked.files.len();
-        let first_hit = self.walked.hits.len();
-        for (at, line) in text.lines().enumerate() {
-            if self.matcher.matches(line) {
-                self.walked.hits.push(Hit {
-                    file,
-                    line: at + 1,
-                    text: line.to_owned(),
-                    tier,
-                });
-            }
+        if found.undeclared {
+            self.walked.skipped.undeclared.push(path.to_string());
         }
-        let has_hits = self.walked.hits.len() > first_hit;
-        // Parsed only where the result is used: to lift a source line that
-        // declares the needle, or for the declarations part. A test, a
-        // generated or an ignored file is never parsed.
-        if tier == Tier::Source && (has_hits || self.words.len() >= 2) {
-            let mut here = Vec::new();
-            if !codebase::collect(Path::new(path), &text, &mut here) {
-                self.walked.skipped.undeclared.push(path.to_string());
-            }
-            here.retain(Symbol::is_declaration);
-            for hit in &mut self.walked.hits[first_hit..] {
-                for symbol in here.iter().filter(|symbol| symbol.line == hit.line) {
-                    if self.matcher.is(&symbol.name) {
-                        hit.tier = Tier::Named;
-                    } else if self.matcher.matches(&symbol.name) && hit.tier != Tier::Named {
-                        hit.tier = Tier::Definition;
-                    }
-                }
-            }
-            if self.words.len() >= 2 {
-                self.walked.symbols.extend(here);
-            }
-        }
+        self.walked.hits.extend(found.hits);
+        self.walked.symbols.extend(found.symbols);
         self.walked.files.push(path.to_string());
+        if let Some(why) = found.stop {
+            self.stop(why);
+        }
+        self.keep(found.kept + std::mem::size_of::<String>() + path.len());
     }
 }
 
@@ -887,11 +1111,11 @@ fn counted(n: usize, one: &str, many: &str) -> String {
 }
 
 /// Up to three examples, and how many more.
-fn such_as(names: &[String]) -> String {
-    let shown: Vec<String> = names.iter().take(3).map(|name| cut(name, 200)).collect();
+fn such_as(names: &Noted) -> String {
+    let shown: Vec<String> = names.first.iter().map(|name| cut(name, 200)).collect();
     let mut said = format!("such as {}", shown.join(", "));
-    if names.len() > shown.len() {
-        said.push_str(&format!(" and {} more", names.len() - shown.len()));
+    if names.count > shown.len() {
+        said.push_str(&format!(" and {} more", names.count - shown.len()));
     }
     said
 }
@@ -899,33 +1123,30 @@ fn such_as(names: &[String]) -> String {
 /// The matching lines, best first, grouped by file, within `room` bytes.
 /// Returns the text and how many lines it shows of each file, by file index.
 fn lines_part(walked: &Walked, room: usize) -> (String, Vec<usize>) {
-    // Files in the order of their best line, then by path.
-    let mut order: Vec<usize> = walked.hits.iter().map(|hit| hit.file).collect();
-    order.sort_unstable();
-    order.dedup();
-    let best = |file: usize| {
-        walked
-            .hits
-            .iter()
-            .filter(|hit| hit.file == file)
-            .map(|hit| hit.tier)
-            .min()
-            .unwrap_or(Tier::Generated)
-    };
-    order.sort_by_key(|file| (best(*file), walked.files[*file].clone()));
-
-    // Each file's lines: declarations first, then in line order.
-    let rows_of = |file: usize| {
-        let mut rows: Vec<&Hit> = walked.hits.iter().filter(|hit| hit.file == file).collect();
+    // Each file's lines: declarations first, then in line order. The hits
+    // stand in the order of their files.
+    let mut groups: Vec<(Tier, usize, Vec<&Hit>)> = Vec::new();
+    for hit in &walked.hits {
+        match groups.last_mut() {
+            Some((best, file, rows)) if *file == hit.file => {
+                *best = hit.tier.min(*best);
+                rows.push(hit);
+            }
+            _ => groups.push((hit.tier, hit.file, vec![hit])),
+        }
+    }
+    for (_, _, rows) in &mut groups {
         rows.sort_by_key(|hit| (hit.tier.min(Tier::Source), hit.line));
-        rows
-    };
+    }
+    // Files in the order of their best line, then by path.
+    groups.sort_by_key(|(best, file, _)| (*best, &walked.files[*file]));
+
     // First every file gets a few, then the first files get the rest.
-    let mut taken: Vec<usize> = vec![0; order.len()];
+    let mut taken: Vec<usize> = vec![0; groups.len()];
     let mut total = 0;
     for pass in [ROWS_PER_FILE_FIRST, usize::MAX] {
-        for (at, file) in order.iter().enumerate() {
-            let available = rows_of(*file).len().min(pass);
+        for (at, (_, _, rows)) in groups.iter().enumerate() {
+            let available = rows.len().min(pass);
             while taken[at] < available && total < SHOWN_LINES {
                 taken[at] += 1;
                 total += 1;
@@ -935,11 +1156,11 @@ fn lines_part(walked: &Walked, room: usize) -> (String, Vec<usize>) {
 
     let mut text = String::new();
     let mut shown = vec![0; walked.files.len()];
-    'files: for (at, file) in order.iter().enumerate() {
+    'files: for (at, (best, file, rows)) in groups.iter().enumerate() {
         if taken[at] == 0 {
             continue;
         }
-        let heading = match best(*file) {
+        let heading = match best {
             Tier::Test => format!("\n{} (test)\n", walked.files[*file]),
             Tier::Generated => format!("\n{} (generated or ignored)\n", walked.files[*file]),
             Tier::Named | Tier::Definition | Tier::Source => {
@@ -947,17 +1168,13 @@ fn lines_part(walked: &Walked, room: usize) -> (String, Vec<usize>) {
             }
         };
         let mut group = heading;
-        for (in_group, hit) in rows_of(*file).into_iter().take(taken[at]).enumerate() {
+        for (in_group, hit) in rows.iter().take(taken[at]).enumerate() {
             let mark = if hit.tier <= Tier::Definition {
                 "  (definition)"
             } else {
                 ""
             };
-            let row = format!(
-                "  {}: {}{mark}\n",
-                hit.line,
-                cut(hit.text.trim(), LONGEST_SHOWN_LINE)
-            );
+            let row = format!("  {}: {}{mark}\n", hit.line, hit.text);
             if text.len() + group.len() + row.len() > room {
                 if in_group > 0 {
                     text.push_str(&group);
@@ -1033,11 +1250,11 @@ fn closing(walked: &Walked, options: &Options) -> String {
             folders.join(", ")
         ));
     }
-    let mut kind = |list: &[String], one: &str, many: &str| {
-        if !list.is_empty() {
+    let mut kind = |list: &Noted, one: &str, many: &str| {
+        if list.count > 0 {
             not.push(format!(
                 "{} ({})",
-                counted(list.len(), one, many),
+                counted(list.count, one, many),
                 such_as(list)
             ));
         }
@@ -1075,19 +1292,24 @@ fn closing(walked: &Walked, options: &Options) -> String {
     );
 
     let mut said = format!("Read {}.", counted(walked.read, "file", "files"));
-    if let Some(folder) = &walked.stopped_in {
+    if let Some((why, folder)) = &walked.stopped {
+        let limit = match why {
+            Stop::Files => format!("at {MOST_FILES_READ} files read"),
+            Stop::Time => format!("after {} seconds", LONGEST_SEARCH.as_secs()),
+            Stop::Kept => "with as much found as one search keeps".to_string(),
+        };
         said.push_str(&format!(
-            " The walk stopped at {MOST_FILES_READ} files read, in {}; what comes after it in path order was not searched. Set path to a folder to search the rest.",
+            " The walk stopped {limit}, in {}; what comes after it in path order was not searched. Set path to a folder to search the rest.",
             cut(folder, 400)
         ));
     }
     if !not.is_empty() {
         said.push_str(&format!(" Not searched: {}.", not.join("; ")));
     }
-    if !skipped.undeclared.is_empty() {
+    if skipped.undeclared.count > 0 {
         said.push_str(&format!(
             " Searched as text only, too large or too deeply nested to read declarations: {} ({}).",
-            counted(skipped.undeclared.len(), "file", "files"),
+            counted(skipped.undeclared.count, "file", "files"),
             such_as(&skipped.undeclared)
         ));
     }
@@ -1158,12 +1380,14 @@ fn compose(
     let hidden = walked.hits.len() - shown_lines;
     let mut not_shown = String::new();
     if hidden > 0 {
-        let files_with_hidden = matched_files
+        let mut held = vec![0_usize; shown.len()];
+        for hit in &walked.hits {
+            held[hit.file] += 1;
+        }
+        let files_with_hidden = held
             .iter()
-            .filter(|file| {
-                let all = walked.hits.iter().filter(|hit| hit.file == **file).count();
-                shown.get(**file).copied().unwrap_or(0) < all
-            })
+            .zip(&shown)
+            .filter(|(all, few)| few < all)
             .count();
         not_shown = format!(
             "\n{} more {} not shown, in {} of the {} that match. To narrow the search, set path to a folder or a file, file_type to an extension such as rs, whole_word or exact_case to true, or search for a longer needle.\n",
@@ -1227,18 +1451,30 @@ pub async fn invoke_search(
     })?;
     let context = resolve_volume(execution_id, &root, registry)?;
 
-    let matcher = Matcher::new(needle, &options);
+    let matcher = Arc::new(Matcher::new(needle, &options));
     // A call that asks for exact case or whole words wants the text as
     // written, so the declarations part, which matches any form of a word,
     // is left out. Otherwise it is given for a needle of two or more
     // meaningful words, counted as the parse counts them: split at spaces,
     // punctuation and case changes, so `refreshTurnClock`,
     // `refresh_turn_clock` and `refresh turn clock` are each three words and
-    // find the same declaration (T1 (b)).
+    // find the same declaration (T1 (b)). A needle of more than
+    // [`MOST_WORDS`] is a text and not a question, and gets none.
     let words = if options.exact_case || options.whole_word {
         Vec::new()
     } else {
         codebase::query_terms(needle)
+    };
+    let words = if words.len() > MOST_WORDS {
+        Vec::new()
+    } else {
+        words
+    };
+    let until = Instant::now() + LONGEST_SEARCH;
+    let volumes = fsal.volume_repository();
+    let tenant = match volumes.find_by_id(context.volume_id).await {
+        Ok(Some(volume)) => volume.tenant_id,
+        _ => TenantId::system(),
     };
     let mut search = Search {
         fsal,
@@ -1249,6 +1485,9 @@ pub async fn invoke_search(
         options,
         matcher,
         words,
+        tenant,
+        until,
+        at: root.clone(),
         walked: Walked::default(),
     };
 
@@ -1262,13 +1501,9 @@ pub async fn invoke_search(
             context.workflow_execution_id,
         )
         .await;
-    match attributes {
-        Ok(attributes) if attributes.file_type == FileType::File => {
-            let name = root.rsplit('/').next().unwrap_or_default().to_string();
-            search.consider(&root, &name, false, true).await;
-        }
-        Ok(_) => search.walk().await,
-        Err(_) if !search.mounted_children(&root).is_empty() => search.walk().await,
+    let is_file = match attributes {
+        Ok(attributes) => attributes.file_type == FileType::File,
+        Err(_) if !search.mounted_children(&root).is_empty() => false,
         Err(e) => {
             return Err(fsal_refusal(
                 "fs.search",
@@ -1277,16 +1512,38 @@ pub async fn invoke_search(
                 e,
             ))
         }
+    };
+    let walk = async {
+        if is_file {
+            let name = root.rsplit('/').next().unwrap_or_default();
+            search.consider(&root, name, false, true).await;
+        } else {
+            search.walk().await;
+        }
+    };
+    // The steps look at the clock themselves; this ends a wait for a file or
+    // for a place.
+    if tokio::time::timeout_at((until + LAST_STEP).into(), walk)
+        .await
+        .is_err()
+    {
+        search.stop(Stop::Time);
     }
 
-    let answer = compose(
-        &root,
-        needle,
-        &search.options,
-        &search.matcher,
-        &search.words,
-        &search.walked,
-    );
+    let Search {
+        options,
+        matcher,
+        words,
+        tenant,
+        walked,
+        ..
+    } = search;
+    let (searched, needle) = (root.clone(), needle.to_string());
+    let answer = work_apart::run(&tenant, move || {
+        compose(&searched, &needle, &options, &matcher, &words, &walked)
+    })
+    .await
+    .map_err(|why| SealSessionError::InternalError(format!("fs.search: {why}")))?;
     Ok(ToolInvocationResult::Direct(serde_json::json!({
         "status": "success",
         "path": root,
@@ -1299,7 +1556,7 @@ mod tests {
     use super::*;
 
     fn rules(text: &str) -> Vec<IgnoreRule> {
-        gitignore_rules("/workspace/repo", text)
+        gitignore_rules("/workspace/repo", text, MOST_RULES)
     }
 
     #[test]
@@ -1321,6 +1578,62 @@ mod tests {
             .push("/workspace/a.rs".to_string());
         let said = closing(&walked, &options);
         assert!(said.contains("1 file (such as /workspace/a.rs)"), "{said}");
+    }
+
+    #[test]
+    fn the_answer_says_why_the_walk_stopped() {
+        let options = Options::default();
+        for (why, said) in [
+            (Stop::Files, "10000 files read, in /workspace/a;"),
+            (Stop::Time, "after 30 seconds, in /workspace/a;"),
+            (Stop::Kept, "one search keeps, in /workspace/a;"),
+        ] {
+            let walked = Walked {
+                stopped: Some((why, "/workspace/a".to_string())),
+                ..Walked::default()
+            };
+            assert!(closing(&walked, &options).contains(said), "{said}");
+        }
+    }
+
+    /// What a file of three lines, all of them hits, gives within `room` and
+    /// `time`.
+    fn found(room: usize, time: Duration) -> Found {
+        let reading = Reading {
+            path: "/workspace/a.txt".to_string(),
+            file: 0,
+            bytes: b"one word\none word\none word\n".to_vec(),
+            generated: false,
+            matcher: Arc::new(Matcher::new("word", &Options::default())),
+            declarations: false,
+            until: Instant::now() + time,
+            room,
+        };
+        match reading.look() {
+            Looked::Text(found) => found,
+            Looked::Binary | Looked::NotUtf8 => panic!("the file is text"),
+        }
+    }
+
+    #[test]
+    fn a_file_gives_no_more_than_its_room_and_its_time() {
+        let minute = Duration::from_secs(60);
+        let whole = found(MOST_KEPT, minute);
+        assert_eq!((whole.hits.len(), whole.stop), (3, None));
+        let exact = found(whole.kept, minute);
+        assert_eq!((exact.hits.len(), exact.stop), (3, None));
+        let less = found(whole.kept - 1, minute);
+        assert_eq!((less.hits.len(), less.stop), (2, Some(Stop::Kept)));
+        let late = found(MOST_KEPT, Duration::ZERO);
+        assert_eq!((late.hits.len(), late.stop), (0, Some(Stop::Time)));
+    }
+
+    #[test]
+    fn only_so_many_rules_of_a_gitignore_are_read() {
+        let text = "*.tmp\n".repeat(5_000);
+        assert_eq!(gitignore_rules("/w", &text, 2_000).len(), 2_000);
+        assert_eq!(gitignore_rules("/w", "*.tmp\n/out\n", 2_000).len(), 2);
+        assert!(gitignore_rules("/w", "*.tmp\n", 0).is_empty());
     }
 
     #[test]

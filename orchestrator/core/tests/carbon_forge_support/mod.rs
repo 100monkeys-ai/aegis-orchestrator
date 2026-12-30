@@ -90,32 +90,29 @@ pub const SEAL_PRIVATE_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAK
 
 /// [`SEAL_PRIVATE_PEM`]'s public key, which verifies the attestation.
 pub const SEAL_PUBLIC_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmWtpvUNARl+B9DenjbtD\nMcwfwkX4k7xYgkbLBJ7ON2VUPEfxHfOe50KqxX6AJzvHIaEWyOPM/J4YYIzO12nN\nzjKRElPSp5PDDigKYJePhxPl1bQnrY2A/L1GaVWx2rDjZqtldjJiuOI6CdsDT+GF\n+Twd1O4H2OMhYk6iATQqGzJQxKndHEMdQqFa2NhDpuyEl9xhcUUVUboQR0+a8hfd\noNTqhedK2ImTQ0JDFwt5e1c/XCLTj5PWfKJeHxqBYrt2hPgo8fjE0S6BX2fCOqUQ\n//4kPyI0ik5AZAOZ0o2RSEZn0GeiW3HiUl0kIMDuIMD12AMjzN5ePcHcl39zq96s\nyQIDAQAB\n-----END PUBLIC KEY-----";
-/// The lane's composition as `lanes.export` answers it: 64 lowercase hex.
+/// The lane's composition as `lanes.get` answers it: 64 lowercase hex.
 pub const LANE_COMPOSITION: &str =
     "1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988";
 /// The lane's composition after someone put a patch on it.
 pub const LANE_COMPOSITION_MOVED: &str =
     "8f8e8d8c8b8a89888f8e8d8c8b8a89888f8e8d8c8b8a89888f8e8d8c8b8a8988";
 
-/// `LANE` as `lanes.get` answers it: open, holding one patch.
+/// `LANE` as `lanes.get` answers it: open, holding one patch, composed as
+/// [`LANE_COMPOSITION`].
 pub fn lane_open() -> Value {
+    lane_open_at(LANE_COMPOSITION)
+}
+
+/// [`lane_open`], composed as `hash`.
+pub fn lane_open_at(hash: &str) -> Value {
     json!({
         "lane_id": "5c0ffee0-0000-4000-8000-0000000000aa",
         "label": LANE,
         "status": "open",
         "landable": true,
-        "landing_rules": null
-    })
-}
-
-/// `LANE` as `lanes.export` answers it, composed as `hash`.
-pub fn lane_export(hash: &str) -> Value {
-    json!({
-        "label": LANE,
-        "lane_id": "5c0ffee0-0000-4000-8000-0000000000aa",
         "composition_hash": hash,
-        "patch_ids": ["9d9d9d9d-0000-4000-8000-0000000000ab"],
-        "diff": format!("# composition: {hash}\n")
+        "conflicts": [],
+        "landing_rules": null
     })
 }
 
@@ -332,6 +329,16 @@ pub fn materialized() -> Value {
     })
 }
 
+/// [`materialized`] as Carbon Forge answers a call with `args`: on a lane,
+/// each page names the composition its entries were read at.
+pub fn materialized_for(args: &Value) -> Value {
+    let mut page = materialized();
+    if args["lane"].is_string() {
+        page["composition_hash"] = json!(LANE_COMPOSITION);
+    }
+    page
+}
+
 /// The run's tree's submodule link (Carbon SCM R3.12): its path, the commit
 /// its reference's cut renders to, and the reference, a tree of the
 /// workspace `LINK_WORKSPACE` at a cut (ITEM-1112).
@@ -448,13 +455,9 @@ pub fn nuclear_notes(run: uuid::Uuid) -> StubGateway {
     let mut answers = HashMap::new();
     answers.insert(
         "trees.materialize".to_string(),
-        Answer::Result(materialized()),
+        Answer::by(|args| Answer::Result(materialized_for(args))),
     );
     answers.insert("lanes.get".to_string(), Answer::Result(lane_open()));
-    answers.insert(
-        "lanes.export".to_string(),
-        Answer::Result(lane_export(LANE_COMPOSITION)),
-    );
     answers.insert(
         "blobs.put".to_string(),
         Answer::Result(json!({

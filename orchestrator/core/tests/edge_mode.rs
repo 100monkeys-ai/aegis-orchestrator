@@ -8,7 +8,7 @@
 //! is intentionally scoped narrowly because the `aegis_orchestrator_proto`
 //! generated client/server pair fully exercises tonic surfaces.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use aegis_orchestrator_core::application::edge::manage_groups::ManageGroupsService;
@@ -31,6 +31,16 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 struct StubRepo {
     edges: Mutex<HashMap<NodeId, EdgeDaemon>>,
+    /// The hosts whose enrolment token was made with "Runs builds".
+    registered: Mutex<HashSet<NodeId>>,
+}
+
+impl StubRepo {
+    /// Enrol `edge` as a machine that runs its workspace's builds.
+    async fn register(&self, edge: &EdgeDaemon) {
+        self.upsert(edge).await.unwrap();
+        self.registered.lock().await.insert(edge.node_id);
+    }
 }
 
 #[async_trait]
@@ -41,6 +51,9 @@ impl EdgeDaemonRepository for StubRepo {
         _: &[u8],
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+    async fn runs_builds(&self, node_id: &NodeId) -> anyhow::Result<bool> {
+        Ok(self.registered.lock().await.contains(node_id))
     }
     async fn upsert(&self, edge: &EdgeDaemon) -> anyhow::Result<()> {
         self.edges.lock().await.insert(edge.node_id, edge.clone());
@@ -155,12 +168,13 @@ impl EdgeGroupRepository for StubGroups {
     }
 }
 
-/// ADR-117, Update of 2026-12-23, items 3 and 6 (DEC-117 clause 10; zaru
+/// ADR-117, Update of 2026-12-30, items 1, 2 and 4 (DEC-117 clause 10; zaru
 /// ITEM-907): a run placed on an edge host is refused in a sentence unless
-/// the host is this person's own, runs containers and is connected. No
+/// the host is its own workspace's, personal or team, is registered for
+/// builds and has not turned them off. One that is off is waited for. No
 /// refusal offers to run it hosted instead.
 #[tokio::test]
-async fn a_run_is_placed_only_on_a_connected_runner_of_its_own_personal_tenant() {
+async fn a_run_is_placed_only_on_a_registered_runner_of_its_own_workspace() {
     let mine = TenantId::for_consumer_user("6f9619ff-8b86-4011-b42d-00c04fc964ff").unwrap();
     let other = TenantId::for_consumer_user("7a9619ff-8b86-4011-b42d-00c04fc964aa").unwrap();
     let team = TenantId::new("t-acme".to_string()).unwrap();
@@ -175,19 +189,23 @@ async fn a_run_is_placed_only_on_a_connected_runner_of_its_own_personal_tenant()
     };
     let ready = runner(&mine);
     let offline = runner(&mine);
-    let tools_only = make_edge(&mine, &[], "linux");
+    let turned_off = make_edge(&mine, &[], "linux");
+    let unregistered = runner(&mine);
     let theirs = runner(&other);
     let teams = runner(&team);
     let mut guards = Vec::new();
-    for edge in [&ready, &offline, &tools_only, &theirs, &teams] {
-        repo.upsert(edge).await.unwrap();
+    for edge in [&ready, &offline, &turned_off, &theirs, &teams] {
+        repo.register(edge).await;
         if edge.node_id != offline.node_id {
             let (sender, _receiver) = tokio::sync::mpsc::channel(1);
             guards.push(streams.register(edge.node_id, sender));
         }
     }
+    repo.upsert(&unregistered).await.unwrap();
 
     assert_eq!(runners.refusal(&mine, ready.node_id).await, None);
+    assert_eq!(runners.refusal(&mine, offline.node_id).await, None);
+    assert_eq!(runners.refusal(&team, teams.node_id).await, None);
 
     let refused = |said: Option<String>, why: &str| {
         let said = said.expect(why);
@@ -196,16 +214,16 @@ async fn a_run_is_placed_only_on_a_connected_runner_of_its_own_personal_tenant()
         said
     };
     refused(
-        runners.refusal(&mine, offline.node_id).await,
-        "is not connected",
+        runners.refusal(&mine, unregistered.node_id).await,
+        "is not registered for builds",
     );
     refused(
-        runners.refusal(&mine, tools_only.node_id).await,
+        runners.refusal(&mine, turned_off.node_id).await,
         "`cluster.edge.runner: true`",
     );
     refused(
-        runners.refusal(&team, teams.node_id).await,
-        "only in a personal tenant",
+        runners.refusal(&mine, teams.node_id).await,
+        "is not an edge host of yours",
     );
     // Another tenant's host reads as one that does not exist.
     let unknown = NodeId::new();
@@ -221,6 +239,937 @@ async fn a_run_is_placed_only_on_a_connected_runner_of_its_own_personal_tenant()
         not_mine.replace(&theirs.node_id.to_string(), "it"),
         nowhere.replace(&unknown.to_string(), "it")
     );
+}
+
+/// A run on an edge host, from its start to its steps (zaru ITEM-907).
+mod placed {
+    use super::*;
+    use aegis_orchestrator_core::application::edge::run_placement::{
+        RunPlaces, WaitingRuns, EDGE_RUN_MEMBER_INPUT_KEY,
+    };
+    use aegis_orchestrator_core::application::ports::{StartWorkflowParams, WorkflowEnginePort};
+    use aegis_orchestrator_core::application::run_container_step::StepNetworks;
+    use aegis_orchestrator_core::application::start_workflow_execution::{
+        StandardStartWorkflowExecutionUseCase, StartWorkflowExecutionRequest,
+        StartWorkflowExecutionUseCase, StartedWorkflowExecution,
+    };
+    use aegis_orchestrator_core::application::state_services::ServiceNetworks;
+    use aegis_orchestrator_core::domain::edge::Enrolment;
+    use aegis_orchestrator_core::domain::edge_run::{
+        ContainerOrder, RunFiles, RunOrder, ServiceNetworkOrder,
+    };
+    use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
+    use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+    use aegis_orchestrator_core::domain::network_policy::NetworkPolicy;
+    use aegis_orchestrator_core::domain::repository::{
+        WorkflowExecutionRepository, WorkflowRepository,
+    };
+    use aegis_orchestrator_core::domain::run_start::{RunStarts, StartPhase};
+    use aegis_orchestrator_core::domain::runtime::RunEndpoint;
+    use aegis_orchestrator_core::domain::workflow::{
+        ContainerService, StateName, Workflow, WorkflowExecution,
+    };
+    use aegis_orchestrator_core::domain::workload_identity_exchange::{
+        MachineTokenBinding, WorkloadInitiator,
+    };
+    use aegis_orchestrator_core::infrastructure::edge::edge_runs::{EdgeHostOrders, EdgeRuns};
+    use aegis_orchestrator_core::infrastructure::edge::placed_runs::{
+        EdgeRunsHere, PlacedNetworks, RunNetworks,
+    };
+    use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+    use aegis_orchestrator_core::infrastructure::repositories::postgres_run_starts::InMemoryRunStarts;
+    use aegis_orchestrator_core::infrastructure::repositories::{
+        InMemoryWorkflowExecutionRepository, InMemoryWorkflowRepository,
+    };
+    use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    const PERSON: &str = "6f9619ff-8b86-4011-b42d-00c04fc964ff";
+
+    const MANIFEST: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: ci
+  version: "1.0.0"
+spec:
+  initial_state: CHECK
+  states:
+    CHECK:
+      kind: ContainerRun
+      name: check
+      image: "docker.io/library/busybox:1"
+      command: ["true"]
+      volumes:
+        - { name: tree, mount_path: /src, read_only: true }
+      transitions: []
+"#;
+
+    fn workflow(manifest: &str) -> Workflow {
+        WorkflowParser::parse_yaml(manifest).expect("the manifest parses")
+    }
+
+    /// `manifest` with its step on the runner that `edge` names.
+    fn on(manifest: &str, edge: &str) -> String {
+        let kind = "kind: ContainerRun\n";
+        assert!(manifest.contains(kind));
+        let placed = format!("{kind}      placement: edge\n      edge: {edge}\n");
+        manifest.replace(kind, &placed)
+    }
+
+    fn on_node(manifest: &str, edge: &EdgeDaemon) -> String {
+        on(manifest, &format!("{{ node: \"{}\" }}", edge.node_id.0))
+    }
+
+    /// A host that is asked nothing: no step of a run runs here.
+    struct Unasked;
+
+    #[async_trait]
+    impl EdgeHostOrders for Unasked {
+        async fn open(&self, _: &Enrolment, _: &RunOrder) -> Result<(), String> {
+            unreachable!("no run is opened")
+        }
+        async fn files(&self, _: &Enrolment, _: &RunFiles) -> Result<(), String> {
+            unreachable!("no files are sent")
+        }
+        async fn run(&self, _: &Enrolment, _: &ContainerOrder) -> Result<(), String> {
+            unreachable!("no container is run")
+        }
+        async fn stop(&self, _: &Enrolment, _: Uuid) -> Result<(), String> {
+            Ok(())
+        }
+        async fn close(&self, _: &Enrolment, _: Uuid) -> Result<(), String> {
+            Ok(())
+        }
+        async fn join(&self, _: &Enrolment, _: &ServiceNetworkOrder) -> Result<(), String> {
+            unreachable!("no service is run")
+        }
+        async fn leave(&self, _: &Enrolment, _: Uuid, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn edge_runs() -> Arc<EdgeRuns> {
+        let events = Arc::new(EventBus::new(8));
+        Arc::new(EdgeRuns::new(
+            Arc::new(Unasked),
+            events,
+            Duration::from_secs(1),
+        ))
+    }
+
+    /// A workflow engine that looks at a run's record as it is given the run.
+    struct Engine {
+        tenant: TenantId,
+        executions: Arc<InMemoryWorkflowExecutionRepository>,
+        runs: Arc<EdgeRuns>,
+        /// Each run it was given: the host on its record, and the one it is
+        /// placed on.
+        given: Mutex<Vec<(ExecutionId, Option<Uuid>, Option<Uuid>)>>,
+    }
+
+    #[async_trait]
+    impl WorkflowEnginePort for Engine {
+        async fn register_workflow(
+            &self,
+            _: &aegis_orchestrator_core::application::temporal_mapper::TemporalWorkflowDefinition,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn start_workflow(&self, params: StartWorkflowParams<'_>) -> anyhow::Result<String> {
+            assert!(!params.input.contains_key(EDGE_RUN_MEMBER_INPUT_KEY));
+            assert!(!params.input.contains_key("edge_run_on"));
+            assert!(!params.input.contains_key("aegis_started_from"));
+            let run = params.execution_id;
+            let record = self
+                .executions
+                .find_by_id_for_tenant(&self.tenant, run)
+                .await?
+                .expect("the run is saved before the engine has it");
+            let placed = self.runs.edge_of(run.0);
+            self.given.lock().await.push((run, record.edge_id, placed));
+            Ok("temporal-run".to_string())
+        }
+    }
+
+    /// A server that starts one person's runs, and their machines.
+    struct Server {
+        mine: TenantId,
+        repo: Arc<StubRepo>,
+        streams: EdgeConnectionRegistry,
+        workflows: Arc<InMemoryWorkflowRepository>,
+        executions: Arc<InMemoryWorkflowExecutionRepository>,
+        records: Arc<InMemoryRunStarts>,
+        runs: Arc<EdgeRuns>,
+        engine: Arc<Engine>,
+        starts: Arc<StandardStartWorkflowExecutionUseCase>,
+        member: NodeId,
+    }
+
+    impl Server {
+        fn new() -> Self {
+            let mine = TenantId::for_consumer_user(PERSON).unwrap();
+            let workflows = Arc::new(InMemoryWorkflowRepository::new());
+            let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+            let runs = edge_runs();
+            let engine = Arc::new(Engine {
+                tenant: mine.clone(),
+                executions: executions.clone(),
+                runs: runs.clone(),
+                given: Mutex::default(),
+            });
+            let engine_port: Arc<dyn WorkflowEnginePort> = engine.clone();
+            let starts = Arc::new(StandardStartWorkflowExecutionUseCase::new(
+                workflows.clone(),
+                executions.clone(),
+                Arc::new(tokio::sync::RwLock::new(Some(engine_port))),
+                Arc::new(EventBus::new(8)),
+            ));
+            let records = Arc::new(InMemoryRunStarts::default());
+            starts.set_run_starts(records.clone());
+            Self {
+                mine,
+                repo: Arc::new(StubRepo::default()),
+                streams: EdgeConnectionRegistry::new(),
+                workflows,
+                executions,
+                records,
+                runs,
+                engine,
+                starts,
+                member: NodeId::new(),
+            }
+        }
+
+        /// [`Self::new`], placing runs on the person's machines.
+        fn placing() -> Self {
+            let server = Self::new();
+            server.place();
+            server
+        }
+
+        fn place(&self) {
+            self.starts.set_run_places(RunPlaces {
+                runners: EdgeRunners::new(self.repo.clone(), self.streams.clone()),
+                runs: self.runs.clone(),
+                member: self.member,
+            });
+        }
+
+        /// A machine registered for builds with the labels `tags`.
+        async fn runner(&self, tags: &[&str]) -> EdgeDaemon {
+            let mut edge = make_edge(&self.mine, tags, "linux");
+            edge.capabilities.local_tools.push("runner".into());
+            self.repo.register(&edge).await;
+            edge
+        }
+
+        /// `edge` is on for as long as the answer is held.
+        fn connect(&self, edge: &EdgeDaemon) -> impl Drop {
+            let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+            self.streams.register(edge.node_id, sender)
+        }
+
+        async fn start_with(
+            &self,
+            manifest: String,
+            input: serde_json::Value,
+        ) -> anyhow::Result<StartedWorkflowExecution> {
+            self.start_signed(manifest, input, None).await
+        }
+
+        /// Start a run for the workload `signed`, whose token says where the
+        /// run's files come from.
+        async fn start_signed(
+            &self,
+            manifest: String,
+            input: serde_json::Value,
+            signed: Option<WorkloadInitiator>,
+        ) -> anyhow::Result<StartedWorkflowExecution> {
+            let person = UserIdentity {
+                sub: PERSON.to_string(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Pro,
+                    tenant_id: self.mine.clone(),
+                },
+            };
+            self.start_by(&person, manifest, input, signed).await
+        }
+
+        /// [`Self::start_signed`], called by `caller`.
+        async fn start_by(
+            &self,
+            caller: &UserIdentity,
+            manifest: String,
+            input: serde_json::Value,
+            signed: Option<WorkloadInitiator>,
+        ) -> anyhow::Result<StartedWorkflowExecution> {
+            let mut workflow = workflow(&manifest);
+            workflow.tenant_id = self.mine.clone();
+            let saved = self.workflows.save_for_tenant(&self.mine, &workflow).await;
+            saved.unwrap();
+            let request = StartWorkflowExecutionRequest {
+                workflow_id: workflow.id.0.to_string(),
+                input,
+                blackboard: None,
+                version: None,
+                tenant_id: Some(self.mine.clone()),
+                security_context_name: None,
+                intent: None,
+                workload_initiator: signed,
+                seal_attestation: None,
+            };
+            self.starts
+                .start_execution_for_tenant(&self.mine, request, Some(caller))
+                .await
+        }
+
+        async fn start(&self, manifest: String) -> anyhow::Result<StartedWorkflowExecution> {
+            // Whoever starts a run does not say which member holds it.
+            let input = serde_json::json!({ EDGE_RUN_MEMBER_INPUT_KEY: "mine" });
+            self.start_with(manifest, input).await
+        }
+
+        /// The sentence a start is refused with, nothing of it on record.
+        async fn refused(&self, manifest: String, input: serde_json::Value) -> String {
+            self.refused_signed(manifest, input, None).await
+        }
+
+        async fn refused_signed(
+            &self,
+            manifest: String,
+            input: serde_json::Value,
+            signed: Option<WorkloadInitiator>,
+        ) -> String {
+            let refused = self.start_signed(manifest, input, signed).await.unwrap_err();
+            assert!(self.engine.given.lock().await.is_empty());
+            let recorded = self
+                .executions
+                .list_paginated_for_tenant(&self.mine, 10, 0)
+                .await;
+            assert!(recorded.unwrap().is_empty());
+            let refused = format!("{refused:#}");
+            assert!(refused.contains("nothing was started"), "{refused}");
+            refused
+        }
+
+        async fn record(&self, run: ExecutionId) -> WorkflowExecution {
+            let found = self.executions.find_by_id_for_tenant(&self.mine, run).await;
+            found.unwrap().expect("the run is on record")
+        }
+
+        async fn end(&self, run: ExecutionId, status: ExecutionStatus) {
+            let mut record = self.record(run).await;
+            record.status = status;
+            let saved = self.executions.save_for_tenant(&self.mine, &record).await;
+            saved.unwrap();
+        }
+
+        /// What the status of `run` says it waits for.
+        async fn waits(&self, run: ExecutionId) -> Option<String> {
+            let waiting = WaitingRuns {
+                starts: self.records.clone(),
+                executions: self.executions.clone(),
+                workflows: self.workflows.clone(),
+                runners: EdgeRunners::new(self.repo.clone(), self.streams.clone()),
+            };
+            let said = waiting.of(&self.mine, run.0).await?;
+            assert!(said["since"].is_string(), "{said}");
+            Some(said["sentence"].as_str().expect("a sentence").to_string())
+        }
+
+        /// The runs the engine was given.
+        async fn given(&self) -> Vec<ExecutionId> {
+            let given = self.engine.given.lock().await;
+            given.iter().map(|(run, _, _)| *run).collect()
+        }
+    }
+
+    fn run_of(started: &StartedWorkflowExecution) -> ExecutionId {
+        ExecutionId::from_string(&started.execution_id).unwrap()
+    }
+
+    /// A run is saved with its host, then placed there, then started. One
+    /// that its host cannot run is refused with nothing recorded or started,
+    /// and never offered to run hosted.
+    #[tokio::test]
+    async fn a_run_is_saved_with_its_host_and_then_placed_or_nothing_starts() {
+        let server = Server::new();
+        let ready = server.runner(&[]).await;
+        let _on = server.connect(&ready);
+
+        let input = || serde_json::json!({});
+        let refused = server.refused(on_node(MANIFEST, &ready), input()).await;
+        assert!(refused.contains("places no run"), "{refused}");
+        server.place();
+
+        let instead = |old: &str, new: &str| {
+            assert!(MANIFEST.contains(old));
+            on_node(&MANIFEST.replace(old, new), &ready)
+        };
+        let tree = "{ name: tree, mount_path: /src, read_only: true }";
+        let command = "command: [\"true\"]";
+        for (manifest, why) in [
+            (
+                instead(tree, "{ name: tree, mount_path: /src }"),
+                "read_only: true",
+            ),
+            (
+                instead(
+                    command,
+                    &format!("{command}\n      registry_credentials: \"secret:ci/registry\""),
+                ),
+                "credential",
+            ),
+            (
+                instead(
+                    command,
+                    &format!("{command}\n      artifacts: {{ name: out, paths: [/src/dist] }}"),
+                ),
+                "artifact",
+            ),
+            (
+                on(MANIFEST, "{ labels: [linux, gpu] }"),
+                "the labels linux and gpu",
+            ),
+        ] {
+            let refused = server.refused(manifest, input()).await;
+            assert!(refused.contains(why), "{why}: {refused}");
+        }
+
+        server.start(on_node(MANIFEST, &ready)).await.unwrap();
+        let given = server.engine.given.lock().await.clone();
+        let [(run, recorded, placed)] = given.as_slice() else {
+            panic!("one run: {given:?}");
+        };
+        let edge = Some(ready.node_id.0);
+        assert_eq!((*recorded, *placed), (edge, edge));
+        let record = server.record(*run).await;
+        let holder = &record.input[EDGE_RUN_MEMBER_INPUT_KEY];
+        assert_eq!(*holder, serde_json::json!(server.member.0));
+    }
+
+    /// A step names labels, and its run is on a machine that has all of them.
+    #[tokio::test]
+    async fn a_run_is_on_a_runner_with_all_of_its_labels() {
+        let server = Server::placing();
+        let (one, both) = (
+            server.runner(&["linux"]).await,
+            server.runner(&["linux", "gpu"]).await,
+        );
+        let _on = (server.connect(&one), server.connect(&both));
+        let started = server.start(on(MANIFEST, "{ labels: [linux, gpu] }")).await;
+        let run = run_of(&started.unwrap());
+        assert_eq!(server.record(run).await.edge_id, Some(both.node_id.0));
+        // Whoever names no runner is on our servers.
+        let hosted = server.start(MANIFEST.to_string()).await.unwrap();
+        assert_eq!(server.record(run_of(&hosted)).await.edge_id, None);
+    }
+
+    /// A run whose steps share a volume is placed on a runner. One that keeps
+    /// it after the run, or mounts what is no shared volume, is refused before
+    /// anything starts.
+    #[tokio::test]
+    async fn a_run_that_shares_a_volume_is_placed_and_no_other_volume_is() {
+        let server = Server::placing();
+        let ready = server.runner(&[]).await;
+        let _on = server.connect(&ready);
+        let tree = "        - { name: tree, mount_path: /src, read_only: true }\n";
+        let with = |declared: &str, mounted: &str| {
+            let initial = "  initial_state: CHECK\n";
+            let mount = format!("{tree}        - {{ name: {mounted}, mount_path: /out }}\n");
+            let manifest = MANIFEST
+                .replace(initial, &format!("{initial}{declared}"))
+                .replace(tree, &mount);
+            on_node(&manifest, &ready)
+        };
+        let shared = |more: &str| {
+            format!("  storage:\n    shared_volumes:\n      - {{ name: run-out{more} }}\n")
+        };
+        let kept = shared(", storage_class: persistent");
+        for (manifest, why) in [
+            (with(&kept, "run-out"), "kept after its run"),
+            (with("", "run-out"), "is not mounted on a runner"),
+            (with(&shared(""), "repository"), "is not mounted on a runner"),
+            (with(&shared(""), "attachments"), "is not mounted on a runner"),
+        ] {
+            let refused = server.refused(manifest, serde_json::json!({})).await;
+            assert!(refused.contains(why), "{why}: {refused}");
+        }
+        let limited = shared(", size_limit_bytes: 2147483648");
+        let started = server.start(with(&limited, "run-out")).await.unwrap();
+        let record = server.record(run_of(&started)).await;
+        assert_eq!(record.edge_id, Some(ready.node_id.0));
+    }
+
+    /// AEGIS cannot see whose files a lane holds, and a fork's code runs on
+    /// no team's machine.
+    #[tokio::test]
+    async fn a_forks_run_and_a_direct_run_on_a_lane_are_refused() {
+        let server = Server::placing();
+        let ready = server.runner(&[]).await;
+        let _on = server.connect(&ready);
+        let lane = serde_json::json!({ "trees": [{
+            "workspace": "c8b0fadf-176c-418a-a8a4-a148dcf9fd1d",
+            "path": "repos/app",
+            "lane": "somebody/a-change",
+        }] });
+        let fork = serde_json::json!({ "carbon_pipeline": { "from_fork": true } });
+        for (input, why) in [(fork, "fork"), (lane, "lane")] {
+            let refused = server.refused(on_node(MANIFEST, &ready), input).await;
+            assert!(refused.contains(why), "{refused}");
+        }
+    }
+
+    /// The workload of a Carbon Forge run on `run_on`, with what its token
+    /// says of a fork.
+    fn signed(run_on: &str, from_fork: Option<bool>) -> Option<WorkloadInitiator> {
+        let mut src = serde_json::json!({
+            "iss": "https://carbonforge.dev",
+            "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:ci",
+            "run_event": "manual",
+            "run_on": run_on,
+        });
+        if let Some(from_fork) = from_fork {
+            src["from_fork"] = serde_json::json!(from_fork);
+        }
+        Some(WorkloadInitiator {
+            binding: MachineTokenBinding {
+                id: Uuid::new_v4(),
+                revision: 1,
+            },
+            issuer: Uuid::new_v4(),
+            src,
+        })
+    }
+
+    /// A lane's run is placed only when Carbon Forge signed that its files
+    /// are no fork's. A run that another run starts has that run's workload
+    /// and an input of its own, which says nothing for it.
+    #[tokio::test]
+    async fn a_lanes_run_is_placed_only_on_the_signed_word_that_it_is_no_forks() {
+        let server = Server::placing();
+        let ready = server.runner(&[]).await;
+        let _on = server.connect(&ready);
+        let placed = || on_node(MANIFEST, &ready);
+        let lane = serde_json::json!({ "trees": [{
+            "workspace": "c8b0fadf-176c-418a-a8a4-a148dcf9fd1d",
+            "path": "repos/app",
+            "lane": "somebody/a-change",
+        }] });
+        let no_tree = serde_json::json!({});
+        let says_no = serde_json::json!({ "carbon_pipeline": { "from_fork": false } });
+        for from_fork in [None, Some(true)] {
+            for input in [&lane, &no_tree, &says_no] {
+                let workload = signed("lane", from_fork);
+                let refused = server.refused_signed(placed(), input.clone(), workload);
+                let refused = refused.await;
+                assert!(refused.contains("fork"), "{refused}");
+            }
+        }
+        // What the input says of a fork refuses beside the token.
+        let says_fork = serde_json::json!({ "carbon_pipeline": { "from_fork": true } });
+        let refused = server
+            .refused_signed(placed(), says_fork, signed("lane", Some(false)))
+            .await;
+        assert!(refused.contains("fork"), "{refused}");
+
+        let edge = Some(ready.node_id.0);
+        for workload in [signed("lane", Some(false)), signed("trunk", None)] {
+            let started = server.start_signed(placed(), no_tree.clone(), workload);
+            let run = run_of(&started.await.unwrap());
+            assert_eq!(server.record(run).await.edge_id, edge);
+            server.end(run, ExecutionStatus::Completed).await;
+        }
+    }
+
+    /// A run is a lane's by its token, whatever event it started on, by its
+    /// trees, by the lane its input names, or because a lane's run started
+    /// it. Each needs Carbon Forge's own token with `run_on: lane` and a
+    /// `from_fork` that is `false` and nothing else.
+    #[tokio::test]
+    async fn a_run_is_a_lanes_however_that_is_said() {
+        let server = Server::placing();
+        let ready = server.runner(&[]).await;
+        let _on = server.connect(&ready);
+        let claiming = |name: &str, value: serde_json::Value| {
+            let mut workload = signed("lane", Some(false)).unwrap();
+            workload.src[name] = value;
+            Some(workload)
+        };
+        let json = |value: &str| serde_json::from_str::<serde_json::Value>(value).unwrap();
+        let nothing = || json("{}");
+        let mut concluded = signed("lane", None).unwrap();
+        concluded.src["run_event"] = json(r#""pipeline.concluded""#);
+        let from_a_lane = || json(r#"{ "aegis_started_from": { "as": "lane" } }"#);
+        let for_a_lane = || json(r#"{ "carbon_pipeline": { "lane": "a/b" } }"#);
+        for (input, workload) in [
+            (nothing(), Some(concluded)),
+            (nothing(), claiming("from_fork", json(r#""false""#))),
+            (nothing(), claiming("run_on", json("null"))),
+            (nothing(), claiming("iss", json(r#""https://example.com""#))),
+            (for_a_lane(), None),
+            (for_a_lane(), signed("trunk", None)),
+            (from_a_lane(), None),
+            (from_a_lane(), signed("trunk", None)),
+        ] {
+            let said = format!("{input} {workload:?}");
+            let refused = server.refused_signed(on_node(MANIFEST, &ready), input, workload);
+            assert!(refused.await.contains("lane"), "{said}");
+        }
+        let started = server.start_signed(
+            on_node(MANIFEST, &ready),
+            from_a_lane(),
+            signed("lane", Some(false)),
+        );
+        let run = run_of(&started.await.unwrap());
+        let edge = Some(ready.node_id.0);
+        assert_eq!(server.record(run).await.edge_id, edge);
+    }
+
+    /// A proposed run is a lane's, also where nothing names the lane, so it
+    /// is placed on the same signed word.
+    #[tokio::test]
+    async fn a_proposed_run_that_names_no_lane_is_placed_as_a_lanes_run_is() {
+        let server = Server::placing();
+        let ready = server.runner(&[]).await;
+        let _on = server.connect(&ready);
+        let proposed = || serde_json::json!({ "carbon_pipeline": { "proposed": true } });
+        for workload in [None, signed("trunk", None), signed("lane", None)] {
+            let said = format!("{workload:?}");
+            let refused = server.refused_signed(on_node(MANIFEST, &ready), proposed(), workload);
+            assert!(refused.await.contains("no fork's"), "{said}");
+        }
+        let started = server.start_signed(
+            on_node(MANIFEST, &ready),
+            proposed(),
+            signed("lane", Some(false)),
+        );
+        let run = run_of(&started.await.unwrap());
+        let edge = Some(ready.node_id.0);
+        assert_eq!(server.record(run).await.edge_id, edge);
+    }
+
+    /// A run that a workload starts is placed with that workload on its
+    /// record, for its token says where the run's files come from.
+    #[tokio::test]
+    async fn a_workloads_run_is_placed_with_its_workload_on_record() {
+        let server = Server::placing();
+        let ready = server.runner(&[]).await;
+        let _on = server.connect(&ready);
+        let workload = signed("trunk", None).unwrap();
+        let caller = workload.identity(&workload.subject(&server.mine), &server.mine);
+        let input = || serde_json::json!({});
+
+        let unnamed = server
+            .start_by(&caller, on_node(MANIFEST, &ready), input(), None)
+            .await;
+        let refused = format!("{:#}", unnamed.unwrap_err());
+        assert!(refused.contains("workload"), "{refused}");
+        assert!(refused.contains("nothing was started"), "{refused}");
+        assert!(server.given().await.is_empty());
+
+        let named = server.start_by(
+            &caller,
+            on_node(MANIFEST, &ready),
+            input(),
+            Some(workload.clone()),
+        );
+        let record = server.record(run_of(&named.await.unwrap())).await;
+        assert_eq!(record.edge_id, Some(ready.node_id.0));
+        assert_eq!(record.workload_initiator, Some(workload));
+    }
+
+    /// A start by hand names one machine for all steps of the run, also for a
+    /// workflow whose steps name none or only labels.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_names_one_machine_for_the_whole_run() {
+        let server = Server::placing();
+        let (one, other) = (
+            server.runner(&["linux"]).await,
+            server.runner(&["linux"]).await,
+        );
+        let named = |edge: &EdgeDaemon| {
+            let node = edge.node_id.0;
+            serde_json::json!({ "edge_run_on": { "node": node } })
+        };
+        let refused = server.refused(on_node(MANIFEST, &other), named(&one));
+        let refused = refused.await;
+        assert!(refused.contains("another machine"), "{refused}");
+        let refused = server.refused(on(MANIFEST, "{ labels: [gpu] }"), named(&one));
+        let refused = refused.await;
+        assert!(refused.contains("the label gpu"), "{refused}");
+
+        let _on = (server.connect(&one), server.connect(&other));
+        for (manifest, edge) in [
+            (MANIFEST.to_string(), &one),
+            (on(MANIFEST, "{ labels: [linux] }"), &other),
+        ] {
+            let started = server.start_with(manifest, named(edge)).await.unwrap();
+            let record = server.record(run_of(&started)).await;
+            assert_eq!(record.edge_id, Some(edge.node_id.0));
+        }
+        // Both are busy now, and the run waits for the one it names.
+        let waits = server.start_with(MANIFEST.to_string(), named(&one)).await;
+        let waits = run_of(&waits.unwrap());
+        // Its record says so a moment after the start is answered.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let sentence = server.waits(waits).await.expect("it waits");
+        assert!(sentence.contains(&one.node_id.to_string()), "{sentence}");
+    }
+
+    /// A workspace has only so many runs that wait on one server. A further
+    /// one is refused, and is taken once one of them no longer waits.
+    #[tokio::test(start_paused = true)]
+    async fn only_so_many_runs_of_a_workspace_wait() {
+        let server = Server::placing();
+        server.runner(&["linux"]).await;
+        let labelled = || on(MANIFEST, "{ labels: [linux] }");
+        let mut waiting = Vec::new();
+        let refused = loop {
+            match server.start(labelled()).await {
+                Ok(started) => waiting.push(run_of(&started)),
+                Err(refused) => break format!("{refused:#}"),
+            }
+            assert!(waiting.len() < 200, "no run is refused");
+        };
+        assert!(refused.contains("nothing was started"), "{refused}");
+        assert!(waiting.len() >= 10, "{refused}");
+        let recorded = server
+            .executions
+            .list_paginated_for_tenant(&server.mine, 500, 0)
+            .await;
+        assert_eq!(recorded.unwrap().len(), waiting.len());
+        // A run that needs no runner is not held up by them.
+        server.start(MANIFEST.to_string()).await.unwrap();
+
+        server.end(waiting[0], ExecutionStatus::Cancelled).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        server.start(labelled()).await.unwrap();
+    }
+
+    /// A child run is given no machine, so a workflow that starts one whose
+    /// steps name a runner is refused, however deep the child is.
+    #[tokio::test]
+    async fn a_child_whose_steps_name_a_runner_is_refused() {
+        let server = Server::placing();
+        let ready = server.runner(&[]).await;
+        let _on = server.connect(&ready);
+        let mut child = workflow(&on_node(MANIFEST, &ready));
+        child.tenant_id = server.mine.clone();
+        let saved = server.workflows.save_for_tenant(&server.mine, &child).await;
+        saved.unwrap();
+        let parent = format!(
+            r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: parent
+  version: "1.0.0"
+spec:
+  initial_state: CHILD
+  states:
+    CHILD:
+      kind: Subworkflow
+      workflow_id: "{}"
+      mode: fire_and_forget
+      transitions: []
+"#,
+            child.id.0
+        );
+        let refused = server.refused(parent, serde_json::json!({})).await;
+        assert!(refused.contains("CHILD"), "{refused}");
+    }
+
+    /// A run whose runner is off or busy is on record at once, waits, and
+    /// starts when the runner is free. One that is cancelled never starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_waits_for_its_runner_and_a_runner_takes_one_run_at_a_time() {
+        let server = Server::placing();
+        let runner = server.runner(&["linux"]).await;
+        let labelled = || on(MANIFEST, "{ labels: [linux] }");
+        let look = || tokio::time::sleep(Duration::from_secs(30));
+
+        let first = server.start(labelled()).await.unwrap();
+        assert_eq!(first.status, "pending");
+        let first = run_of(&first);
+        look().await;
+        let record = server.record(first).await;
+        assert_eq!(
+            (record.status, record.edge_id),
+            (ExecutionStatus::Pending, None)
+        );
+        let said = server.records.find(&server.mine, &[first.0]).await.unwrap();
+        assert_eq!(said[0].1.phase, StartPhase::WaitingForRunner);
+        assert!(server.given().await.is_empty());
+        let off = server.waits(first).await.expect("it waits");
+        assert!(off.contains("the label linux, which is off"), "{off}");
+
+        let _on = server.connect(&runner);
+        look().await;
+        assert_eq!(server.given().await, [first]);
+        assert_eq!(server.waits(first).await, None);
+        let record = server.record(first).await;
+        assert_eq!(record.edge_id, Some(runner.node_id.0));
+
+        let cancelled = run_of(&server.start(labelled()).await.unwrap());
+        let second = run_of(&server.start(labelled()).await.unwrap());
+        look().await;
+        assert_eq!(server.given().await, [first], "the runner is busy");
+        let busy = server.waits(second).await.expect("it waits");
+        assert!(busy.contains("busy with another run"), "{busy}");
+        server.end(cancelled, ExecutionStatus::Cancelled).await;
+        look().await;
+        server.end(first, ExecutionStatus::Completed).await;
+        look().await;
+        assert_eq!(server.given().await, [first, second]);
+        let record = server.record(cancelled).await;
+        assert_eq!(
+            (record.status, record.edge_id),
+            (ExecutionStatus::Cancelled, None)
+        );
+    }
+
+    /// A run waits for a day, and then fails; it is never run hosted.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_whose_runner_is_off_for_a_day_fails() {
+        let server = Server::placing();
+        server.runner(&["linux"]).await;
+        let started = server.start(on(MANIFEST, "{ labels: [linux] }")).await;
+        let run = run_of(&started.unwrap());
+        let hour = Duration::from_secs(3600);
+        tokio::time::sleep(23 * hour).await;
+        assert_eq!(server.record(run).await.status, ExecutionStatus::Pending);
+        tokio::time::sleep(2 * hour).await;
+        assert_eq!(server.record(run).await.status, ExecutionStatus::Failed);
+        assert!(server.given().await.is_empty());
+    }
+
+    /// Networks that place a step on one of this name.
+    struct Named(&'static str);
+
+    #[async_trait]
+    impl StepNetworks for Named {
+        async fn place_step(
+            &self,
+            _: Uuid,
+            _: &TenantId,
+            _: &StateName,
+            _: &NetworkPolicy,
+        ) -> Result<RunEndpoint, String> {
+            Ok(RunEndpoint {
+                network: self.0.to_string(),
+                address: "10.90.0.3".parse().unwrap(),
+                nal_address: "10.90.0.2".parse().unwrap(),
+            })
+        }
+        async fn release_step(&self, _: Uuid, _: &RunEndpoint) {}
+    }
+
+    #[async_trait]
+    impl ServiceNetworks for Named {
+        async fn place_service(
+            &self,
+            run: Uuid,
+            tenant: &TenantId,
+            state: &StateName,
+            _: &ContainerService,
+            _: HashMap<String, std::net::IpAddr>,
+        ) -> Result<RunEndpoint, String> {
+            self.place_step(run, tenant, state, &NetworkPolicy::deny_all())
+                .await
+        }
+        async fn release_service(&self, _: Uuid, _: &RunEndpoint) {}
+        async fn accepts(&self, _: Uuid, _: std::net::SocketAddr) -> Result<(), String> {
+            Err(self.0.to_string())
+        }
+    }
+
+    /// A run placed on an edge host has its steps and services there or
+    /// nowhere: a server that does not hold it, after a restart for one,
+    /// refuses them.
+    #[tokio::test]
+    async fn a_placed_run_is_never_run_hosted_instead() {
+        let tenant = TenantId::for_consumer_user(PERSON).unwrap();
+        let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let host = make_edge(&tenant, &[], "linux").enrolment();
+        let edge = host.node_id.0;
+        let mut recorded = Vec::new();
+        for edge_id in [Some(edge), Some(edge), None] {
+            let mut run = WorkflowExecution::new(
+                &workflow(MANIFEST),
+                ExecutionId::new(),
+                serde_json::json!({}),
+                "zaru-pro".to_string(),
+            );
+            run.edge_id = edge_id;
+            executions.save_for_tenant(&tenant, &run).await.unwrap();
+            recorded.push(run.id.0);
+        }
+        let [held, lost, hosted] = recorded[..] else {
+            unreachable!()
+        };
+        let runs = edge_runs();
+        let here = EdgeRunsHere::default();
+        let networks = PlacedNetworks::new(
+            Arc::new(Named("hosted")),
+            executions,
+            here.clone(),
+            Box::new(|_| Ok(Arc::new(Named("edge")) as Arc<dyn RunNetworks>)),
+        );
+        let service: ContainerService = serde_json::from_value(serde_json::json!({
+            "name": "postgres", "image": "postgres:17", "ports": [5432],
+        }))
+        .unwrap();
+        let place_service = |run: Uuid| {
+            let (networks, tenant, service) = (&networks, &tenant, &service);
+            async move {
+                let state = StateName::new("CHECK").unwrap();
+                let placed = networks
+                    .place_service(run, tenant, &state, service, HashMap::new())
+                    .await;
+                placed.map(|endpoint| endpoint.network)
+            }
+        };
+        let place = |run: Uuid| {
+            let (networks, tenant) = (&networks, &tenant);
+            async move {
+                let state = StateName::new("CHECK").unwrap();
+                let placed = networks
+                    .place_step(run, tenant, &state, &NetworkPolicy::deny_all())
+                    .await;
+                placed.map(|endpoint| endpoint.network)
+            }
+        };
+        let refused = |placed: Result<String, String>| {
+            let why = placed.expect_err("it is not run");
+            assert!(why.contains("not run hosted instead"), "{why}");
+        };
+        refused(place(held).await);
+
+        assert!(here.set(runs.clone()).is_ok());
+        runs.place(held, host);
+        assert_eq!(place(held).await, Ok("edge".to_string()));
+        assert_eq!(networks.edge_host(held), Some(edge));
+        assert_eq!(place(hosted).await, Ok("hosted".to_string()));
+        assert_eq!(networks.edge_host(hosted), None);
+        refused(place(lost).await);
+        assert_eq!(place_service(held).await, Ok("edge".to_string()));
+        assert_eq!(place_service(hosted).await, Ok("hosted".to_string()));
+        refused(place_service(lost).await);
+        let port = "10.90.0.3:5432".parse().unwrap();
+        let asked = networks.accepts(held, port).await;
+        assert_eq!(asked, Err("edge".to_string()));
+
+        networks.end_run(held).await;
+        assert_eq!(runs.edge_of(held), None);
+        refused(place(held).await);
+    }
 }
 
 /// Builds a minimal `EdgeDaemon` in `Disconnected` state for selector

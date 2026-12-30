@@ -37,6 +37,9 @@ const MAX_ANSWER_TEXT: usize = 256 * 1024;
 /// The most items (words, texts, literals and lists) one answer may have.
 const MAX_ANSWER_ITEMS: usize = 20_000;
 
+/// The most all answers to one command may hold together, in bytes: 100 MiB.
+const MAX_ANSWERS: usize = 100 * 1024 * 1024;
+
 /// How many lists may stand inside each other in an answer.
 const MAX_LISTS_WITHIN: usize = 16;
 
@@ -408,7 +411,8 @@ impl ImapSession {
     }
 
     /// Send one command and read its untagged responses up to its tagged
-    /// `OK`; a `NO`, `BAD` or `* BYE` is a failure carrying the reply.
+    /// `OK`; a `NO`, `BAD` or `* BYE` is a failure carrying the reply, and
+    /// responses past [`MAX_ANSWERS`] together are one too.
     async fn command(&mut self, args: &[Arg]) -> Result<Vec<Response>, MailboxCheckFailure> {
         let tag = self.tag();
         let mut pending = tag.clone().into_bytes();
@@ -434,6 +438,7 @@ impl ImapSession {
         self.wire.send(&pending).await?;
 
         let mut responses = Vec::new();
+        let mut held = 0;
         loop {
             let response = self.read_response().await?;
             let first = response.first_line();
@@ -446,6 +451,13 @@ impl ImapSession {
             }
             if first.starts_with("* BYE") {
                 return Err(self.wire.fail(first));
+            }
+            held += response.size();
+            if held > MAX_ANSWERS {
+                return Err(self.wire.fail(format!(
+                    "the server sent answers of more than {} MiB to one command",
+                    MAX_ANSWERS / 1024 / 1024
+                )));
             }
             responses.push(response);
         }
@@ -552,6 +564,18 @@ impl Response {
             Some(Segment::Text(t)) => t,
             _ => "",
         }
+    }
+
+    /// How many bytes this response holds, itself and its parts included, so
+    /// that an empty one is not free.
+    fn size(&self) -> usize {
+        let parts = self.segments.iter().map(|segment| match segment {
+            Segment::Text(t) => t.len(),
+            Segment::Literal(b) => b.len(),
+        });
+        std::mem::size_of::<Self>()
+            + self.segments.capacity() * std::mem::size_of::<Segment>()
+            + parts.sum::<usize>()
     }
 
     /// Why this response is not read, `None` for one within the limits.
@@ -1318,6 +1342,38 @@ mod tests {
         let long = line.repeat(MAX_ANSWER_TEXT / (8 * 1024) + 1);
         let refused = answers(long, MAX_LITERAL).await.expect_err("a long answer");
         assert!(refused.reply.contains("256 KiB"), "{}", refused.reply);
+    }
+
+    /// How many answers a command gets from a server that sends `count`
+    /// messages of [`MAX_LITERAL`] bytes, and then that it is done.
+    async fn messages(count: usize) -> Result<usize, MailboxCheckFailure> {
+        let (near, far) = tokio::io::duplex(1024 * 1024);
+        let (_reads, mut writes) = tokio::io::split(far);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let message = vec![b'x'; MAX_LITERAL as usize];
+            let head = format!("* 1 FETCH (UID 1 BODY[] {{{MAX_LITERAL}}}\r\n");
+            for _ in 0..count {
+                writes.write_all(head.as_bytes()).await?;
+                writes.write_all(&message).await?;
+                writes.write_all(b")\r\n").await?;
+            }
+            writes.write_all(b"B1 OK done\r\n").await
+        });
+        let mut session = ImapSession {
+            wire: Wire::new(Box::new(near), MailProtocol::Imap, Vec::new()),
+            next_tag: 1,
+            max_literal: MAX_LITERAL,
+        };
+        Ok(session.command(&[Arg::atom("NOOP")]).await?.len())
+    }
+
+    #[tokio::test]
+    async fn the_answers_to_one_command_are_held_to_a_limit_together() {
+        let most = MAX_ANSWERS / MAX_LITERAL as usize;
+        assert_eq!(messages(most - 1).await.expect("within it"), most - 1);
+        let refused = messages(most).await.expect_err("past the limit");
+        assert!(refused.reply.contains("100 MiB"), "{}", refused.reply);
     }
 
     #[test]

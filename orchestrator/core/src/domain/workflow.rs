@@ -627,6 +627,14 @@ impl Workflow {
         // D3.9)
         validate_environments(&spec)?;
 
+        // Validate: registry credentials name a secret by a path of names
+        validate_registry_credentials(&spec)?;
+
+        // Validate: the runner the container steps are for (ADR-117, Update
+        // of 2026-12-30)
+        crate::domain::runner_choice::runs_on(&spec)
+            .map_err(|(state, detail)| WorkflowError::InvalidContainerState { state, detail })?;
+
         // Validate: only a terminal state may end the run failed
         for (state_name, state) in &spec.states {
             if state.outcome == StateOutcome::Failed && !state.transitions.is_empty() {
@@ -2025,6 +2033,58 @@ fn step_paths_refusal(what: &str, paths: &[String]) -> Option<String> {
     None
 }
 
+/// Registration refuses a `registry_credentials` of the form `secret:` whose
+/// engine and path are not names separated by `/`, on a container state, a
+/// parallel step or a service. The refusal names the field, never its value;
+/// the run applies the same rule to a workflow stored before it.
+fn validate_registry_credentials(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
+    let mut names: Vec<&StateName> = spec.states.keys().collect();
+    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    for name in names {
+        let state = &spec.states[name];
+        let mut given: Vec<(String, Option<&String>)> = Vec::new();
+        match &state.kind {
+            StateKind::ContainerRun {
+                registry_credentials,
+                ..
+            } => given.push(("the state".to_string(), registry_credentials.as_ref())),
+            StateKind::ParallelContainerRun { steps, .. } => {
+                given.extend(steps.iter().map(|step| {
+                    (
+                        format!("step '{}'", step.name),
+                        step.registry_credentials.as_ref(),
+                    )
+                }));
+            }
+            _ => {}
+        }
+        given.extend(state.services.iter().map(|service| {
+            (
+                format!("service '{}'", service.name),
+                service.registry_credentials.as_ref(),
+            )
+        }));
+        for (owner, reference) in given {
+            let Some(path) = reference.and_then(|r| r.strip_prefix("secret:")) else {
+                continue;
+            };
+            let of_names = path.contains('/')
+                && path
+                    .split('/')
+                    .all(crate::domain::secrets::is_path_segment);
+            if !of_names {
+                return Err(WorkflowError::InvalidContainerState {
+                    state: name.clone(),
+                    detail: format!(
+                        "registry_credentials of {owner} must be secret:engine/path, each name of letters, digits, '-', '_' and '.', none empty, '.' or '..'"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Registration refuses a state whose `environment` no environment can be
 /// named, a template among them: what a state deploys to is read in its
 /// manifest (Carbon Forge ADR-0217 D3.9).
@@ -2814,6 +2874,10 @@ pub enum StateKind {
         /// Optional egress handler fired after this state completes (ADR-103).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_handler: Option<crate::domain::output_handler::OutputHandlerConfig>,
+
+        /// The workspace's own runner the step is for. Absent: our servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runner: Option<Box<crate::domain::runner_choice::RunnerChoice>>,
     },
 
     /// Execute multiple container steps concurrently within a single workflow state (ADR-050)
@@ -2826,6 +2890,10 @@ pub enum StateKind {
 
         /// How to aggregate the individual step results into a state outcome
         completion: ParallelCompletionStrategy,
+
+        /// The workspace's own runner every step is for. Absent: our servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runner: Option<Box<crate::domain::runner_choice::RunnerChoice>>,
     },
 
     /// Build a container image from a source at a full revision (AEGIS
@@ -4430,6 +4498,122 @@ mod tests {
         ));
     }
 
+    /// Registration refuses a `registry_credentials` whose secret path is not
+    /// made of names, on a container state, on a parallel step and on a
+    /// service, naming the field and not the path; a plain reference, and
+    /// one to the environment, registers as before.
+    #[test]
+    fn registration_refuses_registry_credentials_that_are_not_a_path_of_names() {
+        let build = |place: &str, reference: &str| {
+            let given = |at: &str| (at == place).then(|| reference.to_string());
+            let kind = if place == "step" {
+                StateKind::ParallelContainerRun {
+                    steps: vec![serde_json::from_value(serde_json::json!({
+                        "name": "one",
+                        "image": "alpine:3",
+                        "command": ["true"],
+                        "registry_credentials": reference,
+                    }))
+                    .unwrap()],
+                    completion: ParallelCompletionStrategy::AllSucceed,
+                    runner: None,
+                }
+            } else {
+                StateKind::ContainerRun {
+                    name: "build".to_string(),
+                    image: "alpine:3".to_string(),
+                    image_pull_policy: None,
+                    command: vec!["true".to_string()],
+                    env: HashMap::new(),
+                    workdir: None,
+                    volumes: vec![],
+                    resources: None,
+                    registry_credentials: given("state"),
+                    retry: None,
+                    shell: false,
+                    read_only_root_filesystem: false,
+                    run_as_user: None,
+                    network: None,
+                    output_handler: None,
+                    runner: None,
+                }
+            };
+            let services = given("service")
+                .map(|reference| {
+                    serde_json::from_value(serde_json::json!({
+                        "name": "db",
+                        "image": "postgres:17",
+                        "ports": [5432],
+                        "registry_credentials": reference,
+                    }))
+                    .unwrap()
+                })
+                .into_iter()
+                .collect();
+            let state = WorkflowState {
+                kind,
+                transitions: vec![],
+                timeout: None,
+                max_state_visits: None,
+                outcome: Default::default(),
+                needs: Vec::new(),
+                concurrency: None,
+                services,
+                cache: None,
+                artifacts: None,
+                environment: None,
+            };
+            let build = StateName::new("BUILD").unwrap();
+            let spec = WorkflowSpec {
+                initial_state: build.clone(),
+                context: HashMap::new(),
+                states: HashMap::from([(build, state)]),
+                storage: Default::default(),
+                max_total_transitions: None,
+                timeout: None,
+                default_schedule: None,
+                repositories: None,
+                profile: None,
+                approvals: Vec::new(),
+                network: None,
+                concurrency: None,
+            };
+            let metadata = WorkflowMetadata {
+                name: "registry-credentials".to_string(),
+                version: None,
+                description: None,
+                labels: HashMap::new(),
+                annotations: HashMap::new(),
+                input_schema: None,
+                output_schema: None,
+                output_template: None,
+            };
+            Workflow::new(metadata, spec).map(|_| ())
+        };
+        for place in ["state", "step", "service"] {
+            for odd in [
+                "secret:kv/users/u-abc/.\t./x",
+                "secret:kv/users/u-abc/.\n./x",
+                "secret:kv/users/u-abc/.\r./x",
+                "secret:kv/users/u-abc/../x",
+                "secret:kv/users/u-abc/%2e%2e/x",
+                "secret:kv/users/u-abc\\x",
+                "secret:kv//x",
+                "secret:x",
+                "secret:",
+            ] {
+                let refusal = build(place, odd)
+                    .expect_err(&format!("{odd:?} was registered on a {place}"))
+                    .to_string();
+                assert!(refusal.contains("registry_credentials"), "{refusal}");
+                assert!(!refusal.contains("u-abc"), "{refusal}");
+            }
+            for plain in ["secret:cicd/docker-registry", "env:GHCR_LOGIN"] {
+                assert!(build(place, plain).is_ok(), "{plain} on a {place}");
+            }
+        }
+    }
+
     #[test]
     fn test_container_run_requires_non_empty_command() {
         let metadata = WorkflowMetadata {
@@ -4462,6 +4646,7 @@ mod tests {
                     run_as_user: None,
                     network: None,
                     output_handler: None,
+                    runner: None,
                 },
                 transitions: vec![],
                 timeout: None,
@@ -4549,6 +4734,7 @@ mod tests {
                         },
                     ],
                     completion: ParallelCompletionStrategy::AllSucceed,
+                    runner: None,
                 },
                 transitions: vec![],
                 timeout: None,
@@ -4620,6 +4806,7 @@ mod tests {
                     run_as_user: None,
                     network: None,
                     output_handler: None,
+                    runner: None,
                 },
                 transitions: vec![],
                 timeout: None,

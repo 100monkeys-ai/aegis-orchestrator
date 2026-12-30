@@ -16,6 +16,8 @@ use crate::application::edge::issue_enrollment_token::{EnrollmentCaller, Enrollm
 use crate::application::edge::manage_rings::RingView;
 use crate::application::edge::manage_spokes::{ManageSpokesService, SpokeError};
 use crate::application::host_state_service::HostStatePrincipal;
+use crate::domain::edge_enrollment::MachineChoice;
+use crate::domain::edge_enrollment::OWN_SIGN_IN_DOOR;
 use crate::domain::edge_ring::HubRingDeclaration;
 use crate::domain::edge_spoke::{DaemonRelease, Spoke, SpokeRegistration};
 use crate::domain::iam::{TenantScope, UserIdentity};
@@ -86,6 +88,26 @@ fn names_arg(args: &Value, key: &str, others: &str) -> Result<Vec<String>, Strin
 
 const NO_EDGE_HOSTS: &str = "Edge hosts and groups are not available on this node.";
 
+const ENROLLMENT_ISSUE_TOOL: &str = "aegis.edge.enrollment.issue";
+
+/// What a call that is not a person's at the page is answered: where a
+/// person adds an edge host.
+const ADD_A_HOST_ON_THE_PAGE: &str =
+    "A person adds an edge host in Zaru, so no enrollment token was made for this call. Open Vault, then Edge Hosts, in Zaru Web (ask.myzaru.com/vault/edge-hosts), choose \"Enroll host\", and run the command it shows on the new host.";
+
+/// An enrollment token is made only for a person, on their own sign-in at
+/// the action's own route. Every other call of the tool is refused, whatever
+/// it says of itself; every other tool passes.
+pub(super) fn adds_a_host_as_a_person(
+    tool_name: &str,
+    scope: &TenantScope,
+) -> Result<(), &'static str> {
+    if tool_name == ENROLLMENT_ISSUE_TOOL && !scope.own_sign_in_at_route {
+        return Err(ADD_A_HOST_ON_THE_PAGE);
+    }
+    Ok(())
+}
+
 /// Why an edge daemon is not enrolled in a team's workspace for this caller
 /// (ADR-111 clause 8).
 const TEAM_ENROLMENT_REFUSED: &str =
@@ -115,6 +137,45 @@ fn changes_the_edge_estate(tool_name: &str) -> bool {
             | "aegis.edge.ring.delete"
             | DAEMON_RELEASE_TOOL
     )
+}
+
+/// What an enrollment chooses for its machine: that it runs builds, and the
+/// labels a pipeline picks it by.
+fn machine_choice_arg(args: &Value) -> Result<MachineChoice, String> {
+    let runs_builds = match args.get("runs_builds") {
+        None | Some(Value::Null) => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "`runs_builds` must be true or false.".to_string())?,
+    };
+    let labels = match args.get("labels") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| "`labels` must be a list of labels.".to_string())?,
+    };
+    MachineChoice::new(runs_builds, labels)
+}
+
+#[cfg(test)]
+mod machine_choice_tests {
+    use super::*;
+
+    #[test]
+    fn an_enrollment_chooses_builds_and_labels_only_when_it_says_so() {
+        let none = machine_choice_arg(&json!({ "issued_to": "laptop" })).unwrap();
+        assert!(none.is_none());
+        let chosen = json!({ "runs_builds": true, "labels": ["linux", "gpu"] });
+        let chosen = machine_choice_arg(&chosen).unwrap();
+        assert!(chosen.runs_builds);
+        assert_eq!(chosen.labels, ["linux", "gpu"]);
+        for bad in [
+            json!({ "runs_builds": "yes" }),
+            json!({ "labels": "linux" }),
+            json!({ "labels": ["two words"] }),
+        ] {
+            assert!(machine_choice_arg(&bad).is_err(), "{bad}");
+        }
+    }
 }
 
 fn node_id_arg(args: &Value) -> Result<NodeId, String> {
@@ -539,6 +600,7 @@ impl ToolInvocationService {
                 Ok(json!({ "deleted": id.to_string() }))
             }
             "aegis.edge.enrollment.issue" => {
+                adds_a_host_as_a_person(tool_name, scope)?;
                 self.may_enrol_in(tenant, caller_identity, true).await?;
                 let issued_to = args
                     .get("issued_to")
@@ -554,12 +616,13 @@ impl ToolInvocationService {
                 let reference = execution_id.to_string();
                 let attestation = CallAttestation::new(
                     &actor,
-                    VIA,
+                    OWN_SIGN_IN_DOOR,
                     &reference,
                     tenant,
                     ISSUE_ENROLLMENT_TOKEN_METHOD,
                     issued_to,
                 );
+                let attestation = attestation.for_machine(machine_choice_arg(args)?);
                 let issued = issuer
                     .issue(tenant, issued_to, EnrollmentCaller::Attested(&attestation))
                     .await

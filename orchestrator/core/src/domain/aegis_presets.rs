@@ -190,6 +190,7 @@ pub fn platform_members() -> &'static [&'static str] {
 /// (ADR-140, Update of 2026-12-23 (2)).
 pub const CARBON_PIPELINE_TOOLS: &[&str] = &[
     "aegis.workflow.cancel",
+    "aegis.workflow.logs",
     "aegis.workflow.run",
     "aegis.workflow.status",
 ];

@@ -98,13 +98,14 @@ impl Starting {
         *self.now.lock().unwrap_or_else(PoisonError::into_inner) = (phase, Utc::now());
     }
 
-    /// Whether somebody cancelled the run while it was starting.
-    pub async fn cancelled(&self) -> bool {
+    /// Whether the run was ended while it was starting: cancelled, or failed
+    /// by a server that took this one for gone.
+    pub async fn over(&self) -> bool {
         matches!(
             self.runs
                 .find_by_id_for_tenant(&self.tenant_id, self.run)
                 .await,
-            Ok(Some(run)) if run.status == ExecutionStatus::Cancelled
+            Ok(Some(run)) if run.status != ExecutionStatus::Pending
         )
     }
 

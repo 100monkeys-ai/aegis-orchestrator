@@ -5,9 +5,10 @@
 //! A run says itself that it ended, and its record follows. A run the engine
 //! ends (at the limit of its history, by its time limit, or because an
 //! operator terminated it) runs no more code, so it says nothing: its record
-//! would stay unfinished, and the room its steps hold on servers would stay
-//! taken. This duty asks the engine about every unfinished run that holds
-//! room or whose steps stopped asking for it, and ends the record of one the
+//! would stay unfinished, and the room its steps hold on servers, or the edge
+//! host it is on, would stay taken. This duty asks the engine about every
+//! unfinished run that holds either or whose steps stopped asking for room,
+//! and ends the record of one the
 //! engine no longer runs. What a run's end gives back is given back by that.
 
 use std::collections::HashSet;
@@ -28,8 +29,8 @@ pub const SWEEP_INTERVAL: Duration = Duration::from_secs(300);
 /// How long the engine has to answer for one run.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
-/// The unfinished runs whose steps hold room on a server, or wait for it and
-/// have stopped asking.
+/// The unfinished runs that hold an edge host, and those whose steps hold room
+/// on a server, or wait for it and have stopped asking.
 #[async_trait]
 pub trait RunsWithRoom: Send + Sync {
     async fn unfinished(&self) -> anyhow::Result<Vec<Uuid>>;

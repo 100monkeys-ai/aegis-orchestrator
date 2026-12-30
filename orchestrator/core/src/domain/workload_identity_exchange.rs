@@ -483,12 +483,15 @@ const PUSH_OR_SCHEDULE: [&str; 2] = ["push", "schedule"];
 
 /// The Carbon Forge pipeline run's context a session's attest row carries
 /// beside the claims matched (Carbon Forge ADR-0229, zaru ITEM-1458): the
-/// run's event, its cut and its tree's migration state, and who started it
-/// (aa ITEM-299; [`WorkloadInitiator::starter`]). Any other generic issuer's
-/// token carries none of them, and its `src` is unchanged.
-const CARBON_CONTEXT_CLAIMS: [&str; 10] = [
+/// run's event, its cut or its lane, whose pipeline file it runs and its
+/// tree's migration state, and who started it (aa ITEM-299;
+/// [`WorkloadInitiator::starter`]). Any other generic issuer's token carries
+/// none of them, and its `src` is unchanged.
+const CARBON_CONTEXT_CLAIMS: [&str; 12] = [
     "run_event",
     "run_cut",
+    "lane",
+    "pipeline_from",
     "migration_state",
     "started_as",
     "started_by",
@@ -516,6 +519,10 @@ pub const COMMIT_CLAIM: &str = "commit_sha";
 /// run's files come from: `trunk`, or `lane` for files not landed. Kept in
 /// `src` beside the run's event.
 const RUN_ON_CLAIM: &str = "run_on";
+
+/// The claim a pipeline run's token carries when its files are a fork's. Kept
+/// in `src` as the boolean it is.
+pub const FROM_FORK_CLAIM: &str = "from_fork";
 
 /// The events on which Carbon Forge starts a pipeline run by itself, with the
 /// input its pipeline file holds. Not among them: `manual`, whose inputs a
@@ -604,6 +611,9 @@ pub fn source_snapshot(
         (kind, claims.get(COMMIT_CLAIM).and_then(Value::as_str))
     {
         src.insert(COMMIT_CLAIM.to_string(), Value::String(commit.to_string()));
+    }
+    if let Some(flag) = claims.get(FROM_FORK_CLAIM).and_then(Value::as_bool) {
+        src.insert(FROM_FORK_CLAIM.to_string(), Value::Bool(flag));
     }
     if let Some(run_on) = claims.get(RUN_ON_CLAIM).and_then(claim_string) {
         src.insert(RUN_ON_CLAIM.to_string(), Value::String(run_on));
@@ -814,6 +824,20 @@ impl WorkloadInitiator {
             == Some(false)
     }
 
+    /// Whether the run's files are a fork's, as its token said; `None` when it
+    /// did not say.
+    pub fn signed_from_fork(&self) -> Option<bool> {
+        self.src.get(FROM_FORK_CLAIM).and_then(Value::as_bool)
+    }
+
+    /// Whether Carbon Forge signed that the run is on a lane and that its
+    /// files are no fork's.
+    pub fn on_a_lane_of_no_fork(&self) -> bool {
+        self.signed_tree().is_some()
+            && self.src_str(RUN_ON_CLAIM) == Some("lane")
+            && self.signed_from_fork() == Some(false)
+    }
+
     /// Who started the workload's run, as its token named them (aa ITEM-299).
     pub fn starter(&self) -> RunStarter {
         let text = |name: &str| self.src_str(name).map(str::to_string);
@@ -872,6 +896,21 @@ impl WorkloadInitiator {
         }
     }
 
+    /// The lane a lane's run is on, as its token names it; `None` for a run
+    /// that is not a lane's, by [`Self::signed_origin`].
+    pub fn signed_lane(&self) -> Option<&str> {
+        match self.signed_origin()? {
+            SignedOrigin::Lane => self.src_str("lane"),
+            SignedOrigin::Trunk | SignedOrigin::Candidate => None,
+        }
+    }
+
+    /// Whether the pipeline file the run follows is its lane's own version
+    /// and not the trunk's, as its token says.
+    pub fn runs_a_lanes_own_file(&self) -> bool {
+        self.signed_tree().is_some() && self.src_str("pipeline_from") == Some("lane")
+    }
+
     /// Whether a person or their agent started the run by hand and its token
     /// does not name the person.
     pub fn hides_its_person(&self) -> bool {
@@ -915,6 +954,23 @@ impl WorkloadInitiator {
                     .get(BRANCH_NAMED_BY_BINDING)
                     .and_then(Value::as_bool)
                     == Some(true))
+    }
+
+    /// Whether the workload's run carries a lane's code, which nobody has
+    /// reviewed (Carbon Forge ADR-0217, Update of 2026-12-23, C4): its token
+    /// said `run_on: lane`, or it is a Carbon Forge pipeline's and did not
+    /// say `trunk`. Another issuer's token carries none.
+    pub fn carries_lane_code(&self) -> bool {
+        match self.src_str(RUN_ON_CLAIM) {
+            Some("trunk") => false,
+            Some("lane") => true,
+            _ => {
+                self.src_str("run_event").is_some()
+                    || self.src_str("sub").is_some_and(|sub| {
+                        sub.starts_with("carbon-forge:instance:") && sub.contains(":pipeline:")
+                    })
+            }
+        }
     }
 
     /// A source claim as a string, when the token carried one.
@@ -1320,6 +1376,50 @@ mod tests {
         }
     }
 
+    /// AEGIS ADR-050 E10: the lane a Carbon Forge run is on, and whether its
+    /// pipeline file is that lane's own, are kept in `src` by a binding that
+    /// matches its `sub` alone. Another issuer's claims of those names say
+    /// nothing.
+    #[test]
+    fn a_runs_lane_and_whose_file_it_runs_are_kept_in_its_source() {
+        let sub = "carbon-forge:instance:i:workspace:w:tree:t:pipeline:ci";
+        let binding: BindingSpec = serde_json::from_value(json!({
+            "name": "pipelines",
+            "claim_matches": { "sub": sub },
+            "profile": Uuid::new_v4(),
+            "security_context": "zaru-pro",
+        }))
+        .unwrap();
+        let run = |iss: &str, run_on: &str, file: &str| {
+            let mut claims = Map::new();
+            claims.insert("iss".into(), json!(iss));
+            claims.insert("sub".into(), json!(sub));
+            claims.insert("run_event".into(), json!("manual"));
+            claims.insert("run_on".into(), json!(run_on));
+            claims.insert("lane".into(), json!("feat/x"));
+            claims.insert("pipeline_from".into(), json!(file));
+            WorkloadInitiator {
+                binding: MachineTokenBinding {
+                    id: Uuid::new_v4(),
+                    revision: 1,
+                },
+                issuer: Uuid::new_v4(),
+                src: source_snapshot(IssuerKind::Generic, &claims, &binding, None),
+            }
+        };
+        let forge = "https://carbonforge.dev";
+        let own_file = run(forge, "lane", "lane");
+        assert_eq!(own_file.signed_lane(), Some("feat/x"));
+        assert!(own_file.runs_a_lanes_own_file());
+        let trunks_file = run(forge, "lane", "trunk");
+        assert_eq!(trunks_file.signed_lane(), Some("feat/x"));
+        assert!(!trunks_file.runs_a_lanes_own_file());
+        assert_eq!(run(forge, "trunk", "trunk").signed_lane(), None);
+        let other = run("https://ci.example.com", "lane", "lane");
+        assert_eq!(other.signed_lane(), None);
+        assert!(!other.runs_a_lanes_own_file());
+    }
+
     /// zaru ITEM-1436 (Carbon Forge ADR-0229 D1.3, D1.6): a Carbon Forge
     /// run's `deploy_environment` is kept in `src` as the boolean it is,
     /// beside its run event and migration state, and its initiator has a
@@ -1361,6 +1461,58 @@ mod tests {
         let silent = initiator(None);
         assert!(silent.src.get(DEPLOY_ENVIRONMENT_CLAIM).is_none());
         assert!(!silent.deploy_environment());
+    }
+
+    /// Carbon Forge ADR-0217, Update of 2026-12-23, C4: the
+    /// `run_on` of a Carbon Forge run's token is kept in `src` by a binding
+    /// that matches its `sub` alone.
+    #[test]
+    fn a_carbon_runs_run_on_claim_is_kept_in_its_source() {
+        let sub = "carbon-forge:instance:i:workspace:w:tree:t:pipeline:ci";
+        let binding: BindingSpec = serde_json::from_value(json!({
+            "name": "pipelines",
+            "claim_matches": { "sub": sub },
+            "profile": Uuid::new_v4(),
+            "security_context": "zaru-pro",
+        }))
+        .unwrap();
+        for on in ["lane", "trunk"] {
+            let mut claims = Map::new();
+            claims.insert("iss".into(), json!("https://carbonforge.dev"));
+            claims.insert("sub".into(), json!(sub));
+            claims.insert("run_on".into(), json!(on));
+            let src = source_snapshot(IssuerKind::Generic, &claims, &binding, None);
+            assert_eq!(src["run_on"], on);
+        }
+    }
+
+    /// The same Update, C4: a Carbon pipeline token that does not say
+    /// `trunk` is a lane's; an archive push and another issuer's job carry
+    /// no lane code.
+    #[test]
+    fn a_workload_carries_lane_code_unless_its_token_says_trunk() {
+        let carries = |src: Value| {
+            WorkloadInitiator {
+                binding: MachineTokenBinding {
+                    id: Uuid::new_v4(),
+                    revision: 1,
+                },
+                issuer: Uuid::new_v4(),
+                src,
+            }
+            .carries_lane_code()
+        };
+        let pipeline = "carbon-forge:instance:i:workspace:w:tree:t:pipeline:ci";
+        assert!(carries(json!({ "sub": pipeline, "run_on": "lane" })));
+        assert!(!carries(json!({ "sub": pipeline, "run_on": "trunk" })));
+        assert!(carries(json!({ "sub": pipeline })));
+        assert!(carries(json!({ "sub": pipeline, "run_on": "Trunk" })));
+        assert!(carries(json!({ "run_event": "manual" })));
+        let push = "carbon-forge:instance:i:workspace:w:tree:t:archive-push";
+        assert!(!carries(json!({ "sub": push })));
+        assert!(!carries(
+            json!({ "sub": "repo:acme/app:ref:refs/heads/main" })
+        ));
     }
 
     /// aa ITEM-299: a Carbon Forge run's token names who started it, and the
@@ -1469,5 +1621,35 @@ mod tests {
         assert_eq!(commit_of(IssuerKind::Github, Some(json!(commit))), None);
         assert_eq!(commit_of(IssuerKind::Generic, Some(json!(7))), None);
         assert_eq!(commit_of(IssuerKind::Generic, None), None);
+    }
+
+    /// DEC-117 clause 10: a run keeps what its token said of its files being
+    /// a fork's.
+    #[test]
+    fn a_carbon_runs_fork_claim_is_kept_and_read() {
+        let binding: BindingSpec = serde_json::from_value(json!({
+            "name": "pipelines",
+            "claim_matches": { "sub": "carbon" },
+            "profile": Uuid::new_v4(),
+            "security_context": "zaru-pro",
+        }))
+        .unwrap();
+        for claim in [None, Some(false), Some(true)] {
+            let mut claims = Map::new();
+            claims.insert("iss".into(), json!("https://carbonforge.dev"));
+            claims.insert("sub".into(), json!("carbon"));
+            if let Some(claim) = claim {
+                claims.insert(FROM_FORK_CLAIM.into(), json!(claim));
+            }
+            let initiator = WorkloadInitiator {
+                binding: MachineTokenBinding {
+                    id: Uuid::new_v4(),
+                    revision: 1,
+                },
+                issuer: Uuid::new_v4(),
+                src: source_snapshot(IssuerKind::Generic, &claims, &binding, None),
+            };
+            assert_eq!(initiator.signed_from_fork(), claim);
+        }
     }
 }

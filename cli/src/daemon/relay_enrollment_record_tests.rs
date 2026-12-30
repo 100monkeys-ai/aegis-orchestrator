@@ -22,6 +22,7 @@ use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
 use aegis_orchestrator_core::infrastructure::edge::PgEnrollmentIssueLog;
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager;
+use base64::Engine as _;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
 use super::{build_relay_cluster, RelayCluster};
@@ -145,7 +146,17 @@ async fn an_issued_token_is_recorded_with_who_asked_and_by_which_door() {
     MIGRATOR.run(&pool).await.expect("apply every migration");
 
     let issued = ask(&pool).await.expect("a recorded token is given out");
-    assert!(!issued.token.is_empty());
+    let claims = issued.token.split('.').nth(1).expect("a JWT");
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(claims)
+        .expect("base64 claims");
+    let claims: serde_json::Value = serde_json::from_slice(&claims).expect("JSON claims");
+    assert_eq!(claims["sub"], "web-1", "the name typed for the machine");
+    assert_eq!(
+        claims["issued_by"],
+        serde_json::json!({ "caller": operator(AegisRole::Admin).sub, "door": BEARER_DOOR }),
+        "the caller the relay verified"
+    );
 
     let log = PgEnrollmentIssueLog::new(pool.clone());
     let issues = log.list(&TenantId::system(), 10).await.expect("the list");

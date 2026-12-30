@@ -101,13 +101,26 @@ impl ToolInvocationService {
     }
 
     /// Whether `execution_id` is an execution, or a harness child, of a
-    /// workflow run that was narrowed. An execution that names no run, a
-    /// judge's say, is in its parent's.
+    /// workflow run that was narrowed.
     async fn in_narrowed_run(
         &self,
         tenant_id: &TenantId,
         execution_id: ExecutionId,
     ) -> anyhow::Result<bool> {
+        match self.run_of_call(tenant_id, execution_id).await? {
+            Some((tenant, run)) => self.is_narrowed(&tenant, run).await,
+            None => Ok(false),
+        }
+    }
+
+    /// The workflow run, and its tenant, that `execution_id` is an execution
+    /// or a harness child of; `None` for a call that is in no run. An
+    /// execution that names no run, a judge's say, is in its parent's.
+    pub(super) async fn run_of_call(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+    ) -> anyhow::Result<Option<(TenantId, uuid::Uuid)>> {
         let mut at = execution_id;
         for _ in 0..MAX_LEVELS {
             let execution = match self.execution_service.get_execution_unscoped(at).await {
@@ -116,36 +129,33 @@ impl ToolInvocationService {
                     Some(RepositoryError::NotFound(_)) | None => {
                         // No execution: a harness child's session, or a
                         // person's, which is in no run.
-                        return self.harness_child_in_narrowed_run(tenant_id, at).await;
+                        return self.run_of_harness_child(tenant_id, at).await;
                     }
                     Some(_) => return Err(e),
                 },
             };
             if let Some(run) = execution.input.workflow_execution_id {
-                return self.is_narrowed(&execution.tenant_id, run).await;
+                return Ok(Some((execution.tenant_id, run)));
             }
             match execution.hierarchy.parent_execution_id {
                 Some(parent) => at = parent,
-                None => return Ok(false),
+                None => return Ok(None),
             }
         }
         anyhow::bail!("execution {execution_id} is more than {MAX_LEVELS} levels deep")
     }
 
-    async fn harness_child_in_narrowed_run(
+    async fn run_of_harness_child(
         &self,
         tenant_id: &TenantId,
         id: ExecutionId,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<(TenantId, uuid::Uuid)>> {
         let Some(harnesses) = &self.harness_children else {
-            return Ok(false);
+            return Ok(None);
         };
         match harnesses.find(tenant_id, HarnessExecutionId(id.0)).await? {
-            Some(child) => match child.root_run {
-                Some(run) => self.is_narrowed(&child.tenant_id, run).await,
-                None => Ok(false),
-            },
-            None => Ok(false),
+            Some(child) => Ok(child.root_run.map(|run| (child.tenant_id, run))),
+            None => Ok(None),
         }
     }
 

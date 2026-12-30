@@ -77,6 +77,7 @@ pub mod postgres_realm;
 pub mod postgres_run_starts;
 pub mod postgres_schedule;
 pub mod postgres_script;
+pub mod postgres_step_logs;
 pub mod postgres_stimulus_receipts;
 pub mod postgres_storage_event;
 pub mod postgres_team;
@@ -1305,6 +1306,50 @@ impl crate::domain::repository::WorkflowExecutionRepository
             .unwrap_or_default();
         list.sort_by_key(|e| Reverse(e.started_at));
         Ok(list.into_iter().skip(offset).take(limit).collect())
+    }
+
+    async fn save_started(
+        &self,
+        tenant_id: &TenantId,
+        execution: &crate::domain::workflow::WorkflowExecution,
+    ) -> Result<bool, RepositoryError> {
+        let recorded = self.find_by_id_for_tenant(tenant_id, execution.id).await?;
+        let pending = crate::domain::execution::ExecutionStatus::Pending;
+        if recorded.is_some_and(|run| run.status != pending) {
+            return Ok(false);
+        }
+        self.save_for_tenant(tenant_id, execution).await?;
+        Ok(true)
+    }
+
+    async fn claim_edge_host(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        edge: uuid::Uuid,
+    ) -> Result<bool, RepositoryError> {
+        use crate::domain::execution::ExecutionStatus;
+        let mut executions = self.executions.write().unwrap();
+        let of_tenant = executions.get(tenant_id);
+        let busy = of_tenant.into_iter().flat_map(HashMap::values).any(|run| {
+            run.edge_id == Some(edge)
+                && run.id != execution_id
+                && matches!(
+                    run.status,
+                    ExecutionStatus::Pending | ExecutionStatus::Running
+                )
+        });
+        let waiting = executions
+            .get_mut(tenant_id)
+            .and_then(|tenant| tenant.get_mut(&execution_id))
+            .filter(|run| run.status == ExecutionStatus::Pending)
+            .filter(|run| run.edge_id.is_none_or(|its| its == edge));
+        let Some(run) = waiting.filter(|_| !busy) else {
+            return Ok(false);
+        };
+        run.edge_id = Some(edge);
+        run.last_transition_at = chrono::Utc::now();
+        Ok(true)
     }
 
     async fn update_temporal_linkage_for_tenant(

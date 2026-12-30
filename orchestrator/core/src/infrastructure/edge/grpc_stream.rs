@@ -7,6 +7,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
@@ -29,22 +30,38 @@ pub async fn handle_connect_edge(
 
     let svc = service.clone();
     tokio::spawn(async move {
-        if let Some(first) = inbound.next().await {
-            match first {
-                Ok(event) => {
-                    if let Err(e) = svc.handle_stream(event, inbound, cmd_tx).await {
-                        tracing::warn!(error = %e, "ConnectEdge stream terminated with error");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "ConnectEdge first message error");
-                }
+        if let Some(event) = first_event(&mut inbound).await {
+            if let Err(e) = svc.handle_stream(event, inbound, cmd_tx).await {
+                tracing::warn!(error = %e, "ConnectEdge stream terminated with error");
             }
         }
     });
 
     let outbound: EdgeCommandStream = Box::pin(ReceiverStream::new(cmd_rx).map(Ok));
     Ok(Response::new(outbound))
+}
+
+/// How long an opened stream may wait with its first message. A daemon sends
+/// its Hello together with the call.
+const FIRST_MESSAGE_WAIT: Duration = Duration::from_secs(30);
+
+/// The first message of a stream, or `None` when the stream ended, failed or
+/// stayed silent for [`FIRST_MESSAGE_WAIT`] before it.
+async fn first_event<S>(inbound: &mut S) -> Option<EdgeEvent>
+where
+    S: Stream<Item = Result<EdgeEvent, Status>> + Unpin,
+{
+    let Ok(first) = tokio::time::timeout(FIRST_MESSAGE_WAIT, inbound.next()).await else {
+        tracing::debug!("ConnectEdge stream sent no first message in time; closing it");
+        return None;
+    };
+    match first? {
+        Ok(event) => Some(event),
+        Err(e) => {
+            tracing::warn!(error = %e, "ConnectEdge first message error");
+            None
+        }
+    }
 }
 
 pub async fn handle_rotate_edge_key(
@@ -57,4 +74,31 @@ pub async fn handle_rotate_edge_key(
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
     Ok(Response::new(resp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_without_a_first_message_is_let_go() {
+        let mut inbound = tokio_stream::pending::<Result<EdgeEvent, Status>>();
+        let limit = Duration::from_secs(31);
+        let waited = tokio::time::timeout(limit, first_event(&mut inbound)).await;
+        assert!(
+            matches!(waited, Ok(None)),
+            "the wait must end by itself within 30 seconds"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_message_within_the_time_is_taken() {
+        let (tx, rx) = mpsc::channel::<Result<EdgeEvent, Status>>(1);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(29)).await;
+            let _ = tx.send(Ok(EdgeEvent { event: None })).await;
+        });
+        let mut inbound = ReceiverStream::new(rx);
+        assert!(first_event(&mut inbound).await.is_some());
+    }
 }

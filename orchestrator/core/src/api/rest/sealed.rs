@@ -57,7 +57,7 @@ impl SealedToolPipeline for ToolInvocationService {
         envelope: &SealEnvelope,
         meta: Option<&Value>,
     ) -> Result<Value, SealSessionError> {
-        self.invoke_tool_with_meta(envelope, meta).await
+        self.invoke_at_route(envelope, meta).await
     }
 }
 

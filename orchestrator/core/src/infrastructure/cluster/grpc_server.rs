@@ -40,7 +40,9 @@ use crate::application::edge::issue_enrollment_token::IssueEnrollmentToken;
 use crate::application::edge::rotate_edge_key::RotateEdgeKeyService;
 use crate::domain::api_scope::ApiScope;
 use crate::domain::cluster_membership::NodeIncarnation;
-use crate::domain::edge_enrollment::{EnrollmentIssue, EnrollmentIssueLog, BEARER_DOOR};
+use crate::domain::edge_enrollment::{
+    EnrollmentIssue, EnrollmentIssueLog, TokenIssuedBy, BEARER_DOOR,
+};
 use crate::infrastructure::aegis_cluster_proto::{
     EdgeCommand, EdgeEvent, IssueEnrollmentTokenRequest, IssueEnrollmentTokenResponse,
     RotateEdgeKeyRequest, RotateEdgeKeyResponse,
@@ -818,6 +820,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
                 .deadline
                 .map(|d| std::time::Duration::from_secs(d.seconds.max(0) as u64))
                 .unwrap_or(std::time::Duration::from_secs(30)),
+            stop_if_abandoned: inner.stop_if_abandoned,
         };
         tracing::info!(by = %from, edge = %req.node_id, "Edge call forwarded here");
         match dispatch.dispatch_forwarded(req).await {
@@ -1212,29 +1215,43 @@ impl NodeClusterService for NodeClusterServiceHandler {
 
         let inner = request.into_inner();
 
+        let (issued_by, reference) = match (&attested, bearer_sub) {
+            (Some(verified), _) => (
+                TokenIssuedBy {
+                    caller: verified.claims.principal.clone(),
+                    door: verified.claims.via.clone(),
+                },
+                Some(verified.claims.reference.clone()),
+            ),
+            (None, sub) => (
+                TokenIssuedBy {
+                    caller: sub.unwrap_or_default(),
+                    door: BEARER_DOOR.to_string(),
+                },
+                None,
+            ),
+        };
+
+        let machine = attested
+            .as_ref()
+            .map(|verified| verified.claims.machine.clone())
+            .unwrap_or_default();
         let issued = signer
-            .issue(&tenant, &inner.issued_to)
+            .issue(&tenant, &inner.issued_to, Some(&issued_by), &machine)
             .await
             .map_err(|e| Status::internal(format!("issue enrollment token: {e}")))?;
 
         // Recorded before it is given out: a token nobody can account for is
         // not handed over.
         if let Some(log) = self.enrollment_issues.as_ref() {
-            let (issued_by, door, reference) = match (&attested, bearer_sub) {
-                (Some(verified), _) => (
-                    verified.claims.principal.clone(),
-                    verified.claims.via.clone(),
-                    Some(verified.claims.reference.clone()),
-                ),
-                (None, sub) => (sub.unwrap_or_default(), BEARER_DOOR.to_string(), None),
-            };
             let issue = EnrollmentIssue {
-                issued_by,
-                door,
+                issued_by: issued_by.caller,
+                door: issued_by.door,
                 reference,
                 machine_name: inner.issued_to.clone(),
                 issued_at: chrono::Utc::now(),
                 expires_at: issued.expires_at,
+                machine,
             };
             if let Err(e) = log.record(&tenant, &issue).await {
                 tracing::error!(

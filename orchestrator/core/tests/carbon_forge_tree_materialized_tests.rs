@@ -987,26 +987,25 @@ async fn a_start_naming_a_lane_materializes_the_lane_and_records_its_composition
     let at = |tool: &str| tools.iter().position(|t| *t == tool);
     let last = |tool: &str| tools.iter().rposition(|t| *t == tool);
 
-    let (Some(open), Some(composed), Some(mint), Some(materialize), Some(recomposed)) = (
+    assert!(
+        at("lanes.export").is_none(),
+        "ITEM-2487: the start had the lane's whole diff built for its composition: {tools:?}"
+    );
+    let (Some(open), Some(mint), Some(materialize), Some(reread)) = (
         at("lanes.get"),
-        at("lanes.export"),
         at("tokens.mint_execution"),
         at("trees.materialize"),
-        last("lanes.export"),
+        last("lanes.get"),
     ) else {
         panic!("AEGIS ADR-149 C2: the lane was not checked, minted for, materialized and checked again: {tools:?}");
     };
     assert!(
-        open < mint && composed < mint && mint < materialize && materialize < recomposed,
+        open < mint && mint < materialize && materialize < reread,
         "AEGIS ADR-149 C2: the lane's composition was not read before the mint and again after the tree: {tools:?}"
     );
-    assert_eq!(args(open)["label"].as_str(), Some(LANE));
-    assert_eq!(args(open)["workspace"].as_str(), Some(WORKSPACE));
-    for i in [composed, recomposed] {
-        assert_eq!(args(i)["lane"].as_str(), Some(LANE));
+    for i in [open, reread] {
+        assert_eq!(args(i)["label"].as_str(), Some(LANE));
         assert_eq!(args(i)["workspace"].as_str(), Some(WORKSPACE));
-    }
-    for i in [open, composed, recomposed] {
         assert_eq!(
             calls[i].credential.as_ref().map(|c| c.value.as_str()),
             Some(TOKEN),
@@ -1198,11 +1197,8 @@ async fn a_lane_that_moved_while_the_start_materialized_it_refuses_the_start_and
 {
     let started = start_on_lane(|answers| {
         answers.insert(
-            "lanes.export".to_string(),
-            Answer::sequence([
-                lane_export(LANE_COMPOSITION),
-                lane_export(LANE_COMPOSITION_MOVED),
-            ]),
+            "lanes.get".to_string(),
+            Answer::sequence([lane_open(), lane_open_at(LANE_COMPOSITION_MOVED)]),
         );
     })
     .await;
@@ -1245,6 +1241,195 @@ async fn a_lane_that_moved_while_the_start_materialized_it_refuses_the_start_and
         tools.iter().any(|t| t == "tokens.revoke_execution"),
         "X4: the refused run's execution token was not revoked: {tools:?}"
     );
+}
+
+/// The lane listed in two pages, the first naming the pinned composition and
+/// the second `second`.
+fn in_two_pages(second: &'static str) -> Answer {
+    Answer::by(move |args| {
+        let mut page = materialized_for(args);
+        if args["offset"].as_u64().unwrap_or(0) == 0 {
+            page["next_offset"] = json!(1);
+        } else {
+            page["entries"][0]["path"] = json!("second.md");
+            page["composition_hash"] = json!(second);
+        }
+        Answer::Result(page)
+    })
+}
+
+/// AEGIS ADR-149 C2: `lanes.get` answers the pinned composition before and
+/// after, and the page between them names another.
+#[tokio::test]
+async fn a_page_read_at_another_composition_refuses_the_start() {
+    let started = start_on_lane(|answers| {
+        let mut page = materialized();
+        page["composition_hash"] = json!(LANE_COMPOSITION_MOVED);
+        answers.insert("trees.materialize".to_string(), Answer::Result(page));
+    })
+    .await;
+    let Err(refusal) = &started.answer else {
+        panic!("AEGIS ADR-149 C2: a page of another composition was materialized");
+    };
+    let text = refusal.to_string();
+    assert!(
+        text.contains(LANE)
+            && text.contains(LANE_COMPOSITION)
+            && text.contains(LANE_COMPOSITION_MOVED),
+        "AEGIS ADR-149 C2: the refusal does not name the lane and both compositions: {text}"
+    );
+    assert!(
+        started.temporal.is_empty(),
+        "a refused start reached Temporal"
+    );
+}
+
+#[tokio::test]
+async fn a_second_page_read_at_another_composition_refuses_the_start() {
+    let same = start_on_lane(|answers| {
+        answers.insert(
+            "trees.materialize".to_string(),
+            in_two_pages(LANE_COMPOSITION),
+        );
+    })
+    .await;
+    assert!(
+        same.answer.is_ok(),
+        "a lane whose two pages name the pinned composition did not start"
+    );
+
+    let started = start_on_lane(|answers| {
+        answers.insert(
+            "trees.materialize".to_string(),
+            in_two_pages(LANE_COMPOSITION_MOVED),
+        );
+    })
+    .await;
+    let Err(refusal) = &started.answer else {
+        panic!("AEGIS ADR-149 C2: a second page of another composition was materialized");
+    };
+    let text = refusal.to_string();
+    assert!(
+        text.contains(LANE_COMPOSITION_MOVED),
+        "AEGIS ADR-149 C2: the refusal does not name the second page's composition: {text}"
+    );
+    assert!(
+        started.temporal.is_empty(),
+        "a refused start reached Temporal"
+    );
+}
+
+#[tokio::test]
+async fn a_lanes_page_that_names_no_composition_refuses_the_start() {
+    let started = start_on_lane(|answers| {
+        answers.insert(
+            "trees.materialize".to_string(),
+            Answer::Result(materialized()),
+        );
+    })
+    .await;
+    let Err(refusal) = &started.answer else {
+        panic!("AEGIS ADR-149 C2: a page naming no composition was materialized");
+    };
+    let text = refusal.to_string();
+    assert!(
+        text.contains(LANE) && text.contains("composition_hash"),
+        "AEGIS ADR-149 C2: the refusal does not name the lane and what its page lacks: {text}"
+    );
+    assert!(
+        started.temporal.is_empty(),
+        "a refused start reached Temporal"
+    );
+}
+
+/// ITEM-2487: a lane abandoned while its tree was copied still composes as
+/// it did, so its composition alone does not tell that it closed.
+#[tokio::test]
+async fn a_lane_that_closed_while_the_start_materialized_it_refuses_the_start() {
+    let started = start_on_lane(|answers| {
+        let mut abandoned = lane_open();
+        abandoned["status"] = json!("abandoned");
+        abandoned["landable"] = json!(false);
+        answers.insert(
+            "lanes.get".to_string(),
+            Answer::sequence([lane_open(), abandoned]),
+        );
+    })
+    .await;
+    let Err(refusal) = &started.answer else {
+        panic!("AEGIS ADR-149 C2: a run started on a lane that closed under it");
+    };
+    let text = refusal.to_string();
+    assert!(
+        text.contains(LANE) && text.contains("abandoned"),
+        "AEGIS ADR-149 C2: the refusal does not name the lane and its status: {text}"
+    );
+    assert!(
+        started.temporal.is_empty(),
+        "a refused start reached Temporal"
+    );
+}
+
+/// ITEM-2487: a lane is refused for a conflict anywhere on it, as its export
+/// was, also when the run's own tree composes.
+#[tokio::test]
+async fn a_lane_with_a_conflict_outside_the_runs_tree_refuses_before_any_token_is_minted() {
+    let started = start_on_lane(|answers| {
+        let mut conflicted = lane_open();
+        conflicted["landable"] = json!(false);
+        conflicted["conflicts"] =
+            json!([{ "entity_kind": "page", "path": "guides/deploy", "reason": "no_match" }]);
+        answers.insert("lanes.get".to_string(), Answer::Result(conflicted));
+    })
+    .await;
+    let Err(refusal) = &started.answer else {
+        panic!("AEGIS ADR-149 C2: a run started on a lane in conflict with the trunk");
+    };
+    let text = refusal.to_string();
+    assert!(
+        text.contains(LANE) && text.contains("guides/deploy"),
+        "AEGIS ADR-149 C2: the refusal does not name the lane and its conflict: {text}"
+    );
+    let tools: Vec<String> = calls_of(&started.calls)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert_eq!(
+        tools,
+        vec!["lanes.get"],
+        "X2: a lane no run may start on was read further"
+    );
+}
+
+/// ITEM-2487: an answer that does not list the lane's conflicts does not say
+/// that it has none.
+#[tokio::test]
+async fn a_lane_whose_conflicts_are_not_listed_refuses_before_any_token_is_minted() {
+    for conflicts in [None, Some(json!(null)), Some(json!(0)), Some(json!({}))] {
+        let said = format!("{conflicts:?}");
+        let started = start_on_lane(|answers| {
+            let mut short = lane_open();
+            match conflicts {
+                Some(conflicts) => short["conflicts"] = conflicts,
+                None => drop(short.as_object_mut().unwrap().remove("conflicts")),
+            }
+            answers.insert("lanes.get".to_string(), Answer::Result(short));
+        })
+        .await;
+        let Err(refusal) = &started.answer else {
+            panic!("AEGIS ADR-149 C2: a run started on a lane that listed no conflicts: {said}");
+        };
+        let text = refusal.to_string();
+        assert!(
+            text.contains(LANE) && text.contains("conflicts"),
+            "AEGIS ADR-149 C2: the refusal does not name the lane and what is missing: {text}"
+        );
+        let tools: Vec<String> = calls_of(&started.calls)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(tools, vec!["lanes.get"], "{said}");
+    }
 }
 
 #[tokio::test]
@@ -2136,7 +2321,7 @@ fn granted() -> Value {
         "access_token": CHILD_TOKEN,
         "token_type": "Bearer",
         "expires_in": 3600,
-        "scope": "cortex.ground trees.materialize blobs.get lanes.get lanes.export tokens.revoke_execution",
+        "scope": "cortex.ground trees.materialize blobs.get lanes.get tokens.revoke_execution",
         "token_id": CHILD_TOKEN_ID,
         "instance_id": INSTANCE_ID,
         "workspace_id": WORKSPACE,
@@ -2149,7 +2334,7 @@ fn granted() -> Value {
             "workflow_id": format!("{TREE_PATH}/ci"),
             "workflow_version": "c".repeat(64)
         },
-        "tools": ["cortex.ground", "trees.materialize", "blobs.get", "lanes.get", "lanes.export", "tokens.revoke_execution"],
+        "tools": ["cortex.ground", "trees.materialize", "blobs.get", "lanes.get", "tokens.revoke_execution"],
         "expires_at": "2026-12-23T00:00:00.000Z"
     })
 }
@@ -2218,7 +2403,6 @@ async fn a_workload_started_run_mints_and_materializes_its_tree() {
         "trees.materialize",
         "blobs.get",
         "lanes.get",
-        "lanes.export",
         "tokens.revoke_execution",
     ] {
         assert!(
@@ -2226,6 +2410,10 @@ async fn a_workload_started_run_mints_and_materializes_its_tree() {
             "the grant's scope does not name {tool}: {scope:?}"
         );
     }
+    assert!(
+        !scope.contains(&"lanes.export"),
+        "ITEM-2487: the grant asks for a tool the run never calls: {scope:?}"
+    );
     assert!(
         scope.iter().all(|tool| ISSUER_GRANTABLE.contains(tool)),
         "the grant asks for a tool Carbon Forge never grants the issuer: {scope:?}"
@@ -2284,16 +2472,19 @@ async fn a_workload_started_run_mints_and_materializes_its_tree() {
     }
     let at = |tool: &str| tools.iter().position(|t| *t == tool);
     let last = |tool: &str| tools.iter().rposition(|t| *t == tool);
-    let (Some(open), Some(composed), Some(materialize), Some(recomposed)) = (
+    assert!(
+        at("lanes.export").is_none(),
+        "ITEM-2487: the start had the lane's whole diff built for its composition: {tools:?}"
+    );
+    let (Some(open), Some(materialize), Some(reread)) = (
         at("lanes.get"),
-        at("lanes.export"),
         at("trees.materialize"),
-        last("lanes.export"),
+        last("lanes.get"),
     ) else {
         panic!("the lane was not re-pinned with the run's token, materialized and checked again: {tools:?}");
     };
     assert!(
-        open < materialize && composed < materialize && materialize < recomposed,
+        open < materialize && materialize < reread,
         "AEGIS ADR-149 C2: the lane's composition was not read before the tree and again after it: {tools:?}"
     );
     assert!(

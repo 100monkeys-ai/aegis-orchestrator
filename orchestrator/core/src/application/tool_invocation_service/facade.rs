@@ -289,6 +289,7 @@ impl ToolInvocationService {
             team_repo: None,
             membership_repo: None,
             workflow_execution_repo: None,
+            run_steps: None,
             harness_children: None,
             start_workflow_execution_use_case: None,
             generated_manifests_root: None,
@@ -336,6 +337,7 @@ impl ToolInvocationService {
             run_archive_renders: None,
             environment_gate: None,
             step_rooms: None,
+            waiting_runs: std::sync::OnceLock::new(),
             provider_state_service: None,
             spoke_service: None,
             ring_service: None,
@@ -913,6 +915,15 @@ impl ToolInvocationService {
         self
     }
 
+    /// Attach the reader of a run's steps and their output.
+    pub fn with_run_steps(
+        mut self,
+        reader: Arc<crate::application::run_steps::RunStepsReader>,
+    ) -> Self {
+        self.run_steps = Some(reader);
+        self
+    }
+
     pub fn with_workflow_execution(
         mut self,
         use_case: Arc<dyn StartWorkflowExecutionUseCase>,
@@ -1070,7 +1081,23 @@ impl ToolInvocationService {
         CALL_PROFILES
             .scope(
                 std::sync::Mutex::default(),
-                self.invoke_tool_with_meta_once(envelope, meta),
+                self.invoke_tool_with_meta_once(envelope, meta, false),
+            )
+            .await
+    }
+
+    /// [`Self::invoke_tool_with_meta`] for a call at the action's own REST
+    /// route, which is where a page's action comes. Only the route says so:
+    /// nothing in the call does.
+    pub async fn invoke_at_route(
+        &self,
+        envelope: &(impl EnvelopeVerifier + Send + Sync),
+        meta: Option<&Value>,
+    ) -> Result<Value, SealSessionError> {
+        CALL_PROFILES
+            .scope(
+                std::sync::Mutex::default(),
+                self.invoke_tool_with_meta_once(envelope, meta, true),
             )
             .await
     }
@@ -1079,6 +1106,7 @@ impl ToolInvocationService {
         &self,
         envelope: &(impl EnvelopeVerifier + Send + Sync),
         meta: Option<&Value>,
+        at_route: bool,
     ) -> Result<Value, SealSessionError> {
         // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1: a tool of
         // a former server name is evaluated, gated and routed as its
@@ -1108,11 +1136,12 @@ impl ToolInvocationService {
         );
         let person_without_workload = session.user_id.is_some() && session.workload.is_none();
         // A record that cannot be read refuses the call (ITEM-316).
-        let has_record = if issued || person_without_workload {
-            self.execution_record(execution_id).await?.is_some()
+        let run = if issued || session.workload.is_none() {
+            self.execution_record(execution_id).await?
         } else {
-            false
+            None
         };
+        let has_record = run.is_some();
         if issued && !has_record {
             return Err(SealSessionError::SessionInactive(
                 crate::domain::seal_session::SessionStatus::Revoked {
@@ -1120,6 +1149,20 @@ impl ToolInvocationService {
                 },
             ));
         }
+
+        // 1a2. AEGIS ADR-164 W9: a call of a run's own session acts for the
+        // workload the run is recorded as, as its inner loop's calls do.
+        // Another person's session on the run stays that person's.
+        let run_workload = run
+            .filter(|run| session.workload.is_none() && run.tenant_id == session.tenant_id)
+            .filter(|run| session.user_id.is_none() || session.user_id == run.initiating_user_sub)
+            .and_then(|run| {
+                let workload = run.workload_initiator?;
+                let sub = run
+                    .initiating_user_sub
+                    .unwrap_or_else(|| workload.subject(&run.tenant_id));
+                Some((sub, workload))
+            });
 
         // 1b. Zaru ADR-0069: a session acting as its person, with no
         // execution record (a remote MCP client on the person's key, or a
@@ -1322,18 +1365,25 @@ impl ToolInvocationService {
             return Err(e);
         }
 
-        // 5. Build caller identity from the session's user_id, if present.
+        // 4g. Who the call acts for: the run's workload (1a2), else the
+        // session's own subject and workload.
+        let (caller_sub, workload) = match run_workload {
+            Some((sub, workload)) => (Some(sub), Some(workload)),
+            None => (session.user_id.clone(), session.workload.clone()),
+        };
+
+        // 5. Build caller identity from the call's subject, if it has one.
         //    An operator recorded at attestation is rebuilt an operator
         //    (AEGIS security-audits/014 §5, B's caveat); every other caller
         //    is rebuilt a consumer, as before, its tier the person's (AEGIS
         //    ADR-081, Update of 2026-12-12).
         let seal_caller_identity: Option<crate::domain::iam::UserIdentity> =
-            match session.user_id.as_ref() {
+            match caller_sub.as_ref() {
                 Some(uid) => Some(
                     match recorded_caller(
                         uid,
                         session.caller_identity_kind.as_ref(),
-                        session.workload.as_ref(),
+                        workload.as_ref(),
                         &tenant_id,
                     ) {
                         Some(recorded) => recorded,
@@ -1368,12 +1418,22 @@ impl ToolInvocationService {
         // The envelope this call arrived in: its session's id and digest,
         // which a run it starts keeps (AEGIS ADR-167 D1; ADR-164 W6).
         let mut tenant_scope = TenantScope::new(tenant_id.clone(), scope_identity_kind)
-            .with_workload(session.workload.clone())
+            .with_workload(workload)
             .with_seal_attestation(
                 crate::domain::seal_session::SealStartAttestation::of_envelope(
                     envelope.security_token().expose(),
                     &envelope.replay_nonce(),
                 ),
+            )
+            .with_own_sign_in_at_route(
+                at_route
+                    && acts_as_person
+                    && matches!(
+                        session.attested_by,
+                        crate::domain::seal_session::AttestingCredential::Interactive
+                    )
+                    && session.sign_in_client.as_deref()
+                        == Some(crate::domain::edge_enrollment::ZARU_WEB_CLIENT),
             );
         if let Some(escalation) = &escalation {
             tenant_scope = tenant_scope.with_operator_escalation(
@@ -2091,11 +2151,20 @@ impl ToolInvocationService {
         // --- The run's network (AEGIS ADR-169, Update of 2026-12-23) ---
         // An agent of a narrowed run is refused what would go past the run's
         // network, before the profile, the judge, the approval gate and the
-        // tool. The inner loop is shown the same sentence.
-        if let Some(sentence) = self
+        // tool. The inner loop is shown the same sentence. So is an agent of
+        // a run whose files have not landed (`unlanded_runs.rs`).
+        let narrowed = self
             .narrowed_run_refusal(tenant_id, execution_id, &tool_name)
-            .await
-        {
+            .await;
+        let by_its_network = narrowed.is_some();
+        let refused = match narrowed {
+            Some(sentence) => Some(sentence),
+            None => {
+                self.unlanded_run_refusal(tenant_scope, execution_id, &tool_name, &args)
+                    .await
+            }
+        };
+        if let Some(sentence) = refused {
             self.event_bus
                 .publish_mcp_event(MCPToolEvent::PolicyViolation {
                     execution_id,
@@ -2122,8 +2191,28 @@ impl ToolInvocationService {
                 *agent_id,
                 format!("Policy violation: {sentence}"),
             );
-            return Err(SealSessionError::InvalidArguments(sentence.clone())
-                .answered(CallerAnswer::RunNetworkNarrowed(sentence)));
+            let refusal = SealSessionError::InvalidArguments(sentence.clone());
+            return Err(if by_its_network {
+                refusal.answered(CallerAnswer::RunNetworkNarrowed(sentence))
+            } else {
+                refusal
+            });
+        }
+
+        // --- An edge host is added by a person ---
+        // Before the gate, so nobody is asked about a call that would be
+        // refused after their yes.
+        if let Err(sentence) = super::edge_spokes::adds_a_host_as_a_person(&tool_name, tenant_scope)
+        {
+            self.publish_invocation_failed(
+                invocation_id,
+                execution_id,
+                *agent_id,
+                sentence.to_string(),
+            );
+            return Ok(ToolInvocationResult::Direct(
+                serde_json::json!({ "tool": tool_name, "error": sentence }),
+            ));
         }
 
         // --- The run's profile (AEGIS ADR-140 D7) ---
@@ -2395,6 +2484,10 @@ impl ToolInvocationService {
                 return Err(SealSessionError::InvalidArguments(sentence));
             }
         }
+
+        // The person who is asked reads whether the call's run is a lane's.
+        self.show_lane_on_card(tenant_scope, execution_id, &tool_name, &mut args)
+            .await;
 
         // --- Approval gate (ADR-126 D2) ---
         // After the security context allowed the call and before the
@@ -4295,6 +4388,19 @@ impl ToolInvocationService {
                 Err(e) => return Some(Err(e)),
             }
         }
+        // What an agent of a run of files that have not landed starts is held
+        // as that run is (`unlanded_runs.rs`).
+        if STARTING_TOOLS.contains(&tool_name)
+            || matches!(
+                tool_name,
+                "aegis.schedule.create" | "aegis.schedule.update"
+            )
+        {
+            let said = self.say_started_from(tenant_scope, execution_id, tool_name, args);
+            if let Err(e) = said.await {
+                return Some(Err(e));
+            }
+        }
         // AEGIS ADR-157 D2: the tenant's host state.
         if super::host_states::HOST_STATE_TOOLS.contains(&tool_name) {
             return Some(
@@ -4441,15 +4547,26 @@ impl ToolInvocationService {
                     .await,
             ),
             "aegis.workflow.validate" => Some(self.invoke_aegis_workflow_validate_tool(args).await),
-            "aegis.workflow.run" => Some(
-                self.invoke_aegis_workflow_run_tool(
-                    args,
-                    security_context,
-                    caller_identity,
-                    tenant_scope,
+            "aegis.workflow.run" => {
+                // The run it starts has the workload of the run it is called
+                // from, also where the call is a person's session's.
+                let mut scope = tenant_scope.clone();
+                if scope.workload.is_none() {
+                    match self.workload_behind_call(execution_id).await {
+                        Ok(workload) => scope.workload = workload,
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                Some(
+                    self.invoke_aegis_workflow_run_tool(
+                        args,
+                        security_context,
+                        caller_identity,
+                        &scope,
+                    )
+                    .await,
                 )
-                .await,
-            ),
+            }
             "aegis.workflow.executions.list" => Some(
                 self.invoke_aegis_workflow_execution_list_tool(args, tenant_scope)
                     .await,
@@ -4934,6 +5051,7 @@ impl ToolInvocationService {
                 &security_context.name,
             ),
             deadline: std::time::Duration::from_secs(60),
+            stop_if_abandoned: false,
         };
 
         match dispatcher.dispatch(dispatch_req).await {
@@ -5217,6 +5335,9 @@ fn edge_refusal(context: &str, e: crate::domain::edge::EdgeRouterError) -> SealS
         }
         EdgeRouterError::DaemonTooOld { .. } => {
             CallerAnswer::EdgeUnavailable(format!("Your edge cannot run this: {e}."))
+        }
+        EdgeRouterError::SecretsNotRecorded(_) => {
+            CallerAnswer::EdgeUnavailable(format!("Your edge was not asked: {e}."))
         }
     };
     SealSessionError::InternalError(format!("{context}: {e}")).answered(answer)

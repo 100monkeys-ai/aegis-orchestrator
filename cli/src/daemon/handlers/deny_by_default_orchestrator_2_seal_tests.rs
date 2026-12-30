@@ -16,8 +16,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    attested_request, key_credential, listing_credential, AttestBinding, HttpAttestationRequest,
-    PROFILE_HEADER,
+    attested_request, key_credential, listing_credential, sign_in_client, AttestBinding,
+    HttpAttestationRequest, PROFILE_HEADER,
 };
 use crate::daemon::api_key_identity::resolve_api_key;
 use crate::daemon::api_key_identity::test_keys::{key_row, KeyTable};
@@ -83,13 +83,33 @@ fn the_attestation_request_carries_the_credential_the_route_resolved() {
         },
         AttestingCredential::ApiKey { profile: None },
     ] {
-        let sent = attested_request(&request, &binding, credential);
+        let client = Some("zaru-client".to_string());
+        let sent = attested_request(&request, &binding, credential, client.clone());
         assert_eq!(sent.attested_by, credential);
+        assert_eq!(sent.sign_in_client, client);
         assert_eq!(
             sent.user_id.as_deref(),
             Some(SUB),
             "the binding still governs"
         );
+    }
+}
+
+/// The client a person signed in with is the one their token names; a token
+/// that names none, or not by a string, has none.
+#[test]
+fn the_sign_in_client_is_the_one_the_token_names() {
+    for client in ["zaru-client", "aegis-cli"] {
+        let claims = json!({ "sub": SUB, "azp": client });
+        assert_eq!(sign_in_client(&claims).as_deref(), Some(client));
+    }
+    for claims in [
+        json!({ "sub": SUB }),
+        json!({ "sub": SUB, "azp": null }),
+        json!({ "sub": SUB, "azp": ["zaru-client"] }),
+        json!({ "sub": SUB, "client_id": "zaru-client", "aud": "zaru-client" }),
+    ] {
+        assert_eq!(sign_in_client(&claims), None, "{claims}");
     }
 }
 

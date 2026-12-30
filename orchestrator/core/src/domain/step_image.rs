@@ -270,6 +270,12 @@ pub fn login_is_for(registry: &str, reference: &str) -> bool {
     })
 }
 
+/// Whether `reference` names an image as only a node's own store knows it: by
+/// its content address, or by a run's name for an image it built.
+pub fn is_of_own_store(reference: &str) -> bool {
+    is_content_address(reference) || lies_under(reference, RUN_BUILT)
+}
+
 /// A path of `spec.step_images`: a registry, or one and a path in it.
 fn configured_path(entry: &str) -> Result<String, String> {
     let refused = || {
@@ -351,7 +357,7 @@ impl StepImages {
         run: uuid::Uuid,
     ) -> Result<String, String> {
         let reference = reference.trim();
-        if is_content_address(reference) || lies_under(reference, RUN_BUILT) {
+        if is_of_own_store(reference) {
             admit_local_image(images, reference, run).await?;
             return Ok(reference.to_string());
         }

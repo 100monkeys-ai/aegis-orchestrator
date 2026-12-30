@@ -14,6 +14,10 @@
 //!       * enforce SecurityContext via the domain `evaluate` policy;
 //!       * dispatch to local builtin (`cmd.run` runs locally via `tokio::process`);
 //!       * stream `CommandProgress`, terminate with `CommandResult`.
+//!   * On `Cancel`, under the controller's seal as `InvokeTool` is: stop the
+//!     `cmd.run` it names, or drop it if it has not started. Commands run one
+//!     at a time, in the order they came, beside the loop that reads the
+//!     stream, so a cancel is read while one runs.
 //!   * On `Drain`: stop accepting new InvokeTool commands.
 //!   * On `Shutdown`: drain then exit.
 //!
@@ -23,13 +27,15 @@ use aegis_orchestrator_core::domain::secrets::SensitiveString;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::sleep;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
+use tokio_stream::{Stream, StreamExt};
 use uuid::Uuid;
 
 use aegis_orchestrator_core::domain::security_context::SecurityContext;
@@ -37,13 +43,14 @@ use aegis_orchestrator_core::domain::security_context::SecurityContext;
 use crate::commands::edge::{grpc, pinned_keys};
 use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
     edge_command::Command as InCmd, edge_event::Event as OutEv,
-    node_cluster_service_client::NodeClusterServiceClient, CommandProgressEvent,
-    CommandResultEvent, EdgeCapabilities, EdgeEvent, EdgeResult, HeartbeatEvent, HelloEvent,
-    InvokeToolCommand, SealEnvelope as ProtoSealEnvelope, SealNodeEnvelope,
+    node_cluster_service_client::NodeClusterServiceClient, CancelCommand, CommandProgressEvent,
+    CommandResultEvent, EdgeCapabilities, EdgeCommand, EdgeEvent, EdgeResult, HeartbeatEvent,
+    HelloEvent, InvokeToolCommand, SealEnvelope as ProtoSealEnvelope, SealNodeEnvelope,
 };
 use aegis_orchestrator_core::infrastructure::edge::command_seal::{
     ReplayGuard, USED_COMMANDS_FILE,
 };
+use aegis_orchestrator_core::infrastructure::edge::runs_orders::EDGE_RUN_TOOL;
 
 /// Tool-name prefixes that are routed to a local builtin on the edge daemon
 /// but are **not yet implemented**. Surfacing them as a structured
@@ -147,6 +154,9 @@ pub struct EdgeLifecycleConfig {
     /// ADR-157 D10: the configuration declares `ssh-hub`, so this daemon
     /// may reach spokes over SSH. Without it every `ssh.*` tool is refused.
     pub ssh_hub: bool,
+    /// Set when this host's own configuration makes it a runner of isolated
+    /// runs and its container engine answers (ADR-117, Update of 2026-12-23).
+    pub runner: Option<crate::daemon::edge_runner::EdgeRunner>,
 }
 
 /// Credentials snapshot loaded from `state_dir` at the start of every
@@ -283,7 +293,7 @@ async fn connect_once(cfg: &EdgeLifecycleConfig, admitted: &ReplayGuard) -> Resu
         .context("failed to enqueue Hello on outbound stream")?;
 
     // 4. Open the bidi stream.
-    let mut inbound = client
+    let inbound = client
         .connect_edge(tonic::Request::new(outbound))
         .await
         .context("ConnectEdge RPC failed")?
@@ -328,73 +338,186 @@ async fn connect_once(cfg: &EdgeLifecycleConfig, admitted: &ReplayGuard) -> Resu
         })
     };
 
-    // 6. Inbound command receive loop.
-    while let Some(msg) = inbound.message().await.transpose() {
-        let cmd = match msg {
-            Ok(c) => c,
-            Err(status) => {
-                tracing::warn!(?status, "edge stream error");
-                break;
-            }
-        };
-        match cmd.command {
-            Some(InCmd::InvokeTool(inv)) => {
-                tracing::info!(
-                    command_id = %inv.command_id,
-                    tool = %inv.tool_name,
-                    "edge: received InvokeTool"
-                );
-                if drain.load(Ordering::SeqCst) {
-                    let result = error_result("draining", "edge daemon is draining");
-                    let _ = send_result(
-                        &tx,
-                        &session,
-                        &node_id_str,
-                        &stream_id,
-                        &inv.command_id,
-                        result,
-                    )
-                    .await;
-                    continue;
-                }
-                let cmd_id = inv.command_id.clone();
-                let result =
-                    handle_invoke_tool(&session, &tx, &node_id_str, &stream_id, &inv).await;
-                let _ = send_result(&tx, &session, &node_id_str, &stream_id, &cmd_id, result).await;
-            }
-            Some(InCmd::Cancel(c)) => {
-                tracing::info!(command_id = %c.command_id, "edge: received Cancel");
-                let result = error_result("cancelled", "cancelled by operator");
-                let _ = send_result(
-                    &tx,
-                    &session,
-                    &node_id_str,
-                    &stream_id,
-                    &c.command_id,
-                    result,
-                )
-                .await;
-            }
-            Some(InCmd::PushConfig(_)) => {
-                tracing::info!("edge: received PushConfig (ignored — local config persistence is daemon-binary owned)");
-            }
-            Some(InCmd::Drain(_)) => {
-                tracing::info!("edge: received Drain — refusing new tool invocations");
-                drain.store(true, Ordering::SeqCst);
-            }
-            Some(InCmd::Shutdown(_)) => {
-                tracing::info!("edge: received Shutdown — exiting connect_once loop");
-                drain.store(true, Ordering::SeqCst);
-                break;
-            }
-            None => {
-                tracing::warn!("edge: received empty EdgeCommand frame; ignoring");
-            }
-        }
-    }
+    // 6. Inbound commands, until the stream ends.
+    serve_commands(&session, &tx, &node_id_str, &stream_id, &drain, inbound).await;
 
     heartbeat_handle.abort();
     Ok(())
+}
+
+/// The commands a stream has taken and not yet answered, each with the
+/// switch a `Cancel` naming it flips.
+#[derive(Default)]
+struct OpenCommands {
+    inner: parking_lot::Mutex<HashMap<String, watch::Sender<bool>>>,
+}
+
+impl OpenCommands {
+    /// Take `command_id`: what is returned turns true when it is cancelled.
+    fn open(&self, command_id: &str) -> watch::Receiver<bool> {
+        self.inner
+            .lock()
+            .entry(command_id.to_string())
+            .or_insert_with(|| watch::channel(false).0)
+            .subscribe()
+    }
+
+    /// Whether `command_id` was open to be cancelled.
+    fn cancel(&self, command_id: &str) -> bool {
+        match self.inner.lock().get(command_id) {
+            Some(switch) => {
+                switch.send_replace(true);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn close(&self, command_id: &str) {
+        self.inner.lock().remove(command_id);
+    }
+}
+
+/// Resolves when the command is cancelled, and never if it is not.
+async fn cancelled(cancel: &mut watch::Receiver<bool>) {
+    if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Take a stream's commands until it ends or the controller shuts this
+/// daemon down, and answer each once.
+///
+/// Commands run one at a time in the order they came, as they always have:
+/// two host states must not be applied over each other. They run beside the
+/// loop that reads the stream, not inside it. Inside it, a `Cancel` was read
+/// only after the command it named had ended (zaru ITEM-819).
+///
+/// The orders of isolated runs (zaru ITEM-907) are begun in the order they
+/// came, beside the commands and beside each other: making a run may wait for
+/// an image, and a stop or a run's end waits for nothing. They are heard while
+/// the host drains too, for those two.
+///
+/// Only `cmd.run` is stopped midway. A host state or a checkout is finished
+/// once started, because half of one is worse than all of it, and its own
+/// result is the answer.
+async fn serve_commands<S>(
+    session: &EdgeSession<'_>,
+    tx: &mpsc::Sender<EdgeEvent>,
+    node_id_str: &str,
+    stream_id: &str,
+    drain: &AtomicBool,
+    mut inbound: S,
+) where
+    S: Stream<Item = Result<EdgeCommand, tonic::Status>> + Unpin,
+{
+    /// A command, what cancels it, and whether the host drained when it came.
+    type Waiting = (InvokeToolCommand, watch::Receiver<bool>, bool);
+
+    let open = &OpenCommands::default();
+    let (work_tx, work_rx) = mpsc::unbounded_channel();
+    let (orders_tx, orders_rx) = mpsc::unbounded_channel();
+
+    let receive = async {
+        // Dropped when the stream ends, which ends each queue's work after
+        // what it holds.
+        let (queue, orders) = (work_tx, orders_tx);
+        while let Some(msg) = inbound.next().await {
+            let cmd = match msg {
+                Ok(c) => c,
+                Err(status) => {
+                    tracing::warn!(?status, "edge stream error");
+                    break;
+                }
+            };
+            match cmd.command {
+                Some(InCmd::InvokeTool(inv)) => {
+                    tracing::info!(
+                        command_id = %inv.command_id,
+                        tool = %inv.tool_name,
+                        "edge: received InvokeTool"
+                    );
+                    let is_order = inv.tool_name == EDGE_RUN_TOOL;
+                    let draining = drain.load(Ordering::SeqCst);
+                    if draining && !is_order {
+                        let result = error_result("draining", "edge daemon is draining");
+                        let _ = send_result(
+                            tx,
+                            session,
+                            node_id_str,
+                            stream_id,
+                            &inv.command_id,
+                            result,
+                        )
+                        .await;
+                        continue;
+                    }
+                    let cancel = open.open(&inv.command_id);
+                    // An order of an isolated run waits for no command: the
+                    // stop of a container must not wait for a `cmd.run`.
+                    let waiting = if is_order { &orders } else { &queue };
+                    let _ = waiting.send((inv, cancel, draining));
+                }
+                Some(InCmd::Cancel(c)) => {
+                    // A cancel stops a running command, so it is admitted as
+                    // one is: under the controller's seal, or not at all.
+                    match verify_cancel_seal(&session.cfg.state_dir, node_id_str, &c) {
+                        Ok(()) => {
+                            let was_open = open.cancel(&c.command_id);
+                            tracing::info!(command_id = %c.command_id, was_open, "edge: received Cancel");
+                        }
+                        Err(reason) => {
+                            tracing::warn!(command_id = %c.command_id, %reason, "edge: refused Cancel");
+                        }
+                    }
+                }
+                Some(InCmd::PushConfig(_)) => {
+                    tracing::info!("edge: received PushConfig (ignored — local config persistence is daemon-binary owned)");
+                }
+                Some(InCmd::Drain(_)) => {
+                    tracing::info!("edge: received Drain — refusing new tool invocations");
+                    drain.store(true, Ordering::SeqCst);
+                }
+                Some(InCmd::Shutdown(_)) => {
+                    tracing::info!("edge: received Shutdown — exiting connect_once loop");
+                    drain.store(true, Ordering::SeqCst);
+                    break;
+                }
+                None => {
+                    tracing::warn!("edge: received empty EdgeCommand frame; ignoring");
+                }
+            }
+        }
+    };
+
+    let answer = move |(inv, mut cancel, draining): Waiting| async move {
+        let stopped = || error_result("cancelled", "cancelled by operator");
+        let cancelled_first = *cancel.borrow();
+        let result = if cancelled_first {
+            stopped()
+        } else {
+            // Dropping the call drops its `ChildGuard`, which kills the
+            // step and what it started.
+            tokio::select! {
+                result = handle_invoke_tool(session, tx, node_id_str, stream_id, &inv, draining) => result,
+                _ = cancelled(&mut cancel), if inv.tool_name == "cmd.run" => stopped(),
+            }
+        };
+        open.close(&inv.command_id);
+        let _ = send_result(tx, session, node_id_str, stream_id, &inv.command_id, result).await;
+    };
+    let in_turn = |mut waiting: mpsc::UnboundedReceiver<Waiting>| async move {
+        while let Some(command) = waiting.recv().await {
+            answer(command).await;
+        }
+    };
+    let at_once = futures::StreamExt::for_each_concurrent(
+        UnboundedReceiverStream::new(orders_rx),
+        None,
+        answer,
+    );
+
+    tokio::join!(receive, in_turn(work_rx), at_once);
 }
 
 /// A tool result carried as structured data (ADR-157 D2: per-resource
@@ -647,6 +770,22 @@ fn verify_controller_seal(
         .map_err(refuse)
 }
 
+/// Refuse a `Cancel` the controller did not seal for this edge and the
+/// command it names, checked against the keys this edge holds (ADR-167 D1,
+/// zaru ITEM-819). An edge that holds none stops nothing.
+fn verify_cancel_seal(
+    state_dir: &Path,
+    node_id: &str,
+    cancel: &CancelCommand,
+) -> Result<(), aegis_orchestrator_core::infrastructure::edge::command_seal::CommandSealError> {
+    use aegis_orchestrator_core::infrastructure::edge::command_seal::{
+        verify_cancel, CommandSealError,
+    };
+    let pinned = pinned_keys::held(state_dir)
+        .map_err(|e| CommandSealError::BadPinnedKeys(format!("{e:#}")))?;
+    verify_cancel(pinned.as_deref(), node_id, cancel)
+}
+
 fn resolve_security_context<'a>(
     contexts: &'a [SecurityContext],
     name: &str,
@@ -696,6 +835,7 @@ async fn handle_invoke_tool(
     node_id_str: &str,
     stream_id: &str,
     inv: &InvokeToolCommand,
+    draining: bool,
 ) -> EdgeResult {
     let cfg = session.cfg;
     // 1. Inner envelope verification.
@@ -719,6 +859,28 @@ async fn handle_invoke_tool(
         session.creds.tenant_id.as_deref(),
     ) {
         return *e;
+    }
+
+    // An order of an isolated run is no tool call, and no security context
+    // of this host's speaks of it: its owner allowed them all by making the
+    // host a runner. What it needs is the orchestrator's signature on the
+    // order itself (DEC-117 clause 10).
+    if inv.tool_name == EDGE_RUN_TOOL {
+        let obeyed = match &cfg.runner {
+            Some(runner) => {
+                let args = struct_to_json(inv.args.as_ref());
+                if draining {
+                    runner.obey_draining(node_id_str, &args).await
+                } else {
+                    runner.obey(node_id_str, &args).await
+                }
+            }
+            None => Err("this host is not a runner".to_string()),
+        };
+        return match obeyed {
+            Ok(()) => structured(serde_json::json!({ "taken": true }), true),
+            Err(why) => error_result("edge_run_refused", why),
+        };
     }
 
     // 2. Resolve SecurityContext from merged config.
@@ -1014,15 +1176,18 @@ async fn run_local_cmd(
         .current_dir(&cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        // A group of its own, which `ChildGuard` kills whole.
+        .process_group(0);
 
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline_secs);
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return error_result("internal", format!("spawn '{command}' failed: {e}")),
     };
     // RAII: any early return from this function (timeout, wait error, etc.)
     // must NOT leave the child running. ChildGuard's Drop calls
-    // `start_kill()` on any child still held; we `disarm()` the guard once
+    // SIGKILL to the group of any child still held; we `disarm()` the guard once
     // we have observed a normal exit status, so no signal is sent to a
     // child that is already gone.
     let mut guard = ChildGuard::new(child);
@@ -1074,7 +1239,7 @@ async fn run_local_cmd(
     });
 
     let wait_fut = guard.child_mut().wait();
-    let timeout = tokio::time::timeout(Duration::from_secs(deadline_secs), wait_fut);
+    let timeout = tokio::time::timeout_at(deadline, wait_fut);
     let exit = match timeout.await {
         Ok(Ok(status)) => {
             // Child has exited — disarm so Drop does not send a signal to
@@ -1090,8 +1255,8 @@ async fn run_local_cmd(
         }
         Err(_) => {
             // Deadline elapsed. The child is still running; ChildGuard's
-            // Drop sends SIGKILL via start_kill so the spawned process
-            // does NOT leak as a detached orphan.
+            // Drop sends SIGKILL to its group, so neither it nor what it
+            // started leaks as a detached orphan.
             return error_result(
                 "timeout",
                 format!("cmd.run '{command}' exceeded {deadline_secs}s deadline"),
@@ -1099,8 +1264,19 @@ async fn run_local_cmd(
         }
     };
 
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    // A process the command left running may hold its output open for good;
+    // the command's deadline bounds that wait too.
+    let output = async { (stdout_task.await, stderr_task.await) };
+    let Ok((stdout_bytes, stderr_bytes)) = tokio::time::timeout_at(deadline, output).await else {
+        return error_result(
+            "timeout",
+            format!(
+                "cmd.run '{command}' ended, but a process it left running held its output open past the {deadline_secs}s deadline"
+            ),
+        );
+    };
+    let stdout_bytes = stdout_bytes.unwrap_or_default();
+    let stderr_bytes = stderr_bytes.unwrap_or_default();
 
     let code = exit.code().unwrap_or(-1);
     EdgeResult {
@@ -1118,8 +1294,12 @@ async fn run_local_cmd(
     }
 }
 
-/// RAII wrapper that guarantees a spawned [`tokio::process::Child`] is killed
-/// on every exit path of `run_local_cmd` unless explicitly disarmed.
+/// RAII wrapper that guarantees a spawned [`tokio::process::Child`], and every
+/// process still in its group, is killed on every exit path of `run_local_cmd`
+/// unless explicitly disarmed.
+///
+/// The child must lead a process group of its own (`process_group(0)`). A
+/// process that left the group, as a container's monitor does, is not reached.
 ///
 /// **Why this exists:** prior to this guard, the cmd.run timeout arm (and
 /// the `wait()` error arm) returned without calling `child.kill()`, leaking
@@ -1129,9 +1309,9 @@ async fn run_local_cmd(
 /// also matters: if any await between spawn and disarm panics, the child is
 /// still cleaned up.
 ///
-/// `start_kill()` is non-async (sends the kill syscall and returns
-/// immediately without waiting for reap), which is the correct fit for a
-/// `Drop` impl. The kernel reaps via the daemon's tokio process driver.
+/// The kill is a plain syscall that does not wait for the reap, which is the
+/// correct fit for a `Drop` impl. The daemon's tokio process driver reaps the
+/// child; what it started is reaped by its new parent.
 struct ChildGuard {
     child: Option<tokio::process::Child>,
 }
@@ -1159,8 +1339,15 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            // Best-effort: ignore the kill error (typically `ESRCH` if the
-            // child has already exited between the last poll and Drop).
+            // `id()` is None once the child is reaped, when its pid, and so
+            // its group's id, may be another process's.
+            if let Some(pgid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
+                // SAFETY: killpg takes no pointers. Best-effort: the group
+                // may be gone already (`ESRCH`).
+                unsafe {
+                    libc::killpg(pgid, libc::SIGKILL);
+                }
+            }
             let _ = child.start_kill();
         }
     }
@@ -1409,6 +1596,7 @@ mod tests {
             capabilities: EdgeCapabilities::default(),
             security_contexts: vec![probe],
             ssh_hub: false,
+            runner: None,
         };
         let admitted = admitted_commands(dir);
         let session = EdgeSession {
@@ -1422,7 +1610,7 @@ mod tests {
             },
         };
         let (tx, _rx) = mpsc::channel::<EdgeEvent>(8);
-        handle_invoke_tool(&session, &tx, SEAL_NODE, "stream-1480", inv).await
+        handle_invoke_tool(&session, &tx, SEAL_NODE, "stream-1480", inv, false).await
     }
 
     /// AEGIS ADR-162 D10 (zaru ITEM-818): a sealed cmd.run's secret reaches
@@ -1457,6 +1645,7 @@ mod tests {
             capabilities: EdgeCapabilities::default(),
             security_contexts: vec![context],
             ssh_hub: false,
+            runner: None,
         };
         std::fs::write(
             dir.path().join(USED_COMMANDS_FILE),
@@ -1475,7 +1664,7 @@ mod tests {
             },
         };
         let (tx, mut rx) = mpsc::channel::<EdgeEvent>(8);
-        let r = handle_invoke_tool(&session, &tx, SEAL_NODE, "stream-818", &inv).await;
+        let r = handle_invoke_tool(&session, &tx, SEAL_NODE, "stream-818", &inv, false).await;
         assert!(r.ok, "{} {}", r.error_kind, r.error_message);
         assert_eq!(
             String::from_utf8(r.stdout).unwrap(),
@@ -2200,7 +2389,10 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .stdin(std::process::Stdio::null());
-        let child = cmd.spawn().expect("spawn /bin/sh -c sleep 30");
+        let child = cmd
+            .process_group(0)
+            .spawn()
+            .expect("spawn /bin/sh -c sleep 30");
         let pid = child.id().expect("child has a pid");
         {
             let _guard = ChildGuard::new(child);
@@ -2210,7 +2402,7 @@ mod tests {
                 "child pid {pid} must be alive before guard drops"
             );
         }
-        // Drop has fired. start_kill() is async-signal-safe but reaping is
+        // Drop has fired. The kill is immediate but reaping is
         // driven by tokio's process driver; yield long enough for the
         // SIGKILL + reap to complete.
         for _ in 0..50 {
@@ -2223,6 +2415,347 @@ mod tests {
         // be runnable. If we get here, the child outlived the guard — the
         // F6 regression has returned.
         panic!("child pid {pid} survived ChildGuard::drop — F6 regression");
+    }
+
+    /// Whether `pid` still runs. A killed process its new parent has not
+    /// reaped yet is a zombie, and counts as gone.
+    #[cfg(target_os = "linux")]
+    fn running(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let (_, rest) = stat.rsplit_once(')')?;
+                rest.trim_start().chars().next()
+            })
+            .is_some_and(|state| state != 'Z')
+    }
+
+    /// The pid a step wrote to `file`, once it has.
+    #[cfg(target_os = "linux")]
+    async fn pid_in(file: &Path) -> String {
+        for _ in 0..250 {
+            if let Ok(pid) = std::fs::read_to_string(file) {
+                if pid.ends_with('\n') {
+                    return pid.trim().to_string();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the step never wrote a pid to {}", file.display());
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_stops(pid: &str, why: &str) {
+        for _ in 0..100 {
+            if !running(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{why}: process {pid}, which the step started, outlived it");
+    }
+
+    /// zaru ITEM-819: a step past its deadline takes what it started with
+    /// it. The kill used to reach the step's own process only, so a test
+    /// suite's servers and compilers ran on after their step had ended.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_step_past_its_deadline_takes_the_processes_it_started_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cfg = EdgeLifecycleConfig {
+            controller_endpoint: "controller.example.test:443".into(),
+            state_dir: dir.path().to_path_buf(),
+            heartbeat_interval: Duration::from_secs(30),
+            reconnect_backoff: vec![Duration::from_secs(1)],
+            capabilities: EdgeCapabilities::default(),
+            security_contexts: vec![],
+            ssh_hub: false,
+            runner: None,
+        };
+        let admitted = admitted_commands(dir.path());
+        let session = EdgeSession {
+            cfg: &cfg,
+            admitted: &admitted,
+            creds: EdgeCredentials {
+                signing_key: Arc::new(SigningKey::from_bytes(&[7u8; 32])),
+                node_security_token: "node-token".into(),
+                node_id_str: SEAL_NODE.to_string(),
+                tenant_id: Some("t-1".to_string()),
+            },
+        };
+        let (tx, _rx) = mpsc::channel::<EdgeEvent>(8);
+        let inv = probe_command("81900000-0000-0000-0000-000000000001", None);
+        let args = serde_json::json!({
+            "command": "/bin/sh",
+            "args": ["-c", format!("sleep 60 & echo $! > {}; wait", pid_file.display())],
+            "timeout_secs": 1,
+        });
+        let result = run_local_cmd(&session, &tx, SEAL_NODE, "stream-819", &inv, &args).await;
+        assert_eq!(result.error_kind, "timeout", "{}", result.error_message);
+        assert_stops(&pid_in(&pid_file).await, "a step past its deadline").await;
+    }
+
+    /// zaru ITEM-819: a cancel is read while the command it names runs, and
+    /// stops it with what it started. A command cancelled before its turn
+    /// never starts, and each is answered once, in order.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cancel_stops_the_running_step_and_drops_the_one_that_waits() {
+        const FIRST: &str = "81900000-0000-0000-0000-000000000002";
+        const SECOND: &str = "81900000-0000-0000-0000-000000000003";
+        let dir = tempfile::tempdir().unwrap();
+        let signer = command_signer(&seal_pems().0);
+        pin_controller_keys(dir.path(), &seal_issuer(&seal_pems().0));
+        let pid_file = dir.path().join("pid");
+        let second_ran = dir.path().join("second-ran");
+        let answers = answers_to(dir.path(), |commands| {
+            let (pid_file, second_ran) = (pid_file.clone(), second_ran.clone());
+            async move {
+                let first = format!("sleep 60 & echo $! > {}; wait", pid_file.display());
+                commands.send(sealed_step(FIRST, first)).await.unwrap();
+                let second = format!("touch {}", second_ran.display());
+                commands.send(sealed_step(SECOND, second)).await.unwrap();
+                pid_in(&pid_file).await;
+                for id in [SECOND, FIRST] {
+                    let cancel = signer.cancel(id, SEAL_NODE).unwrap();
+                    commands
+                        .send(Ok(EdgeCommand {
+                            command: Some(InCmd::Cancel(cancel)),
+                        }))
+                        .await
+                        .unwrap();
+                }
+            }
+        })
+        .await;
+        assert_stops(&pid_in(&pid_file).await, "a cancelled step").await;
+        assert!(!second_ran.exists(), "a step cancelled in the queue ran");
+        let cancelled = |id: &str| (id.to_string(), "cancelled".to_string());
+        assert_eq!(answers, vec![cancelled(FIRST), cancelled(SECOND)]);
+    }
+
+    /// zaru ITEM-819: nor does a cancel sealed by another key, for another
+    /// edge, or for another command.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_wrongly_sealed_cancel_stops_nothing() {
+        const STEP: &str = "81900000-0000-0000-0000-000000000005";
+        let dir = tempfile::tempdir().unwrap();
+        pin_controller_keys(dir.path(), &seal_issuer(&seal_pems().0));
+        let pid_file = dir.path().join("pid");
+        let answers = answers_to(dir.path(), |commands| async move {
+            let script = format!("echo $$ > {}; sleep 1", pid_file.display());
+            commands.send(sealed_step(STEP, script)).await.unwrap();
+            pid_in(&pid_file).await;
+            let controller = command_signer(&seal_pems().0);
+            let mut renamed = controller.cancel("another command", SEAL_NODE).unwrap();
+            renamed.command_id = STEP.to_string();
+            for cancel in [
+                command_signer(&seal_pems().1)
+                    .cancel(STEP, SEAL_NODE)
+                    .unwrap(),
+                controller.cancel(STEP, "another edge").unwrap(),
+                renamed,
+            ] {
+                commands
+                    .send(Ok(EdgeCommand {
+                        command: Some(InCmd::Cancel(cancel)),
+                    }))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        assert_eq!(answers, vec![(STEP.to_string(), String::new())]);
+    }
+
+    /// The controller's own signer, over one of [`seal_pems`]'s keys.
+    #[cfg(target_os = "linux")]
+    fn command_signer(
+        pem: &str,
+    ) -> aegis_orchestrator_core::infrastructure::edge::command_seal::EdgeCommandSigner {
+        aegis_orchestrator_core::infrastructure::edge::command_seal::EdgeCommandSigner::new(
+            Arc::new(seal_issuer(pem)),
+        )
+    }
+
+    /// What the daemon answers to the commands `control` sends it, as
+    /// (command id, error kind), once the stream has ended.
+    #[cfg(target_os = "linux")]
+    async fn answers_to<Sent>(
+        dir: &Path,
+        control: impl FnOnce(mpsc::Sender<Result<EdgeCommand, tonic::Status>>) -> Sent,
+    ) -> Vec<(String, String)>
+    where
+        Sent: std::future::Future<Output = ()>,
+    {
+        let mut context = build_test_security_context("probe");
+        context.capabilities[0].command_allowlist = None;
+        let cfg = EdgeLifecycleConfig {
+            controller_endpoint: "controller.example.test:443".into(),
+            state_dir: dir.to_path_buf(),
+            heartbeat_interval: Duration::from_secs(30),
+            reconnect_backoff: vec![Duration::from_secs(1)],
+            capabilities: EdgeCapabilities::default(),
+            security_contexts: vec![context],
+            ssh_hub: false,
+            runner: None,
+        };
+        std::fs::write(dir.join(USED_COMMANDS_FILE), r#"{"ended":0,"ids":{}}"#).unwrap();
+        let admitted = admitted_commands(dir);
+        let session = EdgeSession {
+            cfg: &cfg,
+            admitted: &admitted,
+            creds: EdgeCredentials {
+                signing_key: Arc::new(SigningKey::from_bytes(&[7u8; 32])),
+                node_security_token: "node-token".into(),
+                node_id_str: SEAL_NODE.to_string(),
+                tenant_id: Some("t-1".to_string()),
+            },
+        };
+        let (commands, inbound) = mpsc::channel(8);
+        let (tx, mut events) = mpsc::channel::<EdgeEvent>(64);
+        let drain = AtomicBool::new(false);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                serve_commands(
+                    &session,
+                    &tx,
+                    SEAL_NODE,
+                    "stream-819",
+                    &drain,
+                    ReceiverStream::new(inbound),
+                ),
+                control(commands),
+            )
+        })
+        .await
+        .expect("every step here ends, or is stopped, within 30 seconds");
+        drop(tx);
+        let mut answers = Vec::new();
+        while let Some(event) = events.recv().await {
+            if let Some(OutEv::CommandResult(r)) = event.event {
+                answers.push((r.command_id, r.result.unwrap().error_kind));
+            }
+        }
+        answers
+    }
+
+    /// A `cmd.run` of `script`, under the pinned controller's seal.
+    #[cfg(target_os = "linux")]
+    fn sealed_step(id: &str, script: String) -> Result<EdgeCommand, tonic::Status> {
+        let mut inv = probe_command(id, None);
+        inv.tool_name = "cmd.run".into();
+        inv.args = Some(
+            aegis_orchestrator_core::application::edge::json_value_to_prost_struct(
+                serde_json::json!({ "command": "/bin/sh", "args": ["-c", script] }),
+            )
+            .unwrap(),
+        );
+        controller_seal(&mut inv, &seal_issuer(&seal_pems().0), SEAL_NODE);
+        Ok(EdgeCommand {
+            command: Some(InCmd::InvokeTool(inv)),
+        })
+    }
+
+    /// zaru ITEM-907: the order of an isolated run waits for no command. The
+    /// stop of a container must not wait for a `cmd.run`. This host is no
+    /// runner, so it refuses the order, which it does at once.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_order_of_a_run_waits_for_no_command() {
+        const STEP: &str = "90700000-0000-0000-0000-000000000001";
+        const ORDER: &str = "90700000-0000-0000-0000-000000000002";
+        let dir = tempfile::tempdir().unwrap();
+        pin_controller_keys(dir.path(), &seal_issuer(&seal_pems().0));
+        let pid_file = dir.path().join("pid");
+        let answers = answers_to(dir.path(), |commands| async move {
+            let script = format!("echo $$ > {}; sleep 2", pid_file.display());
+            commands.send(sealed_step(STEP, script)).await.unwrap();
+            pid_in(&pid_file).await;
+            let mut order = probe_command(ORDER, None);
+            order.tool_name = EDGE_RUN_TOOL.into();
+            controller_seal(&mut order, &seal_issuer(&seal_pems().0), SEAL_NODE);
+            commands
+                .send(Ok(EdgeCommand {
+                    command: Some(InCmd::InvokeTool(order)),
+                }))
+                .await
+                .unwrap();
+        })
+        .await;
+        let refused = (ORDER.to_string(), "edge_run_refused".to_string());
+        assert_eq!(answers, vec![refused, (STEP.to_string(), String::new())]);
+    }
+
+    /// zaru ITEM-907: a host that drains refuses a tool, and still hears the
+    /// orders of its runs, for a stop and a run's end are among them. This
+    /// host is no runner, and says so.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_draining_host_still_hears_the_orders_of_its_runs() {
+        const TOOL: &str = "90700000-0000-0000-0000-000000000003";
+        const ORDER: &str = "90700000-0000-0000-0000-000000000004";
+        let dir = tempfile::tempdir().unwrap();
+        pin_controller_keys(dir.path(), &seal_issuer(&seal_pems().0));
+        let answers = answers_to(dir.path(), |commands| async move {
+            let drain = EdgeCommand {
+                command: Some(InCmd::Drain(Default::default())),
+            };
+            commands.send(Ok(drain)).await.unwrap();
+            commands
+                .send(sealed_step(TOOL, "true".to_string()))
+                .await
+                .unwrap();
+            let mut order = probe_command(ORDER, None);
+            order.tool_name = EDGE_RUN_TOOL.into();
+            controller_seal(&mut order, &seal_issuer(&seal_pems().0), SEAL_NODE);
+            commands
+                .send(Ok(EdgeCommand {
+                    command: Some(InCmd::InvokeTool(order)),
+                }))
+                .await
+                .unwrap();
+        })
+        .await;
+        let answered = |id: &str, kind: &str| (id.to_string(), kind.to_string());
+        assert_eq!(
+            answers,
+            vec![
+                answered(TOOL, "draining"),
+                answered(ORDER, "edge_run_refused")
+            ]
+        );
+    }
+
+    /// zaru ITEM-819: a cancel is a controller command (ADR-167 D1), so one
+    /// with no controller seal stops nothing: the step runs to its end and
+    /// answers with its own result.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unsealed_cancel_stops_nothing() {
+        const STEP: &str = "81900000-0000-0000-0000-000000000004";
+        let dir = tempfile::tempdir().unwrap();
+        pin_controller_keys(dir.path(), &seal_issuer(&seal_pems().0));
+        let pid_file = dir.path().join("pid");
+        let answers = answers_to(dir.path(), |commands| async move {
+            let script = format!("echo $$ > {}; sleep 1", pid_file.display());
+            commands.send(sealed_step(STEP, script)).await.unwrap();
+            pid_in(&pid_file).await;
+            let unsealed = CancelCommand {
+                command_id: STEP.to_string(),
+                ..CancelCommand::default()
+            };
+            commands
+                .send(Ok(EdgeCommand {
+                    command: Some(InCmd::Cancel(unsealed)),
+                }))
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(answers, vec![(STEP.to_string(), String::new())]);
     }
 
     /// Companion to the kill-on-drop test: prove that `disarm()` is
@@ -2239,7 +2772,10 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .stdin(std::process::Stdio::null());
-        let child = cmd.spawn().expect("spawn /bin/sh -c 'exit 0'");
+        let child = cmd
+            .process_group(0)
+            .spawn()
+            .expect("spawn /bin/sh -c 'exit 0'");
         let mut guard = ChildGuard::new(child);
         let status = guard.child_mut().wait().await.expect("wait");
         assert!(status.success());

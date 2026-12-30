@@ -43,6 +43,7 @@ use crate::application::ports::{
 };
 use crate::application::validation_service::build_validation_pipeline;
 use crate::application::volume_manager::VolumeService;
+use crate::application::work_apart;
 use crate::domain::agent::AgentId;
 use crate::domain::events::ExecutionEvent;
 use crate::domain::execution::{
@@ -56,6 +57,7 @@ use crate::domain::runtime::RuntimeError;
 use crate::domain::supervisor::{
     DeclaredOutputReader, OutputHead, OutputLocation, Supervisor, SupervisorObserver,
 };
+use crate::domain::tenant_schema::check_tenant_value;
 use crate::domain::volume::{
     AccessMode, FilerEndpoint, TenantId, VolumeId, VolumeMount, VolumeOwnership,
 };
@@ -70,6 +72,25 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+/// `input` in the tenant `scope` admits it in, written over any it names, or
+/// the refusal of a tenant the scope never proved (ITEM-174).
+fn input_in_scope(
+    mut input: ExecutionInput,
+    scope: &crate::domain::iam::TenantScope,
+) -> Result<ExecutionInput> {
+    let tenant = scope
+        .admit_run_tenant(&input.input)
+        .map_err(ExecutionError::Refused)?;
+    if let Some(map) = input.input.as_object_mut() {
+        map.remove("tenant");
+        map.insert(
+            "tenant_id".to_string(),
+            JsonValue::String(tenant.as_str().to_string()),
+        );
+    }
+    Ok(input)
+}
 
 /// Primary interface for running agents through the 100monkeys iteration loop (BC-2).
 ///
@@ -113,25 +134,17 @@ pub trait ExecutionService: Send + Sync {
     /// named tenant), refuses any other with [`ExecutionError::Refused`]
     /// before anything starts, writes the admitted tenant over the input and
     /// then starts the run with [`ExecutionService::start_execution`]
-    /// (ADR-097; ITEM-174).
+    /// (ADR-097; ITEM-174). A service that records its runs records the
+    /// workload the scope acts for with the run (AEGIS ADR-164 W9).
     async fn start_execution_in_scope(
         &self,
         agent_id: AgentId,
-        mut input: ExecutionInput,
+        input: ExecutionInput,
         security_context_name: String,
         identity: Option<&UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> Result<ExecutionId> {
-        let tenant = scope
-            .admit_run_tenant(&input.input)
-            .map_err(ExecutionError::Refused)?;
-        if let Some(map) = input.input.as_object_mut() {
-            map.remove("tenant");
-            map.insert(
-                "tenant_id".to_string(),
-                JsonValue::String(tenant.as_str().to_string()),
-            );
-        }
+        let input = input_in_scope(input, scope)?;
         self.start_execution(agent_id, input, security_context_name, identity)
             .await
     }
@@ -4429,6 +4442,49 @@ mod tests {
         assert_eq!(child.workload_initiator, Some(initiator));
     }
 
+    /// AEGIS ADR-164 W9: an agent started in a dispatch's scope records the
+    /// workload the scope acts for, and a child of it inherits it. A scope
+    /// that acts for none records none.
+    #[tokio::test]
+    async fn an_agent_started_in_a_workloads_scope_records_the_workload() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("executor", None, None);
+        let (initiator, identity) = a_workload(&tenant_id);
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+        input.workflow_execution_id = None;
+        input.workspace_volume_id = None;
+        input.input = serde_json::json!({});
+        for workload in [Some(initiator), None] {
+            let scope = crate::domain::iam::TenantScope::new(
+                tenant_id.clone(),
+                identity.identity_kind.clone(),
+            )
+            .with_workload(workload.clone());
+            let id = service
+                .start_execution_in_scope(
+                    agent.id,
+                    input.clone(),
+                    "test-ctx".to_string(),
+                    Some(&identity),
+                    &scope,
+                )
+                .await
+                .unwrap();
+            let execution = service.get_execution_unscoped(id).await.unwrap();
+            assert_eq!(execution.workload_initiator, workload);
+            let child = crate::domain::execution::Execution::new_child(
+                agent.id,
+                input.clone(),
+                3,
+                &execution,
+            )
+            .unwrap();
+            assert_eq!(child.workload_initiator, workload);
+        }
+    }
+
     /// A person's run, and a person's agent state of a workflow run, carry
     /// no workload: their rows are as before.
     #[tokio::test]
@@ -4761,6 +4817,37 @@ mod tests {
                 && message.contains("the workflow state's input is a string")
                 && message.contains("input_schema wants an object"),
             "got: {message}"
+        );
+    }
+
+    /// aegis-architecture ITEM-534: an agent stored with a schema that names the
+    /// next definition twice, forty times over, fails its own start at once.
+    #[tokio::test]
+    async fn an_agent_whose_schema_doubles_at_each_level_fails_its_own_start() {
+        let mut agent = make_agent_requiring_goal();
+        let mut defs = serde_json::Map::new();
+        for n in 0..40 {
+            let next = serde_json::json!({ "$ref": format!("#/$defs/d{}", n + 1) });
+            defs.insert(format!("d{n}"), serde_json::json!({ "allOf": [next, next] }));
+        }
+        defs.insert("d40".to_string(), serde_json::json!({ "type": "string" }));
+        agent.manifest.spec.input_schema =
+            Some(serde_json::json!({ "$ref": "#/$defs/d0", "$defs": defs }));
+        let service = input_schema_service(&agent).await;
+
+        let err = service
+            .start_execution(
+                agent.id,
+                workflow_state_input(r#"{"goal": "plan"}"#, None),
+                "test-ctx".to_string(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Agent input_schema is invalid")
+                && err.to_string().contains("steps"),
+            "got: {err}"
         );
     }
 
@@ -6210,17 +6297,21 @@ mod tests {
     }
 
     /// AEGIS ADR-164 (zaru Q-127): that who chose an input is not known is
-    /// the platform's, never the agent's.
+    /// the platform's, never the agent's. So is the run it was started from.
     #[test]
     fn who_chose_the_input_reaches_neither_the_schema_nor_the_prompt() {
-        let key = crate::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY;
-        let payload = serde_json::json!({ "topic": "delivery", key: true });
-        let topic = serde_json::json!({ "topic": "delivery" });
-        for seen in [
-            StandardExecutionService::without_caller_outputs(&payload),
-            StandardExecutionService::without_contexts(&payload),
+        for key in [
+            crate::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY,
+            crate::domain::execution::STARTED_FROM_INPUT_KEY,
         ] {
-            assert_eq!(seen.as_ref(), &topic);
+            let payload = serde_json::json!({ "topic": "delivery", key: true });
+            let topic = serde_json::json!({ "topic": "delivery" });
+            for seen in [
+                StandardExecutionService::without_caller_outputs(&payload),
+                StandardExecutionService::without_contexts(&payload),
+            ] {
+                assert_eq!(seen.as_ref(), &topic);
+            }
         }
     }
 
@@ -10091,6 +10182,7 @@ impl StandardExecutionService {
         match payload {
             JsonValue::Object(map)
                 if map.contains_key("outputs")
+                    || map.contains_key(crate::domain::execution::STARTED_FROM_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::CONTEXTS_INPUT_KEY)
                     || map.contains_key(crate::domain::git_repo::REPOSITORIES_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::CONVERSATION_INPUT_KEY)
@@ -10102,6 +10194,7 @@ impl StandardExecutionService {
                 map.remove(crate::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY);
                 map.remove(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY);
                 map.remove("outputs");
+                map.remove(crate::domain::execution::STARTED_FROM_INPUT_KEY);
                 map.remove(crate::domain::execution::CONTEXTS_INPUT_KEY);
                 map.remove(crate::domain::git_repo::REPOSITORIES_INPUT_KEY);
                 map.remove(crate::domain::execution::CONVERSATION_INPUT_KEY);
@@ -10122,6 +10215,7 @@ impl StandardExecutionService {
         match payload {
             JsonValue::Object(map)
                 if map.contains_key(crate::domain::execution::CONTEXTS_INPUT_KEY)
+                    || map.contains_key(crate::domain::execution::STARTED_FROM_INPUT_KEY)
                     || map.contains_key(crate::domain::git_repo::REPOSITORIES_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::CONVERSATION_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::PROFILE_INPUT_KEY)
@@ -10131,6 +10225,7 @@ impl StandardExecutionService {
                 let mut map = map.clone();
                 map.remove(crate::domain::execution::INPUT_CHOOSER_UNKNOWN_KEY);
                 map.remove(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY);
+                map.remove(crate::domain::execution::STARTED_FROM_INPUT_KEY);
                 map.remove(crate::domain::execution::CONTEXTS_INPUT_KEY);
                 map.remove(crate::domain::git_repo::REPOSITORIES_INPUT_KEY);
                 map.remove(crate::domain::execution::CONVERSATION_INPUT_KEY);
@@ -10947,6 +11042,8 @@ impl StandardExecutionService {
     /// Shared implementation for `start_execution` and `start_execution_with_id`.
     /// When `imported_id` is `Some`, the execution re-uses a pre-assigned identity
     /// (cluster forwarding). When `None`, a fresh ID is generated locally.
+    /// `workload` is the one the start's scope acts for; without one, the run
+    /// takes its workflow run's ([`Self::acting_workload`]).
     async fn do_start_execution(
         &self,
         imported_id: Option<ExecutionId>,
@@ -10954,6 +11051,7 @@ impl StandardExecutionService {
         input: ExecutionInput,
         security_context_name: String,
         identity: Option<&UserIdentity>,
+        workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
     ) -> Result<ExecutionId> {
         let execution_id = imported_id.unwrap_or_default();
         if self.draining.load(std::sync::atomic::Ordering::SeqCst) {
@@ -11236,12 +11334,6 @@ impl StandardExecutionService {
         if let Some(schema) = &agent.manifest.spec.input_schema {
             // aegis-architecture ITEM-229: local references only, nothing
             // outside the schema fetched or read.
-            let compiled =
-                crate::domain::tenant_schema::compile_tenant_schema(schema).map_err(|e| {
-                    ExecutionError::InvalidExecutionInput(format!(
-                        "Agent input_schema is invalid: {e}"
-                    ))
-                })?;
             let schema_input = Self::without_caller_outputs(&input.input);
             let instance = Self::input_schema_instance(&schema_input)?;
             if let SchemaInstance::WorkflowState(serde_json::Value::String(_)) = &instance {
@@ -11255,16 +11347,10 @@ impl StandardExecutionService {
                     .into());
                 }
             }
-            let errors: Vec<String> = compiled
-                .iter_errors(instance.value())
-                .map(|e| e.to_string())
-                .collect();
-            if !errors.is_empty() {
-                return Err(ExecutionError::InvalidExecutionInput(format!(
-                    "Input validation failed: {}",
-                    errors.join("; ")
-                ))
-                .into());
+            let (schema, value) = (schema.clone(), instance.value().clone());
+            let check = move || check_tenant_value(&schema, &value);
+            if let Err(unmet) = work_apart::run(&tenant_id, check).await? {
+                return Err(ExecutionError::InvalidExecutionInput(unmet.told("Agent")).into());
             }
         }
 
@@ -11339,12 +11425,17 @@ impl StandardExecutionService {
         // With the person, their identity kind, from the authenticated
         // caller only (AEGIS security-audits/014 §5, B's caveat).
         execution.initiating_user_kind = person_kind(identity);
-        // The workload its workflow run was started by, carried to the run's
-        // agent states (AEGIS ADR-164 W9). The kind is not: a workflow's
-        // agent state records none (B's caveat).
-        execution.workload_initiator = self
-            .acting_workload(identity, &tenant_id, persisted_input.workflow_execution_id)
-            .await?;
+        // The workload it was started for: its start's scope's, else the one
+        // its workflow run was started by, carried to the run's agent states
+        // (AEGIS ADR-164 W9). The kind is not: a workflow's agent state
+        // records none (B's caveat).
+        execution.workload_initiator = match workload {
+            Some(workload) => Some(workload),
+            None => {
+                self.acting_workload(identity, &tenant_id, persisted_input.workflow_execution_id)
+                    .await?
+            }
+        };
         // AEGIS ADR-132 Update (13) S11f: every chosen binding is the
         // person's own active one before anything is recorded.
         self.refuse_unusable_contexts(
@@ -12492,8 +12583,42 @@ impl ExecutionService for StandardExecutionService {
             Placed::OnPeer(id) => return Ok(id),
             Placed::Here(imported) => imported,
         };
-        self.do_start_execution(imported, agent_id, input, security_context_name, identity)
-            .await
+        self.do_start_execution(
+            imported,
+            agent_id,
+            input,
+            security_context_name,
+            identity,
+            None,
+        )
+        .await
+    }
+
+    /// A start for a workload is recorded with it, and runs here: a start
+    /// placed on a peer names its caller and no workload.
+    async fn start_execution_in_scope(
+        &self,
+        agent_id: AgentId,
+        input: ExecutionInput,
+        security_context_name: String,
+        identity: Option<&UserIdentity>,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> Result<ExecutionId> {
+        let input = input_in_scope(input, scope)?;
+        if scope.workload.is_none() {
+            return self
+                .start_execution(agent_id, input, security_context_name, identity)
+                .await;
+        }
+        self.do_start_execution(
+            None,
+            agent_id,
+            input,
+            security_context_name,
+            identity,
+            scope.workload.clone(),
+        )
+        .await
     }
 
     async fn start_execution_with_id(
@@ -12510,6 +12635,7 @@ impl ExecutionService for StandardExecutionService {
             input,
             security_context_name,
             identity,
+            None,
         )
         .await
     }

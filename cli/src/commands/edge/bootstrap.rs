@@ -147,7 +147,7 @@ pub(crate) fn resolve_conflict(
     if policy.keep_existing {
         is_reuse_safe().with_context(|| {
             format!(
-                "--keep-existing requested but reusing {} at {} is unsafe",
+                "{} at {} cannot be kept; pass --force to replace it",
                 artifact,
                 path.display()
             )
@@ -200,6 +200,14 @@ pub async fn run_bootstrap(
     fs::create_dir_all(&plan.state_dir)
         .with_context(|| format!("create state dir {}", plan.state_dir.display()))?;
     set_dir_perms(&plan.state_dir, 0o700)?;
+
+    // Without a node.token this host is not enrolled: a key or a config here
+    // was left by a try that did not finish, and this one goes on with it.
+    let policy = &BootstrapPolicy {
+        keep_existing: policy.keep_existing
+            || (!policy.force && !plan.state_dir.join("node.token").exists()),
+        ..policy.clone()
+    };
 
     let key_path = plan.state_dir.join("node.key");
     if key_path.exists() {
@@ -605,6 +613,7 @@ mod policy_tests {
         // error rather than silently picking a side.
         let tmp = tempfile::tempdir().unwrap();
         write_existing_key(tmp.path(), &[0u8; 32]);
+        fs::write(tmp.path().join("node.token"), "token").unwrap();
         let policy = BootstrapPolicy {
             non_interactive: true,
             ..Default::default()
@@ -627,6 +636,7 @@ mod policy_tests {
         // interactive TUI is implemented (see TODO(adr-117) in resolve_conflict).
         let tmp = tempfile::tempdir().unwrap();
         write_existing_key(tmp.path(), &[0u8; 32]);
+        fs::write(tmp.path().join("node.token"), "token").unwrap();
         let policy = BootstrapPolicy::default();
         let err = run_with_policy(tmp.path(), policy, &make_token("controller.example:443"))
             .expect_err("default policy must refuse silent conflict resolution");

@@ -2,19 +2,22 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! ADR-117 §D — single-target reverse-RPC dispatch.
 
+use prost_types::value::Kind;
 use prost_types::Struct;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::domain::edge::{EdgeDaemonRepository, EdgeRouterError, EdgeSupport};
+use crate::domain::edge::{EdgeDaemonRepository, EdgeRouterError, EdgeSupport, Enrolment};
+use crate::domain::edge_secrets::{record_before_sending, EdgeSecretLog};
 use crate::domain::shared_kernel::{NodeId, TenantId};
+use crate::domain::workspace_secrets::{SecretRef, EDGE_STEP_SECRETS_ARG};
 use crate::infrastructure::aegis_cluster_proto::{
-    edge_command::Command as OutCmd, CancelCommand, EdgeCommand, EdgeResult, InvokeToolCommand,
-    SealEnvelope,
+    edge_command::Command as OutCmd, EdgeCommand, EdgeResult, InvokeToolCommand, SealEnvelope,
 };
 use crate::infrastructure::edge::command_seal::{sealed_command_id, EdgeCommandSigner};
-use crate::infrastructure::edge::EdgeConnectionRegistry;
+use crate::infrastructure::edge::{EdgeCommandTx, EdgeConnectionRegistry, PendingEdgeCalls};
 
 /// Runs a dispatch on a stream another process holds (ADR-152 D8): the
 /// member whose Relay Coordinator holds it, reached over the members'
@@ -36,6 +39,8 @@ pub struct DispatchToEdgeService {
     remote: std::sync::OnceLock<Arc<dyn RemoteEdgeInvoker>>,
     /// zaru ITEM-1480: seals every command that starts in this process.
     signer: std::sync::OnceLock<Arc<EdgeCommandSigner>>,
+    /// zaru ITEM-907: which secrets each edge is sent.
+    secret_log: std::sync::OnceLock<Arc<dyn EdgeSecretLog>>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +52,98 @@ pub struct DispatchRequest {
     pub security_context_name: String,
     pub user_seal_envelope: SealEnvelope,
     pub deadline: Duration,
+    /// Whether the edge is told to stop when this dispatch is dropped before
+    /// it is answered. It crosses members with the call, so the process that
+    /// holds the stream is the one that acts on it.
+    pub stop_if_abandoned: bool,
+}
+
+/// A command sent to an edge and not answered yet. Dropped so, it stops
+/// waiting for the answer, and cancels the command on the edge when the
+/// request asked for that (zaru ITEM-819).
+struct Unanswered {
+    command_id: Uuid,
+    node_id: NodeId,
+    to_edge: EdgeCommandTx,
+    pending: PendingEdgeCalls,
+    signer: Option<Arc<EdgeCommandSigner>>,
+    stop_if_abandoned: bool,
+    answered: bool,
+}
+
+impl Unanswered {
+    /// The sealed cancel of this command. `None` when it cannot be sealed:
+    /// the edge acts on no other (ADR-167 D1).
+    fn cancel(&self) -> Option<EdgeCommand> {
+        let sealed = self
+            .signer
+            .as_ref()?
+            .cancel(&self.command_id.to_string(), &self.node_id.to_string());
+        match sealed {
+            Ok(cancel) => Some(EdgeCommand {
+                command: Some(OutCmd::Cancel(cancel)),
+            }),
+            Err(e) => {
+                tracing::error!(
+                    node_id = %self.node_id,
+                    command_id = %self.command_id,
+                    error = %e,
+                    "could not seal the cancel of an edge command; it was not sent"
+                );
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        self.pending
+            .fail(&self.command_id, EdgeRouterError::EdgeDisconnected);
+        if !self.stop_if_abandoned {
+            return;
+        }
+        // A drop cannot wait for room on the stream, so a task does.
+        let (Some(cancel), Ok(runtime)) = (self.cancel(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let to_edge = self.to_edge.clone();
+        runtime.spawn(async move {
+            let _ = to_edge.send(cancel).await;
+        });
+    }
+}
+
+impl DispatchRequest {
+    /// The secrets of its workspace that a `cmd.run` is given, by name.
+    fn secret_names(&self) -> BTreeSet<String> {
+        let sent = match self.args.fields.get(EDGE_STEP_SECRETS_ARG) {
+            Some(sent) if self.tool_name == "cmd.run" => sent,
+            _ => return BTreeSet::new(),
+        };
+        let Some(Kind::StructValue(sent)) = &sent.kind else {
+            return BTreeSet::new();
+        };
+        // The edge refuses a name that is no reference.
+        let references = sent.fields.keys().filter_map(|name| SecretRef::parse(name));
+        references.map(|reference| reference.to_string()).collect()
+    }
+
+    /// The run or the session the orchestrator attests the call is made in.
+    fn attested_run(&self) -> Option<&str> {
+        let payload = self.user_seal_envelope.payload.as_ref()?;
+        let Some(Kind::StructValue(attestation)) = &payload.fields.get("attestation")?.kind else {
+            return None;
+        };
+        match &attestation.fields.get("reference")?.kind {
+            Some(Kind::StringValue(reference)) => Some(reference),
+            _ => None,
+        }
+    }
 }
 
 impl DispatchToEdgeService {
@@ -56,6 +153,7 @@ impl DispatchToEdgeService {
             registry,
             remote: std::sync::OnceLock::new(),
             signer: std::sync::OnceLock::new(),
+            secret_log: std::sync::OnceLock::new(),
         }
     }
 
@@ -72,13 +170,29 @@ impl DispatchToEdgeService {
         let _ = self.signer.set(signer);
     }
 
+    /// zaru ITEM-907: record in `log` which secrets each edge is sent. A
+    /// command with a secret is not sent before this is set.
+    pub fn set_secret_log(&self, log: Arc<dyn EdgeSecretLog>) {
+        let _ = self.secret_log.set(log);
+    }
+
     /// The signer whose keys an enrolling edge pins (`ChallengeNode`).
     pub fn command_signer(&self) -> Option<&Arc<EdgeCommandSigner>> {
         self.signer.get()
     }
 
     pub async fn dispatch(&self, req: DispatchRequest) -> Result<EdgeResult, EdgeRouterError> {
-        self.dispatch_from(req, false).await
+        self.dispatch_from(req, false, None).await
+    }
+
+    /// [`Self::dispatch`], for what is meant for one enrolment of the edge
+    /// alone. An edge that is enrolled otherwise by now is not available.
+    pub async fn dispatch_to(
+        &self,
+        edge: &Enrolment,
+        req: DispatchRequest,
+    ) -> Result<EdgeResult, EdgeRouterError> {
+        self.dispatch_from(req, false, Some(edge)).await
     }
 
     /// A dispatch a peer forwarded here (InvokeEdgeTool): this process's
@@ -87,13 +201,14 @@ impl DispatchToEdgeService {
         &self,
         req: DispatchRequest,
     ) -> Result<EdgeResult, EdgeRouterError> {
-        self.dispatch_from(req, true).await
+        self.dispatch_from(req, true, None).await
     }
 
     async fn dispatch_from(
         &self,
         req: DispatchRequest,
         from_peer: bool,
+        only: Option<&Enrolment>,
     ) -> Result<EdgeResult, EdgeRouterError> {
         // Tenant-ownership check.
         let edge = match self.edge_repo.get(&req.node_id).await {
@@ -110,6 +225,11 @@ impl DispatchToEdgeService {
                 tenant: req.tenant_id.as_str().to_string(),
             });
         }
+        if only.is_some_and(|only| *only != edge.enrolment()) {
+            return Err(EdgeRouterError::EdgeUnavailable {
+                node_id: req.node_id,
+            });
+        }
         // zaru ITEM-818: an older daemon ignores what it does not know, and
         // would answer for a command it did not run as asked.
         let gives = |key: &str| req.args.fields.contains_key(key);
@@ -121,6 +241,13 @@ impl DispatchToEdgeService {
                     needs,
                 });
             }
+        }
+
+        // The member the call started in has recorded a forwarded one.
+        if !from_peer {
+            let secrets = req.secret_names();
+            let log = self.secret_log.get();
+            record_before_sending(log, &edge.enrolment(), req.attested_run(), &secrets).await?;
         }
 
         // zaru ITEM-1480, ITEM-1864 (Q-79): the core a call starts in seals the
@@ -175,27 +302,36 @@ impl DispatchToEdgeService {
 
         let pending = self.registry.pending().clone();
         let rx = pending.register(command_id, req.node_id);
+        let mut call = Unanswered {
+            command_id,
+            node_id: req.node_id,
+            to_edge: sender.clone(),
+            pending: pending.clone(),
+            signer: self.signer.get().cloned(),
+            stop_if_abandoned: req.stop_if_abandoned,
+            answered: false,
+        };
 
         let cmd = EdgeCommand {
             command: Some(OutCmd::InvokeTool(invoke)),
         };
         if sender.send(cmd).await.is_err() {
+            call.answered = true;
             pending.fail(&command_id, EdgeRouterError::EdgeDisconnected);
             return Err(EdgeRouterError::EdgeDisconnected);
         }
 
-        match tokio::time::timeout(req.deadline, rx).await {
+        let answer = tokio::time::timeout(req.deadline, rx).await;
+        call.answered = true;
+        match answer {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err(EdgeRouterError::EdgeDisconnected),
             Err(_) => {
                 // Timeout — best-effort cancel.
-                let cancel = EdgeCommand {
-                    command: Some(OutCmd::Cancel(CancelCommand {
-                        command_id: command_id.to_string(),
-                    })),
-                };
-                let _ = sender.send(cancel).await;
+                if let Some(cancel) = call.cancel() {
+                    let _ = sender.send(cancel).await;
+                }
                 pending.fail(&command_id, EdgeRouterError::Timeout(req.deadline));
                 Err(EdgeRouterError::Timeout(req.deadline))
             }

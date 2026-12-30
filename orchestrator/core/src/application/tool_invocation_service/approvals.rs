@@ -95,6 +95,19 @@ impl ApprovedCallRunner for ToolInvocationService {
             user_sub = %request.user_sub,
             "Running a stored tool call on its user's approval"
         );
+        // Where the call's run has its files from is read again: a yes does
+        // not lift what such a run is refused.
+        if let Some(sentence) = self
+            .unlanded_run_refusal(
+                &tenant_scope,
+                request.execution_id,
+                &request.tool_name,
+                &request.arguments,
+            )
+            .await
+        {
+            return Err(sentence);
+        }
         // AEGIS ADR-147 C5: a run's tree landing is answered here, for the
         // workflow's own landing step and its person only.
         if request.tool_name == crate::infrastructure::tool_router::TREE_LAND_TOOL {

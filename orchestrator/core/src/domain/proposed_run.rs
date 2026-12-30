@@ -23,17 +23,35 @@
 //! A run is proposed when its input says so in `carbon_pipeline.proposed`:
 //! Carbon Forge sets it when it dispatches a lane's proposed pipeline, and
 //! the stimulus router sets it for `content.proposed`. The flag only ever
-//! narrows a run: a caller who sets it restricts its own run.
+//! narrows a run: a caller who sets it restricts its own run. What a proposed
+//! run or a shadow run started is held to the same rules: its input says so
+//! under [`STARTED_FROM_INPUT_KEY`].
+//!
+//! # A run that carries a lane's code (ADR-0217, Update of 2026-12-23, part C)
+//!
+//! A run on a lane carries code nobody has reviewed, whichever pipeline file
+//! defines it and whoever started it. So does a run that takes its files from
+//! a lane by its `trees`, and one that such a run started
+//! ([`carries_lane_code`]). It is not proposed for that: it
+//! starts, keeps its execution token and may satisfy a lane's gate. Only a
+//! step of it that names a secret ([`LANE_RUN_READS_NO_VAULT`]) and a state
+//! that names an environment
+//! ([`LANE_RUN_HAS_NO_ENVIRONMENT`](crate::domain::deploy_environment::LANE_RUN_HAS_NO_ENVIRONMENT))
+//! are refused, and it is given no publish binding.
 
 use serde_json::Value;
 
+use crate::domain::deploy_environment::RunOrigin;
 use crate::domain::execution::{
     CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY, PROFILE_BOUNDS_INPUT_KEY, PROFILE_INPUT_KEY,
+    STARTED_FROM_INPUT_KEY,
 };
 use crate::domain::execution_token::{declared_reach, CARBON_PIPELINE_INPUT_KEY};
 use crate::domain::git_repo::REPOSITORIES_INPUT_KEY;
+use crate::domain::run_tree::TREES_INPUT_KEY;
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::Workflow;
+use crate::domain::workload_identity_exchange::WorkloadInitiator;
 
 /// The key under `carbon_pipeline` that marks a run proposed.
 pub const PROPOSED_INPUT_KEY: &str = "proposed";
@@ -50,18 +68,57 @@ pub const PROPOSED_RUN_TOOLS: &[&str] = &[
 /// The refusal of a proposed run's step that names a `((secret.…))`.
 pub const PROPOSED_RUN_READS_NO_VAULT: &str = "This run is a proposed change, and a proposed run reads no vault: its step names a ((secret.…)), so the step was not run.";
 
+/// The refusal of a step that names a secret in a run whose record says a
+/// workload started it, and not which: what its token allows is not known.
+pub const UNRECORDED_WORKLOAD_READS_NO_VAULT: &str = "This run was started by a machine its record does not name, and such a run reads no vault: its step names a ((secret.…)), so the step is not run.";
+
 /// The refusal of a shadow run's step that names a `((secret.…))`: an
 /// automatic run of a tree that has not cut over is held to a proposed run's
 /// restrictions (Carbon Forge ADR-0229 D1.3), so it reads no vault.
 pub const SHADOW_RUN_READS_NO_VAULT: &str = "This run shadows its tree's old CI, and a shadow run reads no vault: its step names a ((secret.…)), so the step was not run.";
 
-/// Whether `input`, a run's input, marks the run proposed.
+/// The refusal of a step that names a secret in a run that carries a lane's
+/// code (Carbon Forge ADR-0217, Update of 2026-12-23, C1, C2).
+pub const LANE_RUN_READS_NO_VAULT: &str = "This run carries a lane's code, which has not been reviewed, and such a run reads no vault: its step names a secret, so the step was not run. A step that needs a secret belongs in a pipeline that runs on a landing, on a cut or on a schedule. Land the lane, then run it on the landed files.";
+
+/// Whether the run of `input` that `workload` started carries a lane's code:
+/// its input names a lane, for its pipeline or for its files, a run of files
+/// that have not landed started it, or its token does not say it is the
+/// trunk's (Carbon Forge ADR-0217, Update of 2026-12-23, C4).
+pub fn carries_lane_code(input: &Value, workload: Option<&WorkloadInitiator>) -> bool {
+    matches!(RunOrigin::of_input(input), RunOrigin::Lane(_))
+        || takes_files_from_a_lane(input)
+        || input.get(STARTED_FROM_INPUT_KEY).is_some()
+        || workload.is_some_and(WorkloadInitiator::carries_lane_code)
+}
+
+/// Whether `input`'s `trees` names a lane. An entry that cannot be read could
+/// name one.
+fn takes_files_from_a_lane(input: &Value) -> bool {
+    match input.get(TREES_INPUT_KEY) {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(trees)) => trees.iter().any(|tree| match tree {
+            Value::Object(tree) => tree.get("lane").is_some_and(|lane| !lane.is_null()),
+            _ => true,
+        }),
+        Some(_) => true,
+    }
+}
+
+/// Whether `input`, a run's input, marks the run proposed, or says that a
+/// proposed run or a shadow run started it: a shadow run is held to a proposed
+/// run's rules (Carbon Forge ADR-0229 D1.3).
 pub fn is_proposed(input: &Value) -> bool {
-    input
+    let marked = input
         .get(CARBON_PIPELINE_INPUT_KEY)
         .and_then(|pipeline| pipeline.get(PROPOSED_INPUT_KEY))
         .and_then(Value::as_bool)
-        == Some(true)
+        == Some(true);
+    let started_as = input
+        .get(STARTED_FROM_INPUT_KEY)
+        .and_then(|mark| mark.get("as"))
+        .and_then(Value::as_str);
+    marked || matches!(started_as, Some("proposed" | "shadow"))
 }
 
 /// Mark `input`, a run's input, proposed.
@@ -203,12 +260,14 @@ fn vault_path(value: &Value, at: &str) -> Option<String> {
 }
 
 /// Whether a workflow run reads no vault, read from its record: a proposed
-/// run (Carbon Forge ADR-0217 D2.4) and a shadow run (ADR-0229 D1.3).
+/// run (Carbon Forge ADR-0217 D2.4), a run that carries a lane's code (its
+/// Update of 2026-12-23) and a shadow run (ADR-0229 D1.3).
 #[async_trait::async_trait]
 pub trait ProposedRuns: Send + Sync {
-    /// Why the run `run` in `tenant` reads no vault, [`PROPOSED_RUN_READS_NO_VAULT`]
-    /// or [`SHADOW_RUN_READS_NO_VAULT`], or `None` when it may read it. A
-    /// run whose record cannot be read is an error, never a run that may.
+    /// Why the run `run` in `tenant` reads no vault, [`PROPOSED_RUN_READS_NO_VAULT`],
+    /// [`LANE_RUN_READS_NO_VAULT`] or [`SHADOW_RUN_READS_NO_VAULT`], or
+    /// `None` when it may read it. A run whose record cannot be read is an
+    /// error, never a run that may.
     async fn vault_refusal(
         &self,
         tenant: &TenantId,
@@ -260,6 +319,72 @@ spec:
         ] {
             assert!(!is_proposed(&input), "{input} was read as proposed");
         }
+    }
+
+    /// A run a person started carries lane code only when its input names
+    /// a lane, and naming one does not mark it proposed.
+    #[test]
+    fn a_run_whose_input_names_a_lane_carries_its_code_and_is_not_proposed() {
+        let on_a_lane = json!({ "carbon_pipeline": { "run_id": "r-1", "lane": "feat/x" } });
+        assert!(carries_lane_code(&on_a_lane, None));
+        assert!(!is_proposed(&on_a_lane));
+        for input in [
+            json!({ "carbon_pipeline": { "run_id": "r-1", "lane": null } }),
+            json!({ "carbon_pipeline": { "run_id": "r-1", "lane": "" } }),
+            json!({ "topic": "units" }),
+        ] {
+            assert!(!carries_lane_code(&input, None), "{input}");
+        }
+    }
+
+    /// A run whose `trees` names a lane carries its code; one entry is enough,
+    /// and one that cannot be read counts.
+    #[test]
+    fn a_run_on_the_files_of_a_lane_carries_its_code() {
+        let landed = json!({ "workspace": "w", "path": "app", "revision": 7 });
+        let lane = json!({ "workspace": "w", "path": "app", "lane": "feat/x" });
+        for trees in [
+            json!([lane]),
+            json!([landed, lane]),
+            json!([["w", "app", null, "feat/x"]]),
+            json!(["app"]),
+            json!("app"),
+        ] {
+            assert!(
+                carries_lane_code(&json!({ "trees": trees }), None),
+                "{trees}"
+            );
+        }
+        let stored = json!({ "workspace": "w", "path": "app", "revision": 7, "lane": null });
+        for trees in [json!([]), json!([landed]), json!([stored]), json!(null)] {
+            assert!(
+                !carries_lane_code(&json!({ "trees": trees }), None),
+                "{trees}"
+            );
+        }
+    }
+
+    /// What a run of files that have not landed started carries a lane's code,
+    /// whatever its mark says, and is held as a proposed run where that run was
+    /// proposed or a shadow. So a workflow that names a vault path is not
+    /// started from one.
+    #[test]
+    fn what_a_run_of_unlanded_files_started_is_held_as_that_run_is() {
+        let key = crate::domain::execution::STARTED_FROM_INPUT_KEY;
+        for (mark, proposed) in [
+            (json!({ "as": "proposed" }), true),
+            (json!({ "as": "shadow" }), true),
+            (json!({ "as": "lane", "lane": "feat/x" }), false),
+            (json!({ "as": "other" }), false),
+            (json!(true), false),
+        ] {
+            let input = json!({ "topic": "units", key: mark });
+            assert!(carries_lane_code(&input, None), "{input}");
+            assert_eq!(is_proposed(&input), proposed, "{input}");
+        }
+        let unmarked = json!({ "topic": "units" });
+        assert!(!carries_lane_code(&unmarked, None));
+        assert!(!is_proposed(&unmarked));
     }
 
     /// Marking keeps what `carbon_pipeline` holds and adds the flag.

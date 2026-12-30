@@ -192,6 +192,14 @@ pub struct WorkflowStateYaml {
     pub environment: Option<String>,
 }
 
+/// Where a container step runs, when not on our servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementYaml {
+    /// On one of the workspace's own runners, which `edge` names.
+    Edge,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum StateKindYaml {
@@ -291,11 +299,25 @@ pub enum StateKindYaml {
         /// Optional egress handler fired after this state completes.
         #[serde(default)]
         output_handler: Option<crate::domain::output_handler::OutputHandlerConfig>,
+        /// `edge`: the step runs on the runner that `edge` names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placement: Option<PlacementYaml>,
+        /// The runner: `{labels: [...]}` or `{node: <id>}`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<crate::domain::runner_choice::RunnerKeys>")]
+        edge: Option<Box<crate::domain::runner_choice::RunnerChoice>>,
     },
     /// Parallel deterministic container steps — no LLM loop
     ParallelContainerRun {
         steps: Vec<crate::domain::workflow::ContainerRunConfig>,
         completion: crate::domain::workflow::ParallelCompletionStrategy,
+        /// `edge`: every step runs on the runner that `edge` names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placement: Option<PlacementYaml>,
+        /// The runner: `{labels: [...]}` or `{node: <id>}`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<crate::domain::runner_choice::RunnerKeys>")]
+        edge: Option<Box<crate::domain::runner_choice::RunnerChoice>>,
     },
     /// Build a container image from a source at a full revision.
     #[serde(rename = "image.build")]
@@ -636,6 +658,25 @@ impl WorkflowParser {
             .map_err(|e| WorkflowParseError::ValidationError(e.to_string()))
     }
 
+    /// The runner a step's `placement` and `edge` name, each of which needs
+    /// the other.
+    fn runner_of(
+        placement: Option<PlacementYaml>,
+        edge: Option<Box<crate::domain::runner_choice::RunnerChoice>>,
+    ) -> Result<Option<Box<crate::domain::runner_choice::RunnerChoice>>, WorkflowParseError> {
+        match (placement, edge) {
+            (None, None) => Ok(None),
+            (Some(PlacementYaml::Edge), Some(edge)) => Ok(Some(edge)),
+            (Some(PlacementYaml::Edge), None) => Err(WorkflowParseError::ValidationError(
+                "placement: edge needs `edge`, with the runner's `labels` or its `node`"
+                    .to_string(),
+            )),
+            (None, Some(_)) => Err(WorkflowParseError::ValidationError(
+                "`edge` names a runner and needs `placement: edge`".to_string(),
+            )),
+        }
+    }
+
     fn convert_state_kind(yaml: StateKindYaml) -> Result<StateKind, WorkflowParseError> {
         Ok(match yaml {
             StateKindYaml::Agent {
@@ -760,7 +801,10 @@ impl WorkflowParser {
                 run_as_user,
                 network,
                 output_handler,
+                placement,
+                edge,
             } => StateKind::ContainerRun {
+                runner: Self::runner_of(placement, edge)?,
                 name,
                 image,
                 image_pull_policy,
@@ -777,9 +821,16 @@ impl WorkflowParser {
                 network,
                 output_handler,
             },
-            StateKindYaml::ParallelContainerRun { steps, completion } => {
-                StateKind::ParallelContainerRun { steps, completion }
-            }
+            StateKindYaml::ParallelContainerRun {
+                steps,
+                completion,
+                placement,
+                edge,
+            } => StateKind::ParallelContainerRun {
+                steps,
+                completion,
+                runner: Self::runner_of(placement, edge)?,
+            },
             StateKindYaml::ImageBuild {
                 name,
                 source,
@@ -1057,7 +1108,10 @@ impl WorkflowParser {
                 run_as_user,
                 network,
                 output_handler,
+                runner,
             } => StateKindYaml::ContainerRun {
+                placement: runner.as_ref().map(|_| PlacementYaml::Edge),
+                edge: runner.clone(),
                 name: name.clone(),
                 image: image.clone(),
                 image_pull_policy: *image_pull_policy,
@@ -1074,12 +1128,16 @@ impl WorkflowParser {
                 network: network.clone(),
                 output_handler: output_handler.clone(),
             },
-            StateKind::ParallelContainerRun { steps, completion } => {
-                StateKindYaml::ParallelContainerRun {
-                    steps: steps.clone(),
-                    completion: *completion,
-                }
-            }
+            StateKind::ParallelContainerRun {
+                steps,
+                completion,
+                runner,
+            } => StateKindYaml::ParallelContainerRun {
+                steps: steps.clone(),
+                completion: *completion,
+                placement: runner.as_ref().map(|_| PlacementYaml::Edge),
+                edge: runner.clone(),
+            },
             StateKind::ImageBuild {
                 name,
                 source,
@@ -1517,7 +1575,9 @@ spec:
         let state = workflow.spec.states.values().next().unwrap();
 
         match &state.kind {
-            crate::domain::workflow::StateKind::ParallelContainerRun { steps, completion } => {
+            crate::domain::workflow::StateKind::ParallelContainerRun {
+                steps, completion, ..
+            } => {
                 assert_eq!(steps.len(), 2);
                 assert_eq!(steps[0].name, "unit-tests");
                 assert_eq!(steps[1].name, "integration-tests");
@@ -1527,6 +1587,94 @@ spec:
                 );
             }
             other => panic!("expected ParallelContainerRun, got {other:?}"),
+        }
+    }
+
+    /// Two container states, `first` and `second` written into each.
+    fn two_steps(first: &str, second: &str) -> Result<Workflow, String> {
+        let yaml = format!(
+            r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: on-a-runner
+spec:
+  initial_state: ONE
+  states:
+    ONE:
+      kind: ContainerRun
+      name: one
+      image: "alpine:3.20"
+      command: ["true"]
+      {first}
+      transitions:
+        - condition: always
+          target: TWO
+    TWO:
+      kind: ParallelContainerRun
+      completion: all_succeed
+      steps:
+        - {{ name: two, image: "alpine:3.20", command: ["true"] }}
+      {second}
+      transitions: []
+"#
+        );
+        WorkflowParser::parse_yaml(&yaml).map_err(|e| e.to_string())
+    }
+
+    /// ADR-117, Update of 2026-12-30: what the steps name is one machine,
+    /// kept as it was written.
+    #[test]
+    fn the_steps_of_a_run_name_one_runner() {
+        use crate::domain::runner_choice::{runs_on, RunsOn};
+        const NODE: &str = "6f9619ff-8b86-4011-b42d-00c04fc964ff";
+        let labels =
+            |labels: &str| format!("placement: edge\n      edge: {{ labels: [{labels}] }}");
+        let node = |node: &str| format!("placement: edge\n      edge: {{ node: \"{node}\" }}");
+
+        assert_eq!(runs_on(&two_steps("", "").unwrap().spec), Ok(None));
+        let written = two_steps(&labels("linux"), &labels("gpu, linux")).unwrap();
+        let expected = RunsOn {
+            node: None,
+            labels: vec!["linux".to_string(), "gpu".to_string()],
+        };
+        let yaml = WorkflowParser::to_yaml(&written).unwrap();
+        let read = WorkflowParser::parse_yaml(&yaml).unwrap();
+        let stored = serde_json::to_value(&written.spec).unwrap();
+        let stored: WorkflowSpec = serde_json::from_value(stored).unwrap();
+        for spec in [&written.spec, &read.spec, &stored] {
+            assert_eq!(runs_on(spec), Ok(Some(expected.clone())));
+        }
+        let both = two_steps(&node(NODE), &labels("gpu")).unwrap();
+        let both = runs_on(&both.spec).unwrap().unwrap();
+        assert_eq!(both.node.unwrap().to_string(), NODE);
+        assert_eq!(both.said(), format!("edge host {NODE} with the label gpu"));
+
+        let other = "7a9619ff-8b86-4011-b42d-00c04fc964aa";
+        let long = "a".repeat(65);
+        let many = (0..17).map(|n| format!("l{n}")).collect::<Vec<_>>();
+        for (first, second, why) in [
+            (labels("linux"), String::new(), "names no runner"),
+            (node(NODE), node(other), "names another machine"),
+            (node("mine"), node("mine"), "edge"),
+            (labels(""), labels("linux"), "edge"),
+            (labels("-linux"), labels("linux"), "edge"),
+            (labels("\"a b\""), labels("linux"), "edge"),
+            (labels(&long), labels("linux"), "edge"),
+            (labels(&many.join(", ")), labels("linux"), "edge"),
+            (
+                "placement: edge".to_string(),
+                labels("linux"),
+                "needs `edge`",
+            ),
+            (
+                "edge: { labels: [linux] }".to_string(),
+                labels("linux"),
+                "needs `placement: edge`",
+            ),
+        ] {
+            let refused = two_steps(&first, &second).expect_err(why);
+            assert!(refused.contains(why), "{first}: {refused}");
         }
     }
 

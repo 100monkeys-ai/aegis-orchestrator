@@ -24,11 +24,20 @@ const LARGEST_PARSED: usize = 1024 * 1024;
 /// How long one file may take to parse.
 const LONGEST_PARSE: Duration = Duration::from_secs(1);
 
+/// How long one file may take to parse and to read.
+const LONGEST_READ: Duration = Duration::from_secs(2);
+
 /// How many levels a parsed file may have.
 const MOST_LEVELS: usize = 500;
 
 /// How many symbols are read from one file.
 const MOST_SYMBOLS: usize = 200_000;
+
+/// How much the symbols of one file may hold, in bytes: 64 MiB.
+const MOST_HELD: usize = 64 * 1024 * 1024;
+
+/// How many characters of context a symbol keeps.
+const LONGEST_CONTEXT: usize = 240;
 
 /// How long the names a symbol is declared inside may be together, in bytes.
 const LONGEST_SCOPE: usize = 1_000;
@@ -54,6 +63,12 @@ impl Symbol {
     /// Whether this declares something, rather than importing or using it.
     pub(crate) fn is_declaration(&self) -> bool {
         !matches!(self.kind, "import" | "reference")
+    }
+
+    /// How many bytes it holds.
+    pub(crate) fn size(&self) -> usize {
+        let texts = [&self.path, &self.name, &self.scope, &self.context];
+        std::mem::size_of::<Self>() + texts.map(String::len).iter().sum::<usize>()
     }
 
     /// One row of an answer: its line, what it is, its name, where it is
@@ -99,7 +114,13 @@ pub(crate) fn collect(path: &Path, text: &str, symbols: &mut Vec<Symbol>) -> boo
         return true;
     }
     let before = symbols.len();
-    let whole = visit(tree.root_node(), text, path, symbols);
+    let mut source = Source {
+        path,
+        text,
+        until: started + LONGEST_READ,
+        above: None,
+    };
+    let whole = visit(tree.root_node(), &mut source, symbols);
     if !whole {
         symbols.truncate(before);
     }
@@ -160,18 +181,35 @@ fn language_for(path: &Path) -> Option<Language> {
     })
 }
 
+/// The file whose tree is read.
+struct Source<'a> {
+    path: &'a Path,
+    text: &'a str,
+    until: Instant,
+    /// The row last asked for, and the comment just above it.
+    above: Option<(usize, String)>,
+}
+
 /// Read every node of the tree under `root`, a parent before its children.
 /// `false` when the tree is past one of the limits above.
-fn visit(root: Node<'_>, text: &str, path: &Path, symbols: &mut Vec<Symbol>) -> bool {
+fn visit(root: Node<'_>, source: &mut Source<'_>, symbols: &mut Vec<Symbol>) -> bool {
     let most = symbols.len() + MOST_SYMBOLS;
+    let mut held = 0;
     let mut cursor = root.walk();
     // The scope of the nodes at each level, down to the cursor's.
     let mut scopes = vec![String::new()];
     loop {
         let scope = scopes.last().map_or("", String::as_str);
-        let within = read_node(cursor.node(), text, path, scope, symbols);
+        let known = symbols.len();
+        let within = read_node(cursor.node(), source, scope, symbols);
         if symbols.len() > most || within.len() > LONGEST_SCOPE {
             return false;
+        }
+        if let Some(symbol) = symbols.get(known) {
+            held += symbol.size();
+            if held > MOST_HELD || Instant::now() > source.until {
+                return false;
+            }
         }
         if cursor.goto_first_child() {
             if scopes.len() == MOST_LEVELS {
@@ -192,11 +230,11 @@ fn visit(root: Node<'_>, text: &str, path: &Path, symbols: &mut Vec<Symbol>) -> 
 /// Collect what `node` itself says, and answer the scope of its children.
 fn read_node(
     node: Node<'_>,
-    text: &str,
-    path: &Path,
+    source: &mut Source<'_>,
     scope: &str,
     symbols: &mut Vec<Symbol>,
 ) -> String {
+    let text = source.text;
     let kind = node_kind(node.kind());
     // An `impl` block has no name; the type it is for scopes its methods.
     let name = node
@@ -208,18 +246,18 @@ fn read_node(
         })
         .and_then(|node| node_text(node, text));
     if let (Some(kind), Some(name)) = (kind, name) {
-        push(path, node, kind, name, scope, text, symbols);
+        push(source, node, kind, name, scope, symbols);
         if !matches!(kind, "import" | "reference") {
             return join_scope(scope, name);
         }
     } else if is_import(node.kind()) {
         let import = compact(node_text(node, text).unwrap_or_default());
         if !import.is_empty() {
-            push(path, node, "import", &import, scope, text, symbols);
+            push(source, node, "import", &import, scope, symbols);
         }
     } else if node.kind() == "identifier" && is_reference(node) {
         if let Some(name) = node_text(node, text) {
-            push(path, node, "reference", name, scope, text, symbols);
+            push(source, node, "reference", name, scope, symbols);
         }
     }
     scope.to_owned()
@@ -262,21 +300,20 @@ fn is_reference(node: Node<'_>) -> bool {
         .is_none_or(|name| name.id() != node.id())
 }
 fn push(
-    path: &Path,
+    source: &mut Source<'_>,
     node: Node<'_>,
     kind: &'static str,
     name: &str,
     scope: &str,
-    text: &str,
     symbols: &mut Vec<Symbol>,
 ) {
     symbols.push(Symbol {
-        path: path.display().to_string(),
+        path: source.path.display().to_string(),
         line: node.start_position().row + 1,
         kind,
         name: name.to_owned(),
         scope: scope.to_owned(),
-        context: excerpt(node, text),
+        context: excerpt(node, source),
     });
 }
 fn node_text<'a>(node: Node<'_>, text: &'a str) -> Option<&'a str> {
@@ -292,12 +329,43 @@ fn join_scope(scope: &str, name: &str) -> String {
 fn compact(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
-fn excerpt(node: Node<'_>, text: &str) -> String {
-    // The comment block just above, from its first line: a doc comment's
-    // summary comes first. At most six lines of it. Read backwards from the
-    // node, so the cost is the block's and not the file's.
-    let before = text.get(..node.start_byte()).unwrap_or_default();
-    let above = before.rfind('\n').map_or("", |at| &before[..at]);
+/// The first `most` characters of `text`.
+fn start_of(text: &str, most: usize) -> &str {
+    let end = text.char_indices().nth(most);
+    end.map_or(text, |(at, _)| &text[..at])
+}
+
+/// The comment above `node` and the start of its text.
+fn excerpt(node: Node<'_>, source: &mut Source<'_>) -> String {
+    let text = source.text;
+    // The comment is the same for every node of a row, and a row may hold
+    // many: it is read once.
+    let at = node.start_position();
+    if source.above.as_ref().is_none_or(|(row, _)| *row != at.row) {
+        let line = node.start_byte().saturating_sub(at.column);
+        source.above = Some((at.row, comment_above(text, line)));
+    }
+    let above = match &source.above {
+        Some((_, above)) => above.as_str(),
+        None => "",
+    };
+    // 240 characters are kept, so 240 words are always enough.
+    let words: Vec<&str> = node_text(node, text)
+        .unwrap_or_default()
+        .split_whitespace()
+        .take(LONGEST_CONTEXT)
+        .map(|word| start_of(word, LONGEST_CONTEXT))
+        .collect();
+    let context = format!("{above} {}", words.join(" "));
+    start_of(&context, LONGEST_CONTEXT).to_owned()
+}
+
+/// The start of the comment block that ends just above the line that begins
+/// at `line`, from its first line: a doc comment's summary comes first. At
+/// most six lines of it. Read backwards, so the cost is the block's and not
+/// the file's.
+fn comment_above(text: &str, line: usize) -> String {
+    let above = text.get(..line.saturating_sub(1)).unwrap_or_default();
     let mut leading: Vec<&str> = above
         .lines()
         .rev()
@@ -308,16 +376,11 @@ fn excerpt(node: Node<'_>, text: &str) -> String {
                 .any(|mark| line.starts_with(mark))
         })
         .take(40)
+        .map(|line| start_of(line, LONGEST_CONTEXT))
         .collect();
     leading.reverse();
     leading.truncate(6);
-    // 240 characters are kept, so 240 words are always enough.
-    let words = node_text(node, text).unwrap_or_default();
-    let words: Vec<&str> = words.split_whitespace().take(240).collect();
-    format!("{} {}", leading.join(" "), words.join(" "))
-        .chars()
-        .take(240)
-        .collect()
+    start_of(&leading.join(" "), LONGEST_CONTEXT).to_owned()
 }
 /// How well `symbol` answers `query`: `None` when fewer than half the words
 /// match, or when none matches its name, scope or comment.
@@ -411,7 +474,8 @@ fn terms(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect, query_terms, retrieve, same_word, LARGEST_PARSED, LONGEST_SCOPE, MOST_LEVELS,
+        collect, query_terms, retrieve, same_word, LARGEST_PARSED, LONGEST_SCOPE, MOST_HELD,
+        MOST_LEVELS,
     };
     use std::path::Path;
 
@@ -440,6 +504,35 @@ mod tests {
             assert_eq!(collect(Path::new("a.rs"), &text, &mut symbols), whole);
             assert_eq!(symbols.iter().any(|symbol| symbol.name == "first"), whole);
             assert_eq!(symbols.is_empty(), !whole);
+        }
+    }
+
+    /// Every name of a row has the comment above the row, and the size of
+    /// what is read from one file is held to a limit.
+    #[test]
+    fn names_of_one_row_share_its_comment_and_are_held_to_a_size() {
+        let mut symbols = Vec::new();
+        let text = "fn zero() {}\n// The pair.\nfn first() {} fn second() {}\n";
+        assert!(collect(Path::new("a.rs"), text, &mut symbols));
+        let contexts: Vec<&str> = symbols
+            .iter()
+            .map(|symbol| symbol.context.as_str())
+            .collect();
+        assert_eq!(
+            contexts,
+            [
+                " fn zero() {}",
+                "// The pair. fn first() {}",
+                "// The pair. fn second() {}",
+            ]
+        );
+
+        let text = "fn a() {}\n".repeat(20_000);
+        let long = format!("{}.rs", "d".repeat(MOST_HELD / 20_000));
+        for (path, whole) in [("a.rs", true), (long.as_str(), false)] {
+            let mut symbols = Vec::new();
+            assert_eq!(collect(Path::new(path), &text, &mut symbols), whole);
+            assert_eq!(symbols.len(), if whole { 20_000 } else { 0 });
         }
     }
 

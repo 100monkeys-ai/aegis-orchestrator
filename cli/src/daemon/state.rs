@@ -189,6 +189,8 @@ pub(crate) struct AppState {
         Option<Arc<dyn aegis_orchestrator_core::infrastructure::repositories::BillingRepository>>,
     /// Stripe billing configuration from `NodeConfigSpec.billing`.
     pub(crate) billing_config: Option<aegis_orchestrator_core::domain::node_config::BillingConfig>,
+    /// The prices shown to everybody, read from Stripe now and then.
+    pub(crate) price_list: Arc<crate::daemon::handlers::price_list::PriceList>,
     /// Effective personal-tier synchronizer (ADR-111 Phase 3). Owns all writes
     /// to the Keycloak `zaru_tier` attribute, computing `max(personal,
     /// active_colony_tiers)` before each write. Optional until Keycloak admin,
@@ -230,6 +232,8 @@ pub(crate) struct AppState {
     pub(crate) profile_service: Option<
         Arc<aegis_orchestrator_core::application::profile_service::ProfileService>,
     >,
+    /// Reads a run's steps and their output (zaru ITEM-2054).
+    pub(crate) run_steps: Arc<aegis_orchestrator_core::application::run_steps::RunStepsReader>,
     /// A run's artifacts (AEGIS ADR-050, Update of 2026-12-21, E8); `None`
     /// on a node that keeps none, where every artifact route answers 503.
     pub(crate) step_files:

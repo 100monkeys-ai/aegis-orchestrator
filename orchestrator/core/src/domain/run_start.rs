@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartPhase {
+    /// Checked and on record; every runner it may run on is off or busy.
+    WaitingForRunner,
     /// Checked and on record; its repositories are being prepared.
     Accepted,
     /// Its access to its tree is asked for.
@@ -25,6 +27,7 @@ pub enum StartPhase {
 impl StartPhase {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::WaitingForRunner => "waiting_for_runner",
             Self::Accepted => "accepted",
             Self::GettingAccess => "getting_access",
             Self::CopyingFiles => "copying_files",
@@ -34,6 +37,7 @@ impl StartPhase {
 
     pub fn parse(text: &str) -> Option<Self> {
         [
+            Self::WaitingForRunner,
             Self::Accepted,
             Self::GettingAccess,
             Self::CopyingFiles,

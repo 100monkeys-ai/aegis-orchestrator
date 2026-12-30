@@ -54,10 +54,9 @@ use crate::application::run_image_build::{
     PublishBindings, RunStates, SourceCheckout,
 };
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
-use crate::domain::execution_token::CARBON_PIPELINE_INPUT_KEY;
 use crate::domain::image_build::{BuildLimits, EngineMode};
 use crate::domain::network_policy::NetworkPolicy;
-use crate::domain::proposed_run::is_proposed;
+use crate::domain::proposed_run::{carries_lane_code, is_proposed};
 use crate::domain::publish_binding::{
     choose_publish_binding, PublishBindingRepository, RunArchiveRenders, PASSWORD_FIELD,
     USERNAME_FIELD,
@@ -904,15 +903,6 @@ impl PublishBindings for NoPublishBindings {
     }
 }
 
-/// The lane a run's Carbon pipeline dispatch names, when it names one.
-fn dispatched_lane(input: &Value) -> Option<&str> {
-    input
-        .get(CARBON_PIPELINE_INPUT_KEY)
-        .and_then(|pipeline| pipeline.get("lane"))
-        .and_then(Value::as_str)
-        .filter(|lane| !lane.is_empty())
-}
-
 /// AEGIS ADR-174 D6, Update of 2026-12-22: the publish binding a person
 /// wrote for a Carbon tree at its cutover (Carbon Forge ADR-0229 D1.6),
 /// given to a run of that tree's pipelines:
@@ -920,8 +910,9 @@ fn dispatched_lane(input: &Value) -> Option<&str> {
 ///   ([`choose_publish_binding`]) and whose token's `deploy_environment`
 ///   says true (Carbon Forge ADR-0229 D1.3, D1.6: never an automatic run of
 ///   a tree still shadowing; a manual run a person starts is no shadow);
-/// - never to a proposed run (Carbon Forge ADR-0217 D2.4), nor to a run on
-///   a lane, whose code nobody reviewed: trunk and cut runs push;
+/// - never to a proposed run (Carbon Forge ADR-0217 D2.4), nor to a run that
+///   carries a lane's code, which nobody reviewed ([`carries_lane_code`];
+///   that ADR's Update of 2026-12-23): trunk and cut runs push;
 /// - only for a destination under the binding's prefix; a destination
 ///   outside it refuses the build.
 ///
@@ -967,16 +958,13 @@ impl PublishBindings for RegisteredPublishBindings {
             .await
             .map_err(|e| format!("workflow execution {run} could not be read: {e}"))?
             .ok_or_else(|| format!("workflow execution {run} has no record"))?;
-        if is_proposed(&execution.input) || dispatched_lane(&execution.input).is_some() {
+        let workload = execution.workload_initiator.as_ref();
+        if is_proposed(&execution.input) || carries_lane_code(&execution.input, workload) {
             return Ok(None);
         }
         // Carbon Forge ADR-0229 D1.3, D1.6: only a run whose token says it
         // may have its deploy environment is given a binding.
-        let Some(workload) = execution
-            .workload_initiator
-            .as_ref()
-            .filter(|workload| workload.deploy_environment())
-        else {
+        let Some(workload) = workload.filter(|workload| workload.deploy_environment()) else {
             return Ok(None);
         };
         let Some(sub) = workload.src.get("sub").and_then(Value::as_str) else {
@@ -1883,6 +1871,17 @@ spec:
             pipeline: Value,
             deploy: Option<bool>,
         ) -> uuid::Uuid {
+            run_saying(h, sub, pipeline, deploy, Some("trunk")).await
+        }
+
+        /// As [`run_deploying`], its token's `run_on` claim `run_on`.
+        async fn run_saying(
+            h: &Harness,
+            sub: Option<String>,
+            pipeline: Value,
+            deploy: Option<bool>,
+            run_on: Option<&str>,
+        ) -> uuid::Uuid {
             let workflow = WorkflowParser::parse_yaml(WORKFLOW).unwrap();
             let id = uuid::Uuid::new_v4();
             let mut execution = WorkflowExecution::new(
@@ -1898,13 +1897,15 @@ spec:
                     revision: 1,
                 },
                 issuer: uuid::Uuid::new_v4(),
-                src: match deploy {
-                    Some(flag) => json!({
-                        "iss": "https://carbonforge.dev",
-                        "sub": sub,
-                        "deploy_environment": flag,
-                    }),
-                    None => json!({ "iss": "https://carbonforge.dev", "sub": sub }),
+                src: {
+                    let mut src = json!({ "iss": "https://carbonforge.dev", "sub": sub });
+                    if let Some(flag) = deploy {
+                        src["deploy_environment"] = json!(flag);
+                    }
+                    if let Some(on) = run_on {
+                        src["run_on"] = json!(on);
+                    }
+                    src
                 },
             });
             h.executions
@@ -2064,6 +2065,61 @@ spec:
                 .await
                 .unwrap()
                 .is_some());
+        }
+
+        /// Carbon Forge ADR-0217, Update of 2026-12-23, C1,
+        /// C4: a run whose token says it is a lane's, or does not say, is
+        /// given no binding though its input names no lane.
+        #[tokio::test]
+        async fn a_run_whose_token_does_not_say_trunk_gets_no_binding() {
+            let h = harness(Some("ghp_not-shown")).await;
+            for run_on in [Some("lane"), None] {
+                let run = run_saying(&h, Some(sub(TREE)), trunk(), Some(true), run_on).await;
+                assert_eq!(
+                    h.source
+                        .binding_for(&h.tenant, run, "nuclear-notes/app")
+                        .await
+                        .unwrap(),
+                    None,
+                    "{run_on:?}"
+                );
+            }
+        }
+
+        /// A run that carries a lane's code by its files, or because of the
+        /// run it was started from, is given no binding though its workload
+        /// is the trunk's.
+        #[tokio::test]
+        async fn a_run_that_carries_a_lanes_code_by_its_input_gets_no_binding() {
+            let h = harness(Some("ghp_not-shown")).await;
+            for (key, value) in [
+                ("aegis_started_from", json!({ "as": "lane" })),
+                (
+                    "trees",
+                    json!([{ "workspace": WORKSPACE, "path": "app", "lane": "feat/x" }]),
+                ),
+            ] {
+                let run = run(&h, Some(sub(TREE)), trunk()).await;
+                let mut execution = h
+                    .executions
+                    .find_by_id_for_tenant(&h.tenant, ExecutionId(run))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                execution.input[key] = value;
+                h.executions
+                    .save_for_tenant(&h.tenant, &execution)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    h.source
+                        .binding_for(&h.tenant, run, "nuclear-notes/app")
+                        .await
+                        .unwrap(),
+                    None,
+                    "{key}"
+                );
+            }
         }
 
         #[tokio::test]

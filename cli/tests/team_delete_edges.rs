@@ -24,6 +24,7 @@ use aegis_orchestrator_core::domain::cluster::NodePeerStatus;
 use aegis_orchestrator_core::domain::edge::{
     EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeStatus,
 };
+use aegis_orchestrator_core::domain::edge_enrollment::TokenIssuedBy;
 use aegis_orchestrator_core::domain::shared_kernel::{NodeId, TenantId};
 use aegis_orchestrator_core::domain::team::{TeamId, TeamRepository};
 use aegis_orchestrator_core::infrastructure::edge::PgEdgeDaemonRepository;
@@ -331,6 +332,112 @@ async fn revoking_an_edge_marks_it_revoked_and_blacklists_its_tokens() {
 
     edges.upsert(&edge).await.expect("enroll the node again");
     assert!(enrolled(&edges, &edge.node_id).await);
+
+    db.remove().await;
+}
+
+/// zaru ITEM-907: a machine's record names who had its token issued for as
+/// long as it is enrolled by that token: a new key keeps it, a revocation ends
+/// it, and the next enrollment replaces it, also by nobody known.
+#[tokio::test]
+async fn a_machine_names_who_enrolled_it_until_it_is_revoked_or_enrolled_again() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let edge = edge_of("t-2f1e0d9c-8b7a-4655-9443-3221100ffeed");
+    let by = |caller: &str| TokenIssuedBy {
+        caller: caller.to_string(),
+        door: "seal_session".to_string(),
+    };
+    let (first, second) = (by("person-1"), by("person-2"));
+    let until = Utc::now() + chrono::Duration::hours(1);
+
+    assert_eq!(edges.enrolled_by(&edge.node_id).await.unwrap(), None);
+    edges
+        .enroll(&edge, Some(&first), false)
+        .await
+        .expect("enroll");
+    edges
+        .rotate_key(&edge.node_id, &[8; 32], "a-token", until)
+        .await
+        .expect("rotate");
+    edges
+        .update_display_name(&edge.node_id, "person-2")
+        .await
+        .expect("rename");
+    assert_eq!(
+        edges.enrolled_by(&edge.node_id).await.unwrap(),
+        Some(first)
+    );
+
+    edges.revoke(&edge.node_id, until).await.expect("revoke");
+    assert_eq!(edges.enrolled_by(&edge.node_id).await.unwrap(), None);
+
+    edges
+        .enroll(&edge, Some(&second), false)
+        .await
+        .expect("enroll");
+    assert_eq!(
+        edges.enrolled_by(&edge.node_id).await.unwrap(),
+        Some(second)
+    );
+    edges.enroll(&edge, None, false).await.expect("enroll");
+    assert_eq!(edges.enrolled_by(&edge.node_id).await.unwrap(), None);
+
+    db.remove().await;
+}
+
+/// DEC-117 clause 10: a machine runs builds for as long as it is enrolled by a
+/// token made for that. What the host reports and a new key change nothing; a
+/// revocation ends it, and so does an enrollment by a token without it.
+#[tokio::test]
+async fn a_machine_runs_builds_while_it_is_enrolled_by_a_token_made_for_it() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let mut edge = edge_of("t-6c5d4e3f-2a1b-4c0d-9e8f-7a6b5c4d3e2f");
+    edge.capabilities.tags = vec!["linux".into()];
+    let until = Utc::now() + chrono::Duration::hours(1);
+
+    assert!(!edges.runs_builds(&edge.node_id).await.unwrap());
+    edges.enroll(&edge, None, false).await.expect("enroll");
+    let mut reported = edge.capabilities.clone();
+    reported.local_tools = vec!["runner".into()];
+    edges
+        .update_capabilities(&edge.node_id, &reported)
+        .await
+        .expect("the host's report");
+    assert!(
+        !edges.runs_builds(&edge.node_id).await.unwrap(),
+        "a host does not register itself for builds"
+    );
+
+    edges.enroll(&edge, None, true).await.expect("enroll");
+    edges
+        .rotate_key(&edge.node_id, &[8; 32], "a-token", until)
+        .await
+        .expect("rotate");
+    assert!(edges.runs_builds(&edge.node_id).await.unwrap());
+    let retagged = edges.update_tags(&edge.node_id, &["release".into()]).await;
+    assert!(retagged.is_err(), "its labels are its enrollment's");
+    let stored = edges.get(&edge.node_id).await.unwrap().unwrap();
+    assert_eq!(stored.capabilities.tags, ["linux"]);
+
+    edges.revoke(&edge.node_id, until).await.expect("revoke");
+    assert!(!edges.runs_builds(&edge.node_id).await.unwrap());
+    let kept: bool = sqlx::query_scalar("SELECT runs_builds FROM edge_daemons WHERE node_id = $1")
+        .bind(edge.node_id.0)
+        .fetch_one(&db.pool)
+        .await
+        .expect("the revoked row");
+    assert!(!kept, "a revocation ends it in the row too");
+
+    edges.enroll(&edge, None, true).await.expect("enroll");
+    assert!(edges.runs_builds(&edge.node_id).await.unwrap());
+    edges.enroll(&edge, None, false).await.expect("enroll");
+    assert!(!edges.runs_builds(&edge.node_id).await.unwrap());
 
     db.remove().await;
 }

@@ -11,10 +11,13 @@
 //! this order: the step's secrets are taken out, then the bytes are decoded,
 //! then the text is cut. Each stage carries what a piece left unfinished into
 //! the next one, so a secret or a character split over two pieces is whole
-//! when it is looked at, and a cut never meets a secret.
+//! when it is looked at, and a cut never meets a secret. Whoever follows the
+//! step while it runs is told the text before it is cut.
 
+use crate::domain::step_log::{LiveOutput, LogStream};
 use crate::domain::workspace_secrets::{scrubbed_as, SecretRef, SHORTEST_SCRUBBED};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 /// How much of the beginning of each stream a run's step keeps.
 const STEP_FIRST: usize = 64 * 1024;
@@ -32,6 +35,8 @@ pub struct KeptOutput {
     pub last: usize,
     /// The values that are never kept, each by the reference shown instead.
     pub secrets: HashMap<SecretRef, String>,
+    /// Who is told what the step prints and does while it runs.
+    pub live: Option<Arc<dyn LiveOutput>>,
 }
 
 impl std::fmt::Debug for KeptOutput {
@@ -52,7 +57,14 @@ impl KeptOutput {
             first: STEP_FIRST,
             last: STEP_LAST,
             secrets,
+            live: None,
         }
+    }
+
+    /// Tell `live` what the step prints and does while it runs.
+    pub fn told_to(mut self, live: Arc<dyn LiveOutput>) -> Self {
+        self.live = Some(live);
+        self
     }
 
     /// A program whose result is what it printed last.
@@ -61,6 +73,7 @@ impl KeptOutput {
             first: PLATFORM_STEP / 2,
             last: PLATFORM_STEP / 2,
             secrets: HashMap::new(),
+            live: None,
         }
     }
 
@@ -72,6 +85,7 @@ impl KeptOutput {
             first: PLATFORM_STEP,
             last: 0,
             secrets: HashMap::new(),
+            live: None,
         }
     }
 }
@@ -92,6 +106,8 @@ pub struct StreamCapture {
     decoder: Decoder,
     kept: Ends,
     written: u64,
+    live: Option<Arc<dyn LiveOutput>>,
+    stream: LogStream,
 }
 
 /// What was read of a stream.
@@ -104,12 +120,15 @@ pub struct CapturedStream {
 }
 
 impl StreamCapture {
-    pub fn new(keep: &KeptOutput) -> Self {
+    /// Read the step's `stream`.
+    pub fn of(keep: &KeptOutput, stream: LogStream) -> Self {
         Self {
             secrets: SecretFilter::new(&keep.secrets),
             decoder: Decoder::default(),
             kept: Ends::new(keep.first, keep.last),
             written: 0,
+            live: keep.live.clone(),
+            stream,
         }
     }
 
@@ -120,11 +139,18 @@ impl StreamCapture {
             secrets,
             decoder,
             kept,
+            live,
+            stream,
             ..
         } = self;
-        secrets.take(piece, &mut |bytes| {
-            decoder.take(bytes, &mut |text| kept.take(text))
-        });
+        let (live, stream) = (live.as_deref(), *stream);
+        let mut pass = |text: &str| {
+            if let Some(live) = live {
+                live.text(stream, text);
+            }
+            kept.take(text);
+        };
+        secrets.take(piece, &mut |bytes| decoder.take(bytes, &mut pass));
     }
 
     /// The stream has ended.
@@ -134,9 +160,17 @@ impl StreamCapture {
             mut decoder,
             mut kept,
             written,
+            live,
+            stream,
         } = self;
-        secrets.finish(&mut |bytes| decoder.take(bytes, &mut |text| kept.take(text)));
-        decoder.finish(&mut |text| kept.take(text));
+        let mut pass = |text: &str| {
+            if let Some(live) = &live {
+                live.text(stream, text);
+            }
+            kept.take(text);
+        };
+        secrets.finish(&mut |bytes| decoder.take(bytes, &mut pass));
+        decoder.finish(&mut pass);
         CapturedStream {
             text: kept.finish(),
             written,
@@ -399,12 +433,13 @@ mod tests {
                 .iter()
                 .map(|(name, value)| (SecretRef::parse(name).unwrap(), value.to_string()))
                 .collect(),
+            live: None,
         }
     }
 
     /// `output` as it is kept when it arrives in pieces of `size` bytes.
     fn captured(output: &[u8], size: usize, keep: &KeptOutput) -> String {
-        let mut stream = StreamCapture::new(keep);
+        let mut stream = StreamCapture::of(keep, LogStream::Stdout);
         for piece in output.chunks(size) {
             stream.take(piece);
         }
@@ -530,7 +565,7 @@ mod tests {
     fn a_stream_of_any_length_is_read_in_bounded_memory() {
         let secret = "k".repeat(5000);
         let keep = keep(64 * 1024, 192 * 1024, &[("ci#token", &secret)]);
-        let mut stream = StreamCapture::new(&keep);
+        let mut stream = StreamCapture::of(&keep, LogStream::Stdout);
         let piece = format!("{}\n", "k".repeat(4999)).repeat(4);
         for _ in 0..2000 {
             stream.take(piece.as_bytes());

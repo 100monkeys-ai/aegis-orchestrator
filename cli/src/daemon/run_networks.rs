@@ -8,6 +8,9 @@
 //! are removed when the run completes, fails or is cancelled. A node with
 //! no `network_layer` gives its steps no network layer, and every step is
 //! refused at its start, naming why.
+//!
+//! A run on an edge host has the same network layer, whose networks and
+//! sidecar the host makes ([`PlacedNetworks`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,6 +31,10 @@ use aegis_orchestrator_core::domain::node_config::{
 use aegis_orchestrator_core::domain::repository::{
     WorkflowExecutionRepository, WorkflowRepository,
 };
+use aegis_orchestrator_core::infrastructure::edge::edge_runs::EdgeRuns;
+use aegis_orchestrator_core::infrastructure::edge::placed_runs::{
+    EdgeRunsHere, NetworksOfHost, PlacedNetworks, RunNetworks,
+};
 use aegis_orchestrator_core::infrastructure::event_bus::{
     DomainEvent, EventBus, EventBusError, EventReceiver,
 };
@@ -35,7 +42,7 @@ use aegis_orchestrator_core::infrastructure::image_build::NoStepNetworks;
 use aegis_orchestrator_core::infrastructure::network_layer::nal::SystemResolver;
 use aegis_orchestrator_core::infrastructure::network_layer::run::{NalAttachment, RunNetworkLayer};
 use aegis_orchestrator_core::infrastructure::network_layer::steps::{
-    HarnessRunContexts, RecordRunContexts, RunStepNetworks,
+    HarnessRunContexts, RecordRunContexts, RunContexts, RunStepNetworks,
 };
 use aegis_orchestrator_core::infrastructure::network_layer::terminate::NodeTermination;
 use aegis_orchestrator_core::infrastructure::network_layer::{
@@ -47,12 +54,20 @@ use sqlx::{PgPool, Row};
 use tracing::{error, info, warn};
 
 /// The image a sidecar runs when the node names none: the orchestrator's
-/// own published image at this build's version.
+/// own published image of this build (AEGIS ADR-169 D8).
 pub fn default_sidecar_image() -> String {
-    format!(
-        "ghcr.io/100monkeys-ai/aegis-runtime:{}",
-        env!("CARGO_PKG_VERSION")
-    )
+    image_of_build(crate::daemon::handlers::daemon_release::BUILD_COMMIT)
+}
+
+/// The published image of the build made from `commit`: CI tags one
+/// `sha-<7 hex>` for each commit it publishes. A build that names no commit is
+/// a release's binary or a local one, and has the image of its version.
+fn image_of_build(commit: Option<&str>) -> String {
+    let tag = match commit.and_then(|commit| commit.get(..7)) {
+        Some(commit) => format!("sha-{commit}"),
+        None => env!("CARGO_PKG_VERSION").to_string(),
+    };
+    format!("ghcr.io/100monkeys-ai/aegis-runtime:{tag}")
 }
 
 /// The image that holds a networked image build's namespace (AEGIS ADR-174
@@ -189,6 +204,50 @@ async fn report_unknown_grant_contexts(
     Ok(())
 }
 
+/// The subnets a network layer of `config` gives its runs.
+fn subnet_pool(config: &NetworkLayerConfig) -> Result<SubnetPool> {
+    let pool = Subnet::parse(&config.subnet_pool).and_then(SubnetPool::new);
+    pool.map_err(|e| anyhow!("spec.network_layer.subnet_pool: {e}"))
+}
+
+fn internal_hosts(config: &NetworkLayerConfig) -> InternalHosts {
+    InternalHosts::new(&config.internal_hosts)
+        .with_own_addresses(config.own_addresses.iter().copied())
+}
+
+/// Where the sockets of the runs on edge hosts are: beside those of this
+/// node's own runs, where it has any.
+fn edge_run_root(config: &NetworkLayerConfig) -> std::path::PathBuf {
+    match &config.attach {
+        NalAttachConfig::Sidecar { run_root, .. } => std::path::Path::new(run_root).join("edge"),
+        NalAttachConfig::Container { .. } => std::env::temp_dir().join("aegis-edge-runs"),
+    }
+}
+
+/// The network layer of the runs on edge host `edge`, whose networks and
+/// sidecars are made by orders through `runs`. Each host has its own, so a
+/// slow one holds up no other's runs, and hosts share no subnets.
+fn edge_run_layer(
+    config: &NetworkLayerConfig,
+    runs: Arc<EdgeRuns>,
+    edge: uuid::Uuid,
+) -> Result<RunNetworkLayer> {
+    Ok(RunNetworkLayer::new(
+        runs.clone(),
+        Some(runs),
+        // The image and the user are the host's own choice.
+        NalAttachment::Sidecar {
+            image: String::new(),
+            user: String::new(),
+            run_root: edge_run_root(config).join(edge.simple().to_string()),
+        },
+        subnet_pool(config)?,
+        Arc::new(SystemResolver),
+        internal_hosts(config),
+        Arc::new(LoggedNetworkEvents),
+    ))
+}
+
 /// The node's run network layer, from `config`, on the engine `docker` asks.
 /// `engine_socket` is that engine's Unix socket, where the node names one.
 pub async fn run_network_layer(
@@ -196,11 +255,7 @@ pub async fn run_network_layer(
     docker: Docker,
     engine_socket: Option<&str>,
 ) -> Result<Arc<RunNetworkLayer>> {
-    let pool = SubnetPool::new(
-        Subnet::parse(&config.subnet_pool)
-            .map_err(|e| anyhow!("spec.network_layer.subnet_pool: {e}"))?,
-    )
-    .map_err(|e| anyhow!("spec.network_layer.subnet_pool: {e}"))?;
+    let pool = subnet_pool(config)?;
     let (attachment, sidecars) = match &config.attach {
         NalAttachConfig::Container { container } => (
             NalAttachment::Container {
@@ -228,16 +283,16 @@ pub async fn run_network_layer(
         attachment,
         pool,
         Arc::new(SystemResolver),
-        InternalHosts::new(&config.internal_hosts)
-            .with_own_addresses(config.own_addresses.iter().copied()),
+        internal_hosts(config),
         Arc::new(LoggedNetworkEvents),
     )))
 }
 
 /// Give `steps` the node's run network layer, and end each run's networks
-/// when it ends. Nothing with no `network_layer`. Answers the step networks
-/// an image build's `RUN` containers join (AEGIS ADR-174 D5): with no
-/// `network_layer`, none, so only a build with no network runs.
+/// when it ends. Nothing with no `network_layer`. A run that `edge_runs` has
+/// on an edge host is given its networks there. Answers the step networks an
+/// image build's `RUN` containers join (AEGIS ADR-174 D5), always this node's
+/// own: with no `network_layer`, none, so only a build with no network runs.
 #[allow(clippy::too_many_arguments)]
 pub async fn wire(
     config: Option<&NetworkLayerConfig>,
@@ -251,6 +306,7 @@ pub async fn wire(
     event_bus: &EventBus,
     steps: &Arc<RunContainerStepUseCase>,
     services: &Arc<StateServicesUseCase>,
+    edge_runs: &EdgeRunsHere,
 ) -> Result<Arc<dyn StepNetworks>> {
     // AEGIS ADR-169 D8: no network layer, no step.
     let Some(config) = config else {
@@ -275,10 +331,9 @@ pub async fn wire(
     }
     // A `tls: terminate` rule's secret is read as a step's own is (D3, AEGIS
     // ADR-172 D3).
-    layer.set_termination(
-        NodeTermination::new(node_ca_bundle()?.as_deref(), steps.run_secrets())
-            .map_err(|e| anyhow!("the network layer's TLS termination: {e}"))?,
-    );
+    let termination = NodeTermination::new(node_ca_bundle()?.as_deref(), steps.run_secrets())
+        .map_err(|e| anyhow!("the network layer's TLS termination: {e}"))?;
+    layer.set_termination(termination.clone());
     let presets = PresetCatalog::with_operator(&config.presets)
         .map_err(|e| anyhow!("spec.network_layer.presets: {e}"))?;
     let ceilings = ceilings_of(contexts);
@@ -300,23 +355,54 @@ pub async fn wire(
     if let Some(pool) = db {
         report_unknown_grant_contexts(pool, &ceilings).await?;
     }
-    let networks = Arc::new(
+    let run_contexts: Arc<dyn RunContexts> = Arc::new(HarnessRunContexts::new(
+        Arc::new(RecordRunContexts::new(
+            executions.clone(),
+            workflows,
+            db.cloned(),
+        )),
+        harnesses,
+    ));
+    let hosted = Arc::new(
         RunStepNetworks::new(
-            layer.clone(),
-            presets,
-            ceilings,
-            Arc::new(HarnessRunContexts::new(
-                Arc::new(RecordRunContexts::new(executions, workflows, db.cloned())),
-                harnesses,
-            )),
+            layer,
+            presets.clone(),
+            ceilings.clone(),
+            run_contexts.clone(),
         )
         .with_state_peers(services.peers()),
     );
+    let image_builds: Arc<dyn StepNetworks> = hosted.clone();
+    // DEC-117 clause 10: a run on an edge host is under the same policy, its
+    // networks made there. What a process that has since died left of such
+    // runs here is sockets alone.
+    let _ = std::fs::remove_dir_all(edge_run_root(config));
+    let on_host: NetworksOfHost = {
+        let (here, config, peers) = (edge_runs.clone(), config.clone(), services.peers());
+        Box::new(move |edge| {
+            let runs = here.get().ok_or("this server holds no run on an edge host")?;
+            let layer = edge_run_layer(&config, runs.clone(), edge).map_err(|e| e.to_string())?;
+            layer.set_termination(termination.clone());
+            let networks = RunStepNetworks::new(
+                Arc::new(layer),
+                presets.clone(),
+                ceilings.clone(),
+                run_contexts.clone(),
+            )
+            .with_state_peers(peers.clone());
+            Ok(Arc::new(networks) as Arc<dyn RunNetworks>)
+        })
+    };
+    let networks = Arc::new(PlacedNetworks::new(
+        hosted,
+        executions,
+        edge_runs.clone(),
+        on_host,
+    ));
     steps.set_step_networks(networks.clone());
-    let image_builds: Arc<dyn StepNetworks> = networks.clone();
     // A container state's services sit on the run's service network
     // (ADR-169, Update of 2026-12-19, where a service is declared).
-    services.set_service_networks(networks);
+    services.set_service_networks(networks.clone());
     let services = services.clone();
     // What no step comes back for is removed at its time limit. The first
     // sweep waits its turn, so that this node's harness children are taken up
@@ -343,7 +429,7 @@ pub async fn wire(
             }
             // So is a step's container the last process left.
             ended_steps.remove_left_of(run).await;
-            layer.end_run(run).await;
+            networks.end_run(run).await;
         }
     });
     info!("Run network layer initialized");
@@ -406,6 +492,24 @@ mod tests {
         assert_eq!(ends.next().await, Some(here.0));
         assert_eq!(ends.next().await, Some(there.0));
         assert_eq!(ends.next().await, None, "the bus is closed");
+    }
+
+    /// AEGIS ADR-169 D8: the sidecar is this build's own image. CI publishes
+    /// one for each commit of `main` as `sha-<7 hex>`, while the version in
+    /// Cargo.toml stays that of the last release, whose image can lack
+    /// `nal-forward` (zaru ITEM-907).
+    #[test]
+    fn a_sidecar_s_image_is_the_one_published_for_this_build() {
+        let image = |tag: &str| format!("ghcr.io/100monkeys-ai/aegis-runtime:{tag}");
+        let commit = "90b17c8c0123456789abcdef0123456789abcdef";
+        assert_eq!(super::image_of_build(Some(commit)), image("sha-90b17c8"));
+        // A release's binary and a local build carry no commit.
+        for none in [None, Some("")] {
+            assert_eq!(
+                super::image_of_build(none),
+                image(env!("CARGO_PKG_VERSION"))
+            );
+        }
     }
 
     /// zaru ITEM-1792: a containerised orchestrator (the core pod's runtime

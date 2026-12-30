@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aegis_orchestrator_core::application::harness_service::{
-    HarnessError, HarnessProposedRuns, HarnessSecretReaders, HarnessService, HarnessServiceDeps,
-    RecordedHarnessRoots, SpawnHarness,
+    HarnessError, HarnessProposedRuns, HarnessRoots, HarnessSecretReaders, HarnessService,
+    HarnessServiceDeps, RecordedHarnessRoots, SpawnHarness,
 };
 use aegis_orchestrator_core::application::nfs_gateway::NfsVolumeRegistry;
 use aegis_orchestrator_core::application::run_container_step::StepNetworks;
@@ -725,6 +725,76 @@ async fn a_person_is_a_parent_only_when_they_asked_for_the_spawn() {
             refused.contains("is not who asked for this spawn"),
             "{refused}"
         );
+    }
+}
+
+/// An execution a machine started outside a workflow run is no parent; one a
+/// person started is.
+#[tokio::test]
+async fn an_execution_a_machine_started_outside_a_run_starts_no_harness_child() {
+    use aegis_orchestrator_core::domain::agent::AgentId;
+    use aegis_orchestrator_core::domain::execution::{Execution, ExecutionInput};
+    use aegis_orchestrator_core::domain::repository::ExecutionRepository;
+    use aegis_orchestrator_core::domain::workload_identity_exchange::{
+        MachineTokenBinding, WorkloadInitiator,
+    };
+    let executions = Arc::new(InMemoryExecutionRepository::new());
+    let roots = RecordedHarnessRoots {
+        harnesses: Arc::new(InMemoryHarnessRepository::new()),
+        executions: executions.clone(),
+        workflow_executions: Arc::new(InMemoryWorkflowExecutionRepository::new()),
+        tenant_contexts: None,
+    };
+    let workload = WorkloadInitiator {
+        binding: MachineTokenBinding {
+            id: uuid::Uuid::new_v4(),
+            revision: 1,
+        },
+        issuer: uuid::Uuid::new_v4(),
+        src: serde_json::json!({}),
+    };
+    let machine = workload.identity(&workload.subject(&tenant()), &tenant());
+    for (starter, recorded, admitted) in [
+        (person(), None, true),
+        (machine.clone(), Some(workload), false),
+        (machine, None, false),
+    ] {
+        let mut execution = Execution::new(
+            AgentId::new(),
+            ExecutionInput {
+                intent: None,
+                input: serde_json::json!({}),
+                workspace_volume_id: None,
+                workspace_volume_mount_path: None,
+                workspace_remote_path: None,
+                workflow_execution_id: None,
+                attachments: Vec::new(),
+            },
+            1,
+            "zaru-pro".to_string(),
+        );
+        execution.tenant_id = tenant();
+        execution.initiating_user_sub = Some(starter.sub);
+        execution.initiating_user_kind = Some(starter.identity_kind);
+        execution.workload_initiator = recorded;
+        executions
+            .save_for_tenant(&tenant(), &execution)
+            .await
+            .unwrap();
+        let root = roots
+            .root_of(
+                &tenant(),
+                &HarnessParent::Execution { id: execution.id.0 },
+                None,
+            )
+            .await;
+        match root {
+            Ok(_) => assert!(admitted),
+            Err(HarnessError::Refused(why)) => {
+                assert!(!admitted && why.contains("outside a workflow run"), "{why}");
+            }
+            Err(e) => panic!("{e:?}"),
+        }
     }
 }
 

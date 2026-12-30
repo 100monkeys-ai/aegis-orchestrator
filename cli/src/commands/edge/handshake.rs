@@ -61,6 +61,8 @@ pub struct HandshakeOutcome {
     /// caller pins in the state directory. `None` when the controller sent
     /// none: the enrolment then fails.
     pub controller_keys: Option<String>,
+    /// The enrollment token was made for a machine that runs builds.
+    pub runs_builds: bool,
 }
 
 /// Subset of enrollment-JWT claims the CLI needs to drive the handshake.
@@ -81,6 +83,8 @@ pub struct EnrollmentClaims {
     pub tid: String,
     /// `cep` — controller endpoint to dial.
     pub cep: String,
+    /// The token was made for a machine that runs its workspace's builds.
+    pub runs_builds: bool,
 }
 
 /// Decode the enrollment JWT's payload without verifying the signature.
@@ -97,11 +101,14 @@ pub fn decode_enrollment_claims(jwt: &str) -> Result<EnrollmentClaims> {
     struct C {
         tid: String,
         cep: String,
+        #[serde(default)]
+        runs_builds: bool,
     }
     let c: C = serde_json::from_slice(&payload).context("parse enrollment-JWT claims (tid/cep)")?;
     Ok(EnrollmentClaims {
         tid: c.tid,
         cep: c.cep,
+        runs_builds: c.runs_builds,
     })
 }
 
@@ -214,6 +221,7 @@ pub async fn run_attest_and_challenge(
         node_security_token: challenge_resp.node_security_token.into(),
         expires_at,
         controller_keys,
+        runs_builds: claims.runs_builds,
     })
 }
 
@@ -290,6 +298,10 @@ fn map_challenge_status(status: Status) -> anyhow::Error {
 ///   the same source, but we re-write it here to make the post-handshake
 ///   step idempotent on re-enrollment.
 ///
+/// A token made for a machine that runs builds also sets
+/// `spec.cluster.edge.runner`, so that nobody edits the file (DEC-117 clause
+/// 16). Any other token leaves that setting as it is.
+///
 /// Writes are atomic (same-directory tempfile + `rename`) and re-runnable —
 /// running enroll a second time replaces the values rather than duplicating
 /// them.
@@ -331,6 +343,12 @@ pub fn persist_handshake_outcome_to_config(
             serde_yaml::Value::String("tenant_id".to_string()),
             serde_yaml::Value::String(outcome.tenant_id.clone()),
         );
+        if outcome.runs_builds {
+            edge.insert(
+                serde_yaml::Value::String("runner".to_string()),
+                serde_yaml::Value::Bool(true),
+            );
+        }
     }
 
     let new_body = serde_yaml::to_string(&doc)
@@ -377,6 +395,7 @@ mod tests {
             node_security_token: "Mk7-handshake-token-marker".into(),
             expires_at: None,
             controller_keys: None,
+            runs_builds: false,
         };
         let printed = format!("{outcome:?}");
         assert!(
@@ -462,7 +481,40 @@ mod tests {
             node_security_token: "header.payload.sig".into(),
             expires_at: None,
             controller_keys: None,
+            runs_builds: false,
         }
+    }
+
+    #[test]
+    fn the_token_says_whether_the_machine_runs_builds() {
+        let builds = make_jwt(r#"{"tid":"t","cep":"c:443","runs_builds":true}"#);
+        assert!(decode_enrollment_claims(&builds).unwrap().runs_builds);
+        let plain = make_jwt(r#"{"tid":"t","cep":"c:443"}"#);
+        assert!(!decode_enrollment_claims(&plain).unwrap().runs_builds);
+    }
+
+    /// DEC-117 clause 16: nobody edits a file to make a machine a runner. A
+    /// token without builds leaves the host's own setting as it is.
+    #[test]
+    fn an_enrollment_for_builds_turns_the_runner_on_in_the_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_pre_handshake_config(tmp.path(), "controller.example:443");
+        let runner = || {
+            let body = std::fs::read_to_string(tmp.path().join("aegis-config.yaml")).unwrap();
+            let doc: serde_yaml::Value = serde_yaml::from_str(&body).unwrap();
+            doc["spec"]["cluster"]["edge"]["runner"].as_bool()
+        };
+        let mut outcome = make_outcome("u-abc", "controller.example:443");
+        persist_handshake_outcome_to_config(tmp.path(), &outcome).unwrap();
+        assert_eq!(runner(), None);
+
+        outcome.runs_builds = true;
+        persist_handshake_outcome_to_config(tmp.path(), &outcome).unwrap();
+        assert_eq!(runner(), Some(true));
+
+        outcome.runs_builds = false;
+        persist_handshake_outcome_to_config(tmp.path(), &outcome).unwrap();
+        assert_eq!(runner(), Some(true));
     }
 
     #[test]

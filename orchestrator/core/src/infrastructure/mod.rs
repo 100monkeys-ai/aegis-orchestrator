@@ -37,6 +37,7 @@
 
 pub mod aegis_cluster_proto;
 pub mod aegis_cortex_proto;
+pub mod aegis_edge_run_proto;
 pub mod aegis_remote_storage_proto;
 pub mod aegis_runtime_proto;
 pub mod agent_manifest_parser;

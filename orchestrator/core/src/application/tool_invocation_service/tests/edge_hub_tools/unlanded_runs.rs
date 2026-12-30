@@ -1,0 +1,422 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! What an agent of a run may do with the workspace's states and hosts, by
+//! where the run's files come from (Carbon Forge ADR-0217 D2.4 and its Update
+//! of 2026-12-23, ADR-0229 D1.3).
+
+use super::super::super::approval_gate_tests::{harness_workload, security_context};
+use super::*;
+use crate::application::tool_approval_service::ToolApprovalService;
+use crate::domain::execution::STARTED_FROM_INPUT_KEY;
+use crate::domain::tool_approval::{RequestPage, ToolApprovalDecision, ToolApprovalRequest};
+
+const CONTEXT: &str = "gate-test-context";
+
+const PLAIN: &str = "  resources:\n    - { id: motd, kind: file, path: /etc/motd, content: hi }\n";
+
+const WITH_A_SECRET: &str = r#"  resources:
+    - { id: conf, kind: file, path: /etc/conf, content: "((secret.token))" }
+  secrets: { token: "web#token" }
+"#;
+
+/// An agent of a run of ALICE's. The workspace holds the host states `motd`,
+/// which names no secret, and `conf`, which names one.
+struct AnAgent {
+    w: World,
+    gate: Arc<ToolApprovalService>,
+    host: NodeId,
+    execution: Execution,
+    run: WorkflowExecution,
+}
+
+/// An agent of a run whose stored input is `input` and whose token said `src`.
+async fn agent_of(input: Value, src: Value) -> AnAgent {
+    let gate = approvals();
+    let mut w = world_with(None, Some(gate.clone()));
+    let host = edge(&tenant(ALICE), &[]);
+    w.edges.upsert(&host).await.unwrap();
+    let fields = [("token".to_string(), "Mk9-token-value".to_string())].into();
+    w.host_states
+        .put_secret(&tenant(ALICE), "web", fields)
+        .await
+        .unwrap();
+    for (name, rest) in [("motd", PLAIN), ("conf", WITH_A_SECRET)] {
+        let yaml = manifest(name, host.node_id, rest);
+        w.host_states
+            .register(&tenant(ALICE), &yaml, ALICE)
+            .await
+            .unwrap();
+    }
+    let id = ExecutionId(run_with_input(&w, ALICE, input).await);
+    let mut run = w
+        .runs
+        .find_by_id_for_tenant(&tenant(ALICE), id)
+        .await
+        .unwrap()
+        .unwrap();
+    run.workload_initiator = Some(workload(src));
+    w.runs.save_for_tenant(&tenant(ALICE), &run).await.unwrap();
+    let agent = test_agent_with_tools(&[]);
+    let mut execution = Execution::new_with_id(
+        ExecutionId::new(),
+        agent.id,
+        ExecutionInput {
+            intent: None,
+            input: json!({}),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: Some(id.0),
+            attachments: Vec::new(),
+        },
+        5,
+        CONTEXT.to_string(),
+    );
+    execution.tenant_id = tenant(ALICE);
+    execution.initiating_user_sub = Some(ALICE.to_string());
+    let contexts =
+        crate::infrastructure::security_context::InMemorySecurityContextRepository::new();
+    contexts.save(security_context("aegis.*")).await.unwrap();
+    w.service.security_context_repo = Arc::new(contexts);
+    w.service.agent_lifecycle = Arc::new(FilteringAgentLifecycleService { agent, owner: None });
+    w.service.execution_service = Arc::new(LogsTestExecutionService {
+        execution: execution.clone(),
+    });
+    AnAgent {
+        w,
+        gate,
+        host: host.node_id,
+        execution,
+        run,
+    }
+}
+
+fn manifest(name: &str, host: NodeId, rest: &str) -> String {
+    format!(
+        "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: {name} }}\nspec:\n  \
+         target: {{ Node: {host} }}\n{rest}"
+    )
+}
+
+fn workload(src: Value) -> crate::domain::workload_identity_exchange::WorkloadInitiator {
+    let mut workload = harness_workload();
+    workload.src = src;
+    workload
+}
+
+fn on_a_lane() -> Value {
+    json!({ "carbon_pipeline": { "tree": "app", "lane": "feat/x" } })
+}
+
+impl AnAgent {
+    /// The agent as one that an agent of the run started: it is in no run
+    /// itself and has the run's workload.
+    fn in_no_run(mut self) -> Self {
+        self.execution.input.workflow_execution_id = None;
+        self.execution.workload_initiator = self.run.workload_initiator.clone();
+        self.w.service.execution_service = Arc::new(LogsTestExecutionService {
+            execution: self.execution.clone(),
+        });
+        self
+    }
+
+    /// The agent as one a person's own run, or an agent of it, started: it is
+    /// in no run, acts for no workload and was started from what `mark` says.
+    fn started_from(mut self, mark: Value) -> Self {
+        self.execution.input.workflow_execution_id = None;
+        self.execution.input.input = json!({ STARTED_FROM_INPUT_KEY: mark });
+        self.w.service.execution_service = Arc::new(LogsTestExecutionService {
+            execution: self.execution.clone(),
+        });
+        self
+    }
+
+    /// What the agent's call of `tool` answers: the refusal's text as `Err`.
+    async fn calls(&self, tool: &str, args: Value) -> Result<Value, String> {
+        let answer = self
+            .w
+            .service
+            .invoke_tool_internal(
+                &self.execution.agent_id,
+                self.execution.id,
+                tenant(ALICE),
+                1,
+                Vec::new(),
+                tool.to_string(),
+                args,
+            )
+            .await;
+        match answer {
+            Ok(ToolInvocationResult::Direct(v)) => Ok(v),
+            Ok(other) => panic!("{tool} answered {other:?}"),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn is_refused(&self, tool: &str, args: Value) -> bool {
+        let refused = format!("{tool} is refused: ");
+        match self.calls(tool, args).await {
+            Ok(_) => false,
+            Err(e) => e.contains(&refused),
+        }
+    }
+
+    async fn cards(&self) -> Vec<ToolApprovalRequest> {
+        self.gate.list_all(None, RequestPage::ALL).await.unwrap()
+    }
+}
+
+/// An agent of a proposed run, or of a shadow run, changes no state and no
+/// host, and nobody is asked about it. It still reads.
+#[tokio::test]
+async fn an_agent_of_a_proposed_or_a_shadow_run_changes_no_state_and_no_host() {
+    let proposed = json!({ "carbon_pipeline": { "proposed": true } });
+    let shadow = json!({
+        "run_event": "content.landed",
+        "run_on": "trunk",
+        "deploy_environment": false,
+    });
+    for (input, src) in [(proposed, pipeline_on("trunk")), (json!({}), shadow)] {
+        let case = format!("{input} {src}");
+        let agent = agent_of(input, src).await;
+        for tool in [
+            "aegis.host_state.create",
+            "aegis.host_state.update",
+            "aegis.host_state.plan",
+            "aegis.host_state.apply",
+            "aegis.host_state.archive",
+            "aegis.provider_state.create",
+            "aegis.provider_state.apply",
+            "aegis.provider_state.provider.put",
+            "aegis.edge.fleet.invoke",
+            "aegis.edge.daemon.release",
+            "aegis.edge.spoke.bootstrap",
+            "aegis.edge.host.revoke",
+        ] {
+            let args = json!({ "name": "motd" });
+            assert!(agent.is_refused(tool, args).await, "{case} {tool}");
+        }
+        for (tool, args) in [
+            ("aegis.host_state.list", json!({})),
+            ("aegis.host_state.get", json!({ "name": "motd" })),
+        ] {
+            assert!(agent.calls(tool, args).await.is_ok(), "{case} {tool}");
+        }
+        assert!(agent.cards().await.is_empty(), "{case}");
+    }
+}
+
+/// An agent of a run on a lane plans and applies no host state that names a
+/// secret. One that names none is planned, and its apply waits at the gate.
+#[tokio::test]
+async fn an_agent_of_a_run_on_a_lane_uses_no_state_that_names_a_secret() {
+    for (input, src) in [
+        (on_a_lane(), pipeline_on("trunk")),
+        (json!({}), pipeline_on("lane")),
+        (json!({}), json!({ "run_event": "manual" })),
+    ] {
+        let case = format!("{input} {src}");
+        let agent = agent_of(input, src).await;
+        for tool in ["aegis.host_state.plan", "aegis.host_state.apply"] {
+            let args = json!({ "name": "conf" });
+            assert!(agent.is_refused(tool, args).await, "{case} {tool}");
+        }
+        assert!(agent.cards().await.is_empty(), "{case}");
+
+        let args = json!({ "name": "motd" });
+        let plan = "aegis.host_state.plan";
+        assert!(!agent.is_refused(plan, args.clone()).await, "{case}");
+        let asked = agent.calls("aegis.host_state.apply", args).await.unwrap();
+        assert_eq!(asked["status"], "approval_pending", "{case}: {asked}");
+    }
+}
+
+/// An agent of a run on the trunk is asked about as before.
+#[tokio::test]
+async fn an_agent_of_a_run_on_the_trunk_waits_at_the_gate() {
+    let agent = agent_of(json!({}), pipeline_on("trunk")).await;
+    let args = json!({ "name": "conf" });
+    let asked = agent.calls("aegis.host_state.apply", args).await.unwrap();
+    assert_eq!(asked["status"], "approval_pending", "{asked}");
+}
+
+/// An agent in no run is held by the workload it acts for: one of a lane's run
+/// uses no state that names a secret.
+#[tokio::test]
+async fn an_agent_in_no_run_is_held_by_the_lane_of_its_workload() {
+    let agent = agent_of(json!({}), pipeline_on("lane")).await.in_no_run();
+    for tool in ["aegis.host_state.plan", "aegis.host_state.apply"] {
+        let args = json!({ "name": "conf" });
+        assert!(agent.is_refused(tool, args).await, "{tool}");
+    }
+    assert!(agent.cards().await.is_empty());
+
+    let args = json!({ "name": "motd" });
+    let asked = agent.calls("aegis.host_state.apply", args).await.unwrap();
+    assert_eq!(asked["status"], "approval_pending", "{asked}");
+    let card = agent.cards().await.remove(0);
+    assert_eq!(
+        card.arguments["asked_from"],
+        "a run that is not known to run landed files"
+    );
+}
+
+/// One whose workload runs a lane's own pipeline file, or shadows the old CI,
+/// changes no state and no host.
+#[tokio::test]
+async fn an_agent_in_no_run_of_a_proposed_or_a_shadow_workload_changes_nothing() {
+    let mut own_file = pipeline_on("lane");
+    own_file["iss"] = json!(crate::domain::workload_identity::CARBON_FORGE_ISSUER);
+    own_file["sub"] = json!("carbon-forge:instance:i:workspace:w:tree:app:pipeline:ci");
+    own_file["pipeline_from"] = json!("lane");
+    let shadow = json!({
+        "run_event": "content.landed",
+        "run_on": "trunk",
+        "deploy_environment": false,
+    });
+    for src in [own_file, shadow] {
+        let case = src.to_string();
+        let agent = agent_of(json!({}), src).await.in_no_run();
+        for tool in [
+            "aegis.host_state.create",
+            "aegis.host_state.apply",
+            "aegis.provider_state.apply",
+            "aegis.edge.fleet.invoke",
+        ] {
+            let args = json!({ "name": "motd" });
+            assert!(agent.is_refused(tool, args).await, "{case} {tool}");
+        }
+        assert!(agent.cards().await.is_empty(), "{case}");
+    }
+}
+
+/// An agent that was started from a run on a lane, or from a proposed or a
+/// shadow run, is held as that run is. What cannot be read counts as a lane.
+#[tokio::test]
+async fn an_agent_is_held_as_the_run_it_was_started_from() {
+    let person = json!({ "run_event": "manual", "run_on": "trunk" });
+    let lane = json!({ "as": "lane", "lane": "feat/x" });
+    for mark in [lane, json!({ "as": "other" }), json!(true)] {
+        let agent = agent_of(json!({}), person.clone()).await;
+        let agent = agent.started_from(mark.clone());
+        for tool in ["aegis.host_state.plan", "aegis.host_state.apply"] {
+            let args = json!({ "name": "conf" });
+            assert!(agent.is_refused(tool, args).await, "{mark} {tool}");
+        }
+        assert!(agent.cards().await.is_empty(), "{mark}");
+        let args = json!({ "name": "motd" });
+        agent.calls("aegis.host_state.apply", args).await.unwrap();
+        let card = agent.cards().await.remove(0);
+        let shown = card.arguments["asked_from"].as_str().unwrap_or_default();
+        let named = mark.get("lane").is_some();
+        assert_eq!(shown.contains("the lane \"feat/x\""), named, "{shown}");
+        assert!(!shown.is_empty(), "{mark}");
+    }
+    for (held_as, said) in [
+        ("proposed", "this run is a proposed change"),
+        ("shadow", "this run shadows its tree's old CI"),
+    ] {
+        let agent = agent_of(json!({}), person.clone()).await;
+        let agent = agent.started_from(json!({ "as": held_as }));
+        for tool in ["aegis.host_state.create", "aegis.edge.fleet.invoke"] {
+            let args = json!({ "name": "motd" });
+            assert!(
+                agent.is_refused(tool, args.clone()).await,
+                "{held_as} {tool}"
+            );
+            let refused = agent.calls(tool, args).await.unwrap_err();
+            assert!(refused.contains(said), "{held_as} {tool}: {refused}");
+        }
+        assert!(agent.cards().await.is_empty(), "{held_as}");
+    }
+}
+
+/// One whose workload runs the trunk's files, or is another issuer's, is
+/// asked about as before.
+#[tokio::test]
+async fn an_agent_in_no_run_of_a_workload_on_the_trunk_waits_at_the_gate() {
+    for src in [pipeline_on("trunk"), harness_workload().src] {
+        let case = src.to_string();
+        let agent = agent_of(json!({}), src).await.in_no_run();
+        let args = json!({ "name": "conf" });
+        let plan = "aegis.host_state.plan";
+        assert!(!agent.is_refused(plan, args.clone()).await, "{case}");
+        let asked = agent.calls("aegis.host_state.apply", args).await.unwrap();
+        assert_eq!(asked["status"], "approval_pending", "{case}: {asked}");
+        let card = agent.cards().await.remove(0);
+        assert!(card.arguments.get("asked_from").is_none(), "{case}");
+    }
+}
+
+/// A run whose record is not there could be any run.
+#[tokio::test]
+async fn an_agent_whose_run_has_no_record_changes_nothing() {
+    let mut agent = agent_of(json!({}), pipeline_on("trunk")).await;
+    agent.execution.input.workflow_execution_id = Some(uuid::Uuid::new_v4());
+    agent.w.service.execution_service = Arc::new(LogsTestExecutionService {
+        execution: agent.execution.clone(),
+    });
+    let args = json!({ "name": "motd" });
+    assert!(agent.is_refused("aegis.host_state.apply", args).await);
+    assert!(agent.cards().await.is_empty());
+}
+
+/// The card of an agent's call says when its run is a lane's, and which, and
+/// never what the caller wrote there itself.
+#[tokio::test]
+async fn the_card_says_which_lane_the_call_comes_from() {
+    let named = "the lane \"feat/x\", whose files nobody has reviewed";
+    let unnamed = "a run that is not known to run landed files";
+    let trees = json!({ "trees": [{ "workspace": "w", "path": "app", "lane": "feat/x" }] });
+    for (input, src, said) in [
+        (on_a_lane(), pipeline_on("lane"), Some(named)),
+        (trees, pipeline_on("trunk"), Some(named)),
+        (json!({}), pipeline_on("lane"), Some(unnamed)),
+        (json!({}), pipeline_on("trunk"), None),
+    ] {
+        let case = format!("{input} {src}");
+        let agent = agent_of(input, src).await;
+        let args = json!({ "name": "motd", "asked_from": "the trunk" });
+        agent.calls("aegis.host_state.apply", args).await.unwrap();
+        let card = agent.cards().await.remove(0);
+        let shown = card.arguments.get("asked_from").and_then(Value::as_str);
+        assert_eq!(shown, said, "{case}");
+    }
+}
+
+/// Where the run's files come from is read again when a person says yes.
+#[tokio::test]
+async fn an_approved_call_reads_its_runs_origin_again() {
+    let mut agent = agent_of(json!({}), pipeline_on("trunk")).await;
+    let (guard, seen) = hub(&agent.w, agent.host, installed);
+    let args = json!({ "name": "conf" });
+    agent.calls("aegis.host_state.apply", args).await.unwrap();
+    let card = agent.cards().await.remove(0);
+    agent.run.workload_initiator = Some(workload(pipeline_on("lane")));
+    agent
+        .w
+        .runs
+        .save_for_tenant(&tenant(ALICE), &agent.run)
+        .await
+        .unwrap();
+
+    agent
+        .gate
+        .decide(
+            card.id,
+            &tenant(ALICE),
+            ALICE,
+            ToolApprovalDecision::Once,
+            &agent.w.service,
+        )
+        .await
+        .unwrap();
+
+    let error = agent.cards().await.remove(0).error.unwrap_or_default();
+    assert!(
+        error.contains("aegis.host_state.apply is refused: "),
+        "{error}"
+    );
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
+}

@@ -3072,8 +3072,17 @@ async fn workflow_execution_tools_list_and_get() {
         Arc::new(crate::infrastructure::event_bus::EventBus::new(1024)),
         None,
     )
-    .with_workflow_repository(workflow_repo)
-    .with_workflow_execution_repo(workflow_execution_repo);
+    .with_workflow_repository(workflow_repo.clone())
+    .with_workflow_execution_repo(workflow_execution_repo.clone())
+    .with_run_steps(Arc::new(
+        crate::application::run_steps::RunStepsReader::new(
+            workflow_execution_repo,
+            workflow_repo,
+            Arc::new(
+                crate::infrastructure::repositories::postgres_step_logs::InMemoryStepLogs::default(),
+            ),
+        ),
+    ));
 
     let mut list_args = serde_json::json!({
         "workflow_id": workflow.id.to_string(),
@@ -3091,6 +3100,22 @@ async fn workflow_execution_tools_list_and_get() {
         list_payload["executions"][0]["execution_id"],
         execution.id.to_string()
     );
+    assert!(list_payload["executions"][0]["origin"]["kind"].is_string());
+
+    let mut active_args = serde_json::json!({ "active": true });
+    let active = service
+        .invoke_aegis_workflow_execution_list_tool(&mut active_args, &test_tenant_scope())
+        .await
+        .expect("the active runs should be listed");
+    let ToolInvocationResult::Direct(active) = active else {
+        panic!("expected direct list payload");
+    };
+    let is_active = matches!(
+        execution.status,
+        crate::domain::execution::ExecutionStatus::Pending
+            | crate::domain::execution::ExecutionStatus::Running
+    );
+    assert_eq!(active["count"], usize::from(is_active));
 
     let mut get_args = serde_json::json!({
         "execution_id": execution.id.to_string(),
@@ -3129,6 +3154,39 @@ async fn workflow_execution_tools_list_and_get() {
         status_payload["execution"]["execution_id"],
         execution.id.to_string()
     );
+
+    // zaru ITEM-2054: the run's steps, without its input and blackboard; and
+    // a log that is not of the run is not found.
+    let mut steps_args = serde_json::json!({
+        "execution_id": execution.id.to_string(),
+        "view": "steps",
+    });
+    let steps_result = service
+        .invoke_aegis_workflow_status_tool(&mut steps_args, &test_tenant_scope())
+        .await
+        .expect("the steps should return a result");
+    let ToolInvocationResult::Direct(steps) = steps_result else {
+        panic!("expected direct steps payload");
+    };
+    assert_eq!(steps["tool"], "aegis.workflow.status");
+    assert_eq!(steps["execution_id"], execution.id.to_string());
+    assert_eq!(
+        steps["steps"].as_array().map(Vec::len),
+        Some(workflow.spec.states.len())
+    );
+    assert!(steps.get("execution").is_none());
+    let mut log_args = serde_json::json!({
+        "execution_id": execution.id.to_string(),
+        "log": uuid::Uuid::new_v4().to_string(),
+    });
+    let log_result = service
+        .invoke_aegis_workflow_logs_tool(&mut log_args, &test_tenant_scope())
+        .await
+        .expect("the log should return a result");
+    let ToolInvocationResult::Direct(log) = log_result else {
+        panic!("expected direct log payload");
+    };
+    assert_eq!(log["error"], "This run has no such log");
 }
 
 #[tokio::test]

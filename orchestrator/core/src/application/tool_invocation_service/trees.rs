@@ -52,9 +52,9 @@ use crate::domain::execution_token::{
 };
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::run_tree::{
-    blob_mismatch, file_mode_of, lane_in_conflict, lane_moved, lane_not_open, parse_run_trees,
-    sha256_hex, unified_diff, FileChange, RunTree, RunTreeError, RunTrees, TreeBlob,
-    RUN_HOLDS_NO_TREE, TREES_INPUT_KEY,
+    blob_mismatch, checkout_blobs, file_mode_of, lane_in_conflict, lane_moved, lane_not_open,
+    parse_run_trees, sha256_hex, unified_diff, CheckoutFile, FileChange, RunTree, RunTreeError,
+    RunTreeFiles, RunTrees, TreeBlob, CHECKOUT_TREE_MAX_BYTES, RUN_HOLDS_NO_TREE, TREES_INPUT_KEY,
 };
 use crate::domain::seal_session::{CallerAnswer, SealSessionError};
 use crate::domain::secrets::SensitiveString;
@@ -1206,6 +1206,25 @@ impl ToolInvocationService {
                 return Err(SealSessionError::InvalidArguments(sentence.clone())
                     .answered(CallerAnswer::RemoteToolError(sentence)));
             }
+            // AEGIS ADR-149 C2: while the start copies the tree, every page is
+            // read at the pinned composition. Once the tree has its volume the
+            // run's own writes move the lane, so no later read is held to it.
+            if let (Some(pinned), None) = (&tree.composition_hash, &tree.volume_id) {
+                let read = page
+                    .get("composition_hash")
+                    .and_then(Value::as_str)
+                    .filter(|hash| !hash.is_empty())
+                    .ok_or_else(|| {
+                        SealSessionError::InternalError(format!(
+                            "trees.materialize on the lane '{lane}' answered no composition_hash"
+                        ))
+                    })?;
+                if read != pinned {
+                    let sentence = lane_moved(lane, pinned, read);
+                    return Err(SealSessionError::InvalidArguments(sentence.clone())
+                        .answered(CallerAnswer::RemoteToolError(sentence)));
+                }
+            }
         }
         let listed: Vec<ManifestEntry> = serde_json::from_value(
             page.get("entries").cloned().unwrap_or(json!([])),
@@ -1359,12 +1378,17 @@ impl ToolInvocationService {
         Ok(copied)
     }
 
-    /// The composition hash of the lane `lane` as `lanes.export` answers it,
-    /// read carrying `carries`: the person's binding (AEGIS ADR-149 C2), or
-    /// the token Carbon Forge granted the issuer for a workload's run (AEGIS
-    /// ADR-147 Update `issuer-mint-2026-12-22`). Each read is timed in the
-    /// run's start span: an export composes the lane's whole diff.
-    async fn lane_composition(
+    /// The composition hash of the lane `lane` now, refused unless the lane is
+    /// open and free of conflict. Read carrying `carries`: the person's
+    /// binding (AEGIS ADR-149 C2), or the token Carbon Forge granted the
+    /// issuer for a workload's run (AEGIS ADR-147 Update
+    /// `issuer-mint-2026-12-22`). Each read is timed in the run's start span.
+    ///
+    /// `lanes.get` answers the lane's status, conflicts and composition
+    /// together. `lanes.export` answers the same hash and builds the lane's
+    /// whole diff for it, which on a large lane outlasts the gateway's limit
+    /// (zaru ITEM-2487).
+    async fn open_lane_composition(
         &self,
         run: uuid::Uuid,
         tenant_id: &TenantId,
@@ -1374,13 +1398,13 @@ impl ToolInvocationService {
         carries: CallCredential,
     ) -> Result<String, RunTreeError> {
         let started = std::time::Instant::now();
-        let exported = self
+        let got = self
             .carbon_forge_carrying(
                 run,
                 tenant_id,
                 acting,
-                "lanes.export",
-                json!({ "workspace": workspace, "lane": lane }),
+                "lanes.get",
+                json!({ "workspace": workspace, "label": lane }),
                 carries,
             )
             .await;
@@ -1389,20 +1413,35 @@ impl ToolInvocationService {
             workflow_execution_id = %run,
             lane = %lane,
             elapsed_ms,
-            "A run's lane composition was read with lanes.export"
+            "A run's lane was read"
         );
-        let exported = exported.map_err(|e| match step_refusal(&e) {
+        let got = got.map_err(|e| match step_refusal(&e) {
             Some(sentence) => RunTreeError::Refused(sentence),
-            None => RunTreeError::Failed(format!("reading the lane's composition failed: {e}")),
+            None => RunTreeError::Failed(format!("reading the run's lane failed: {e}")),
         })?;
-        exported
-            .get("composition_hash")
+        let status = got
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if status != "open" {
+            return Err(RunTreeError::Refused(lane_not_open(lane, status)));
+        }
+        let Some(conflicts) = got.get("conflicts").and_then(Value::as_array) else {
+            return Err(RunTreeError::Failed(format!(
+                "Carbon Forge's lanes.get of the lane '{lane}' answered no list of conflicts"
+            )));
+        };
+        if !conflicts.is_empty() {
+            let sentence = lane_in_conflict(lane, &got["conflicts"]);
+            return Err(RunTreeError::Refused(sentence));
+        }
+        got.get("composition_hash")
             .and_then(Value::as_str)
             .filter(|hash| !hash.is_empty())
             .map(str::to_string)
             .ok_or_else(|| {
                 RunTreeError::Failed(format!(
-                    "Carbon Forge's lanes.export of the lane '{lane}' answered no composition_hash"
+                    "Carbon Forge's lanes.get of the lane '{lane}' answered no composition_hash"
                 ))
             })
     }
@@ -1639,11 +1678,11 @@ impl ToolInvocationService {
                 .buffered(TREE_READERS)
                 .try_collect()
                 .await?;
-            // AEGIS ADR-149 C2: the lane read is the composition pinned
-            // before the mint, or the start is refused.
+            // AEGIS ADR-149 C2: the lane read is still open at the
+            // composition pinned before the mint, or the start is refused.
             if let (Some(lane), Some(before)) = (&tree.lane, &tree.composition_hash) {
                 let after = self
-                    .lane_composition(run, tenant_id, acting, &tree.workspace, lane, carries)
+                    .open_lane_composition(run, tenant_id, acting, &tree.workspace, lane, carries)
                     .await?;
                 if &after != before {
                     return Err(RunTreeError::Refused(lane_moved(lane, before, &after)));
@@ -1884,10 +1923,7 @@ impl ToolInvocationService {
         run: uuid::Uuid,
         step: &Value,
     ) -> Result<Vec<Value>, String> {
-        use crate::domain::run_tree::{
-            checkout_blobs, checkout_digest, Checkout, CheckoutFile, CHECKOUT_TREE_MAX_BYTES,
-        };
-        use base64::Engine as _;
+        use crate::domain::run_tree::{files_digest, Checkout};
         let step = step
             .as_object()
             .ok_or("host.checkout's args must be a JSON object of paths, dest and owner")?;
@@ -1916,6 +1952,38 @@ impl ToolInvocationService {
             .get("owner")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let (tree, files) = self.files_to_send(tenant_id, run, &paths).await?;
+        let checkout = Checkout {
+            dest,
+            owner,
+            files_sha256: files_digest(&files),
+            files,
+            tree: Some(json!({
+                "workspace": tree.workspace,
+                "path": tree.path,
+                "revision": tree.revision,
+                "lane": tree.lane,
+                "composition_hash": tree.composition_hash,
+            })),
+            part: None,
+        };
+        checkout
+            .in_parts()?
+            .iter()
+            .map(|part| serde_json::to_value(part).map_err(|e| e.to_string()))
+            .collect()
+    }
+
+    /// The files of the run `run`'s tree at `paths`, as a host is sent them,
+    /// and the tree they are of: each read back from its volume and checked
+    /// against the blob its start verified. Refused where they are more than
+    /// is sent to a host.
+    async fn files_to_send(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        paths: &[String],
+    ) -> Result<(RunTree, Vec<CheckoutFile>), String> {
         let tree = match self.tree_of_run(tenant_id, run).await {
             Ok(Ok(tree)) => tree,
             Ok(Err(sentence)) => return Err(sentence),
@@ -1932,14 +2000,15 @@ impl ToolInvocationService {
         let root = volume_root(&volume)?;
         let mut files = Vec::new();
         let mut total = 0;
-        for blob in checkout_blobs(&tree.tree, &paths)? {
+        for blob in checkout_blobs(&tree.tree, paths)? {
             let at = format!("{root}/{}", blob.path);
             let bytes = read_file(self.fsal.storage_provider().as_ref(), &at).await?;
             crate::domain::run_tree::verify_tree_file(blob, &bytes)?;
             total += bytes.len();
             if total > CHECKOUT_TREE_MAX_BYTES {
                 return Err(format!(
-                    "the files host.checkout would send pass {CHECKOUT_TREE_MAX_BYTES} bytes: name fewer paths"
+                    "the files of the run's tree to send pass {CHECKOUT_TREE_MAX_BYTES} bytes, \
+                     the most a host is sent: name fewer paths, or use a smaller tree"
                 ));
             }
             files.push(CheckoutFile {
@@ -1949,30 +2018,7 @@ impl ToolInvocationService {
                 content_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
             });
         }
-        let files_sha256 = checkout_digest(
-            files
-                .iter()
-                .map(|f| (f.path.as_str(), f.mode.as_str(), f.sha256.as_str())),
-        );
-        let checkout = Checkout {
-            dest,
-            owner,
-            files,
-            files_sha256,
-            tree: Some(json!({
-                "workspace": tree.tree.workspace,
-                "path": tree.tree.path,
-                "revision": tree.tree.revision,
-                "lane": tree.tree.lane,
-                "composition_hash": tree.tree.composition_hash,
-            })),
-            part: None,
-        };
-        checkout
-            .in_parts()?
-            .iter()
-            .map(|part| serde_json::to_value(part).map_err(|e| e.to_string()))
-            .collect()
+        Ok((tree.tree, files))
     }
 
     /// One of carbon-forge's own steps on the run's tree (AEGIS ADR-147 C3,
@@ -2980,29 +3026,8 @@ impl ToolInvocationService {
         tree: &RunTree,
         lane: &str,
     ) -> Result<(), RunTreeError> {
-        let got = self
-            .carbon_forge_carrying(
-                run,
-                tenant_id,
-                acting,
-                "lanes.get",
-                json!({ "workspace": tree.workspace, "label": lane }),
-                CallCredential::ExecutionToken,
-            )
-            .await
-            .map_err(|e| match step_refusal(&e) {
-                Some(sentence) => RunTreeError::Refused(sentence),
-                None => RunTreeError::Failed(format!("reading the run's lane failed: {e}")),
-            })?;
-        let status = got
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        if status != "open" {
-            return Err(RunTreeError::Refused(lane_not_open(lane, status)));
-        }
         let composition = self
-            .lane_composition(
+            .open_lane_composition(
                 run,
                 tenant_id,
                 acting,
@@ -3456,28 +3481,8 @@ impl RunTrees for ToolInvocationService {
             self.remote_tool_former_names
                 .execution_contexts(contexts.clone()),
         );
-        let got = self
-            .carbon_forge_with_binding(
-                run,
-                tenant_id,
-                &acting,
-                "lanes.get",
-                json!({ "workspace": tree.workspace, "label": lane }),
-            )
-            .await
-            .map_err(|e| match step_refusal(&e) {
-                Some(sentence) => RunTreeError::Refused(sentence),
-                None => RunTreeError::Failed(format!("reading the run's lane failed: {e}")),
-            })?;
-        let status = got
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        if status != "open" {
-            return Err(RunTreeError::Refused(lane_not_open(&lane, status)));
-        }
         let composition = self
-            .lane_composition(
+            .open_lane_composition(
                 run,
                 tenant_id,
                 &acting,
@@ -3592,6 +3597,21 @@ impl RunTrees for ToolInvocationService {
 
     fn release_execution(&self, execution: ExecutionId) {
         self.volume_registry.deregister_execution(execution);
+    }
+}
+
+/// The files an edge host is sent for a run's containers (AEGIS ADR-117,
+/// Update of 2026-12-23, item 5): the run's whole tree.
+#[async_trait::async_trait]
+impl RunTreeFiles for ToolInvocationService {
+    async fn verified_files_of(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+    ) -> Result<Vec<CheckoutFile>, String> {
+        let whole = [".".to_string()];
+        let (_, files) = self.files_to_send(tenant_id, run, &whole).await?;
+        Ok(files)
     }
 }
 

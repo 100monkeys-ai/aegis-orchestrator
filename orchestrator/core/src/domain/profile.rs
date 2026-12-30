@@ -504,8 +504,9 @@ mod tests {
     /// ITEM-1268 (ADR-140, Update of 2026-12-22): `@aegis:carbon-pipelines`,
     /// a profile's "Use for Carbon pipelines", admits exactly the tools
     /// Carbon Forge's pipeline client calls, `aegis.workflow.run`,
-    /// `aegis.workflow.status` and `aegis.workflow.cancel` (DEC-140 clause
-    /// 16), and no other `aegis` tool; a list without it admits none.
+    /// `aegis.workflow.status`, `aegis.workflow.cancel` and
+    /// `aegis.workflow.logs` (DEC-140 clause 16), and no other `aegis` tool; a
+    /// list without it admits none.
     #[test]
     fn the_carbon_pipelines_entry_admits_exactly_the_pipeline_tools() {
         let entry =
@@ -522,6 +523,7 @@ mod tests {
                 .collect();
         let pipeline = [
             "aegis.workflow.cancel",
+            "aegis.workflow.logs",
             "aegis.workflow.run",
             "aegis.workflow.status",
         ];

@@ -792,6 +792,12 @@ pub struct SealSession {
     /// profile, which reaches no connection.
     pub attested_by: AttestingCredential,
 
+    /// The client the person signed in with, when their own session token
+    /// attested the session: the verified token's `azp`, never a request
+    /// body's. `None` for every other credential, for a token that names no
+    /// client and for a session attested before it was recorded.
+    pub sign_in_client: Option<String>,
+
     /// The workload behind the session when a machine token attested it
     /// (AEGIS ADR-164 W6): its binding, re-read at this revision on every
     /// call, and the source claims its gated calls show their approvers.
@@ -833,6 +839,7 @@ impl SealSession {
             tenant_id,
             operator_escalation: None,
             attested_by: AttestingCredential::ApiKey { profile: None },
+            sign_in_client: None,
             workload: None,
             status: SessionStatus::Active,
             created_at: now,
@@ -851,6 +858,12 @@ impl SealSession {
     /// (c)).
     pub fn with_attesting_credential(mut self, credential: AttestingCredential) -> Self {
         self.attested_by = credential;
+        self
+    }
+
+    /// Record the client the person signed in with, or that none is known.
+    pub fn with_sign_in_client(mut self, client: Option<String>) -> Self {
+        self.sign_in_client = client;
         self
     }
 

@@ -10,6 +10,7 @@
 use super::*;
 
 mod host_state_card;
+mod unlanded_runs;
 
 use crate::application::edge::dispatch_to_edge::DispatchToEdgeService;
 use crate::application::edge::fleet::{EdgeFleetResolver, FleetDispatcher, FleetRegistry};
@@ -71,7 +72,11 @@ fn scope(sub: &str) -> TenantScope {
 }
 
 #[derive(Default)]
-struct Edges(parking_lot::Mutex<Vec<EdgeDaemon>>);
+struct Edges(
+    parking_lot::Mutex<Vec<EdgeDaemon>>,
+    /// The hosts whose enrolment token was made with "Runs builds".
+    parking_lot::Mutex<std::collections::HashSet<NodeId>>,
+);
 
 #[async_trait]
 impl EdgeDaemonRepository for Edges {
@@ -106,6 +111,9 @@ impl EdgeDaemonRepository for Edges {
     }
     async fn record_heartbeat(&self, _: &NodeId) -> anyhow::Result<()> {
         Ok(())
+    }
+    async fn runs_builds(&self, id: &NodeId) -> anyhow::Result<bool> {
+        Ok(self.1.lock().contains(id))
     }
     async fn update_tags(&self, id: &NodeId, tags: &[String]) -> anyhow::Result<()> {
         for e in self.0.lock().iter_mut().filter(|e| &e.node_id == id) {
@@ -321,7 +329,6 @@ fn world_with(
         dispatcher.clone(),
         Arc::new(crate::application::edge::fleet::CancelFleetService::new(
             fleets.clone(),
-            registry.clone(),
         )),
     );
     let secrets = Arc::new(
@@ -486,6 +493,24 @@ fn installed(_: &str, args: &Value) -> Value {
         "install": { "node_id": ENROLLED, "echo": args["enrollment_token"] },
         "ssh_session": { "spoke": args["spoke"]["name"] },
     })
+}
+
+/// An enrollment token asked for by `sub` in `tenant`, on their own sign-in at
+/// the action's own route.
+async fn enroll_on_the_page(w: &World, sub: &str, tenant: &TenantId) -> Value {
+    let id = identity(sub);
+    let scope = TenantScope::new(tenant.clone(), identity(sub).identity_kind)
+        .with_own_sign_in_at_route(true);
+    let tool = "aegis.edge.enrollment.issue";
+    let mut args = json!({ "issued_to": "laptop" });
+    match w
+        .service
+        .invoke_aegis_edge_spoke_tool(tool, &mut args, ExecutionId::new(), Some(&id), &scope)
+        .await
+    {
+        Ok(ToolInvocationResult::Direct(v)) => v,
+        other => panic!("{tool} answered {other:?}"),
+    }
 }
 
 async fn call(w: &World, sub: &str, tool: &str, mut args: Value) -> Value {
@@ -2181,6 +2206,187 @@ async fn an_approved_host_state_apply_step_reads_the_role_again() {
     assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
 }
 
+/// A step applying a host state as `args` say, in a run of the team's on
+/// `input` whose workload's token said `src`: the run and the step's answer.
+async fn apply_step_of_workload(
+    w: &World,
+    team: &TenantId,
+    input: Value,
+    src: Value,
+    args: Value,
+) -> (ExecutionId, super::super::host_states::HostActionAnswer) {
+    let own = ExecutionId(run_of(w, ALICE).await);
+    let mut run = w
+        .runs
+        .find_by_id_for_tenant(&tenant(ALICE), own)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut workload = super::super::approval_gate_tests::harness_workload();
+    workload.src = src;
+    run.id = ExecutionId::new();
+    run.tenant_id = team.clone();
+    run.input = input;
+    run.initiating_user_sub = Some(workload.subject(team));
+    run.workload_initiator = Some(workload);
+    w.runs.save_for_tenant(team, &run).await.unwrap();
+    let args = args.to_string();
+    let answer = w
+        .service
+        .run_host_action(team, run.id.0, None, "host_state_apply", &args)
+        .await;
+    (run.id, answer)
+}
+
+/// The claims of a pipeline's run on `run_on`, asked for by hand.
+fn pipeline_on(run_on: &str) -> Value {
+    json!({ "run_event": "manual", "run_on": run_on, "deploy_environment": true })
+}
+
+/// The host state `conf` of the team's, whose file holds a secret.
+async fn save_a_state_with_a_secret(w: &World, team: &TenantId, node: NodeId) {
+    let fields = [("token".to_string(), "Mk9-token-value".to_string())].into();
+    w.host_states.put_secret(team, "web", fields).await.unwrap();
+    let manifest = format!(
+        "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: conf }}\nspec:\n  \
+         target: {{ Node: {node} }}\n  resources:\n    \
+         - {{ id: conf, kind: file, path: /etc/conf, content: \"((secret.token))\" }}\n  \
+         secrets: {{ token: \"web#token\" }}\n"
+    );
+    let args = json!({ "manifest_yaml": manifest });
+    let saved = host_state_in_team(w, ALICE, team, "aegis.host_state.create", args).await;
+    assert_eq!(saved["host_state"]["version"], 1, "{saved}");
+}
+
+/// A proposed run and a shadow run apply no host state. A run on a lane, or
+/// one whose token does not say where its files come from, makes no version
+/// of one, by a file of its tree or by `vars`, and applies none that names a
+/// secret. Each is refused before anyone is asked. A run on the trunk waits at
+/// the gate, and so does a lane's for a saved state that names no secret.
+#[tokio::test]
+async fn a_host_state_apply_step_is_held_to_where_its_runs_files_come_from() {
+    let (w, team, gate, node) = team_with_a_host_state().await;
+    save_a_state_with_a_secret(&w, &team, node).await;
+    let (guard, seen) = hub(&w, node, installed);
+    let secret = json!({ "name": "conf" });
+    let silent = json!({ "run_event": "manual" });
+    let saved = json!({ "name": "motd" });
+    let file = json!({ "name": "motd", "path": "host-states/motd.yaml" });
+    let vars = json!({ "name": "motd", "vars": "{\"tag\":\"2\"}" });
+    let proposed = json!({ "carbon_pipeline": { "proposed": true } });
+    let on_a_lane = json!({ "carbon_pipeline": { "tree": "app", "lane": "feat/x" } });
+    let shadow = json!({
+        "run_event": "content.landed",
+        "run_on": "trunk",
+        "deploy_environment": false,
+    });
+
+    for (input, src, args) in [
+        (proposed, pipeline_on("trunk"), &saved),
+        (json!({}), shadow, &saved),
+        (on_a_lane, pipeline_on("trunk"), &file),
+        (json!({}), pipeline_on("lane"), &file),
+        (json!({}), pipeline_on("lane"), &vars),
+        (json!({}), pipeline_on("lane"), &secret),
+        (json!({}), silent.clone(), &file),
+        (json!({}), silent, &secret),
+    ] {
+        let case = format!("{input} {src} {args}");
+        let (_, refused) = apply_step_of_workload(&w, &team, input, src, args.clone()).await;
+        assert!(!refused.ok, "{case}");
+        let sentence = refused.sentence.unwrap_or_default();
+        assert!(sentence.starts_with("This run "), "{case}: {sentence}");
+    }
+    let asked = gate
+        .list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap();
+    assert!(asked.is_empty(), "no person was asked");
+
+    for (run_on, args) in [("trunk", &saved), ("trunk", &secret), ("lane", &saved)] {
+        let src = pipeline_on(run_on);
+        let (_, answer) = apply_step_of_workload(&w, &team, json!({}), src, args.clone()).await;
+        assert!(
+            answer.result["approval_pending"]["approval_id"].is_string(),
+            "{run_on} {args}: {:?} {}",
+            answer.sentence,
+            answer.result
+        );
+    }
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
+}
+
+/// Where the run's files come from is read again when the step runs on its
+/// approval.
+#[tokio::test]
+async fn an_approved_host_state_apply_step_reads_its_runs_origin_again() {
+    let (w, team, gate, node) = team_with_a_host_state().await;
+    save_a_state_with_a_secret(&w, &team, node).await;
+    let (guard, seen) = hub(&w, node, installed);
+    let args = json!({ "name": "conf" });
+    let (_, pending) =
+        apply_step_of_workload(&w, &team, json!({}), pipeline_on("trunk"), args.clone()).await;
+    assert!(
+        pending.result.get("approval_pending").is_some(),
+        "{:?} {}",
+        pending.sentence,
+        pending.result
+    );
+    let mut request = gate
+        .list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap()
+        .remove(0);
+    let (run, _) = apply_step_of_workload(&w, &team, json!({}), pipeline_on("lane"), args).await;
+    request.execution_id = run;
+    request.user_sub = super::super::approval_gate_tests::harness_workload().subject(&team);
+
+    let answer = w
+        .service
+        .workflow_host_action_on_approval(&request)
+        .await
+        .expect("a workflow's own step")
+        .expect("an answer");
+    assert_eq!(answer["ok"], false, "{answer}");
+    let sentence = answer["sentence"].as_str().unwrap_or_default();
+    assert!(sentence.contains("names a secret"), "{answer}");
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
+}
+
+/// A step whose run cannot be read when it is approved is not run.
+#[tokio::test]
+async fn an_approved_step_of_a_run_that_cannot_be_read_is_not_run() {
+    let (mut w, team, gate, node) = team_with_a_host_state().await;
+    let (guard, seen) = hub(&w, node, installed);
+    apply_step_in_team(&w, &team, ALICE, false).await;
+    let request = gate
+        .list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap()
+        .remove(0);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(50))
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    w.service = w.service.with_workflow_execution_repo(Arc::new(
+        crate::infrastructure::repositories::postgres_workflow_execution::PostgresWorkflowExecutionRepository::new(pool),
+    ));
+
+    let answer = w
+        .service
+        .workflow_host_action_on_approval(&request)
+        .await
+        .expect("a workflow's own step")
+        .expect("an answer");
+    assert_eq!(answer["ok"], false, "{answer}");
+    let sentence = answer["sentence"].as_str().unwrap_or_default();
+    assert!(sentence.contains("could not be read"), "{answer}");
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
+}
+
 /// Each member a spoke of the other's hub, with its pinned host key.
 async fn trust(w: &World, sub: &str, a: NodeId, b: NodeId) {
     for (hub, member, name) in [(a, b, "b-by-a"), (b, a, "a-by-b")] {
@@ -2724,13 +2930,7 @@ async fn the_host_group_ring_and_enrollment_tools_act_in_the_callers_tenant_only
     let w = world();
 
     // An enrollment token, issued on the orchestrator's SEAL attestation.
-    let issued = call(
-        &w,
-        ALICE,
-        "aegis.edge.enrollment.issue",
-        json!({ "issued_to": "laptop" }),
-    )
-    .await;
+    let issued = enroll_on_the_page(&w, ALICE, &tenant(ALICE)).await;
     assert_eq!(issued["token"], TOKEN_MARKER, "{issued}");
     assert_eq!(
         issued["controller_endpoint"], "controller:50051",
@@ -2932,7 +3132,6 @@ async fn a_fleet_call_runs_under_the_id_its_caller_names_and_one_in_flight_is_re
             fleet_command_id: in_flight,
             tenant_id: tenant(BOB),
             cancel_tx,
-            per_node_command_ids: dashmap::DashMap::new(),
         });
     let alice = identity(ALICE);
     let refused = w
@@ -4128,28 +4327,14 @@ async fn a_host_state_change_with_no_identity_is_refused_in_a_team() {
 #[tokio::test]
 async fn only_a_teams_owner_or_admin_is_issued_an_enrolment_token_in_the_team() {
     let (w, team) = team_world();
-    let refused = call_in_team(
-        &w,
-        CAROL,
-        &team,
-        "aegis.edge.enrollment.issue",
-        json!({ "issued_to": "laptop" }),
-    )
-    .await;
+    let refused = enroll_on_the_page(&w, CAROL, &team).await;
     let sentence = refused["error"].as_str().unwrap_or_default();
     assert!(sentence.contains("owner or an admin"), "{refused}");
     assert!(refused.get("token").is_none(), "{refused}");
     assert!(w.issuer.tenants().is_empty());
 
     for who in [ALICE, BOB] {
-        let issued = call_in_team(
-            &w,
-            who,
-            &team,
-            "aegis.edge.enrollment.issue",
-            json!({ "issued_to": "laptop" }),
-        )
-        .await;
+        let issued = enroll_on_the_page(&w, who, &team).await;
         assert_eq!(issued["token"], TOKEN_MARKER, "{who}: {issued}");
     }
     assert_eq!(w.issuer.tenants(), vec![team.clone(), team]);
@@ -4516,6 +4701,47 @@ async fn an_edge_change_with_no_identity_is_refused_in_a_team() {
         let sentence = refused["error"].as_str().unwrap_or_default();
         assert!(sentence.contains("owner or an admin"), "{tool}: {refused}");
     }
+}
+
+/// DEC-117 clause 10: the labels of a machine that runs builds are chosen
+/// with its enrolment token. The host tool changes none of them, also for the
+/// team's owner, and nothing else of the same call is written; the machine's
+/// name still changes, and a host that runs no builds is tagged as before.
+#[tokio::test]
+async fn a_machine_that_runs_builds_keeps_the_labels_of_its_enrolment() {
+    const TOOL: &str = "aegis.edge.host.update";
+    let (w, team) = team_world();
+    let mut runner = edge(&team, &["runner"]);
+    runner.capabilities.tags = vec!["linux".into()];
+    let node = runner.node_id.to_string();
+    w.edges.upsert(&runner).await.unwrap();
+    w.edges.1.lock().insert(runner.node_id);
+
+    for change in [
+        json!({ "add_tags": ["release"] }),
+        json!({ "remove_tags": ["linux"] }),
+        json!({ "tags": ["release"] }),
+    ] {
+        let mut args = change.clone();
+        args["node_id"] = json!(node);
+        args["name"] = json!("renamed");
+        let refused = call_in_team(&w, ALICE, &team, TOOL, args).await;
+        let sentence = refused["error"].as_str().unwrap_or_default();
+        assert!(sentence.contains("runs builds"), "{change}: {refused}");
+        let kept = w.edges.get(&runner.node_id).await.unwrap().unwrap();
+        assert_eq!(kept.capabilities.tags, ["linux"], "{change}");
+        assert_eq!(kept.display_name, "edge", "{change}");
+    }
+
+    let same = json!({ "node_id": node, "name": "builder", "tags": ["linux"] });
+    let renamed = call_in_team(&w, ALICE, &team, TOOL, same).await;
+    assert_eq!(renamed["host"]["name"], "builder", "{renamed}");
+
+    let other = edge(&team, &[]);
+    w.edges.upsert(&other).await.unwrap();
+    let tag = json!({ "node_id": other.node_id.to_string(), "add_tags": ["release"] });
+    let tagged = call_in_team(&w, ALICE, &team, TOOL, tag).await;
+    assert_eq!(tagged["host"]["tags"], json!(["release"]), "{tagged}");
 }
 
 /// A bootstrap issues an enrolment token too: a plain member is refused it

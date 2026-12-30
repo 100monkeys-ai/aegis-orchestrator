@@ -1618,10 +1618,22 @@ impl AgentManifest {
         self.validate()?;
         // aegis-architecture ITEM-229: a schema that references anything
         // outside itself is refused when it is written, never stored.
-        if let Some(refusal) = self.spec.input_schema.as_ref().and_then(|schema| {
-            crate::domain::schema_reference::external_reference_refusal("spec.input_schema", schema)
-        }) {
-            return Err(refusal);
+        // So is one whose check would take too much work (ITEM-534), here and
+        // in a validation step.
+        let input = self.spec.input_schema.iter();
+        let steps = self.spec.execution.iter();
+        let steps = steps.flat_map(|e| [&e.validation, &e.tool_validation]);
+        let output = steps.flatten().flatten().filter_map(|step| match step {
+            ValidatorSpec::JsonSchema { schema, .. } => Some(schema),
+            _ => None,
+        });
+        for (field, schema) in input
+            .map(|schema| ("spec.input_schema", schema))
+            .chain(output.map(|schema| ("spec.execution", schema)))
+        {
+            if let Some(refusal) = crate::domain::schema_reference::schema_refusal(field, schema) {
+                return Err(refusal);
+            }
         }
         for volume in &self.spec.volumes {
             volume
@@ -1717,6 +1729,27 @@ mod tests {
         let mut manifest = make_manifest("schema-agent");
         manifest.spec.input_schema = Some(schema);
         manifest
+    }
+
+    /// aegis-architecture ITEM-534: a schema whose check would never end is
+    /// refused when it is deployed, as an input's and as a validation step's.
+    #[test]
+    fn a_schema_that_goes_round_in_place_is_refused_at_deploy() {
+        let schema = serde_json::json!({ "not": { "$ref": "#" } });
+        let step = serde_json::json!({
+            "validation": [{ "type": "json_schema", "schema": schema }]
+        });
+        let mut validated = make_manifest("schema-agent");
+        validated.spec.execution = Some(serde_json::from_value(step).unwrap());
+        for (manifest, field) in [
+            (with_input_schema(schema), "spec.input_schema:"),
+            (validated, "spec.execution:"),
+        ] {
+            let refused = manifest
+                .validate_for_tenant(&TenantId::consumer(), &TenantHostPaths::default())
+                .expect_err("a schema that goes round in place is refused");
+            assert!(refused.starts_with(field), "{refused}");
+        }
     }
 
     /// aegis-architecture ITEM-229: an agent whose input_schema references

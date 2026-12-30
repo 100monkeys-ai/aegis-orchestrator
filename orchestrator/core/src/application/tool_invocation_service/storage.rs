@@ -1809,6 +1809,44 @@ impl ToolInvocationService {
         }))
     }
 
+    /// The workload that started the run the call `execution_id` makes is part
+    /// of (DEC-117 clause 16): the calling agent's run, or that of one it was
+    /// started under. `None` for a call of no such run. A record that cannot
+    /// be read refuses the call. Whether the run is a lane's is said by the
+    /// mark that `say_started_from` writes.
+    pub(super) async fn workload_behind_call(
+        &self,
+        execution_id: crate::domain::execution::ExecutionId,
+    ) -> Result<
+        Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+        SealSessionError,
+    > {
+        let mut next = Some(execution_id);
+        while let Some(id) = next {
+            let Some(execution) = self.execution_record(id).await? else {
+                return Ok(None);
+            };
+            if let Some(run) = execution.input.workflow_execution_id {
+                let run = crate::domain::execution::ExecutionId(run);
+                let found = match self.workflow_execution_repo.as_ref() {
+                    Some(runs) => runs.find_by_id_for_tenant(&execution.tenant_id, run).await,
+                    None => Ok(None),
+                };
+                let found = found.map_err(|e| {
+                    SealSessionError::InternalError(format!("{RUN_RECORD_UNREADABLE}: {e}"))
+                })?;
+                return Ok(found
+                    .and_then(|run| run.workload_initiator)
+                    .or(execution.workload_initiator));
+            }
+            if execution.workload_initiator.is_some() {
+                return Ok(execution.workload_initiator);
+            }
+            next = execution.hierarchy.parent_execution_id;
+        }
+        Ok(None)
+    }
+
     /// The profile a run's gated step is held to: a workflow run's record's,
     /// else an agent execution's. A record that cannot be read is refused
     /// with the sentence, never read as no profile (aegis-architecture

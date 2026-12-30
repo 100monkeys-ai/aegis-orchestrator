@@ -1,9 +1,11 @@
+use super::pattern_search::Search;
 use crate::application::nfs_gateway::NfsVolumeRegistry;
 use crate::application::tool_invocation_service::ToolInvocationResult;
 use crate::domain::execution::ExecutionId;
 use crate::domain::fsal::FsalError;
 use crate::domain::fsal::{AegisFSAL, AegisFileHandle, CreateFsalFileRequest};
 use crate::domain::seal_session::{CallerAnswer, InternalFailure, SealSessionError};
+use crate::domain::shared_kernel::{TenantId, VolumeId};
 use crate::domain::storage::StorageError;
 use serde_json::Value;
 use std::path::Path;
@@ -947,11 +949,8 @@ async fn invoke_grep(
     let path_arg = args.get("path").and_then(|v| v.as_str()).unwrap_or("/");
     let path = to_volume_relative(&vol_ctx.mount_point, path_arg);
 
-    // Parse regex
-    let regex = regex::Regex::new(pattern_str)
-        .map_err(|e| SealSessionError::InvalidArguments(format!("Invalid regex pattern: {e}")))?;
-
-    let mut matches = Vec::new();
+    let tenant = tenant_of(fsal, vol_ctx.volume_id).await;
+    let mut search = Search::begin("fs.grep", "regex", pattern_str.to_string(), tenant).await?;
     let handle = AegisFileHandle::new(vol_ctx.execution_id, vol_ctx.volume_id, "/");
 
     // A file path searches that file: listing it as a directory fails, and
@@ -972,34 +971,17 @@ async fn invoke_grep(
             .read(&handle, &path, &vol_ctx.policy, 0, 10 * 1024 * 1024)
             .await
             .map_err(|e| fsal_refusal("fs.grep", "FSAL read error", path_arg, e))?;
-        if let Ok(content) = String::from_utf8(data) {
-            for (i, line) in content.lines().enumerate() {
-                if regex.is_match(line) {
-                    matches.push(serde_json::json!({
-                        "file": path,
-                        "line_number": i + 1,
-                        "line": line.trim()
-                    }));
-                    if matches.len() > 1000 {
-                        break;
-                    }
-                }
-            }
-        }
-        return Ok(ToolInvocationResult::Direct(serde_json::json!({
-            "status": "success",
-            "matches": matches,
-            "count": matches.len()
-        })));
+        search.look_into(&path, data).await;
+        return Ok(search.answer());
     }
 
     // We will do a recursive walk using AegisFSAL
     let mut stack = vec![path];
 
     while let Some(current_dir) = stack.pop() {
-        if matches.len() > 1000 {
+        if search.is_over() {
             break;
-        } // safety limit
+        }
 
         let entries = match fsal
             .readdir(
@@ -1027,35 +1009,33 @@ async fn invoke_grep(
             if entry.file_type == crate::domain::storage::FileType::Directory {
                 stack.push(full_path);
             } else if entry.file_type == crate::domain::storage::FileType::File {
+                if search.is_over() {
+                    break;
+                }
                 // Read file
                 if let Ok(data) = fsal
                     .read(&handle, &full_path, &vol_ctx.policy, 0, 10 * 1024 * 1024)
                     .await
                 {
-                    if let Ok(content) = String::from_utf8(data) {
-                        for (i, line) in content.lines().enumerate() {
-                            if regex.is_match(line) {
-                                matches.push(serde_json::json!({
-                                    "file": full_path,
-                                    "line_number": i + 1,
-                                    "line": line.trim()
-                                }));
-                                if matches.len() > 1000 {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    search.look_into(&full_path, data).await;
                 }
             }
         }
     }
 
-    Ok(ToolInvocationResult::Direct(serde_json::json!({
-        "status": "success",
-        "matches": matches,
-        "count": matches.len()
-    })))
+    Ok(search.answer())
+}
+
+/// The tenant whose volume this is: its searches take turns with one another.
+async fn tenant_of(fsal: &Arc<AegisFSAL>, volume_id: VolumeId) -> TenantId {
+    match fsal.volume_repository().find_by_id(volume_id).await {
+        Ok(Some(volume)) => volume.tenant_id,
+        Ok(None) => TenantId::system(),
+        Err(error) => {
+            tracing::warn!(%volume_id, %error, "the tenant of a searched volume could not be read");
+            TenantId::system()
+        }
+    }
 }
 
 async fn invoke_glob(
@@ -1075,14 +1055,13 @@ async fn invoke_glob(
         .replace(".", "\\.")
         .replace("*", ".*")
         .replace("?", ".");
-    let regex = regex::Regex::new(&format!("^{regex_pattern}$"))
-        .map_err(|e| SealSessionError::InvalidArguments(format!("Invalid glob pattern: {e}")))?;
-
-    let mut matches = Vec::new();
+    let tenant = tenant_of(fsal, vol_ctx.volume_id).await;
+    let anchored = format!("^{regex_pattern}$");
+    let mut search = Search::begin("fs.glob", "glob", anchored, tenant).await?;
     let mut stack = vec![path];
 
     while let Some(current_dir) = stack.pop() {
-        if matches.len() > 1000 {
+        if search.is_over() {
             break;
         }
 
@@ -1102,6 +1081,7 @@ async fn invoke_glob(
             Err(_) => continue,
         };
 
+        let mut named = Vec::with_capacity(entries.len());
         for entry in entries {
             let full_path = if current_dir == "/" {
                 format!("/{}", entry.name)
@@ -1111,26 +1091,20 @@ async fn invoke_glob(
 
             // Match against filename (like standard glob) or full path (if pattern has /)
             let target_str = if pattern.contains('/') {
-                &full_path
+                full_path.clone()
             } else {
-                &entry.name
+                entry.name
             };
-
-            if regex.is_match(target_str) {
-                matches.push(full_path.clone());
-            }
+            named.push((full_path.clone(), target_str));
 
             if entry.file_type == crate::domain::storage::FileType::Directory {
                 stack.push(full_path);
             }
         }
+        search.look_at(named).await;
     }
 
-    Ok(ToolInvocationResult::Direct(serde_json::json!({
-        "status": "success",
-        "matches": matches,
-        "count": matches.len()
-    })))
+    Ok(search.answer())
 }
 
 #[cfg(test)]
@@ -2065,6 +2039,61 @@ mod tests {
         assert_eq!(answer["count"], 1, "the file holds the text once: {answer}");
         assert_eq!(answer["matches"][0]["line_number"], 3, "{answer}");
         assert_eq!(answer["matches"][0]["file"], "/README.md", "{answer}");
+    }
+
+    /// Call `fs.grep` or `fs.glob` in the workspace of `fixture`.
+    async fn search(
+        fixture: &EditFixture,
+        tool: &str,
+        pattern: &str,
+    ) -> Result<Value, SealSessionError> {
+        let args = json!({ "path": "/workspace", "pattern": pattern });
+        let context = fixture.context.clone();
+        let answer = if tool == "fs.grep" {
+            invoke_grep(&args, context.execution_id, &fixture.fsal, context).await?
+        } else {
+            invoke_glob(&args, context.execution_id, &fixture.fsal, context).await?
+        };
+        match answer {
+            ToolInvocationResult::Direct(answer) => Ok(answer),
+            _ => panic!("{tool} answers directly"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_pattern_that_asks_for_too_much_is_refused() {
+        let fixture = edit_fixture("a.txt", b"a\n").await;
+        for tool in ["fs.grep", "fs.glob"] {
+            match search(&fixture, tool, r"\w{150}").await {
+                Err(SealSessionError::InvalidArguments(why)) => {
+                    assert!(why.contains("asks for too much"), "{tool}: {why}");
+                }
+                Err(other) => panic!("{tool}: {other}"),
+                Ok(answer) => panic!("{tool}: {answer}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_line_is_searched_to_its_end_and_shown_in_part() {
+        let line = format!("{}needle\nshort needle\n", "a".repeat(200_000));
+        let fixture = edit_fixture("long.txt", line.as_bytes()).await;
+        let found = search(&fixture, "fs.grep", "needle").await.expect("found");
+        assert_eq!(found["count"], 2);
+        let shown = found["matches"][0]["line"].as_str().expect("a line");
+        assert_eq!(shown.chars().count(), 2_001, "2000 and the mark of a cut");
+        assert_eq!(found["matches"][1]["line"], "short needle");
+        assert_eq!(found["stopped"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn one_answer_holds_a_bounded_text_and_says_when_there_is_more() {
+        let lines = format!("{}\n", "a".repeat(2_000)).repeat(900);
+        let fixture = edit_fixture("many.txt", lines.as_bytes()).await;
+        let found = search(&fixture, "fs.grep", "a").await.expect("found");
+        assert!(found.to_string().len() < 1_200_000);
+        let stopped = found["stopped"].as_str().expect("it says that it stopped");
+        assert!(stopped.contains("more matches"), "{stopped}");
     }
 
     /// The refusal of a `fs.*` call naming a directory: the tool called and

@@ -189,6 +189,19 @@ impl HarnessRoots for RecordedHarnessRoots {
                 if let Some(run) = execution.input.workflow_execution_id {
                     return self.root_of_run(tenant_id, run).await;
                 }
+                // A child reads what the workflow run or the person at its
+                // root may read. A machine's execution outside a run has
+                // neither.
+                if execution.workload_initiator.is_some()
+                    || matches!(
+                        execution.initiating_user_kind,
+                        Some(crate::domain::iam::IdentityKind::Workload { .. })
+                    )
+                {
+                    return Err(refused(format!(
+                        "{parent} was started by a machine outside a workflow run, so it starts no harness child"
+                    )));
+                }
                 let person = match (
                     execution.initiating_user_sub,
                     execution.initiating_user_kind,

@@ -41,6 +41,10 @@ pub mod edge_host;
 mod edge_host_report;
 pub mod edge_hub;
 pub mod edge_lifecycle;
+pub(crate) mod edge_run_streams;
+#[cfg(test)]
+mod edge_run_streams_tests;
+pub mod edge_runner;
 pub mod edge_step_env;
 pub mod handlers;
 #[cfg(unix)]

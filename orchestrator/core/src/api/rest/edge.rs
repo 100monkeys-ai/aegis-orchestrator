@@ -822,6 +822,7 @@ mod tests {
                     machine_name: "web-1".to_string(),
                     issued_at: now,
                     expires_at: now,
+                    machine: Default::default(),
                 },
             )
             .await

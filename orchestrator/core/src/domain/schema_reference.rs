@@ -19,49 +19,36 @@ const REFERENCE_KEYWORDS: [&str; 3] = ["$ref", "$dynamicRef", "$recursiveRef"];
 /// The first reference in `schema` that is not local (does not start with
 /// `#`): the JSON pointer to it and the reference as written.
 pub fn first_external_reference(schema: &Value) -> Option<(String, String)> {
-    find_external(schema, String::new())
-}
-
-/// The refusal of a schema at `field` with a reference outside itself, as a
-/// sentence for its author; `None` when every reference is local.
-pub fn external_reference_refusal(field: &str, schema: &Value) -> Option<String> {
-    first_external_reference(schema).map(|(at, reference)| {
-        format!(
-            "{field}: the reference at {at} names {reference:?}, which is outside the schema; \
-             only a local reference (one starting with #) is allowed"
-        )
-    })
-}
-
-fn find_external(value: &Value, pointer: String) -> Option<(String, String)> {
-    match value {
-        Value::Object(map) => {
-            for keyword in REFERENCE_KEYWORDS {
-                if let Some(Value::String(reference)) = map.get(keyword) {
-                    if !reference.starts_with('#') {
-                        let at = format!("{pointer}/{}", escape(keyword));
-                        return Some((at, reference.clone()));
-                    }
+    // The pointer is put together on the way back, so only for what is found.
+    let within = |token: &str, child: &Value| {
+        first_external_reference(child)
+            .map(|(at, reference)| (format!("/{}{at}", escape(token)), reference))
+    };
+    match schema {
+        Value::Object(map) => REFERENCE_KEYWORDS
+            .iter()
+            .find_map(|keyword| match map.get(*keyword) {
+                Some(Value::String(reference)) if !reference.starts_with('#') => {
+                    Some((format!("/{}", escape(keyword)), reference.clone()))
                 }
-            }
-            for (key, child) in map {
-                let at = format!("{pointer}/{}", escape(key));
-                if let Some(found) = find_external(child, at) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(items) => {
-            for (index, child) in items.iter().enumerate() {
-                if let Some(found) = find_external(child, format!("{pointer}/{index}")) {
-                    return Some(found);
-                }
-            }
-            None
-        }
+                _ => None,
+            })
+            .or_else(|| map.iter().find_map(|(key, child)| within(key, child))),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(index, child)| within(&index.to_string(), child)),
         _ => None,
     }
+}
+
+/// Why the schema at `field` is not stored, as a sentence for its author: a
+/// reference outside itself, or more work than a schema may ask for
+/// ([`super::schema_limits`]).
+pub fn schema_refusal(field: &str, schema: &Value) -> Option<String> {
+    super::schema_limits::steps(schema)
+        .err()
+        .map(|why| format!("{field}: {why}"))
 }
 
 /// A JSON pointer token (RFC 6901: `~` as `~0`, `/` as `~1`).

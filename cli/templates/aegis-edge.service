@@ -29,6 +29,11 @@ ProtectSystem=strict
 # fast-fail (or runs normally), and the next start picks up the bind-mount.
 ProtectHome=tmpfs
 ReadWritePaths=-%h/.aegis/edge
+# `ProtectHome=tmpfs` masks /run/user too, where the user's rootless Podman and
+# Docker listen. A host that runs builds reaches them through these two paths;
+# the rest of that directory stays hidden. The `-` lets the unit start where
+# there is no engine. A socket that appears later is seen after a restart.
+BindReadOnlyPaths=-%t/podman -%t/docker.sock
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

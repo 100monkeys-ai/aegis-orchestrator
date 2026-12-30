@@ -235,6 +235,27 @@ pub fn promote_endpoint_uri(endpoint: &str) -> String {
 /// get a `ClientTlsConfig` with native roots so the dial completes the TLS
 /// handshake before tonic starts speaking HTTP/2.
 pub async fn connect_controller(endpoint: &str) -> Result<tonic::transport::Channel> {
+    let (uri, channel) = controller_endpoint(endpoint)?;
+    channel
+        .connect()
+        .await
+        .with_context(|| format!("connect to controller {uri}"))
+}
+
+/// [`connect_controller`] for a stream that may say nothing for long: a
+/// connection whose other end is gone is noticed within half a minute.
+pub async fn connect_controller_watched(endpoint: &str) -> Result<tonic::transport::Channel> {
+    let (uri, channel) = controller_endpoint(endpoint)?;
+    channel
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .keep_alive_timeout(Duration::from_secs(15))
+        .keep_alive_while_idle(true)
+        .connect()
+        .await
+        .with_context(|| format!("connect to controller {uri}"))
+}
+
+fn controller_endpoint(endpoint: &str) -> Result<(String, tonic::transport::Endpoint)> {
     let uri = promote_endpoint_uri(endpoint);
     let mut channel = tonic::transport::Channel::from_shared(uri.clone())
         .with_context(|| format!("invalid controller endpoint URI: {uri}"))?;
@@ -244,10 +265,7 @@ pub async fn connect_controller(endpoint: &str) -> Result<tonic::transport::Chan
             .tls_config(tls)
             .with_context(|| format!("configure TLS for controller {uri}"))?;
     }
-    channel
-        .connect()
-        .await
-        .with_context(|| format!("connect to controller {uri}"))
+    Ok((uri, channel))
 }
 
 /// Compute the deterministic ADR-117 §"Key & token rotation" challenge:

@@ -15,6 +15,8 @@ pub enum ManageTagsError {
     Repo(String),
     #[error("name must not be empty")]
     EmptyName,
+    #[error("This host runs builds, and pipelines pick it by its labels, so they change only when it is enrolled. Enrol it again on Zaru's Edge Hosts page with the labels it is to have.")]
+    RunsBuilds,
 }
 
 /// A change to an enrolled edge: its display name and its tags. `tags`
@@ -37,7 +39,9 @@ impl ManageTagsService {
     }
 
     /// Applies `amendment` to the tenant's edge `node_id` and answers the
-    /// edge as it now is. Another tenant's edge is not found.
+    /// edge as it now is. Another tenant's edge is not found. The tags of a
+    /// machine that runs builds are the labels chosen with its enrollment
+    /// token (DEC-117 clause 10): a change to them is refused.
     pub async fn amend_host(
         &self,
         tenant: &TenantId,
@@ -51,8 +55,29 @@ impl ManageTagsService {
             .map_err(|e| ManageTagsError::Repo(e.to_string()))?
             .ok_or(ManageTagsError::NotFound)?;
         if &edge.tenant_id != tenant {
-            // Tenant isolation: see `add_tags` below.
+            // Tenant isolation: cross-tenant tag mutation MUST surface
+            // as `NotFound` (HTTP 404) so the foreign tenant cannot
+            // probe for the existence of another tenant's host. See
+            // ADR-083 §4.5–§4.8 and security audit 002 findings
+            // 4.33 / 4.37.7.
             return Err(ManageTagsError::NotFound);
+        }
+        let mut tags = amendment
+            .tags
+            .unwrap_or_else(|| edge.capabilities.tags.clone());
+        for tag in amendment.add_tags.unwrap_or_default() {
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        let removed = amendment.remove_tags.unwrap_or_default();
+        tags.retain(|tag| !removed.contains(tag));
+        let retagged = tags != edge.capabilities.tags;
+        if retagged {
+            let runs_builds = self.edge_repo.runs_builds(&node_id).await;
+            if runs_builds.map_err(|e| ManageTagsError::Repo(e.to_string()))? {
+                return Err(ManageTagsError::RunsBuilds);
+            }
         }
         if let Some(name) = amendment.name {
             let trimmed = name.trim();
@@ -65,18 +90,12 @@ impl ManageTagsService {
                 .map_err(|e| ManageTagsError::Repo(e.to_string()))?;
             edge.display_name = trimmed.to_string();
         }
-        if let Some(replacement) = amendment.tags {
+        if retagged {
             self.edge_repo
-                .update_tags(&node_id, &replacement)
+                .update_tags(&node_id, &tags)
                 .await
                 .map_err(|e| ManageTagsError::Repo(e.to_string()))?;
-            edge.capabilities.tags = replacement;
-        }
-        if let Some(add) = amendment.add_tags {
-            edge.capabilities.tags = self.add_tags(tenant, node_id, add).await?;
-        }
-        if let Some(remove) = amendment.remove_tags {
-            edge.capabilities.tags = self.remove_tags(tenant, node_id, remove).await?;
+            edge.capabilities.tags = tags;
         }
         Ok(edge)
     }
@@ -87,31 +106,12 @@ impl ManageTagsService {
         node_id: NodeId,
         tags: Vec<String>,
     ) -> Result<Vec<String>, ManageTagsError> {
-        let edge = self
-            .edge_repo
-            .get(&node_id)
-            .await
-            .map_err(|e| ManageTagsError::Repo(e.to_string()))?
-            .ok_or(ManageTagsError::NotFound)?;
-        if &edge.tenant_id != tenant {
-            // Tenant isolation: cross-tenant tag mutation MUST surface
-            // as `NotFound` (HTTP 404) so the foreign tenant cannot
-            // probe for the existence of another tenant's host. See
-            // ADR-083 §4.5–§4.8 and security audit 002 findings
-            // 4.33 / 4.37.7.
-            return Err(ManageTagsError::NotFound);
-        }
-        let mut current = edge.capabilities.tags;
-        for t in tags {
-            if !current.contains(&t) {
-                current.push(t);
-            }
-        }
-        self.edge_repo
-            .update_tags(&node_id, &current)
-            .await
-            .map_err(|e| ManageTagsError::Repo(e.to_string()))?;
-        Ok(current)
+        let amendment = HostAmendment {
+            add_tags: Some(tags),
+            ..HostAmendment::default()
+        };
+        let edge = self.amend_host(tenant, node_id, amendment).await?;
+        Ok(edge.capabilities.tags)
     }
 
     pub async fn remove_tags(
@@ -120,27 +120,11 @@ impl ManageTagsService {
         node_id: NodeId,
         tags: Vec<String>,
     ) -> Result<Vec<String>, ManageTagsError> {
-        let edge = self
-            .edge_repo
-            .get(&node_id)
-            .await
-            .map_err(|e| ManageTagsError::Repo(e.to_string()))?
-            .ok_or(ManageTagsError::NotFound)?;
-        if &edge.tenant_id != tenant {
-            // Tenant isolation: see `add_tags` above — cross-tenant
-            // mutation MUST 404, never 403.
-            return Err(ManageTagsError::NotFound);
-        }
-        let current: Vec<String> = edge
-            .capabilities
-            .tags
-            .into_iter()
-            .filter(|t| !tags.contains(t))
-            .collect();
-        self.edge_repo
-            .update_tags(&node_id, &current)
-            .await
-            .map_err(|e| ManageTagsError::Repo(e.to_string()))?;
-        Ok(current)
+        let amendment = HostAmendment {
+            remove_tags: Some(tags),
+            ..HostAmendment::default()
+        };
+        let edge = self.amend_host(tenant, node_id, amendment).await?;
+        Ok(edge.capabilities.tags)
     }
 }

@@ -540,6 +540,129 @@ async fn enroll_writes_node_token_after_successful_handshake() {
     );
 }
 
+/// An enrollment token for a machine that runs builds.
+#[cfg(unix)]
+fn make_builds_jwt(cep: &str) -> String {
+    let part = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let claims = format!(
+        r#"{{"sub":"builder-1","tid":"tenant-a","cep":"{cep}","runs_builds":true,"labels":["linux"]}}"#
+    );
+    format!(
+        "{}.{}.{}",
+        part(b"{\"alg\":\"none\"}"),
+        part(claims.as_bytes()),
+        part(b"sig")
+    )
+}
+
+/// Run `aegis edge enroll` itself, with `token` on its input and the user's
+/// runtime directory at `home`.
+#[cfg(unix)]
+async fn enroll_command(token: &str, home: &Path, extra: &[&str]) -> std::process::Output {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_aegis"))
+        .args(["edge", "enroll", "--no-service", "--non-interactive"])
+        .args(extra)
+        .arg("--state-dir")
+        .arg(home.join("state"))
+        .env("HOME", home)
+        .env("XDG_RUNTIME_DIR", home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start aegis");
+    let mut input = child.stdin.take().expect("piped input");
+    input
+        .write_all(format!("{token}\n").as_bytes())
+        .await
+        .expect("give the token");
+    drop(input);
+    child.wait_with_output().await.expect("aegis ends")
+}
+
+/// Answer on `socket` as a rootless engine does when it is asked what it is.
+#[cfg(unix)]
+fn serve_rootless_engine(socket: &Path) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = tokio::net::UnixListener::bind(socket).expect("bind the engine's socket");
+    let body = r#"{"SecurityOptions":["name=rootless"],"Version":"28.0.0"}"#;
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let _ = conn.read(&mut [0u8; 1024]).await;
+            let _ = conn.write_all(answer.as_bytes()).await;
+        }
+    });
+}
+
+/// DEC-117 clause 16: one enrollment, with no file edited, makes a machine a
+/// runner where a rootless engine answers.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_for_builds_makes_the_machine_a_runner() {
+    let stub = ScriptedStub::default();
+    let node_id = Uuid::new_v4().to_string();
+    stub.script_attest(Ok(AttestNodeResponse {
+        challenge_nonce: vec![3u8; 32],
+        challenge_id: Uuid::new_v4().to_string(),
+    }));
+    stub.script_challenge(Ok(ChallengeNodeResponse {
+        node_security_token: make_node_security_token(&node_id, "tenant-a"),
+        expires_at: None,
+    }));
+    let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+    let home = tempfile::tempdir().expect("tempdir");
+    serve_rootless_engine(&home.path().join("podman/podman.sock"));
+
+    let out = enroll_command(&make_builds_jwt(&endpoint), home.path(), &[]).await;
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("runs_builds"), "{stdout}");
+    let config = std::fs::read_to_string(home.path().join("state/aegis-config.yaml")).unwrap();
+    let config: serde_yaml::Value = serde_yaml::from_str(&config).unwrap();
+    assert_eq!(
+        config["spec"]["cluster"]["edge"]["runner"].as_bool(),
+        Some(true)
+    );
+
+    // A host that keeps its enrollment says that it left the new token's
+    // choice out.
+    let token = make_builds_jwt(&endpoint);
+    let kept = enroll_command(&token, home.path(), &["--keep-existing"]).await;
+    let stderr = String::from_utf8_lossy(&kept.stderr);
+    assert!(kept.status.success(), "{stderr}");
+    assert!(stderr.contains("Runs builds"), "{stderr}");
+    assert_eq!(stub.snapshot().attest_calls, 1);
+}
+
+/// Where no rootless engine answers, the token stays good: the controller is
+/// not called and nothing is written.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_for_builds_is_not_used_where_no_rootless_engine_answers() {
+    let stub = ScriptedStub::default();
+    let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+    let home = tempfile::tempdir().expect("tempdir");
+    let token = make_builds_jwt(&endpoint);
+
+    let out = enroll_command(&token, home.path(), &[]).await;
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("rootless"), "{stderr}");
+    assert!(!stderr.contains(&token), "the refusal repeats the token");
+    assert_eq!(stub.snapshot().attest_calls, 0);
+    assert!(!home.path().join("state").exists());
+}
+
 /// Read the `spec.node.id` field that bootstrap minted into
 /// `aegis-config.yaml`. Fails the test if the field is absent or not a string.
 fn read_persisted_node_id(state_dir: &Path) -> String {
@@ -724,6 +847,45 @@ async fn enroll_does_not_write_node_token_on_handshake_failure() {
         tmp.path().join("enrollment.jwt").exists(),
         "enrollment.jwt persists across retries"
     );
+}
+
+/// An enrolment the controller refused leaves a key and a config behind. The
+/// same command with a new token goes on with them: no flag, the same key and
+/// the same node_id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enroll_can_be_tried_again_after_a_failure() {
+    let stub = ScriptedStub::default();
+    let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    stub.script_attest(Ok(AttestNodeResponse {
+        challenge_nonce: vec![5u8; 32],
+        challenge_id: Uuid::new_v4().to_string(),
+    }));
+    stub.script_challenge(Err(Status::invalid_argument("enrollment token expired")));
+    let expired = make_enrollment_jwt("BEASTLY1", "tenant-a", &endpoint);
+    enroll_run(enroll_args(expired, tmp.path()), OutputFormat::Text)
+        .await
+        .expect_err("the first try is refused");
+    let key = std::fs::read(tmp.path().join("node.key")).expect("node.key");
+    let node_id = read_persisted_node_id(tmp.path());
+
+    stub.script_attest(Ok(AttestNodeResponse {
+        challenge_nonce: vec![6u8; 32],
+        challenge_id: Uuid::new_v4().to_string(),
+    }));
+    stub.script_challenge(Ok(ChallengeNodeResponse {
+        node_security_token: make_node_security_token(&node_id, "tenant-a"),
+        expires_at: None,
+    }));
+    let fresh = make_enrollment_jwt("BEASTLY1", "tenant-a", &endpoint);
+    enroll_run(enroll_args(fresh, tmp.path()), OutputFormat::Text)
+        .await
+        .expect("the second try enrols without a flag");
+
+    assert!(tmp.path().join("node.token").exists());
+    assert_eq!(std::fs::read(tmp.path().join("node.key")).unwrap(), key);
+    assert_eq!(read_persisted_node_id(tmp.path()), node_id);
 }
 
 /// `--dry-run` must skip the wire flow entirely.

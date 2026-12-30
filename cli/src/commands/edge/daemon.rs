@@ -25,18 +25,19 @@ use std::time::Duration;
 use tokio::signal;
 use tracing::{info, warn};
 
-use aegis_orchestrator_core::domain::edge::EDGE_RUNNER_TOOL;
+use aegis_orchestrator_core::domain::edge::{EDGE_RUNNER_TOOL, EDGE_SERVICES_TOOL};
 use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
 use aegis_orchestrator_core::domain::secrets::SensitiveUrl;
 use aegis_orchestrator_core::domain::security_context::{
     Capability, SecurityContext, SecurityContextMetadata,
 };
 use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::EdgeCapabilities;
-use aegis_orchestrator_core::infrastructure::edge::run_host::is_rootless;
+use aegis_orchestrator_core::infrastructure::edge::run_host::engine_refusal;
 use aegis_orchestrator_core::infrastructure::runtime::connect_container_runtime;
 
 use super::grpc;
 use crate::daemon::edge_lifecycle::{run_edge_daemon, EdgeLifecycleConfig};
+use crate::daemon::edge_runner::EdgeRunner;
 
 /// `aegis edge daemon` runs this host's edge daemon; `aegis edge daemon
 /// release` installs a daemon release on the hosts a target names.
@@ -226,6 +227,20 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
         );
     }
 
+    // A host whose runs cannot be started still takes tool calls. It then
+    // refuses each run with a sentence.
+    let runner = match &engine {
+        Some(socket) => EdgeRunner::start(socket, &state_dir, &controller_endpoint, &node_id_str)
+            .await
+            .inspect_err(|e| {
+                warn!(
+                    error = %format!("{e:#}"),
+                    "edge daemon: this host cannot run containers"
+                )
+            })
+            .ok(),
+        None => None,
+    };
     let lifecycle_cfg = EdgeLifecycleConfig {
         controller_endpoint: controller_endpoint.clone(),
         state_dir: state_dir.clone(),
@@ -234,6 +249,7 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
         capabilities,
         security_contexts,
         ssh_hub: edge_cfg.capabilities.ssh_hub,
+        runner,
     };
 
     info!(
@@ -360,12 +376,14 @@ fn declared_tools(
     tools
 }
 
-/// `tools` with `runner` in it only when this host's own configuration turns
-/// the role on and a container `engine` works (ADR-117, Update of 2026-12-23).
+/// `tools` with `runner`, and `runner.services` beside it, only when this
+/// host's own configuration turns the role on and a container `engine` works
+/// (ADR-117, Updates of 2026-12-23 and of 2026-12-30 on services).
 fn declare_runner(mut tools: Vec<String>, runner: bool, engine: Option<&str>) -> Vec<String> {
-    tools.retain(|t| t != EDGE_RUNNER_TOOL);
+    let role = [EDGE_RUNNER_TOOL, EDGE_SERVICES_TOOL];
+    tools.retain(|tool| !role.contains(&tool.as_str()));
     if runner && engine.is_some() {
-        tools.push(EDGE_RUNNER_TOOL.to_string());
+        tools.extend(role.map(String::from));
     }
     tools
 }
@@ -385,23 +403,30 @@ fn engine_sockets(configured: Option<&str>, runtime_dir: Option<&str>) -> Vec<St
         .to_vec()
 }
 
-/// The first of `sockets` a rootless engine answers on.
+/// The first of `sockets` an engine answers on that a run's containers may be
+/// given to: a rootless one, and no Docker that is too old.
 async fn working_engine(sockets: Vec<String>) -> Option<String> {
     for socket in sockets {
         let Ok(docker) = connect_container_runtime(Some(&socket)) else {
             continue;
         };
-        if matches!(
-            tokio::time::timeout(ENGINE_PROBE, is_rootless(&docker)).await,
-            Ok(Ok(true))
-        ) {
-            return Some(socket);
+        match tokio::time::timeout(ENGINE_PROBE, engine_refusal(&docker)).await {
+            Ok(None) => return Some(socket),
+            Ok(Some(why)) => info!(%socket, %why, "edge daemon: this container engine is not used"),
+            Err(_) => info!(%socket, "edge daemon: this container engine does not answer"),
         }
     }
     None
 }
 
-/// How long an engine has to say whether it is rootless.
+/// The rootless engine this host's daemon will find: at the `configured`
+/// socket, else among the user's own.
+pub(super) async fn rootless_engine(configured: Option<&str>) -> Option<String> {
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+    working_engine(engine_sockets(configured, runtime_dir.as_deref())).await
+}
+
+/// How long an engine has to say what it is.
 const ENGINE_PROBE: Duration = Duration::from_secs(20);
 
 /// Validate the configured heartbeat interval and convert to a `Duration`.
@@ -535,20 +560,20 @@ mod tests {
     /// working engine, both, make a runner; a tool list alone never does.
     #[test]
     fn a_runner_is_declared_only_by_its_setting_and_a_working_engine() {
-        let listed = || vec!["shell".to_string(), "runner".to_string()];
+        let listed = || ["shell", "runner", "runner.services"].map(String::from).to_vec();
         let shell = vec!["shell".to_string()];
         assert_eq!(declare_runner(listed(), false, Some("podman")), shell);
         assert_eq!(declare_runner(listed(), true, None), shell);
         assert_eq!(
             declare_runner(shell.clone(), true, Some("docker")),
-            vec!["shell".to_string(), "runner".to_string()]
+            listed()
         );
     }
 
     /// The runs' containers are driven through the engine's socket, so an
     /// engine without one makes no runner: with rootless Podman `podman info`
     /// succeeds while `podman.socket` is off. One that runs as root on the
-    /// host makes none either.
+    /// host makes none either, nor does Docker older than 28.
     #[tokio::test]
     async fn a_working_engine_is_a_rootless_one_whose_socket_answers() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -556,9 +581,14 @@ mod tests {
         let at = |name: &str| dir.path().join(name).to_string_lossy().to_string();
         // A socket left by an engine that is gone.
         drop(tokio::net::UnixListener::bind(at("dead")).unwrap());
-        for (name, option) in [("root", "name=seccomp"), ("live", "name=rootless")] {
+        for (name, option, version) in [
+            ("root", "name=seccomp", "28.0.0"),
+            ("old", "name=rootless", "27.5.1"),
+            ("live", "name=rootless", "28.0.0"),
+        ] {
             let listener = tokio::net::UnixListener::bind(at(name)).unwrap();
-            let body = format!(r#"{{"SecurityOptions":["{option}"]}}"#);
+            // One body for each question it is asked.
+            let body = format!(r#"{{"SecurityOptions":["{option}"],"Version":"{version}"}}"#);
             let answer = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -571,7 +601,7 @@ mod tests {
                 }
             });
         }
-        let mut sockets = vec![at("absent"), at("dead"), at("root")];
+        let mut sockets = vec![at("absent"), at("dead"), at("root"), at("old")];
         assert_eq!(working_engine(sockets.clone()).await, None);
         sockets.push(at("live"));
         assert_eq!(working_engine(sockets).await, Some(at("live")));

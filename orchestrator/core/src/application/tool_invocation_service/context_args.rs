@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 use crate::domain::execution::{
     check_contexts_shape, check_profile_choice, contexts_chosen, read_profile_value, ProfileChain,
     CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY, INPUT_CHOOSER_UNKNOWN_KEY,
-    PROFILE_BOUNDS_INPUT_KEY, PROFILE_INPUT_KEY, PROFILE_WITH_CONTEXTS,
+    PROFILE_BOUNDS_INPUT_KEY, PROFILE_INPUT_KEY, PROFILE_WITH_CONTEXTS, STARTED_FROM_INPUT_KEY,
 };
 use crate::domain::seal_session::SealSessionError;
 
@@ -145,6 +145,29 @@ pub(super) fn carry_input_unknown(args: &Value, input: &mut Value) {
     }
     if let Value::Object(map) = input {
         map.insert(INPUT_CHOOSER_UNKNOWN_KEY.to_string(), Value::Bool(true));
+    }
+}
+
+/// Keep in `input` which run of files that have not landed it was started
+/// from. No input is an empty one, and any other that is no object is first
+/// wrapped as `{"input": <value>}`, as [`put_contexts`] does.
+pub(super) fn put_started_from(input: &mut Value, mark: Value) {
+    if input.is_null() {
+        *input = Value::Object(Map::new());
+    } else if !input.is_object() {
+        let original = std::mem::replace(input, Value::Null);
+        *input = serde_json::json!({ "input": original });
+    }
+    if let Value::Object(map) = input {
+        map.insert(STARTED_FROM_INPUT_KEY.to_string(), mark);
+    }
+}
+
+/// Keep in the `input` of what a call starts the mark that
+/// `ToolInvocationService::say_started_from` wrote into its `args`.
+pub(super) fn carry_started_from(args: &Value, input: &mut Value) {
+    if let Some(mark) = args.get(STARTED_FROM_INPUT_KEY) {
+        put_started_from(input, mark.clone());
     }
 }
 

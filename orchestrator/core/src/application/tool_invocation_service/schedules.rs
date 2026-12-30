@@ -944,6 +944,40 @@ mod tests {
         }
     }
 
+    /// A schedule made from a run on a lane, or given its input from one, is
+    /// told of that lane, and so is each run it starts.
+    #[tokio::test]
+    async fn a_schedule_from_a_run_on_a_lane_is_told_of_the_lane() {
+        use super::super::run_input_tests::with_run_of;
+        use crate::domain::execution::STARTED_FROM_INPUT_KEY;
+        let (h, schedules) = with_schedules().await;
+        let on_a_lane = json!({ "carbon_pipeline": { "lane": "feat/x" } });
+        let h = with_run_of(h, on_a_lane).await;
+        let run = h.session_for(h.step_execution).await;
+        let person = h.session_for(ExecutionId::new()).await;
+        let mut ids = Vec::new();
+        for token in [&run, &person] {
+            let made = h
+                .route_tool(token, "aegis.schedule.create", draft(json!({})), None)
+                .await
+                .expect("create answers");
+            let id = made["schedule"]["id"].as_str();
+            ids.push(id.unwrap_or_else(|| panic!("{made}")).to_string());
+        }
+        let lane = |schedule: Schedule| {
+            schedule.start_input()[STARTED_FROM_INPUT_KEY]["lane"].clone()
+        };
+        assert_eq!(lane(stored(&schedules, &ids[0]).await), "feat/x");
+        assert_eq!(lane(stored(&schedules, &ids[1]).await), Value::Null);
+        let args = json!({ "schedule_id": ids[1], "input": { "folder": "inbox" } });
+        h.route_tool(&run, "aegis.schedule.update", args, None)
+            .await
+            .expect("update answers");
+        let changed = stored(&schedules, &ids[1]).await;
+        assert_eq!(changed.input["folder"], "inbox");
+        assert_eq!(lane(changed), "feat/x");
+    }
+
     /// A refusal of the service is answered with its sentence, and a node
     /// with no schedule service answers every tool as unavailable.
     #[tokio::test]

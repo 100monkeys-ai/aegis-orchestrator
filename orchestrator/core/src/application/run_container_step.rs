@@ -9,6 +9,7 @@
 use crate::application::container_step_metrics::StepTry;
 use crate::application::git_repo_service::{RunMount, RunRepositories, RunRepositoryError};
 use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
+use crate::application::step_log::StepLog;
 use crate::domain::agent::ImagePullPolicy;
 use crate::domain::events::ContainerRunEvent;
 use crate::domain::execution::ExecutionId;
@@ -18,6 +19,7 @@ use crate::domain::runtime::{
     ContainerStepConfig, ContainerStepError, ContainerStepRunner, LeftStep, RunEndpoint,
 };
 use crate::domain::shared_kernel::VolumeId;
+use crate::domain::step_log::{NewTry, Server, StepLogs};
 use crate::domain::step_output::KeptOutput;
 pub use crate::domain::workflow::RUN_ATTACHMENTS_VOLUME;
 use crate::domain::workflow::{run_repository_volume, RUN_REPOSITORY_VOLUME};
@@ -128,6 +130,9 @@ pub struct RunContainerStepUseCase {
     /// The room the runs' states took on this server (AEGIS ADR-152, Update
     /// `steps-by-size-2026-12-23`). Unset: no step is held to it.
     rooms: std::sync::OnceLock<Arc<crate::application::step_room::StepRooms>>,
+    /// Where what a step prints is kept while it runs, and the node it runs
+    /// on (AEGIS ADR-050 E5). Unset: nobody can follow a step.
+    logs: std::sync::OnceLock<(Arc<dyn StepLogs>, Server)>,
     /// This node's image store, which says which run built an unpushed
     /// image (aegis-architecture ITEM-287). Unset: a step naming an image
     /// only the store holds is refused.
@@ -152,6 +157,11 @@ fn mount_id_of(input: &RunContainerStepInput) -> ExecutionId {
 pub const NO_NETWORK_LAYER: &str =
     "this node has no network layer (spec.network_layer), so it runs no container steps";
 
+/// What stands in the log of a step on an edge host that names a cache
+/// (DEC-117 clause 16): a cache is kept on our servers alone.
+const NO_CACHE_ON_EDGE: &str =
+    "[aegis] This step ran on an edge host, which has no cache, so it ran without its cache.\n";
+
 /// A run's step network, as a step is placed on it (AEGIS ADR-169 D2, D8).
 #[async_trait::async_trait]
 pub trait StepNetworks: Send + Sync {
@@ -165,6 +175,11 @@ pub trait StepNetworks: Send + Sync {
         state: &StateName,
         declared: &crate::domain::network_policy::NetworkPolicy,
     ) -> Result<crate::domain::runtime::RunEndpoint, String>;
+    /// The edge host that has the networks of `run`, while this node holds
+    /// it; `None` for a run on this node. By default, none.
+    fn edge_host(&self, _run: uuid::Uuid) -> Option<uuid::Uuid> {
+        None
+    }
     /// The secrets a step may be given that `declared`, as the run's context
     /// bounds it, opens to any public host: those its version's registration
     /// acknowledged, as `<STATE>/<VARIABLE>` (AEGIS ADR-169, Update of
@@ -243,13 +258,14 @@ pub trait StepNetworks: Send + Sync {
 }
 
 /// How a step starts: the id its volumes are mounted under, the worker's call
-/// it is for, the container it takes over, if its last try left one, and the
-/// secrets its environment holds.
+/// it is for, the container it takes over, if its last try left one, the
+/// secrets its environment holds, and its log.
 struct StepStart {
     mounts: ExecutionId,
     call: Option<String>,
     taken: Option<LeftStep>,
     secrets: std::collections::HashMap<crate::domain::workspace_secrets::SecretRef, String>,
+    log: Arc<StepLog>,
 }
 
 /// The CA a step with a `tls: terminate` rule verifies that host by (AEGIS
@@ -277,6 +293,26 @@ async fn step_run_ca(
     }
 }
 
+/// Refuse `run` of `tenant` when it reads no vault, whatever names the
+/// secret; the refusal is a sentence. Carbon Forge ADR-0217 D2.4 and its
+/// Update of 2026-12-23, and ADR-0229 D1.3: a proposed run, a run that
+/// carries a lane's code and a shadow run read none, and a run whose record
+/// cannot be read is not taken for one that may.
+pub(crate) async fn may_read_the_vault(
+    runs: &dyn crate::domain::proposed_run::ProposedRuns,
+    tenant: &crate::domain::tenant::TenantId,
+    run: uuid::Uuid,
+) -> Result<(), String> {
+    match runs.vault_refusal(tenant, run).await {
+        Ok(None) => Ok(()),
+        Ok(Some(refusal)) => Err(refusal.to_string()),
+        Err(e) => {
+            warn!(error = %e, "whether a step's run reads the vault could not be read");
+            Err("the step's run could not be read, so its secret is not read".into())
+        }
+    }
+}
+
 /// Whether `run` of `tenant` may read a `((secret.…))` of its workspace; the
 /// refusal is a sentence.
 async fn may_read_secrets(
@@ -285,17 +321,7 @@ async fn may_read_secrets(
     tenant: &crate::domain::tenant::TenantId,
     run: uuid::Uuid,
 ) -> Result<(), String> {
-    // Carbon Forge ADR-0217 D2.4 and ADR-0229 D1.3: a proposed run and a
-    // shadow run read no vault, and a run whose record cannot be read is
-    // not taken for one that may.
-    match proposed.vault_refusal(tenant, run).await {
-        Ok(None) => {}
-        Ok(Some(refusal)) => return Err(refusal.to_string()),
-        Err(e) => {
-            warn!(error = %e, "a step's run could not be read as proposed or not");
-            return Err("the step's run could not be read, so its ((secret.…)) is not read".into());
-        }
-    }
+    may_read_the_vault(proposed, tenant, run).await?;
     if tenant.is_system() || !(tenant.is_team() || tenant.as_str().starts_with("u-")) {
         return Err("only a workspace's own run may name ((secret.…)) in a step's env".into());
     }
@@ -581,9 +607,9 @@ impl crate::domain::workspace_secrets::TeamRoles for RepositoryTeamRoles {
 
 /// [`ProposedRuns`](crate::domain::proposed_run::ProposedRuns) read from the
 /// workflow execution's record: its input's `carbon_pipeline.proposed`
-/// (Carbon Forge ADR-0217 D2.4), then its workload's token, which says
-/// whether it is a shadow run (ADR-0229 D1.3). A run with no record is an
-/// error.
+/// (Carbon Forge ADR-0217 D2.4), then whether it carries a lane's code (its
+/// Update of 2026-12-23), then its workload's token, which says whether it
+/// is a shadow run (ADR-0229 D1.3). A run with no record is an error.
 pub struct RecordedProposedRuns {
     workflow_executions: Arc<dyn WorkflowExecutionRepository>,
 }
@@ -604,7 +630,8 @@ impl crate::domain::proposed_run::ProposedRuns for RecordedProposedRuns {
         run: uuid::Uuid,
     ) -> anyhow::Result<Option<&'static str>> {
         use crate::domain::proposed_run::{
-            is_proposed, PROPOSED_RUN_READS_NO_VAULT, SHADOW_RUN_READS_NO_VAULT,
+            carries_lane_code, is_proposed, LANE_RUN_READS_NO_VAULT, PROPOSED_RUN_READS_NO_VAULT,
+            SHADOW_RUN_READS_NO_VAULT,
         };
         let execution = self
             .workflow_executions
@@ -612,8 +639,16 @@ impl crate::domain::proposed_run::ProposedRuns for RecordedProposedRuns {
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .ok_or_else(|| anyhow::anyhow!("workflow execution {run} has no record"))?;
+        if workload_is_unrecorded(&execution) {
+            return Ok(Some(
+                crate::domain::proposed_run::UNRECORDED_WORKLOAD_READS_NO_VAULT,
+            ));
+        }
         if is_proposed(&execution.input) {
             return Ok(Some(PROPOSED_RUN_READS_NO_VAULT));
+        }
+        if carries_lane_code(&execution.input, execution.workload_initiator.as_ref()) {
+            return Ok(Some(LANE_RUN_READS_NO_VAULT));
         }
         let shadow = execution
             .workload_initiator
@@ -622,6 +657,19 @@ impl crate::domain::proposed_run::ProposedRuns for RecordedProposedRuns {
         Ok(shadow.then_some(SHADOW_RUN_READS_NO_VAULT))
     }
 }
+
+/// Whether the run's record says a workload started it, and not which. What
+/// such a run's token allows is not known, so it is given nothing by it.
+fn workload_is_unrecorded(execution: &crate::domain::workflow::WorkflowExecution) -> bool {
+    execution.workload_initiator.is_none()
+        && matches!(
+            execution.initiating_identity_kind,
+            Some(crate::domain::iam::IdentityKind::Workload { .. })
+        )
+}
+
+/// The cache pool of the runs [`workload_is_unrecorded`] names.
+const UNRECORDED_WORKLOAD_POOL: &str = "apart|unrecorded";
 
 /// [`CachePools`](crate::domain::cache_pool::CachePools) read from the
 /// workflow execution's record: its input and the workload that started it
@@ -651,6 +699,11 @@ impl crate::domain::cache_pool::CachePools for RecordedCachePools {
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .ok_or_else(|| anyhow::anyhow!("workflow execution {run} has no record"))?;
+        if workload_is_unrecorded(&execution) {
+            return Ok(crate::domain::cache_pool::CachePool::named(
+                UNRECORDED_WORKLOAD_POOL,
+            ));
+        }
         Ok(crate::domain::cache_pool::CachePool::of_run(
             &execution.input,
             execution.workload_initiator.as_ref(),
@@ -988,8 +1041,44 @@ impl RunContainerStepUseCase {
             files: std::sync::OnceLock::new(),
             rooms: std::sync::OnceLock::new(),
             networks: std::sync::OnceLock::new(),
+            logs: std::sync::OnceLock::new(),
             local_images: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Keep what each step prints in `logs` while it runs, as run on this
+    /// node, `server` (AEGIS ADR-050 E5). Wired once at startup; a second
+    /// call is ignored.
+    pub fn set_step_logs(&self, logs: Arc<dyn StepLogs>, server: Server) {
+        let _ = self.logs.set((logs, server));
+    }
+
+    /// Begin the log of the step `input` of `run`.
+    async fn begin_log(
+        &self,
+        run: uuid::Uuid,
+        input: &RunContainerStepInput,
+        call: Option<&str>,
+        taken_over: bool,
+    ) -> StepLog {
+        let (logs, server) = self.logs.get().cloned().unzip();
+        let resources = input.resources.as_ref();
+        let new = NewTry {
+            execution_id: run,
+            tenant_id: input.tenant_id.clone(),
+            state_name: input.state_name.to_string(),
+            step_name: input.name.clone(),
+            call: call.map(str::to_string),
+            taken_over,
+            server: server.unwrap_or_else(|| Server {
+                id: String::new(),
+                name: String::new(),
+            }),
+            image: input.image.clone(),
+            cpu_millis: resources.and_then(|r| r.cpu),
+            memory: resources.and_then(|r| r.memory.clone()),
+        };
+        StepLog::begin(logs, new).await
     }
 
     /// Read which run built each unpushed image from `images`, this node's
@@ -1173,6 +1262,12 @@ impl RunContainerStepUseCase {
         Ok(values)
     }
 
+    /// Which runs read no vault, as this node reads them. None where the
+    /// node has no secret store.
+    pub fn proposed_runs(&self) -> Option<Arc<dyn crate::domain::proposed_run::ProposedRuns>> {
+        self.secrets.get().map(|(_, runs)| runs.clone())
+    }
+
     /// Where the network layer reads a secret it injects for a run (AEGIS
     /// ADR-172 D3): the store a step's own `((secret.…))` is read from, under
     /// the same refusals. None where the node has no secret store.
@@ -1264,6 +1359,19 @@ impl RunContainerStepUseCase {
             .await
             .map_err(RunContainerStepError::Refused)?;
         let input = RunContainerStepInput { image, ..input };
+        // A step whose run reads no vault is refused here for a secret the
+        // network layer would inject and for its image's credentials, which
+        // are read later and outside this use case (Carbon Forge ADR-0217,
+        // Update of 2026-12-23, C1). A secret of its env is refused where it
+        // is resolved.
+        let injected = injected_paths(&input.network).map_err(RunContainerStepError::Refused)?;
+        if !injected.is_empty() || input.registry_credentials.is_some() {
+            if let Some((_, runs)) = self.secrets.get() {
+                may_read_the_vault(runs.as_ref(), &input.tenant_id, run)
+                    .await
+                    .map_err(RunContainerStepError::Refused)?;
+            }
+        }
         // Carbon Forge ADR-0217 D3.9: a state in an environment its run has
         // not entered is refused here, before its place, its mounts and its
         // secrets.
@@ -1273,8 +1381,6 @@ impl RunContainerStepUseCase {
                     .admitted(&input.tenant_id, run, input.state_name.as_str())
                     .await
                     .map_err(RunContainerStepError::Refused)?;
-                let injected =
-                    injected_paths(&input.network).map_err(RunContainerStepError::Refused)?;
                 if !injected.is_empty() {
                     environments
                         .check_scopes(&input.tenant_id, entered.as_deref(), &injected)
@@ -1301,15 +1407,22 @@ impl RunContainerStepUseCase {
         let taken = self
             .take_or_remove_left(networks.as_ref(), run, &input, call.as_deref())
             .await;
+        let log = self
+            .begin_log(run, &input, call.as_deref(), taken.is_some())
+            .await;
+        let log = Arc::new(log);
         let (endpoint, taken) = match taken {
             Some((endpoint, left)) => (endpoint, Some(left)),
-            None => {
-                let endpoint = networks
-                    .place_step(run, &input.tenant_id, &input.state_name, &input.network)
-                    .await
-                    .map_err(RunContainerStepError::Refused)?;
-                (endpoint, None)
-            }
+            None => match networks
+                .place_step(run, &input.tenant_id, &input.state_name, &input.network)
+                .await
+            {
+                Ok(endpoint) => (endpoint, None),
+                Err(refusal) => {
+                    log.end(None, Some(&refusal)).await;
+                    return Err(RunContainerStepError::Refused(refusal));
+                }
+            },
         };
         let start = StepStart {
             mounts: taken
@@ -1318,6 +1431,7 @@ impl RunContainerStepUseCase {
             call,
             taken,
             secrets: Default::default(),
+            log: log.clone(),
         };
         let result = match step_run_ca(networks.as_ref(), run, &input, &endpoint).await {
             Ok(run_ca) => {
@@ -1333,6 +1447,10 @@ impl RunContainerStepUseCase {
             Err(refusal) => Err(RunContainerStepError::Refused(refusal)),
         };
         networks.release_step(run, &endpoint).await;
+        match &result {
+            Ok(output) => log.end(Some(output.exit_code), None).await,
+            Err(e) => log.end(None, Some(&e.to_string())).await,
+        }
         step_try.ended(&result);
         result
     }
@@ -1446,14 +1564,31 @@ impl RunContainerStepUseCase {
         environment: Option<&str>,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let step = start.mounts;
-        self.mount_run_volumes(&input, step).await?;
+        let on_edge = match (input.workflow_execution_id, self.networks.get()) {
+            (Some(run), Some(networks)) => networks.edge_host(run).is_some(),
+            _ => false,
+        };
+        if on_edge && input.artifacts.is_some() {
+            return Err(RunContainerStepError::Refused(
+                "an artifact is not fetched from an edge host, so the step was not run".to_string(),
+            ));
+        }
+        let without_its_cache = on_edge && input.cache.take().is_some();
+        if on_edge {
+            self.refuse_volumes_not_shared(&input).await?;
+        } else {
+            self.mount_run_volumes(&input, step).await?;
+        }
         if let Err(refused) = self.mount_run_repositories(&mut input, step).await {
             self.put_back(step);
             return Err(refused);
         }
-        if let Err(refused) = self.mount_run_tree(&mut input, step).await {
-            self.put_back(step);
-            return Err(refused);
+        // An edge host has the run's files itself and mounts them by name.
+        if !on_edge {
+            if let Err(refused) = self.mount_run_tree(&mut input, step).await {
+                self.put_back(step);
+                return Err(refused);
+            }
         }
         let secrets = match self.resolve_step_secrets(&mut input, environment).await {
             Ok(values) => values,
@@ -1462,6 +1597,7 @@ impl RunContainerStepUseCase {
                 return Err(refused);
             }
         };
+        start.log.hide(&secrets);
         start.secrets = secrets.clone();
         let staged = match self.mount_run_attachments(&mut input, step).await {
             Ok(staged) => staged,
@@ -1517,6 +1653,12 @@ impl RunContainerStepUseCase {
             use crate::domain::workspace_secrets::scrub;
             output.stdout = scrub(&output.stdout, &secrets);
             output.stderr = scrub(&output.stderr, &secrets);
+        }
+        if without_its_cache {
+            if !output.stderr.is_empty() && !output.stderr.ends_with('\n') {
+                output.stderr.push('\n');
+            }
+            output.stderr.push_str(NO_CACHE_ON_EDGE);
         }
         Ok(output)
     }
@@ -1628,6 +1770,39 @@ impl RunContainerStepUseCase {
                 mount_path = %volume.mount_path,
                 "A step mounts its run's shared volume"
             );
+        }
+        Ok(())
+    }
+
+    /// An edge host makes the volumes that a run's steps share itself, and an
+    /// empty one for any id. So a step there that names a volume its run does
+    /// not own is refused, and never run beside an empty one.
+    async fn refuse_volumes_not_shared(
+        &self,
+        input: &RunContainerStepInput,
+    ) -> Result<(), RunContainerStepError> {
+        use crate::domain::run_tree::RUN_TREE_VOLUME;
+        for volume in input.volumes.iter().filter(|v| v.name != RUN_TREE_VOLUME) {
+            let id = uuid::Uuid::parse_str(&volume.name).ok().map(VolumeId);
+            let owned = match (self.volumes.get(), input.workflow_execution_id, id) {
+                (Some((volumes, _)), Some(run), Some(id)) => volumes
+                    .remote_path_of_run_volume(&input.tenant_id, run, id)
+                    .await
+                    .map_err(|e| {
+                        RunContainerStepError::Step(ContainerStepError::VolumeMountFailed {
+                            volume: volume.name.clone(),
+                            error: e.to_string(),
+                        })
+                    })?
+                    .is_some(),
+                _ => false,
+            };
+            if !owned {
+                return Err(RunContainerStepError::Refused(format!(
+                    "the volume {} is not one that this run's steps share, so the step was not run on the edge host",
+                    volume.name
+                )));
+            }
         }
         Ok(())
     }
@@ -1915,11 +2090,13 @@ impl RunContainerStepUseCase {
         input: RunContainerStepInput,
         endpoint: crate::domain::runtime::RunEndpoint,
     ) -> Result<RunContainerStepOutput, ContainerStepError> {
+        let run = input.execution_id.0;
         let start = StepStart {
             mounts: input.execution_id,
             call: None,
             taken: None,
             secrets: Default::default(),
+            log: Arc::new(self.begin_log(run, &input, None, false).await),
         };
         self.execute_with(input, start, endpoint, Vec::new(), Vec::new(), None)
             .await
@@ -1998,15 +2175,29 @@ impl RunContainerStepUseCase {
                 files: Vec::new(),
                 restore: restore.clone(),
                 collect: collect.clone(),
-                output: KeptOutput::of_a_run_step(start.secrets.clone()),
+                output: KeptOutput {
+                    live: start.log.live(),
+                    ..KeptOutput::of_a_run_step(start.secrets.clone())
+                },
             };
-            let config = match &run_ca {
+            let mut config = match &run_ca {
                 Some(ca) => config.trusting_run_ca(ca.clone()),
                 None => config,
             };
 
             let taken_over = match start.taken.take() {
-                Some(left) => self.take_over(&left, &config).await,
+                Some(left) => {
+                    let ended = self.take_over(&left, &config).await;
+                    if ended.is_none() {
+                        start
+                            .log
+                            .will_retry("The step's server was restarted while the step ran, and the step then failed. It is run again, for the restart may have failed it.")
+                            .await;
+                        start.log.next_try().await;
+                        config.output.live = start.log.live();
+                    }
+                    ended
+                }
                 None => None,
             };
             let outcome = match taken_over {
@@ -2045,9 +2236,11 @@ impl RunContainerStepUseCase {
                         error = %e,
                         "Container step attempt failed; will retry"
                     );
+                    start.log.will_retry(&e.to_string()).await;
                     // Simple linear backoff: 1s * attempt number (capped at 30s)
                     let backoff_secs = (attempt as u64).min(30);
                     tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    start.log.next_try().await;
                 }
                 Err(e) => {
                     warn!(
@@ -2552,6 +2745,178 @@ mod tests {
         let (ran, started) = run(two, "((secret.a#k)):((secret.b#k))").await;
         ran.expect("two references, two entries");
         assert_eq!(started[0].env["TOKEN"], "first:second");
+    }
+
+    /// The network of a run on an edge host.
+    struct OnEdge;
+
+    #[async_trait]
+    impl StepNetworks for OnEdge {
+        async fn place_step(
+            &self,
+            _run: uuid::Uuid,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _state: &StateName,
+            _declared: &crate::domain::network_policy::NetworkPolicy,
+        ) -> Result<crate::domain::runtime::RunEndpoint, String> {
+            Ok(endpoint())
+        }
+
+        async fn release_step(
+            &self,
+            _run: uuid::Uuid,
+            _endpoint: &crate::domain::runtime::RunEndpoint,
+        ) {
+        }
+
+        fn edge_host(&self, _run: uuid::Uuid) -> Option<uuid::Uuid> {
+            Some(uuid::Uuid::nil())
+        }
+    }
+
+    /// zaru ITEM-907: a step on an edge host runs without its cache, and its
+    /// log says so. Its run's files keep their name, for the host mounts them
+    /// and not the gateway. Artifacts would be lost unsaid, so it is refused.
+    #[tokio::test]
+    async fn a_step_on_an_edge_host_runs_without_its_cache_and_says_so() {
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "test".to_string(),
+            vec![StubOutcome::Success(ok_result(0))],
+        )]));
+        let use_case = RunContainerStepUseCase::new(runner.clone());
+        use_case.set_step_networks(Arc::new(OnEdge));
+        let mut input = make_input("test");
+        let cache = serde_json::json!({"key": "cargo", "paths": ["target"]});
+        input.cache = Some(serde_json::from_value(cache).unwrap());
+        input.volumes = vec![crate::domain::runtime::ContainerVolumeMount {
+            name: "tree".to_string(),
+            mount_path: "/src".to_string(),
+            read_only: true,
+        }];
+        let output = use_case.run(input).await.expect("it runs");
+        assert!(
+            output.stderr.contains("without its cache"),
+            "{}",
+            output.stderr
+        );
+        let ran = runner.recorded_configs();
+        assert_eq!(ran[0].volumes[0].name, "tree");
+        assert!(ran[0].restore.is_empty() && ran[0].collect.is_empty());
+
+        let mut input = make_input("test");
+        let artifacts = serde_json::json!({"name": "out", "paths": ["dist"]});
+        input.artifacts = Some(serde_json::from_value(artifacts).unwrap());
+        let refused = use_case.run(input).await;
+        assert!(matches!(refused, Err(RunContainerStepError::Refused(_))));
+        assert_eq!(runner.recorded_configs().len(), 1);
+    }
+
+    /// DEC-117 clause 16: a lane's run on a runner is given no secret, whether
+    /// its token says that it is a lane's or the mark of the run it was
+    /// started from. Its step that names one is refused, and nothing goes to
+    /// the host. The same run of the trunk may read it.
+    #[tokio::test]
+    async fn a_lanes_step_on_an_edge_host_is_given_no_secret() {
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::domain::workflow::WorkflowExecution;
+        use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+        use crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        let reference =
+            crate::domain::workspace_secrets::SecretRef::parse("deploy/key#token").unwrap();
+        let at = reference.location(&team);
+        store
+            .write_secret(
+                &at.effective_mount(),
+                at.path(),
+                HashMap::from([("token".to_string(), SensitiveString::new("k3y"))]),
+                &AccessContext::system("test"),
+            )
+            .await
+            .unwrap();
+        let workflow = WorkflowParser::parse_yaml(SHADOW_RUN_WORKFLOW).unwrap();
+        let signed = |run_on: &str| WorkloadInitiator {
+            binding: MachineTokenBinding {
+                id: uuid::Uuid::new_v4(),
+                revision: 1,
+            },
+            issuer: uuid::Uuid::new_v4(),
+            src: serde_json::json!({
+                "iss": "https://carbonforge.dev",
+                "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:ci",
+                "run_event": "manual",
+                "run_on": run_on,
+                "from_fork": false,
+                "deploy_environment": true,
+            }),
+        };
+        let unmarked = || serde_json::json!({});
+        let marked = || serde_json::json!({ "aegis_started_from": { "as": "lane" } });
+        for (given, workload, is_a_lanes) in [
+            (unmarked(), Some(signed("lane")), true),
+            (marked(), Some(signed("trunk")), true),
+            (marked(), None, true),
+            (unmarked(), Some(signed("trunk")), false),
+            (unmarked(), None, false),
+        ] {
+            let said = format!("{given} {workload:?}");
+            let run = uuid::Uuid::new_v4();
+            let mut execution = WorkflowExecution::new(
+                &workflow,
+                ExecutionId(run),
+                given,
+                "zaru-pro".to_string(),
+            );
+            execution.tenant_id = team.clone();
+            execution.edge_id = Some(uuid::Uuid::nil());
+            execution.initiating_user_sub = Some("admin-1".to_string());
+            execution.workload_initiator = workload;
+            let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+            executions.save_for_tenant(&team, &execution).await.unwrap();
+            let host = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                "test".to_string(),
+                vec![StubOutcome::Success(ok_result(0))],
+            )]));
+            let use_case = RunContainerStepUseCase::new(host.clone()).with_secrets(
+                store.clone(),
+                Arc::new(RecordedProposedRuns::new(executions.clone())),
+            );
+            use_case.set_step_networks(Arc::new(OnEdge));
+            use_case.set_secret_readers(Arc::new(RecordedSecretReaders::new(
+                executions,
+                Arc::new(Admins(vec!["admin-1"])),
+            )));
+            let for_the_host = use_case.edge_step_secrets().unwrap();
+            let read = for_the_host.read(&team, run, &reference).await;
+            if !is_a_lanes {
+                let read = read.unwrap_or_else(|why| panic!("{said}: {why}"));
+                assert_eq!(read.expose(), "k3y", "{said}");
+                continue;
+            }
+            assert!(read.is_err(), "{said}: a secret was read for the host");
+            let mut input = make_input("test");
+            input.tenant_id = team.clone();
+            input.workflow_execution_id = Some(run);
+            input
+                .env
+                .insert("TOKEN".into(), "((secret.deploy/key#token))".into());
+            let refused = use_case.run(input).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(RunContainerStepError::Refused(why)) if why.contains("lane")
+                ),
+                "{said}: its step that names a secret was not refused as a lane's"
+            );
+            assert!(host.recorded_configs().is_empty(), "{said}");
+        }
     }
 
     /// A node whose runtime refuses every run network.
@@ -3476,6 +3841,7 @@ spec:
                     "iss": "https://carbonforge.dev",
                     "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:carbon-scm-site-ci",
                     "run_event": "lane.landed",
+                    "run_on": "trunk",
                     "migration_state": migration_state,
                     "deploy_environment": deploy_environment,
                 }),
@@ -3519,6 +3885,290 @@ spec:
                     "a shadow run's step was not refused for naming a secret"
                 );
                 assert!(runner.recorded_configs().is_empty());
+            }
+        }
+    }
+
+    /// The team whose runs the lane code tests start, its store holding
+    /// `ci/registry#token`, and a run of it for each set of its token's
+    /// claims and its `carbon_pipeline`.
+    struct TeamRuns {
+        team: crate::domain::tenant::TenantId,
+        store: Arc<crate::infrastructure::secrets_manager::SecretsManager>,
+        executions: Arc<crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository>,
+    }
+
+    impl TeamRuns {
+        async fn new() -> Self {
+            use crate::domain::secrets::{AccessContext, SensitiveString};
+            use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+            let team =
+                crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e")
+                    .unwrap();
+            let store = Arc::new(SecretsManager::from_store(
+                Arc::new(TestSecretStore::new()),
+                Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+            ));
+            let at = SecretRef::parse("ci/registry#token")
+                .unwrap()
+                .location(&team);
+            store
+                .write_secret(
+                    &at.effective_mount(),
+                    at.path(),
+                    HashMap::from([("token".to_string(), SensitiveString::new("t0k3n-value"))]),
+                    &AccessContext::system("test"),
+                )
+                .await
+                .unwrap();
+            Self {
+                team,
+                store,
+                executions: Arc::new(
+                    crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+                ),
+            }
+        }
+
+        async fn run(&self, claims: serde_json::Value, pipeline: serde_json::Value) -> uuid::Uuid {
+            let input = serde_json::json!({ "carbon_pipeline": pipeline });
+            self.run_with(claims, input).await
+        }
+
+        async fn run_with(
+            &self,
+            claims: serde_json::Value,
+            input: serde_json::Value,
+        ) -> uuid::Uuid {
+            use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+            use crate::infrastructure::workflow_parser::WorkflowParser;
+            let mut src = serde_json::json!({
+                "iss": "https://carbonforge.dev",
+                "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:ci",
+                "deploy_environment": true,
+            });
+            for (name, value) in claims.as_object().expect("claims") {
+                src[name.as_str()] = value.clone();
+            }
+            let workflow = WorkflowParser::parse_yaml(SHADOW_RUN_WORKFLOW).unwrap();
+            let run = uuid::Uuid::new_v4();
+            let mut execution = crate::domain::workflow::WorkflowExecution::new(
+                &workflow,
+                ExecutionId(run),
+                input,
+                "zaru-pro".to_string(),
+            );
+            execution.tenant_id = self.team.clone();
+            execution.workload_initiator = Some(WorkloadInitiator {
+                binding: MachineTokenBinding {
+                    id: uuid::Uuid::new_v4(),
+                    revision: 1,
+                },
+                issuer: uuid::Uuid::new_v4(),
+                src,
+            });
+            self.executions
+                .save_for_tenant(&self.team, &execution)
+                .await
+                .unwrap();
+            run
+        }
+
+        fn use_case(&self, runner: Arc<StubContainerStepRunner>) -> RunContainerStepUseCase {
+            // Its run has a CA, so an injected secret is refused by the rule
+            // alone.
+            let uc = RunContainerStepUseCase::new(runner);
+            uc.set_step_networks(Arc::new(TerminatingNetwork));
+            let uc = uc.with_secrets(
+                self.store.clone(),
+                Arc::new(RecordedProposedRuns::new(self.executions.clone())),
+            );
+            uc.set_secret_readers(Arc::new(RecordedSecretReaders::new(
+                self.executions.clone(),
+                Arc::new(Admins(Vec::new())),
+            )));
+            uc
+        }
+
+        fn input(&self, run: uuid::Uuid) -> RunContainerStepInput {
+            let mut input = make_input("ci");
+            input.tenant_id = self.team.clone();
+            input.workflow_execution_id = Some(run);
+            input
+        }
+    }
+
+    fn one_step() -> Arc<StubContainerStepRunner> {
+        Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "ci".to_string(),
+            vec![StubOutcome::Success(ok_result(0))],
+        )]))
+    }
+
+    /// The three ways a step names a secret: in its env, in a header the
+    /// network layer injects, and in its image's registry credentials.
+    fn naming_a_secret(
+        plain: impl Fn() -> RunContainerStepInput,
+    ) -> [(&'static str, RunContainerStepInput); 3] {
+        let mut env = plain();
+        env.env
+            .insert("TOKEN".into(), "((secret.ci/registry#token))".into());
+        let mut injected = plain();
+        injected.network = serde_json::from_value(serde_json::json!({
+            "egress": [{
+                "host": "registry.example.com",
+                "ports": [443],
+                "protocol": "http",
+                "tls": "terminate",
+                "inject": {
+                    "header": "Authorization",
+                    "secret": "Bearer ((secret.ci/registry#token))",
+                },
+            }],
+        }))
+        .expect("the policy reads");
+        let mut pulled = plain();
+        pulled.registry_credentials = Some("secret:ci/registry".to_string());
+        [("env", env), ("injected", injected), ("pull", pulled)]
+    }
+
+    /// Carbon Forge ADR-0217, Update of 2026-12-23, part C: a
+    /// run that carries a lane's code is given no secret, whoever and
+    /// whatever started it and whichever file defines it. It carries lane
+    /// code when its token says `run_on: lane`, when its input names a lane,
+    /// and when its Carbon pipeline token does not say `run_on`. No value is
+    /// read and no container runs; a step that names no secret runs.
+    #[tokio::test]
+    async fn a_run_that_carries_a_lanes_code_reads_no_secret() {
+        use serde_json::json;
+        let runs = TeamRuns::new().await;
+        for (what, claims, pipeline) in [
+            (
+                "by hand on a lane",
+                json!({ "run_on": "lane", "run_event": "manual" }),
+                json!({ "run_id": "r-1", "event": "manual", "lane": "feat/x" }),
+            ),
+            (
+                "an event of a lane",
+                json!({ "run_on": "lane", "run_event": "lane.updated" }),
+                json!({ "run_id": "r-2", "event": "lane.updated", "lane": "feat/x" }),
+            ),
+            (
+                "only the token says lane",
+                json!({ "run_on": "lane", "run_event": "manual" }),
+                json!({ "run_id": "r-3", "event": "manual", "lane": null }),
+            ),
+            (
+                "only the input names a lane",
+                json!({ "run_on": "trunk", "run_event": "manual" }),
+                json!({ "run_id": "r-4", "event": "manual", "lane": "feat/x" }),
+            ),
+            (
+                "a token that does not say",
+                json!({ "run_event": "manual" }),
+                json!({ "run_id": "r-5", "event": "manual", "lane": null }),
+            ),
+        ] {
+            let run = runs.run(claims, pipeline).await;
+            for (how, input) in naming_a_secret(|| runs.input(run)) {
+                let runner = one_step();
+                let refused = runs.use_case(runner.clone()).run(input).await;
+                assert!(
+                    matches!(
+                        &refused,
+                        Err(RunContainerStepError::Refused(sentence))
+                            if sentence.contains("carries a lane's code")
+                    ),
+                    "{what}: a step naming a secret ({how}) was not refused"
+                );
+                assert!(runner.recorded_configs().is_empty(), "{what}: {how}");
+            }
+            let read = runs
+                .use_case(one_step())
+                .run_secrets()
+                .unwrap()
+                .read(
+                    &runs.team,
+                    run,
+                    &SecretRef::parse("ci/registry#token").unwrap(),
+                )
+                .await;
+            assert!(read.is_err(), "{what}: the network layer read a secret");
+
+            let runner = one_step();
+            let plain = runs.use_case(runner.clone()).run(runs.input(run)).await;
+            assert!(plain.is_ok(), "{what}: a step naming no secret did not run");
+            assert_eq!(runner.recorded_configs().len(), 1, "{what}");
+        }
+    }
+
+    /// C4 of the same Update: a run also carries lane code when its `trees`
+    /// names a lane, and when a run of files that have not landed started it,
+    /// whatever its token says. The same workflow on a trunk revision reads
+    /// its secret.
+    #[tokio::test]
+    async fn a_run_on_a_lanes_files_or_started_from_one_reads_no_secret() {
+        use serde_json::json;
+        let runs = TeamRuns::new().await;
+        let trunk = json!({ "run_on": "trunk", "run_event": "manual" });
+        let key = crate::domain::execution::STARTED_FROM_INPUT_KEY;
+        let on_a_lane = json!([{ "workspace": "w", "path": "app", "lane": "feat/x" }]);
+        let landed = json!([{ "workspace": "w", "path": "app", "revision": 7, "lane": null }]);
+        for input in [
+            json!({ "trees": on_a_lane }),
+            json!({ "trees": landed, key: { "as": "lane", "lane": "feat/x" } }),
+        ] {
+            let run = runs.run_with(trunk.clone(), input.clone()).await;
+            for (how, step) in naming_a_secret(|| runs.input(run)) {
+                let runner = one_step();
+                let refused = runs.use_case(runner.clone()).run(step).await;
+                assert!(
+                    matches!(
+                        &refused,
+                        Err(RunContainerStepError::Refused(sentence))
+                            if sentence.contains("Land the lane")
+                    ),
+                    "{input}: a step naming a secret ({how}) was not refused"
+                );
+                assert!(runner.recorded_configs().is_empty(), "{input}: {how}");
+            }
+        }
+        let run = runs.run_with(trunk, json!({ "trees": landed })).await;
+        for (how, step) in naming_a_secret(|| runs.input(run)) {
+            let ran = runs.use_case(one_step()).run(step).await;
+            assert!(ran.is_ok(), "on a revision, a step ({how}) did not run");
+        }
+    }
+
+    /// The other side of the rule: a landing's, a cut's and a by-hand run of
+    /// the trunk read their secrets as before.
+    #[tokio::test]
+    async fn a_run_of_the_trunk_or_of_a_cut_reads_its_secret() {
+        use serde_json::json;
+        let runs = TeamRuns::new().await;
+        for event in ["lane.landed", "cut.taken", "manual"] {
+            let run = runs
+                .run(
+                    json!({ "run_on": "trunk", "run_event": event }),
+                    json!({ "run_id": "r-1", "event": event, "lane": null }),
+                )
+                .await;
+            for (how, input) in naming_a_secret(|| runs.input(run)) {
+                let runner = one_step();
+                let ran = runs.use_case(runner.clone()).run(input).await;
+                assert!(
+                    ran.is_ok(),
+                    "{event}: a step naming a secret ({how}) did not run"
+                );
+                let config = runner.recorded_configs().remove(0);
+                match how {
+                    "env" => assert_eq!(config.env["TOKEN"], "t0k3n-value"),
+                    "pull" => assert_eq!(
+                        config.registry_credentials.as_deref(),
+                        Some("secret:ci/registry")
+                    ),
+                    _ => {}
+                }
             }
         }
     }
@@ -3689,6 +4339,56 @@ spec:
                 assert_ne!(pool, &candidates);
             }
         }
+    }
+
+    /// A run whose record says a workload started it, and not which, reads
+    /// no vault and has a cache pool apart from every other run's.
+    #[tokio::test]
+    async fn a_run_whose_workload_is_not_recorded_reads_no_vault_and_shares_no_pool() {
+        use crate::domain::cache_pool::{CachePool, CachePools};
+        use crate::domain::proposed_run::{ProposedRuns, UNRECORDED_WORKLOAD_READS_NO_VAULT};
+        use crate::domain::workflow::WorkflowExecution;
+        use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+        use crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        let tenant = crate::domain::tenant::TenantId::consumer();
+        let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let workflow = WorkflowParser::parse_yaml(SHADOW_RUN_WORKFLOW).unwrap();
+        let workload = WorkloadInitiator {
+            binding: MachineTokenBinding {
+                id: uuid::Uuid::new_v4(),
+                revision: 1,
+            },
+            issuer: uuid::Uuid::new_v4(),
+            src: serde_json::json!({}),
+        };
+        let identity = workload.identity(&workload.subject(&tenant), &tenant);
+        let run = uuid::Uuid::new_v4();
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            ExecutionId(run),
+            serde_json::json!({}),
+            "zaru-pro".to_string(),
+        );
+        execution.tenant_id = tenant.clone();
+        execution.initiating_user_sub = Some(identity.sub);
+        execution.initiating_identity_kind = Some(identity.identity_kind);
+        executions
+            .save_for_tenant(&tenant, &execution)
+            .await
+            .unwrap();
+
+        let refusal = RecordedProposedRuns::new(executions.clone())
+            .vault_refusal(&tenant, run)
+            .await
+            .unwrap();
+        assert_eq!(refusal, Some(UNRECORDED_WORKLOAD_READS_NO_VAULT));
+        let pool = RecordedCachePools::new(executions)
+            .pool_of(&tenant, run)
+            .await
+            .unwrap();
+        assert!(!pool.is_trusted());
+        assert_ne!(pool, CachePool::of_run(&execution.input, None));
     }
 
     /// aegis-architecture ITEM-40 (Q-52): which runs read a team's secret.
@@ -4331,6 +5031,49 @@ spec:
             !registry.holds(owned, step),
             "the step's registration of its run's shared volume outlived the step"
         );
+    }
+
+    /// An edge host makes an empty volume for any id it is given, so a step
+    /// there is given its run's own volumes and is refused for any other. The
+    /// gateway holds nothing for it.
+    #[tokio::test]
+    async fn a_step_on_an_edge_host_is_given_only_volumes_its_run_owns() {
+        let registry = NfsVolumeRegistry::new();
+        let run = uuid::Uuid::new_v4();
+        let owned = VolumeId(uuid::Uuid::new_v4());
+        let runner = Arc::new(SeesRegistrations {
+            registry: registry.clone(),
+            volumes: vec![owned],
+            seen: Mutex::new(Vec::new()),
+        });
+        let use_case = RunContainerStepUseCase::new(runner.clone());
+        use_case.set_step_networks(Arc::new(OnEdge));
+        use_case.set_run_volumes(Arc::new(RunVolumes { run, owned }), registry);
+        let step = |name: String| {
+            let mut input = make_input("test");
+            input.workflow_execution_id = Some(run);
+            input.volumes = vec![crate::domain::runtime::ContainerVolumeMount {
+                name,
+                mount_path: "/out".to_string(),
+                read_only: false,
+            }];
+            input
+        };
+        for name in [
+            uuid::Uuid::new_v4().to_string(),
+            "repository".to_string(),
+            RUN_ATTACHMENTS_VOLUME.to_string(),
+        ] {
+            let refused = use_case.run(step(name.clone())).await;
+            assert!(
+                matches!(&refused, Err(RunContainerStepError::Refused(why)) if why.contains(&name)),
+                "{name} was not refused"
+            );
+        }
+        assert!(runner.seen.lock().unwrap().is_empty());
+        let ran = use_case.run(step(owned.0.to_string())).await;
+        ran.unwrap_or_else(|e| panic!("the step was not run: {e}"));
+        assert_eq!(*runner.seen.lock().unwrap(), vec![(owned, false, None)]);
     }
 
     /// What a mounting step saw of its registration: whether one was there

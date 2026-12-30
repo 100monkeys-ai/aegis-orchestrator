@@ -7,7 +7,9 @@
 //! A session of any other credential with no record is still a
 //! conversation's, as before.
 
-use super::approval_gate_tests::{harness, security_context, UNREADABLE_EXECUTION};
+use super::approval_gate_tests::{
+    harness, harness_workload, security_context, UNREADABLE_EXECUTION,
+};
 use crate::domain::execution::ExecutionId;
 use crate::domain::seal_session::{AttestingCredential, EnvelopeVerifier, SealSessionError};
 use crate::domain::seal_session_repository::SealSessionRepository;
@@ -66,6 +68,30 @@ async fn a_session_of_another_credential_with_no_record_is_still_a_conversations
             "a {credential:?} session with no record was refused as inactive: {answer:?}"
         );
     }
+}
+
+/// AEGIS ADR-164 W9: a call of a run's issued session acts for the workload
+/// the run is recorded as, as a call of its inner loop does.
+#[tokio::test]
+async fn a_call_of_a_runs_issued_session_acts_for_the_runs_workload() {
+    let h = harness().await;
+    let token = format!("token-{}", uuid::Uuid::new_v4());
+    let session = crate::domain::seal_session::SealSession::new(
+        h.agent_id,
+        h.workload_execution,
+        vec![],
+        token.clone(),
+        security_context("aegis.*"),
+        h.tenant.clone(),
+    )
+    .with_attesting_credential(AttestingCredential::Issued);
+    h.sessions.save(session).await.unwrap();
+    let answer = h
+        .route_tool(&token, "aegis.task.execute", h.args("b-1"), None)
+        .await;
+    let rows = h.rows().await;
+    assert_eq!(rows.len(), 1, "{answer:?}");
+    assert_eq!(rows[0].workload_initiator, Some(harness_workload()));
 }
 
 /// A store error, not a missing record: the sentence a refused read carries.

@@ -208,11 +208,9 @@ impl StandardRegisterWorkflowUseCase {
         // aegis-architecture ITEM-229: a schema that references anything
         // outside itself is refused when it is registered, never stored or
         // sent to the worker.
+        // So is one whose check would take too much work (ITEM-534).
         if let Some(refusal) = workflow.metadata.input_schema.as_ref().and_then(|schema| {
-            crate::domain::schema_reference::external_reference_refusal(
-                "metadata.input_schema",
-                schema,
-            )
+            crate::domain::schema_reference::schema_refusal("metadata.input_schema", schema)
         }) {
             anyhow::bail!("{refusal}");
         }

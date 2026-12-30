@@ -150,6 +150,7 @@ impl ToolInvocationService {
         let world = GoalCallWorld {
             service: self,
             identity: None,
+            workload: None,
             security_context_name: String::new(),
         };
         let bound = BoundExecution {
@@ -236,6 +237,7 @@ impl ToolInvocationService {
         let world = GoalCallWorld {
             service: self,
             identity: caller_identity.cloned(),
+            workload: tenant_scope.workload.clone(),
             security_context_name: security_context.name.clone(),
         };
         match goals
@@ -268,6 +270,7 @@ impl ToolInvocationService {
         let world = GoalCallWorld {
             service: self,
             identity: caller_identity.cloned(),
+            workload: tenant_scope.workload.clone(),
             security_context_name: security_context.name.clone(),
         };
         match goals.status(&world, &caller, goal_id).await {
@@ -309,6 +312,7 @@ impl ToolInvocationService {
         let world = GoalCallWorld {
             service: self,
             identity: caller_identity.cloned(),
+            workload: tenant_scope.workload.clone(),
             security_context_name: security_context.name.clone(),
         };
         match goals.cancel(&world, &caller, goal_id, reason).await {
@@ -483,6 +487,8 @@ fn step_facts(steps: &[Result<Execution, ExecutionId>]) -> Option<StepFacts> {
 struct GoalCallWorld<'a> {
     service: &'a ToolInvocationService,
     identity: Option<UserIdentity>,
+    /// The workload the call acts for, which a judge it starts records.
+    workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
     security_context_name: String,
 }
 
@@ -631,24 +637,33 @@ impl GoalWorld for GoalCallWorld<'_> {
         // The goal's tenant, written over any `tenant_id` already in the
         // input (ITEM-116: the run's tenant is never taken from input text).
         super::bind_input_tenant(&mut input, &goal.tenant_id);
-        self.service
-            .execution_service
-            .start_execution(
-                agent_id,
-                ExecutionInput {
-                    intent: None,
-                    input,
-                    workspace_volume_id: None,
-                    workspace_volume_mount_path: None,
-                    workspace_remote_path: None,
-                    workflow_execution_id: None,
-                    attachments: Vec::new(),
-                },
-                self.security_context_name.clone(),
-                self.identity.as_ref(),
-            )
-            .await
-            .map_err(|e| format!("{GOAL_JUDGE_AGENT_NAME} could not be started: {e}"))
+        let input = ExecutionInput {
+            intent: None,
+            input,
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        };
+        let executions = &self.service.execution_service;
+        let context = self.security_context_name.clone();
+        let started = match (&self.workload, &self.identity) {
+            (Some(workload), Some(identity)) => {
+                let scope =
+                    TenantScope::new(goal.tenant_id.clone(), identity.identity_kind.clone())
+                        .with_workload(Some(workload.clone()));
+                executions
+                    .start_execution_in_scope(agent_id, input, context, Some(identity), &scope)
+                    .await
+            }
+            (_, identity) => {
+                executions
+                    .start_execution(agent_id, input, context, identity.as_ref())
+                    .await
+            }
+        };
+        started.map_err(|e| format!("{GOAL_JUDGE_AGENT_NAME} could not be started: {e}"))
     }
 
     async fn judge_progress(&self, goal: &Goal, judge_execution_id: ExecutionId) -> JudgeProgress {
@@ -1233,6 +1248,7 @@ mod step_facts_tests {
         let world = GoalCallWorld {
             service: &service,
             identity: None,
+            workload: None,
             security_context_name: "zaru-free".to_string(),
         };
         goals
@@ -2407,6 +2423,7 @@ mod cancel_path_tests {
         let world = GoalCallWorld {
             service: &h.service,
             identity: Some(identity(OWNER)),
+            workload: None,
             security_context_name: "zaru-free".to_string(),
         };
         let judge = world

@@ -1,17 +1,14 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! Cancel a running fleet operation. Broadcasts cancel to every per-node
-//! task and additionally sends `CancelCommand` over the connection registry
-//! for any node whose `command_id` is known.
+//! task; each drops its dispatch, and the process holding that edge's stream
+//! sends the edge a sealed `CancelCommand`
+//! (`crate::application::edge::dispatch_to_edge`).
 
 use super::registry::FleetRegistry;
 use crate::domain::cluster::FleetCommandId;
 use crate::domain::iam::{AegisRole, IdentityKind};
 use crate::domain::shared_kernel::TenantId;
-use crate::infrastructure::aegis_cluster_proto::{
-    edge_command::Command as OutCmd, CancelCommand, EdgeCommand,
-};
-use crate::infrastructure::edge::EdgeConnectionRegistry;
 
 /// Who is asking to cancel a fleet command.
 #[derive(Debug, Clone, Copy)]
@@ -51,15 +48,13 @@ pub trait FleetCancelForwarder: Send + Sync {
 
 pub struct CancelFleetService {
     registry: FleetRegistry,
-    conn_registry: EdgeConnectionRegistry,
     remote: std::sync::OnceLock<std::sync::Arc<dyn FleetCancelForwarder>>,
 }
 
 impl CancelFleetService {
-    pub fn new(registry: FleetRegistry, conn_registry: EdgeConnectionRegistry) -> Self {
+    pub fn new(registry: FleetRegistry) -> Self {
         Self {
             registry,
-            conn_registry,
             remote: std::sync::OnceLock::new(),
         }
     }
@@ -124,19 +119,6 @@ impl CancelFleetService {
             }
         }
         let _ = handle.cancel_tx.send(());
-        for entry in handle.per_node_command_ids.iter() {
-            let node_id = *entry.key();
-            let cid = *entry.value();
-            if let Some(tx) = self.conn_registry.get(&node_id) {
-                let _ = tx
-                    .send(EdgeCommand {
-                        command: Some(OutCmd::Cancel(CancelCommand {
-                            command_id: cid.to_string(),
-                        })),
-                    })
-                    .await;
-            }
-        }
         true
     }
 }
@@ -165,13 +147,8 @@ mod tests {
             fleet_command_id: id,
             tenant_id: owner.clone(),
             cancel_tx,
-            per_node_command_ids: Default::default(),
         });
-        (
-            CancelFleetService::new(registry, EdgeConnectionRegistry::new()),
-            id,
-            cancel_rx,
-        )
+        (CancelFleetService::new(registry), id, cancel_rx)
     }
 
     #[tokio::test]
@@ -257,7 +234,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_run_elsewhere_is_forwarded_and_a_forwarded_cancel_never_is() {
         let owner = tenant("owner");
-        let svc = CancelFleetService::new(FleetRegistry::new(), EdgeConnectionRegistry::new());
+        let svc = CancelFleetService::new(FleetRegistry::new());
         let remote = std::sync::Arc::new(Recorded(Default::default(), true));
         svc.set_remote(remote.clone());
         let id = FleetCommandId(uuid::Uuid::new_v4());

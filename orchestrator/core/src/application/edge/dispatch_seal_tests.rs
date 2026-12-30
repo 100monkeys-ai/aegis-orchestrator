@@ -6,10 +6,12 @@
 
 use super::*;
 use crate::domain::cluster::NodePeerStatus;
-use crate::domain::edge::{EdgeCapabilities, EdgeConnectionState, EdgeDaemon};
+use crate::domain::edge::{EdgeCapabilities, EdgeConnectionState, EdgeDaemon, Enrolment};
+use crate::domain::edge_secrets::{EdgeSecretLog, NotRecorded, SentSecret};
 use crate::domain::node_config::SealConfig;
 use crate::infrastructure::edge::command_seal::{self, verify_command, CommandSealError};
 use crate::infrastructure::seal::signature::SecurityTokenIssuer;
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 struct OneEdge(EdgeDaemon);
@@ -80,7 +82,10 @@ fn dispatcher(registry: EdgeConnectionRegistry) -> DispatchToEdgeService {
         node_id: node(),
         tenant_id: tenant(),
         public_key: vec![],
-        capabilities: EdgeCapabilities::default(),
+        capabilities: EdgeCapabilities {
+            local_tools: vec![EdgeSupport::CommandEnv.declared_as().into()],
+            ..EdgeCapabilities::default()
+        },
         status: NodePeerStatus::Active,
         connection: EdgeConnectionState::Disconnected {
             since: chrono::Utc::now(),
@@ -119,6 +124,7 @@ fn call(signature: &[u8]) -> DispatchRequest {
             signature: signature.to_vec(),
         },
         deadline: Duration::from_secs(5),
+        stop_if_abandoned: false,
     }
 }
 
@@ -180,6 +186,135 @@ async fn core_seals_over_whatever_signature_the_caller_sent() {
         .await
         .user_seal_envelope;
     assert_ne!(again.signature, stolen.signature);
+}
+
+/// Keeps what it is told, unless it is `full`.
+#[derive(Default)]
+struct SecretLog {
+    kept: Mutex<Vec<(NodeId, Option<String>, Vec<String>)>>,
+    full: bool,
+}
+
+#[async_trait::async_trait]
+impl EdgeSecretLog for SecretLog {
+    async fn sending(
+        &self,
+        edge: &Enrolment,
+        run: Option<&str>,
+        secrets: &BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.full, "no room");
+        let names = secrets.iter().cloned().collect();
+        let mut kept = self.kept.lock().unwrap();
+        kept.push((edge.node_id, run.map(str::to_string), names));
+        Ok(())
+    }
+    async fn sent(&self, _: &TenantId, _: &NodeId) -> anyhow::Result<Vec<SentSecret>> {
+        Ok(vec![])
+    }
+}
+
+/// A `cmd.run` of the run `run-1`, with two secrets of its workspace.
+fn step_with_secrets() -> DispatchRequest {
+    use crate::application::host_state_service::{principal_envelope, HostStatePrincipal};
+
+    let by = HostStatePrincipal::Attested {
+        principal: "user-1".into(),
+        via: "workflow_run",
+        reference: "run-1".into(),
+    };
+    let args = serde_json::json!({
+        "command": "make",
+        "env_additions": {
+            "TOKEN": "((secret.registry/push#token))",
+            "KEY": "((secret.deploy/key#pem))",
+        },
+        "secrets": { "registry/push#token": "canary-1", "deploy/key#pem": "canary-2" },
+    });
+    DispatchRequest {
+        tool_name: "cmd.run".into(),
+        args: crate::application::edge::json_value_to_prost_struct(args).unwrap(),
+        user_seal_envelope: principal_envelope(&by, &tenant(), "host-admin".into()),
+        ..call(b"")
+    }
+}
+
+/// zaru ITEM-907: the member a step starts in records which secrets its host
+/// is given, for which run, and never a value. Whoever forwards the command
+/// does not record it again, and a step without a secret records nothing.
+#[tokio::test]
+async fn the_secrets_a_host_is_given_are_recorded_once_by_name() {
+    let mut commands = vec![step_with_secrets()];
+    for (forwarded, records) in [(false, 1), (true, 0)] {
+        let member = dispatcher(EdgeConnectionRegistry::new());
+        let log = Arc::new(SecretLog::default());
+        let next = Arc::new(Forwarded::default());
+        member.set_command_signer(signer());
+        member.set_secret_log(log.clone());
+        member.set_remote(next.clone());
+        let command = commands.pop().unwrap();
+        if forwarded {
+            member.dispatch_forwarded(command).await.unwrap();
+        } else {
+            member.dispatch(command).await.unwrap();
+            member.dispatch(call(b"")).await.unwrap();
+        }
+        commands.push(next.0.lock().unwrap().remove(0));
+
+        let kept = log.kept.lock().unwrap();
+        assert_eq!(kept.len(), records);
+        for record in kept.iter() {
+            let names = ["deploy/key#pem", "registry/push#token"].map(String::from);
+            assert_eq!(*record, (node(), Some("run-1".into()), names.to_vec()));
+        }
+    }
+}
+
+/// zaru ITEM-907: a host is given no secret that is not on record.
+#[tokio::test]
+async fn a_step_whose_secrets_cannot_be_recorded_is_not_sent() {
+    let full = Arc::new(SecretLog {
+        full: true,
+        ..SecretLog::default()
+    });
+    for log in [Some(full), None] {
+        let core = dispatcher(EdgeConnectionRegistry::new());
+        let relay = Arc::new(Forwarded::default());
+        core.set_command_signer(signer());
+        core.set_remote(relay.clone());
+        if let Some(log) = log {
+            core.set_secret_log(log);
+        }
+        assert_eq!(
+            core.dispatch(step_with_secrets()).await,
+            Err(EdgeRouterError::SecretsNotRecorded(NotRecorded(node())))
+        );
+        assert!(relay.0.lock().unwrap().is_empty());
+        core.dispatch(call(b"")).await.unwrap();
+    }
+}
+
+/// zaru ITEM-907: what is for one enrolment of an edge is not sent to another,
+/// of the same tenant too.
+#[tokio::test]
+async fn a_command_for_one_enrolment_is_not_sent_to_another() {
+    let core = dispatcher(EdgeConnectionRegistry::new());
+    let relay = Arc::new(Forwarded::default());
+    core.set_command_signer(signer());
+    core.set_remote(relay.clone());
+    let edge = core.edge_repo.get(&node()).await.unwrap().unwrap();
+    let now = edge.enrolment();
+    let earlier = Enrolment {
+        enrolled_at: now.enrolled_at - chrono::Duration::seconds(1),
+        ..now.clone()
+    };
+    assert_eq!(
+        core.dispatch_to(&earlier, call(b"")).await,
+        Err(EdgeRouterError::EdgeUnavailable { node_id: node() })
+    );
+    assert!(relay.0.lock().unwrap().is_empty());
+    core.dispatch_to(&now, call(b"")).await.unwrap();
+    assert_eq!(relay.0.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

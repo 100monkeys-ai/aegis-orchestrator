@@ -24,6 +24,7 @@
 //! AGENTS.md §Gradient Validation Domain.
 
 use crate::domain::agent::AgentId;
+use crate::domain::tenant_schema::{check_tenant_value, Unmet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -522,12 +523,21 @@ impl OutputGradientValidator {
 #[async_trait::async_trait]
 impl GradientValidator for OutputGradientValidator {
     async fn validate(&self, ctx: &ValidationContext) -> anyhow::Result<GradientResult> {
+        self.check(&ctx.output)
+    }
+}
+
+impl OutputGradientValidator {
+    /// Every check of `output`, on the calling thread. The schema and the
+    /// pattern are a tenant's, so a server runs it apart from the threads that
+    /// serve everybody (`application::work_apart`).
+    pub fn check(&self, output: &str) -> anyhow::Result<GradientResult> {
         // Step 1: Format check
         let parsed_value: Option<serde_json::Value> = match self.format.to_lowercase().as_str() {
             "json" => {
                 // Strip markdown fences before parsing — LLMs often emit ```json…``` wrappers.
-                let stripped = Self::strip_code_fence(&ctx.output);
-                let to_parse = stripped.as_deref().unwrap_or(&ctx.output);
+                let stripped = Self::strip_code_fence(output);
+                let to_parse = stripped.as_deref().unwrap_or(output);
                 match serde_json::from_str::<serde_json::Value>(to_parse) {
                     Ok(v) => Some(v),
                     Err(e) => {
@@ -545,7 +555,7 @@ impl GradientValidator for OutputGradientValidator {
                     }
                 }
             }
-            "yaml" => match serde_yaml::from_str::<serde_json::Value>(&ctx.output) {
+            "yaml" => match serde_yaml::from_str::<serde_json::Value>(output) {
                 Ok(v) => Some(v),
                 Err(e) => {
                     return Ok(GradientResult {
@@ -568,22 +578,22 @@ impl GradientValidator for OutputGradientValidator {
         if let (Some(ref schema), Some(ref value)) = (&self.schema, &parsed_value) {
             // aegis-architecture ITEM-229: a manifest's schema is the tenant's;
             // local references only, nothing outside it fetched or read.
-            let compiled = crate::domain::tenant_schema::compile_tenant_schema(schema)
-                .map_err(|e| anyhow::anyhow!("Invalid JSON schema in manifest: {e}"))?;
-            if !compiled.is_valid(value) {
-                let errors: Vec<String> =
-                    compiled.iter_errors(value).map(|e| e.to_string()).collect();
+            let unmet = match check_tenant_value(schema, value) {
+                Ok(()) => None,
+                Err(Unmet::Value(why)) => Some(why),
+                Err(Unmet::Schema(why)) => {
+                    anyhow::bail!("Invalid JSON schema in manifest: {why}")
+                }
+            };
+            if let Some(why) = unmet {
                 return Ok(GradientResult {
                     score: 0.0,
                     confidence: 1.0,
-                    reasoning: format!(
-                        "Output does not conform to declared schema: {}",
-                        errors.join("; ")
-                    ),
+                    reasoning: format!("Output does not conform to declared schema: {why}"),
                     signals: vec![ValidationSignal {
                         category: "schema".to_string(),
                         score: 0.0,
-                        message: errors.join("; "),
+                        message: why,
                     }],
                     metadata: HashMap::new(),
                 });
@@ -592,9 +602,9 @@ impl GradientValidator for OutputGradientValidator {
 
         // Step 3: Regex match
         if let Some(ref pattern) = self.regex_pattern {
-            let re = regex::Regex::new(pattern)
+            let re = super::text_pattern::compile(pattern)
                 .map_err(|e| anyhow::anyhow!("Invalid regex in manifest: {e}"))?;
-            if !re.is_match(&ctx.output) {
+            if !re.is_match(output) {
                 return Ok(GradientResult {
                     score: 0.0,
                     confidence: 1.0,
@@ -1168,6 +1178,17 @@ mod tests {
             result.score, 1.0,
             "JSON in fences should pass validation but got: {}",
             result.reasoning
+        );
+    }
+
+    #[test]
+    fn a_pattern_that_asks_for_too_much_is_refused_in_a_sentence() {
+        let pattern = Some(r"\w{150}".to_string());
+        let validator = OutputGradientValidator::new("text".to_string(), None, pattern);
+        let refused = validator.check("a").expect_err("the pattern is refused");
+        assert!(
+            refused.to_string().contains("asks for too much"),
+            "{refused}"
         );
     }
 

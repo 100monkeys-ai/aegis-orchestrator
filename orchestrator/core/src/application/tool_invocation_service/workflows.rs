@@ -519,6 +519,12 @@ impl ToolInvocationService {
         let name = name.as_str();
 
         let mut input = args.get("input").cloned().unwrap_or(serde_json::json!({}));
+        // DEC-117 clause 10: the machine the start names for the whole run.
+        if let Some(edge) = args.get("edge") {
+            if let Err(sentence) = crate::domain::runner_choice::name_machine(edge, &mut input) {
+                return refused("invalid_run", sentence);
+            }
+        }
         // Zaru ADR-0055 D14: the dispatch's binding choices ride in the
         // input's reserved key `contexts`.
         super::context_args::carry_contexts(args, &mut input)?;
@@ -526,6 +532,7 @@ impl ToolInvocationService {
         // AEGIS ADR-126, Update of 2026-10-07 (2), clauses 3 and 3a: the
         // conversation the run was started from, only as the facade wrote it.
         super::context_args::carry_conversation(args, &mut input);
+        super::context_args::carry_started_from(args, &mut input);
         // AEGIS ADR-143 S3: the attachments ride in the run's
         // `input.attachments`, as `aegis.execute.intent` places them, each
         // under the name its steps find it at (S4a).
@@ -706,6 +713,7 @@ impl ToolInvocationService {
             }
         };
 
+        let active = args.get("active").and_then(Value::as_bool) == Some(true);
         let executions = if let Some(workflow_ref) =
             args.get("workflow_id").and_then(|v| v.as_str())
         {
@@ -737,7 +745,15 @@ impl ToolInvocationService {
                 })));
             };
 
-            repo.find_by_workflow_for_tenant(&tenant_id, workflow_id, limit, offset)
+            if active {
+                repo.list_active(Some(&tenant_id), Some(workflow_id), limit, offset)
+                    .await
+            } else {
+                repo.find_by_workflow_for_tenant(&tenant_id, workflow_id, limit, offset)
+                    .await
+            }
+        } else if active {
+            repo.list_active(Some(&tenant_id), None, limit, offset)
                 .await
         } else {
             repo.list_paginated_for_tenant(&tenant_id, limit, offset)
@@ -759,6 +775,7 @@ impl ToolInvocationService {
                             "started_at": execution.started_at,
                             "last_transition_at": execution.last_transition_at,
                             "started_by": execution.started_by(),
+                            "origin": crate::application::run_steps::origin_view(&execution),
                             "summary": super::summary::summarize_intent(
                                 &execution
                                     .input
@@ -828,6 +845,7 @@ impl ToolInvocationService {
                         "current_state": execution.current_state.as_str(),
                         "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                         "waiting_for_room": self.waiting_for_room(&tenant_id, execution_id.0).await,
+                        "waiting_for_runner": self.waiting_for_runner(&tenant_id, execution_id.0).await,
                         "edge_id": execution.edge_id,
                         "input": execution.input,
                         "blackboard": execution.blackboard.data(),
@@ -860,6 +878,27 @@ impl ToolInvocationService {
         args: &mut Value,
         scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
+        const TOOL: &str = "aegis.workflow.status";
+        match args.get("view").and_then(Value::as_str) {
+            None => {}
+            Some("steps") => {
+                let tenant_id = Self::enforce_tenant_arg(args, scope)?;
+                let run = uuid_argument(args, TOOL, "execution_id")?;
+                let answer = match &self.run_steps {
+                    Some(reader) => reader
+                        .steps(&tenant_id, crate::domain::execution::ExecutionId(run))
+                        .await
+                        .map(|steps| steps.ok_or("Workflow execution not found")),
+                    None => Ok(Err("This node keeps no steps of a run")),
+                };
+                return Ok(read_answer(TOOL, answer));
+            }
+            Some(other) => {
+                return Err(SealSessionError::InvalidArguments(format!(
+                    "aegis.workflow.status: unknown view '{other}'; the one there is is 'steps'"
+                )))
+            }
+        }
         let result = self
             .invoke_aegis_workflow_execution_get_tool(args, scope)
             .await?;
@@ -1008,6 +1047,7 @@ impl ToolInvocationService {
                             "current_state": execution.current_state.as_str(),
                             "running_states": execution.running_states.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                             "waiting_for_room": self.waiting_for_room(&tenant_id, execution_id.0).await,
+                            "waiting_for_runner": self.waiting_for_runner(&tenant_id, execution_id.0).await,
                             "timed_out": true,
                             "message": format!("Workflow execution still {} after {}s timeout", status_str, timeout),
                         })));
@@ -1061,6 +1101,7 @@ impl ToolInvocationService {
         // AEGIS ADR-126, Update of 2026-10-07 (2), clauses 3 and 3a: the
         // conversation the run was started from, only as the facade wrote it.
         super::context_args::carry_conversation(args, &mut payload);
+        super::context_args::carry_started_from(args, &mut payload);
 
         let start_use_case = match &self.start_workflow_execution_use_case {
             Some(uc) => uc,
@@ -1178,6 +1219,28 @@ impl ToolInvocationService {
                 })));
             }
         };
+
+        // One step's output, of the run found above.
+        if args.get("log").is_some_and(|log| !log.is_null()) {
+            const TOOL: &str = "aegis.workflow.logs";
+            let log = uuid_argument(args, TOOL, "log")?;
+            let own_tenant = if all_tenants {
+                execution.tenant_id.clone()
+            } else {
+                tenant_id
+            };
+            let ask = crate::application::run_steps::OutputAsk::of(|name| {
+                args.get(name).and_then(Value::as_u64)
+            });
+            let answer = match &self.run_steps {
+                Some(reader) => reader
+                    .output(&own_tenant, exec_id, log, &ask)
+                    .await
+                    .map(|output| output.ok_or("This run has no such log")),
+                None => Ok(Err("This node keeps no output of a run's steps")),
+            };
+            return Ok(read_answer(TOOL, answer));
+        }
 
         let page = match read_workflow_log_page(repo.as_ref(), exec_id, args).await {
             Ok(page) => page,
@@ -2644,6 +2707,33 @@ pub(super) fn is_thresholded_score_transition(condition: &TransitionCondition) -
             | TransitionCondition::ScoreBetween { .. }
             | TransitionCondition::ScoreAndConfidenceAbove { .. }
     )
+}
+
+/// The UUID that `tool` was given as `name`.
+fn uuid_argument(args: &Value, tool: &str, name: &str) -> Result<uuid::Uuid, SealSessionError> {
+    args.get(name)
+        .and_then(Value::as_str)
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .ok_or_else(|| {
+            SealSessionError::InvalidArguments(format!("{tool} requires '{name}', a UUID"))
+        })
+}
+
+/// `tool`'s answer: what was read, or why nothing was.
+fn read_answer(
+    tool: &str,
+    read: Result<Result<Value, &str>, crate::domain::repository::RepositoryError>,
+) -> ToolInvocationResult {
+    ToolInvocationResult::Direct(match read {
+        Ok(Ok(mut answer)) => {
+            answer["tool"] = Value::String(tool.to_string());
+            answer
+        }
+        Ok(Err(why)) => serde_json::json!({"tool": tool, "error": why}),
+        Err(e) => {
+            serde_json::json!({"tool": tool, "error": format!("Failed to read the run: {e}")})
+        }
+    })
 }
 
 /// One page of a workflow run's persisted events, in sequence order, with

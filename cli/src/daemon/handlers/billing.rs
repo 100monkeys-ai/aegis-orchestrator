@@ -69,6 +69,7 @@ use stripe_product::product::ListProduct;
 use stripe_product::RecurringInterval;
 
 use crate::daemon::handlers::billing_time_limit::STRIPE_TIME_LIMIT;
+use crate::daemon::handlers::price_list::PriceList;
 use crate::daemon::state::AppState;
 
 #[path = "customer_payments.rs"]
@@ -76,13 +77,16 @@ pub(crate) mod customer_payments;
 
 // ── Stripe client helper ────────────────────────────────────────────────────
 
+/// The key of the resolved `BillingConfig`, when it has one.
+fn stripe_key(billing: &BillingConfig) -> Option<String> {
+    resolve_env_value(billing.stripe_secret_key.expose())
+        .ok()
+        .filter(|key| !key.is_empty())
+}
+
 /// Build a Stripe client from the resolved `BillingConfig`.
 fn stripe_client_from_config(billing: &BillingConfig) -> Option<stripe::Client> {
-    let key = resolve_env_value(billing.stripe_secret_key.expose()).ok()?;
-    if key.is_empty() {
-        return None;
-    }
-    Some(stripe::Client::new(key))
+    stripe_key(billing).map(stripe::Client::new)
 }
 
 // ── Anti-fragility probes ───────────────────────────────────────────────────
@@ -1398,36 +1402,46 @@ async fn release_pending_schedule_if_any(
 /// `GET /v1/billing/prices` — List all active Zaru prices from Stripe.
 ///
 /// This endpoint is **public** (no auth required) — it returns pricing information
-/// that is displayed on the public pricing page.
+/// that is displayed on the public pricing page. The list is read from Stripe
+/// once for everybody and kept for a while ([`PriceList`]).
 pub(crate) async fn list_prices_handler(
     State(state): State<Arc<AppState>>,
 ) -> axum::response::Response {
-    let billing = match &state.billing_config {
-        Some(c) => c,
-        None => return not_implemented(),
+    let Some(key) = state.billing_config.as_ref().and_then(stripe_key) else {
+        return not_implemented();
     };
-    let client = match stripe_client_from_config(billing) {
-        Some(c) => c,
-        None => return not_implemented(),
-    };
+    let read = move || read_price_list(stripe::Client::new(key));
+    prices_answer(&state.price_list, read).await
+}
 
+async fn prices_answer<F>(
+    price_list: &Arc<PriceList>,
+    read: impl FnOnce() -> F,
+) -> axum::response::Response
+where
+    F: std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'static,
+{
+    match price_list.get(read).await {
+        Some(list) => (StatusCode::OK, Json(list)).into_response(),
+        None => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "Failed to list products from Stripe"})),
+        )
+            .into_response(),
+    }
+}
+
+/// Read the whole price list from Stripe. A part that cannot be read fails it:
+/// the list is kept, and a plan would be shown without its price.
+async fn read_price_list(client: stripe::Client) -> Result<serde_json::Value, String> {
     // 1. List all active products
-    let products = match ListProduct::new()
+    let products = ListProduct::new()
         .active(true)
         .limit(100)
         .send(&client)
         .await
-    {
-        Ok(list) => list.data,
-        Err(e) => {
-            warn!(error = %e, "Failed to list Stripe products");
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": "Failed to list products from Stripe"})),
-            )
-                .into_response();
-        }
-    };
+        .map_err(|e| format!("the products could not be listed: {e}"))?
+        .data;
 
     // Filter to Zaru products only
     let zaru_products: Vec<_> = products
@@ -1462,19 +1476,14 @@ pub(crate) async fn list_prices_handler(
         let name = product.name.as_str();
 
         let product_id_str = product.id.to_string();
-        let prices = match ListPrice::new()
+        let prices = ListPrice::new()
             .product(product_id_str)
             .active(true)
             .limit(50)
             .send(&client)
             .await
-        {
-            Ok(list) => list.data,
-            Err(e) => {
-                warn!(error = %e, product_id = %product.id, "Failed to list prices for product");
-                continue;
-            }
-        };
+            .map_err(|e| format!("the prices of {} could not be listed: {e}", product.id))?
+            .data;
 
         let is_seat_addon = name.contains("Extra Seat");
         let tier_key = if is_seat_addon {
@@ -1531,7 +1540,7 @@ pub(crate) async fn list_prices_handler(
         .filter_map(|t| tier_map.remove(t))
         .collect();
 
-    (StatusCode::OK, Json(PricesResponse { tiers })).into_response()
+    serde_json::to_value(PricesResponse { tiers }).map_err(|e| e.to_string())
 }
 
 /// `POST /v1/billing/checkout` — Create a Stripe Checkout Session.
@@ -4500,6 +4509,10 @@ async fn sync_tier_to_keycloak(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "billing_prices_tests.rs"]
+mod prices_tests;
 
 #[cfg(test)]
 #[path = "billing_stripe_tests.rs"]

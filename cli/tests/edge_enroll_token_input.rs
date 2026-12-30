@@ -75,6 +75,22 @@ fn a_token_among_the_arguments_is_refused() {
     );
 }
 
+/// A whole command line pasted where the token belongs has a token's three
+/// parts, so without a check of its own it would be taken for one.
+#[test]
+fn a_pasted_command_line_is_refused_and_says_what_to_paste() {
+    let home = tempfile::tempdir().unwrap();
+    let out = enroll(
+        home.path(),
+        &[],
+        &format!("aegis edge enroll {}\n", token()),
+    );
+    assert!(!out.status.success());
+    let refusal = text(&out.stderr);
+    assert!(refusal.contains("only the token"), "{refusal}");
+    assert!(!refusal.contains(&token()), "the refusal repeats the token");
+}
+
 #[test]
 fn an_empty_input_is_refused_and_says_what_to_do() {
     let home = tempfile::tempdir().unwrap();

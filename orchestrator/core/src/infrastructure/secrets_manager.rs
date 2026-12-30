@@ -22,8 +22,8 @@ use crate::domain::events::SecretEvent;
 use crate::domain::mcp::{CredentialRef, CredentialStoreType};
 use crate::domain::node_config::{resolve_env_value, SecretBackendConfig};
 use crate::domain::secrets::{
-    kv_list_folder, kv_list_level, AccessContext, DomainDynamicSecret, SecretStore, SecretsError,
-    SensitiveString, VersionedSecret,
+    check_store_path, kv_list_folder, kv_list_level, AccessContext, DomainDynamicSecret,
+    SecretStore, SecretsError, SensitiveString, VersionedSecret,
 };
 use crate::infrastructure::event_bus::EventBus;
 use anyhow::Result;
@@ -68,6 +68,14 @@ fn vault_http_client() -> reqwest::Client {
         .expect("vault http client must build with valid defaults")
 }
 
+/// A failed OpenBao HTTP call's error as the caller may see it: without its
+/// URL, which names the vault address, the engine mount and the path (audit
+/// 002 §4.37.11; aegis-architecture ITEM-307, as ITEM-300). The full error
+/// goes to the operator's log at the call site.
+fn public_http_error(error: reqwest::Error) -> String {
+    error.without_url().to_string()
+}
+
 // ---------------------------------------------------------------------------
 // OpenBaoSecretStore — production implementation using AppRole auth
 // ---------------------------------------------------------------------------
@@ -97,6 +105,36 @@ impl OpenBaoSecretStore {
         Ok(Self {
             client: shared_client,
         })
+    }
+
+    /// Refuse a call whose address would not be the one its `parts` name.
+    /// Every call that puts an engine, a path, a role or a key name in its
+    /// address passes here before the request is built.
+    ///
+    /// Two checks: each part is a store path ([`check_store_path`]), and the
+    /// address built from the parts, as the client builds it, has exactly the
+    /// path they name.
+    async fn locate(&self, parts: &[&str]) -> Result<(), SecretsError> {
+        for part in parts {
+            check_store_path(part)?;
+        }
+        let mut url = self.client.read().await.settings().address.clone();
+        let meant = format!(
+            "{}/v1/{}",
+            url.path().trim_end_matches('/'),
+            parts.join("/")
+        );
+        url.path_segments_mut()
+            .map_err(|()| SecretsError::ConfigError("the vault address has no path".to_string()))?
+            .pop_if_empty()
+            .push("v1")
+            .extend(parts.iter().flat_map(|part| part.split('/')));
+        if url.path() != meant {
+            return Err(SecretsError::InvalidPath(
+                "the vault address built from it is not the one it names".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Build an unauthenticated `VaultClient` from the given config.
@@ -282,6 +320,7 @@ impl SecretStore for OpenBaoSecretStore {
         engine: &str,
         path: &str,
     ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
+        self.locate(&[engine, "data", path]).await?;
         let client = self.client.read().await;
         let raw: HashMap<String, String> = vaultrs::kv2::read(&*client, engine, path).await?;
         Ok(raw
@@ -296,6 +335,7 @@ impl SecretStore for OpenBaoSecretStore {
         path: &str,
         secret: HashMap<String, SensitiveString>,
     ) -> Result<(), SecretsError> {
+        self.locate(&[engine, "data", path]).await?;
         let client = self.client.read().await;
         // Expose sensitive values only at the point of transmission to OpenBao.
         let raw: HashMap<String, String> = secret
@@ -314,6 +354,7 @@ impl SecretStore for OpenBaoSecretStore {
         engine: &str,
         path: &str,
     ) -> Result<VersionedSecret, SecretsError> {
+        self.locate(&[engine, "data", path]).await?;
         let endpoint = vaultrs::api::kv2::requests::ReadSecretRequest::builder()
             .mount(engine)
             .path(path)
@@ -344,6 +385,7 @@ impl SecretStore for OpenBaoSecretStore {
     /// with every version and its metadata, so it is neither read, listed
     /// nor restorable. A secret that is not there is already deleted.
     async fn delete(&self, engine: &str, path: &str) -> Result<(), SecretsError> {
+        self.locate(&[engine, "metadata", path]).await?;
         let client = self.client.read().await;
         match vaultrs::kv2::delete_metadata(&*client, engine, path).await {
             Ok(()) | Err(vaultrs::error::ClientError::APIError { code: 404, .. }) => Ok(()),
@@ -360,6 +402,11 @@ impl SecretStore for OpenBaoSecretStore {
     /// this code sees it, so each empty folder wrote three ERROR lines.
     async fn list(&self, engine: &str, prefix: &str) -> Result<Vec<String>, SecretsError> {
         let folder = kv_list_folder(prefix);
+        let mut parts = vec![engine, "metadata"];
+        if !folder.is_empty() {
+            parts.push(folder.strip_suffix('/').unwrap_or(&folder));
+        }
+        self.locate(&parts).await?;
         let (address, token, namespace) = {
             let client = self.client.read().await;
             let settings = client.settings();
@@ -379,7 +426,7 @@ impl SecretStore for OpenBaoSecretStore {
         }
         let response = request.send().await.map_err(|e| {
             warn!(%engine, error = %e, "vault LIST failed");
-            SecretsError::ConnectionError(format!("secret list failed: {e}"))
+            SecretsError::ConnectionError(format!("secret list failed: {}", public_http_error(e)))
         })?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -392,7 +439,11 @@ impl SecretStore for OpenBaoSecretStore {
             )));
         }
         let body: serde_json::Value = response.json().await.map_err(|e| {
-            SecretsError::ConnectionError(format!("secret list response parse failed: {e}"))
+            warn!(%engine, error = %e, "vault LIST response did not parse");
+            SecretsError::ConnectionError(format!(
+                "secret list response parse failed: {}",
+                public_http_error(e)
+            ))
         })?;
         let keys: Vec<String> = body["data"]["keys"]
             .as_array()
@@ -415,6 +466,7 @@ impl SecretStore for OpenBaoSecretStore {
         engine_path: &str,
         role: &str,
     ) -> Result<DomainDynamicSecret, SecretsError> {
+        self.locate(&[engine_path, "creds", role]).await?;
         let client = self.client.read().await;
         // Dynamic secrets are generated via GET /v1/{engine}/creds/{role}.
         // This uses the OpenBao logical read path, not the KV2 API.
@@ -440,7 +492,10 @@ impl SecretStore for OpenBaoSecretStore {
                     error = %e,
                     "vault dynamic-secret HTTP GET failed"
                 );
-                SecretsError::DynamicSecretError(format!("dynamic secret generation failed: {e}"))
+                SecretsError::DynamicSecretError(format!(
+                    "dynamic secret generation failed: {}",
+                    public_http_error(e)
+                ))
             })?;
 
         if !http_resp.status().is_success() {
@@ -455,7 +510,11 @@ impl SecretStore for OpenBaoSecretStore {
         }
 
         let resp_json: serde_json::Value = http_resp.json().await.map_err(|e| {
-            SecretsError::DynamicSecretError(format!("Dynamic secret response parse failed: {e}"))
+            warn!(%engine_path, %role, error = %e, "vault dynamic-secret response did not parse");
+            SecretsError::DynamicSecretError(format!(
+                "Dynamic secret response parse failed: {}",
+                public_http_error(e)
+            ))
         })?;
 
         let lease_id = resp_json["lease_id"]
@@ -504,7 +563,11 @@ impl SecretStore for OpenBaoSecretStore {
             .send()
             .await
             .map_err(|e| {
-                SecretsError::DynamicSecretError(format!("Lease renewal HTTP failed: {e}"))
+                warn!(error = %e, "vault lease renewal HTTP failed");
+                SecretsError::DynamicSecretError(format!(
+                    "Lease renewal HTTP failed: {}",
+                    public_http_error(e)
+                ))
             })?;
         if !http_resp.status().is_success() {
             return Err(SecretsError::DynamicSecretError(format!(
@@ -514,7 +577,11 @@ impl SecretStore for OpenBaoSecretStore {
         }
         // The response contains lease_duration in the top-level JSON
         let resp_json: serde_json::Value = http_resp.json().await.map_err(|e| {
-            SecretsError::DynamicSecretError(format!("Lease renewal response parse failed: {e}"))
+            warn!(error = %e, "vault lease renewal response did not parse");
+            SecretsError::DynamicSecretError(format!(
+                "Lease renewal response parse failed: {}",
+                public_http_error(e)
+            ))
         })?;
         let duration_secs = resp_json["lease_duration"]
             .as_u64()
@@ -537,7 +604,11 @@ impl SecretStore for OpenBaoSecretStore {
             .send()
             .await
             .map_err(|e| {
-                SecretsError::DynamicSecretError(format!("Lease revocation HTTP failed: {e}"))
+                warn!(error = %e, "vault lease revocation HTTP failed");
+                SecretsError::DynamicSecretError(format!(
+                    "Lease revocation HTTP failed: {}",
+                    public_http_error(e)
+                ))
             })?;
         if !http_resp.status().is_success() {
             return Err(SecretsError::DynamicSecretError(format!(
@@ -549,6 +620,7 @@ impl SecretStore for OpenBaoSecretStore {
     }
 
     async fn transit_sign(&self, key_name: &str, data: &[u8]) -> Result<String, SecretsError> {
+        self.locate(&["transit", "sign", key_name]).await?;
         let client = self.client.read().await;
         let encoded_data = base64::engine::general_purpose::STANDARD.encode(data);
         let resp = vaultrs::transit::data::sign(&*client, "transit", key_name, &encoded_data, None)
@@ -564,6 +636,7 @@ impl SecretStore for OpenBaoSecretStore {
         signature: &str,
     ) -> Result<bool, SecretsError> {
         use vaultrs::api::transit::requests::VerifySignedDataRequestBuilder;
+        self.locate(&["transit", "verify", key_name]).await?;
         let client = self.client.read().await;
         let encoded_data = base64::engine::general_purpose::STANDARD.encode(data);
         let mut opts = VerifySignedDataRequestBuilder::default();
@@ -585,6 +658,7 @@ impl SecretStore for OpenBaoSecretStore {
         key_name: &str,
         plaintext: &[u8],
     ) -> Result<String, SecretsError> {
+        self.locate(&["transit", "encrypt", key_name]).await?;
         let client = self.client.read().await;
         let encoded_data = base64::engine::general_purpose::STANDARD.encode(plaintext);
         let resp =
@@ -599,6 +673,7 @@ impl SecretStore for OpenBaoSecretStore {
         key_name: &str,
         ciphertext: &str,
     ) -> Result<Vec<u8>, SecretsError> {
+        self.locate(&["transit", "decrypt", key_name]).await?;
         let client = self.client.read().await;
         let resp = vaultrs::transit::data::decrypt(&*client, "transit", key_name, ciphertext, None)
             .await
@@ -616,6 +691,7 @@ impl SecretStore for OpenBaoSecretStore {
         key_name: &str,
         ciphertexts: &[String],
     ) -> Result<Vec<Vec<u8>>, SecretsError> {
+        self.locate(&["transit", "decrypt", key_name]).await?;
         let (address, token, namespace) = {
             let client = self.client.read().await;
             let settings = client.settings();
@@ -639,20 +715,20 @@ impl SecretStore for OpenBaoSecretStore {
             if let Some(namespace) = &namespace {
                 request = request.header("X-Vault-Namespace", namespace);
             }
-            let response = request
-                .send()
-                .await
-                .map_err(|e| SecretsError::TransitError(format!("Decrypt failed: {e}")))?;
+            let response = request.send().await.map_err(|e| {
+                warn!(error = %e, "vault transit decrypt HTTP failed");
+                SecretsError::TransitError(format!("Decrypt failed: {}", public_http_error(e)))
+            })?;
             let status = response.status();
             if !status.is_success() {
                 return Err(SecretsError::TransitError(format!(
                     "Decrypt failed: batch answered {status}"
                 )));
             }
-            let answer: serde_json::Value = response
-                .json()
-                .await
-                .map_err(|e| SecretsError::TransitError(format!("Decrypt failed: {e}")))?;
+            let answer: serde_json::Value = response.json().await.map_err(|e| {
+                warn!(error = %e, "vault transit decrypt response did not parse");
+                SecretsError::TransitError(format!("Decrypt failed: {}", public_http_error(e)))
+            })?;
             let results = answer
                 .pointer("/data/batch_results")
                 .and_then(|r| r.as_array())
@@ -696,6 +772,7 @@ impl SecretStore for OpenBaoSecretStore {
     /// the currently-active AppRole token. A 400 response with "already exists"
     /// is treated as idempotent success.
     async fn create_namespace(&self, name: &str) -> Result<(), SecretsError> {
+        self.locate(&["sys", "namespaces", name]).await?;
         let client = self.client.read().await;
         let address = client.settings().address.clone();
         let token = client.settings().token.clone();
@@ -707,7 +784,11 @@ impl SecretStore for OpenBaoSecretStore {
             .send()
             .await
             .map_err(|e| {
-                SecretsError::ConnectionError(format!("Namespace create HTTP failed: {e}"))
+                warn!(%name, error = %e, "vault namespace create HTTP failed");
+                SecretsError::ConnectionError(format!(
+                    "Namespace create HTTP failed: {}",
+                    public_http_error(e)
+                ))
             })?;
 
         let status = resp.status();
@@ -740,6 +821,7 @@ impl SecretStore for OpenBaoSecretStore {
     /// Issues `DELETE /v1/sys/namespaces/{name}` using the raw HTTP client.
     /// A 404 (namespace not found) is treated as idempotent success.
     async fn delete_namespace(&self, name: &str) -> Result<(), SecretsError> {
+        self.locate(&["sys", "namespaces", name]).await?;
         let client = self.client.read().await;
         let address = client.settings().address.clone();
         let token = client.settings().token.clone();
@@ -750,7 +832,11 @@ impl SecretStore for OpenBaoSecretStore {
             .send()
             .await
             .map_err(|e| {
-                SecretsError::ConnectionError(format!("Namespace delete HTTP failed: {e}"))
+                warn!(%name, error = %e, "vault namespace delete HTTP failed");
+                SecretsError::ConnectionError(format!(
+                    "Namespace delete HTTP failed: {}",
+                    public_http_error(e)
+                ))
             })?;
 
         let status = resp.status();
@@ -1092,6 +1178,30 @@ impl SecretsManager {
         format!("{engine}/{path}")
     }
 
+    /// Refuse an engine or a path that is not a store path, before the cache
+    /// and the store, whichever store it is. The refusal is recorded without
+    /// the text, which is the caller's own.
+    fn admit(
+        &self,
+        engine: &str,
+        path: &str,
+        context: &AccessContext,
+    ) -> Result<(), SecretsError> {
+        let admitted = check_store_path(engine).and_then(|()| check_store_path(path));
+        if let Err(e) = &admitted {
+            warn!("refusing a secret call: its engine or path is not a store path");
+            self.event_bus
+                .publish_secret_event(SecretEvent::SecretAccessDenied {
+                    engine: None,
+                    path: None,
+                    reason: e.to_string(),
+                    access_context: context.clone(),
+                    denied_at: Utc::now(),
+                });
+        }
+        admitted
+    }
+
     /// Read a secret from the KV engine, served from cache when fresh.
     pub async fn read_secret(
         &self,
@@ -1099,6 +1209,7 @@ impl SecretsManager {
         path: &str,
         context: &AccessContext,
     ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
+        self.admit(engine, path, context)?;
         let key = Self::cache_key(engine, path);
 
         // Cache hit
@@ -1155,6 +1266,7 @@ impl SecretsManager {
         path: &str,
         context: &AccessContext,
     ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
+        self.admit(engine, path, context)?;
         let result = self.store.read(engine, path).await;
         match &result {
             Ok(_) => {
@@ -1204,6 +1316,7 @@ impl SecretsManager {
         secret: HashMap<String, SensitiveString>,
         context: &AccessContext,
     ) -> Result<(), SecretsError> {
+        self.admit(engine, path, context)?;
         let result = self.store.write(engine, path, secret).await;
         // Invalidate cache regardless of success/failure
         self.cache.lock().await.pop(&Self::cache_key(engine, path));
@@ -1240,8 +1353,14 @@ impl SecretsManager {
         &self,
         engine: &str,
         prefix: &str,
-        _context: &AccessContext,
+        context: &AccessContext,
     ) -> Result<Vec<String>, SecretsError> {
+        // The empty prefix is the engine's own top folder.
+        let folder = match prefix {
+            "" => "top",
+            named => named.strip_suffix('/').unwrap_or(named),
+        };
+        self.admit(engine, folder, context)?;
         self.store.list(engine, prefix).await
     }
 
@@ -1255,8 +1374,9 @@ impl SecretsManager {
         &self,
         engine: &str,
         path: &str,
-        _context: &AccessContext,
+        context: &AccessContext,
     ) -> Result<(), SecretsError> {
+        self.admit(engine, path, context)?;
         let result = self.store.delete(engine, path).await;
         // Invalidate cache entry regardless of success/failure.
         self.cache.lock().await.pop(&Self::cache_key(engine, path));
@@ -1778,6 +1898,21 @@ mod tests {
         assert!(!namespace_failure.contains("tenant-"));
     }
 
+    /// aegis-architecture ITEM-307 (audit 002 §4.37.11): the public error of
+    /// a failed OpenBao HTTP call carries no URL, so no vault address,
+    /// engine mount or path reaches a caller.
+    #[tokio::test]
+    async fn a_failed_vault_call_names_no_url_in_its_public_error() {
+        let error = vault_http_client()
+            .get("http://127.0.0.1:1/v1/aegis-system/kv/metadata/private-folder/")
+            .send()
+            .await
+            .expect_err("nothing listens on port 1");
+        let public = public_http_error(error);
+        assert!(!public.contains("127.0.0.1"), "{public}");
+        assert!(!public.contains("private-folder"), "{public}");
+    }
+
     /// Audit 002 §4.37.9 regression — `vault_http_client()` must apply an
     /// explicit total timeout. A naked `reqwest::Client::new()` inherits
     /// no budget, so every Vault HTTP call (lease gen / renew / revoke /
@@ -2244,6 +2379,173 @@ mod tests {
             listed.expect("the folder lists"),
             vec!["users/u-1/alpha/".to_string(), "users/u-1/zeta".to_string()]
         );
+    }
+
+    /// Texts that are not a store path: each holds a segment that is no name.
+    const NOT_NAMES: &[&str] = &[
+        "users/u-1/../x",
+        "users/u-1/./x",
+        "users/u-1/.\t./x",
+        "users/u-1/.\n./x",
+        "users/u-1/.\r./x",
+        "users/u-1/\t../x",
+        "users/u-1/.\t/x",
+        "users/u-1/%2e%2e/x",
+        "users/u-1/.%2E/x",
+        "users/u-1/..\\x",
+        "users/u-1/a?b",
+        "users/u-1/a#b",
+        "users/u-1/a\0b",
+        "users//x",
+        "/users/u-1/x",
+        "",
+    ];
+
+    /// The store builds no request for a path, an engine, a role or a key
+    /// name that is not made of names, whichever call it is given to, and
+    /// says so without repeating it.
+    #[tokio::test]
+    async fn the_openbao_store_sends_nothing_for_a_path_that_is_not_names() {
+        let mut server = mockito::Server::new_async().await;
+        let mut any = Vec::new();
+        for method in ["GET", "POST", "PUT", "DELETE", "LIST"] {
+            any.push(
+                server
+                    .mock(method, mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await,
+            );
+        }
+        let store = openbao_at(&server.url());
+        let refused = |call: &str, text: &str, error: Option<SecretsError>| {
+            let said = match error {
+                Some(SecretsError::InvalidPath(said)) => said,
+                other => panic!("{call} of {text:?} answered {other:?}"),
+            };
+            assert!(
+                text.len() < 4 || !said.contains(text),
+                "{call} repeats the path: {said}"
+            );
+        };
+
+        for text in NOT_NAMES {
+            let secret = || sensitive_map(&[("value", "v")]);
+            refused("read", text, store.read("kv", text).await.err());
+            refused("write", text, store.write("kv", text, secret()).await.err());
+            refused(
+                "read_versioned",
+                text,
+                store.read_versioned("kv", text).await.err(),
+            );
+            refused("delete", text, store.delete("kv", text).await.err());
+            refused("read of engine", text, store.read(text, "x").await.err());
+            refused("role", text, store.generate_dynamic("db", text).await.err());
+            refused("sign", text, store.transit_sign(text, b"x").await.err());
+            refused(
+                "verify",
+                text,
+                store.transit_verify(text, b"x", "s").await.err(),
+            );
+            refused(
+                "encrypt",
+                text,
+                store.transit_encrypt(text, b"x").await.err(),
+            );
+            refused(
+                "decrypt",
+                text,
+                store.transit_decrypt(text, "c").await.err(),
+            );
+            refused(
+                "decrypt_batch",
+                text,
+                store.transit_decrypt_batch(text, &["c".into()]).await.err(),
+            );
+            refused(
+                "create_namespace",
+                text,
+                store.create_namespace(text).await.err(),
+            );
+            refused(
+                "delete_namespace",
+                text,
+                store.delete_namespace(text).await.err(),
+            );
+            // The empty prefix is the engine's own top folder.
+            if !text.is_empty() {
+                refused("list", text, store.list("kv", text).await.err());
+            }
+        }
+        for mock in any {
+            mock.assert_async().await;
+        }
+    }
+
+    /// A path the platform makes today is asked for exactly as written: a
+    /// person's credential, a team's host state and a machine's subject.
+    #[tokio::test]
+    async fn the_openbao_store_asks_for_an_honest_path_as_written() {
+        for path in [
+            "users/u-1/d7f81700-35d3-49b6-b237-c391ccc19035/credentials/0b6c",
+            "teams/t-1/host-states/ovh/app-1.key_2",
+            "users/u-1/repo:org@host/credentials/0b6c",
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let asked = server
+                .mock(
+                    "DELETE",
+                    format!("/v1/tenant-zaru-consumer/kv/metadata/{path}").as_str(),
+                )
+                .with_status(204)
+                .expect(1)
+                .create_async()
+                .await;
+            let store = openbao_at(&server.url());
+
+            let deleted = store.delete("tenant-zaru-consumer/kv", path).await;
+
+            assert!(deleted.is_ok(), "{path}: {deleted:?}");
+            asked.assert_async().await;
+        }
+    }
+
+    /// The manager refuses such a path before its cache and its store, for
+    /// every call that takes one, and records the refusal without the path.
+    #[tokio::test]
+    async fn the_manager_refuses_a_path_that_is_not_names_and_records_no_path() {
+        let bus = test_event_bus();
+        let mut events = bus.subscribe();
+        let manager = SecretsManager::from_store(test_store(), bus);
+        let ctx = test_context();
+        for text in NOT_NAMES {
+            let refusals = [
+                manager.read_secret("kv", text, &ctx).await.err(),
+                manager.read_secret_live("kv", text, &ctx).await.err(),
+                manager.read_secret_field("kv", text, "f", &ctx).await.err(),
+                manager
+                    .write_secret("kv", text, sensitive_map(&[("f", "v")]), &ctx)
+                    .await
+                    .err(),
+                manager.delete_secret("kv", text, &ctx).await.err(),
+            ];
+            for refusal in refusals {
+                assert!(
+                    matches!(refusal, Some(SecretsError::InvalidPath(_))),
+                    "{text:?}: {refusal:?}"
+                );
+                let recorded = events.try_recv().expect("the refusal is recorded");
+                assert!(
+                    matches!(
+                        &recorded,
+                        crate::infrastructure::event_bus::DomainEvent::Secrets(
+                            SecretEvent::SecretAccessDenied { path: None, .. }
+                        )
+                    ),
+                    "{text:?}: {recorded:?}"
+                );
+            }
+        }
     }
 
     /// Any other failure of a `LIST` still fails the call.

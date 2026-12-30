@@ -2875,16 +2875,33 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             "orphaned service containers removed"
         );
     }
+    // AEGIS ADR-117, Update of 2026-12-30 on services: a run on an edge host
+    // has its services there.
+    let services_by_run = Arc::new(
+        aegis_orchestrator_core::infrastructure::edge::edge_runs::ServicesByRun::new(
+            step_runner.clone(),
+        ),
+    );
     let state_services = Arc::new(
         aegis_orchestrator_core::application::state_services::StateServicesUseCase::new(
-            step_runner.clone(),
+            services_by_run.clone(),
             Arc::new(aegis_orchestrator_core::application::state_services::StatePeers::new()),
         ),
     );
     state_services.set_local_images(local_images.clone());
+    // DEC-117 clause 10: a step of a run on an edge host goes to that host.
+    // Which runs those are is set once this member serves their streams.
+    let edge_runs_here =
+        aegis_orchestrator_core::infrastructure::edge::placed_runs::EdgeRunsHere::default();
     let container_step_runner: Arc<
         dyn aegis_orchestrator_core::domain::runtime::ContainerStepRunner,
-    > = step_runner;
+    > = Arc::new(
+        aegis_orchestrator_core::infrastructure::edge::placed_runs::PlacedRunner::new(
+            step_runner,
+            workflow_execution_repo.clone(),
+            edge_runs_here.clone(),
+        ),
+    );
     // AEGIS ADR-050, Update of 2026-12-21, E7 and E8: a step's cache and
     // artifacts are kept in its tenant's persistent volumes, indexed in
     // PostgreSQL (migration 108), or in process on a node without one.
@@ -2968,6 +2985,41 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_step_files(step_files.clone()),
     );
     run_container_step_use_case.set_local_images(local_images.clone());
+    // AEGIS ADR-050 E5: what a step prints is kept while it runs, in
+    // PostgreSQL (migration 137), or in process on a node without one.
+    let step_logs: Arc<dyn aegis_orchestrator_core::domain::step_log::StepLogs> = {
+        use aegis_orchestrator_core::infrastructure::repositories::postgres_step_logs::{
+            InMemoryStepLogs, PostgresStepLogs,
+        };
+        match db_pool.as_ref() {
+            Some(pool) => Arc::new(PostgresStepLogs::new(pool.clone())),
+            None => Arc::new(InMemoryStepLogs::default()),
+        }
+    };
+    run_container_step_use_case.set_step_logs(
+        step_logs.clone(),
+        aegis_orchestrator_core::domain::step_log::Server {
+            id: config.spec.node.id.clone(),
+            name: config.metadata.name.clone(),
+        },
+    );
+    let run_steps = Arc::new(
+        aegis_orchestrator_core::application::run_steps::RunStepsReader::new(
+            workflow_execution_repo.clone(),
+            workflow_repo.clone(),
+            step_logs.clone(),
+        ),
+    );
+    tokio::spawn(async move {
+        let mut every_day = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
+        loop {
+            every_day.tick().await;
+            match step_logs.sweep(chrono::Utc::now()).await {
+                Ok(removed) => info!(removed, "old step output swept"),
+                Err(e) => tracing::warn!(error = %e, "old step output was not swept"),
+            }
+        }
+    });
     // aegis-architecture ITEM-40 (Q-52): a team's secret values reach only a
     // run its owner or an admin started, or a workload a team manager bound.
     // With no database there are no teams, and no team secret is read.
@@ -2999,6 +3051,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             },
         ));
     }
+    // A service of a run that reads no vault is pulled with
+    // no vault credential, as its steps are.
+    if let Some(runs) = run_container_step_use_case.proposed_runs() {
+        state_services.set_proposed_runs(runs);
+    }
     // AEGIS ADR-169 D8: every step is placed on its run's step network.
     let image_build_networks = crate::daemon::run_networks::wire(
         config.spec.network_layer.as_ref(),
@@ -3013,6 +3070,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         &event_bus,
         &run_container_step_use_case,
         &state_services,
+        &edge_runs_here,
     )
     .await?;
     info!("Container step runner initialized");
@@ -3277,6 +3335,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_global_scope_audit(global_scope_audit.clone())
         .with_workflow_execution_repo(workflow_execution_repo.clone())
         .with_harness_children(harness_repo.clone())
+        .with_run_steps(run_steps.clone())
         .with_workflow_execution(start_workflow_execution_use_case.clone())
         .with_generated_manifests_root(generated_artifacts_root.clone())
         .with_node_config_path(config_path.clone())
@@ -3361,6 +3420,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             conn_registry.clone(),
         ));
         dispatch.set_command_signer(edge_command_signer.clone());
+        dispatch.set_secret_log(Arc::new(
+            aegis_orchestrator_core::infrastructure::edge::secret_log::PgEdgeSecretLog::new(
+                pool.clone(),
+            ),
+        ));
         // ADR-157 Update R1 to R6: ring members are routed through their
         // ring's effective hub, and every process heals the rings; a step
         // recorded first by another process is dropped.
@@ -3401,10 +3465,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             dispatch.clone(),
             fleet_registry.clone(),
         ));
-        let fleet_cancel = Arc::new(CancelFleetService::new(
-            fleet_registry,
-            conn_registry.clone(),
-        ));
+        let fleet_cancel = Arc::new(CancelFleetService::new(fleet_registry));
         tool_invocation_service_builder = tool_invocation_service_builder.with_edge_router(
             dispatch.clone(),
             resolver.clone(),
@@ -4425,6 +4486,17 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         }
     };
     start_workflow_execution_use_case.set_run_starts(run_starts.clone());
+    // A run that waits for its runner says so in its status (DEC-117 clause
+    // 16), whichever server it waits on.
+    if let Some((edges, _, streams, ..)) = edge_components.as_ref() {
+        use aegis_orchestrator_core::application::edge::run_placement::{EdgeRunners, WaitingRuns};
+        tool_invocation_service.set_waiting_runs(Arc::new(WaitingRuns {
+            starts: run_starts.clone(),
+            executions: workflow_execution_repo.clone(),
+            workflows: workflow_repo.clone(),
+            runners: EdgeRunners::new(edges.clone(), streams.clone()),
+        }));
+    }
     let starting_runs = workflow_execution_repo.clone();
     tokio::spawn(async move {
         let mut every_minute = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -4448,6 +4520,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     temporal_event_listener.set_execution_tokens(tool_invocation_service.clone());
     execution_service.set_trees(tool_invocation_service.clone());
     run_container_step_use_case.set_run_trees(tool_invocation_service.clone());
+    // Both are moved before the runs on edge hosts are there to be given them.
+    let starts_on_edges = start_workflow_execution_use_case.clone();
+    let edge_tree_files: Arc<dyn aegis_orchestrator_core::domain::run_tree::RunTreeFiles> =
+        tool_invocation_service.clone();
     // A step mounts a copy of its run's attachments (AEGIS ADR-143 S4).
     run_container_step_use_case.set_run_attachments(
         Arc::new(
@@ -4838,6 +4914,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     };
     run_host.clone().spawn();
     let app_state = AppState {
+        run_steps,
         step_files: Some(step_files.clone()),
         db_pool: db_pool.clone(),
         token_exchange,
@@ -4979,6 +5056,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ) as Arc<dyn aegis_orchestrator_core::infrastructure::repositories::BillingRepository>
         }),
         billing_config: config.spec.billing.clone(),
+        price_list: Arc::new(crate::daemon::handlers::price_list::PriceList::new(
+            Default::default(),
+        )),
         zaru_url: config
             .spec
             .zaru
@@ -5593,6 +5673,88 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 handler = handler.with_edge_services(connect_edge_service, rotate_edge_key_service);
             }
 
+            // ADR-117, Update of 2026-12-23: edge hosts open the streams of
+            // their runs here, or at this member's own relay, which this
+            // member collects them from.
+            let edge_run_service = edge_components.as_ref().map(|edge| {
+                crate::daemon::edge_run_streams::edge_run_service(
+                    joined_cluster
+                        .as_ref()
+                        .map_or(controller_node_id, |j| j.membership.process().node_id),
+                    edge.3.clone(),
+                    edge.0.clone(),
+                    seal_issuer.clone(),
+                    event_bus.clone(),
+                    aegis_orchestrator_core::infrastructure::edge::service_uplink::ClusterMembers {
+                        nodes: cluster_repo.clone(),
+                        tls: cluster_tls.clone(),
+                    },
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::edge::secret_log::PgEdgeSecretLog::new(
+                            pool.clone(),
+                        ),
+                    ),
+                )
+            });
+            if let Some(service) = &edge_run_service {
+                services_by_run.set_edges(service.runs().clone());
+            }
+            // DEC-117 clause 10: this member places runs on edge hosts. It
+            // needs a network layer, which every container of a run is under.
+            if let (Some(service), Some(edge), Some(_)) = (
+                &edge_run_service,
+                edge_components.as_ref(),
+                config.spec.network_layer.as_ref(),
+            ) {
+                use aegis_orchestrator_core::application::edge::run_placement::{
+                    EdgeRunners, RunPlaces,
+                };
+                let runs = service.runs().clone();
+                runs.set_tree_files(edge_tree_files);
+                if edge_runs_here.set(runs.clone()).is_ok() {
+                    starts_on_edges.set_run_places(RunPlaces {
+                        runners: EdgeRunners::new(edge.0.clone(), edge.2.clone()),
+                        runs,
+                        member: joined_cluster
+                            .as_ref()
+                            .map_or(controller_node_id, |j| j.membership.process().node_id),
+                    });
+                }
+            }
+            // This node's own NodeSecurityToken, issued with the cluster's
+            // Transit key, and its own Relay Coordinator over the pod network.
+            let node_token = joined_cluster.as_ref().map(|joined| {
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::cluster::SelfIssuedToken::new(
+                        aegis_orchestrator_core::application::cluster::NodeTokenIssuer::new(
+                            secrets_manager.secret_store(),
+                            aegis_orchestrator_core::application::edge::issue_enrollment_token::EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
+                        ),
+                        joined.membership.process().node_id,
+                        joined.role,
+                        aegis_orchestrator_core::domain::cluster::NodeCapabilityAdvertisement::default().hash(),
+                    ),
+                )
+            });
+            let relay_endpoint = config
+                .spec
+                .cluster
+                .as_ref()
+                .and_then(|c| c.relay_coordinator_endpoint.as_ref());
+            let local_relay = match (&joined_cluster, &node_token, relay_endpoint) {
+                (Some(joined), Some(token), Some(endpoint)) => Some((
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::cluster::GrpcPeerTransport::new(
+                            joined.signing_key.clone(),
+                            token.clone(),
+                        ),
+                    ),
+                    endpoint.expose().to_string(),
+                )),
+                _ => None,
+            };
+            let edge_run_relay = local_relay.clone();
+
             // Remote storage between nodes is not built (ADR-064): the handler
             // refuses every call.
             use aegis_orchestrator_core::infrastructure::aegis_remote_storage_proto::remote_storage_service_server::RemoteStorageServiceServer;
@@ -5620,13 +5782,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 ])
                 .await;
                 let monitor = health.spawn_monitor(cluster_readiness, READINESS_INTERVAL);
-                if let Err(e) = cluster_server_builder
+                let router = cluster_server_builder
                     .add_service(health_server)
                     .add_service(cluster_server)
-                    .add_service(storage_server)
-                    .serve(cluster_addr)
-                    .await
-                {
+                    .add_service(storage_server);
+                let router = crate::daemon::edge_run_streams::offer(
+                    router,
+                    edge_run_service,
+                    edge_run_relay,
+                );
+                if let Err(e) = router.serve(cluster_addr).await {
                     tracing::error!(error = %e, "Cluster gRPC server failed");
                 }
                 monitor.abort();
@@ -5667,26 +5832,14 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             }
 
             // ADR-152 D1.3: probe every peer over the private network with
-            // this node's own NodeSecurityToken, issued with the cluster's
-            // Transit key.
-            if let Some(joined) = joined_cluster.as_ref() {
+            // this node's own NodeSecurityToken.
+            if let (Some(joined), Some(token)) = (joined_cluster.as_ref(), node_token) {
                 let m = &config
                     .spec
                     .cluster
                     .as_ref()
                     .expect("a joined node has a cluster block")
                     .membership;
-                let token = Arc::new(
-                    aegis_orchestrator_core::infrastructure::cluster::SelfIssuedToken::new(
-                        aegis_orchestrator_core::application::cluster::NodeTokenIssuer::new(
-                            secrets_manager.secret_store(),
-                            aegis_orchestrator_core::application::edge::issue_enrollment_token::EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
-                        ),
-                        joined.membership.process().node_id,
-                        joined.role,
-                        aegis_orchestrator_core::domain::cluster::NodeCapabilityAdvertisement::default().hash(),
-                    ),
-                );
                 let transport = Arc::new(
                     aegis_orchestrator_core::infrastructure::cluster::GrpcPeerTransport::new(
                         joined.signing_key.clone(),
@@ -5763,22 +5916,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                             transport.clone(),
                         ),
                     ));
-                    let local_relay = config
-                        .spec
-                        .cluster
-                        .as_ref()
-                        .and_then(|c| c.relay_coordinator_endpoint.as_ref())
-                        .map(|endpoint| {
-                            (
-                                Arc::new(
-                                    aegis_orchestrator_core::infrastructure::cluster::GrpcPeerTransport::new(
-                                        joined.signing_key.clone(),
-                                        token.clone(),
-                                    ),
-                                ),
-                                endpoint.expose().to_string(),
-                            )
-                        });
                     edge_dispatch.set_remote(Arc::new(
                         aegis_orchestrator_core::infrastructure::cluster::ClusterEdgeInvoker::new(
                             Arc::new(aegis_orchestrator_core::infrastructure::edge::PgEdgeStreamOwners::new(pool.clone())),
