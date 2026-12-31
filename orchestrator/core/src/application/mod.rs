@@ -76,6 +76,7 @@ pub mod profile_chain;
 pub mod profile_service;
 pub mod provider_apply_holds;
 pub mod provider_state_service;
+pub mod refusal_cause;
 pub mod request_context_cache;
 pub mod schedule_service;
 pub mod schema_registry;

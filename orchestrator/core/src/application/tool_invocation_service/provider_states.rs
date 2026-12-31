@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::application::provider_state_service::{ProviderStateError, TEAM_PROVIDERS_NOTE};
+use crate::application::refusal_cause::{invalid, refused, refused_by, refused_with, RefusalCause};
 use crate::application::registration_authority::authority_in;
 use crate::application::tool_approval_service::RunApproval;
 use crate::domain::iam::{TenantScope, UserIdentity};
@@ -82,7 +83,7 @@ fn text_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| format!("`{key}` is required."))
+        .ok_or_else(|| invalid(format!("`{key}` is required.")))
 }
 
 /// A registration given as an object, or as the JSON text of one (a
@@ -174,7 +175,7 @@ impl ToolInvocationService {
             return Ok(());
         }
         let Some(person) = person else {
-            return Err(refused);
+            return Err(refused_with(RefusalCause::Forbidden, refused));
         };
         let holds = authority_in(
             self.team_repo.as_deref(),
@@ -182,11 +183,12 @@ impl ToolInvocationService {
             person,
             tenant,
         )
-        .await?;
+        .await
+        .map_err(|unread| refused_with(RefusalCause::Unavailable, unread))?;
         if holds {
             Ok(())
         } else {
-            Err(refused)
+            Err(refused_with(RefusalCause::Forbidden, refused))
         }
     }
 
@@ -212,7 +214,7 @@ impl ToolInvocationService {
             tenant,
         )
         .await
-        .map_err(str::to_string)
+        .map_err(|unread| refused(RefusalCause::Unavailable, unread.to_string()))
     }
 
     /// The refusal of a change to `tenant`'s provider states by `person`
@@ -393,9 +395,9 @@ impl ToolInvocationService {
         if connected {
             Ok(())
         } else {
-            Err(format!(
+            Err(invalid(format!(
                 "You have no active connection to the server {server:?} in this workspace. Connect it first; nothing was stored."
-            ))
+            )))
         }
     }
 
@@ -428,7 +430,7 @@ impl ToolInvocationService {
         let actor = caller_identity
             .map(|i| i.sub.clone())
             .unwrap_or_else(|| format!("execution:{execution_id}"));
-        let err = |e: ProviderStateError| e.to_string();
+        let err = refused_by::<ProviderStateError>;
         match tool_name {
             "aegis.provider_state.list" => {
                 let list = service.list(tenant).await.map_err(err)?;
@@ -465,12 +467,12 @@ impl ToolInvocationService {
             "aegis.provider_state.update" => {
                 let name = text_arg(args, "name")?;
                 let yaml = text_arg(args, "manifest_yaml")?;
-                let manifest = ProviderStateManifest::from_yaml(yaml)?;
+                let manifest = ProviderStateManifest::from_yaml(yaml).map_err(invalid)?;
                 if manifest.metadata.name != name {
-                    return Err(format!(
+                    return Err(invalid(format!(
                         "the manifest names {:?}, not {name:?}",
                         manifest.metadata.name
-                    ));
+                    )));
                 }
                 service.get(tenant, name).await.map_err(err)?;
                 let saved = service.register(tenant, yaml, &actor).await.map_err(err)?;
@@ -500,10 +502,11 @@ impl ToolInvocationService {
                     .map_err(err)?;
                 // An approved apply writes only the version its card showed.
                 if !check && super::host_states::moved_since_card(args, &state) {
-                    return Err(
+                    return Err(refused(
+                        RefusalCause::Conflict,
                         crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED
                             .to_string(),
-                    );
+                    ));
                 }
                 let mut acting = self
                     .gateway_acting(
@@ -587,7 +590,7 @@ impl ToolInvocationService {
             "aegis.provider_state.provider.put" => {
                 self.may_write_registrations_in(tenant, caller_identity)
                     .await?;
-                let spec = registration_arg(args)?;
+                let spec = registration_arg(args).map_err(invalid)?;
                 self.refuse_unconnected_server(tenant, caller_identity, &spec.server)
                     .await?;
                 let saved = service

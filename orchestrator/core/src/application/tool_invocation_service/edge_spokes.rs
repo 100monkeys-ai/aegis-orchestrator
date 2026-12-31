@@ -16,6 +16,7 @@ use crate::application::edge::issue_enrollment_token::{EnrollmentCaller, Enrollm
 use crate::application::edge::manage_rings::RingView;
 use crate::application::edge::manage_spokes::{ManageSpokesService, SpokeError};
 use crate::application::host_state_service::HostStatePrincipal;
+use crate::application::refusal_cause::{invalid, refused_by, refused_with, RefusalCause};
 use crate::domain::edge_enrollment::MachineChoice;
 use crate::domain::edge_enrollment::OWN_SIGN_IN_DOOR;
 use crate::domain::edge_ring::HubRingDeclaration;
@@ -50,7 +51,7 @@ fn registration_arg(args: &Value) -> Result<SpokeRegistration, String> {
         fields.remove(name);
     }
     serde_json::from_value(Value::Object(fields))
-        .map_err(|e| format!("the spoke is not valid: {e}"))
+        .map_err(|e| invalid(format!("the spoke is not valid: {e}")))
 }
 
 pub(super) const EDGE_SPOKE_TOOLS: [&str; 6] = [
@@ -126,7 +127,10 @@ pub(super) fn adds_a_host_as_a_person(
     scope: &TenantScope,
 ) -> Result<(), &'static str> {
     if tool_name == ENROLLMENT_ISSUE_TOOL && !scope.own_sign_in_at_route {
-        return Err(ADD_A_HOST_ON_THE_PAGE);
+        return Err(refused_with(
+            RefusalCause::Forbidden,
+            ADD_A_HOST_ON_THE_PAGE,
+        ));
     }
     Ok(())
 }
@@ -181,14 +185,15 @@ fn machine_choice_arg(args: &Value) -> Result<MachineChoice, String> {
 
 fn node_id_arg(args: &Value) -> Result<NodeId, String> {
     let raw = args.get("node_id").and_then(Value::as_str).unwrap_or("");
-    NodeId::from_string(raw.trim()).map_err(|_| format!("`node_id` {raw:?} is not a node id."))
+    NodeId::from_string(raw.trim())
+        .map_err(|_| invalid(format!("`node_id` {raw:?} is not a node id.")))
 }
 
 fn group_id_arg(args: &Value) -> Result<crate::domain::edge::EdgeGroupId, String> {
     let raw = args.get("group_id").and_then(Value::as_str).unwrap_or("");
     uuid::Uuid::parse_str(raw.trim())
         .map(crate::domain::edge::EdgeGroupId)
-        .map_err(|_| format!("`group_id` {raw:?} is not a group id."))
+        .map_err(|_| invalid(format!("`group_id` {raw:?} is not a group id.")))
 }
 
 fn node_ids_arg(args: &Value, field: &str) -> Result<Option<Vec<NodeId>>, String> {
@@ -210,7 +215,7 @@ fn selector_arg(args: &Value) -> Result<Option<crate::domain::edge::EdgeSelector
         None | Some(Value::Null) => Ok(None),
         Some(value) => serde_json::from_value(value.clone())
             .map(Some)
-            .map_err(|e| format!("`selector` is not an edge selector: {e}")),
+            .map_err(|e| invalid(format!("`selector` is not an edge selector: {e}"))),
     }
 }
 
@@ -264,20 +269,21 @@ fn spoke_id(args: &Value) -> Result<NodeId, String> {
         .get("spoke_id")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "`spoke_id` is required.".to_string())?;
-    NodeId::from_string(raw.trim()).map_err(|_| format!("`spoke_id` {raw:?} is not a spoke id."))
+        .ok_or_else(|| invalid("`spoke_id` is required.".to_string()))?;
+    NodeId::from_string(raw.trim())
+        .map_err(|_| invalid(format!("`spoke_id` {raw:?} is not a spoke id.")))
 }
 
 fn release_arg(args: &Value) -> Result<DaemonRelease, String> {
     let release = args
         .get("release")
-        .ok_or_else(|| "`release` is required: { url, sha256 }.".to_string())?;
+        .ok_or_else(|| invalid("`release` is required: { url, sha256 }.".to_string()))?;
     serde_json::from_value(release.clone())
-        .map_err(|e| format!("`release` must be {{ url, sha256 }}: {e}"))
+        .map_err(|e| invalid(format!("`release` must be {{ url, sha256 }}: {e}")))
 }
 
 fn spoke_sentence(e: SpokeError) -> String {
-    e.to_string()
+    refused_by(e)
 }
 
 impl ToolInvocationService {
@@ -589,11 +595,11 @@ impl ToolInvocationService {
                 fields.remove("tenant_id");
                 fields.remove("tenant");
                 let declaration: HubRingDeclaration = serde_json::from_value(Value::Object(fields))
-                    .map_err(|e| format!("the ring is not valid: {e}"))?;
+                    .map_err(|e| invalid(format!("the ring is not valid: {e}")))?;
                 let state = rings()?
                     .declare(tenant, declaration, &actor)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(refused_by)?;
                 Ok(json!({ "ring": RingView::of(&state) }))
             }
             "aegis.edge.ring.list" => {
@@ -602,19 +608,16 @@ impl ToolInvocationService {
             }
             "aegis.edge.ring.get" => {
                 let raw = args.get("ring_id").and_then(Value::as_str).unwrap_or("");
-                let id =
-                    uuid::Uuid::parse_str(raw).map_err(|_| format!("{raw:?} is not a ring id"))?;
+                let id = uuid::Uuid::parse_str(raw)
+                    .map_err(|_| invalid(format!("{raw:?} is not a ring id")))?;
                 let state = rings()?.get(tenant, &id).await.map_err(|e| e.to_string())?;
                 Ok(json!({ "ring": RingView::of(&state) }))
             }
             "aegis.edge.ring.delete" => {
                 let raw = args.get("ring_id").and_then(Value::as_str).unwrap_or("");
-                let id =
-                    uuid::Uuid::parse_str(raw).map_err(|_| format!("{raw:?} is not a ring id"))?;
-                rings()?
-                    .delete(tenant, &id)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let id = uuid::Uuid::parse_str(raw)
+                    .map_err(|_| invalid(format!("{raw:?} is not a ring id")))?;
+                rings()?.delete(tenant, &id).await.map_err(refused_by)?;
                 Ok(json!({ "deleted": id.to_string() }))
             }
             "aegis.edge.enrollment.issue" => {
@@ -624,7 +627,7 @@ impl ToolInvocationService {
                     .get("issued_to")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| "`issued_to` is required.".to_string())?;
+                    .ok_or_else(|| invalid("`issued_to` is required.".to_string()))?;
                 let issuer = self
                     .enrollment_token_issuer
                     .as_ref()
@@ -640,7 +643,8 @@ impl ToolInvocationService {
                     ISSUE_ENROLLMENT_TOKEN_METHOD,
                     issued_to,
                 );
-                let attestation = attestation.for_machine(machine_choice_arg(args)?);
+                let machine = machine_choice_arg(args).map_err(invalid)?;
+                let attestation = attestation.for_machine(machine);
                 let issued = issuer
                     .issue(tenant, issued_to, EnrollmentCaller::Attested(&attestation))
                     .await
@@ -658,14 +662,14 @@ impl ToolInvocationService {
             "aegis.edge.host.update" => {
                 let amendment: crate::application::edge::manage_tags::HostAmendment =
                     serde_json::from_value(args.clone())
-                        .map_err(|e| format!("the change is not valid: {e}"))?;
+                        .map_err(|e| invalid(format!("the change is not valid: {e}")))?;
                 let edge = self
                     .edge_tags
                     .as_ref()
                     .ok_or_else(|| NO_EDGE_HOSTS.to_string())?
                     .amend_host(tenant, node_id_arg(args)?, amendment)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(refused_by)?;
                 Ok(json!({ "host": host_view(&edge) }))
             }
             "aegis.edge.host.revoke" => {
@@ -675,7 +679,7 @@ impl ToolInvocationService {
                     .ok_or_else(|| NO_EDGE_HOSTS.to_string())?
                     .revoke(tenant, node)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(refused_by)?;
                 Ok(json!({ "revoked": node.to_string() }))
             }
             "aegis.edge.group.create" => {
@@ -683,10 +687,12 @@ impl ToolInvocationService {
                     .get("name")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| "`name` is required.".to_string())?;
-                let selector =
-                    selector_arg(args)?.ok_or_else(|| "`selector` is required.".to_string())?;
-                let pinned = node_ids_arg(args, "pinned_members")?.unwrap_or_default();
+                    .ok_or_else(|| invalid("`name` is required.".to_string()))?;
+                let selector = selector_arg(args)?
+                    .ok_or_else(|| invalid("`selector` is required.".to_string()))?;
+                let pinned = node_ids_arg(args, "pinned_members")
+                    .map_err(invalid)?
+                    .unwrap_or_default();
                 let group = self
                     .edge_groups
                     .as_ref()
@@ -699,7 +705,7 @@ impl ToolInvocationService {
                         actor.clone(),
                     )
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(refused_by)?;
                 Ok(json!({ "group": group_view(&group) }))
             }
             "aegis.edge.group.update" => {
@@ -713,10 +719,10 @@ impl ToolInvocationService {
                         group_id_arg(args)?,
                         name,
                         selector_arg(args)?,
-                        node_ids_arg(args, "pinned_members")?,
+                        node_ids_arg(args, "pinned_members").map_err(invalid)?,
                     )
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(refused_by)?;
                 Ok(json!({ "group": group_view(&group) }))
             }
             "aegis.edge.group.delete" => {
@@ -726,7 +732,7 @@ impl ToolInvocationService {
                     .ok_or_else(|| NO_EDGE_HOSTS.to_string())?
                     .delete(tenant, id)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(refused_by)?;
                 Ok(json!({ "deleted": id.0.to_string() }))
             }
             "aegis.edge.spoke.list" => {
@@ -764,7 +770,7 @@ impl ToolInvocationService {
                 service
                     .bootstrap_target(tenant, &id)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(refused_by)?;
                 let issuer = self
                     .enrollment_token_issuer
                     .as_ref()
@@ -798,7 +804,7 @@ impl ToolInvocationService {
                 let host = service
                     .bootstrap_spoke(tenant, &id, &release, &issued.token, ssh_hub, &principal)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(refused_by)?;
                 let mut record = serde_json::to_value(host).map_err(|e| e.to_string())?;
                 // The run's record names the attestation the token was
                 // issued on; the token itself never appears.
@@ -815,17 +821,19 @@ impl ToolInvocationService {
                 let target: crate::domain::edge::EdgeTarget = serde_json::from_value(
                     args.get("target")
                         .cloned()
-                        .ok_or_else(|| "`target` is required.".to_string())?,
+                        .ok_or_else(|| invalid("`target` is required.".to_string()))?,
                 )
                 .map_err(|_| {
-                    "`target` must be an edge target: a node, a group, a selector or All"
-                        .to_string()
+                    invalid(
+                        "`target` must be an edge target: a node, a group, a selector or All"
+                            .to_string(),
+                    )
                 })?;
                 let release = release_arg(args)?;
                 let run = host_states()?
                     .release_daemons(tenant, &target, &release, &principal)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(refused_by)?;
                 serde_json::to_value(run).map_err(|e| e.to_string())
             }
             other => Err(format!("unknown tool {other}")),

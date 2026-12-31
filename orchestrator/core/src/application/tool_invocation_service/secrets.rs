@@ -23,9 +23,10 @@
 //! changes nothing, as the `/v1/workspace-secrets` route refuses them.
 
 use super::*;
+use crate::application::refusal_cause::{invalid, refused, RefusalCause};
 use crate::application::secret_write_service::{
     fingerprint, valid_field, SecretStoreKind, SecretWriteService, MAX_SECRET_VALUE_BYTES,
-    SEALED_VALUE_ARGUMENT, VALUE_HOLD_ARGUMENT,
+    SEALED_VALUE_ARGUMENT, SECRET_ROLE_REFUSED, VALUE_HOLD_ARGUMENT,
 };
 use crate::domain::iam::TenantScope;
 use crate::domain::secrets::SensitiveString;
@@ -217,16 +218,24 @@ impl ToolInvocationService {
         let tenant = &scope.authenticated_tenant;
         let answer = match (tool_name, self.secret_writes.as_ref()) {
             (_, None) => Err(NO_SECRETS.to_string()),
-            (SECRET_LIST_TOOL, Some(service)) => match store_of(args) {
-                Ok(store) => {
-                    service
-                        .list(tenant, store, arg_str(args, "path").unwrap_or_default())
-                        .await
+            (SECRET_LIST_TOOL, Some(service)) => {
+                let path = arg_str(args, "path").unwrap_or_default();
+                // An empty path is the store's top, which every other one is under.
+                let place = if path.is_empty() { "x" } else { path };
+                let asked = store_of(args).and_then(|store| {
+                    store.location(tenant, place)?;
+                    Ok(store)
+                });
+                match asked {
+                    Ok(store) => service.list(tenant, store, path).await,
+                    Err(sentence) => Err(invalid(sentence)),
                 }
-                Err(e) => Err(e),
-            },
-            (_, Some(_)) => Err(format!(
-                "{tool_name} runs only on its person's answer to its approval request; nothing was changed"
+            }
+            (_, Some(_)) => Err(refused(
+                RefusalCause::Forbidden,
+                format!(
+                    "{tool_name} runs only on its person's answer to its approval request; nothing was changed"
+                ),
             )),
         };
         Ok(ToolInvocationResult::Direct(match answer {
@@ -274,10 +283,16 @@ impl ToolInvocationService {
             {
                 service.discard_hold(tenant, hold).await;
             }
-            return Err(refusal);
+            let cause = if refusal == SECRET_ROLE_REFUSED {
+                RefusalCause::Forbidden
+            } else {
+                RefusalCause::Unavailable
+            };
+            return Err(refused(cause, refusal));
         }
-        let store = store_of(args)?;
-        let path = path_of(args)?;
+        let store = store_of(args).map_err(invalid)?;
+        let path = path_of(args).map_err(invalid)?;
+        store.location(tenant, path).map_err(invalid)?;
         if request.tool_name == SECRET_DELETE_TOOL {
             let field = arg_str(args, "field").filter(|f| !f.is_empty());
             let deleted = service.delete(tenant, store, path, field).await?;

@@ -58,6 +58,7 @@ use std::sync::Arc;
 
 use crate::application::edge::fleet::EdgeFleetResolver;
 use crate::application::edge::manage_groups::ManageGroupsService;
+use crate::application::refusal_cause::RefusalCause;
 use crate::domain::edge::{EdgeGroupId, EdgeSelector, EdgeTarget};
 use crate::domain::edge_enrollment::{EnrollmentIssue, EnrollmentIssueLog};
 use crate::domain::shared_kernel::{NodeId, TenantId};
@@ -286,6 +287,20 @@ impl ApiError {
     }
     fn conflict(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "conflict", msg)
+    }
+    /// The answer to a refusal for `cause`, the same on a read route and on
+    /// an action route.
+    pub(super) fn of(cause: RefusalCause, msg: impl Into<String>) -> Self {
+        match cause {
+            RefusalCause::Invalid => Self::bad_request(msg),
+            RefusalCause::Forbidden => Self::forbidden(msg),
+            RefusalCause::NotFound => Self::not_found(msg),
+            RefusalCause::Conflict => Self::conflict(msg),
+            RefusalCause::Unavailable => {
+                Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", msg)
+            }
+            RefusalCause::Internal => Self::internal(msg),
+        }
     }
 }
 
@@ -2187,19 +2202,7 @@ fn provider_states(
 fn provider_state_error(
     e: crate::application::provider_state_service::ProviderStateError,
 ) -> ApiError {
-    use crate::application::provider_state_service::ProviderStateError as E;
-    match e {
-        E::Invalid(_) => ApiError::bad_request(e.to_string()),
-        E::NotFound(_) => ApiError::not_found(e.to_string()),
-        E::Conflict(_) => ApiError::conflict(e.to_string()),
-        E::Forbidden(_) => ApiError::forbidden(e.to_string()),
-        E::Unavailable(_) => ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            e.to_string(),
-        ),
-        E::Repository(_) => ApiError::internal(e.to_string()),
-    }
+    ApiError::of(RefusalCause::from(&e), e.to_string())
 }
 
 async fn list_provider_states(
@@ -2444,23 +2447,7 @@ fn host_states(
 }
 
 fn host_state_error(e: crate::application::host_state_service::HostStateError) -> ApiError {
-    use crate::application::host_state_service::HostStateError as E;
-    match e {
-        E::Invalid(_) | E::NoTargets(_) | E::Unavailable(_) => ApiError::bad_request(e.to_string()),
-        E::NotFound(_) => ApiError::not_found(e.to_string()),
-        E::Repository(_) => ApiError::internal(e.to_string()),
-        // ADR-157 D6: this node runs on a host the apply targets; another
-        // member can run it.
-        E::OwnHost(_) => ApiError::conflict(e.to_string()),
-        // ADR-157 Updates, 2026-12-11: the spoke already runs an enrolled
-        // daemon.
-        E::Enrolled(_) => ApiError::conflict(e.to_string()),
-        // ADR-157 Update host-state-from-the-cut-2026-12-22, H4: another
-        // version became active between the step's registration and its apply.
-        E::Moved(_) => ApiError::conflict(e.to_string()),
-        // No host of the target was on the approval card.
-        E::NotApproved(_) => ApiError::conflict(e.to_string()),
-    }
+    ApiError::of(RefusalCause::from(&e), e.to_string())
 }
 
 async fn list_host_states(
@@ -2629,13 +2616,7 @@ fn spokes(s: &EdgeApiState) -> crate::application::edge::manage_spokes::ManageSp
 }
 
 fn spoke_error(e: crate::application::edge::manage_spokes::SpokeError) -> ApiError {
-    use crate::application::edge::manage_spokes::SpokeError as E;
-    match e {
-        E::Invalid(_) => ApiError::bad_request(e.to_string()),
-        E::NotFound(_) => ApiError::not_found(e.to_string()),
-        E::Exists(_) => ApiError::conflict(e.to_string()),
-        E::Repository(_) => ApiError::internal(e.to_string()),
-    }
+    ApiError::of(RefusalCause::from(&e), e.to_string())
 }
 
 fn spoke_id(id: &str) -> Result<NodeId, ApiError> {
@@ -2707,13 +2688,7 @@ fn rings(
 }
 
 fn ring_error(e: crate::application::edge::manage_rings::RingError) -> ApiError {
-    use crate::application::edge::manage_rings::RingError as E;
-    match e {
-        E::Invalid(_) => ApiError::bad_request(e.to_string()),
-        E::NotFound(_) => ApiError::not_found(e.to_string()),
-        E::Exists(_) => ApiError::conflict(e.to_string()),
-        E::Repository(_) => ApiError::internal(e.to_string()),
-    }
+    ApiError::of(RefusalCause::from(&e), e.to_string())
 }
 
 fn ring_id(id: &str) -> Result<uuid::Uuid, ApiError> {

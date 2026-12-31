@@ -9,8 +9,9 @@ use super::gateway::GatewayActing;
 use super::host_state_compare::Compared;
 use super::*;
 use crate::application::host_state_service::{
-    ApplyCard, ApprovedHost, HostStatePrincipal, HostStateService,
+    ApplyCard, ApprovedHost, HostStateError, HostStatePrincipal, HostStateService,
 };
+use crate::application::refusal_cause::{invalid, refused, refused_by, RefusalCause};
 use crate::domain::app_connection::AppConnection;
 use crate::domain::host_state::{with_vars, HostStateManifest, HostStatePin};
 use crate::domain::iam::{TenantScope, UserIdentity};
@@ -135,7 +136,10 @@ pub(super) fn approved_objects<'a>(
         .filter(|_| approved == Some(now.as_str()))
         .map(Some)
         .ok_or_else(|| {
-            crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED.to_string()
+            refused(
+                RefusalCause::Conflict,
+                crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED.to_string(),
+            )
         })
 }
 
@@ -173,7 +177,7 @@ pub(super) fn wants_detail(verbosity: Option<&Value>) -> Result<bool, String> {
     match verbosity.map(|v| v.as_str().unwrap_or_default()) {
         None | Some("normal") => Ok(false),
         Some("detailed") => Ok(true),
-        Some(_) => Err("`verbosity` is `normal` or `detailed`".to_string()),
+        Some(_) => Err(invalid("`verbosity` is `normal` or `detailed`".to_string())),
     }
 }
 
@@ -199,13 +203,13 @@ fn show_card(args: &mut Value, card: ApplyCard) {
 }
 
 /// Why an apply did nothing, as its person reads it.
-fn apply_refusal(e: crate::application::host_state_service::HostStateError) -> String {
-    use crate::application::host_state_service::HostStateError;
+fn apply_refusal(e: HostStateError) -> String {
     match e {
-        HostStateError::Moved(_) => {
-            crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED.to_string()
-        }
-        other => other.to_string(),
+        HostStateError::Moved(_) => refused(
+            RefusalCause::Conflict,
+            crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED.to_string(),
+        ),
+        other => refused_by(other),
     }
 }
 
@@ -227,24 +231,18 @@ impl ToolInvocationService {
             let Some(service) = self.host_state_service.as_ref() else {
                 return Ok(());
             };
-            let state = service
-                .get(tenant, &name)
-                .await
-                .map_err(|e| e.to_string())?;
+            let state = service.get(tenant, &name).await.map_err(refused_by)?;
             let card = service
                 .apply_card(tenant, &state.manifest.spec)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(refused_by)?;
             show_card(args, card);
             (state.version, state.manifest_yaml)
         } else {
             let Some(service) = self.provider_state_service.as_ref() else {
                 return Ok(());
             };
-            let state = service
-                .get(tenant, &name)
-                .await
-                .map_err(|e| e.to_string())?;
+            let state = service.get(tenant, &name).await.map_err(refused_by)?;
             let calls = service.api_calls_sha256(tenant, &state).await;
             // The connection itself is looked up with the plan, where the calls
             // could be made out.
@@ -253,7 +251,7 @@ impl ToolInvocationService {
                 let refused = service.calls(tenant, &state, None, false).await;
                 return Err(refused.err().map_or_else(
                     || "its calls could not be made out; ask for the apply again".to_string(),
-                    |e| e.to_string(),
+                    refused_by,
                 ));
             }
             if !app {
@@ -298,7 +296,7 @@ impl ToolInvocationService {
         let (Some(service), Some(name)) = (self.provider_state_service.as_ref(), name) else {
             return Ok(());
         };
-        let state = service.get(tenant, name).await.map_err(|e| e.to_string())?;
+        let state = service.get(tenant, name).await.map_err(refused_by)?;
         if args.get("version") != Some(&json!(state.version)) {
             return Err(
                 "the state changed while its plan was made; ask for the apply again".into(),
@@ -314,7 +312,7 @@ impl ToolInvocationService {
         let (server, mut calls) = service
             .calls(tenant, &state, acting.user_id.as_deref(), true)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(refused_by)?;
         let shown =
             |call: &ProviderCall| call.on_api() || matches!(call, ProviderCall::NotChecked(_));
         // A yes writes these too, and nothing looks at them first.
@@ -454,7 +452,7 @@ fn text_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| format!("`{key}` is required."))
+        .ok_or_else(|| invalid(format!("`{key}` is required.")))
 }
 
 impl ToolInvocationService {
@@ -569,7 +567,7 @@ impl ToolInvocationService {
         let actor = caller_identity
             .map(|i| i.sub.clone())
             .unwrap_or_else(|| format!("execution:{execution_id}"));
-        let err = |e: crate::application::host_state_service::HostStateError| e.to_string();
+        let err = refused_by::<HostStateError>;
         match tool_name {
             "aegis.host_state.create" => {
                 let saved = service
@@ -582,12 +580,12 @@ impl ToolInvocationService {
                 let name = text_arg(args, "name")?;
                 let yaml = text_arg(args, "manifest_yaml")?;
                 let manifest = HostStateManifest::parse(yaml)
-                    .map_err(|p| format!("the host state is not valid: {}", p.join("; ")))?;
+                    .map_err(|p| refused_by(HostStateError::Invalid(p)))?;
                 if manifest.metadata.name != name {
-                    return Err(format!(
+                    return Err(invalid(format!(
                         "the manifest names {:?}, not {name:?}",
                         manifest.metadata.name
-                    ));
+                    )));
                 }
                 service.get(tenant, name).await.map_err(err)?;
                 let saved = service.register(tenant, yaml, &actor).await.map_err(err)?;
@@ -639,7 +637,7 @@ impl ToolInvocationService {
                     )
                 };
                 if pin.is_some() && card.is_none() {
-                    return Err(NO_HOSTS_KEPT.to_string());
+                    return Err(refused(RefusalCause::Conflict, NO_HOSTS_KEPT.to_string()));
                 }
                 let run = service
                     .run_on(

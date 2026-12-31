@@ -80,6 +80,24 @@ async fn at_the_route_from(
     credential: AttestingCredential,
     client: Option<&str>,
 ) -> Value {
+    let arguments = json!({ "issued_to": "laptop" });
+    sent_to_the_route(h, execution, credential, client, ISSUE, &[], arguments)
+        .await
+        .1
+}
+
+/// A signed call of `tool` with `arguments` at its own route, whose path
+/// fixes `bound`, on a session as [`at_the_route_from`]'s; its answer's
+/// status and body.
+pub(super) async fn sent_to_the_route(
+    h: &Harness,
+    execution: ExecutionId,
+    credential: AttestingCredential,
+    client: Option<&str>,
+    tool: &str,
+    bound: &[(&str, &str)],
+    arguments: Value,
+) -> (axum::http::StatusCode, Value) {
     use base64::Engine as _;
     use ed25519_dalek::{Signer, SigningKey};
     let key = SigningKey::from_bytes(&[9u8; 32]);
@@ -99,7 +117,7 @@ async fn at_the_route_from(
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
-        "params": { "name": ISSUE, "arguments": { "issued_to": "laptop" } },
+        "params": { "name": tool, "arguments": arguments },
     });
     let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let signed_at = chrono::DateTime::parse_from_rfc3339(&timestamp)
@@ -117,16 +135,19 @@ async fn at_the_route_from(
         "timestamp": timestamp,
     });
     let body = body.to_string();
-    let answer = route_action(Some(&h.service), ISSUE, &[], body.as_bytes()).await;
+    let answer = route_action(Some(&h.service), tool, bound, body.as_bytes()).await;
+    let status = answer.status();
     let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
         .await
         .unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-/// The answer says where a person adds a host, and holds no token.
+/// The answer says where a person adds a host, and holds no token: in the
+/// tool's own `error`, or in the `message` of the route's refusal.
 fn assert_names_the_page(answer: &Value) {
-    let sentence = answer["error"].as_str().unwrap_or_default();
+    let sentence = answer["message"].as_str().or(answer["error"].as_str());
+    let sentence = sentence.unwrap_or_default();
     assert!(sentence.contains("Enroll host"), "{answer}");
     assert!(sentence.contains("/vault/edge-hosts"), "{answer}");
     assert!(!answer.to_string().contains(TOKEN), "{answer}");

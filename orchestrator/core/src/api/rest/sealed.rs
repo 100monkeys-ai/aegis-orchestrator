@@ -22,6 +22,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
+use super::edge::ApiError;
+use crate::application::refusal_cause::{noting, RefusalCause};
 use crate::application::tool_invocation_service::ToolInvocationService;
 use crate::domain::seal_session::SealSessionError;
 use crate::domain::secrets::SensitiveString;
@@ -280,20 +282,73 @@ pub async fn route_action(
     }
 }
 
+/// What a call is answered that its person's standing choice denies.
+const ALWAYS_DENIED: &str =
+    "You chose to always deny this tool, so nothing was run. Change that choice to use it.";
+
 /// Runs a sealed REST call through the pipeline: `200` with the tool's
 /// result, `202` with it when the call waits on a card (its
 /// `status: approval_pending` and the card's id), or the invoke route's
 /// refusal.
+///
+/// A refusal of the tool itself is answered as a read route answers the same
+/// cause, `{"status", "code", "message"}`, with the tool's sentence as the
+/// message; one whose cause is not known is `500`.
 pub async fn run_sealed(pipeline: &dyn SealedToolPipeline, envelope: SealEnvelope) -> Response {
-    let meta = envelope
-        .payload
-        .get("params")
-        .and_then(|p| p.get("_meta"))
-        .cloned();
-    match pipeline.invoke(&envelope, meta.as_ref()).await {
-        Ok(result) => (status_of(&result), Json(result)).into_response(),
-        Err(e) => invoke_refusal_response(&e, &envelope.payload),
+    let params = envelope.payload.get("params");
+    let meta = params.and_then(|p| p.get("_meta"));
+    let tool = params
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (answer, noted) = noting(pipeline.invoke(&envelope, meta)).await;
+    let cause_of = |sentence: &str| {
+        noted
+            .as_ref()
+            .filter(|refusal| refusal.sentence == sentence)
+            .map(|refusal| refusal.cause)
+    };
+    match answer {
+        Ok(result) => {
+            if let Some(sentence) = tools_refusal(&result, tool) {
+                let cause = cause_of(sentence).unwrap_or(RefusalCause::Internal);
+                return tool_refused(tool, cause, sentence);
+            }
+            if result.get("status").and_then(Value::as_str) == Some("auto_denied") {
+                return tool_refused(tool, RefusalCause::Forbidden, ALWAYS_DENIED);
+            }
+            (status_of(&result), Json(result)).into_response()
+        }
+        Err(e) => {
+            // The tool refused while the call's card was made.
+            if let SealSessionError::InvalidArguments(sentence) = &e {
+                if let Some(cause) = cause_of(sentence) {
+                    return tool_refused(tool, cause, sentence);
+                }
+            }
+            invoke_refusal_response(&e, &envelope.payload)
+        }
     }
+}
+
+/// The sentence of an answer by which `tool` refuses its call:
+/// `{"tool", "error"}`.
+fn tools_refusal<'a>(result: &'a Value, tool: &str) -> Option<&'a str> {
+    let named = result.get("tool").and_then(Value::as_str) == Some(tool);
+    result
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|_| named)
+}
+
+fn tool_refused(tool: &str, cause: RefusalCause, sentence: &str) -> Response {
+    match cause {
+        RefusalCause::Internal | RefusalCause::Unavailable => {
+            tracing::error!(tool, ?cause, error = sentence, "rest action failed");
+        }
+        _ => tracing::info!(tool, ?cause, error = sentence, "rest action refused"),
+    }
+    ApiError::of(cause, sentence).into_response()
 }
 
 fn status_of(result: &Value) -> StatusCode {
@@ -652,6 +707,59 @@ mod tests {
         })));
         let response = run_sealed(&pipeline, sealed(json!({}))).await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+
+    /// A cause noted for another sentence says nothing of this one.
+    #[tokio::test]
+    async fn only_the_cause_of_the_answered_sentence_counts() {
+        struct Refusing(&'static str);
+        #[async_trait]
+        impl SealedToolPipeline for Refusing {
+            async fn invoke(
+                &self,
+                _: &SealEnvelope,
+                _: Option<&Value>,
+            ) -> Result<Value, SealSessionError> {
+                use crate::application::refusal_cause::refused;
+                refused(RefusalCause::Conflict, "it is taken".to_string());
+                Ok(json!({ "tool": APPLY, "error": self.0 }))
+            }
+        }
+        for (sentence, status) in [("it is taken", 409), ("the store went away", 500)] {
+            let response = run_sealed(&Refusing(sentence), sealed(json!({}))).await;
+            assert_eq!(response.status().as_u16(), status, "{sentence}");
+        }
+    }
+
+    async fn answered(answer: Value) -> (u16, Value) {
+        let pipeline = Pipeline::answering(Ok(answer));
+        let response = run_sealed(&pipeline, sealed(json!({ "name": "web" }))).await;
+        let status = response.status().as_u16();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// A failure the tool gives no cause for is the server's, never the
+    /// caller's.
+    #[tokio::test]
+    async fn a_tools_refusal_with_no_known_cause_answers_500() {
+        let (status, body) =
+            answered(json!({ "tool": APPLY, "error": "the store went away" })).await;
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(
+            body,
+            json!({ "status": 500, "code": "internal", "message": "the store went away" })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_its_person_always_denies_answers_403() {
+        let (status, body) =
+            answered(json!({ "status": "auto_denied", "approval_id": "card-1" })).await;
+        assert_eq!(status, 403, "{body}");
+        assert_eq!(body["code"], "forbidden", "{body}");
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@
 
 use super::host_states::SHOWN_APP;
 use super::*;
+use crate::application::refusal_cause::invalid;
 use crate::domain::app_connection::{fitting, AppConnection};
 use crate::domain::provider_api::APP_CONNECTION;
 use crate::domain::provider_state::ProviderState;
@@ -80,15 +81,15 @@ impl ToolInvocationService {
         if !self.takes_app(tenant, state).await {
             return match named {
                 None => Ok(None),
-                Some(_) => Err(format!(
+                Some(_) => Err(invalid(format!(
                     "The provider {provider} takes no App's connection, so leave out `connection`. Nothing was sent."
-                )),
+                ))),
             };
         }
         let Some((person, source)) = person.zip(self.tool_credentials.as_ref()) else {
-            return Err(format!(
+            return Err(invalid(format!(
                 "The provider {provider} needs a person's own App's connection, and this acts for no person. Nothing was sent."
-            ));
+            )));
         };
         let mine = source
             .app_connections(tenant, person)
@@ -104,9 +105,9 @@ impl ToolInvocationService {
                 "the one named is no active one of yours in this workspace"
             }
         };
-        Err(format!(
+        Err(invalid(format!(
             "The provider {provider} needs an App's connection, named by its id as `connection`, and {why}. Nothing was sent. {}",
             fitting(&mine)
-        ))
+        )))
     }
 }
