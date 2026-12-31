@@ -30,6 +30,7 @@
 //! | A clone its process died in is retried, once | `a_clone_its_process_died_in_is_retried_and_becomes_ready` |
 //! | Interrupted again after its retry: Failed, with the reason | `a_clone_interrupted_again_after_its_retry_is_failed_with_the_reason` |
 //! | A refresh its process died in is retried | `a_refresh_its_process_died_in_is_retried_and_becomes_ready` |
+//! | Two workspaces' interrupted clones: side by side, one at a time for each | `interrupted_clones_of_two_workspaces_are_retried_side_by_side` |
 //! | A clone inside its step timeout is its process's | `a_clone_inside_its_step_timeout_is_left_to_the_process_running_it` |
 //! | A removal while a clone or refresh runs is refused | `a_repository_is_not_removed_while_a_clone_or_refresh_of_it_runs` |
 //! | So is a delete of its volume | `a_repositorys_volume_is_not_deleted_while_a_clone_or_refresh_of_it_runs` |
@@ -1323,9 +1324,18 @@ async fn a_url_whose_clone_failed_again_keeps_its_binding_failed_with_the_new_re
 /// last change two hours ago: past every git step's timeout, so no live
 /// process is running it.
 async fn interrupted_binding(fx: &Fixture, refreshing: bool) -> GitRepoBindingId {
+    interrupted_binding_in(fx, &fx.tenant, refreshing).await
+}
+
+/// [`interrupted_binding`], in the workspace `tenant`.
+async fn interrupted_binding_in(
+    fx: &Fixture,
+    tenant: &TenantId,
+    refreshing: bool,
+) -> GitRepoBindingId {
     let volume = Volume::new(
         "git-repo".to_string(),
-        fx.tenant.clone(),
+        tenant.clone(),
         StorageClass::persistent(),
         VolumeBackend::SeaweedFS {
             filer_endpoint: FilerEndpoint::new("http://filer:8888").unwrap(),
@@ -1337,7 +1347,7 @@ async fn interrupted_binding(fx: &Fixture, refreshing: bool) -> GitRepoBindingId
     .unwrap();
     fx.volume_repo.save(&volume).await.unwrap();
     let mut binding = GitRepoBinding::new(
-        fx.tenant.clone(),
+        tenant.clone(),
         None,
         URL.to_string(),
         GitRef::Branch("main".to_string()),
@@ -1533,6 +1543,37 @@ async fn a_refresh_its_process_died_in_is_retried_and_becomes_ready() {
         Some(head.as_str()),
         "the retried refresh did not fetch the repository's main"
     );
+}
+
+#[tokio::test]
+async fn interrupted_clones_of_two_workspaces_are_retried_side_by_side() {
+    let fx = fixture().await;
+    let another = TenantId::new("another").unwrap();
+    for _ in 0..2 {
+        interrupted_binding(&fx, false).await;
+    }
+    let of_another = interrupted_binding_in(&fx, &another, false).await;
+    fx.runner.set_mode(StepMode::Hang);
+
+    let two_steps = async {
+        while fx.runner.steps() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Time for a third one, which would be the first workspace's second.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    tokio::select! {
+        result = fx.service.reconcile_interrupted() => {
+            panic!("the reconciliation ended though no step did: {result:?}")
+        }
+        waited = tokio::time::timeout(Duration::from_secs(10), two_steps) => {
+            waited.expect("a clone that does not end holds up another workspace's")
+        }
+    }
+    assert_eq!(fx.runner.steps(), 2, "one at a time for each workspace");
+    let taken = fx.bindings.interruptions.lock().unwrap();
+    assert_eq!(taken.len(), 2);
+    assert!(taken.contains_key(&of_another));
 }
 
 #[tokio::test]

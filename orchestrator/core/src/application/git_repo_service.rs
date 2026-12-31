@@ -37,6 +37,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use sha2::Sha256;
@@ -467,6 +468,10 @@ pub const INTERRUPTED_AFTER: std::time::Duration = GIT_STEP_KILL_AFTER
 
 /// How often a process looks for clones and refreshes whose process died.
 pub const RECONCILE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// For how many workspaces a process retries interrupted clones and refreshes
+/// side by side, one at a time for each.
+const WORKSPACES_RETRIED_AT_ONCE: usize = 2;
 
 /// Application service for [`GitRepoBinding`] lifecycle management.
 pub struct GitRepoService {
@@ -1072,13 +1077,37 @@ impl GitRepoService {
     /// within [`GIT_STEP_TIMEOUT`]. Its first interruption is retried, a
     /// clone afresh and a refresh as a refresh; interrupted again, it is
     /// `Failed` with the reason. Each binding is taken by one process only
-    /// ([`GitRepoBindingRepository::claim_interrupted`]). Answers how many
-    /// this pass took.
+    /// ([`GitRepoBindingRepository::claim_interrupted`]). Few workspaces are
+    /// dealt with side by side ([`WORKSPACES_RETRIED_AT_ONCE`]), the bindings
+    /// of one in turn. Answers how many this pass took.
     pub async fn reconcile_interrupted(&self) -> Result<usize, GitRepoError> {
         let cutoff =
             Utc::now() - chrono::Duration::from_std(INTERRUPTED_AFTER).expect("a bounded duration");
-        let mut taken = 0;
+        let mut of_each: Vec<Vec<GitRepoBinding>> = Vec::new();
         for binding in self.repo.find_interrupted(cutoff).await? {
+            match of_each
+                .iter_mut()
+                .find(|of_one| of_one[0].tenant_id == binding.tenant_id)
+            {
+                Some(of_one) => of_one.push(binding),
+                None => of_each.push(vec![binding]),
+            }
+        }
+        let passes: Vec<_> = of_each
+            .into_iter()
+            .map(|of_one| self.retry_in_turn(of_one))
+            .collect();
+        let taken: Vec<Result<usize, GitRepoError>> = futures::stream::iter(passes)
+            .buffer_unordered(WORKSPACES_RETRIED_AT_ONCE)
+            .collect()
+            .await;
+        taken.into_iter().sum()
+    }
+
+    /// [`Self::reconcile_interrupted`] for the `bindings` of one workspace.
+    async fn retry_in_turn(&self, bindings: Vec<GitRepoBinding>) -> Result<usize, GitRepoError> {
+        let mut taken = 0;
+        for binding in bindings {
             let Some(interruptions) = self
                 .repo
                 .claim_interrupted(&binding.id, binding.updated_at)
