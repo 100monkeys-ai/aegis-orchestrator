@@ -30,6 +30,29 @@ use serde_json::json;
 /// Replace the edge daemons a target names, each by a different hub.
 pub(super) const DAEMON_RELEASE_TOOL: &str = "aegis.edge.daemon.release";
 
+/// The sentence a registration's card says first: what a yes does. The
+/// server writes it before the gate; it is no field of a spoke.
+const WHAT_HAPPENS_ARGUMENT: &str = "what_happens";
+
+/// When the hub of a registration was enrolled, as the server read it before
+/// the gate: a yes is to that hub and to no later one of its id.
+const HUB_ENROLLED_AT_ARGUMENT: &str = "hub_enrolled_at";
+
+/// The registration a call's arguments hold.
+fn registration_arg(args: &Value) -> Result<SpokeRegistration, String> {
+    let mut fields = args.as_object().cloned().unwrap_or_default();
+    for name in [
+        "tenant_id",
+        "tenant",
+        WHAT_HAPPENS_ARGUMENT,
+        HUB_ENROLLED_AT_ARGUMENT,
+    ] {
+        fields.remove(name);
+    }
+    serde_json::from_value(Value::Object(fields))
+        .map_err(|e| format!("the spoke is not valid: {e}"))
+}
+
 pub(super) const EDGE_SPOKE_TOOLS: [&str; 6] = [
     "aegis.edge.spoke.register",
     "aegis.edge.spoke.list",
@@ -263,6 +286,42 @@ impl ToolInvocationService {
     pub fn with_spoke_service(mut self, service: Arc<ManageSpokesService>) -> Self {
         self.spoke_service = Some(service);
         self
+    }
+
+    /// Write what a registration does with its spoke's key into `args`, over
+    /// any the caller gave, before the gate stores the call. One that cannot
+    /// be stored is refused, so no person is asked about it.
+    pub(super) async fn show_what_registration_does(
+        &self,
+        tenant: &TenantId,
+        args: &mut Value,
+    ) -> Result<(), String> {
+        let service = self
+            .spoke_service
+            .as_ref()
+            .ok_or_else(|| NO_SPOKES.to_string())?;
+        let (spoke, hub) = service
+            .check(tenant, registration_arg(args)?, "")
+            .await
+            .map_err(spoke_sentence)?;
+        // The hub and the server come first: a summary's line is cut at its
+        // end, and only the key's reference has no length of its own.
+        let name: String = hub.display_name.chars().take(100).collect();
+        if let Some(map) = args.as_object_mut() {
+            map.insert(
+                WHAT_HAPPENS_ARGUMENT.to_string(),
+                json!(format!(
+                    "Sends to the hub {name:?} ({}), each time it reaches the server {}, port \
+                     {}, as {}, the private key {}.",
+                    hub.node_id, spoke.address, spoke.port, spoke.user, spoke.ssh_key
+                )),
+            );
+            map.insert(
+                HUB_ENROLLED_AT_ARGUMENT.to_string(),
+                json!(hub.enrolled_at.to_rfc3339()),
+            );
+        }
+        Ok(())
     }
 
     /// The issuer `aegis.edge.spoke.bootstrap` takes its enrollment token
@@ -527,15 +586,16 @@ impl ToolInvocationService {
         }
         match tool_name {
             "aegis.edge.spoke.register" => {
-                let mut fields = args.as_object().cloned().unwrap_or_default();
-                fields.remove("tenant_id");
-                fields.remove("tenant");
-                let registration: SpokeRegistration = serde_json::from_value(Value::Object(fields))
-                    .map_err(|e| format!("the spoke is not valid: {e}"))?;
-                let spoke = spokes()?
-                    .register(tenant, registration, &actor)
-                    .await
-                    .map_err(spoke_sentence)?;
+                let (service, registration) = (spokes()?, registration_arg(args)?);
+                let spoke = match args.get(HUB_ENROLLED_AT_ARGUMENT).and_then(Value::as_str) {
+                    Some(seen) => {
+                        service
+                            .register_approved(tenant, registration, &actor, seen)
+                            .await
+                    }
+                    None => service.register(tenant, registration, &actor).await,
+                }
+                .map_err(spoke_sentence)?;
                 Ok(json!({ "spoke": spoke_view(&spoke) }))
             }
             "aegis.edge.ring.declare" => {

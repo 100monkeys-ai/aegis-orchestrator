@@ -120,15 +120,27 @@ pub const HOST_ADMIN_STEP_IS_A_MANAGERS: &str =
 pub const HOST_ADMIN_STEP_IS_EACH_RUN: &str =
     "this card is one step of one run: approve it or decline it; no standing choice answers it";
 
+/// Registers a spoke: its hub is given the spoke's SSH private key each time
+/// it reaches the host. Its card says which key goes to which hub, and a
+/// person answers each call: neither a standing choice nor a manifest's
+/// `unattended` does.
+pub const SPOKE_REGISTER_TOOL: &str = "aegis.edge.spoke.register";
+
+/// The refusal of "always allow" or "always deny" on a spoke's registration.
+pub const SPOKE_KEY_IS_EACH_CALL: &str =
+    "this card gives one key to one hub: approve it or decline it; no standing choice answers it";
+
 /// Whether a person's standing choice may decide calls of `tool_name`. A
 /// registration's consent card is consent to one manifest, an environment's
-/// review is of one run, and a card of a provider's reads covers the tools it
-/// lists, so no standing choice answers any and "always" is no answer to it.
+/// review is of one run, a card of a provider's reads covers the tools it
+/// lists, and a spoke's registration gives one key to one hub, so no standing
+/// choice answers any and "always" is no answer to it.
 pub fn takes_standing_choice(tool_name: &str) -> bool {
     ![
         REGISTRATION_CONSENT_TOOL,
         ENVIRONMENT_ENTER_TOOL,
         PROVIDER_READS_TOOL,
+        SPOKE_REGISTER_TOOL,
     ]
     .contains(&tool_name)
 }

@@ -2762,6 +2762,23 @@ impl ToolInvocationService {
             }
         }
 
+        // --- What a spoke's registration does with its key, read before the
+        // gate (ADR-157 D10) ---
+        if tool_name == crate::domain::tool_approval::SPOKE_REGISTER_TOOL
+            && self.tool_router.requires_approval(&tool_name)
+        {
+            let tenant = Self::enforce_tenant_arg(&mut args.clone(), tenant_scope)?;
+            if let Err(sentence) = self.show_what_registration_does(&tenant, &mut args).await {
+                self.publish_invocation_failed(
+                    invocation_id,
+                    execution_id,
+                    *agent_id,
+                    sentence.clone(),
+                );
+                return Err(SealSessionError::InvalidArguments(sentence));
+            }
+        }
+
         // The person who is asked reads whether the call's run is a lane's.
         self.show_lane_on_card(tenant_scope, execution_id, &tool_name, &mut args)
             .await;

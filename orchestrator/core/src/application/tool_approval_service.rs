@@ -458,6 +458,7 @@ impl ToolApprovalService {
             .run_approval
             .as_ref()
             .filter(|run| run.approval == crate::domain::workflow::StepApproval::Unattended)
+            .filter(|_| call.tool_name != crate::domain::tool_approval::SPOKE_REGISTER_TOOL)
         {
             request.status = ToolApprovalStatus::AutoAllowed;
             request.decided_at = Some(now);
@@ -729,6 +730,8 @@ impl ToolApprovalService {
                 crate::domain::tool_approval::REVIEW_IS_EACH_RUN
             } else if of_reads {
                 crate::domain::tool_approval::READS_ARE_CONFIRMED_ONCE
+            } else if request.tool_name == crate::domain::tool_approval::SPOKE_REGISTER_TOOL {
+                crate::domain::tool_approval::SPOKE_KEY_IS_EACH_CALL
             } else {
                 crate::domain::tool_approval::CONSENT_IS_EACH_CALL
             };

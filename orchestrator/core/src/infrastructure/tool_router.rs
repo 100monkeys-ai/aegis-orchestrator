@@ -302,7 +302,7 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.provider_state.provider.get", "Returns a provider registration by name: its MCP server and how each resource kind maps to the server's tools.").skip_judge(),
     BuiltinToolDefinition::new("aegis.provider_state.provider.put", "Stores the workspace's provider registration (registration: name, server, kinds), replacing one of that name. Each kind maps to the server's tools (mode tools: identity, read, create, update, delete), to the operations of a REST API your workspace stored at the gateway (mode tools with api, and no server), or to its code tool with a built-in generator (mode code). A platform registration's name is not taken."),
     BuiltinToolDefinition::new("aegis.provider_state.provider.delete", "Removes the workspace's provider registration by name, unless an active ProviderState names it. A platform registration is not removed."),
-    BuiltinToolDefinition::new("aegis.edge.spoke.register", "Registers a spoke: a host one of your hub edges reaches over SSH, with its address, SSH user, pinned host key and the path#field of its SSH private key in your host-state secrets. The hub must be one of your edges declaring ssh-hub."),
+    BuiltinToolDefinition::new("aegis.edge.spoke.register", "Registers a spoke: a host one of your hub edges reaches over SSH, with its address, SSH user, pinned host key and the path#field of its SSH private key in your host-state secrets. The hub must be one of your edges declaring ssh-hub, and is given that key when it reaches the host. Waits for your approval.").requires_approval(),
     BuiltinToolDefinition::new("aegis.edge.spoke.list", "Lists your spokes: each with its hub, address, user, pinned host key, key path and the daemon it runs.").skip_judge(),
     BuiltinToolDefinition::new("aegis.edge.spoke.get", "Returns one of your spokes by spoke_id.").skip_judge(),
     BuiltinToolDefinition::new("aegis.edge.spoke.delete", "Removes one of your spokes by spoke_id. The host itself is not touched."),
@@ -4505,6 +4505,7 @@ mod tests {
                     | "aegis.git.land"
                     | "aegis.tree.land"
                     | "aegis.archive.push"
+                    | "aegis.edge.spoke.register"
                     | "aegis.edge.spoke.bootstrap"
                     | "aegis.edge.daemon.release"
                     | "aegis.provider_state.apply"

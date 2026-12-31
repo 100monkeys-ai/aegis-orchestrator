@@ -1059,16 +1059,16 @@ async fn the_release_action_waits_for_the_runs_person_and_another_tenant_has_no_
 }
 
 #[tokio::test]
-async fn the_tools_are_listed_and_release_and_bootstrap_wait_for_approval() {
+async fn the_tools_are_listed_and_those_that_use_a_hub_wait_for_approval() {
     let router = ToolRouter::new(ToolRouter::builtin_dispatchers());
     let listed = router.list_tools().await.unwrap();
     assert!(router.requires_approval("aegis.edge.daemon.release"));
     assert!(router.requires_approval("aegis.edge.spoke.bootstrap"));
+    assert!(router.requires_approval("aegis.edge.spoke.register"));
     // ADR-175 D5: a read that can change nothing, and takes no command and no
     // path, asks nobody.
     assert!(!router.requires_approval("aegis.edge.facts"));
     for tool in [
-        "aegis.edge.spoke.register",
         "aegis.edge.spoke.list",
         "aegis.edge.spoke.get",
         "aegis.edge.spoke.delete",
@@ -2041,6 +2041,232 @@ spec:
             .refuse_undeclared_edge_env(&team, run.id.0, step.as_object().unwrap())
             .await;
         assert!(refused.is_some(), "{variable}");
+    }
+}
+
+/// An execution of `ALICE`'s on a node with the approval gate: its agent and
+/// its id.
+async fn alices_execution(w: &mut World) -> (AgentId, ExecutionId) {
+    use super::super::approval_gate_tests::security_context;
+    let agent = AgentId::new();
+    let mut execution = Execution::new_with_id(
+        ExecutionId::new(),
+        agent,
+        ExecutionInput {
+            intent: None,
+            input: json!({}),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        },
+        5,
+        "gate-test-context".to_string(),
+    );
+    execution.tenant_id = tenant(ALICE);
+    execution.initiating_user_sub = Some(ALICE.to_string());
+    let id = execution.id;
+    let contexts =
+        crate::infrastructure::security_context::InMemorySecurityContextRepository::new();
+    contexts.save(security_context("aegis.*")).await.unwrap();
+    w.service.security_context_repo = Arc::new(contexts);
+    w.service.execution_service = Arc::new(LogsTestExecutionService { execution });
+    (agent, id)
+}
+
+/// `ALICE`'s execution registers a spoke, through the whole pipeline.
+async fn alice_registers(
+    w: &World,
+    (agent, execution): (AgentId, ExecutionId),
+    args: Value,
+) -> Result<ToolInvocationResult, SealSessionError> {
+    w.service
+        .invoke_tool_internal(
+            &agent,
+            execution,
+            tenant(ALICE),
+            1,
+            vec![],
+            "aegis.edge.spoke.register".to_string(),
+            args,
+        )
+        .await
+}
+
+/// The card of a registration says in words which key goes to which hub for
+/// which host, in the server's words and never the caller's. It is answered
+/// for this one call: no standing choice is taken, and the next registration
+/// asks again.
+#[tokio::test]
+async fn a_registration_says_where_its_key_goes_and_asks_each_time() {
+    use crate::application::tool_approval_service::ToolApprovalError;
+    use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId};
+    let a = tenant(ALICE);
+    let gate = approvals();
+    let mut w = world_with(None, Some(gate.clone()));
+    let mut hub_a = edge(&a, &[SSH_HUB_CAPABILITY]);
+    hub_a.display_name = "office-hub".into();
+    w.edges.upsert(&hub_a).await.unwrap();
+    let run = alices_execution(&mut w).await;
+
+    let mut args = registration("appliance-1", hub_a.node_id);
+    args["what_happens"] = json!("Reads the time.");
+    let held = match alice_registers(&w, run, args).await {
+        Ok(ToolInvocationResult::Direct(v)) => v,
+        other => panic!("the registration answered {other:?}"),
+    };
+    assert_eq!(held["status"], "approval_pending", "{held}");
+    let summary = held["summary"].as_str().unwrap_or_default();
+    assert!(
+        summary.contains(&format!(
+            "Sends to the hub \"office-hub\" ({}), each time it reaches the server 10.121.0.9, \
+             port 2222, as aegis, the private key ssh/appliance-1#private_key.",
+            hub_a.node_id
+        )),
+        "{summary}"
+    );
+    assert!(summary.contains(HOST_KEY), "{summary}");
+    assert!(!summary.contains("Reads the time."), "{summary}");
+
+    let card = ToolApprovalId::from_string(held["approval_id"].as_str().unwrap()).unwrap();
+    for standing in [
+        ToolApprovalDecision::Always,
+        ToolApprovalDecision::AlwaysDeny,
+    ] {
+        let refused = gate
+            .decide_acknowledging(card, &a, ALICE, standing, true, &w.service)
+            .await;
+        assert!(
+            matches!(refused, Err(ToolApprovalError::EachCall(_))),
+            "{standing:?}: {refused:?}"
+        );
+    }
+    assert!(w.spokes.list_by_tenant(&a).await.unwrap().is_empty());
+
+    let ran = gate
+        .decide(card, &a, ALICE, ToolApprovalDecision::Once, &w.service)
+        .await
+        .unwrap();
+    assert_eq!(ran.error, None);
+    let stored = w.spokes.list_by_tenant(&a).await.unwrap();
+    assert_eq!(stored.len(), 1, "{:?}", ran.result);
+    assert_eq!(stored[0].name, "appliance-1");
+
+    let next = registration("appliance-2", hub_a.node_id);
+    match alice_registers(&w, run, next).await {
+        Ok(ToolInvocationResult::Direct(v)) => assert_eq!(v["status"], "approval_pending", "{v}"),
+        other => panic!("the next registration answered {other:?}"),
+    }
+}
+
+/// A yes is to the hub as it was when the card was raised: enrolled again
+/// before the answer, it is given nothing, and the spoke is not stored.
+#[tokio::test]
+async fn a_yes_to_a_hub_enrolled_again_since_stores_nothing() {
+    use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId};
+    let a = tenant(ALICE);
+    let gate = approvals();
+    let mut w = world_with(None, Some(gate.clone()));
+    let mut hub_a = edge(&a, &[SSH_HUB_CAPABILITY]);
+    w.edges.upsert(&hub_a).await.unwrap();
+    let run = alices_execution(&mut w).await;
+    let mut args = registration("appliance-1", hub_a.node_id);
+    // Nothing the caller writes here stands for what the server saw.
+    args["hub_enrolled_at"] = json!("2020-01-01T00:00:00+00:00");
+    let held = match alice_registers(&w, run, args).await {
+        Ok(ToolInvocationResult::Direct(v)) => v,
+        other => panic!("the registration answered {other:?}"),
+    };
+    let card = ToolApprovalId::from_string(held["approval_id"].as_str().unwrap()).unwrap();
+
+    hub_a.enrolled_at += chrono::Duration::minutes(1);
+    w.edges.upsert(&hub_a).await.unwrap();
+    let ran = gate
+        .decide(card, &a, ALICE, ToolApprovalDecision::Once, &w.service)
+        .await
+        .unwrap();
+    let answered = format!("{:?} {:?}", ran.result, ran.error);
+    assert!(answered.contains("was enrolled again"), "{answered}");
+    assert!(w.spokes.list_by_tenant(&a).await.unwrap().is_empty());
+}
+
+/// A registration that cannot be stored is refused with its reason before
+/// any person is asked: another tenant's hub or daemon, or an address that
+/// is none.
+#[tokio::test]
+async fn a_registration_that_cannot_be_stored_asks_no_one() {
+    let gate = approvals();
+    let mut w = world_with(None, Some(gate.clone()));
+    let bobs = edge(&tenant(BOB), &[SSH_HUB_CAPABILITY]);
+    let own = edge(&tenant(ALICE), &[SSH_HUB_CAPABILITY]);
+    w.edges.upsert(&bobs).await.unwrap();
+    w.edges.upsert(&own).await.unwrap();
+    let run = alices_execution(&mut w).await;
+    let mut no_address = registration("appliance-1", own.node_id);
+    no_address["address"] = json!("10.121.0.9\nto no hub at all");
+    let mut no_daemon = registration("appliance-1", own.node_id);
+    no_daemon["daemon"] = json!(bobs.node_id.to_string());
+    for (args, reason) in [
+        (
+            registration("appliance-1", bobs.node_id),
+            "is not one of this tenant's edges",
+        ),
+        (no_address, "address must be"),
+        (no_daemon, "is not one of this tenant's edges"),
+    ] {
+        let refused = alice_registers(&w, run, args).await;
+        let error = refused.expect_err("the registration was not refused");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    assert!(
+        gate.list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no card was raised"
+    );
+}
+
+/// A manifest's `unattended` does not answer a registration either: its
+/// run's call waits for a person as any other.
+#[tokio::test]
+async fn a_registration_a_manifest_declares_unattended_still_asks() {
+    use crate::application::tool_approval_service::{GateOutcome, GatedCall, RunApproval};
+    let a = tenant(ALICE);
+    let gate = approvals();
+    for (tool, asks) in [
+        ("aegis.edge.spoke.register", true),
+        ("aegis.edge.daemon.release", false),
+    ] {
+        let outcome = gate
+            .gate(GatedCall {
+                tenant_id: &a,
+                user_sub: Some(ALICE),
+                execution_id: ExecutionId::new(),
+                agent_id: AgentId(uuid::Uuid::nil()),
+                tool_name: tool,
+                arguments: &json!({ "name": "appliance-1" }),
+                security_context_name: "aegis-system-operator",
+                conversation_id: None,
+                profile_id: None,
+                contexts: None,
+                contract: Default::default(),
+                profile_bounds: &[],
+                run_approval: Some(RunApproval {
+                    approval: crate::domain::workflow::StepApproval::Unattended,
+                    workflow_id: uuid::Uuid::new_v4().to_string(),
+                    version: "1.0.0".into(),
+                }),
+                workload: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            matches!(outcome, GateOutcome::Pending { .. }),
+            asks,
+            "{tool}"
+        );
     }
 }
 
@@ -5382,10 +5608,6 @@ async fn a_machines_edge_change_that_waits_for_no_card_is_refused_in_a_team() {
             json!({ "group_id": other, "name": "x" }),
         ),
         ("aegis.edge.group.delete", json!({ "group_id": other })),
-        (
-            "aegis.edge.spoke.register",
-            registration("member-1", host.node_id),
-        ),
         ("aegis.edge.spoke.delete", json!({ "spoke_id": other })),
         (
             "aegis.edge.ring.declare",
@@ -5405,6 +5627,40 @@ async fn a_machines_edge_change_that_waits_for_no_card_is_refused_in_a_team() {
             .is_empty(),
         "no card was raised"
     );
+}
+
+/// A machine's registration of a spoke waits for a card the team's managers
+/// alone answer, and stores the spoke on a manager's yes.
+#[tokio::test]
+async fn a_machines_spoke_registration_in_a_team_runs_on_a_managers_yes() {
+    use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId};
+    let (w, team, gate, machine) = team_with_a_machine(None).await;
+    let host = edge(&team, &[SSH_HUB_CAPABILITY]);
+    w.edges.upsert(&host).await.unwrap();
+
+    let held = machine_calls(
+        &w,
+        &team,
+        machine,
+        "aegis.edge.spoke.register",
+        registration("member-1", host.node_id),
+    )
+    .await;
+    assert_eq!(held["status"], "approval_pending", "{held}");
+    let card = ToolApprovalId::from_string(held["approval_id"].as_str().unwrap()).unwrap();
+    let refused = gate
+        .decide(card, &team, CAROL, ToolApprovalDecision::Once, &w.service)
+        .await;
+    assert!(refused.is_err(), "a plain member answered: {refused:?}");
+    assert!(w.spokes.list_by_tenant(&team).await.unwrap().is_empty());
+
+    let ran = gate
+        .decide(card, &team, BOB, ToolApprovalDecision::Once, &w.service)
+        .await
+        .unwrap();
+    assert_eq!(ran.error, None);
+    let stored = w.spokes.list_by_tenant(&team).await.unwrap();
+    assert_eq!(stored.len(), 1, "{:?}", ran.result);
 }
 
 /// Where a version's `unattended` holds, the release raises no card, so the

@@ -306,6 +306,25 @@ pub struct ApprovalDeclaration {
 /// gate (AEGIS ADR-138 K7, K7a). A gateway or MCP tool declares the same
 /// keys on its capability entry in the node configuration.
 pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
+    // A spoke's registration says first what a yes does (`what_happens`,
+    // written by the server before the gate), then shows the whole spoke.
+    ApprovalDeclaration {
+        tool: "aegis.edge.spoke.register",
+        binding_argument: None,
+        approval_summary: Some(&[
+            "what_happens",
+            "name",
+            "hub",
+            "address",
+            "port",
+            "user",
+            "ssh_key",
+            "host_key",
+            "daemon",
+            "tags",
+            "labels",
+        ]),
+    },
     // A secret's write shows its value's length and fingerprint, never the
     // value, which the stored call does not carry.
     // AEGIS ADR-151: a push shows the commits it sends, and a merge the pull

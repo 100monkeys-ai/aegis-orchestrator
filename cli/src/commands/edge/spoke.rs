@@ -5,10 +5,13 @@
 //! SEAL session in the workspace. Registering names the workspace
 //! explicitly with `--workspace`; it never falls back to the stored choice.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use clap::Subcommand;
 use serde_json::{json, Map, Value};
 
+use crate::commands::secret::{call_and_wait, Outcome};
 use crate::daemon::seal_client::SealSession;
 use crate::output::{render_serialized, OutputFormat};
 
@@ -45,6 +48,9 @@ pub enum SpokeCommand {
         /// Tags a target selector matches (repeatable).
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// How long to wait for your answer in Zaru, in seconds.
+        #[arg(long, default_value_t = 3600)]
+        wait_seconds: u64,
     },
     /// List the workspace's spokes.
     List,
@@ -62,6 +68,7 @@ pub fn register_arguments(command: &SpokeCommand) -> Option<Value> {
         ssh_key,
         daemon,
         tags,
+        ..
     } = command
     else {
         return None;
@@ -126,13 +133,26 @@ pub(crate) fn refused(tool: &str, answer: &Value) -> Result<()> {
 
 pub async fn run(command: SpokeCommand, host: &str, port: u16, output: OutputFormat) -> Result<()> {
     match &command {
-        SpokeCommand::Register { .. } => {
+        SpokeCommand::Register { wait_seconds, .. } => {
             let workspace = crate::auth::explicit_workspace("aegis edge spoke register")?;
             let args = register_arguments(&command).expect("a registration");
-            let answer = session(host, port, workspace)
-                .await?
-                .call_tool("aegis.edge.spoke.register", args)
-                .await?;
+            let session = session(host, port, workspace).await?;
+            let outcome = call_and_wait(
+                &session,
+                "aegis.edge.spoke.register",
+                args,
+                Duration::from_secs(*wait_seconds),
+                Duration::from_secs(5),
+            )
+            .await?;
+            let answer = match outcome {
+                Outcome::Done(answer) => answer,
+                Outcome::Failed(error) => anyhow::bail!("Approved, and it failed: {error}"),
+                Outcome::Declined => anyhow::bail!("Declined in Zaru. Nothing was registered."),
+                Outcome::Expired => {
+                    anyhow::bail!("The request expired unanswered. Nothing was registered.")
+                }
+            };
             refused("aegis.edge.spoke.register", &answer)?;
             if output.is_structured() {
                 return render_serialized(output, &answer);

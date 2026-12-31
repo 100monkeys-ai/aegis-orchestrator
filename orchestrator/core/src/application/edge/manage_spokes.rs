@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use crate::domain::edge::EdgeDaemonRepository;
+use crate::domain::edge::{EdgeDaemon, EdgeDaemonRepository};
 use crate::domain::edge_spoke::{
     Spoke, SpokeRegistration, SpokeRepoError, SpokeRepository, SSH_HUB_CAPABILITY,
 };
@@ -45,13 +45,14 @@ impl ManageSpokesService {
         Self { edges, spokes }
     }
 
-    pub async fn register(
+    /// The spoke `registration` describes and the hub that would reach it,
+    /// or why it is not registered; nothing is stored.
+    pub async fn check(
         &self,
         tenant: &TenantId,
         registration: SpokeRegistration,
         actor: &str,
-    ) -> Result<Spoke, SpokeError> {
-        let name = registration.name.clone();
+    ) -> Result<(Spoke, EdgeDaemon), SpokeError> {
         let spoke = registration
             .validate(tenant, actor)
             .map_err(SpokeError::Invalid)?;
@@ -105,9 +106,43 @@ impl ManageSpokesService {
                 )]));
             }
         }
+        Ok((spoke, hub))
+    }
+
+    pub async fn register(
+        &self,
+        tenant: &TenantId,
+        registration: SpokeRegistration,
+        actor: &str,
+    ) -> Result<Spoke, SpokeError> {
+        let (spoke, _) = self.check(tenant, registration, actor).await?;
+        self.store(spoke).await
+    }
+
+    /// Register a spoke on a yes given while its hub was the one enrolled at
+    /// `hub_enrolled_at` (RFC 3339): a hub enrolled again since is refused.
+    pub async fn register_approved(
+        &self,
+        tenant: &TenantId,
+        registration: SpokeRegistration,
+        actor: &str,
+        hub_enrolled_at: &str,
+    ) -> Result<Spoke, SpokeError> {
+        let (spoke, hub) = self.check(tenant, registration, actor).await?;
+        if hub.enrolled_at.to_rfc3339() != hub_enrolled_at {
+            return Err(SpokeError::Invalid(vec![format!(
+                "hub {} was enrolled again after this registration was asked for; register the \
+                 spoke again",
+                spoke.hub
+            )]));
+        }
+        self.store(spoke).await
+    }
+
+    async fn store(&self, spoke: Spoke) -> Result<Spoke, SpokeError> {
         match self.spokes.create(&spoke).await {
             Ok(()) => Ok(spoke),
-            Err(SpokeRepoError::Exists) => Err(SpokeError::Exists(name)),
+            Err(SpokeRepoError::Exists) => Err(SpokeError::Exists(spoke.name)),
             Err(e) => Err(e.into()),
         }
     }
