@@ -1808,6 +1808,47 @@ mod tests {
     use serde_json::{json, Value};
     use uuid::Uuid;
 
+    /// A REST call carries the signed-in person's token as `Authorization:
+    /// Bearer` and nothing of a SEAL session: no signed envelope, here no
+    /// body at all (ADR-093 SD6).
+    #[tokio::test]
+    async fn a_rest_call_carries_the_token_as_bearer_and_no_envelope() {
+        type Seen =
+            std::sync::Arc<std::sync::Mutex<Option<(axum::http::HeaderMap, axum::body::Bytes)>>>;
+        async fn agents(
+            axum::extract::State(seen): axum::extract::State<Seen>,
+            headers: axum::http::HeaderMap,
+            body: axum::body::Bytes,
+        ) -> axum::Json<Value> {
+            *seen.lock().unwrap() = Some((headers, body));
+            axum::Json(json!([]))
+        }
+        let seen: Seen = Default::default();
+        let app = axum::Router::new()
+            .route("/v1/agents", axum::routing::get(agents))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        super::DaemonClient::new("127.0.0.1", port)
+            .unwrap()
+            .with_auth("a-persons-token".to_string())
+            .list_agents()
+            .await
+            .expect("the list is answered");
+
+        let (headers, body) = seen.lock().unwrap().take().expect("the request arrived");
+        assert_eq!(headers["authorization"], "Bearer a-persons-token");
+        assert!(body.is_empty(), "{body:?}");
+        assert!(
+            !headers.keys().any(|name| name.as_str().contains("seal")),
+            "{headers:?}"
+        );
+    }
+
     #[test]
     fn test_error_object_with_message_precedence() {
         let event = CorrelatedActivityEvent {

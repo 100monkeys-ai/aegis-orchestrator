@@ -179,6 +179,34 @@ mod tests {
         }
     }
 
+    /// A refresh the auth server refuses, as it does once the refresh token
+    /// has ended, tells the person to sign in again (ADR-093 SD4).
+    #[tokio::test]
+    async fn a_refused_refresh_says_to_sign_in_again() {
+        async fn refused() -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "Offline user session not found",
+                })),
+            )
+        }
+        let app = axum::Router::new().route("/token", axum::routing::post(refused));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let error = refresh_token_at(&format!("http://{addr}"), &consumer_profile())
+            .await
+            .expect_err("the refresh is refused")
+            .to_string();
+        assert!(error.contains("Run 'aegis auth login'"), "{error}");
+        assert!(!error.contains("Mk7-consumer-refresh-marker"), "{error}");
+    }
+
     /// A person's session refreshes on the realm it was signed in on, never
     /// the operator realm.
     #[test]
