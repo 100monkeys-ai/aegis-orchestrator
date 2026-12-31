@@ -497,6 +497,12 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
         let judge_ids = self.resolve_judges(tenant_id, &workflow).await?;
 
         // Check for existing version if force=false
+        let already_exists = || {
+            anyhow::anyhow!(
+                "Workflow '{workflow_name}' with version '{workflow_version}' already exists. Create a new version or use 'force' to overwrite."
+            )
+        };
+        let mut keeps_its_id = false;
         if let Some(existing) = self
             .workflow_repository
             .find_by_name_for_tenant(tenant_id, &workflow_name)
@@ -504,9 +510,7 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
         {
             if existing.metadata.version == workflow.metadata.version {
                 if !force {
-                    anyhow::bail!(
-                        "Workflow '{workflow_name}' with version '{workflow_version}' already exists. Create a new version or use 'force' to overwrite."
-                    );
+                    return Err(already_exists());
                 }
 
                 // Force-overwrites keep the original workflow identity stable so
@@ -518,7 +522,36 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
                 // makes the tenant's workflow shadow it (ADR-076, DEC-76 clause 2).
                 if existing.tenant_id == *tenant_id {
                     workflow.id = existing.id;
+                    keeps_its_id = true;
                 }
+            }
+        }
+
+        // The worker holds one id per version, and it is given a version
+        // before core stores it. When an earlier try ended between the two,
+        // or the version is an older one, the worker already holds it: it is
+        // registered under that id, since the worker refuses any other.
+        if !keeps_its_id {
+            if let Some(held) = self
+                .workflow_repository
+                .definition_id_held(
+                    tenant_id,
+                    &workflow_name,
+                    &workflow_version,
+                    &workflow.scope,
+                )
+                .await?
+            {
+                if !force
+                    && self
+                        .workflow_repository
+                        .find_by_id_for_tenant(tenant_id, held)
+                        .await?
+                        .is_some()
+                {
+                    return Err(already_exists());
+                }
+                workflow.id = held;
             }
         }
 
@@ -3019,5 +3052,252 @@ spec:
             .unwrap()
             .expect("the ephemeral version is stored");
         assert_eq!(stored.workflow.id.to_string(), registered.workflow_id);
+    }
+
+    /// Core's workflows beside the worker's table, as PostgreSQL holds both:
+    /// the id a version is held under is read from what the worker was given.
+    /// While `down`, a save fails, as when core stops after the worker stored
+    /// the definition.
+    struct BesideTheWorker {
+        inner: InMemoryWorkflowRepository,
+        worker: Arc<WorkerIndexEngine>,
+        down: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl WorkflowRepository for BesideTheWorker {
+        async fn definition_id_held(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+            version: &str,
+            _scope: &WorkflowScope,
+        ) -> Result<Option<WorkflowId>, RepositoryError> {
+            let key = (
+                tenant_id.as_str().to_string(),
+                name.to_string(),
+                version.to_string(),
+            );
+            Ok(self
+                .worker
+                .held
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|id| WorkflowId::from_string(id).expect("a workflow id")))
+        }
+
+        async fn save_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            workflow: &Workflow,
+        ) -> Result<(), RepositoryError> {
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(RepositoryError::Database("write failed".to_string()));
+            }
+            self.inner.save_for_tenant(tenant_id, workflow).await
+        }
+
+        async fn find_by_id_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            id: WorkflowId,
+        ) -> Result<Option<Workflow>, RepositoryError> {
+            self.inner.find_by_id_for_tenant(tenant_id, id).await
+        }
+
+        async fn find_by_name_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+        ) -> Result<Option<Workflow>, RepositoryError> {
+            self.inner.find_by_name_for_tenant(tenant_id, name).await
+        }
+
+        async fn find_by_name_and_version_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+            version: &str,
+        ) -> Result<Option<Workflow>, RepositoryError> {
+            self.inner
+                .find_by_name_and_version_for_tenant(tenant_id, name, version)
+                .await
+        }
+
+        async fn list_all_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Vec<Workflow>, RepositoryError> {
+            self.inner.list_all_for_tenant(tenant_id).await
+        }
+
+        async fn list_all(&self) -> Result<Vec<Workflow>, RepositoryError> {
+            self.inner.list_all().await
+        }
+
+        async fn resolve_by_name(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+        ) -> Result<Option<Workflow>, RepositoryError> {
+            self.inner.resolve_by_name(tenant_id, name).await
+        }
+
+        async fn resolve_by_name_and_version(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+            version: &str,
+        ) -> Result<Option<Workflow>, RepositoryError> {
+            self.inner
+                .resolve_by_name_and_version(tenant_id, name, version)
+                .await
+        }
+
+        async fn list_visible(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Vec<Workflow>, RepositoryError> {
+            self.inner.list_visible(tenant_id).await
+        }
+
+        async fn list_global(&self) -> Result<Vec<Workflow>, RepositoryError> {
+            self.inner.list_global().await
+        }
+
+        async fn update_scope(
+            &self,
+            id: WorkflowId,
+            new_scope: WorkflowScope,
+            new_tenant_id: &TenantId,
+        ) -> Result<(), RepositoryError> {
+            self.inner.update_scope(id, new_scope, new_tenant_id).await
+        }
+
+        async fn list_by_name_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+        ) -> Result<Vec<Workflow>, RepositoryError> {
+            self.inner.list_by_name_for_tenant(tenant_id, name).await
+        }
+
+        async fn find_by_name_visible(
+            &self,
+            tenant_id: &TenantId,
+            name: &str,
+        ) -> Result<Option<Workflow>, RepositoryError> {
+            self.inner.find_by_name_visible(tenant_id, name).await
+        }
+
+        async fn archive_superseded_global(
+            &self,
+            name: &str,
+            keep_version: &str,
+        ) -> Result<Vec<WorkflowId>, RepositoryError> {
+            self.inner
+                .archive_superseded_global(name, keep_version)
+                .await
+        }
+    }
+
+    fn beside_the_worker() -> (Arc<BesideTheWorker>, StandardRegisterWorkflowUseCase) {
+        let worker = Arc::new(WorkerIndexEngine::default());
+        let repo = Arc::new(BesideTheWorker {
+            inner: InMemoryWorkflowRepository::new(),
+            worker: worker.clone(),
+            down: std::sync::atomic::AtomicBool::new(false),
+        });
+        let service = StandardRegisterWorkflowUseCase::new(
+            repo.clone(),
+            Arc::new(tokio::sync::RwLock::new(Some(
+                worker as Arc<dyn WorkflowEnginePort>
+            ))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+        (repo, service)
+    }
+
+    /// `VALID_WORKFLOW_YAML` at `version`, registered as a built-in is.
+    async fn register_builtin(
+        service: &StandardRegisterWorkflowUseCase,
+        version: &str,
+        force: bool,
+    ) -> Result<RegisteredWorkflow> {
+        service
+            .register_workflow_for_tenant(
+                &TenantId::system(),
+                &VALID_WORKFLOW_YAML.replace("1.2.3", version),
+                force,
+                WorkflowScope::Global,
+                &RegistrationConsent::default(),
+            )
+            .await
+    }
+
+    /// Core fails after the worker stored a new version: the next try
+    /// registers the version under the id the worker holds.
+    #[tokio::test]
+    async fn a_version_whose_store_failed_registers_at_the_next_try() {
+        let (repo, service) = beside_the_worker();
+        for force in [true, false] {
+            let version = if force { "2.0.0" } else { "2.1.0" };
+            repo.down.store(true, std::sync::atomic::Ordering::SeqCst);
+            register_builtin(&service, version, force)
+                .await
+                .expect_err("core could not store the version");
+            let held = repo
+                .definition_id_held(
+                    &TenantId::system(),
+                    "registration-test-workflow",
+                    version,
+                    &WorkflowScope::Global,
+                )
+                .await
+                .unwrap()
+                .expect("the worker stored the version");
+
+            repo.down.store(false, std::sync::atomic::Ordering::SeqCst);
+            let registered = register_builtin(&service, version, force)
+                .await
+                .expect("the next try registers the version");
+            assert_eq!(registered.workflow_id, held.to_string());
+            let stored = repo
+                .find_by_name_for_tenant(&TenantId::system(), "registration-test-workflow")
+                .await
+                .unwrap()
+                .expect("core stored the version");
+            assert_eq!(stored.id, held);
+            assert_eq!(stored.metadata.version.as_deref(), Some(version));
+        }
+    }
+
+    /// An older version whose row is archived comes back under its own id
+    /// when it is forced, and is refused as a version that exists when it is
+    /// not.
+    #[tokio::test]
+    async fn an_older_version_registered_again_keeps_its_id() {
+        let (repo, service) = beside_the_worker();
+        let first = register_builtin(&service, "2.0.0", true).await.unwrap();
+        register_builtin(&service, "2.1.0", true).await.unwrap();
+
+        let refused = register_builtin(&service, "2.0.0", false)
+            .await
+            .expect_err("the version exists")
+            .to_string();
+        assert!(refused.contains("already exists"), "{refused}");
+
+        let again = register_builtin(&service, "2.0.0", true)
+            .await
+            .expect("the older version registers again");
+        assert_eq!(again.workflow_id, first.workflow_id);
+        let live = repo
+            .find_by_name_for_tenant(&TenantId::system(), "registration-test-workflow")
+            .await
+            .unwrap()
+            .expect("one version is live");
+        assert_eq!(live.id.to_string(), first.workflow_id);
     }
 }

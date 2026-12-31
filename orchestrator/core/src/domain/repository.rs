@@ -1058,6 +1058,19 @@ pub trait WorkflowRepository: Send + Sync {
         new_tenant_id: &TenantId,
     ) -> Result<(), RepositoryError>;
 
+    /// The id under which the worker's definitions hold the tenant's
+    /// `name@version` of `scope`, whether or not a workflow of that id is
+    /// stored here. A store that keeps no definitions holds none.
+    async fn definition_id_held(
+        &self,
+        _tenant_id: &TenantId,
+        _name: &str,
+        _version: &str,
+        _scope: &WorkflowScope,
+    ) -> Result<Option<WorkflowId>, RepositoryError> {
+        Ok(None)
+    }
+
     /// The tenant's ephemeral version `name@version` (ADR-173 D2). A store
     /// that keeps none finds none.
     async fn find_ephemeral_for_tenant(

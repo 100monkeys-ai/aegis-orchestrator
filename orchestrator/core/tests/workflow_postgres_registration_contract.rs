@@ -225,6 +225,69 @@ async fn a_tenant_reads_no_workflow_of_another_by_its_id() {
     assert_eq!(read, [(true, 1), (false, 0)], "owner, other");
 }
 
+/// A definition only the worker stored is found by its tenant, name, version
+/// and scope, and the workflow saved under its id takes it over.
+#[tokio::test]
+async fn a_definition_only_the_worker_stored_is_found_and_saved_under_its_id() {
+    use aegis_orchestrator_core::domain::workflow::WorkflowScope;
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let repo = PostgresWorkflowRepository::new_with_pool(db.pool.clone());
+    let tenant_id = TenantId::consumer();
+    let name = "worker-only";
+    let held = WorkflowId::new();
+    sqlx::query(
+        "INSERT INTO workflow_definitions \
+         (workflow_id, tenant_id, name, version, scope, definition, definition_hash) \
+         VALUES ($1, $2, $3, '1.0.0', 'tenant', '{}'::jsonb, 'worker')",
+    )
+    .bind(held.0)
+    .bind(tenant_id.as_str())
+    .bind(name)
+    .execute(&db.pool)
+    .await
+    .expect("the worker's own row");
+
+    let other = TenantId::new("test-tenant-worker-only").unwrap();
+    for (tenant, version, scope) in [
+        (&other, "1.0.0", WorkflowScope::Tenant),
+        (&tenant_id, "1.0.1", WorkflowScope::Tenant),
+        (&tenant_id, "1.0.0", WorkflowScope::Global),
+    ] {
+        assert_eq!(
+            repo.definition_id_held(tenant, name, version, &scope)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    let found = repo
+        .definition_id_held(&tenant_id, name, "1.0.0", &WorkflowScope::Tenant)
+        .await
+        .unwrap();
+    assert_eq!(found, Some(held));
+
+    let mut workflow = build_workflow(name);
+    workflow.id = held;
+    repo.save_for_tenant(&tenant_id, &workflow)
+        .await
+        .expect("the workflow is saved under the id held");
+    let ids: Vec<(String, String)> = sqlx::query_as(
+        "SELECT w.id::text, wd.workflow_id::text FROM workflows w \
+         JOIN workflow_definitions wd \
+           ON wd.tenant_id = w.tenant_id AND wd.name = w.name AND wd.version = w.version \
+         WHERE w.tenant_id = $1 AND w.name = $2",
+    )
+    .bind(tenant_id.as_str())
+    .bind(name)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(ids, [(held.to_string(), held.to_string())]);
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn workflow_repository_force_redeploy_can_clear_description() {
     let Some(db) = TestDb::migrated().await else {

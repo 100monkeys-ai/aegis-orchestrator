@@ -196,6 +196,30 @@ impl WorkflowRepository for PostgresWorkflowRepository {
             .transpose()
     }
 
+    async fn definition_id_held(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+        version: &str,
+        scope: &WorkflowScope,
+    ) -> Result<Option<WorkflowId>, RepositoryError> {
+        sqlx::query_scalar::<_, uuid::Uuid>(
+            r#"
+            SELECT workflow_id
+            FROM workflow_definitions
+            WHERE tenant_id = $1 AND name = $2 AND version = $3 AND scope = $4
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(name)
+        .bind(version)
+        .bind(scope.as_db_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map(|held| held.map(WorkflowId))
+        .map_err(|e| RepositoryError::Database(e.to_string()))
+    }
+
     async fn ephemeral_name_exists(
         &self,
         tenant_id: &TenantId,
