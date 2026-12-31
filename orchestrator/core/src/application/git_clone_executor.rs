@@ -2557,8 +2557,9 @@ fn configure_credentials<'cb>(
 /// Apply the binding's sparse-checkout paths to an open repository.
 ///
 /// We set the standard sparse-checkout config and write
-/// `.git/info/sparse-checkout` so that a subsequent `git` CLI invocation
-/// inside the volume behaves correctly. libgit2 itself does **not**
+/// `.git/info/sparse-checkout` as `git sparse-checkout set --cone` writes it
+/// ([`sparse_cone_patterns`]), so that a `git` CLI invocation inside the
+/// volume reads the same folders from it. libgit2 itself does **not**
 /// interpret the sparse-checkout file during `checkout_head` — that is a
 /// feature of the git CLI's checkout, not libgit2. To actually prune the
 /// working tree we walk it and delete any path not covered by a sparse
@@ -2570,15 +2571,13 @@ fn apply_sparse_checkout(repo: &Repository, paths: &[String]) -> Result<(), Clon
     cfg.set_bool("core.sparseCheckout", true)?;
     cfg.set_bool("core.sparseCheckoutCone", true)?;
 
+    let prefixes = sparse_prefixes(paths);
     let info_dir = repo.path().join("info");
     std::fs::create_dir_all(&info_dir)?;
-    let sparse_file = info_dir.join("sparse-checkout");
-    let mut contents = String::new();
-    for p in paths {
-        contents.push_str(p);
-        contents.push('\n');
-    }
-    std::fs::write(&sparse_file, contents)?;
+    std::fs::write(
+        info_dir.join("sparse-checkout"),
+        sparse_cone_patterns(&prefixes),
+    )?;
 
     repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))?;
 
@@ -2588,27 +2587,70 @@ fn apply_sparse_checkout(repo: &Repository, paths: &[String]) -> Result<(), Clon
         .workdir()
         .ok_or_else(|| CloneError::Git("bare repo has no workdir to prune".to_string()))?
         .to_path_buf();
-    prune_workdir(&workdir, paths)?;
-
-    Ok(())
+    prune_dir_recursive(&workdir, &workdir, &prefixes)
 }
 
-/// Remove every path under `workdir` that does not sit under one of the
-/// sparse-checkout `include` prefixes. The `.git` directory is always
-/// preserved. Empty directories left behind by pruning are also removed.
-fn prune_workdir(workdir: &Path, paths: &[String]) -> Result<(), CloneError> {
-    // Normalise: drop leading `./` and trailing `/` so comparisons are
-    // unambiguous. Empty entries are treated as "no include" (drop).
-    let prefixes: Vec<String> = paths
+/// The binding's sparse paths without a leading `./` or `/` and a trailing
+/// `/`, so comparisons are unambiguous. An empty one includes nothing and is
+/// dropped.
+fn sparse_prefixes(paths: &[String]) -> Vec<String> {
+    paths
         .iter()
         .map(|p| p.trim_matches('/').trim_start_matches("./").to_string())
         .filter(|p| !p.is_empty())
-        .collect();
-
-    prune_dir_recursive(workdir, workdir, &prefixes)?;
-    Ok(())
+        .collect()
 }
 
+/// The text of `.git/info/sparse-checkout` for `prefixes`, as `git
+/// sparse-checkout set --cone` writes it: the files of the root, then those
+/// directly in each folder above a prefix, then each prefix whole. A prefix
+/// under another one is part of it and has no line. Bare names are no cone
+/// patterns: git reads them as patterns that match at any depth.
+fn sparse_cone_patterns(prefixes: &[String]) -> String {
+    let mut above = std::collections::BTreeSet::new();
+    let mut whole = std::collections::BTreeSet::new();
+    for prefix in prefixes {
+        if prefixes
+            .iter()
+            .any(|p| prefix.starts_with(&format!("{p}/")))
+        {
+            continue;
+        }
+        whole.insert(prefix.as_str());
+        for (at, _) in prefix.match_indices('/') {
+            above.insert(&prefix[..at]);
+        }
+    }
+
+    let mut patterns = String::from("/*\n!/*/\n");
+    for folder in above {
+        let folder = escape_sparse_pattern(folder);
+        patterns.push_str(&format!("/{folder}/\n!/{folder}/*/\n"));
+    }
+    for prefix in whole {
+        patterns.push_str(&format!("/{}/\n", escape_sparse_pattern(prefix)));
+    }
+    patterns
+}
+
+/// `path` with a backslash before each character that means something in a
+/// pattern, as git escapes a cone pattern.
+fn escape_sparse_pattern(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+
+/// Remove every path under `dir`, a folder of the tree at `root`, that cone
+/// mode does not keep for the sparse `prefixes`. The `.git` directory is
+/// always preserved. Empty directories left behind by pruning are also
+/// removed.
 fn prune_dir_recursive(root: &Path, dir: &Path, prefixes: &[String]) -> Result<(), CloneError> {
     let entries = std::fs::read_dir(dir)?;
     for entry in entries {
@@ -3217,7 +3259,22 @@ mod tests {
     }
 
     #[test]
-    fn prune_workdir_drops_excluded_and_preserves_included() {
+    fn sparse_cone_patterns_are_those_git_writes() {
+        let patterns = |paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+            sparse_cone_patterns(&sparse_prefixes(&paths))
+        };
+        assert_eq!(patterns(&["./keep/"]), "/*\n!/*/\n/keep/\n");
+        assert_eq!(
+            patterns(&["src/app/ui", "docs"]),
+            "/*\n!/*/\n/src/\n!/src/*/\n/src/app/\n!/src/app/*/\n/docs/\n/src/app/ui/\n"
+        );
+        assert_eq!(patterns(&["src/app", "src"]), "/*\n!/*/\n/src/\n");
+        assert_eq!(patterns(&["odd[1]"]), "/*\n!/*/\n/odd\\[1]/\n");
+    }
+
+    #[test]
+    fn pruning_drops_excluded_and_preserves_included() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
@@ -3229,7 +3286,7 @@ mod tests {
         std::fs::write(root.join("prune/b.txt"), b"p").unwrap();
         std::fs::write(root.join("top.txt"), b"t").unwrap();
 
-        prune_workdir(root, &["keep".to_string()]).unwrap();
+        prune_dir_recursive(root, root, &["keep".to_string()]).unwrap();
 
         assert!(root.join(".git/HEAD").exists(), ".git must be preserved");
         assert!(root.join("keep/a.txt").exists(), "included path kept");
@@ -4271,6 +4328,99 @@ mod credential_tests {
             !tree.join("b").exists(),
             "a path outside the sparse paths was written"
         );
+    }
+
+    /// Every file under `dir` but those of the repository's own `.git`, by
+    /// its path from `root` and its content.
+    fn tree_files(root: &Path, dir: &Path, files: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path == root.join(".git") {
+                continue;
+            }
+            if path.is_dir() {
+                tree_files(root, &path, files);
+            } else {
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                files.push((name, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+        files.sort();
+    }
+
+    /// A monorepo cloned with sparse paths holds the same files whichever
+    /// path cloned it, and the same patterns for a later `git` to read: git's
+    /// own cone mode, which the git step runs, says what both are (ADR-081
+    /// SD5).
+    #[tokio::test]
+    async fn a_sparse_clone_is_the_same_tree_in_process_and_by_a_git_step() {
+        let secret = marker("Kq");
+        let server = GitTestServer::start(USER, &secret);
+        server.add_files(&[
+            ("docs/guide.txt", "guide\n"),
+            ("odd[1]/x.txt", "odd\n"),
+            ("src/app/deep/x.txt", "deep\n"),
+            ("src/app/main.txt", "main\n"),
+            ("src/mod.txt", "mod\n"),
+            ("src/other/x.txt", "other\n"),
+        ]);
+        let app = ["src/app/deep/x.txt", "src/app/main.txt"];
+        let cases: [(&[&str], Vec<&str>); 4] = [
+            (&["docs"], vec!["README.md", "docs/guide.txt"]),
+            (
+                &["src/app"],
+                vec!["README.md", app[0], app[1], "src/mod.txt"],
+            ),
+            (
+                &["src/app", "src"],
+                vec![
+                    "README.md",
+                    app[0],
+                    app[1],
+                    "src/mod.txt",
+                    "src/other/x.txt",
+                ],
+            ),
+            (&["odd[1]"], vec!["README.md", "odd[1]/x.txt"]),
+        ];
+        for (sparse, expected) in cases {
+            let dirs = tempfile::tempdir().unwrap();
+            let volume = seaweed_volume();
+            let sparse_paths = Some(sparse.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+
+            let mut by_step = binding(&server.url(), &volume, ephemeral());
+            by_step.sparse_paths = sparse_paths.clone();
+            engine_in(dirs.path(), HostShellRunner::new())
+                .clone_into_volume(&by_step, &volume, pat(&secret), false)
+                .await
+                .unwrap_or_else(|e| panic!("{sparse:?}: the git step's clone failed: {e}"));
+            let step_tree = dirs.path().join("ws/repo");
+
+            let mut in_process = binding(&server.url(), &volume, CloneStrategy::Libgit2);
+            in_process.sparse_paths = sparse_paths;
+            let process_tree = dirs.path().join("in-process");
+            test_executor(dirs.path())
+                .clone_libgit2(&in_process, &process_tree, pat(&secret), false)
+                .await
+                .unwrap_or_else(|e| panic!("{sparse:?}: the in-process clone failed: {e}"));
+
+            let mut step_files = Vec::new();
+            tree_files(&step_tree, &step_tree, &mut step_files);
+            let mut process_files = Vec::new();
+            tree_files(&process_tree, &process_tree, &mut process_files);
+            let names: Vec<&str> = step_files.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, expected, "{sparse:?}: the git step's files");
+            assert_eq!(process_files, step_files, "{sparse:?}: the trees differ");
+
+            let patterns = |tree: &Path| {
+                std::fs::read_to_string(tree.join(".git/info/sparse-checkout")).unwrap()
+            };
+            assert_eq!(
+                patterns(&process_tree),
+                patterns(&step_tree),
+                "{sparse:?}: the patterns a later git reads differ"
+            );
+        }
     }
 
     /// The fetch and push steps, run with the host's shell against a git
