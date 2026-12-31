@@ -412,6 +412,29 @@ fn a_preset_expands_to_its_exact_hosts_on_443_tls() {
     }
 }
 
+/// An Alpine image's /etc/apk/repositories names cdn.alpinelinux.org on newer
+/// images, 3.25 among them, and dl-cdn.alpinelinux.org on older ones. With one
+/// of them missing, `apk add` is refused on every image that names it.
+#[test]
+fn the_apk_alpine_preset_admits_the_hosts_of_newer_and_older_images() {
+    let policy = read("egress:\n  - preset: apk-alpine\n").unwrap();
+    let (expanded, expansions) = policy.expand_presets(&PresetCatalog::built_in()).unwrap();
+    assert_eq!(
+        expansions[0].hosts,
+        vec!["cdn.alpinelinux.org", "dl-cdn.alpinelinux.org"]
+    );
+    for host in ["cdn.alpinelinux.org", "dl-cdn.alpinelinux.org"] {
+        let needed = read(&format!(
+            "egress:\n  - host: {host}\n    ports: [443]\n    protocol: tls\n"
+        ))
+        .unwrap();
+        assert!(
+            expanded.admits_rule(&needed.egress[0]),
+            "apk-alpine does not admit {host}"
+        );
+    }
+}
+
 #[test]
 fn within_is_what_both_policies_admit() {
     let child = read(

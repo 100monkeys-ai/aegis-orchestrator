@@ -995,7 +995,12 @@ pub const BUILT_IN_PRESETS: &[(&str, &[&str])] = &[
         ],
     ),
     ("apt-debian", &["deb.debian.org", "security.debian.org"]),
-    ("apk-alpine", &["dl-cdn.alpinelinux.org"]),
+    // Alpine's images name one of the two in /etc/apk/repositories: newer
+    // ones the first, older ones the second.
+    (
+        "apk-alpine",
+        &["cdn.alpinelinux.org", "dl-cdn.alpinelinux.org"],
+    ),
 ];
 
 /// One preset's expansion, recorded in the run's start event (D5).
