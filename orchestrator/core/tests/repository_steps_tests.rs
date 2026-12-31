@@ -667,7 +667,7 @@ impl Fixture {
             None,
             None,
         );
-        binding.complete_clone(git(&self.bare, &["rev-parse", "refs/heads/main"]), 0);
+        binding.complete_clone(git(&self.bare, &["rev-parse", "refs/heads/main"]), 0, None);
         self.bindings.save(&binding).await.unwrap();
 
         let run = ExecutionId::new();

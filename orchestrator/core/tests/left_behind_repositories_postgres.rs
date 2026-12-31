@@ -628,7 +628,7 @@ async fn a_clone_or_refresh_begins_only_on_an_entry_that_is_there() {
     let stored = bindings.find_by_id(&left.binding.id).await.unwrap();
     assert_eq!(stored.unwrap().status, GitRepoStatus::Cloning);
 
-    left.binding.complete_clone("0".repeat(40), 0);
+    left.binding.complete_clone("0".repeat(40), 0, None);
     bindings.save(&left.binding).await.unwrap();
     assert_eq!(left.remove().await, Removal::Removed);
     left.binding.start_refresh();

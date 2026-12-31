@@ -791,6 +791,10 @@ pub enum ExecutionEvent {
         /// when it names none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tests: Option<Vec<String>>,
+        /// The address git resolved `origin` to when it fetched, without
+        /// user info; absent in a row stored before it was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_used: Option<crate::domain::secrets::RedactedUrl>,
         prepared_at: DateTime<Utc>,
     },
 
@@ -810,13 +814,18 @@ pub enum ExecutionEvent {
     },
 
     /// A run pushed the work branch of one of its repositories to `origin`
-    /// (AEGIS ADR-136 G13a). `remote_url` and `branch_url` hold no user info.
+    /// (AEGIS ADR-136 G13a). No address here holds user info.
     RepositoryPushed {
         execution_id: ExecutionId,
         agent_id: AgentId,
         label: String,
         branch: String,
+        /// The binding's URL.
         remote_url: crate::domain::secrets::RedactedUrl,
+        /// The address git resolved `origin` to for the push; absent in a
+        /// row stored before it was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_used: Option<crate::domain::secrets::RedactedUrl>,
         branch_url: crate::domain::secrets::RedactedUrl,
         pushed_at: DateTime<Utc>,
     },

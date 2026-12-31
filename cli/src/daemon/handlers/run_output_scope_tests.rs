@@ -362,6 +362,7 @@ fn prepared(tree_reset: TreeReset, removed: &[&str], removed_count: Option<usize
         removed: removed.iter().map(|path| path.to_string()).collect(),
         removed_count,
         tests: Some(vec!["test/a.js".to_string()]),
+        remote_used: Some(RedactedUrl::new("https://github.com/o/r.git")),
         prepared_at: chrono::Utc::now(),
     };
     serde_json::to_value(row).unwrap()
@@ -467,7 +468,7 @@ fn the_id_of_a_child_workflow_is_told_where_the_workflow_writes_it_out() {
 }
 
 /// The fields of a run's repository rows that every reader is told.
-const REPOSITORY_TOLD: [&str; 17] = [
+const REPOSITORY_TOLD: [&str; 18] = [
     "execution_id",
     "label",
     "branch",
@@ -481,6 +482,7 @@ const REPOSITORY_TOLD: [&str; 17] = [
     "author",
     "committed_at",
     "remote_url",
+    "remote_used",
     "branch_url",
     "pushed_at",
     "ref",
@@ -517,6 +519,7 @@ fn every_field_of_a_repository_row_is_told_or_is_output() {
             label: text("app"),
             branch: text("aegis/1234abcd"),
             remote_url: url(),
+            remote_used: Some(url()),
             branch_url: url(),
             pushed_at: now,
         })

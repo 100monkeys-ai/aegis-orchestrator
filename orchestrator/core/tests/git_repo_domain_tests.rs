@@ -101,7 +101,7 @@ fn pending_to_cloning_to_ready() {
         other => panic!("expected CloneStarted, got {other:?}"),
     }
 
-    binding.complete_clone("abc123".to_string(), 4200);
+    binding.complete_clone("abc123".to_string(), 4200, None);
     assert_eq!(binding.status, GitRepoStatus::Ready);
     assert_eq!(binding.last_commit_sha.as_deref(), Some("abc123"));
     assert!(binding.last_cloned_at.is_some());
@@ -126,7 +126,7 @@ fn pending_to_cloning_to_ready() {
 fn ready_to_refreshing_to_ready() {
     let mut binding = make_binding();
     binding.start_clone();
-    binding.complete_clone("old-sha".to_string(), 1000);
+    binding.complete_clone("old-sha".to_string(), 1000, None);
     let _ = binding.take_events();
 
     binding.start_refresh();
@@ -134,7 +134,7 @@ fn ready_to_refreshing_to_ready() {
     let events = binding.take_events();
     assert!(matches!(events[0], GitRepoEvent::RefreshStarted { .. }));
 
-    binding.complete_refresh("old-sha".to_string(), "new-sha".to_string(), 500);
+    binding.complete_refresh("old-sha".to_string(), "new-sha".to_string(), 500, None);
     assert_eq!(binding.status, GitRepoStatus::Ready);
     assert_eq!(binding.last_commit_sha.as_deref(), Some("new-sha"));
     let events = binding.take_events();
@@ -180,7 +180,7 @@ fn cloning_to_failed() {
 fn refreshing_to_failed() {
     let mut binding = make_binding();
     binding.start_clone();
-    binding.complete_clone("sha".to_string(), 1);
+    binding.complete_clone("sha".to_string(), 1, None);
     binding.start_refresh();
     let _ = binding.take_events();
 
@@ -198,7 +198,7 @@ fn refreshing_to_failed() {
 fn mark_deleted_emits_binding_deleted() {
     let mut binding = make_binding();
     binding.start_clone();
-    binding.complete_clone("sha".to_string(), 1);
+    binding.complete_clone("sha".to_string(), 1, None);
     let _ = binding.take_events();
 
     binding.mark_deleted();

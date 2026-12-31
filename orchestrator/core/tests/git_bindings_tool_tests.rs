@@ -711,7 +711,7 @@ async fn aegis_volume_delete_answers_busy_while_a_clone_or_refresh_runs() {
             .await
             .contains_key(directory));
 
-        binding.complete_clone("0".repeat(40), 0);
+        binding.complete_clone("0".repeat(40), 0, None);
         fixture.bindings.save(&binding).await.unwrap();
         let answer = fixture.call(DELETE_VOLUME, volume).await.unwrap();
         let body = answer.get("result").cloned().unwrap_or(answer);

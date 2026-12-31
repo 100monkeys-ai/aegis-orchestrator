@@ -222,7 +222,7 @@ async fn clone_public_file_url_succeeds() {
         .await
         .expect("clone should succeed");
 
-    assert_eq!(sha.len(), 40, "commit SHA should be 40 hex chars");
+    assert_eq!(sha.answer.len(), 40, "commit SHA should be 40 hex chars");
     assert!(target.join("README.md").exists(), "working tree populated");
     let readme = std::fs::read_to_string(target.join("README.md")).unwrap();
     assert_eq!(readme, "hello from A2\n");
@@ -336,7 +336,10 @@ async fn fetch_and_checkout_branch_fast_forwards() {
         .fetch_and_checkout(&binding, &target, None)
         .await
         .expect("fetch_and_checkout should succeed");
-    assert_ne!(new_sha, initial_sha, "HEAD should advance after fetch");
+    assert_ne!(
+        new_sha.answer, initial_sha.answer,
+        "HEAD should advance after fetch"
+    );
     assert!(
         target.join("new.txt").exists(),
         "new file present after fetch"
@@ -399,7 +402,7 @@ async fn fetch_and_checkout_tag_pins_to_tag_commit() {
         .fetch_and_checkout(&binding_tag, &target, None)
         .await
         .expect("tag fetch should succeed");
-    assert_eq!(branch_sha, tag_sha);
+    assert_eq!(branch_sha.answer, tag_sha.answer);
 }
 
 #[tokio::test]
@@ -419,7 +422,7 @@ async fn fetch_and_checkout_commit_pins_to_exact_sha() {
         TenantId::consumer(),
         None,
         url.clone(),
-        GitRef::Commit(initial_sha.clone()),
+        GitRef::Commit(initial_sha.answer.clone()),
         None,
         VolumeId::new(),
         "fixture-commit".to_string(),
@@ -433,7 +436,11 @@ async fn fetch_and_checkout_commit_pins_to_exact_sha() {
         .fetch_and_checkout(&binding_commit, &target, None)
         .await
         .expect("commit fetch should succeed");
-    assert_eq!(initial_sha, pinned_sha);
+    assert_eq!(initial_sha.answer, pinned_sha.answer);
+    assert_eq!(
+        pinned_sha.remote_used, None,
+        "the commit was there, so no call reached the remote"
+    );
 }
 
 #[tokio::test]

@@ -9277,6 +9277,7 @@ mod tests {
                 removed: Vec::new(),
                 removed_count: None,
                 tests: None,
+                remote_used: None,
                 prepared_at: Utc::now(),
             }]
         }
@@ -14201,6 +14202,7 @@ impl StandardExecutionService {
                         removed: prepared.removed.clone(),
                         removed_count: prepared.removed_count,
                         tests: prepared.tests.clone(),
+                        remote_used: prepared.remote_used.clone(),
                         prepared_at: prepared.prepared_at,
                     };
                     self.event_bus.publish_execution_event(row(execution_id));

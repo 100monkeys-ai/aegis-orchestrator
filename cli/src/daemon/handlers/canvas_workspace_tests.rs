@@ -261,7 +261,7 @@ impl Served {
             None,
         );
         binding.start_clone();
-        binding.complete_clone("deadbeef".to_string(), 10);
+        binding.complete_clone("deadbeef".to_string(), 10, None);
         self.bindings.save(&binding).await.unwrap();
         binding.id
     }

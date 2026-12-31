@@ -38,6 +38,7 @@ use aegis_orchestrator_core::domain::repository::{
 use aegis_orchestrator_core::domain::runtime::{
     AgentRuntime, InstanceId, InstanceStatus, RuntimeConfig, RuntimeError, TaskInput, TaskOutput,
 };
+use aegis_orchestrator_core::domain::secrets::RedactedUrl;
 use aegis_orchestrator_core::domain::shared_kernel::{TenantId, VolumeId};
 use aegis_orchestrator_core::domain::supervisor::Supervisor;
 use aegis_orchestrator_core::domain::volume::{
@@ -360,6 +361,7 @@ impl RunRepositories for OneRepository {
             removed: vec!["test/".to_string()],
             removed_count: None,
             tests: Some(Vec::new()),
+            remote_used: Some(RedactedUrl::new("https://git.example.invalid/o/r.git")),
             prepared_at: chrono::Utc::now(),
         }]
     }
@@ -698,6 +700,7 @@ async fn a_workflow_agent_states_repository_row_is_stored_under_the_state_and_th
     assert_eq!(row["label"], "app");
     assert_eq!(row["branch"], serde_json::json!(default_work_branch(run)));
     assert_eq!(row["started_from"], STARTED_FROM);
+    assert_eq!(row["remote_used"], "https://git.example.invalid/o/r.git");
     assert_eq!(row["removed"], serde_json::json!(["test/"]));
 }
 

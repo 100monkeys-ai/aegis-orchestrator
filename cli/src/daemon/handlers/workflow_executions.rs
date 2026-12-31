@@ -1947,6 +1947,7 @@ mod workflow_log_page_tests {
             removed: vec!["test/".to_string()],
             removed_count: None,
             tests: Some(Vec::new()),
+            remote_used: None,
             prepared_at: chrono::Utc::now(),
         };
         let mut trail = Trail::of(1);

@@ -1756,6 +1756,7 @@ mod tests {
                         removed: vec!["test/".to_string()],
                         removed_count: None,
                         tests: Some(Vec::new()),
+                        remote_used: None,
                         prepared_at: Utc::now(),
                     },
                 ),
@@ -1846,6 +1847,7 @@ mod tests {
             removed: Vec::new(),
             removed_count: None,
             tests: None,
+            remote_used: None,
             prepared_at: Utc::now(),
         };
         let reset = |removed: Vec<&str>, removed_count| ExecutionEvent::RepositoryPrepared {
@@ -1859,6 +1861,7 @@ mod tests {
             removed: removed.into_iter().map(str::to_string).collect(),
             removed_count,
             tests: None,
+            remote_used: None,
             prepared_at: Utc::now(),
         };
         let repository = Some("repository".to_string());
@@ -1935,6 +1938,7 @@ mod tests {
                     label: "app".to_string(),
                     branch: "aegis/1234abcd".to_string(),
                     remote_url: crate::domain::secrets::RedactedUrl::new("https://github.com/o/r.git"),
+                    remote_used: None,
                     branch_url: crate::domain::secrets::RedactedUrl::new(
                         "https://github.com/o/r/tree/aegis/1234abcd",
                     ),

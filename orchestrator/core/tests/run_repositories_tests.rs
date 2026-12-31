@@ -516,7 +516,7 @@ impl Fixture {
             String::from_utf8_lossy(&out.stderr)
         );
         let mut binding = self.binding(label, &volume);
-        binding.complete_clone(self.main_sha(), 0);
+        binding.complete_clone(self.main_sha(), 0, None);
         self.bindings.save(&binding).await.unwrap();
         (binding.id, dir)
     }

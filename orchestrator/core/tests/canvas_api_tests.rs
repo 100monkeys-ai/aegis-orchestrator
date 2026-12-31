@@ -472,7 +472,7 @@ fn ready_git_binding(tenant: TenantId) -> GitRepoBinding {
     );
     let _ = binding.take_events();
     binding.start_clone();
-    binding.complete_clone("deadbeef".to_string(), 10);
+    binding.complete_clone("deadbeef".to_string(), 10, None);
     let _ = binding.take_events();
     binding
 }

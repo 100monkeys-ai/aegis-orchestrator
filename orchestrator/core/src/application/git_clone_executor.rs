@@ -59,8 +59,8 @@ use crate::domain::runtime::{
     ContainerStepRunner, ContainerVolumeMount,
 };
 use crate::domain::secrets::{
-    host_can_be_user_info, names_two_hosts, SensitiveBytes, SensitiveString, SensitiveUrl,
-    UNPARSEABLE_URL,
+    host_can_be_user_info, names_two_hosts, RedactedUrl, SensitiveBytes, SensitiveString,
+    SensitiveUrl, UNPARSEABLE_URL,
 };
 use crate::domain::shared_kernel::ImagePullPolicy;
 use crate::domain::step_output::KeptOutput;
@@ -190,6 +190,22 @@ pub(crate) fn commit_line(sha: &str, author: &str, subject: &str) -> String {
 /// pushed; the binding's branch is unchanged.
 const LAND_REF_REJECTED_EXIT: i32 = 5;
 
+/// What a git call that may reach the remote answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reached<T> {
+    pub answer: T,
+    /// The address git or libgit2 resolved the remote to for this call,
+    /// without user info, query or fragment. `None` when the call did not
+    /// need the remote, or its step printed no address.
+    pub remote_used: Option<RedactedUrl>,
+}
+
+/// The address libgit2 resolved `remote` to when it was looked up.
+pub(crate) fn address_used(remote: &git2::Remote<'_>) -> Option<RedactedUrl> {
+    let url = remote.url().ok()?;
+    Some(RedactedUrl::new(&address_for_log(url)))
+}
+
 /// What a landing from a tree on a volume answers (AEGIS ADR-141 F8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VolumeLanding {
@@ -282,7 +298,7 @@ impl EphemeralCliEngine {
         volume: &Volume,
         credential: Option<ResolvedCredential>,
         shallow: bool,
-    ) -> Result<String, CloneError> {
+    ) -> Result<Reached<String>, CloneError> {
         let (clone_url, credential) = clone_credential(binding.repo_url.expose(), credential);
         let secrets = remote_secrets(&clone_url, credential.as_ref());
         // Refused here, before a container starts, when an SSH host has no
@@ -300,7 +316,10 @@ impl EphemeralCliEngine {
             host_keys.as_deref(),
             self.checkout_batch,
         )?;
-        let result = self
+        let Reached {
+            answer: result,
+            remote_used,
+        } = self
             .run_git_step(
                 volume,
                 &format!("git-clone-{}", binding.id),
@@ -310,7 +329,11 @@ impl EphemeralCliEngine {
                 &secrets,
             )
             .await?;
-        head_sha(&result, &secrets)
+        let answer = head_sha(&result, &secrets)?;
+        Ok(Reached {
+            answer,
+            remote_used,
+        })
     }
 
     /// Fetch the binding's ref into the tree on `volume` and check it out,
@@ -322,7 +345,7 @@ impl EphemeralCliEngine {
         binding: &GitRepoBinding,
         volume: &Volume,
         credential: Option<ResolvedCredential>,
-    ) -> Result<String, CloneError> {
+    ) -> Result<Reached<String>, CloneError> {
         let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
         let secrets = remote_secrets(&url, credential.as_ref());
         let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
@@ -337,7 +360,10 @@ impl EphemeralCliEngine {
             host_keys.as_deref(),
             self.checkout_batch,
         )?;
-        let result = self
+        let Reached {
+            answer: result,
+            remote_used,
+        } = self
             .run_git_step(
                 volume,
                 &format!("git-fetch-{}", binding.id),
@@ -347,7 +373,11 @@ impl EphemeralCliEngine {
                 &secrets,
             )
             .await?;
-        head_sha(&result, &secrets)
+        let answer = head_sha(&result, &secrets)?;
+        Ok(Reached {
+            answer,
+            remote_used,
+        })
     }
 
     /// Check out the run's work branch `branch` in the tree on `volume`
@@ -376,7 +406,10 @@ impl EphemeralCliEngine {
             credential.as_ref(),
             host_keys.as_deref(),
         )?;
-        let result = self
+        let Reached {
+            answer: result,
+            remote_used,
+        } = self
             .run_git_step(
                 volume,
                 &format!("git-branch-{}", binding.id),
@@ -403,6 +436,7 @@ impl EphemeralCliEngine {
             created,
             removed,
             tests,
+            remote_used,
         })
     }
 
@@ -427,7 +461,8 @@ impl EphemeralCliEngine {
                 step,
                 secrets,
             )
-            .await?;
+            .await?
+            .answer;
         if result.exit_code == NOTHING_TO_COMMIT_EXIT {
             return Ok(None);
         }
@@ -445,7 +480,7 @@ impl EphemeralCliEngine {
         ref_name: Option<&str>,
         head: Option<&str>,
         credential: Option<ResolvedCredential>,
-    ) -> Result<String, CloneError> {
+    ) -> Result<Reached<String>, CloneError> {
         let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
         let secrets = remote_secrets(&url, credential.as_ref());
         let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
@@ -457,7 +492,10 @@ impl EphemeralCliEngine {
             credential.as_ref(),
             host_keys.as_deref(),
         )?;
-        let result = self
+        let Reached {
+            answer: result,
+            remote_used,
+        } = self
             .run_git_step(
                 volume,
                 &format!("git-push-{}", binding.id),
@@ -493,7 +531,10 @@ impl EphemeralCliEngine {
                 "ephemeral-cli push printed no ref name".to_string(),
             ));
         }
-        Ok(pushed)
+        Ok(Reached {
+            answer: pushed,
+            remote_used,
+        })
     }
 
     /// Land the work branch `branch` of the tree on `volume` on the
@@ -511,7 +552,7 @@ impl EphemeralCliEngine {
         git_ref: &str,
         head: Option<&str>,
         credential: Option<ResolvedCredential>,
-    ) -> Result<VolumeLanding, CloneError> {
+    ) -> Result<Reached<VolumeLanding>, CloneError> {
         let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
         let secrets = remote_secrets(&url, credential.as_ref());
         let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
@@ -524,7 +565,10 @@ impl EphemeralCliEngine {
             credential.as_ref(),
             host_keys.as_deref(),
         )?;
-        let result = self
+        let Reached {
+            answer: result,
+            remote_used,
+        } = self
             .run_git_step(
                 volume,
                 &format!("git-land-{}", binding.id),
@@ -542,12 +586,16 @@ impl EphemeralCliEngine {
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default()
         };
-        match result.exit_code {
-            PUSH_REJECTED_EXIT => Err(CloneError::RemoteAhead(last_line())),
-            PUSH_CHANGED_EXIT => Err(CloneError::ChangedSinceShown),
-            LAND_REF_REJECTED_EXIT => Ok(VolumeLanding::RefAhead(last_line())),
-            _ => head_sha(&result, &secrets).map(VolumeLanding::Landed),
-        }
+        let answer = match result.exit_code {
+            PUSH_REJECTED_EXIT => return Err(CloneError::RemoteAhead(last_line())),
+            PUSH_CHANGED_EXIT => return Err(CloneError::ChangedSinceShown),
+            LAND_REF_REJECTED_EXIT => VolumeLanding::RefAhead(last_line()),
+            _ => VolumeLanding::Landed(head_sha(&result, &secrets)?),
+        };
+        Ok(Reached {
+            answer,
+            remote_used,
+        })
     }
 
     /// The unified diff of the tree on `volume`: index to working tree, or
@@ -569,7 +617,8 @@ impl EphemeralCliEngine {
                 step,
                 secrets,
             )
-            .await?;
+            .await?
+            .answer;
         if result.exit_code != 0 {
             return Err(step_failed(&result, secrets));
         }
@@ -599,7 +648,8 @@ impl EphemeralCliEngine {
                 step,
                 &secrets,
             )
-            .await?;
+            .await?
+            .answer;
         let head = head_sha(&result, &secrets)?;
         let lines: Vec<&str> = result.stdout.lines().collect();
         // The commits, then the count, the branch and its last commit.
@@ -643,7 +693,8 @@ impl EphemeralCliEngine {
                 step,
                 secrets,
             )
-            .await?;
+            .await?
+            .answer;
         let sha = head_sha(&result, secrets)?;
         let clean = match result.stdout.lines().rev().nth(1).map(str::trim) {
             Some("clean") => true,
@@ -672,6 +723,7 @@ impl EphemeralCliEngine {
     /// registered with the gateway for the step's length, under the
     /// volume's lock, and deregistered however the step ends. A failure to
     /// run the step is reported with no part of `secrets` in its text.
+    /// Answers the step's result and the address it printed for `origin`.
     async fn run_git_step(
         &self,
         volume: &Volume,
@@ -680,7 +732,7 @@ impl EphemeralCliEngine {
         state: &str,
         step: GitStep,
         secrets: &[SensitiveString],
-    ) -> Result<ContainerStepResult, CloneError> {
+    ) -> Result<Reached<ContainerStepResult>, CloneError> {
         let remote_path = volume_remote_path(volume)?;
         let lock = self.volume_lock(volume.id);
         let _held = lock.lock().await;
@@ -773,17 +825,22 @@ impl EphemeralCliEngine {
         // on error.
         self.volume_registry.deregister_execution(execution_id);
         let mut result = result?;
-        if let Some(remote) = take_remote_line(&mut result.stderr) {
+        let address = take_remote_line(&mut result.stderr)
+            .map(|remote| address_for_log(&remote));
+        if let Some(address) = &address {
             info!(
                 step = %kind,
                 git_step = %name,
                 volume_id = %volume.id,
-                remote = %address_for_log(&redact_git_output(&remote, secrets)),
+                remote = %address,
                 exit_code = result.exit_code,
                 "a git step used its remote"
             );
         }
-        Ok(result)
+        Ok(Reached {
+            answer: result,
+            remote_used: address.as_deref().map(RedactedUrl::new),
+        })
     }
 }
 
@@ -1361,6 +1418,8 @@ pub struct WorkBranchCheckout {
     /// The tracked files matching the run's test globs; `None` when it
     /// names none.
     pub tests: Option<Vec<String>>,
+    /// The address git resolved the remote to, as [`Reached`] carries it.
+    pub remote_used: Option<RedactedUrl>,
 }
 
 /// The line a work-branch step prints before its tracked test files.
@@ -2137,7 +2196,7 @@ impl GitCloneExecutor {
         target_dir: &Path,
         credential: Option<ResolvedCredential>,
         shallow: bool,
-    ) -> Result<String, CloneError> {
+    ) -> Result<Reached<String>, CloneError> {
         let (repo_url, credential) = clone_credential(binding.repo_url.expose(), credential);
         let secrets = remote_secrets(&repo_url, credential.as_ref());
         let host_keys = host_keys_for(&repo_url, &binding.ssh_host_keys)
@@ -2151,7 +2210,7 @@ impl GitCloneExecutor {
             "cloning git repository (libgit2)"
         );
 
-        let sha = tokio::task::spawn_blocking(move || -> Result<String, CloneError> {
+        let cloned = tokio::task::spawn_blocking(move || -> Result<Reached<String>, CloneError> {
             blocking_clone(
                 &repo_url,
                 &target_dir,
@@ -2169,8 +2228,8 @@ impl GitCloneExecutor {
             error
         })?;
 
-        debug!(commit_sha = %sha, "clone completed");
-        Ok(sha)
+        debug!(commit_sha = %cloned.answer, "clone completed");
+        Ok(cloned)
     }
 
     /// Clone via the [`EphemeralCliEngine`]. Used for non-HostPath volume
@@ -2183,7 +2242,7 @@ impl GitCloneExecutor {
         volume: &Volume,
         credential: Option<ResolvedCredential>,
         shallow: bool,
-    ) -> Result<String, CloneError> {
+    ) -> Result<Reached<String>, CloneError> {
         self.engine()?
             .clone_into_volume(binding, volume, credential, shallow)
             .await
@@ -2198,7 +2257,7 @@ impl GitCloneExecutor {
         binding: &GitRepoBinding,
         volume: &Volume,
         credential: Option<ResolvedCredential>,
-    ) -> Result<String, CloneError> {
+    ) -> Result<Reached<String>, CloneError> {
         self.engine()?
             .fetch_and_checkout_in_volume(binding, volume, credential)
             .await
@@ -2252,7 +2311,7 @@ impl GitCloneExecutor {
         ref_name: Option<&str>,
         head: Option<&str>,
         credential: Option<ResolvedCredential>,
-    ) -> Result<String, CloneError> {
+    ) -> Result<Reached<String>, CloneError> {
         self.engine()?
             .push_in_volume(binding, volume, ref_name, head, credential)
             .await
@@ -2271,7 +2330,7 @@ impl GitCloneExecutor {
         git_ref: &str,
         head: Option<&str>,
         credential: Option<ResolvedCredential>,
-    ) -> Result<VolumeLanding, CloneError> {
+    ) -> Result<Reached<VolumeLanding>, CloneError> {
         self.engine()?
             .land_in_volume(binding, volume, branch, git_ref, head, credential)
             .await
@@ -2345,7 +2404,7 @@ impl GitCloneExecutor {
         binding: &GitRepoBinding,
         target_dir: &Path,
         credential: Option<ResolvedCredential>,
-    ) -> Result<String, CloneError> {
+    ) -> Result<Reached<String>, CloneError> {
         let target_dir: PathBuf = target_dir.to_path_buf();
         let git_ref = binding.git_ref.clone();
         let (repo_url, credential) = clone_credential(binding.repo_url.expose(), credential);
@@ -2353,14 +2412,12 @@ impl GitCloneExecutor {
         let host_keys = host_keys_for(&repo_url, &binding.ssh_host_keys)
             .map_err(|m| CloneError::Git(m).of_remote(&binding.repo_url))?;
 
-        let sha = tokio::task::spawn_blocking(move || -> Result<String, CloneError> {
+        tokio::task::spawn_blocking(move || -> Result<Reached<String>, CloneError> {
             blocking_fetch_and_checkout(&repo_url, &target_dir, &git_ref, credential, host_keys)
         })
         .await
         .map_err(|e| CloneError::Io(format!("fetch task panicked: {e}")))?
-        .map_err(|e| e.redacted(&secrets).of_remote(&binding.repo_url))?;
-
-        Ok(sha)
+        .map_err(|e| e.redacted(&secrets).of_remote(&binding.repo_url))
     }
 }
 
@@ -2563,7 +2620,7 @@ fn blocking_clone(
     shallow: bool,
     sparse_paths: Option<Vec<String>>,
     host_keys: Option<Vec<SshHostKey>>,
-) -> Result<String, CloneError> {
+) -> Result<Reached<String>, CloneError> {
     // Ensure parent exists.
     if let Some(parent) = target_dir.parent() {
         std::fs::create_dir_all(parent)?;
@@ -2594,6 +2651,7 @@ fn blocking_clone(
 
     // The caller logs a failure, once its text is fit to show.
     let repo: Repository = builder.clone(repo_url, target_dir)?;
+    let remote_used = address_used(&repo.find_remote("origin")?);
 
     if let Some(paths) = sparse_paths.as_ref() {
         if !paths.is_empty() {
@@ -2606,7 +2664,10 @@ fn blocking_clone(
         .target()
         .ok_or_else(|| CloneError::Git("HEAD has no direct target".to_string()))?
         .to_string();
-    Ok(commit_sha)
+    Ok(Reached {
+        answer: commit_sha,
+        remote_used,
+    })
 }
 
 /// Point the tree's `origin` at `url`, the repository's URL without user
@@ -2653,8 +2714,11 @@ fn blocking_fetch_and_checkout(
     git_ref: &GitRef,
     credential: Option<ResolvedCredential>,
     host_keys: Option<Vec<SshHostKey>>,
-) -> Result<String, CloneError> {
-    let target_oid = fetch_from_own(repo_url, target_dir, git_ref, credential, host_keys)?;
+) -> Result<Reached<String>, CloneError> {
+    let Reached {
+        answer: target_oid,
+        remote_used,
+    } = fetch_from_own(repo_url, target_dir, git_ref, credential, host_keys)?;
 
     // The credential is gone: the tree and its settings from here on.
     let repo = Repository::open(target_dir)?;
@@ -2662,7 +2726,10 @@ fn blocking_fetch_and_checkout(
     repo.set_head_detached(target_oid)?;
     repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))?;
 
-    Ok(target_oid.to_string())
+    Ok(Reached {
+        answer: target_oid.to_string(),
+        remote_used,
+    })
 }
 
 /// Fetch `git_ref` from `repo_url` into the tree's objects and refs, from a
@@ -2674,7 +2741,7 @@ fn fetch_from_own(
     git_ref: &GitRef,
     credential: Option<ResolvedCredential>,
     host_keys: Option<Vec<SshHostKey>>,
-) -> Result<Oid, CloneError> {
+) -> Result<Reached<Oid>, CloneError> {
     let own = OwnRepository::beside(target_dir, repo_url)?;
     let repo = own.open()?;
 
@@ -2706,10 +2773,12 @@ fn fetch_from_own(
         false
     };
 
+    let mut remote_used = None;
     if !skip_fetch {
         let refspec_refs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
         remote.fetch(&refspec_refs, Some(&mut fetch_opts), None)?;
         own.keep_shallow()?;
+        remote_used = address_used(&remote);
     }
 
     // Resolve target OID based on ref kind.
@@ -2733,7 +2802,10 @@ fn fetch_from_own(
         .find_commit(target_oid)
         .map_err(|e| CloneError::Git(format!("commit {target_oid} not found after fetch: {e}")))?;
 
-    Ok(target_oid)
+    Ok(Reached {
+        answer: target_oid,
+        remote_used,
+    })
 }
 
 // ============================================================================
@@ -3189,6 +3261,58 @@ mod credential_tests {
         }
     }
 
+    /// A step that prints `0` as the address of its remote.
+    struct NamesItsRemote(&'static str);
+
+    #[async_trait::async_trait]
+    impl ContainerStepRunner for NamesItsRemote {
+        async fn run_step(
+            &self,
+            _: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            Ok(ContainerStepResult {
+                exit_code: 0,
+                stdout: format!("{}\n", "a".repeat(40)),
+                stderr: format!("{REMOTE_LINE}{}\n", self.0),
+                duration_ms: 1,
+                collected: Vec::new(),
+            })
+        }
+    }
+
+    /// The address a step used is named whole, also where the credential's
+    /// user name is a word of it. User info in it is left out.
+    #[tokio::test]
+    async fn a_steps_address_is_whole_where_the_user_name_is_a_word_of_it() {
+        const ADDRESS: &str = "https://github.com/owner/repo.git";
+        for username in ["git", "owner"] {
+            for printed in [ADDRESS, "https://owner:mark-1@github.com/owner/repo.git"] {
+                let engine = EphemeralCliEngine::new(
+                    Arc::new(NamesItsRemote(printed)),
+                    Arc::new(NfsVolumeRegistry::new()),
+                );
+                let volume = seaweed_volume();
+                let cloned = engine
+                    .clone_into_volume(
+                        &binding(ADDRESS, &volume, ephemeral()),
+                        &volume,
+                        Some(ResolvedCredential::HttpsPat {
+                            username: username.to_string(),
+                            token: SensitiveString::new("mark-1"),
+                        }),
+                        false,
+                    )
+                    .await
+                    .expect("the step answers");
+                assert_eq!(
+                    cloned.remote_used,
+                    Some(RedactedUrl::new(ADDRESS)),
+                    "the user name {username}, the address {printed}"
+                );
+            }
+        }
+    }
+
     /// `storage-faults`, 2026-12-12: a git step's container ran on past its
     /// 30-minute timeout once nothing in the orchestrator was left to stop
     /// it. Its process is bounded inside its container too: killed a margin
@@ -3477,7 +3601,7 @@ mod credential_tests {
                 "{arm}: the credential was in the process table at {seen_in:?} ({rounds} reads)"
             );
             let sha = result.unwrap_or_else(|e| panic!("{arm}: the clone failed: {e}"));
-            assert_eq!(sha, server.head(), "{arm}: cloned the wrong commit");
+            assert_eq!(sha.answer, server.head(), "{arm}: cloned the wrong commit");
             assert!(
                 server.authorized_requests() > 0,
                 "{arm}: no request authenticated"
@@ -3688,7 +3812,7 @@ mod credential_tests {
                 .clone_libgit2(&b, &target, credential(&secret), true)
                 .await
                 .unwrap_or_else(|e| panic!("{arm}: the clone failed: {e}"));
-            assert_eq!(sha, server.head(), "{arm}: cloned the wrong commit");
+            assert_eq!(sha.answer, server.head(), "{arm}: cloned the wrong commit");
             let holding = files_holding(&target, &secret);
             assert!(
                 holding.is_empty(),
@@ -3702,7 +3826,7 @@ mod credential_tests {
                 .await
                 .unwrap_or_else(|e| panic!("{arm}: the fetch failed: {e}"));
             assert_eq!(
-                fetched, next,
+                fetched.answer, next,
                 "{arm}: the fetch did not reach the new commit"
             );
             assert!(
@@ -3856,7 +3980,10 @@ mod credential_tests {
             .fetch_and_checkout_in_volume(&b, &volume, pat(&secret))
             .await;
 
-        assert_eq!(fetched.map_err(|e| e.to_string()), Ok(later));
+        assert_eq!(
+            fetched.map(|f| f.answer).map_err(|e| e.to_string()),
+            Ok(later)
+        );
         assert!(
             !git_dir.join("index.lock").exists(),
             "the stale index lock is still there"
@@ -3961,7 +4088,10 @@ mod credential_tests {
             .clone_into_volume(&b, &volume, pat(&secret), false)
             .await;
 
-        assert_eq!(retried.map_err(|e| e.to_string()), Ok(head));
+        assert_eq!(
+            retried.map(|r| r.answer).map_err(|e| e.to_string()),
+            Ok(head)
+        );
         assert_eq!(
             written(&tree, &kept),
             before,
@@ -4030,7 +4160,10 @@ mod credential_tests {
             .clone_into_volume(&b, &volume, pat(&secret), false)
             .await;
 
-        assert_eq!(retried.map_err(|e| e.to_string()), Ok(head));
+        assert_eq!(
+            retried.map(|r| r.answer).map_err(|e| e.to_string()),
+            Ok(head)
+        );
         assert_eq!(
             written(&tree, &kept),
             before,
@@ -4113,14 +4246,14 @@ mod credential_tests {
 
             let fetched = fetched.unwrap_or_else(|e| panic!("{arm}: the fetch failed: {e}"));
             assert_eq!(
-                fetched, later,
+                fetched.answer, later,
                 "{arm}: the fetch checked out the wrong commit"
             );
             let commit = committed
                 .unwrap_or_else(|e| panic!("{arm}: the commit failed: {e}"))
                 .expect("a change to commit");
             let pushed = pushed.unwrap_or_else(|e| panic!("{arm}: the push failed: {e}"));
-            assert_eq!(pushed, "main");
+            assert_eq!(pushed.answer, "main");
             assert_eq!(server.head(), commit, "{arm}: the push did not land");
 
             let seen = runner.seen.lock().unwrap().clone();
@@ -4220,13 +4353,17 @@ mod credential_tests {
                 .unwrap_or_else(|e| panic!("{arm}: the clone failed: {e}"));
 
             set_remotes(&tree, arm, &server.url(), &other.url());
+            let at = |answer: String| Reached {
+                answer,
+                remote_used: Some(RedactedUrl::new(&server.url())),
+            };
 
             let later = server.add_commit("later.txt", "a later commit\n");
             let refreshed = engine
                 .fetch_and_checkout_in_volume(&b, &volume, pat(&secret))
                 .await
                 .map_err(|e| e.to_string());
-            assert_eq!(refreshed, Ok(later.clone()), "{arm}: the refresh");
+            assert_eq!(refreshed, Ok(at(later.clone())), "{arm}: the refresh");
 
             let branch = engine
                 .check_out_work_branch_in_volume(
@@ -4238,7 +4375,11 @@ mod credential_tests {
                 )
                 .await
                 .unwrap_or_else(|e| panic!("{arm}: the work branch failed: {e}"));
-            assert_eq!(branch.started_from, later, "{arm}: the work branch");
+            assert_eq!(
+                (branch.started_from, branch.remote_used),
+                (later.clone(), at(later).remote_used),
+                "{arm}: the work branch"
+            );
 
             std::fs::write(tree.join("one.txt"), "one\n").unwrap();
             let commit = engine
@@ -4250,13 +4391,18 @@ mod credential_tests {
                 .push_in_volume(&b, &volume, Some("work"), None, pat(&secret))
                 .await
                 .map_err(|e| e.to_string());
-            assert_eq!(pushed, Ok("work".to_string()), "{arm}: the push");
+            assert_eq!(pushed, Ok(at("work".to_string())), "{arm}: the push");
             let landed = engine
                 .land_in_volume(&b, &volume, "work", "main", None, pat(&secret))
                 .await
                 .unwrap_or_else(|e| panic!("{arm}: the landing failed: {e}"));
+            assert_eq!(
+                landed.remote_used,
+                at(commit.clone()).remote_used,
+                "{arm}: the landing"
+            );
             assert!(
-                matches!(&landed, VolumeLanding::Landed(sha) if *sha == commit),
+                matches!(&landed.answer, VolumeLanding::Landed(sha) if *sha == commit),
                 "{arm}: the landing answered another commit"
             );
             assert_eq!(server.head(), commit, "{arm}: the landing did not land");
@@ -4286,13 +4432,17 @@ mod credential_tests {
                 .await
                 .unwrap_or_else(|e| panic!("{arm}: the clone failed: {e}"));
             set_remotes(&tree, arm, &server.url(), &other.url());
+            let at = |answer: String| Reached {
+                answer,
+                remote_used: Some(RedactedUrl::new(&server.url())),
+            };
 
             let later = server.add_commit("later.txt", "a later commit\n");
             let refreshed = executor
                 .fetch_and_checkout(&b, &tree, pat(&secret))
                 .await
                 .map_err(|e| e.to_string());
-            assert_eq!(refreshed, Ok(later), "{arm}: the refresh");
+            assert_eq!(refreshed, Ok(at(later)), "{arm}: the refresh");
 
             let commit = {
                 let repo = Repository::open(&tree).unwrap();
@@ -4316,12 +4466,12 @@ mod credential_tests {
             .unwrap();
             assert_eq!(
                 pushed.map_err(|e| e.to_string()),
-                Ok("work".to_string()),
+                Ok(at("work".to_string())),
                 "{arm}: the push"
             );
             assert_eq!(
                 landed.map_err(|e| e.to_string()),
-                Ok(commit.clone()),
+                Ok(at(commit.clone())),
                 "{arm}: the landing"
             );
             assert_eq!(server.head(), commit, "{arm}: the landing did not land");
@@ -4382,11 +4532,10 @@ mod credential_tests {
             let _ = std::fs::write(&found, "");
             let later = server.add_commit(&format!("{step}.txt"), "a later commit\n");
             let at = match step {
-                "refresh" => {
-                    engine
-                        .fetch_and_checkout_in_volume(&b, &volume, pat(&secret))
-                        .await
-                }
+                "refresh" => engine
+                    .fetch_and_checkout_in_volume(&b, &volume, pat(&secret))
+                    .await
+                    .map(|fetched| fetched.answer),
                 _ => engine
                     .check_out_work_branch_in_volume(
                         &b,
@@ -5123,7 +5272,7 @@ mod credential_tests {
                     server.log()
                 )
             });
-        assert_eq!(sha, server.head(), "cloned the wrong commit");
+        assert_eq!(sha.answer, server.head(), "cloned the wrong commit");
         assert!(
             server.authentication_requests() > 0,
             "the server logs no authentication request, so the check above proves nothing"
@@ -5184,7 +5333,7 @@ mod credential_tests {
                     server.log()
                 )
             });
-        assert_eq!(sha, server.head(), "cloned the wrong commit");
+        assert_eq!(sha.answer, server.head(), "cloned the wrong commit");
         let asked = server.authentication_requests();
         assert!(
             asked > 0,
@@ -5381,7 +5530,7 @@ mod credential_tests {
                 );
             } else {
                 let sha = result.unwrap_or_else(|e| panic!("{arm}: the clone failed: {e}"));
-                assert_eq!(sha, server.head(), "{arm}: cloned the wrong commit");
+                assert_eq!(sha.answer, server.head(), "{arm}: cloned the wrong commit");
                 assert!(
                     server.authorized_requests() > 0,
                     "{arm}: no request authenticated"

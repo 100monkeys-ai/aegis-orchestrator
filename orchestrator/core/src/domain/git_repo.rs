@@ -142,6 +142,10 @@ pub enum CloneStrategy {
 /// Emitted by the aggregate during state changes and drained by the
 /// application service via [`GitRepoBinding::take_events`] for publication to
 /// the event bus.
+///
+/// `remote_used` is the address git or libgit2 resolved the remote to for
+/// that call, not a copy of the binding's URL. It is absent when the call did
+/// not need the remote, and in an event from before it was recorded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GitRepoEvent {
     BindingCreated {
@@ -162,6 +166,8 @@ pub enum GitRepoEvent {
         id: GitRepoBindingId,
         commit_sha: String,
         duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_used: Option<RedactedUrl>,
         completed_at: DateTime<Utc>,
     },
     CloneFailed {
@@ -178,6 +184,8 @@ pub enum GitRepoEvent {
         old_commit_sha: String,
         new_commit_sha: String,
         duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_used: Option<RedactedUrl>,
         completed_at: DateTime<Utc>,
     },
     RefreshFailed {
@@ -212,6 +220,8 @@ pub enum GitRepoEvent {
         id: GitRepoBindingId,
         remote: String,
         ref_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_used: Option<RedactedUrl>,
         pushed_at: DateTime<Utc>,
     },
 }
@@ -384,7 +394,12 @@ impl GitRepoBinding {
     /// Transition `Cloning → Ready` with the resolved HEAD `sha`. Records
     /// `last_cloned_at` and `last_commit_sha`. Emits
     /// [`GitRepoEvent::CloneCompleted`].
-    pub fn complete_clone(&mut self, sha: String, duration_ms: u64) {
+    pub fn complete_clone(
+        &mut self,
+        sha: String,
+        duration_ms: u64,
+        remote_used: Option<RedactedUrl>,
+    ) {
         let now = Utc::now();
         self.status = GitRepoStatus::Ready;
         self.last_cloned_at = Some(now);
@@ -394,6 +409,7 @@ impl GitRepoBinding {
             id: self.id,
             commit_sha: sha,
             duration_ms,
+            remote_used,
             completed_at: now,
         });
     }
@@ -426,7 +442,13 @@ impl GitRepoBinding {
 
     /// Transition `Refreshing → Ready` with the new HEAD `new_sha`. Updates
     /// `last_commit_sha`. Emits [`GitRepoEvent::RefreshCompleted`].
-    pub fn complete_refresh(&mut self, old_sha: String, new_sha: String, duration_ms: u64) {
+    pub fn complete_refresh(
+        &mut self,
+        old_sha: String,
+        new_sha: String,
+        duration_ms: u64,
+        remote_used: Option<RedactedUrl>,
+    ) {
         let now = Utc::now();
         self.status = GitRepoStatus::Ready;
         self.last_cloned_at = Some(now);
@@ -437,6 +459,7 @@ impl GitRepoBinding {
             old_commit_sha: old_sha,
             new_commit_sha: new_sha,
             duration_ms,
+            remote_used,
             completed_at: now,
         });
     }
@@ -1316,6 +1339,22 @@ mod tests {
             serde_json::to_string(&event).unwrap(),
             BINDING_CREATED_FIXTURE.replace("user:Mk7-git-pat-marker@", "")
         );
+    }
+
+    /// An event stored before the address was recorded reads back, and is
+    /// written as it was.
+    #[test]
+    fn an_event_without_the_address_used_still_reads() {
+        const STORED: &str = r#"{"PushCompleted":{"id":"00000000-0000-0000-0000-000000000001","remote":"origin","ref_name":"main","pushed_at":"2026-09-28T00:00:00Z"}}"#;
+        let event: GitRepoEvent = serde_json::from_str(STORED).unwrap();
+        assert!(matches!(
+            event,
+            GitRepoEvent::PushCompleted {
+                remote_used: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_string(&event).unwrap(), STORED);
     }
 
     #[test]

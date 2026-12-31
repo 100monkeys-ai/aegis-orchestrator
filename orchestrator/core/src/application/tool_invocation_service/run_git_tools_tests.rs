@@ -28,6 +28,7 @@
 //! | A commit after the card | `an_approved_push_whose_branch_moved_after_the_card_pushes_nothing` |
 //! | The person as author (G5d) | `a_commit_inside_a_run_started_by_a_person_with_a_name_and_email_is_authored_as_them` |
 //! | No person's name, as before (G5d) | `a_run_started_with_no_identity_commits_as_before` |
+//! | The address in the events | `each_git_calls_event_names_the_address_the_call_used` |
 //! | A clone's credential, in a run | `a_clone_in_a_run_takes_only_the_github_connection_the_run_chose` |
 //! | The run's own choice | `a_clone_in_a_run_goes_on_with_the_github_connection_the_run_chose` |
 //! | The run's own choice, on another host | `a_clone_in_a_run_takes_the_runs_github_connection_only_to_github_com` |
@@ -625,6 +626,66 @@ async fn the_run_pushes_only_its_work_branch_and_no_part_of_the_token_is_anywher
         }
     }
     assert!(holding.is_empty(), "the token is in {holding:?}");
+}
+
+/// The event of each git call that reached the remote names the address the
+/// call used, for a tree on a volume and on a host directory, and holds no
+/// part of the credential.
+#[tokio::test]
+async fn each_git_calls_event_names_the_address_the_call_used() {
+    for host in [false, true] {
+        let arm = if host { "host directory" } else { "volume" };
+        let secret = token();
+        let server = GitTestServer::start(GIT_USER, &secret);
+        let mut harness = Harness::new_on(Some((&server, &secret)), host).await;
+        std::fs::write(harness.tree().join("CHANGE.md"), "a change\n").unwrap();
+        for (tool, args) in [
+            (
+                "aegis.git.commit",
+                json!({"repository": LABEL, "message": "the run's change"}),
+            ),
+            ("aegis.git.push", json!({"repository": LABEL})),
+        ] {
+            harness
+                .call(tool, args)
+                .await
+                .unwrap_or_else(|e| panic!("{tool} on a {arm}: {e:?}"));
+        }
+        let repositories = harness.service.git_repo_service.clone().unwrap();
+        repositories.release_run(harness.execution.0);
+        repositories
+            .refresh_repo(&harness.binding, &harness.tenant, USER)
+            .await
+            .unwrap_or_else(|e| panic!("the refresh on a {arm}: {e}"));
+
+        let events = harness.events();
+        let address_in = |act: &str| {
+            events.iter().find_map(|event| {
+                let stored = match event {
+                    DomainEvent::GitRepo(event) => serde_json::to_value(event),
+                    DomainEvent::Execution(event) => serde_json::to_value(event),
+                    _ => return None,
+                };
+                Some(stored.unwrap().get(act)?["remote_used"].clone())
+            })
+        };
+        let mut acts = vec!["PushCompleted", "RepositoryPushed", "RefreshCompleted"];
+        if !host {
+            // The host directory's tree is cloned by the test itself.
+            acts.push("CloneCompleted");
+        }
+        for act in acts {
+            assert_eq!(
+                address_in(act),
+                Some(json!(server.url())),
+                "{act} on a {arm}"
+            );
+        }
+        assert!(
+            !holds_any_part_of(&format!("{events:?}"), &secret),
+            "an event on a {arm} holds the credential"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1313,11 +1374,12 @@ impl Harness {
             event_bus.clone(),
         )
         .with_credential_repo(credentials.clone() as Arc<dyn CredentialBindingRepository>);
-        let git_repos = Arc::new(match profile {
+        let git_repos = match profile {
             Some((name, email)) => git_repos
                 .with_person_profiles(Arc::new(Profile(name.to_string(), email.to_string()))),
             None => git_repos,
-        });
+        }
+        .shared();
 
         let host_tree = dirs.path().join("host-tree");
         let volume = Volume::new(
@@ -1365,7 +1427,7 @@ impl Harness {
                 .to_string();
             git(&host_tree, &["remote", "set-url", "origin", &plain]);
             binding.clone_strategy = CloneStrategy::Libgit2;
-            binding.complete_clone(git(&host_tree, &["rev-parse", "HEAD"]), 0);
+            binding.complete_clone(git(&host_tree, &["rev-parse", "HEAD"]), 0, None);
             bindings.save(&binding).await.unwrap();
         } else {
             bindings.save(&binding).await.unwrap();

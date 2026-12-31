@@ -1270,6 +1270,7 @@ fn repository_row(execution: ExecutionId) -> Value {
         removed: vec!["test/".to_string()],
         removed_count: None,
         tests: Some(Vec::new()),
+        remote_used: None,
         prepared_at: chrono::Utc::now(),
     })
     .unwrap()

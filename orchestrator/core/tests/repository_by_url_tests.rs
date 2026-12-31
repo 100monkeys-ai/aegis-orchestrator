@@ -816,7 +816,7 @@ impl Fixture {
             None,
             None,
         );
-        binding.complete_clone("0".repeat(40), 0);
+        binding.complete_clone("0".repeat(40), 0, None);
         let _ = binding.take_events();
         self.bindings.save(&binding).await.unwrap();
         binding.id
@@ -1362,7 +1362,7 @@ async fn interrupted_binding_in(
     );
     binding.start_clone();
     if refreshing {
-        binding.complete_clone("0".repeat(40), 0);
+        binding.complete_clone("0".repeat(40), 0, None);
         binding.start_refresh();
     }
     let _ = binding.take_events();

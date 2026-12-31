@@ -2044,7 +2044,7 @@ async fn binding_naming(
         .expect("a binding with no credential is created");
     binding.credential_binding_id = Some(credential);
     if ready {
-        binding.complete_clone("0".repeat(40), 1);
+        binding.complete_clone("0".repeat(40), 1, None);
     }
     let _ = binding.take_events();
     fx.repo.save(&binding).await.unwrap();
@@ -2341,7 +2341,7 @@ async fn a_webhook_refused_for_its_credential_answers_one_sentence_and_the_statu
             .unwrap()
             .expect("the binding");
         stored.credential_binding_id = Some(id);
-        stored.complete_clone("0".repeat(40), 1);
+        stored.complete_clone("0".repeat(40), 1, None);
         let _ = stored.take_events();
         cf.fx.repo.save(&stored).await.unwrap();
 
@@ -2434,7 +2434,7 @@ async fn a_webhook_whose_refresh_fails_answers_one_sentence_and_the_status_keeps
             .expect("the binding");
         stored.repo_url = SensitiveUrl::new(url);
         stored.credential_binding_id = Some(id);
-        stored.complete_clone("0".repeat(40), 1);
+        stored.complete_clone("0".repeat(40), 1, None);
         let _ = stored.take_events();
         cf.fx.repo.save(&stored).await.unwrap();
 

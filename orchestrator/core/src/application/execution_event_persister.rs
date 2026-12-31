@@ -871,6 +871,7 @@ mod tests {
             removed: vec!["test/".to_string()],
             removed_count: None,
             tests: None,
+            remote_used: None,
             prepared_at: chrono::Utc::now(),
         });
         event_bus.publish_execution_event(ExecutionEvent::RepositoryLanded {

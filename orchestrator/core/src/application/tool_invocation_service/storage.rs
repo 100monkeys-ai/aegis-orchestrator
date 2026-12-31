@@ -976,6 +976,7 @@ impl ToolInvocationService {
                     label,
                     branch: pushed.branch.clone(),
                     remote_url: crate::domain::secrets::RedactedUrl::new(&pushed.remote_url),
+                    remote_used: pushed.remote_used,
                     branch_url: crate::domain::secrets::RedactedUrl::new(&pushed.branch_url),
                     pushed_at: chrono::Utc::now(),
                 },

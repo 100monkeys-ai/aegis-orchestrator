@@ -49,10 +49,10 @@ use chrono::Utc;
 
 use crate::application::credential_service::{CredentialError, CredentialManagementService};
 use crate::application::git_clone_executor::{
-    clone_credential, commit_line, redact_git_output, remote_secrets, said_of_remote, server_of,
-    strip_remote_user_info, CloneError, CommitsToPush, GitCloneExecutor, ResolvedCredential,
-    WorkBranchCheckout, COMMITS_SHOWN, GIT_STEP_KILL_AFTER, GIT_STEP_TIMEOUT,
-    PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
+    address_used, clone_credential, commit_line, redact_git_output, remote_secrets, said_of_remote,
+    server_of, strip_remote_user_info, CloneError, CommitsToPush, GitCloneExecutor, Reached,
+    ResolvedCredential, VolumeLanding, WorkBranchCheckout, COMMITS_SHOWN, GIT_STEP_KILL_AFTER,
+    GIT_STEP_TIMEOUT, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
 };
 use crate::application::git_own_repository::{only_for, OwnRepository};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key};
@@ -941,9 +941,12 @@ impl GitRepoService {
         };
 
         match clone_result {
-            Ok(sha) => {
+            Ok(Reached {
+                answer: sha,
+                remote_used,
+            }) => {
                 let duration_ms = started.elapsed().as_millis() as u64;
-                binding.complete_clone(sha.clone(), duration_ms);
+                binding.complete_clone(sha.clone(), duration_ms, remote_used);
                 self.store_change(&binding).await?;
                 self.drain_and_publish(&mut binding);
                 info!(commit_sha = %sha, duration_ms, "clone completed");
@@ -1053,9 +1056,12 @@ impl GitRepoService {
             }
         };
         match fetched {
-            Ok(new_sha) => {
+            Ok(Reached {
+                answer: new_sha,
+                remote_used,
+            }) => {
                 let duration_ms = started.elapsed().as_millis() as u64;
-                binding.complete_refresh(old_sha, new_sha.clone(), duration_ms);
+                binding.complete_refresh(old_sha, new_sha.clone(), duration_ms, remote_used);
                 self.store_change(binding).await?;
                 self.drain_and_publish(binding);
                 info!(new_commit_sha = %new_sha, duration_ms, "refresh completed");
@@ -1764,10 +1770,11 @@ impl GitRepoService {
                 Some(head),
             )
             .await?;
-        let branch_url = branch_url(&remote_url, &pushed);
+        let branch_url = branch_url(&remote_url, &pushed.answer);
         Ok(RunPush {
-            branch: pushed,
+            branch: pushed.answer,
             remote_url,
+            remote_used: pushed.remote_used,
             branch_url,
         })
     }
@@ -1796,10 +1803,11 @@ impl GitRepoService {
                 None,
             )
             .await?;
-        let branch_url = branch_url(&remote_url, &pushed);
+        let branch_url = branch_url(&remote_url, &pushed.answer);
         Ok(RunPush {
-            branch: pushed,
+            branch: pushed.answer,
             remote_url,
+            remote_used: pushed.remote_used,
             branch_url,
         })
     }
@@ -1842,14 +1850,17 @@ impl GitRepoService {
         let git_ref = landing_ref(&binding.git_ref)?.to_string();
         let tree = self.resolve_tree(&binding).await?;
         let credential = self.resolve_credential(&binding, Some(owner)).await?;
-        let commit_sha = match tree {
+        let Reached {
+            answer: commit_sha,
+            remote_used,
+        } = match tree {
             Tree::Host(target_dir) => {
                 let repo_url = binding.repo_url.clone();
                 let ssh_host_keys = binding.ssh_host_keys.clone();
                 let branch = branch.to_string();
                 let git_ref = git_ref.clone();
                 let head = head.map(str::to_string);
-                tokio::task::spawn_blocking(move || -> Result<String, GitRepoError> {
+                tokio::task::spawn_blocking(move || -> Result<Reached<String>, GitRepoError> {
                     land_to_remote(
                         &target_dir,
                         &repo_url,
@@ -1868,12 +1879,17 @@ impl GitRepoService {
                 .land_ephemeral(&binding, &volume, branch, &git_ref, head, credential)
                 .await
             {
-                Ok(crate::application::git_clone_executor::VolumeLanding::Landed(commit_sha)) => {
-                    commit_sha
-                }
-                Ok(crate::application::git_clone_executor::VolumeLanding::RefAhead(git_ref)) => {
-                    return Err(GitRepoError::RefAhead { git_ref })
-                }
+                Ok(Reached {
+                    answer: VolumeLanding::Landed(commit_sha),
+                    remote_used,
+                }) => Reached {
+                    answer: commit_sha,
+                    remote_used,
+                },
+                Ok(Reached {
+                    answer: VolumeLanding::RefAhead(git_ref),
+                    ..
+                }) => return Err(GitRepoError::RefAhead { git_ref }),
                 Err(e) => return Err(step_error(e)),
             },
         };
@@ -1883,6 +1899,7 @@ impl GitRepoService {
                 id: binding.id,
                 remote: "origin".to_string(),
                 ref_name,
+                remote_used: remote_used.clone(),
                 pushed_at: now,
             });
         }
@@ -1944,8 +1961,9 @@ impl GitRepoService {
         self.diff(id, tenant_id, owner, staged).await
     }
 
-    /// Answers the ref pushed and the binding's URL with no user info. With
-    /// `head`, the ref goes only while it ends at that commit.
+    /// Answers the ref pushed, with the address the push used, and the
+    /// binding's URL with no user info. With `head`, the ref goes only while
+    /// it ends at that commit.
     #[allow(clippy::too_many_arguments)]
     async fn push_as(
         &self,
@@ -1956,7 +1974,7 @@ impl GitRepoService {
         remote: Option<&str>,
         ref_name: Option<&str>,
         head: Option<&str>,
-    ) -> Result<(String, String), GitRepoError> {
+    ) -> Result<(Reached<String>, String), GitRepoError> {
         let mut binding = self.get_binding(id, tenant_id, owner).await?;
         ensure_binding_ready(&binding)?;
         self.refuse_if_held(&binding, acting_run)?;
@@ -1972,7 +1990,7 @@ impl GitRepoService {
         }
         let credential = self.resolve_credential(&binding, Some(owner)).await?;
 
-        let resolved_ref = match tree {
+        let pushed = match tree {
             Tree::Host(target_dir) => {
                 let remote_name = remote.unwrap_or("origin").to_string();
                 let explicit_ref = ref_name.map(str::to_string);
@@ -1980,7 +1998,7 @@ impl GitRepoService {
                 let repo_url = binding.repo_url.clone();
                 let ssh_host_keys = binding.ssh_host_keys.clone();
 
-                tokio::task::spawn_blocking(move || -> Result<String, GitRepoError> {
+                tokio::task::spawn_blocking(move || -> Result<Reached<String>, GitRepoError> {
                     push_to_remote(
                         &target_dir,
                         &repo_url,
@@ -2004,7 +2022,8 @@ impl GitRepoService {
         binding.domain_events.push(GitRepoEvent::PushCompleted {
             id: binding.id,
             remote: remote.unwrap_or("origin").to_string(),
-            ref_name: resolved_ref.clone(),
+            ref_name: pushed.answer.clone(),
+            remote_used: pushed.remote_used.clone(),
             pushed_at: Utc::now(),
         });
         self.store_done(&mut binding, "The branch was pushed")
@@ -2014,7 +2033,7 @@ impl GitRepoService {
         let remote_url = crate::domain::secrets::RedactedUrl::new(binding.repo_url.expose())
             .as_str()
             .to_string();
-        Ok((resolved_ref, remote_url))
+        Ok((pushed, remote_url))
     }
 
     /// Return the unified diff of the binding's working tree.
@@ -2948,6 +2967,8 @@ pub struct PreparedRepository {
     /// The tracked files matching the run's test globs; `None` when it
     /// names none.
     pub tests: Option<Vec<String>>,
+    /// The address git resolved `origin` to when it fetched.
+    pub remote_used: Option<crate::domain::secrets::RedactedUrl>,
     pub prepared_at: chrono::DateTime<Utc>,
 }
 
@@ -2968,6 +2989,8 @@ pub struct RunPush {
     pub branch: String,
     /// The binding's URL, with no user info.
     pub remote_url: String,
+    /// The address git resolved `origin` to for the push.
+    pub remote_used: Option<crate::domain::secrets::RedactedUrl>,
     /// The host's page of the branch.
     pub branch_url: String,
 }
@@ -3345,6 +3368,7 @@ impl RunRepositories for GitRepoService {
                     created,
                     removed,
                     tests,
+                    remote_used,
                 }) => {
                     info!(
                         run = %run,
@@ -3369,6 +3393,7 @@ impl RunRepositories for GitRepoService {
                         removed: kept,
                         removed_count,
                         tests: tests.clone(),
+                        remote_used,
                         prepared_at: Utc::now(),
                     });
                     let git_ref = match &binding.git_ref {
@@ -3615,6 +3640,7 @@ fn work_branch_in_dir(
     }
     own.keep_shallow()
         .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+    let remote_used = address_used(&remote);
 
     // Nothing reaches the remote from here on: the tree and its settings.
     let repo = git2::Repository::open(target_dir).map_err(git)?;
@@ -3700,6 +3726,7 @@ fn work_branch_in_dir(
         created: !on_remote,
         removed,
         tests,
+        remote_used,
     })
 }
 
@@ -4149,7 +4176,7 @@ pub(crate) fn push_to_remote(
     head: Option<&str>,
     credential: Option<ResolvedCredential>,
     ssh_host_keys: &[crate::domain::git_host_keys::SshHostKey],
-) -> Result<String, GitRepoError> {
+) -> Result<Reached<String>, GitRepoError> {
     let (url, credential) = clone_credential(repo_url.expose(), credential);
     let secrets = remote_secrets(&url, credential.as_ref());
     let pushed = (|| {
@@ -4187,8 +4214,8 @@ fn forget_remote_user_info(target_dir: &std::path::Path) {
 /// via `Cred::userpass_plaintext`, SSH via the shared
 /// [`attach_ssh_credentials`] helper (mode-`0600` tempfile, zeroize-on-
 /// drop).
-/// Returns the resolved `ref_name` so the service can emit
-/// [`GitRepoEvent::PushCompleted`] with the actual ref that was pushed.
+/// Returns the resolved `ref_name` and the address used so the service can
+/// emit [`GitRepoEvent::PushCompleted`] with what was pushed, and where.
 fn blocking_push(
     target_dir: &std::path::Path,
     url: &str,
@@ -4196,7 +4223,7 @@ fn blocking_push(
     head: Option<&str>,
     credential: Option<ResolvedCredential>,
     ssh_host_keys: Option<Vec<crate::domain::git_host_keys::SshHostKey>>,
-) -> Result<String, GitRepoError> {
+) -> Result<Reached<String>, GitRepoError> {
     let own = OwnRepository::beside(target_dir, url)
         .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
     let repo = own
@@ -4236,7 +4263,10 @@ fn blocking_push(
         credential,
         ssh_host_keys,
     )? {
-        Pushed::All => Ok(resolved_ref),
+        Pushed::All(remote_used) => Ok(Reached {
+            answer: resolved_ref,
+            remote_used,
+        }),
         Pushed::RefusedAt(_) => Err(GitRepoError::RemoteAhead {
             branch: resolved_ref,
         }),
@@ -4267,8 +4297,8 @@ fn source_of_push(
 
 /// How far a sequence of pushes went.
 enum Pushed {
-    /// Every push was accepted.
-    All,
+    /// Every push was accepted, at this address.
+    All(Option<crate::domain::secrets::RedactedUrl>),
     /// The push at this index was refused as not a fast-forward; none after
     /// it was attempted.
     RefusedAt(usize),
@@ -4366,7 +4396,7 @@ fn blocking_push_refs(
             )));
         }
     }
-    Ok(Pushed::All)
+    Ok(Pushed::All(address_used(&remote)))
 }
 
 /// Land the work branch `branch` of the working tree at `target_dir` on the
@@ -4385,7 +4415,7 @@ pub(crate) fn land_to_remote(
     head: Option<&str>,
     credential: Option<ResolvedCredential>,
     ssh_host_keys: &[crate::domain::git_host_keys::SshHostKey],
-) -> Result<String, GitRepoError> {
+) -> Result<Reached<String>, GitRepoError> {
     let (url, credential) = clone_credential(repo_url.expose(), credential);
     let secrets = remote_secrets(&url, credential.as_ref());
     let landed = (|| {
@@ -4411,7 +4441,10 @@ pub(crate) fn land_to_remote(
             credential,
             keys,
         )? {
-            Pushed::All => Ok(commit_sha),
+            Pushed::All(remote_used) => Ok(Reached {
+                answer: commit_sha,
+                remote_used,
+            }),
             Pushed::RefusedAt(0) => Err(GitRepoError::RemoteAhead {
                 branch: branch.to_string(),
             }),

@@ -475,7 +475,7 @@ async fn ready_binding(fx: &Fixture, owner: &str, label: &str) -> (GitRepoBindin
     let workdir = workdir_of(fx, &binding).await;
     init_working_repo(&workdir);
 
-    binding.complete_clone("0".repeat(40), 0);
+    binding.complete_clone("0".repeat(40), 0, None);
     // Drop the buffered events so tests only see what B2 emits next.
     binding.domain_events.clear();
     fx.binding_repo.save(&binding).await.unwrap();
