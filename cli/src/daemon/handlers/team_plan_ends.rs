@@ -7,15 +7,17 @@
 //!   with the day its plan ended and the day it closes, for any operator. Both
 //!   days are `null` until the daily job has stored them.
 //!
-//! The team itself is told by `GET /v1/colony/subscription`.
+//! The team itself is told by `GET /v1/colony/subscription`, and its owner by
+//! mail, which the web client sends.
 
 use std::sync::Arc;
 
 use aegis_orchestrator_core::application::team_plan_end::{
-    PlanEndStore, StripePlans, StripeSilent, TeamPlanEndJob,
+    OwnerNotice, PlanEnd, PlanEndStore, StripePlans, StripeSilent, TeamOwners, TeamPlanEndJob,
 };
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::repository::RepositoryError;
+use aegis_orchestrator_core::domain::team::Team;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_team_plan_end::PostgresPlanEndStore;
 use async_trait::async_trait;
 use axum::extract::State;
@@ -32,6 +34,7 @@ use crate::daemon::handlers::billing::{
     extract_tier_from_typed_subscription, stripe_client_from_config,
 };
 use crate::daemon::handlers::billing_time_limit::STRIPE_TIME_LIMIT;
+use crate::daemon::handlers::payment_notice;
 use crate::daemon::state::AppState;
 
 pub(crate) type TeamPlanEnds = Arc<dyn PlanEndStore>;
@@ -86,6 +89,41 @@ impl StripePlans for Stripe {
     }
 }
 
+/// The web client, which mails the owner of a team, once for each notice of
+/// one end, however often it is asked.
+struct WebClient {
+    url: Option<String>,
+    secret: Option<String>,
+}
+
+#[async_trait]
+impl TeamOwners for WebClient {
+    async fn tell(&self, team: &Team, end: &PlanEnd, notice: OwnerNotice) -> Result<(), String> {
+        let (Some(url), Some(secret)) = (&self.url, &self.secret) else {
+            return Err("this node knows no web client".to_string());
+        };
+        let kind = match notice {
+            OwnerNotice::PlanEnded => "plan_ended",
+            OwnerNotice::ClosesSoon => "closes_soon",
+        };
+        let notice = json!({
+            "user_id": team.owner_user_id,
+            "kind": kind,
+            "tenant_id": team.tenant_id.as_str(),
+            "team": team.display_name,
+            "ended_on": end.ended_on.to_string(),
+            "closes_on": end.closes_on.to_string(),
+        });
+        let status = payment_notice::post(url, secret, "team-plan-notice", &notice)
+            .await
+            .map_err(|e| e.to_string())?;
+        match status.is_success() {
+            true => Ok(()),
+            false => Err(format!("the web client answered {status}")),
+        }
+    }
+}
+
 /// Run the job once a day. A node with no database or no Stripe key has no
 /// job: it cannot know that a plan ended.
 pub(crate) fn run_every_day(state: &AppState) {
@@ -102,6 +140,10 @@ pub(crate) fn run_every_day(state: &AppState) {
     let job = TeamPlanEndJob::new(
         store,
         Arc::new(Stripe(client)),
+        Arc::new(WebClient {
+            url: state.zaru_url.clone(),
+            secret: state.zaru_internal_secret.clone(),
+        }),
         state.effective_tier_service.clone(),
         state.event_bus.clone(),
     );
@@ -115,6 +157,7 @@ pub(crate) fn run_every_day(state: &AppState) {
                     suspended = done.suspended,
                     paid_again = done.paid_again,
                     failed = done.failed,
+                    untold = done.untold,
                     "the ends of teams' plans were handled"
                 ),
                 Err(e) => tracing::error!(

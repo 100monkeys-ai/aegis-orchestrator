@@ -36,6 +36,24 @@ pub(crate) struct PaymentNotice {
     pub(crate) period_end: Option<i64>,
 }
 
+/// Post `notice` to one of the web client's internal routes; the status it
+/// answers.
+pub(super) async fn post(
+    url: &str,
+    secret: &str,
+    route: &str,
+    notice: &impl Serialize,
+) -> Result<reqwest::StatusCode, reqwest::Error> {
+    let answer = reqwest::Client::new()
+        .post(format!("{url}/api/internal/{route}"))
+        .bearer_auth(secret)
+        .timeout(TIME_LIMIT)
+        .json(notice)
+        .send()
+        .await?;
+    Ok(answer.status())
+}
+
 /// Send `notice` to the web client. An error is one that may pass. A node
 /// that knows no web client tells nobody.
 pub(crate) async fn send(
@@ -47,15 +65,9 @@ pub(crate) async fn send(
         return Ok(());
     };
     let step = "telling a person of a payment";
-    let answer = reqwest::Client::new()
-        .post(format!("{url}/api/internal/payment-notice"))
-        .bearer_auth(secret)
-        .timeout(TIME_LIMIT)
-        .json(notice)
-        .send()
+    let status = post(url, secret, "payment-notice", notice)
         .await
         .map_err(Unfinished::at(step))?;
-    let status = answer.status();
     if status.is_success() {
         return Ok(());
     }

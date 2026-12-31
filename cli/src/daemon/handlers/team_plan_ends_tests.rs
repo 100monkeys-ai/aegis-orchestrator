@@ -5,10 +5,8 @@
 
 use super::*;
 
-use aegis_orchestrator_core::application::team_plan_end::{Payments, PlanEnd};
+use aegis_orchestrator_core::application::team_plan_end::Payments;
 use aegis_orchestrator_core::domain::iam::AegisRole;
-use aegis_orchestrator_core::domain::repository::RepositoryError;
-use aegis_orchestrator_core::domain::team::Team;
 use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 
@@ -53,6 +51,64 @@ async fn stripe_answers_or_is_silent() {
     let stripe = Stripe(stand_in.client.clone());
     assert!(stripe.answers().await.is_ok());
     assert!(stripe.answers().await.is_err());
+}
+
+/// Whether the owner of a team was told, by the answers of a web client.
+async fn told(web: &mockito::Server, notice: OwnerNotice) -> bool {
+    let team = Team::provision("Acme".into(), "owner-1".into(), TenantTier::Business).unwrap();
+    let end = ThreeTeams::end(&team);
+    let client = WebClient {
+        url: Some(web.url()),
+        secret: Some("example".to_string()),
+    };
+    client.tell(&team, &end, notice).await.is_ok()
+}
+
+#[tokio::test]
+async fn the_web_client_is_sent_which_owner_to_tell_and_when_the_team_closes() {
+    for (notice, kind) in [
+        (OwnerNotice::PlanEnded, "plan_ended"),
+        (OwnerNotice::ClosesSoon, "closes_soon"),
+    ] {
+        let mut web = mockito::Server::new_async().await;
+        let sent = web
+            .mock("POST", "/api/internal/team-plan-notice")
+            .match_header("authorization", "Bearer example")
+            .match_body(mockito::Matcher::PartialJson(json!({
+                "user_id": "owner-1",
+                "kind": kind,
+                "team": "Acme",
+                "ended_on": "2027-01-01",
+                "closes_on": "2027-01-15",
+            })))
+            .with_status(200)
+            .create_async()
+            .await;
+        assert!(told(&web, notice).await, "{kind}");
+        sent.assert_async().await;
+    }
+}
+
+/// Any other answer leaves the owner untold, so the next day tries again.
+#[tokio::test]
+async fn an_owner_is_told_only_when_the_web_client_says_so() {
+    for status in [400, 401, 404, 502] {
+        let mut web = mockito::Server::new_async().await;
+        let _answer = web
+            .mock("POST", "/api/internal/team-plan-notice")
+            .with_status(status)
+            .create_async()
+            .await;
+        assert!(!told(&web, OwnerNotice::PlanEnded).await, "{status}");
+    }
+    let team = Team::provision("Acme".into(), "owner-1".into(), TenantTier::Business).unwrap();
+    let end = ThreeTeams::end(&team);
+    let nowhere = WebClient {
+        url: None,
+        secret: None,
+    };
+    let answer = nowhere.tell(&team, &end, OwnerNotice::PlanEnded).await;
+    assert!(answer.is_err());
 }
 
 /// Three teams: "Paid", whose last end the daily job has not closed yet,

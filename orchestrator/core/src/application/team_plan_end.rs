@@ -6,7 +6,8 @@
 //! A daily job looks at every team. When nothing pays for one (neither its
 //! owner's own subscription, nor its own, nor a plan an operator gave it), it
 //! stores the day, and from then on the team and the operators are told when
-//! the team closes. Only when that day has come, and nothing pays still, is
+//! the team closes, and its owner by mail, once at first and once more three
+//! days before. Only when that day has come, and nothing pays still, is
 //! the team suspended. When something pays again, the day is cleared and a
 //! suspended team goes on.
 //!
@@ -66,6 +67,14 @@ impl PlanEnd {
         }
     }
 
+    /// What the owner is told on the day `today` before the team closes.
+    fn notice(&self, today: NaiveDate) -> OwnerNotice {
+        match (self.closes_on - today).num_days() <= NOTICE_DAYS {
+            true => OwnerNotice::ClosesSoon,
+            false => OwnerNotice::PlanEnded,
+        }
+    }
+
     /// What the team is told.
     pub fn told(&self) -> Value {
         json!({
@@ -112,6 +121,23 @@ pub trait StripePlans: Send + Sync {
     async fn pays_for_a_team(&self, subscription: &str) -> Result<bool, StripeSilent>;
 }
 
+/// What the owner of a team is told of the end of its plan (E2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerNotice {
+    /// The plan ended, and the team closes on a day still some days away.
+    PlanEnded,
+    /// The team closes within [`NOTICE_DAYS`].
+    ClosesSoon,
+}
+
+/// The owners of teams.
+#[async_trait]
+pub trait TeamOwners: Send + Sync {
+    /// Tell the owner of `team`. The job asks on every day the notice holds,
+    /// so that one that failed is tried again; the owner gets it once.
+    async fn tell(&self, team: &Team, end: &PlanEnd, notice: OwnerNotice) -> Result<(), String>;
+}
+
 /// Why a day's run changed nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum DayWithoutActs {
@@ -131,6 +157,8 @@ pub struct DayDone {
     pub paid_again: usize,
     /// Teams that could not be changed; the next day tries again.
     pub failed: usize,
+    /// Owners who could not be told; the next day tries again.
+    pub untold: usize,
 }
 
 /// Who pays for a team, as the database and Stripe say together.
@@ -145,6 +173,7 @@ enum Standing {
 pub struct TeamPlanEndJob {
     store: Arc<dyn PlanEndStore>,
     stripe: Arc<dyn StripePlans>,
+    owners: Arc<dyn TeamOwners>,
     /// Recomputes the members' tiers after a team's status changed.
     tiers: Option<Arc<dyn EffectiveTierService>>,
     /// Tells every node that a team's status changed.
@@ -155,12 +184,14 @@ impl TeamPlanEndJob {
     pub fn new(
         store: Arc<dyn PlanEndStore>,
         stripe: Arc<dyn StripePlans>,
+        owners: Arc<dyn TeamOwners>,
         tiers: Option<Arc<dyn EffectiveTierService>>,
         bus: Arc<EventBus>,
     ) -> Self {
         Self {
             store,
             stripe,
+            owners,
             tiers,
             bus,
         }
@@ -259,9 +290,11 @@ impl TeamPlanEndJob {
                 "nothing pays for a team any more; it is told when it closes"
             );
             done.told += 1;
+            self.tell_owner(&team, &seen, today, done).await;
             return Ok(());
         };
         if today < open.closes_on {
+            self.tell_owner(&team, open, today, done).await;
             return Ok(());
         }
         team.suspend().map_err(RepositoryError::Unknown)?;
@@ -273,6 +306,19 @@ impl TeamPlanEndJob {
         );
         done.suspended += 1;
         Ok(())
+    }
+
+    /// An owner who cannot be told is counted, and holds nothing up: the
+    /// team's pages say the same.
+    async fn tell_owner(&self, team: &Team, end: &PlanEnd, today: NaiveDate, done: &mut DayDone) {
+        if let Err(e) = self.owners.tell(team, end, end.notice(today)).await {
+            warn!(
+                error = %e,
+                tenant_id = %team.tenant_id,
+                "a team's owner could not be told that its plan ended"
+            );
+            done.untold += 1;
+        }
     }
 
     async fn save(&self, team: &mut Team) -> Result<(), RepositoryError> {

@@ -17,7 +17,22 @@ struct World {
     end: Mutex<Option<PlanEnd>>,
     /// `None` when Stripe does not answer.
     stripe_says_paid: Mutex<Option<bool>>,
+    /// What the owner was told since it was last looked at.
+    notices: Mutex<Vec<OwnerNotice>>,
+    /// Set, the owner cannot be told.
+    owner_away: Mutex<bool>,
     bus: Arc<EventBus>,
+}
+
+#[async_trait]
+impl TeamOwners for World {
+    async fn tell(&self, _: &Team, _: &PlanEnd, notice: OwnerNotice) -> Result<(), String> {
+        if *self.owner_away.lock().unwrap() {
+            return Err("no connection".into());
+        }
+        self.notices.lock().unwrap().push(notice);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -72,15 +87,22 @@ impl World {
             }),
             end: Mutex::new(None),
             stripe_says_paid: Mutex::new(Some(false)),
+            notices: Mutex::default(),
+            owner_away: Mutex::new(false),
             bus: Arc::new(EventBus::new(16)),
         })
     }
 
     async fn run(self: &Arc<Self>, day: &str) -> Result<DayDone, DayWithoutActs> {
         let today = day.parse().unwrap();
-        TeamPlanEndJob::new(self.clone(), self.clone(), None, self.bus.clone())
+        let (store, stripe, owners) = (self.clone(), self.clone(), self.clone());
+        TeamPlanEndJob::new(store, stripe, owners, None, self.bus.clone())
             .run(today)
             .await
+    }
+
+    fn notices(&self) -> Vec<OwnerNotice> {
+        std::mem::take(&mut *self.notices.lock().unwrap())
     }
 
     fn pays(&self, paid: bool) {
@@ -121,6 +143,66 @@ async fn a_team_nothing_pays_for_is_told_first_and_suspended_on_the_fifteenth_da
     assert_eq!(world.run("2027-01-15").await.unwrap().suspended, 1);
     assert_eq!(world.status(), TeamStatus::Suspended);
     assert_eq!(world.run("2027-01-16").await.unwrap(), DayDone::default());
+}
+
+/// E2: that the plan ended, and from three days before the end that the team
+/// closes. The web client mails each of the two once.
+#[tokio::test]
+async fn the_owner_is_told_from_the_first_day_and_from_three_days_before_the_end() {
+    use OwnerNotice::{ClosesSoon, PlanEnded};
+    let world = World::unpaid();
+    for (day, told) in [
+        ("2027-01-01", vec![PlanEnded]),
+        ("2027-01-02", vec![PlanEnded]),
+        ("2027-01-11", vec![PlanEnded]),
+        ("2027-01-12", vec![ClosesSoon]),
+        ("2027-01-14", vec![ClosesSoon]),
+        ("2027-01-15", vec![]),
+        ("2027-01-16", vec![]),
+    ] {
+        world.run(day).await.unwrap();
+        assert_eq!(world.notices(), told, "{day}");
+    }
+
+    // An end counted from an earlier one can leave three days from its start.
+    let world = World::unpaid();
+    world.run("2027-01-01").await.unwrap();
+    world.pays(true);
+    world.run("2027-01-05").await.unwrap();
+    world.pays(false);
+    world.notices();
+    world.run("2027-01-20").await.unwrap();
+    assert_eq!(world.notices(), [ClosesSoon]);
+}
+
+#[tokio::test]
+async fn nobody_is_told_of_a_team_that_is_paid_for_or_may_be() {
+    let world = World::unpaid();
+    world.run("2027-01-01").await.unwrap();
+    assert_eq!(world.notices().len(), 1);
+    world.stripe(Some(true));
+    world.run("2027-01-02").await.unwrap();
+    world.stripe(None);
+    assert!(world.run("2027-01-03").await.is_err());
+    world.stripe(Some(false));
+    world.pays(true);
+    world.run("2027-01-04").await.unwrap();
+    let more = world.notices();
+    assert!(more.is_empty(), "{more:?}");
+}
+
+/// A mail that cannot be sent holds nothing up, and is tried the next day.
+#[tokio::test]
+async fn an_owner_who_could_not_be_told_is_told_the_next_day() {
+    let world = World::unpaid();
+    *world.owner_away.lock().unwrap() = true;
+    let first = world.run("2027-01-01").await.unwrap();
+    assert_eq!((first.told, first.untold, first.failed), (1, 1, 0));
+    assert_eq!(world.told(), days("2027-01-01", "2027-01-15"));
+
+    *world.owner_away.lock().unwrap() = false;
+    assert_eq!(world.run("2027-01-02").await.unwrap(), DayDone::default());
+    assert_eq!(world.notices(), [OwnerNotice::PlanEnded]);
 }
 
 /// Every node forgets what it remembers of the team at once.
