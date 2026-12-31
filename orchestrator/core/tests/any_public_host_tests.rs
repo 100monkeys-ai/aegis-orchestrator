@@ -180,6 +180,98 @@ fn a_node_that_names_none_still_starts() {
     node(false, "[]").expect("no context is opened");
 }
 
+/// aegis-architecture ITEM-584: a workflow that has an agent writes each
+/// reference out in full, whatever its step may reach.
+#[test]
+fn a_workflow_with_an_agent_writes_its_references_out_in_full() {
+    let parse = |network: &str, beside: &str, last: &str, reference: &str| {
+        WorkflowParser::parse_yaml(
+            &r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: beside-an-agent
+  version: "1.0.0"
+spec:
+  initial_state: FETCH
+  states:
+    FETCH:
+      kind: ContainerRun
+      name: fetch
+      image: "docker.io/library/alpine:3.20"
+      command: ["true"]
+      env: {TOKEN: "REFERENCE"}
+      network: NETWORK
+      BESIDE
+      transitions:
+        - condition: always
+          target: LAST
+    LAST: AFTER
+"#
+            .replace("REFERENCE", reference)
+            .replace("NETWORK", network)
+            .replace("BESIDE", beside)
+            .replace("AFTER", last),
+        )
+        .map_err(|e| e.to_string())
+    };
+    let plain = "shell: false";
+    let handler = "output_handler: {type: agent, agent_id: formatter}";
+    let note = "{kind: Action, action: update_blackboard, args: {note: done}, transitions: []}";
+    let agent = "{kind: Agent, agent: reviewer, input: \"review it\", transitions: []}";
+    let agents = "{kind: ParallelAgents, agents: [{agent: reviewer, input: \"review it\"}], consensus: {strategy: weighted_average}, transitions: []}";
+    let child = "{kind: Subworkflow, workflow_id: child-workflow, mode: blocking, result_key: child_output, transitions: []}";
+    let judged = "{kind: Action, action: workflow_create, args: {request: \"{}\"}, transitions: []}";
+    for (beside, last, has_an_agent) in [
+        (plain, note, false),
+        (handler, note, true),
+        (plain, agent, true),
+        (plain, agents, true),
+        (plain, child, true),
+        (plain, judged, true),
+    ] {
+        for network in [NAMED, ANY] {
+            parse(network, beside, last, "((secret.a#k))").expect(last);
+            let picked = parse(network, beside, last, "((secret.{{{input.name}}}))");
+            assert_eq!(picked.is_err(), has_an_agent, "{beside} {last} {network}");
+            if let Err(e) = picked {
+                assert!(e.contains("written out in full"), "{e}");
+                assert!(e.contains("TOKEN"), "{e}");
+            }
+        }
+    }
+}
+
+/// aegis-architecture ITEM-584: a variable whose secret the input picks holds
+/// no other template, whatever its step may reach; its step would be refused
+/// at every run.
+#[test]
+fn a_template_beside_a_secret_the_input_picks_is_refused() {
+    let parse = |value: &str| {
+        WorkflowParser::parse_yaml(&manifest(
+            ["null", NAMED, "null", NAMED],
+            [&format!("{{TOKEN: \"{value}\"}}"), "{}", "{}"],
+        ))
+        .map_err(|e| e.to_string())
+    };
+    for value in [
+        "https://{{input.host}}/((secret.{{{input.name}}}))",
+        "((secret.{{{input.name}}})){{{input.x}}}",
+        "{{#if input.c}}((secret.{{{input.name}}})){{/if}}",
+    ] {
+        let e = parse(value).expect_err(value);
+        assert!(e.contains("FETCH"), "{value}: {e}");
+        assert!(e.contains("TOKEN"), "{value}: {e}");
+        assert!(e.contains("variable of its own"), "{value}: {e}");
+    }
+    for value in [
+        "Bearer ((secret.{{{input.name}}}))",
+        "((secret.{{{input.name}}})):((secret.a#k))",
+        "https://{{input.host}}/((secret.a#k))",
+    ] {
+        parse(value).expect(value);
+    }
+}
+
 #[test]
 fn each_variable_of_an_open_step_that_holds_a_secret_is_named() {
     let wf = workflow(
@@ -217,13 +309,19 @@ fn a_template_beside_a_secret_of_an_open_step_is_refused() {
         "((secret.{{{{input.x}}}}#k))",
         "((secret.{{{input.x}}#k))",
         "((secret.{{{input.x}}}",
+        "((secret.{{{REVIEW.output}}}))",
     ] {
         let e = parse(ANY, value).expect_err(value);
         assert!(e.contains("FETCH"), "{value}: {e}");
         assert!(e.contains("TOKEN"), "{value}: {e}");
         assert!(e.contains("variable of its own"), "{value}: {e}");
-        // A step that names its hosts takes any of them.
-        parse(NAMED, value).expect(value);
+        // A step that names its hosts takes any template beside a reference,
+        // and inside one only a plain value of the run's input.
+        assert_eq!(
+            parse(NAMED, value).is_ok(),
+            value.contains("((secret.a#k))"),
+            "{value}"
+        );
     }
     for (value, references) in [
         ("((secret.a#k))", 1),

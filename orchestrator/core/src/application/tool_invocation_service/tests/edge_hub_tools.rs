@@ -1593,6 +1593,343 @@ spec:
     assert_eq!(seen.await.unwrap().len(), 1);
 }
 
+/// aegis-architecture ITEM-584: an edge step is given the secrets its run's
+/// manifest names in the same variable of its state, or of any edge step
+/// where the call names no state.
+#[tokio::test]
+async fn an_edge_steps_env_is_held_to_its_runs_manifest() {
+    use crate::application::tool_invocation_service::storage::{RunStep, RUN_STEP};
+    let (mut w, team, _gate, _roles, _host) = team_fleet_step_world().await;
+    let mut workflow = WorkflowParser::parse_yaml(
+        r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: edge-push
+  version: "1.0.0"
+spec:
+  initial_state: PUSH
+  states:
+    PUSH:
+      kind: Action
+      action: edge_fleet_invoke
+      args:
+        target: '"All"'
+        tool: cmd.run
+        args: '{"command":"make","env_additions":{"TOKEN":"((secret.registry/push#token))","NAME":"{{input.name}}"}}'
+      transitions:
+        - condition: always
+          target: PLAIN
+    PLAIN:
+      kind: Action
+      action: edge_fleet_invoke
+      args:
+        target: '"All"'
+        tool: cmd.run
+        args: '{"command":"make","env_additions":{"NAME":"{{input.name}}"}}'
+      transitions: []
+"#,
+    )
+    .unwrap();
+    workflow.tenant_id = team.clone();
+    let mut run = team_fleet_step_run(&w, &team, CAROL, None).await;
+    run.workflow_id = workflow.id;
+    w.runs.save_for_tenant(&team, &run).await.unwrap();
+    let token = json!({ "TOKEN": "((secret.registry/push#token))", "NAME": "x" });
+    let name = json!({ "NAME": "((secret.registry/push#token))" });
+    let plain = json!({ "NAME": "x" });
+    let other = json!({ "TOKEN": "((secret.registry/pull#token))", "NAME": "x" });
+    let step = |env: &serde_json::Value| {
+        let args = json!({ "command": "make", "env_additions": env }).to_string();
+        let step = json!({ "target": "\"All\"", "tool": "cmd.run", "args": args });
+        step.as_object().unwrap().clone()
+    };
+    let unread = w
+        .service
+        .refuse_undeclared_edge_env(&team, run.id.0, &step(&token))
+        .await;
+    assert!(unread.is_some(), "no manifest is read");
+
+    let workflows = InMemoryWorkflowRepository::new();
+    workflows.save_for_tenant(&team, &workflow).await.unwrap();
+    w.service = w.service.with_workflow_repository(Arc::new(workflows));
+    for (state, env, held) in [
+        (Some("PUSH"), &token, true),
+        (Some("PUSH"), &name, false),
+        (Some("PUSH"), &other, false),
+        (None, &other, false),
+        (Some("PLAIN"), &token, false),
+        (Some("PLAIN"), &plain, true),
+        (None, &token, true),
+        (None, &name, false),
+    ] {
+        let named = RunStep {
+            state: state.map(str::to_string),
+            action: "edge_fleet_invoke".to_string(),
+            arg_keys: None,
+        };
+        let args = step(env);
+        let refused = RUN_STEP
+            .scope(
+                named,
+                w.service
+                    .refuse_undeclared_edge_env(&team, run.id.0, &args),
+            )
+            .await;
+        assert_eq!(refused.is_none(), held, "{state:?} {env}");
+    }
+}
+
+/// aegis-architecture ITEM-584: a template inside an edge step's reference
+/// reads the run's input alone, or the workflow is not registered.
+#[test]
+fn an_edge_steps_reference_takes_only_a_template_of_the_input() {
+    for (inside, registers) in [
+        ("registry/push#token", true),
+        ("{{{input.name}}}", true),
+        ("{{{REVIEW.output}}}", false),
+    ] {
+        let parsed = WorkflowParser::parse_yaml(
+            &r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: edge-push-picked
+  version: "1.0.0"
+spec:
+  initial_state: PUSH
+  states:
+    PUSH:
+      kind: Action
+      action: edge_fleet_invoke
+      args:
+        target: '"All"'
+        tool: cmd.run
+        args: '{"command":"make","env_additions":{"TOKEN":"((secret.INSIDE))"}}'
+      transitions: []
+"#
+            .replace("INSIDE", inside),
+        );
+        assert_eq!(parsed.is_ok(), registers, "{inside}");
+    }
+}
+
+/// aegis-architecture ITEM-584: an edge step of a version stored before its
+/// registration looked at this is held to the same, and in a workflow that
+/// has an agent its reference is written out in full.
+#[test]
+fn a_stored_edge_steps_references_are_held_at_the_step() {
+    use crate::domain::workflow::{StateKind, StateName};
+    let note = "{kind: Action, action: update_blackboard, args: {note: done}, transitions: []}";
+    let agent = "{kind: Agent, agent: reviewer, input: \"review it\", transitions: []}";
+    let filled = json!({ "TOKEN": "((secret.registry/push#token))" });
+    for (last, inside, held) in [
+        (note, "{{{input.name}}}", true),
+        (note, "{{{LAST.output}}}", false),
+        (agent, "registry/push#token", true),
+        (agent, "{{{input.name}}}", false),
+    ] {
+        let mut workflow = WorkflowParser::parse_yaml(
+            &r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: edge-push-stored-before
+  version: "1.0.0"
+spec:
+  initial_state: PUSH
+  states:
+    PUSH:
+      kind: Action
+      action: edge_fleet_invoke
+      args:
+        target: '"All"'
+        tool: cmd.run
+        args: '{"command":"make"}'
+      transitions:
+        - condition: always
+          target: LAST
+    LAST: AFTER
+"#
+            .replace("AFTER", last),
+        )
+        .unwrap();
+        let push = StateName::new("PUSH").unwrap();
+        match &mut workflow.spec.states.get_mut(&push).unwrap().kind {
+            StateKind::Action { args, .. } => {
+                let reference = format!("((secret.{inside}))");
+                let step =
+                    json!({ "command": "make", "env_additions": { "TOKEN": reference } });
+                args.insert("args".to_string(), step.to_string());
+            }
+            _ => unreachable!("PUSH is an Action"),
+        }
+        for state in [Some("PUSH"), None] {
+            assert_eq!(
+                workflow.declares_edge_env(state, filled.as_object().unwrap()),
+                held,
+                "{inside} beside {last}"
+            );
+        }
+    }
+}
+
+/// aegis-architecture ITEM-584: an edge step's args are filled in as one
+/// text, so where the input picks a secret in it every other template is a
+/// plain value, and what a state wrote stands in two braces. It is held at
+/// registration, and at the step for a version stored before.
+#[test]
+fn an_edge_step_whose_input_picks_a_secret_takes_only_plain_templates() {
+    use crate::domain::workflow::{StateKind, StateName};
+    let manifest = |args: &str| {
+        r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: edge-push-plain
+  version: "1.0.0"
+spec:
+  initial_state: FETCH
+  states:
+    FETCH:
+      kind: Action
+      action: update_blackboard
+      args: {note: done}
+      transitions:
+        - condition: always
+          target: PUSH
+    PUSH:
+      kind: Action
+      action: edge_fleet_invoke
+      args:
+        target: '"All"'
+        tool: cmd.run
+        args: 'ARGS'
+      transitions: []
+"#
+        .replace("ARGS", args)
+    };
+    let filled = json!({ "TOKEN": "((secret.registry/push#token))" });
+    let picked = "((secret.{{{input.name}}}))";
+    let written = "((secret.registry/push#token))";
+    for (args, reference, held) in [
+        // A block opened in one field and closed in another.
+        (
+            r#"{"command":"{{#with FETCH.result}}make","env_additions":{"TOKEN":"REFERENCE"},"cwd":"{{/with}}"}"#,
+            picked,
+            false,
+        ),
+        (
+            r#"{"command":"{{~#with FETCH.result}}make","env_additions":{"TOKEN":"REFERENCE"},"cwd":"{{/with}}"}"#,
+            picked,
+            false,
+        ),
+        (
+            r#"{"command":"{{^FETCH.result}}make","env_additions":{"TOKEN":"REFERENCE"},"cwd":"{{/FETCH.result}}"}"#,
+            picked,
+            false,
+        ),
+        (
+            r#"{"command":"{{#with FETCH.result}}make","env_additions":{"TOKEN":"REFERENCE"},"cwd":"{{/with}}"}"#,
+            written,
+            true,
+        ),
+        // What a state wrote, with its quotes as they are and escaped.
+        (
+            r#"{"command":"make","env_additions":{"TOKEN":"REFERENCE","NOTE":"{{{FETCH.output}}}"}}"#,
+            picked,
+            false,
+        ),
+        (
+            r#"{"command":"make","env_additions":{"TOKEN":"REFERENCE","NOTE":"{{FETCH.output}}"}}"#,
+            picked,
+            true,
+        ),
+        (
+            r#"{"command":"make","env_additions":{"TOKEN":"REFERENCE","NOTE":"{{{input.note}}}"}}"#,
+            picked,
+            true,
+        ),
+        // A template beside the reference, in the same variable.
+        (
+            r#"{"command":"make","env_additions":{"TOKEN":"{{input.host}}/REFERENCE"}}"#,
+            picked,
+            false,
+        ),
+    ] {
+        let args = args.replace("REFERENCE", reference);
+        let parsed = WorkflowParser::parse_yaml(&manifest(&args));
+        assert_eq!(parsed.is_ok(), held, "{args} at registration");
+
+        let mut workflow =
+            WorkflowParser::parse_yaml(&manifest(r#"{"command":"make"}"#)).unwrap();
+        let push = StateName::new("PUSH").unwrap();
+        match &mut workflow.spec.states.get_mut(&push).unwrap().kind {
+            StateKind::Action { args: stored, .. } => {
+                stored.insert("args".to_string(), args.clone());
+            }
+            _ => unreachable!("PUSH is an Action"),
+        }
+        for state in [Some("PUSH"), None] {
+            assert_eq!(
+                workflow.declares_edge_env(state, filled.as_object().unwrap()),
+                held,
+                "{args} at the step"
+            );
+        }
+    }
+}
+
+/// aegis-architecture ITEM-584: a run's input names no secret of an edge
+/// step, whether it stands in a pipeline's file or was typed at a start; the
+/// workflow's manifest does.
+#[tokio::test]
+async fn a_runs_input_names_no_secret_of_an_edge_step() {
+    let (mut w, team, _gate, _roles, _host) = team_fleet_step_world().await;
+    let mut workflow = WorkflowParser::parse_yaml(
+        r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: edge-push-from-a-file
+  version: "1.0.0"
+spec:
+  initial_state: PUSH
+  states:
+    PUSH:
+      kind: Action
+      action: edge_fleet_invoke
+      args:
+        target: '"All"'
+        tool: cmd.run
+        args: '{"command":"make","env_additions":{"NAME":"{{input.name}}","NOTE":"{{input.manual.note}}"}}'
+      transitions: []
+"#,
+    )
+    .unwrap();
+    workflow.tenant_id = team.clone();
+    let workflows = InMemoryWorkflowRepository::new();
+    workflows.save_for_tenant(&team, &workflow).await.unwrap();
+    w.service = w.service.with_workflow_repository(Arc::new(workflows));
+    let named = "((secret.registry/push#token))";
+    let mut dispatched = started_by_ci(&team, workflow.id, carbon_run("manual", "trunk"));
+    dispatched.input = json!({ "name": named, "manual": { "note": named } });
+    let mut from_within = started_by_ci(&team, workflow.id, carbon_run("manual", "trunk"));
+    from_within.input = dispatched.input.clone();
+    from_within.seal_attestation = None;
+    for (run, variable) in [
+        (&dispatched, "NAME"),
+        (&dispatched, "NOTE"),
+        (&from_within, "NAME"),
+    ] {
+        w.runs.save_for_tenant(&team, run).await.unwrap();
+        let mut env = serde_json::Map::new();
+        env.insert(variable.to_string(), json!(named));
+        let args = json!({ "command": "make", "env_additions": env }).to_string();
+        let step = json!({ "target": "\"All\"", "tool": "cmd.run", "args": args });
+        let refused = w
+            .service
+            .refuse_undeclared_edge_env(&team, run.id.0, step.as_object().unwrap())
+            .await;
+        assert!(refused.is_some(), "{variable}");
+    }
+}
+
 /// ADR-157 D6, Placement: a workflow's step that would act on the host of
 /// the node running it is refused before the gate, with the reason and a
 /// `placement_refused` answer the worker re-places the step on; nothing

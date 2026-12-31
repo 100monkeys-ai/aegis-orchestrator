@@ -121,6 +121,9 @@ pub struct RunContainerStepUseCase {
     /// Who may read a team's secret values (aegis-architecture ITEM-40).
     /// Unset: no step of a team's run reads one.
     readers: std::sync::OnceLock<Arc<dyn crate::domain::workspace_secrets::SecretReaders>>,
+    /// What the runs' manifests declare for their steps. Unset: no step reads
+    /// a secret.
+    manifests: std::sync::OnceLock<Arc<dyn StepManifests>>,
     /// The deploy environments the runs' states name (Carbon Forge ADR-0217
     /// D3.9). The daemon always sets it. Unset: no step is held to one.
     environments: SharedEnvironments,
@@ -499,6 +502,85 @@ impl StepVolumes for WorkflowRunVolumes {
             crate::domain::volume::AccessMode::ReadOnly,
         );
         Ok(Some(mount.remote_path))
+    }
+}
+
+/// What a run's manifest declares for its steps.
+#[async_trait::async_trait]
+pub trait StepManifests: Send + Sync {
+    /// The env the manifest of the workflow run `run` declares for the step
+    /// `step` of `state`, its templates not filled in; empty for a step it
+    /// does not have. A manifest that cannot be read is a refusal, and so is
+    /// an env that names a secret in a way
+    /// [`crate::domain::workflow::Workflow::reference_refusal`] refuses.
+    async fn declared_env(
+        &self,
+        tenant: &crate::domain::tenant::TenantId,
+        run: uuid::Uuid,
+        state: &StateName,
+        step: &str,
+    ) -> Result<std::collections::HashMap<String, String>, String>;
+}
+
+/// [`StepManifests`] read from the run's record and its workflow's stored
+/// version.
+pub struct RecordedStepManifests {
+    executions: Arc<dyn WorkflowExecutionRepository>,
+    workflows: Arc<dyn crate::domain::repository::WorkflowRepository>,
+}
+
+impl RecordedStepManifests {
+    pub fn new(
+        executions: Arc<dyn WorkflowExecutionRepository>,
+        workflows: Arc<dyn crate::domain::repository::WorkflowRepository>,
+    ) -> Self {
+        Self {
+            executions,
+            workflows,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StepManifests for RecordedStepManifests {
+    async fn declared_env(
+        &self,
+        tenant: &crate::domain::tenant::TenantId,
+        run: uuid::Uuid,
+        state: &StateName,
+        step: &str,
+    ) -> Result<std::collections::HashMap<String, String>, String> {
+        let unread = |e: String| {
+            warn!(execution_id = %run, error = %e, "a run's manifest could not be read for its step's secrets");
+            "the manifest of the step's run could not be read, so its ((secret.…)) is not read"
+                .to_string()
+        };
+        let execution = self
+            .executions
+            .find_by_id_for_tenant(tenant, ExecutionId(run))
+            .await
+            .map_err(|e| unread(e.to_string()))?
+            .ok_or_else(|| unread("the run has no record".to_string()))?;
+        let workflow = self
+            .workflows
+            .find_by_id_for_tenant(tenant, execution.workflow_id)
+            .await
+            .map_err(|e| unread(e.to_string()))?
+            .ok_or_else(|| unread("the run's workflow has no record".to_string()))?;
+        let env = workflow
+            .container_step_env(state, step)
+            .cloned()
+            .unwrap_or_default();
+        match env
+            .values()
+            .find_map(|text| workflow.reference_refusal(text))
+        {
+            Some(reason) => Err(format!(
+                "the env of step {} {reason}, and register the workflow again",
+                state.as_str()
+            )),
+            None => Ok(env),
+        }
     }
 }
 
@@ -1037,6 +1119,7 @@ impl RunContainerStepUseCase {
             volumes: std::sync::OnceLock::new(),
             secrets: std::sync::OnceLock::new(),
             readers: std::sync::OnceLock::new(),
+            manifests: std::sync::OnceLock::new(),
             environments: Arc::new(std::sync::OnceLock::new()),
             files: std::sync::OnceLock::new(),
             rooms: std::sync::OnceLock::new(),
@@ -1147,6 +1230,13 @@ impl RunContainerStepUseCase {
         let _ = self.readers.set(readers);
     }
 
+    /// Where a run's manifest is read for the secrets its steps are given.
+    /// Wired once at startup; a second call is ignored. Unset, no step reads
+    /// one.
+    pub fn set_step_manifests(&self, manifests: Arc<dyn StepManifests>) {
+        let _ = self.manifests.set(manifests);
+    }
+
     /// Hold every step to its state's deploy environment (Carbon Forge
     /// ADR-0217 D3.9). Wired once at startup; a second call is ignored.
     pub fn set_state_environments(
@@ -1168,7 +1258,7 @@ impl RunContainerStepUseCase {
         std::collections::HashMap<crate::domain::workspace_secrets::SecretRef, String>,
         RunContainerStepError,
     > {
-        use crate::domain::workspace_secrets::{openings, references, render};
+        use crate::domain::workspace_secrets::{names_only_declared, openings, references, render};
         let holding: std::collections::BTreeMap<String, usize> = input
             .env
             .iter()
@@ -1226,8 +1316,30 @@ impl RunContainerStepUseCase {
         may_read_secrets(proposed.as_ref(), self.readers.get(), tenant, run)
             .await
             .map_err(RunContainerStepError::Refused)?;
+        // Every step is given the secrets its manifest names, whatever it may
+        // reach.
+        let Some(manifests) = self.manifests.get() else {
+            return Err(RunContainerStepError::Refused(
+                "this node cannot read the manifest of the step's run, so its ((secret.…)) is not read"
+                    .into(),
+            ));
+        };
+        let declared = manifests
+            .declared_env(tenant, run, &input.state_name, &input.name)
+            .await
+            .map_err(RunContainerStepError::Refused)?;
+        let state = input.state_name.as_str();
+        let text_of = |variable: &str| declared.get(variable).map_or("", String::as_str);
+        if let Some(variable) = holding.keys().find(|variable| {
+            !names_only_declared(text_of(variable.as_str()), &input.env[variable.as_str()])
+        }) {
+            return Err(RunContainerStepError::Refused(format!(
+                "variable {variable} of step {state} holds a ((secret.…)) that the workflow's manifest does not name there, and a run's input never names a secret: take the reference out of the input, write it in the manifest in the env of the step that uses it, with any other template in a variable of its own, and register the workflow again"
+            )));
+        }
         // Carbon Forge ADR-0217 D3.9: an environment's scoped secrets are
-        // read only by a state that entered it.
+        // read only by a state that entered it. Asked after the manifest, so
+        // it answers only for a secret the manifest names.
         if let Some(environments) = self.environments.get() {
             let paths: Vec<String> = wanted.iter().map(|r| r.path.clone()).collect();
             environments
@@ -2642,6 +2754,7 @@ mod tests {
                 .with_secrets(store.clone(), Arc::new(Proposed(false)));
             uc.set_step_networks(Arc::new(OpenNetwork(acknowledged)));
             uc.set_secret_readers(Arc::new(Readers(None)));
+            uc.set_step_manifests(declares(&[("TOKEN", "((secret.search/key#value))")]));
             let mut input = make_input("fetch");
             input.tenant_id = team.clone();
             input.env.insert("QUERY".into(), "rust".into());
@@ -2715,6 +2828,13 @@ mod tests {
                 .with_secrets(store.clone(), Arc::new(Proposed(false)));
             uc.set_step_networks(Arc::new(OpenNetwork(acknowledged)));
             uc.set_secret_readers(Arc::new(Readers(None)));
+            uc.set_step_manifests(declares(&[(
+                "TOKEN",
+                match acknowledged.len() {
+                    1 => "((secret.{{{input.name}}}))",
+                    _ => "((secret.a#k)):((secret.b#k))",
+                },
+            )]));
             let mut input = make_input("fetch");
             input.tenant_id = team.clone();
             input.env.insert("TOKEN".into(), value.to_string());
@@ -2916,6 +3036,471 @@ mod tests {
                 "{said}: its step that names a secret was not refused as a lane's"
             );
             assert!(host.recorded_configs().is_empty(), "{said}");
+        }
+    }
+
+    /// aegis-architecture ITEM-584: a step whose network names its hosts is
+    /// given the secrets its manifest names.
+    #[tokio::test]
+    async fn a_step_that_names_its_hosts_is_given_the_secrets_its_manifest_names() {
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        let at = crate::domain::workspace_secrets::SecretRef::parse("search/key#value")
+            .unwrap()
+            .location(&team);
+        store
+            .write_secret(
+                &at.effective_mount(),
+                at.path(),
+                HashMap::from([("value".to_string(), SensitiveString::new("k3y"))]),
+                &AccessContext::system("test"),
+            )
+            .await
+            .unwrap();
+        // What the manifest says of `QUERY`, `None` on a node that reads no
+        // manifest; what it is filled in as; what the step is given.
+        let named = "((secret.search/key#value))";
+        for (declared, filled, given) in [
+            (Some("{{input.query}}"), named, None),
+            (None, named, None),
+            (Some(named), named, Some("k3y")),
+            (Some("((secret.{{{input.name}}}))"), named, Some("k3y")),
+            (
+                Some("((secret.{{{input.name}}}))"),
+                "((secret.search/key#value)) ((secret.search/key#value))",
+                None,
+            ),
+            (
+                Some("{{input.host}}/((secret.search/key#value))"),
+                "h/((secret.search/key#value))",
+                Some("h/k3y"),
+            ),
+            (
+                Some("{{input.host}}/((secret.other#value))"),
+                "((secret.search/key#value))/((secret.other#value))",
+                None,
+            ),
+        ] {
+            let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                "fetch".to_string(),
+                vec![StubOutcome::Success(ok_result(0))],
+            )]));
+            let uc = placed(runner.clone()).with_secrets(store.clone(), Arc::new(Proposed(false)));
+            uc.set_secret_readers(Arc::new(Readers(None)));
+            if let Some(declared) = declared {
+                uc.set_step_manifests(declares(&[("QUERY", declared)]));
+            }
+            let mut input = make_input("fetch");
+            input.tenant_id = team.clone();
+            input.env.insert("QUERY".into(), filled.into());
+            let ran = uc.run(input).await;
+            let started = runner.recorded_configs();
+            match given {
+                Some(value) => {
+                    assert!(ran.is_ok(), "{declared:?} filled in as {filled} is refused");
+                    assert_eq!(started[0].env["QUERY"], value);
+                }
+                None => {
+                    assert!(
+                        matches!(&ran, Err(RunContainerStepError::Refused(s)) if s.contains("manifest")),
+                        "{declared:?} filled in as {filled} is not refused"
+                    );
+                    assert!(started.is_empty(), "no container runs");
+                }
+            }
+        }
+    }
+
+    /// A manifest that declares this env for every step.
+    struct Declares(HashMap<String, String>);
+
+    #[async_trait]
+    impl StepManifests for Declares {
+        async fn declared_env(
+            &self,
+            _tenant: &crate::domain::tenant::TenantId,
+            _run: uuid::Uuid,
+            _state: &StateName,
+            _step: &str,
+        ) -> Result<HashMap<String, String>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn declares(env: &[(&str, &str)]) -> Arc<Declares> {
+        Arc::new(Declares(
+            env.iter()
+                .map(|(variable, value)| (variable.to_string(), value.to_string()))
+                .collect(),
+        ))
+    }
+
+    /// The env is the one of the version the run was started with, for a
+    /// state's one step and for each of a parallel state's; a run with no
+    /// record has no manifest to read.
+    #[tokio::test]
+    async fn a_steps_declared_env_is_read_from_its_runs_version() {
+        use crate::domain::repository::WorkflowRepository;
+        use crate::domain::workflow::WorkflowExecution;
+        use crate::infrastructure::repositories::{
+            InMemoryWorkflowExecutionRepository, InMemoryWorkflowRepository,
+        };
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let mut workflow = WorkflowParser::parse_yaml(
+            r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: two-kinds
+  version: "1.0.0"
+spec:
+  initial_state: ONE
+  states:
+    ONE:
+      kind: ContainerRun
+      name: one
+      image: "docker.io/library/alpine:3.20"
+      command: ["true"]
+      env: {TOKEN: "((secret.one#k))"}
+      transitions:
+        - condition: always
+          target: BOTH
+    BOTH:
+      kind: ParallelContainerRun
+      completion: all_succeed
+      steps:
+        - name: left
+          image: "docker.io/library/alpine:3.20"
+          command: ["true"]
+          env: {TOKEN: "((secret.left#k))"}
+        - name: right
+          image: "docker.io/library/alpine:3.20"
+          command: ["true"]
+      transitions: []
+"#,
+        )
+        .unwrap();
+        workflow.tenant_id = team.clone();
+        let workflows = Arc::new(InMemoryWorkflowRepository::new());
+        workflows.save_for_tenant(&team, &workflow).await.unwrap();
+        let run = uuid::Uuid::new_v4();
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            ExecutionId(run),
+            serde_json::json!({}),
+            "zaru-pro".to_string(),
+        );
+        execution.tenant_id = team.clone();
+        let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        executions.save_for_tenant(&team, &execution).await.unwrap();
+        let manifests = RecordedStepManifests::new(executions, workflows);
+        for (state, step, token) in [
+            ("ONE", "one", Some("((secret.one#k))")),
+            ("BOTH", "left", Some("((secret.left#k))")),
+            ("BOTH", "right", None),
+            ("BOTH", "other", None),
+            ("NONE", "one", None),
+        ] {
+            let state = StateName::new(state).unwrap();
+            let env = manifests
+                .declared_env(&team, run, &state, step)
+                .await
+                .unwrap();
+            assert_eq!(
+                env.get("TOKEN").map(String::as_str),
+                token,
+                "{state}.{step}"
+            );
+        }
+        let state = StateName::new("ONE").unwrap();
+        assert!(manifests
+            .declared_env(&team, uuid::Uuid::new_v4(), &state, "one")
+            .await
+            .is_err());
+    }
+
+    /// aegis-architecture ITEM-584: a version stored before its registration
+    /// looked at this is held at the step, whatever the step may reach: a
+    /// template inside a reference reads the run's input alone, and none
+    /// stands there in a workflow that has an agent.
+    #[tokio::test]
+    async fn a_stored_versions_references_are_held_at_the_step() {
+        use crate::domain::repository::WorkflowRepository;
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::domain::workflow::{StateKind, WorkflowExecution};
+        use crate::infrastructure::repositories::{
+            InMemoryWorkflowExecutionRepository, InMemoryWorkflowRepository,
+        };
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        let at = crate::domain::workspace_secrets::SecretRef::parse("search/key#value")
+            .unwrap()
+            .location(&team);
+        store
+            .write_secret(
+                &at.effective_mount(),
+                at.path(),
+                HashMap::from([("value".to_string(), SensitiveString::new("k3y"))]),
+                &AccessContext::system("test"),
+            )
+            .await
+            .unwrap();
+        let named = "((secret.search/key#value))";
+        let picked = "((secret.{{{input.name}}}))";
+        let note = "{kind: Action, action: update_blackboard, args: {note: done}, transitions: []}";
+        let agent = "{kind: Agent, agent: reviewer, input: \"review it\", transitions: []}";
+        for (last, declared, given) in [
+            (note, picked, true),
+            (note, "((secret.{{{LAST.output}}}))", false),
+            (agent, named, true),
+            (agent, picked, false),
+        ] {
+            for open in [false, true] {
+                let mut workflow = WorkflowParser::parse_yaml(
+                    &r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: stored-before
+  version: "1.0.0"
+spec:
+  initial_state: BUILD
+  states:
+    BUILD:
+      kind: ContainerRun
+      name: fetch
+      image: "docker.io/library/alpine:3.20"
+      command: ["true"]
+      transitions:
+        - condition: always
+          target: LAST
+    LAST: AFTER
+"#
+                    .replace("AFTER", last),
+                )
+                .unwrap();
+                workflow.tenant_id = team.clone();
+                let build = StateName::new("BUILD").unwrap();
+                match &mut workflow.spec.states.get_mut(&build).unwrap().kind {
+                    StateKind::ContainerRun { env, .. } => {
+                        env.insert("TOKEN".into(), declared.into());
+                    }
+                    _ => unreachable!("BUILD is a ContainerRun"),
+                }
+                let workflows = Arc::new(InMemoryWorkflowRepository::new());
+                workflows.save_for_tenant(&team, &workflow).await.unwrap();
+                let run = uuid::Uuid::new_v4();
+                let mut execution = WorkflowExecution::new(
+                    &workflow,
+                    ExecutionId(run),
+                    serde_json::json!({ "name": "search/key#value" }),
+                    "zaru-pro".to_string(),
+                );
+                execution.tenant_id = team.clone();
+                let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+                executions.save_for_tenant(&team, &execution).await.unwrap();
+                let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                    "fetch".to_string(),
+                    vec![StubOutcome::Success(ok_result(0))],
+                )]));
+                let uc = RunContainerStepUseCase::new(runner.clone())
+                    .with_secrets(store.clone(), Arc::new(Proposed(false)));
+                if open {
+                    uc.set_step_networks(Arc::new(OpenNetwork(&["BUILD/TOKEN"])));
+                } else {
+                    uc.set_step_networks(Arc::new(OneNetwork));
+                }
+                uc.set_secret_readers(Arc::new(Readers(None)));
+                uc.set_step_manifests(Arc::new(RecordedStepManifests::new(executions, workflows)));
+                let mut input = make_input("fetch");
+                input.tenant_id = team.clone();
+                input.workflow_execution_id = Some(run);
+                input.env.insert("TOKEN".into(), named.into());
+                let ran = uc.run(input).await;
+                let started = runner.recorded_configs();
+                if given {
+                    assert!(ran.is_ok(), "{declared} beside {last}, open {open}, is refused");
+                    assert_eq!(started[0].env["TOKEN"], "k3y");
+                } else {
+                    assert!(
+                        matches!(&ran, Err(RunContainerStepError::Refused(s)) if s.contains("template")),
+                        "{declared} beside {last}, open {open}, is not refused"
+                    );
+                    assert!(started.is_empty(), "no container runs");
+                }
+            }
+        }
+    }
+
+    /// aegis-architecture ITEM-584: a run's input names no secret of its
+    /// steps, whoever started the run and wherever the input was written; the
+    /// workflow's manifest does, in the step that uses it.
+    #[tokio::test]
+    async fn a_runs_input_names_no_secret_of_its_steps() {
+        use crate::domain::repository::WorkflowRepository;
+        use crate::domain::seal_session::SealStartAttestation;
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::domain::workflow::WorkflowExecution;
+        use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+        use crate::infrastructure::repositories::{
+            InMemoryWorkflowExecutionRepository, InMemoryWorkflowRepository,
+        };
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        use serde_json::json;
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        let at = crate::domain::workspace_secrets::SecretRef::parse("search/key#value")
+            .unwrap()
+            .location(&team);
+        store
+            .write_secret(
+                &at.effective_mount(),
+                at.path(),
+                HashMap::from([("value".to_string(), SensitiveString::new("k3y"))]),
+                &AccessContext::system("test"),
+            )
+            .await
+            .unwrap();
+        let named = "((secret.search/key#value))";
+        let carbon = Some(("https://carbonforge.dev", true));
+        let file = json!({ "token": named });
+        let nested = json!({ "deploy": { "tokens": [named] } });
+        let manual = json!({ "manual": { "token": named } });
+        // What the manifest says of `TOKEN`; the run's input; the issuer of
+        // the workload that started it, and whether by an envelope of its
+        // own; the variable, and what it is filled in as.
+        let whole = file.to_string();
+        let whole_manual = manual.to_string();
+        for (declared, given_input, by, variable, filled) in [
+            // Written in a pipeline's file, and typed at its start.
+            ("{{input.token}}", &file, carbon, "TOKEN", named),
+            (
+                "{{{input.deploy.tokens.0}}}",
+                &nested,
+                carbon,
+                "TOKEN",
+                named,
+            ),
+            ("{{input.manual.token}}", &manual, carbon, "TOKEN", named),
+            // The whole input, which every ContainerRun step is given.
+            ("plain", &file, carbon, "INTENT_INPUTS", whole.as_str()),
+            (
+                "plain",
+                &manual,
+                carbon,
+                "INTENT_INPUTS",
+                whole_manual.as_str(),
+            ),
+            // A run started from within a run, one of another issuer's
+            // workload, and a person's.
+            (
+                "{{input.token}}",
+                &file,
+                Some(("https://carbonforge.dev", false)),
+                "TOKEN",
+                named,
+            ),
+            (
+                "{{input.token}}",
+                &file,
+                Some(("https://ci.example.com", true)),
+                "TOKEN",
+                named,
+            ),
+            ("{{input.token}}", &file, None, "TOKEN", named),
+        ] {
+            let mut workflow = WorkflowParser::parse_yaml(
+                &r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: from-a-file
+  version: "1.0.0"
+spec:
+  initial_state: BUILD
+  states:
+    BUILD:
+      kind: ContainerRun
+      name: fetch
+      image: "docker.io/library/alpine:3.20"
+      command: ["true"]
+      env: {TOKEN: "DECLARED"}
+      transitions: []
+"#
+                .replace("DECLARED", declared),
+            )
+            .unwrap();
+            workflow.tenant_id = team.clone();
+            let workflows = Arc::new(InMemoryWorkflowRepository::new());
+            workflows.save_for_tenant(&team, &workflow).await.unwrap();
+            let run = uuid::Uuid::new_v4();
+            let mut execution = WorkflowExecution::new(
+                &workflow,
+                ExecutionId(run),
+                given_input.clone(),
+                "zaru-pro".to_string(),
+            );
+            execution.tenant_id = team.clone();
+            if let Some((issuer, sealed)) = by {
+                execution.workload_initiator = Some(WorkloadInitiator {
+                    binding: MachineTokenBinding {
+                        id: uuid::Uuid::new_v4(),
+                        revision: 1,
+                    },
+                    issuer: uuid::Uuid::new_v4(),
+                    src: json!({
+                        "iss": issuer,
+                        "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:deploy",
+                        "run_event": "manual",
+                        "run_on": "trunk",
+                    }),
+                });
+                execution.seal_attestation = sealed.then(|| SealStartAttestation {
+                    session_id: "session-1".into(),
+                    envelope_digest: "00".repeat(32),
+                });
+            }
+            let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+            executions.save_for_tenant(&team, &execution).await.unwrap();
+            let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                "fetch".to_string(),
+                vec![StubOutcome::Success(ok_result(0))],
+            )]));
+            let uc = placed(runner.clone()).with_secrets(store.clone(), Arc::new(Proposed(false)));
+            uc.set_secret_readers(Arc::new(Readers(None)));
+            uc.set_step_manifests(Arc::new(RecordedStepManifests::new(executions, workflows)));
+            let mut input = make_input("fetch");
+            input.tenant_id = team.clone();
+            input.workflow_execution_id = Some(run);
+            input.env.insert(variable.into(), filled.into());
+            let ran = uc.run(input).await;
+            let started = runner.recorded_configs();
+            assert!(
+                matches!(
+                    &ran,
+                    Err(RunContainerStepError::Refused(s))
+                        if s.contains("a run's input never names a secret")
+                            && s.contains("in the env of the step that uses it")
+                ),
+                "{declared} of {given_input} by {by:?} is not refused, or not with where to name it"
+            );
+            assert!(started.is_empty(), "no container runs");
         }
     }
 
@@ -3325,6 +3910,16 @@ mod tests {
         uc.set_secret_readers(Arc::new(Readers(None)));
         let mut input = make_input("deploy");
         input.tenant_id = team;
+        uc.set_step_manifests(declares(&[
+            (
+                "CLOUDFLARE_API_TOKEN",
+                "((secret.cloudflare/zaru#api_token))",
+            ),
+            (
+                "DATABASE_URL",
+                "postgres://zaru:((secret.cloudflare/zaru#api_token))@db/zaru",
+            ),
+        ]));
         input.env.insert(
             "CLOUDFLARE_API_TOKEN".into(),
             "((secret.cloudflare/zaru#api_token))".into(),
@@ -3764,6 +4359,7 @@ spec:
             let uc = placed(runner.clone()).with_secrets(store, Arc::new(Proposed(false)));
             uc.set_secret_readers(Arc::new(Readers(None)));
             uc.set_state_environments(Arc::new(InEnvironment(environment)));
+            uc.set_step_manifests(declares(&[("T", "((secret.cloudflare/zaru#api_token))")]));
             let mut input = make_input("deploy");
             input.tenant_id = team.clone();
             if names_a_secret {
@@ -3781,6 +4377,43 @@ spec:
             );
             assert!(runner.recorded_configs().is_empty());
         }
+    }
+
+    /// aegis-architecture ITEM-584: what the manifest names is asked before
+    /// what an environment holds, so a reference it does not name is refused
+    /// in the same words whatever its path is scoped to.
+    #[tokio::test]
+    async fn a_reference_the_manifest_does_not_name_is_refused_before_its_scope() {
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let team =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let mut said = Vec::new();
+        for path in ["cloudflare/zaru", "cloudflare/other"] {
+            let store = Arc::new(SecretsManager::from_store(
+                Arc::new(TestSecretStore::new()),
+                Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+            ));
+            let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                "deploy".to_string(),
+                vec![StubOutcome::Success(ok_result(0))],
+            )]));
+            let uc = placed(runner.clone()).with_secrets(store, Arc::new(Proposed(false)));
+            uc.set_secret_readers(Arc::new(Readers(None)));
+            uc.set_state_environments(Arc::new(InEnvironment(Ok(None))));
+            uc.set_step_manifests(declares(&[("T", "{{input.t}}")]));
+            let mut input = make_input("deploy");
+            input.tenant_id = team.clone();
+            input
+                .env
+                .insert("T".into(), format!("((secret.{path}#api_token))"));
+            match uc.run(input).await {
+                Err(RunContainerStepError::Refused(sentence)) => said.push(sentence),
+                _ => panic!("{path} is not refused"),
+            }
+            assert!(runner.recorded_configs().is_empty(), "no container runs");
+        }
+        assert!(said[0].contains("manifest"), "{}", said[0]);
+        assert_eq!(said[0], said[1]);
     }
 
     /// Carbon Forge ADR-0229 D1.3: a shadow run, an automatic run of a tree
@@ -3861,6 +4494,10 @@ spec:
                 executions.clone(),
                 Arc::new(Admins(Vec::new())),
             )));
+            uc.set_step_manifests(declares(&[(
+                "CARBON_TOKEN",
+                "((secret.carbon-scm-site/carbon#read_token))",
+            )]));
             let mut input = make_input("drift");
             input.tenant_id = team.clone();
             input.workflow_execution_id = Some(run);
@@ -3987,6 +4624,7 @@ spec:
                 self.executions.clone(),
                 Arc::new(Admins(Vec::new())),
             )));
+            uc.set_step_manifests(declares(&[("TOKEN", "((secret.ci/registry#token))")]));
             uc
         }
 

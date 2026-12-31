@@ -512,6 +512,58 @@ impl Workflow {
         steps
     }
 
+    /// The env this version declares for the container step `step` of `state`,
+    /// its templates not filled in. A ContainerRun state has one step,
+    /// whatever it is called.
+    pub fn container_step_env(
+        &self,
+        state: &StateName,
+        step: &str,
+    ) -> Option<&HashMap<String, String>> {
+        match &self.spec.states.get(state)?.kind {
+            StateKind::ContainerRun { env, .. } => Some(env),
+            StateKind::ParallelContainerRun { steps, .. } => steps
+                .iter()
+                .find(|declared| declared.name == step)
+                .map(|declared| &declared.env),
+            _ => None,
+        }
+    }
+
+    /// Why a container step of this version may not name a secret as `text`,
+    /// the manifest's text of one of its variables, does; `None` where it may.
+    pub fn reference_refusal(&self, text: &str) -> Option<&'static str> {
+        reference_refusal(text, has_an_agent(&self.spec))
+    }
+
+    /// Whether `env`, the `env_additions` of a step on an edge with its
+    /// templates filled in, holds only the secrets this version names in the
+    /// same variables of the Action `state`. With no state given, one
+    /// `edge_fleet_invoke` of this version names them all.
+    pub fn declares_edge_env(
+        &self,
+        state: Option<&str>,
+        env: &serde_json::Map<String, serde_json::Value>,
+    ) -> bool {
+        self.spec
+            .states
+            .iter()
+            .filter(|(name, _)| state.is_none_or(|state| state == name.as_str()))
+            .any(|(_, found)| match &found.kind {
+                StateKind::Action {
+                    action: ActionName::EdgeFleetInvoke,
+                    args,
+                    ..
+                } => args
+                    .get("args")
+                    .is_some_and(|declared| {
+                        edge_reference_refusal(declared, has_an_agent(&self.spec)).is_none()
+                            && edge_env_names_only_declared(declared, env)
+                    }),
+                _ => false,
+            })
+    }
+
     /// The secrets of the steps and services that may reach any public host,
     /// one `<step>/<VARIABLE>` for each reference the variable's value holds:
     /// what a registration that acknowledged their warnings acknowledged.
@@ -618,6 +670,10 @@ impl Workflow {
         // of 2026-12-24, items 1 and 4)
         validate_networks(&spec)?;
         validate_open_secrets(&spec)?;
+
+        // Validate: the templates inside a step's references
+        // (aegis-architecture ITEM-584)
+        validate_reference_templates(&spec)?;
 
         // Validate: a step's cache and artifacts (AEGIS ADR-050, Update of
         // 2026-12-21, E7 and E8)
@@ -2335,6 +2391,31 @@ fn open_secrets(spec: &WorkflowSpec) -> BTreeMap<String, Vec<(String, String)>> 
     open
 }
 
+/// Whether each value of `env` holds only the references that `declared`, the
+/// manifest's text of an edge step's arguments, names in the same variable. A
+/// text that is JSON only once it is filled in is read as a whole.
+fn edge_env_names_only_declared(
+    declared: &str,
+    env: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    use crate::domain::workspace_secrets::names_only_declared;
+    let step: Option<serde_json::Value> = serde_json::from_str(declared).ok();
+    env.iter().all(|(variable, value)| {
+        let Some(filled) = value.as_str() else {
+            return true;
+        };
+        let text = match &step {
+            Some(step) => step
+                .get("env_additions")
+                .and_then(|env| env.get(variable))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+            None => declared,
+        };
+        names_only_declared(text, filled)
+    })
+}
+
 /// Registration refuses a variable of an open step that holds a secret and a
 /// template that is not a plain value inside the reference. Every reference
 /// of the manifest is then in the filled-in value too, so a step's start
@@ -2345,9 +2426,163 @@ fn validate_open_secrets(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
             if !crate::domain::workspace_secrets::templates_only_name_secrets(&value) {
                 return Err(WorkflowError::InvalidNetwork {
                     owner: format!("variable {variable} of {step}"),
-                    reason: "it holds a ((secret.…)) in a step that may reach any host, so a template in it may only be a plain {{name.path}} inside a closed reference: put any other template in a variable of its own".to_string(),
+                    reason: "it holds a ((secret.…)) in a step that may reach any host, so a template in it may only be a plain {{input.name}} inside a closed reference: put any other template in a variable of its own".to_string(),
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a run of `spec` gives anything to an agent: a state's own, the one
+/// that handles a state's output, a judge's, or one of a child workflow, whose
+/// states are not read here. Each kind is named, so that a new one is asked
+/// about. A step whose program starts an agent of its own, and a remote server
+/// that has one, are not known here.
+fn has_an_agent(spec: &WorkflowSpec) -> bool {
+    use crate::domain::output_handler::OutputHandlerConfig;
+    spec.states.values().any(|state| match &state.kind {
+        StateKind::Agent { .. }
+        | StateKind::ParallelAgents { .. }
+        | StateKind::Subworkflow { .. } => true,
+        StateKind::ContainerRun { output_handler, .. } => match output_handler {
+            Some(OutputHandlerConfig::Agent { .. }) => true,
+            Some(
+                OutputHandlerConfig::Container { .. }
+                | OutputHandlerConfig::McpTool { .. }
+                | OutputHandlerConfig::Webhook { .. },
+            )
+            | None => false,
+        },
+        StateKind::Action { action, .. } => match action {
+            ActionName::WorkflowCreate => true,
+            ActionName::UpdateBlackboard
+            | ActionName::RepositoryDiff
+            | ActionName::RepositoryCommit
+            | ActionName::RepositoryLand
+            | ActionName::ImageGenerate
+            | ActionName::TreeDiff
+            | ActionName::TreeWrite
+            | ActionName::DriftReport
+            | ActionName::TreeLand
+            | ActionName::TreeCut
+            | ActionName::ArchiveRender
+            | ActionName::ArchivePush
+            | ActionName::ArchiveDeployWait
+            | ActionName::AlertRaise
+            | ActionName::AlertResolve
+            | ActionName::HostStatePlan
+            | ActionName::HostStateApply
+            | ActionName::EdgeFleetInvoke
+            | ActionName::EdgeDaemonRelease
+            | ActionName::HttpCheck
+            | ActionName::ToolCall
+            | ActionName::ProviderStatePlan
+            | ActionName::ProviderStateApply
+            | ActionName::AgentCreate => false,
+        },
+        StateKind::System { .. }
+        | StateKind::Human { .. }
+        | StateKind::ParallelContainerRun { .. }
+        | StateKind::ImageBuild { .. } => false,
+    })
+}
+
+/// Why a step may not name a secret as `text`, the manifest's text of one
+/// variable, does, in a workflow that has an agent or none; `None` where it
+/// may. The run's input may choose the secret of a reference the manifest
+/// opens, only in a workflow that has no agent, and only where the variable
+/// holds no other template: its step is held to the number of references.
+fn reference_refusal(text: &str, has_an_agent: bool) -> Option<&'static str> {
+    use crate::domain::workspace_secrets::{
+        reference_templates, templates_only_name_secrets, ReferenceTemplates,
+    };
+    match reference_templates(text) {
+        ReferenceTemplates::None => None,
+        ReferenceTemplates::Input if !has_an_agent => (!templates_only_name_secrets(text)).then_some(
+            "holds a ((secret.…)) with a template inside it and another template beside it, which is refused at every run: put any other template in a variable of its own",
+        ),
+        ReferenceTemplates::Input => Some(
+            "holds a ((secret.…)) with a template inside it, and this workflow has an agent, so each reference is written out in full: write the secret's path and field in place of the template",
+        ),
+        ReferenceTemplates::Other => Some(
+            "holds a ((secret.…)) that is not closed, or with a template inside it that is not a plain {{input.name}}: only the run's input may choose a secret, never what a state wrote",
+        ),
+    }
+}
+
+/// [`reference_refusal`] for `text`, the manifest's text of an edge step's
+/// arguments. They are filled in as one text, so where the run's input
+/// chooses a secret in it, every other template is a plain value too, and
+/// each variable is held as a container step's is.
+fn edge_reference_refusal(text: &str, has_an_agent: bool) -> Option<&'static str> {
+    use crate::domain::workspace_secrets::{
+        only_plain_templates, reference_templates, ReferenceTemplates,
+    };
+    if has_an_agent || reference_templates(text) != ReferenceTemplates::Input {
+        return reference_refusal(text, has_an_agent);
+    }
+    if !only_plain_templates(text) {
+        return Some(
+            "holds a ((secret.…)) with a template inside it, so every other template in it is a plain value: no block, no helper, and only the run's input in three braces; write {{STATE.output}} in two",
+        );
+    }
+    let Ok(step) = serde_json::from_str::<serde_json::Value>(text) else {
+        return reference_refusal(text, has_an_agent);
+    };
+    let env = step.get("env_additions")?.as_object()?;
+    env.values()
+        .filter_map(serde_json::Value::as_str)
+        .find_map(|value| reference_refusal(value, has_an_agent))
+}
+
+/// Registration refuses a step, or a service, whose manifest names a secret in
+/// a way [`reference_refusal`] or [`edge_reference_refusal`] refuses.
+fn validate_reference_templates(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
+    let has_an_agent = has_an_agent(spec);
+    let mut names: Vec<&StateName> = spec.states.keys().collect();
+    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    for name in names {
+        let state = &spec.states[name];
+        let mut envs: Vec<(&str, &HashMap<String, String>)> = match &state.kind {
+            StateKind::ContainerRun { name, env, .. } => vec![(name.as_str(), env)],
+            StateKind::ParallelContainerRun { steps, .. } => steps
+                .iter()
+                .map(|step| (step.name.as_str(), &step.env))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for service in &state.services {
+            envs.push((service.name.as_str(), &service.env));
+        }
+        let mut refused: Vec<(String, &str)> = Vec::new();
+        for (step, env) in envs {
+            for (variable, text) in env {
+                if let Some(reason) = reference_refusal(text, has_an_agent) {
+                    refused.push((format!("variable {variable} of '{step}'"), reason));
+                }
+            }
+        }
+        if let StateKind::Action {
+            action: ActionName::EdgeFleetInvoke,
+            args,
+            ..
+        } = &state.kind
+        {
+            if let Some(reason) = args
+                .get("args")
+                .and_then(|text| edge_reference_refusal(text, has_an_agent))
+            {
+                refused.push(("the step's args".to_string(), reason));
+            }
+        }
+        // The first by name, so the same manifest is always refused with the
+        // same sentence.
+        if let Some((owner, reason)) = refused.into_iter().min() {
+            return Err(WorkflowError::InvalidContainerState {
+                state: name.clone(),
+                detail: format!("{owner} {reason}"),
+            });
         }
     }
     Ok(())

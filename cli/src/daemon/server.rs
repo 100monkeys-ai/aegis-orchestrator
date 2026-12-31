@@ -3013,6 +3013,14 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_step_files(step_files.clone()),
     );
     run_container_step_use_case.set_local_images(local_images.clone());
+    // aegis-architecture ITEM-584: what a step's own manifest names of the
+    // workspace's secrets is read from the version its run was started with.
+    run_container_step_use_case.set_step_manifests(Arc::new(
+        aegis_orchestrator_core::application::run_container_step::RecordedStepManifests::new(
+            workflow_execution_repo.clone(),
+            workflow_repo.clone(),
+        ),
+    ));
     // AEGIS ADR-050 E5: what a step prints is kept while it runs, in
     // PostgreSQL (migration 137), or in process on a node without one.
     let step_logs: Arc<dyn aegis_orchestrator_core::domain::step_log::StepLogs> = {

@@ -57,8 +57,36 @@ pub fn openings(text: &str) -> usize {
     text.matches(OPENING).count()
 }
 
+/// What the templates inside the references of a manifest's text read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceTemplates {
+    /// There are none: each reference is written out in full.
+    None,
+    /// The run's input, each as a plain `{{input.name}}`.
+    Input,
+    /// Anything else, or a reference is not closed.
+    Other,
+}
+
+/// What the templates inside the references of `text`, a value as a manifest
+/// declares it, read.
+pub fn reference_templates(text: &str) -> ReferenceTemplates {
+    let mut found = ReferenceTemplates::None;
+    for opened in text.split(OPENING).skip(1) {
+        match opened.split_once("))") {
+            Some((inside, _)) if only_plain_values(inside) => {
+                if inside.contains("{{") {
+                    found = ReferenceTemplates::Input;
+                }
+            }
+            _ => return ReferenceTemplates::Other,
+        }
+    }
+    found
+}
+
 /// Whether every template of `text`, a value as a manifest declares it, is a
-/// plain `{{name.path}}` or `{{{name.path}}}` between a reference's opening
+/// plain `{{input.name}}` or `{{{input.name}}}` between a reference's opening
 /// and the first `))` after it, and every reference is closed.
 pub fn templates_only_name_secrets(text: &str) -> bool {
     let mut rest = text;
@@ -74,9 +102,68 @@ pub fn templates_only_name_secrets(text: &str) -> bool {
     !rest.contains("{{")
 }
 
-/// Whether each template of `text` is a plain value: no block, no helper, no
-/// comment. A name with no path may be a helper's, so it is none.
+/// Whether `filled`, a value with its templates filled in, holds only the
+/// references that `declared`, the manifest's text of it, names. Where every
+/// template of `declared` only names a secret, those are as many as it opens,
+/// in its order, and each it writes out in full is the same; anywhere else,
+/// the ones it writes out in full.
+pub fn names_only_declared(declared: &str, filled: &str) -> bool {
+    let opened = openings(filled);
+    if opened == 0 {
+        return true;
+    }
+    if !templates_only_name_secrets(declared) {
+        return names_only_written(declared, filled);
+    }
+    let named = declared
+        .split(OPENING)
+        .skip(1)
+        .map(|opened| opened.split_once("))").map_or(opened, |(inside, _)| inside));
+    opened == openings(declared)
+        && references(filled).is_ok_and(|found| {
+            found.len() == opened
+                && found.iter().zip(named).all(|((_, reference), inside)| {
+                    inside.contains("{{")
+                        || SecretRef::parse(inside.trim()).as_ref() == Some(reference)
+                })
+        })
+}
+
+/// Whether every reference of `filled` is one that `text` writes out in full.
+fn names_only_written(text: &str, filled: &str) -> bool {
+    let written: Vec<SecretRef> = text
+        .split(OPENING)
+        .skip(1)
+        .filter_map(|opened| opened.split_once("))"))
+        .filter_map(|(inside, _)| SecretRef::parse(inside.trim()))
+        .collect();
+    references(filled).is_ok_and(|found| found.iter().all(|(_, r)| written.contains(r)))
+}
+
+/// Whether each template of `text` is a plain value of the run's input: no
+/// block, no helper, no comment, and nothing a state wrote. No state writes
+/// `input`: it is a reserved name.
 fn only_plain_values(text: &str) -> bool {
+    each_template_is(text, |names, _| reads_the_input(names))
+}
+
+/// Whether each template of `text`, which is filled in as a whole, is a plain
+/// value that leaves the rest of the text as it is written: the run's input,
+/// or any other value in two braces, whose quotes are escaped. No block, no
+/// helper and no comment.
+pub fn only_plain_templates(text: &str) -> bool {
+    each_template_is(text, |names, in_three_braces| {
+        reads_the_input(names) || (!in_three_braces && *names != ["else"])
+    })
+}
+
+fn reads_the_input(names: &[&str]) -> bool {
+    names.len() > 1 && names[0] == "input"
+}
+
+/// Whether each template of `text` is a dotted path of plain names that
+/// `admits`, given its names and whether it stands in three braces.
+fn each_template_is(text: &str, admits: impl Fn(&[&str], bool) -> bool) -> bool {
     let mut rest = text;
     while let Some((before, opened)) = rest.split_once("{{") {
         let (opened, close) = match opened.strip_prefix('{') {
@@ -87,14 +174,13 @@ fn only_plain_values(text: &str) -> bool {
             return false;
         };
         let names: Vec<&str> = path.trim().split('.').collect();
-        let plain = names.len() > 1
-            && names.iter().all(|name| {
-                !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-            });
-        if !plain || before.ends_with('\\') {
+        let plain = names.iter().all(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        });
+        if !plain || !admits(&names, close == "}}}") || before.ends_with('\\') {
             return false;
         }
         rest = after;
@@ -316,6 +402,62 @@ mod tests {
             "[secret deploy/key#pem]"
         );
         assert_eq!(scrub_lines("cab", &values), "cab");
+    }
+
+    /// aegis-architecture ITEM-584.
+    #[test]
+    fn a_filled_in_value_is_held_to_the_references_its_manifest_names() {
+        for (declared, filled, held) in [
+            ("((secret.a#k))", "((secret.a#k))", true),
+            ("{{input.x}}", "plain", true),
+            ("((secret.{{{input.x}}}))", "((secret.b/c#k))", true),
+            ("((secret.a#k)):((secret.b#k))", "((secret.a#k)):((secret.b#k))", true),
+            // A template outside the reference: what is written out stays.
+            (
+                "https://{{input.host}}/((secret.a#k))",
+                "https://h/((secret.a#k))",
+                true,
+            ),
+            ("{{#if input.x}}((secret.a#k)){{/if}}", "((secret.a#k))", true),
+            (
+                "((secret.{{{input.x}}})) ((secret.a#k))",
+                "((secret.c#k)) ((secret.a#k))",
+                true,
+            ),
+            // One written out in full is the same once filled in.
+            ("((secret.a#k))", "((secret.b#k))", false),
+            (
+                "((secret.{{{input.x}}})) ((secret.a#k))",
+                "((secret.a#k)) ((secret.c#k))",
+                false,
+            ),
+            // Inside a reference, a template reads the run's input alone.
+            ("((secret.{{{REVIEW.output}}}))", "((secret.a#k))", false),
+            ("{{input.x}}", "((secret.a#k))", false),
+            ("", "((secret.a#k))", false),
+            ("plain", "((secret.a#k))", false),
+            (
+                "((secret.{{{input.x}}}))",
+                "((secret.a#k)) ((secret.b#k))",
+                false,
+            ),
+            (
+                "https://{{input.host}}/((secret.a#k))",
+                "https://((secret.b#k))/((secret.a#k))",
+                false,
+            ),
+            (
+                "{{input.x}}((secret.a#k))",
+                "((secret.((secret.a#k))",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                names_only_declared(declared, filled),
+                held,
+                "{declared} filled in as {filled}"
+            );
+        }
     }
 
     #[test]

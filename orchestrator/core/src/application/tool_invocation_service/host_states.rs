@@ -1464,6 +1464,9 @@ impl ToolInvocationService {
         // AEGIS ADR-162 D10 (zaru ITEM-818): the values the step's env names
         // are read only now, past its approval, whose card and record keep
         // the references, and leave no trace in its answer.
+        if let Some(refused) = self.refuse_undeclared_edge_env(tenant, run, args).await {
+            return refused;
+        }
         let mut args = args.clone();
         let store = self.run_secrets.as_ref();
         let secrets = match super::edge_step_secrets::fill(store, tenant, run, &mut args).await {
@@ -1474,6 +1477,54 @@ impl ToolInvocationService {
             .placed_host_action(tenant, run, action, &args, principal)
             .await;
         super::edge_step_secrets::scrubbed(answer, &secrets)
+    }
+
+    /// The refusal of an edge step whose `env_additions` hold a secret that
+    /// its run's manifest does not name there, or `None` when it may go on
+    /// (aegis-architecture ITEM-584).
+    pub(super) async fn refuse_undeclared_edge_env(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+        args: &serde_json::Map<String, Value>,
+    ) -> Option<HostActionAnswer> {
+        let step = arg_json(args, "args")?;
+        let env = step.get("env_additions")?.as_object()?;
+        let names_a_secret = |text: &str| crate::domain::workspace_secrets::openings(text) > 0;
+        if !env.values().filter_map(Value::as_str).any(names_a_secret) {
+            return None;
+        }
+        let found = match (
+            self.workflow_execution_repo.as_ref(),
+            self.workflow_repository.as_ref(),
+        ) {
+            (Some(runs), Some(workflows)) => {
+                let run = crate::domain::execution::ExecutionId(run);
+                match runs.find_by_id_for_tenant(tenant, run).await {
+                    Ok(Some(found)) => workflows
+                        .find_by_id_for_tenant(tenant, found.workflow_id)
+                        .await
+                        .ok()
+                        .flatten(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(workflow) = found else {
+            return Some(HostActionAnswer::refused(
+                "the manifest of the step's run could not be read, so its ((secret.…)) is not read",
+            ));
+        };
+        let state = super::storage::RUN_STEP
+            .try_with(|step| step.state.clone())
+            .ok()
+            .flatten();
+        (!workflow.declares_edge_env(state.as_deref(), env)).then(|| {
+            HostActionAnswer::refused(
+                "the step's env_additions hold a ((secret.…)) that the workflow's manifest does not name there, and a run's input never names a secret: take the reference out of the input, write it in the manifest in the env_additions of the step that uses it, in full where the workflow has an agent, and register the workflow again",
+            )
+        })
     }
 
     /// Run a host action this node may run: its placement has been checked.
