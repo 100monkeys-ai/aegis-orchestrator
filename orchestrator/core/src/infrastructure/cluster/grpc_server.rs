@@ -909,16 +909,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
                 "the forward was issued {age} s from this node's clock (limit {FORWARD_MAX_AGE_SECS} s)"
             )));
         }
-        let caller: Option<crate::domain::iam::UserIdentity> =
-            if inner.caller_identity_json.is_empty() {
-                None
-            } else {
-                Some(
-                    serde_json::from_str(&inner.caller_identity_json).map_err(|_| {
-                        Status::invalid_argument("caller_identity_json is not an identity")
-                    })?,
-                )
-            };
+        let caller = forwarded_caller(&inner.caller_identity_json)?;
         let execution_id = ExecutionId::from_string(&inner.execution_id)
             .map_err(|_| Status::invalid_argument("Invalid execution_id"))?;
         let app_req = AppForwardExecutionRequest {
@@ -1321,5 +1312,80 @@ impl NodeClusterService for NodeClusterServiceHandler {
             qr_payload: issued.qr_payload.expose_owned(),
             command_hint: issued.command_hint.expose_owned(),
         }))
+    }
+}
+
+/// The caller a forwarded execution names (`caller_identity_json`), its tenant
+/// held to the slug rules a tenant is built with everywhere else. An empty
+/// string is no caller; JSON that is not an identity, or an identity whose
+/// tenant is not a valid slug, is `invalid_argument`.
+#[allow(clippy::result_large_err)]
+fn forwarded_caller(json: &str) -> Result<Option<crate::domain::iam::UserIdentity>, Status> {
+    use crate::domain::iam::IdentityKind;
+    if json.is_empty() {
+        return Ok(None);
+    }
+    let caller: crate::domain::iam::UserIdentity = serde_json::from_str(json)
+        .map_err(|_| Status::invalid_argument("caller_identity_json is not an identity"))?;
+    let tenant = match &caller.identity_kind {
+        IdentityKind::ConsumerUser { tenant_id, .. } | IdentityKind::Workload { tenant_id, .. } => {
+            tenant_id.as_str()
+        }
+        IdentityKind::TenantUser { tenant_slug } => tenant_slug.as_str(),
+        IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => {
+            return Ok(Some(caller));
+        }
+    };
+    if crate::domain::tenant::TenantId::from_realm_slug(tenant).is_err() {
+        return Err(Status::invalid_argument(
+            "caller_identity_json names a tenant that is not a valid tenant slug",
+        ));
+    }
+    Ok(Some(caller))
+}
+
+#[cfg(test)]
+mod forwarded_caller_tests {
+    use super::forwarded_caller;
+    use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+    use crate::domain::tenant::TenantId;
+
+    const PERSON: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn consumer() -> UserIdentity {
+        UserIdentity {
+            sub: PERSON.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Pro,
+                tenant_id: TenantId::for_consumer_user(PERSON).unwrap(),
+            },
+        }
+    }
+
+    /// A forwarded caller's tenant is held to the slug rules a tenant is built
+    /// with everywhere else (aegis-architecture ITEM-307). No identity is no
+    /// caller.
+    #[test]
+    fn a_forwarded_caller_names_a_valid_tenant_or_is_refused() {
+        let valid = serde_json::to_string(&consumer()).unwrap();
+        assert_eq!(forwarded_caller(&valid).unwrap(), Some(consumer()));
+        assert_eq!(forwarded_caller("").unwrap(), None);
+
+        let mut refused = vec!["not json".to_string()];
+        for slug in ["../other", "Bad Slug!", "", "a/b", "-x"] {
+            let mut caller = serde_json::to_value(consumer()).unwrap();
+            caller["identity_kind"]["ConsumerUser"]["tenant_id"] = slug.into();
+            refused.push(caller.to_string());
+            caller["identity_kind"] = serde_json::json!({ "TenantUser": { "tenant_slug": slug } });
+            refused.push(caller.to_string());
+        }
+        for json in refused {
+            let refusal = forwarded_caller(&json).expect_err(&json);
+            assert_eq!(refusal.code(), tonic::Code::InvalidArgument, "{json}");
+        }
     }
 }
