@@ -2004,13 +2004,17 @@ async fn a_server_is_moved_neither_into_nor_out_of_a_suspended_team() {
     vault.bindings.1.suspended.lock().unwrap().push(team);
     let listed = vault.listing.calls.load(Ordering::SeqCst);
 
-    for (stored, scope) in [
-        (&shared, CredentialScope::Personal),
-        (&own, CredentialScope::Team { team_id: team.0 }),
+    for (stored, actor, scope) in [
+        (
+            &shared,
+            person_in(ALICE, team_tenant(team)),
+            CredentialScope::Personal,
+        ),
+        (&own, alice(), CredentialScope::Team { team_id: team.0 }),
     ] {
         let refused = vault
             .service
-            .update_own_mcp_server(&alice(), &stored.id, to_scope(scope))
+            .update_own_mcp_server(&actor, &stored.id, to_scope(scope))
             .await
             .expect_err("a server was moved");
         assert_eq!(refused.sentence(), SUSPENDED);
@@ -2024,6 +2028,140 @@ async fn a_server_is_moved_neither_into_nor_out_of_a_suspended_team() {
         assert_eq!(kept.updated_at, stored.updated_at);
     }
     assert_eq!(vault.listing.calls.load(Ordering::SeqCst), listed);
+}
+
+// ------------------------------------------------------------------------
+// A team's server is reached by its id only in a call that acts in that
+// team's workspace (Zaru ADR-0085 S5; aegis-architecture ITEM-614).
+
+/// In any other workspace the id is answered as one that does not exist, to
+/// the team's members and administrators too, and the server is not dialled.
+#[tokio::test]
+async fn a_teams_server_is_reached_by_its_id_only_in_the_teams_workspace() {
+    use aegis_orchestrator_core::domain::credential::GrantTarget;
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let stored = stored_for_the_team(&vault, team).await;
+    let missing = CredentialBindingId::new();
+    let dialled = vault.listing.calls.load(Ordering::SeqCst);
+    let relabel = || UpdateOwnMcpServer {
+        label: Some("Renamed".to_string()),
+        ..Default::default()
+    };
+    let as_for = |answer: String, id: &CredentialBindingId| answer.replace(&id.to_string(), "<id>");
+
+    for user in [ALICE, CAROL, BOB] {
+        let own = person_in(user, tenant_of(user));
+        assert!(
+            vault
+                .service
+                .get_binding(&own, &stored.id)
+                .await
+                .expect("the vault answers")
+                .is_none(),
+            "{user} read it in their own workspace"
+        );
+        assert!(
+            matches!(
+                vault.service.own_mcp_tools(&own, &stored.id).await,
+                Err(OwnMcpRefusal::NotFound)
+            ),
+            "{user} listed its tools in their own workspace"
+        );
+        assert!(
+            matches!(
+                vault
+                    .service
+                    .update_own_mcp_server(&own, &stored.id, relabel())
+                    .await,
+                Err(OwnMcpRefusal::NotFound)
+            ),
+            "{user} edited it in their own workspace"
+        );
+
+        let unknown = vault
+            .service
+            .introspect_binding(&own, &missing)
+            .await
+            .map(|_| ())
+            .expect_err("an id that does not exist")
+            .to_string();
+        let unknown = as_for(unknown, &missing);
+        let listed_again = vault
+            .service
+            .introspect_binding(&own, &stored.id)
+            .await
+            .map(|_| ());
+        let replaced = vault
+            .service
+            .rotate_credential(&own, &stored.id, SensitiveString::new("fresh"))
+            .await
+            .map(|_| ());
+        let granted = vault
+            .service
+            .add_grant(&own, &stored.id, GrantTarget::AllAgents, user.to_string())
+            .await
+            .map(|_| ());
+        let removed = vault.service.revoke_binding(&own, &stored.id).await;
+        for (act, answer) in [
+            ("listed again", listed_again),
+            ("replaced", replaced),
+            ("granted", granted),
+            ("removed", removed),
+        ] {
+            match answer {
+                Ok(()) => panic!("{user}: it was {act} in their own workspace"),
+                Err(e) => assert_eq!(
+                    as_for(e.to_string(), &stored.id),
+                    unknown,
+                    "{user}: {act} is not answered as for an id that does not exist"
+                ),
+            }
+        }
+    }
+
+    assert_eq!(
+        vault.listing.calls.load(Ordering::SeqCst),
+        dialled,
+        "the team's server was dialled for a call outside its workspace"
+    );
+    assert_eq!(stored_value(&vault, stored.id).await, "sekret");
+    let kept = vault
+        .bindings
+        .find_by_id(&stored.id)
+        .await
+        .unwrap()
+        .expect("kept");
+    assert_eq!(kept.updated_at, stored.updated_at);
+    assert_eq!(kept.metadata.label, "Notes");
+    assert!(kept.grants.is_empty());
+
+    let member = person_in(BOB, team_tenant(team));
+    assert!(
+        vault
+            .service
+            .get_binding(&member, &stored.id)
+            .await
+            .expect("the vault answers")
+            .is_some(),
+        "a member does not read it in the team's workspace"
+    );
+    assert!(
+        vault
+            .service
+            .own_mcp_tools(&member, &stored.id)
+            .await
+            .is_ok(),
+        "a member does not list its tools in the team's workspace"
+    );
+    assert!(
+        vault
+            .service
+            .update_own_mcp_server(&person_in(CAROL, team_tenant(team)), &stored.id, relabel())
+            .await
+            .is_ok(),
+        "an administrator does not edit it in the team's workspace"
+    );
 }
 
 // ------------------------------------------------------------------------

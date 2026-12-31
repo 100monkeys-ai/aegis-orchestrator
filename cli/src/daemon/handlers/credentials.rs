@@ -3415,9 +3415,13 @@ mod tests {
             CredentialScope::Team {
                 team_id: uuid::Uuid::new_v4(),
             },
+            // Each caller acts in their own workspace here, where a team's
+            // binding is not reached by its id, by a member or an
+            // administrator of the team either (Zaru ADR-0085 S5).
             &[
                 ("non-member", consumer("outsider-sub"), false, false),
-                ("team-member", consumer("team-member-sub"), true, false),
+                ("team-member", consumer("team-member-sub"), false, false),
+                ("team-admin", consumer("team-admin-sub"), false, false),
             ],
         )
         .await;
@@ -3429,8 +3433,11 @@ mod tests {
         );
     }
 
+    /// The team's binding lies in its owner's own workspace in this fixture,
+    /// where its owner reaches it; the team's members reach a team's binding
+    /// in the team's workspace (`own_mcp_route_tests`).
     #[tokio::test]
-    async fn credential_bindings_by_id_serve_owner_team_managers_and_writing_operators() {
+    async fn credential_bindings_by_id_serve_the_owner_and_writing_operators() {
         let personal = check(
             CredentialScope::Personal,
             &[
@@ -3449,10 +3456,7 @@ mod tests {
             CredentialScope::Team {
                 team_id: uuid::Uuid::new_v4(),
             },
-            &[
-                ("owner", consumer(OWNER), true, true),
-                ("team-admin", consumer("team-admin-sub"), true, true),
-            ],
+            &[("owner", consumer(OWNER), true, true)],
         )
         .await;
         let failures: Vec<String> = personal.into_iter().chain(team).collect();
@@ -6452,6 +6456,112 @@ mod own_mcp_route_tests {
                 "an administrator's {method} {suffix} answered {status} {answer}"
             );
         }
+    }
+
+    /// A server shared with a team is read, edited and listed in the team's
+    /// workspace. In their own workspace its members, the administrator who
+    /// added it included, are answered as for an id that does not exist, and
+    /// the server is not dialled (Zaru ADR-0085 S5).
+    #[tokio::test]
+    async fn a_teams_server_is_answered_by_its_id_only_in_the_teams_workspace() {
+        let vault = vault().await;
+        let ws = workspace(&vault);
+        let id = added(&vault, "admin-token", None, "acme").await;
+        let (status, answer) = call(
+            &vault,
+            Method::PATCH,
+            &format!("/v1/credentials/{id}"),
+            Some(json!({"scope": "team", "team_id": vault.team.id.0})),
+            "admin-token",
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "the server was not shared: {answer}");
+        assert_eq!(row(&vault, &id).await.tenant_id, vault.team.tenant_id);
+        let missing = uuid::Uuid::new_v4().to_string();
+        let dialled = vault.listing.seen.lock().unwrap().len();
+
+        for token in ["admin-token", "member-token"] {
+            for (method, suffix, body) in [
+                (Method::GET, "", None),
+                (Method::GET, "/tools", None),
+                (Method::GET, "/grants", None),
+                (Method::PATCH, "", Some(json!({"label": "Mine now"}))),
+                (Method::POST, "/rotate", Some(json!({"value": "other"}))),
+                (
+                    Method::POST,
+                    "/grants",
+                    Some(json!({"target_type": "all_agents"})),
+                ),
+                (Method::DELETE, "", None),
+            ] {
+                let (status, answer) = call(
+                    &vault,
+                    method.clone(),
+                    &format!("/v1/credentials/{id}{suffix}"),
+                    body.clone(),
+                    token,
+                    None,
+                )
+                .await;
+                let refused = call(
+                    &vault,
+                    method.clone(),
+                    &format!("/v1/credentials/{missing}{suffix}"),
+                    body,
+                    token,
+                    None,
+                )
+                .await;
+                assert_eq!(
+                    (status, answer.to_string().replace(&id, "<id>")),
+                    (refused.0, refused.1.to_string().replace(&missing, "<id>")),
+                    "{token}: {method} {suffix} in their own workspace"
+                );
+                assert!(
+                    !(200..300).contains(&status),
+                    "{token}: {method} {suffix} in their own workspace"
+                );
+            }
+        }
+        assert_eq!(
+            vault.listing.seen.lock().unwrap().len(),
+            dialled,
+            "the team's server was dialled for a call outside its workspace"
+        );
+        let kept = row(&vault, &id).await;
+        assert_eq!(kept.metadata.label, "Notes");
+        assert!(kept.grants.is_empty());
+
+        for suffix in ["", "/tools"] {
+            let (status, answer) = call(
+                &vault,
+                Method::GET,
+                &format!("/v1/credentials/{id}{suffix}"),
+                None,
+                "member-token",
+                Some(&ws),
+            )
+            .await;
+            assert_eq!(
+                status, 200,
+                "a member's GET {suffix} in the team's workspace: {answer}"
+            );
+        }
+        let (status, answer) = call(
+            &vault,
+            Method::PATCH,
+            &format!("/v1/credentials/{id}"),
+            Some(json!({"label": "Renamed"})),
+            "admin-token",
+            Some(&ws),
+        )
+        .await;
+        assert_eq!(
+            status, 200,
+            "an administrator's edit in the team's workspace: {answer}"
+        );
+        assert_eq!(row(&vault, &id).await.metadata.label, "Renamed");
     }
 
     #[tokio::test]

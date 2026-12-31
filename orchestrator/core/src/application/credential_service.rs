@@ -3979,7 +3979,10 @@ impl StandardCredentialManagementService {
         }
     }
 
-    /// Whether `actor` may perform `access` on `binding`.
+    /// Whether `actor` may perform `access` on `binding`. A binding is reached
+    /// in the workspace it belongs to: a person's own and a tenant's in the
+    /// tenant it is stored in, a team's in that team's workspace (Zaru
+    /// ADR-0085 S5).
     async fn may_access(
         &self,
         actor: &CredentialActor,
@@ -4007,6 +4010,14 @@ impl StandardCredentialManagementService {
         let CredentialScope::Team { team_id } = binding.scope else {
             return Ok(false);
         };
+        // A team's binding is the team's in the team's workspace and in no
+        // other: a member who acts in their own workspace, or in another
+        // team's, is answered as for an id that does not exist.
+        let teams_workspace =
+            crate::domain::own_mcp::scope_owner_id(&binding.scope, user_id, tenant_id);
+        if tenant_id.as_str() != teams_workspace {
+            return Ok(false);
+        }
         let Some(memberships) = self.membership_repo.as_ref() else {
             return Ok(false);
         };
@@ -6895,9 +6906,20 @@ mod tier_limit_tests {
         }
         // Every person is on Free here, and the team is a Business team.
         let service = service(ZaruTier::Free, bindings.clone());
-        let admin = CredentialActor::User {
+        // The team's credential is granted in the team's workspace and in no
+        // other (Zaru ADR-0085 S5).
+        let elsewhere = CredentialActor::User {
             user_id: PERSON.to_string(),
             tenant_id: tenant(),
+        };
+        service
+            .add_grant(&elsewhere, &id, GrantTarget::AllAgents, PERSON.to_string())
+            .await
+            .expect_err("the team's credential was granted outside the team's workspace");
+        assert!(bindings.0.lock().unwrap()[0].grants.is_empty());
+        let admin = CredentialActor::User {
+            user_id: PERSON.to_string(),
+            tenant_id: TenantId::new(format!("t-{TEAM}")).expect("a team's tenant"),
         };
         service
             .add_grant(&admin, &id, GrantTarget::AllAgents, PERSON.to_string())
