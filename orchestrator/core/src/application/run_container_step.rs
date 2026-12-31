@@ -144,6 +144,9 @@ pub struct RunContainerStepUseCase {
     /// image (aegis-architecture ITEM-287). Unset: a step naming an image
     /// only the store holds is refused.
     local_images: std::sync::OnceLock<Arc<dyn crate::domain::image_build::LocalImages>>,
+    /// The steps in progress here, which their run's end ends, and the runs
+    /// that ended last, which start no more steps.
+    steps: parking_lot::Mutex<StepsOfRuns>,
 }
 
 /// The id a step's volumes are registered and mounted under, its own. The
@@ -1289,7 +1292,104 @@ impl StepAttachments for WorkflowRunAttachments {
     }
 }
 
+/// The refusal of a step whose run has ended: completed, failed or cancelled.
+pub const RUN_HAS_ENDED: &str = "the run has ended, so it runs no more steps";
+
+/// How many ended runs are remembered, so that a step asked for late is
+/// refused. Far more than end while a request is on its way.
+const ENDED_RUNS_KEPT: usize = 1024;
+
+/// The runs with a step in progress here, and the runs that ended last.
+#[derive(Default)]
+struct StepsOfRuns {
+    /// Each run with a step in progress: how many, and where they hear of the
+    /// run's end.
+    in_progress: std::collections::HashMap<uuid::Uuid, (usize, tokio::sync::watch::Sender<bool>)>,
+    /// The runs that ended last, the oldest first.
+    ended: std::collections::VecDeque<uuid::Uuid>,
+}
+
+/// One step in progress, until it is dropped.
+struct StepInProgress<'a> {
+    steps: &'a parking_lot::Mutex<StepsOfRuns>,
+    run: uuid::Uuid,
+    run_ended: tokio::sync::watch::Receiver<bool>,
+}
+
+impl<'a> StepInProgress<'a> {
+    /// `None` when `run` has ended.
+    fn begin(steps: &'a parking_lot::Mutex<StepsOfRuns>, run: uuid::Uuid) -> Option<Self> {
+        let mut kept = steps.lock();
+        if kept.ended.contains(&run) {
+            return None;
+        }
+        let (count, told) = kept
+            .in_progress
+            .entry(run)
+            .or_insert_with(|| (0, tokio::sync::watch::channel(false).0));
+        *count += 1;
+        let run_ended = told.subscribe();
+        drop(kept);
+        Some(Self {
+            steps,
+            run,
+            run_ended,
+        })
+    }
+
+    /// Answers once the step's run has ended.
+    async fn run_ended(&mut self) {
+        // Its sender is kept for as long as this step is counted.
+        if self.run_ended.wait_for(|ended| *ended).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl Drop for StepInProgress<'_> {
+    fn drop(&mut self) {
+        let mut kept = self.steps.lock();
+        let none_left = match kept.in_progress.get_mut(&self.run) {
+            Some((count, _)) => {
+                *count = count.saturating_sub(1);
+                *count == 0
+            }
+            None => false,
+        };
+        if none_left {
+            kept.in_progress.remove(&self.run);
+        }
+    }
+}
+
 impl RunContainerStepUseCase {
+    /// The run `run` has ended: completed, failed or cancelled. Each of its
+    /// steps in progress here ends as one whose caller went away does, so its
+    /// container is removed and what it held is let go of; a step asked for
+    /// afterwards is refused; and what a dead core left for the run is
+    /// removed. Called before the run's networks are removed. Answers how
+    /// many of its steps were in progress here.
+    pub async fn end_run(&self, run: uuid::Uuid) -> usize {
+        let in_progress = {
+            let mut kept = self.steps.lock();
+            if !kept.ended.contains(&run) {
+                kept.ended.push_back(run);
+                if kept.ended.len() > ENDED_RUNS_KEPT {
+                    kept.ended.pop_front();
+                }
+            }
+            match kept.in_progress.get(&run) {
+                Some((count, told)) => {
+                    told.send_replace(true);
+                    *count
+                }
+                None => 0,
+            }
+        };
+        self.remove_left_of(run).await;
+        in_progress
+    }
+
     pub fn new(runner: Arc<dyn ContainerStepRunner>) -> Self {
         Self {
             runner,
@@ -1307,6 +1407,7 @@ impl RunContainerStepUseCase {
             networks: std::sync::OnceLock::new(),
             logs: std::sync::OnceLock::new(),
             local_images: std::sync::OnceLock::new(),
+            steps: parking_lot::Mutex::default(),
         }
     }
 
@@ -1700,6 +1801,11 @@ impl RunContainerStepUseCase {
                 .map_err(RunContainerStepError::Refused)?,
             None => None,
         };
+        // After its room: a step that waited for it past its run's end is
+        // refused here.
+        let Some(mut in_progress) = StepInProgress::begin(&self.steps, run) else {
+            return Err(RunContainerStepError::Refused(RUN_HAS_ENDED.to_string()));
+        };
         // An error leaves the container as it is: it goes on, and so does its
         // log.
         let left = self
@@ -1761,13 +1867,24 @@ impl RunContainerStepUseCase {
             secrets: Default::default(),
             log: log.clone(),
         };
-        let result = match step_run_ca(networks.as_ref(), run, &input, &endpoint).await {
-            Ok(run_ca) => {
-                let placed = (&endpoint, run_ca);
-                self.run_attempts(input, start, placed, environment.as_deref(), earlier)
-                    .await
+        let attempts = async {
+            match step_run_ca(networks.as_ref(), run, &input, &endpoint).await {
+                Ok(run_ca) => {
+                    let placed = (&endpoint, run_ca);
+                    self.run_attempts(input, start, placed, environment.as_deref(), earlier)
+                        .await
+                }
+                Err(refusal) => Err(RunContainerStepError::Refused(refusal)),
             }
-            Err(refusal) => Err(RunContainerStepError::Refused(refusal)),
+        };
+        // Its run's end ends the step as a caller that goes away does: what
+        // was running it is dropped, so its container is removed and what it
+        // held is let go of, and it is not tried again.
+        let result = tokio::select! {
+            result = attempts => result,
+            () = in_progress.run_ended() => {
+                Err(RunContainerStepError::Refused(RUN_HAS_ENDED.to_string()))
+            }
         };
         networks.release_step(run, &endpoint).await;
         match &result {
@@ -1971,8 +2088,8 @@ impl RunContainerStepUseCase {
     }
 
     /// Remove what a dead core left for the run `run`: its steps' containers.
-    /// Called at the run's end, before its networks are removed.
-    pub async fn remove_left_of(&self, run: uuid::Uuid) {
+    /// Part of the run's end, [`Self::end_run`].
+    async fn remove_left_of(&self, run: uuid::Uuid) {
         let _one_at_a_time = self.left.lock().await;
         for left in self.runner.left_steps(run).await {
             self.runner.remove_left(&left).await;
@@ -6942,6 +7059,117 @@ spec:
             "a step's events do not name its run"
         );
         assert_eq!(registry.count(), 0, "a registration outlived its step");
+    }
+
+    /// Runs each step until its caller goes away, as an engine does: the
+    /// container is there for as long as the call is.
+    #[derive(Default)]
+    struct UntilLetGo {
+        running: Arc<Mutex<Vec<ExecutionId>>>,
+        starts: std::sync::atomic::AtomicUsize,
+    }
+
+    /// A container of [`UntilLetGo`], gone when it is dropped.
+    struct Running(Arc<Mutex<Vec<ExecutionId>>>, ExecutionId);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().retain(|step| *step != self.1);
+        }
+    }
+
+    impl UntilLetGo {
+        fn starts(&self) -> usize {
+            self.starts.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn runs(&self, step: ExecutionId) -> bool {
+            self.running.lock().unwrap().contains(&step)
+        }
+    }
+
+    #[async_trait]
+    impl ContainerStepRunner for UntilLetGo {
+        async fn run_step(
+            &self,
+            config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            self.running.lock().unwrap().push(config.execution_id);
+            let _container = Running(self.running.clone(), config.execution_id);
+            self.starts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    /// A run ends, cancelled say, while this node runs a step of it: the step
+    /// ends with it, its container gone, and is not tried again. Another
+    /// run's step goes on.
+    #[tokio::test]
+    async fn a_runs_end_ends_its_step_in_progress_and_no_other_runs() {
+        let runner = Arc::new(UntilLetGo::default());
+        let use_case = Arc::new(RunContainerStepUseCase::new(runner.clone()));
+        use_case.set_step_networks(Arc::new(OneNetwork));
+        let (ended, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let step_of = |run: uuid::Uuid| {
+            let use_case = use_case.clone();
+            let input = RunContainerStepInput {
+                execution_id: ExecutionId(run),
+                workflow_execution_id: Some(run),
+                max_attempts: 3,
+                ..make_input("build")
+            };
+            async move { use_case.run(input).await.map(|out| out.exit_code) }
+        };
+        let step = tokio::spawn(step_of(ended));
+        let others = tokio::spawn(step_of(other));
+        let limit = Duration::from_secs(10);
+        let both_run = async {
+            while runner.starts() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(limit, both_run)
+            .await
+            .expect("both steps start");
+
+        assert_eq!(use_case.end_run(ended).await, 1, "its step in progress");
+        let step = tokio::time::timeout(limit, step).await;
+        let step = step.expect("the step ends with its run").expect("joined");
+        assert!(
+            matches!(&step, Err(RunContainerStepError::Refused(why)) if why == RUN_HAS_ENDED),
+            "{step:?}"
+        );
+        assert!(!runner.runs(ExecutionId(ended)), "its container is still there");
+        assert!(runner.runs(ExecutionId(other)), "another run's step was ended");
+        assert_eq!(runner.starts(), 2, "the step was tried again");
+        others.abort();
+    }
+
+    /// A step the worker still asks for after its run has ended starts no
+    /// container. Another run's step runs.
+    #[tokio::test]
+    async fn a_step_asked_for_after_its_runs_end_is_refused() {
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "build".to_string(),
+            vec![StubOutcome::Success(ok_result(0))],
+        )]));
+        let use_case = placed(runner.clone());
+        let (ended, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let step_of = |run: uuid::Uuid| RunContainerStepInput {
+            workflow_execution_id: Some(run),
+            ..make_input("build")
+        };
+        assert_eq!(use_case.end_run(ended).await, 0, "none was in progress");
+
+        let late = use_case.run(step_of(ended)).await.map(|out| out.exit_code);
+        assert!(
+            matches!(&late, Err(RunContainerStepError::Refused(why)) if why == RUN_HAS_ENDED),
+            "{late:?}"
+        );
+        assert!(runner.recorded_configs().is_empty(), "a container started");
+        let others = use_case.run(step_of(other)).await.map(|out| out.exit_code);
+        assert!(matches!(&others, Ok(0)), "{others:?}");
     }
 
     /// A step's run volume is the run's only when the run owns it, in the

@@ -79,8 +79,8 @@ impl HeldByRuns for NetworksOfRuns {
 
     /// In the order of a run's end: what is on a network goes before it.
     async fn free(&self, run: uuid::Uuid) {
+        self.steps.end_run(run).await;
         self.services.stop_run(run).await;
-        self.steps.remove_left_of(run).await;
         self.layer.end_run(run).await;
     }
 }
@@ -513,14 +513,19 @@ pub async fn wire(
     let mut ends = RunEnds::of(event_bus);
     tokio::spawn(async move {
         while let Some(run) = ends.next().await {
+            // A step of the run still in progress here ends with it, and a
+            // step asked for afterwards is refused. A step's container the
+            // last process left is removed too.
+            let ended = ended_steps.end_run(run).await;
+            if ended > 0 {
+                info!(execution_id = %run, ended, "a run's steps in progress are ended at its end");
+            }
             // A service the worker did not stop, its run cancelled or its
             // worker gone, is removed before its network.
             let removed = services.stop_run(run).await;
             if removed > 0 {
                 info!(execution_id = %run, removed, "a run's services are removed at its end");
             }
-            // So is a step's container the last process left.
-            ended_steps.remove_left_of(run).await;
             networks.end_run(run).await;
             // Where the run was on an edge host, its agents' network is here.
             layer.end_run(run).await;
