@@ -4,6 +4,7 @@ pub mod agents;
 #[cfg(test)]
 mod agents_tests;
 pub mod dns;
+pub mod events;
 pub mod forwarder;
 pub mod nal;
 mod podman_api;

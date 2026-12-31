@@ -25,7 +25,7 @@ use aegis_orchestrator_core::domain::events::{ExecutionEvent, WorkflowEvent};
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::harness::HarnessRepository;
 use aegis_orchestrator_core::domain::network_decision::{InternalHosts, NetworkCeiling};
-use aegis_orchestrator_core::domain::network_event::{NetworkEvent, NetworkEventSink};
+use aegis_orchestrator_core::domain::network_event::NetworkEventSink;
 use aegis_orchestrator_core::domain::network_layer::{Subnet, SubnetPool};
 use aegis_orchestrator_core::domain::network_policy::PresetCatalog;
 use aegis_orchestrator_core::domain::node_config::{
@@ -44,6 +44,7 @@ use aegis_orchestrator_core::infrastructure::event_bus::{
 };
 use aegis_orchestrator_core::infrastructure::image_build::NoStepNetworks;
 use aegis_orchestrator_core::infrastructure::network_layer::agents::RunAgentNetworks;
+use aegis_orchestrator_core::infrastructure::network_layer::events::RecordedNetworkEvents;
 use aegis_orchestrator_core::infrastructure::network_layer::nal::SystemResolver;
 use aegis_orchestrator_core::infrastructure::network_layer::run::{NalAttachment, RunNetworkLayer};
 use aegis_orchestrator_core::infrastructure::network_layer::steps::{
@@ -150,25 +151,6 @@ fn node_ca_bundle() -> Result<Option<Vec<u8>>> {
     .find_map(|path| std::fs::read(path).ok()))
 }
 
-/// The network layer's events, logged (D11's record is the bus and
-/// `network_events`; each event is also a log line).
-struct LoggedNetworkEvents;
-
-impl NetworkEventSink for LoggedNetworkEvents {
-    fn record(&self, event: NetworkEvent) {
-        let context = event.context();
-        info!(
-            kind = event.kind(),
-            tenant_id = %context.tenant_id,
-            execution_id = %context.execution_id,
-            state_name = ?context.state_name,
-            container_role = %context.container_role,
-            event = ?event,
-            "network layer event"
-        );
-    }
-}
-
 /// The user a sidecar runs as, so it can open the run directory's sockets,
 /// which only the orchestrator's user may (0700, 0600) and which a sidecar
 /// with every capability dropped cannot override:
@@ -258,11 +240,13 @@ fn edge_run_root(config: &NetworkLayerConfig) -> std::path::PathBuf {
 
 /// The network layer of the runs on edge host `edge`, whose networks and
 /// sidecars are made by orders through `runs`. Each host has its own, so a
-/// slow one holds up no other's runs, and hosts share no subnets.
+/// slow one holds up no other's runs, and hosts share no subnets. Its events
+/// go to `events`, as this node's own do.
 fn edge_run_layer(
     config: &NetworkLayerConfig,
     runs: Arc<EdgeRuns>,
     edge: uuid::Uuid,
+    events: Arc<dyn NetworkEventSink>,
 ) -> Result<RunNetworkLayer> {
     Ok(RunNetworkLayer::new(
         runs.clone(),
@@ -276,16 +260,18 @@ fn edge_run_layer(
         subnet_pool(config)?,
         Arc::new(SystemResolver),
         internal_hosts(config),
-        Arc::new(LoggedNetworkEvents),
+        events,
     ))
 }
 
 /// The node's run network layer, from `config`, on the engine `docker` asks.
 /// `engine_socket` is that engine's Unix socket, where the node names one.
+/// Its events go to `events` (D11).
 pub async fn run_network_layer(
     config: &NetworkLayerConfig,
     docker: Docker,
     engine_socket: Option<&str>,
+    events: Arc<dyn NetworkEventSink>,
 ) -> Result<Arc<RunNetworkLayer>> {
     let pool = subnet_pool(config)?;
     let (attachment, sidecars) = match &config.attach {
@@ -322,7 +308,7 @@ pub async fn run_network_layer(
         pool,
         Arc::new(SystemResolver),
         internal_hosts(config),
-        Arc::new(LoggedNetworkEvents),
+        events,
     )))
 }
 
@@ -371,7 +357,11 @@ pub async fn wire(
              its start"
         );
     }
-    let layer = run_network_layer(config, docker, engine_socket).await?;
+    // D11: each event of the network layer is published on the event bus, and
+    // stored in `network_events` where the node has a database.
+    let events: Arc<dyn NetworkEventSink> =
+        Arc::new(RecordedNetworkEvents::new(event_bus.clone(), db.cloned()));
+    let layer = run_network_layer(config, docker, engine_socket, events.clone()).await?;
     layer.set_dispatch(agents.dispatch);
     // zaru ITEM-1946: the networks of runs the last process did not end are
     // on the engine still, so none of their subnets is given to another run.
@@ -451,7 +441,8 @@ pub async fn wire(
             let runs = here
                 .get()
                 .ok_or("this server holds no run on an edge host")?;
-            let layer = edge_run_layer(&config, runs.clone(), edge).map_err(|e| e.to_string())?;
+            let layer = edge_run_layer(&config, runs.clone(), edge, events.clone())
+                .map_err(|e| e.to_string())?;
             layer.set_termination(termination.clone());
             let networks = RunStepNetworks::new(
                 Arc::new(layer),

@@ -70,6 +70,7 @@ use crate::domain::events::{
     StorageEvent, SwarmEvent, TeamEvent, TenantEvent, ValidationEvent, VolumeEvent, WorkflowEvent,
 };
 use crate::domain::execution::ExecutionId;
+use crate::domain::network_event::NetworkEvent;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -105,6 +106,7 @@ fn domain_event_type(event: &DomainEvent) -> &'static str {
         DomainEvent::Team(_) => "team",
         DomainEvent::Drift(_) => "drift",
         DomainEvent::Goal(_) => "goal",
+        DomainEvent::Network(_) => "network",
     }
 }
 
@@ -160,6 +162,9 @@ pub enum DomainEvent {
     Drift(DriftEvent),
     /// A goal's evaluations and closing (AEGIS ADR-131 D8)
     Goal(GoalEvent),
+    /// The network layer's decisions on a run's connections (AEGIS ADR-169
+    /// D11)
+    Network(NetworkEvent),
 }
 
 impl DomainEvent {
@@ -177,6 +182,7 @@ impl DomainEvent {
             | DomainEvent::Team(_)
             | DomainEvent::Drift(_)
             | DomainEvent::Goal(_) => None,
+            DomainEvent::Network(event) => Some(ExecutionId(event.context().execution_id)),
             DomainEvent::Execution(event) => Some(match event {
                 ExecutionEvent::ExecutionStarted { execution_id, .. }
                 | ExecutionEvent::IterationStarted { execution_id, .. }
@@ -431,7 +437,8 @@ impl DomainEvent {
             | DomainEvent::Script(_)
             | DomainEvent::Team(_)
             | DomainEvent::Drift(_)
-            | DomainEvent::Goal(_) => None,
+            | DomainEvent::Goal(_)
+            | DomainEvent::Network(_) => None,
         }
     }
 
@@ -695,6 +702,7 @@ impl DomainEvent {
                 GoalEvent::GoalEvaluated { evaluated_at, .. } => *evaluated_at,
                 GoalEvent::GoalClosed { closed_at, .. } => *closed_at,
             },
+            DomainEvent::Network(event) => event.at(),
         }
     }
 
@@ -966,6 +974,12 @@ impl DomainEvent {
                 GoalEvent::GoalEvaluated { .. } => "goal_evaluated",
                 GoalEvent::GoalClosed { .. } => "goal_closed",
             },
+            DomainEvent::Network(event) => match event {
+                NetworkEvent::NetworkConnectionAllowed { .. } => "network_connection_allowed",
+                NetworkEvent::NetworkConnectionDenied { .. } => "network_connection_denied",
+                NetworkEvent::NetworkConnectionClosed { .. } => "network_connection_closed",
+                NetworkEvent::NetworkDnsDenied { .. } => "network_dns_denied",
+            },
         }
     }
 
@@ -996,6 +1010,7 @@ impl DomainEvent {
             DomainEvent::Team(_) => "team",
             DomainEvent::Drift(_) => "drift",
             DomainEvent::Goal(_) => "goal",
+            DomainEvent::Network(_) => "network",
         }
     }
 
@@ -1128,6 +1143,7 @@ impl DomainEvent {
             DomainEvent::Team(_) => Some("team"),
             DomainEvent::Drift(_) => Some("drift"),
             DomainEvent::Goal(_) => Some("goal"),
+            DomainEvent::Network(_) => Some("network"),
         }
     }
 }
@@ -1507,6 +1523,11 @@ impl EventBus {
     /// Publish a goal event (AEGIS ADR-131 D8).
     pub fn publish_goal_event(&self, event: GoalEvent) {
         self.publish(DomainEvent::Goal(event));
+    }
+
+    /// Publish an event of the network layer (AEGIS ADR-169 D11).
+    pub fn publish_network_event(&self, event: NetworkEvent) {
+        self.publish(DomainEvent::Network(event));
     }
 
     /// Name the process that publishes on this bus (ADR-152 D3), once it
@@ -2473,6 +2494,8 @@ impl AgentEventReceiver {
             DomainEvent::Team(_) => false,   // Team tenancy events are tenant-scoped, not per-agent
             DomainEvent::Drift(_) => false,  // Drift events are system-wide, not per-agent
             DomainEvent::Goal(_) => false,   // Goal events are per-user, not per-agent
+            // Network events name their run, and no agent.
+            DomainEvent::Network(_) => false,
         }
     }
 }

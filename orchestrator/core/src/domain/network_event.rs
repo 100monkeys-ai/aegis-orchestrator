@@ -92,6 +92,37 @@ impl NetworkEvent {
             NetworkEvent::NetworkDnsDenied { .. } => "NetworkDnsDenied",
         }
     }
+
+    /// When it happened.
+    pub fn at(&self) -> DateTime<Utc> {
+        match self {
+            NetworkEvent::NetworkConnectionAllowed { at, .. }
+            | NetworkEvent::NetworkConnectionDenied { at, .. }
+            | NetworkEvent::NetworkConnectionClosed { at, .. }
+            | NetworkEvent::NetworkDnsDenied { at, .. } => *at,
+        }
+    }
+
+    /// The host it names: a connection's, where it named one, or the name
+    /// the run's DNS refused.
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            NetworkEvent::NetworkConnectionAllowed { host, .. }
+            | NetworkEvent::NetworkConnectionClosed { host, .. } => Some(host.as_str()),
+            NetworkEvent::NetworkConnectionDenied { host, .. } => host.as_deref(),
+            NetworkEvent::NetworkDnsDenied { name, .. } => Some(name.as_str()),
+        }
+    }
+
+    /// The port of its connection; a name the run's DNS refused has none.
+    pub fn port(&self) -> Option<u16> {
+        match self {
+            NetworkEvent::NetworkConnectionAllowed { port, .. }
+            | NetworkEvent::NetworkConnectionDenied { port, .. }
+            | NetworkEvent::NetworkConnectionClosed { port, .. } => Some(*port),
+            NetworkEvent::NetworkDnsDenied { .. } => None,
+        }
+    }
 }
 
 /// Where the network layer's events go: the event bus and `network_events`.
