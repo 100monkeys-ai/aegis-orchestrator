@@ -910,6 +910,7 @@ mod prod_handler_stubs {
             &self,
             _token: &str,
             _presented_node_id: &NodeId,
+            _presented_role: aegis_orchestrator_core::domain::cluster::NodeRole,
         ) -> Result<NodeId, ClusterEnrolmentTokenError> {
             unimplemented!("test stub")
         }
@@ -1803,6 +1804,7 @@ mod node_role_mapping_stubs {
             &self,
             _token: &str,
             _presented_node_id: &NodeId,
+            _presented_role: aegis_orchestrator_core::domain::cluster::NodeRole,
         ) -> Result<NodeId, ClusterEnrolmentTokenError> {
             Err(ClusterEnrolmentTokenError::NotFound)
         }
@@ -2291,6 +2293,7 @@ mod worker_token_refresh {
             &self,
             token: &str,
             presented_node_id: &NodeId,
+            _presented_role: NodeRole,
         ) -> Result<NodeId, ClusterEnrolmentTokenError> {
             self.presented.lock().push(token.to_string());
             let mut redeemed = self.redeemed.lock();

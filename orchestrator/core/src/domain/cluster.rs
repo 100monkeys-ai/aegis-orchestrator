@@ -645,7 +645,7 @@ pub trait NodeChallengeRepository: Send + Sync {
 //
 // A `ClusterEnrolmentToken` is a single-use, opaque credential issued out of
 // band by the controller's admin path (separate from the `AttestNode` RPC).
-// Each token is bound to a specific `NodeId` at issue time. The
+// Each token is bound to a specific `NodeId` and `NodeRole` at issue time. The
 // `AttestNodeUseCase` validates the token and atomically marks it redeemed
 // before accepting the supplied public key. This prevents an unauthenticated
 // caller with network reach from attesting an arbitrary self-generated key.
@@ -662,6 +662,12 @@ pub enum ClusterEnrolmentTokenError {
     /// Token is bound to a different node identity than the caller claimed.
     #[error("enrolment token node_id mismatch: bound to {bound:?}, presented for {presented:?}")]
     NodeIdMismatch { bound: NodeId, presented: NodeId },
+    /// Token was issued for another role than the caller claimed.
+    #[error("enrolment token role mismatch: issued for {bound:?}, presented for {presented:?}")]
+    RoleMismatch { bound: NodeRole, presented: NodeRole },
+    /// Token names no role: it was issued before tokens named one.
+    #[error("enrolment token names no role")]
+    NoRole,
     /// Token expiry exceeded.
     #[error("enrolment token expired at {0}")]
     Expired(DateTime<Utc>),
@@ -678,12 +684,14 @@ pub trait ClusterEnrolmentTokenRepository: Send + Sync {
     /// Validate and redeem a token in one atomic step. The token format is
     /// `<token_id>.<secret_b64>`. Implementations look up the row by
     /// `token_id`, verify the supplied secret matches (constant-time), check
-    /// expiry, and mark the row redeemed. If the row is already redeemed,
-    /// returns `NotFound`. Returns the bound `NodeId` on success.
+    /// expiry, the bound node and the bound role, and mark the row redeemed. If
+    /// the row is already redeemed, returns `NotFound`. A refusal redeems
+    /// nothing. Returns the bound `NodeId` on success.
     async fn redeem(
         &self,
         token: &str,
         presented_node_id: &NodeId,
+        presented_role: NodeRole,
     ) -> Result<NodeId, ClusterEnrolmentTokenError>;
 }
 

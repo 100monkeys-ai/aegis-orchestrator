@@ -64,7 +64,8 @@ pub struct AttestNodeRequest {
     pub capabilities: NodeCapabilityAdvertisement,
     pub grpc_address: String,
     /// Cluster enrolment token (security audit 002 §4.9). Single-use, opaque
-    /// token bound to `node_id` at issue time. Required for non-edge roles.
+    /// token bound to `node_id` and `role` at issue time. Required for
+    /// non-edge roles.
     pub enrolment_token: String,
 }
 
@@ -125,13 +126,23 @@ impl AttestNodeUseCase {
             }
             match self
                 .enrolment_token_repo
-                .redeem(&req.enrolment_token, &req.node_id)
+                .redeem(&req.enrolment_token, &req.node_id, req.role)
                 .await
             {
                 Ok(_bound_node_id) => {}
                 Err(ClusterEnrolmentTokenError::NodeIdMismatch { .. }) => {
                     return Err(anyhow!(
                         "Cluster admission denied: enrolment token bound to a different node_id"
+                    ));
+                }
+                Err(ClusterEnrolmentTokenError::RoleMismatch { bound, presented }) => {
+                    return Err(anyhow!(
+                        "Cluster admission denied: enrolment token issued for role {bound:?}, presented for {presented:?}"
+                    ));
+                }
+                Err(ClusterEnrolmentTokenError::NoRole) => {
+                    return Err(anyhow!(
+                        "Cluster admission denied: enrolment token names no role; issue a new one for the node's spec.cluster.role with `aegis node enrol-token --node-id <uuid> --role <role>`"
                     ));
                 }
                 Err(ClusterEnrolmentTokenError::NotFound) => {
@@ -256,7 +267,8 @@ mod tests {
     }
 
     /// In-memory enrolment-token repo: any non-empty token redeems exactly
-    /// once and is bound to a configured `NodeId`. Mirrors the production
+    /// once, is bound to a configured `NodeId` and was issued for a worker.
+    /// Mirrors the production
     /// guarantee provided by `INSERT ... ON CONFLICT DO NOTHING RETURNING`.
     struct InMemoryEnrolmentRepo {
         bound_node: NodeId,
@@ -269,6 +281,7 @@ mod tests {
             &self,
             token: &str,
             presented_node_id: &NodeId,
+            presented_role: NodeRole,
         ) -> Result<NodeId, ClusterEnrolmentTokenError> {
             if token.trim().is_empty() {
                 return Err(ClusterEnrolmentTokenError::Malformed);
@@ -280,6 +293,12 @@ mod tests {
                 return Err(ClusterEnrolmentTokenError::NodeIdMismatch {
                     bound: self.bound_node,
                     presented: *presented_node_id,
+                });
+            }
+            if presented_role != NodeRole::Worker {
+                return Err(ClusterEnrolmentTokenError::RoleMismatch {
+                    bound: NodeRole::Worker,
+                    presented: presented_role,
                 });
             }
             let mut set = self.redeemed_tokens.lock();
@@ -834,6 +853,86 @@ mod tests {
             "{err}"
         );
         assert!(challenge_repo.saved.lock().is_empty());
+    }
+
+    /// A token admits the role it was issued for. Presented under another role
+    /// it stores no challenge and still admits its own role.
+    #[tokio::test]
+    async fn an_enrolment_token_admits_the_role_it_was_issued_for() {
+        let node = NodeId(Uuid::new_v4());
+        let challenge_repo = Arc::new(InMemoryChallengeRepo {
+            saved: Mutex::new(HashMap::new()),
+        });
+        let enrolment_repo = Arc::new(InMemoryEnrolmentRepo {
+            bound_node: node,
+            redeemed_tokens: Mutex::new(Default::default()),
+        });
+        let uc = AttestNodeUseCase::new(
+            challenge_repo.clone(),
+            enrolment_repo,
+            Arc::new(AdmittedPeers::default()),
+        );
+
+        for role in [NodeRole::Controller, NodeRole::Hybrid] {
+            let err = uc
+                .execute(worker_req(node, role, PINNED_KEY, "token-A"))
+                .await
+                .expect_err("a worker's token must admit no other role");
+            assert!(
+                format!("{err}").contains("issued for role Worker"),
+                "{role:?}: {err}"
+            );
+        }
+        assert!(challenge_repo.saved.lock().is_empty());
+
+        uc.execute(worker_req(node, NodeRole::Worker, PINNED_KEY, "token-A"))
+            .await
+            .expect("the token still admits the role it was issued for");
+        let saved = challenge_repo.saved.lock();
+        assert_eq!(saved.len(), 1);
+        assert!(saved.values().all(|c| c.role == NodeRole::Worker));
+    }
+
+    /// Holds tokens issued before tokens named a role.
+    struct TokensWithoutARole;
+
+    #[async_trait]
+    impl ClusterEnrolmentTokenRepository for TokensWithoutARole {
+        async fn redeem(
+            &self,
+            _: &str,
+            _: &NodeId,
+            _: NodeRole,
+        ) -> Result<NodeId, ClusterEnrolmentTokenError> {
+            Err(ClusterEnrolmentTokenError::NoRole)
+        }
+    }
+
+    /// The refusal of a token without a role names the command that issues the
+    /// next one, with its role, and does not repeat the token.
+    #[tokio::test]
+    async fn a_token_without_a_role_is_refused_with_the_command_for_a_new_one() {
+        let uc = AttestNodeUseCase::new(
+            Arc::new(InMemoryChallengeRepo {
+                saved: Mutex::new(HashMap::new()),
+            }),
+            Arc::new(TokensWithoutARole),
+            Arc::new(AdmittedPeers::default()),
+        );
+        let node = NodeId(Uuid::new_v4());
+
+        let said = uc
+            .execute(worker_req(node, NodeRole::Hybrid, PINNED_KEY, "token-A"))
+            .await
+            .expect_err("a token without a role admits no node")
+            .to_string();
+
+        assert!(
+            said.contains("aegis node enrol-token --node-id <uuid> --role <role>"),
+            "{said}"
+        );
+        assert!(said.contains("spec.cluster.role"), "{said}");
+        assert!(!said.contains("token-A"), "{said}");
     }
 
     /// ITEM-76: a deregistered node has no pinned key, so attesting again

@@ -8,7 +8,7 @@
 //! - **Purpose:** Implements node-related commands (clustering, registration)
 
 use anyhow::{Context, Result};
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use colored::Colorize;
 use ed25519_dalek::rand_core::UnwrapErr;
 use ed25519_dalek::{Signer, SigningKey};
@@ -27,6 +27,27 @@ use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
 };
 use aegis_orchestrator_core::infrastructure::cluster::PgClusterEnrolmentTokenRepository;
 
+/// The role an enrolment token admits its node under.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum EnrolRole {
+    /// Runs work the controller routes to it
+    Worker,
+    /// Controls the cluster and runs work
+    Hybrid,
+    /// Controls the cluster
+    Controller,
+}
+
+impl From<EnrolRole> for aegis_orchestrator_core::domain::node_config::NodeRole {
+    fn from(role: EnrolRole) -> Self {
+        match role {
+            EnrolRole::Worker => Self::Worker,
+            EnrolRole::Hybrid => Self::Hybrid,
+            EnrolRole::Controller => Self::Controller,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum NodeCommand {
     /// Generates Ed25519 keypairs for node identity
@@ -44,14 +65,18 @@ pub enum NodeCommand {
     Leave,
     /// Queries the controller for the list of registered cluster peers
     Peers,
-    /// Issues a single-use enrolment token for a worker (DEC-59 clause 8).
+    /// Issues a single-use enrolment token for a node (DEC-59 clause 8).
     /// Run on the controller: it stores the SHA-256 of a fresh secret, bound
-    /// to the node, with its expiry, and prints `<token_id>.<secret>` once,
-    /// for the worker's `spec.cluster.controller.token`.
+    /// to the node and its role, with its expiry, and prints
+    /// `<token_id>.<secret>` once, for the node's
+    /// `spec.cluster.controller.token`.
     EnrolToken {
-        /// The node the token admits (the worker's `spec.node.id`, a UUID)
+        /// The node the token admits (its `spec.node.id`, a UUID)
         #[arg(long)]
         node_id: uuid::Uuid,
+        /// The role the token admits it under (its `spec.cluster.role`)
+        #[arg(long, value_enum, default_value_t = EnrolRole::Worker)]
+        role: EnrolRole,
         /// Hours until the token expires, 1 to 168
         #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(1..=168))]
         ttl_hours: u32,
@@ -71,9 +96,11 @@ pub async fn handle_command(
         NodeCommand::Init { dev: _ } => init_node(&config, output_format).await,
         NodeCommand::Join { endpoint } => join_cluster(&config, endpoint, output_format).await,
         NodeCommand::Peers => list_peers(&config, output_format).await,
-        NodeCommand::EnrolToken { node_id, ttl_hours } => {
-            issue_enrolment_token(&config, node_id, ttl_hours, output_format).await
-        }
+        NodeCommand::EnrolToken {
+            node_id,
+            role,
+            ttl_hours,
+        } => issue_enrolment_token(&config, node_id, role, ttl_hours, output_format).await,
         NodeCommand::Leave => {
             anyhow::bail!("Node leave is unavailable in the single-node baseline protocol")
         }
@@ -97,6 +124,7 @@ struct NodeJoinOutput {
 struct NodeEnrolTokenOutput {
     token_id: String,
     node_id: String,
+    role: String,
     expires_at: String,
     token: String,
 }
@@ -183,11 +211,13 @@ async fn init_node(config: &NodeConfigManifest, output_format: OutputFormat) -> 
     Ok(())
 }
 
-/// `aegis node enrol-token`: issue one admission token for `node_id` into
-/// this controller's `cluster_enrolment_tokens` (aegis-architecture ITEM-76).
+/// `aegis node enrol-token`: issue one admission token for `node_id`, under
+/// `role`, into this controller's `cluster_enrolment_tokens`
+/// (aegis-architecture ITEM-76).
 async fn issue_enrolment_token(
     config: &NodeConfigManifest,
     node_id: uuid::Uuid,
+    role: EnrolRole,
     ttl_hours: u32,
     output_format: OutputFormat,
 ) -> Result<()> {
@@ -201,10 +231,12 @@ async fn issue_enrolment_token(
     let issued = repo
         .issue(
             &NodeId(node_id),
+            role.into(),
             chrono::Duration::hours(i64::from(ttl_hours)),
         )
         .await
         .context("Failed to issue the enrolment token")?;
+    let role = format!("{:?}", issued.role).to_lowercase();
 
     if output_format.is_structured() {
         return render_serialized(
@@ -212,21 +244,24 @@ async fn issue_enrolment_token(
             &NodeEnrolTokenOutput {
                 token_id: issued.token_id.to_string(),
                 node_id: issued.node_id.0.to_string(),
+                role,
                 expires_at: issued.exp.to_rfc3339(),
                 token: issued.token,
             },
         );
     }
     println!(
-        "{} Enrolment token for node {} (single use, expires {}):",
+        "{} Enrolment token for node {} as {} (single use, expires {}):",
         "✓".green(),
         issued.node_id.0.to_string().cyan(),
+        role.cyan(),
         issued.exp.to_rfc3339()
     );
     println!("{}", issued.token);
     println!(
-        "{} It is shown once and only its hash is stored. Set it as spec.cluster.controller.token on that worker.",
-        "ℹ".blue()
+        "{} It is shown once and only its hash is stored. Set it as spec.cluster.controller.token on that node, whose spec.cluster.role must be {}.",
+        "ℹ".blue(),
+        role
     );
     Ok(())
 }
@@ -504,7 +539,7 @@ async fn list_peers(config: &NodeConfigManifest, output_format: OutputFormat) ->
 
 #[cfg(test)]
 mod tests {
-    use super::NodeCommand;
+    use super::{EnrolRole, NodeCommand};
     use clap::Parser;
 
     #[derive(Parser)]
@@ -521,8 +556,13 @@ mod tests {
             .expect("the defaults parse")
             .command
         {
-            NodeCommand::EnrolToken { node_id, ttl_hours } => {
+            NodeCommand::EnrolToken {
+                node_id,
+                role,
+                ttl_hours,
+            } => {
                 assert_eq!(node_id.to_string(), id);
+                assert_eq!(role, EnrolRole::Worker);
                 assert_eq!(ttl_hours, 24);
             }
             _ => panic!("enrol-token parsed as another command"),
@@ -556,5 +596,31 @@ mod tests {
             Cli::try_parse_from(["node", "enrol-token", "--node-id", "not-a-uuid"]).is_err(),
             "a node id that is no UUID was accepted"
         );
+    }
+
+    // The token names the role it admits.
+    #[test]
+    fn enrol_token_takes_a_cluster_role() {
+        let id = "6f1c0f6e-2f7b-4d43-9b0e-6f1f2a1f0b11";
+        for (named, expected) in [
+            ("worker", EnrolRole::Worker),
+            ("hybrid", EnrolRole::Hybrid),
+            ("controller", EnrolRole::Controller),
+        ] {
+            match Cli::try_parse_from(["node", "enrol-token", "--node-id", id, "--role", named])
+                .expect("a cluster role parses")
+                .command
+            {
+                NodeCommand::EnrolToken { role, .. } => assert_eq!(role, expected),
+                _ => panic!("enrol-token parsed as another command"),
+            }
+        }
+        for refused in ["edge", "relay-coordinator", "operator"] {
+            assert!(
+                Cli::try_parse_from(["node", "enrol-token", "--node-id", id, "--role", refused])
+                    .is_err(),
+                "the role {refused} was accepted"
+            );
+        }
     }
 }

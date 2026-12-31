@@ -9,7 +9,8 @@
 //! already redeemed (or missing) the RETURNING clause yields no rows and we
 //! surface `NotFound`. Node-binding mismatch is verified BEFORE the update so
 //! a hostile caller cannot consume a legitimate node's token by guessing its
-//! identity.
+//! identity. The role the token was issued for (migration 193) is verified
+//! there too.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -19,7 +20,10 @@ use sqlx::Row;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::domain::cluster::{ClusterEnrolmentTokenError, ClusterEnrolmentTokenRepository, NodeId};
+use super::postgres_repo::parse_role_str;
+use crate::domain::cluster::{
+    ClusterEnrolmentTokenError, ClusterEnrolmentTokenRepository, NodeId, NodeRole,
+};
 
 pub struct PgClusterEnrolmentTokenRepository {
     pool: PgPool,
@@ -34,6 +38,8 @@ pub struct IssuedEnrolmentToken {
     pub token_id: Uuid,
     /// The node the token admits.
     pub node_id: NodeId,
+    /// The role it admits the node under.
+    pub role: NodeRole,
     /// When the token stops admitting.
     pub exp: DateTime<Utc>,
     /// The value the worker presents as `spec.cluster.controller.token`.
@@ -63,24 +69,34 @@ impl PgClusterEnrolmentTokenRepository {
         hasher.finalize().to_vec()
     }
 
-    /// Issue a single-use enrolment token bound to `node_id`, valid for
-    /// `ttl` (DEC-59 clause 8; aegis-architecture ITEM-76): one row holding
-    /// the node, the SHA-256 of a fresh 256-bit secret and `exp`, redeemed
+    /// Issue a single-use enrolment token bound to `node_id` and `role`, valid
+    /// for `ttl` (DEC-59 clause 8; aegis-architecture ITEM-76): one row holding
+    /// the node, the role, the SHA-256 of a fresh 256-bit secret and `exp`, redeemed
     /// later by [`ClusterEnrolmentTokenRepository::redeem`] exactly once.
     ///
     /// # Errors
     ///
     /// [`ClusterEnrolmentTokenError::Other`] for a lifetime that is not
-    /// positive (nothing is written) and for a database failure.
+    /// positive or a role `AttestNode` admits without a token or not at all
+    /// (nothing is written), and for a database failure.
     pub async fn issue(
         &self,
         node_id: &NodeId,
+        role: NodeRole,
         ttl: chrono::Duration,
     ) -> Result<IssuedEnrolmentToken, ClusterEnrolmentTokenError> {
         if ttl <= chrono::Duration::zero() {
             return Err(ClusterEnrolmentTokenError::Other(anyhow::anyhow!(
                 "an enrolment token needs a positive lifetime"
             )));
+        }
+        match role {
+            NodeRole::Controller | NodeRole::Worker | NodeRole::Hybrid => {}
+            NodeRole::Edge | NodeRole::RelayCoordinator => {
+                return Err(ClusterEnrolmentTokenError::Other(anyhow::anyhow!(
+                    "an enrolment token admits a controller, a worker or a hybrid node, not {role:?}"
+                )));
+            }
         }
         let mut secret_bytes = [0u8; 32];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut secret_bytes);
@@ -89,20 +105,22 @@ impl PgClusterEnrolmentTokenRepository {
         let exp = Utc::now() + ttl;
         sqlx::query(
             r#"
-            INSERT INTO cluster_enrolment_tokens (token_id, node_id, secret_hash, exp)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO cluster_enrolment_tokens (token_id, node_id, secret_hash, exp, role)
+            VALUES ($1, $2, $3, $4, $5)
             "#,
         )
         .bind(token_id)
         .bind(node_id.0)
         .bind(Self::hash_secret(&secret))
         .bind(exp)
+        .bind(format!("{role:?}").to_lowercase())
         .execute(&self.pool)
         .await
         .map_err(|e| ClusterEnrolmentTokenError::Other(e.into()))?;
         Ok(IssuedEnrolmentToken {
             token_id,
             node_id: *node_id,
+            role,
             exp,
             token: format!("{token_id}.{secret}"),
         })
@@ -115,17 +133,18 @@ impl ClusterEnrolmentTokenRepository for PgClusterEnrolmentTokenRepository {
         &self,
         token: &str,
         presented_node_id: &NodeId,
+        presented_role: NodeRole,
     ) -> Result<NodeId, ClusterEnrolmentTokenError> {
         let (token_id, secret) = Self::parse_token(token)?;
         let presented_secret_hash = Self::hash_secret(secret);
 
         // Look up the row by token_id (do NOT yet redeem). We need to verify
-        // both the secret and the node_id binding before consuming the token,
+        // the secret, the node_id and the role before consuming the token,
         // otherwise a hostile caller could burn a legitimate node's token by
         // guessing the token_id.
         let row = sqlx::query(
             r#"
-            SELECT node_id, secret_hash, exp, redeemed_at
+            SELECT node_id, secret_hash, exp, redeemed_at, role
               FROM cluster_enrolment_tokens
              WHERE token_id = $1
             "#,
@@ -149,6 +168,10 @@ impl ClusterEnrolmentTokenRepository for PgClusterEnrolmentTokenRepository {
             .try_get("redeemed_at")
             .map_err(|e| ClusterEnrolmentTokenError::Other(e.into()))?;
 
+        let stored_role: Option<String> = row
+            .try_get("role")
+            .map_err(|e| ClusterEnrolmentTokenError::Other(e.into()))?;
+
         if redeemed_at.is_some() {
             return Err(ClusterEnrolmentTokenError::NotFound);
         }
@@ -165,6 +188,14 @@ impl ClusterEnrolmentTokenRepository for PgClusterEnrolmentTokenRepository {
             return Err(ClusterEnrolmentTokenError::NodeIdMismatch {
                 bound,
                 presented: *presented_node_id,
+            });
+        }
+        let stored_role = stored_role.ok_or(ClusterEnrolmentTokenError::NoRole)?;
+        let bound_role = parse_role_str(&stored_role).map_err(ClusterEnrolmentTokenError::Other)?;
+        if bound_role != presented_role {
+            return Err(ClusterEnrolmentTokenError::RoleMismatch {
+                bound: bound_role,
+                presented: presented_role,
             });
         }
 

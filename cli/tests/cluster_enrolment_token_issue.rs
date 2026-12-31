@@ -7,13 +7,16 @@
 //!   SHA-256 of its secret is stored, with its expiry;
 //! - it redeems once for its node, and a second redemption is refused;
 //! - presented for another node it is refused and stays redeemable by its own;
-//! - a lifetime that is not positive issues nothing.
+//! - a lifetime that is not positive issues nothing;
+//! - it admits the role it was issued for, and one that names no role admits
+//!   none; neither refusal redeems it;
+//! - it is issued for a controller, a worker or a hybrid node only.
 //!
 //! CI sets `AEGIS_TEST_POSTGRES_URL`; elsewhere the tests say they were
 //! skipped and pass.
 
 use aegis_orchestrator_core::domain::cluster::{
-    ClusterEnrolmentTokenError, ClusterEnrolmentTokenRepository, NodeId,
+    ClusterEnrolmentTokenError, ClusterEnrolmentTokenRepository, NodeId, NodeRole,
 };
 use aegis_orchestrator_core::infrastructure::cluster::PgClusterEnrolmentTokenRepository;
 use chrono::{DateTime, Duration, Utc};
@@ -86,7 +89,7 @@ async fn an_issued_token_is_bound_to_its_node_stored_as_a_hash_and_redeems_once(
 
     let before = Utc::now();
     let issued = repo
-        .issue(&node, Duration::hours(24))
+        .issue(&node, NodeRole::Worker, Duration::hours(24))
         .await
         .expect("a token is issued for the node");
     let (id_part, secret) = issued
@@ -123,14 +126,14 @@ async fn an_issued_token_is_bound_to_its_node_stored_as_a_hash_and_redeems_once(
     assert!(redeemed_at.is_none());
 
     assert_eq!(
-        repo.redeem(&issued.token, &node)
+        repo.redeem(&issued.token, &node, NodeRole::Worker)
             .await
             .expect("it redeems for its node"),
         node
     );
     assert!(
         matches!(
-            repo.redeem(&issued.token, &node).await,
+            repo.redeem(&issued.token, &node, NodeRole::Worker).await,
             Err(ClusterEnrolmentTokenError::NotFound)
         ),
         "a second redemption is refused"
@@ -147,16 +150,16 @@ async fn a_token_presented_for_another_node_is_refused_and_stays_its_nodes() {
     let node = NodeId(Uuid::new_v4());
     let other = NodeId(Uuid::new_v4());
     let issued = repo
-        .issue(&node, Duration::hours(1))
+        .issue(&node, NodeRole::Worker, Duration::hours(1))
         .await
         .expect("a token is issued for the node");
 
     assert!(matches!(
-        repo.redeem(&issued.token, &other).await,
+        repo.redeem(&issued.token, &other, NodeRole::Worker).await,
         Err(ClusterEnrolmentTokenError::NodeIdMismatch { .. })
     ));
     assert_eq!(
-        repo.redeem(&issued.token, &node)
+        repo.redeem(&issued.token, &node, NodeRole::Worker)
             .await
             .expect("still redeemable by its own node"),
         node
@@ -171,12 +174,125 @@ async fn a_lifetime_that_is_not_positive_issues_nothing() {
     };
     let repo = PgClusterEnrolmentTokenRepository::new(db.pool.clone());
     let node = NodeId(Uuid::new_v4());
-    assert!(repo.issue(&node, Duration::zero()).await.is_err());
+    assert!(repo
+        .issue(&node, NodeRole::Worker, Duration::zero())
+        .await
+        .is_err());
     let count: i64 = sqlx::query("SELECT COUNT(*) AS n FROM cluster_enrolment_tokens")
         .fetch_one(&db.pool)
         .await
         .expect("count")
         .get("n");
     assert_eq!(count, 0, "a refused issue wrote a row");
+    db.remove().await;
+}
+
+/// Whether the token's row is marked redeemed.
+async fn is_redeemed(pool: &PgPool, token_id: Uuid) -> bool {
+    sqlx::query(
+        "SELECT redeemed_at IS NOT NULL AS redeemed FROM cluster_enrolment_tokens WHERE token_id = $1",
+    )
+    .bind(token_id)
+    .fetch_one(pool)
+    .await
+    .expect("the token's row")
+    .get("redeemed")
+}
+
+#[tokio::test]
+async fn a_token_admits_the_role_it_was_issued_for_and_no_other() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PgClusterEnrolmentTokenRepository::new(db.pool.clone());
+    let cluster_roles = [NodeRole::Controller, NodeRole::Worker, NodeRole::Hybrid];
+    for issued_for in cluster_roles {
+        let node = NodeId(Uuid::new_v4());
+        let issued = repo
+            .issue(&node, issued_for, Duration::hours(1))
+            .await
+            .expect("a token is issued for a cluster role");
+        assert_eq!(issued.role, issued_for);
+
+        for presented in cluster_roles.into_iter().filter(|r| *r != issued_for) {
+            let refused = repo.redeem(&issued.token, &node, presented).await;
+            assert!(
+                matches!(refused, Err(ClusterEnrolmentTokenError::RoleMismatch { .. })),
+                "a token for {issued_for:?} presented for {presented:?}: {refused:?}"
+            );
+        }
+        assert!(
+            !is_redeemed(&db.pool, issued.token_id).await,
+            "a refusal redeemed the token for {issued_for:?}"
+        );
+        assert_eq!(
+            repo.redeem(&issued.token, &node, issued_for)
+                .await
+                .expect("it admits the role it was issued for"),
+            node
+        );
+    }
+    db.remove().await;
+}
+
+/// A row written before migration 193 names no role.
+#[tokio::test]
+async fn a_token_that_names_no_role_admits_none_and_is_not_redeemed() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PgClusterEnrolmentTokenRepository::new(db.pool.clone());
+    let node = NodeId(Uuid::new_v4());
+    let issued = repo
+        .issue(&node, NodeRole::Worker, Duration::hours(1))
+        .await
+        .expect("a token is issued for the node");
+    sqlx::query("UPDATE cluster_enrolment_tokens SET role = NULL WHERE token_id = $1")
+        .bind(issued.token_id)
+        .execute(&db.pool)
+        .await
+        .expect("a row may name no role");
+
+    for role in [NodeRole::Controller, NodeRole::Worker, NodeRole::Hybrid] {
+        let refused = repo.redeem(&issued.token, &node, role).await;
+        assert!(
+            matches!(refused, Err(ClusterEnrolmentTokenError::NoRole)),
+            "presented for {role:?}: {refused:?}"
+        );
+    }
+    assert!(!is_redeemed(&db.pool, issued.token_id).await);
+    db.remove().await;
+}
+
+#[tokio::test]
+async fn a_token_is_issued_for_a_cluster_role_only() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PgClusterEnrolmentTokenRepository::new(db.pool.clone());
+    let node = NodeId(Uuid::new_v4());
+    for role in [NodeRole::Edge, NodeRole::RelayCoordinator] {
+        assert!(
+            repo.issue(&node, role, Duration::hours(1)).await.is_err(),
+            "a token was issued for {role:?}"
+        );
+    }
+    let count: i64 = sqlx::query("SELECT COUNT(*) AS n FROM cluster_enrolment_tokens")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count")
+        .get("n");
+    assert_eq!(count, 0, "a refused issue wrote a row");
+
+    let stored = sqlx::query(
+        "INSERT INTO cluster_enrolment_tokens (token_id, node_id, secret_hash, exp, role) \
+         VALUES ($1, $2, $3, NOW() + INTERVAL '1 hour', 'edge')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(node.0)
+    .bind(vec![0u8; 32])
+    .execute(&db.pool)
+    .await;
+    assert!(stored.is_err(), "the table took a role that is no cluster role");
     db.remove().await;
 }

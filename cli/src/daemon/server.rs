@@ -6417,7 +6417,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                                         tracing::info!("Starting worker lifecycle background task");
                                         if let Err(e) = lifecycle.run(shutdown_rx).await {
                                             tracing::error!(
-                                                error = %e,
+                                                error = %format!("{e:#}"),
                                                 "Worker lifecycle task failed"
                                             );
                                         }
