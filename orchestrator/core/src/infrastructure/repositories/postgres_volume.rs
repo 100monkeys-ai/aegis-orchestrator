@@ -200,6 +200,29 @@ impl VolumeRepository for PostgresVolumeRepository {
         rows.into_iter().map(parse_volume_row).collect()
     }
 
+    async fn find_deleting(&self, limit: i64) -> Result<Vec<Volume>, RepositoryError> {
+        // In no fixed order, so that deletes the storage keeps refusing do not
+        // hold up the ones behind them. `@>` is what the status index serves.
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, name, tenant_id, storage_class, backend,
+                size_limit_bytes, status, ownership,
+                created_at, attached_at, detached_at, expires_at
+            FROM volumes
+            WHERE status @> '"deleting"'::jsonb
+            ORDER BY random()
+            LIMIT $1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        Ok(readable_volumes(rows))
+    }
+
     async fn find_by_ownership(
         &self,
         ownership: &VolumeOwnership,
@@ -259,8 +282,7 @@ impl VolumeRepository for PostgresVolumeRepository {
         tenant_id: &TenantId,
         owner_user_id: &str,
     ) -> Result<Vec<Volume>, RepositoryError> {
-        // Exclude `VolumeStatus::Deleted` — see ADR-079: hard-delete only,
-        // `Deleted` is a transient pipeline state and must never be user-visible.
+        // A volume in deletion or deleted is never user-visible (ADR-079).
         let rows = sqlx::query(
             r#"
             SELECT
@@ -270,7 +292,7 @@ impl VolumeRepository for PostgresVolumeRepository {
             FROM volumes
             WHERE tenant_id = $1
               AND owner_user_id = $2
-              AND status #>> '{}' <> 'deleted'
+              AND status #>> '{}' NOT IN ('deleted', 'deleting')
             ORDER BY created_at DESC
             "#,
         )
@@ -298,7 +320,7 @@ impl VolumeRepository for PostgresVolumeRepository {
             FROM volumes
             WHERE tenant_id = $1
               AND owner_user_id = $2
-              AND status #>> '{}' <> 'deleted'
+              AND status #>> '{}' NOT IN ('deleted', 'deleting')
             "#,
         )
         .bind(tenant_id.as_str())
@@ -322,7 +344,7 @@ impl VolumeRepository for PostgresVolumeRepository {
             FROM volumes
             WHERE tenant_id = $1
               AND owner_user_id = $2
-              AND status #>> '{}' <> 'deleted'
+              AND status #>> '{}' NOT IN ('deleted', 'deleting')
             "#,
         )
         .bind(tenant_id.as_str())
@@ -334,6 +356,21 @@ impl VolumeRepository for PostgresVolumeRepository {
         let total: i64 = row.get("total");
         Ok(total as u64)
     }
+}
+
+/// The volumes of `rows` for a clean-up pass: a row that cannot be read is
+/// logged and left out, so that the pass reaches the others.
+fn readable_volumes(rows: Vec<sqlx::postgres::PgRow>) -> Vec<Volume> {
+    rows.into_iter()
+        .filter_map(|row| {
+            let id: uuid::Uuid = row.get("id");
+            parse_volume_row(row)
+                .inspect_err(|e| {
+                    tracing::error!(volume_id = %id, error = %e, "a volume's row cannot be read");
+                })
+                .ok()
+        })
+        .collect()
 }
 
 /// Parse a volume from a database row
@@ -544,6 +581,188 @@ mod tests {
             .map(|v| v.name)
             .collect();
         assert_eq!(names, ["second"]);
+        db.drop().await;
+    }
+
+    /// A volume in deletion is found again to be finished, and is neither
+    /// listed nor counted (DEC-79 clause 6; aegis-architecture ITEM-372).
+    #[tokio::test]
+    async fn a_volume_in_deletion_is_found_to_finish_and_is_not_listed_or_counted() {
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let repository = PostgresVolumeRepository::new(db.pool.clone());
+        let tenant = TenantId::default();
+        let mut volume = Volume {
+            id: VolumeId::new(),
+            name: "going-vol".to_string(),
+            tenant_id: tenant.clone(),
+            storage_class: StorageClass::persistent(),
+            backend: VolumeBackend::HostPath {
+                path: "/aegis/volumes/local/going-vol".into(),
+            },
+            size_limit_bytes: 1024 * 1024,
+            status: VolumeStatus::Available,
+            ownership: VolumeOwnership::Persistent {
+                owner: "user-372".to_string(),
+            },
+            created_at: Utc::now(),
+            attached_at: None,
+            detached_at: None,
+            expires_at: None,
+            host_node_id: None,
+        };
+        repository.save(&volume).await.unwrap();
+        assert!(repository.find_deleting(10).await.unwrap().is_empty());
+        assert_eq!(
+            repository
+                .count_by_owner(&tenant, "user-372")
+                .await
+                .unwrap(),
+            1
+        );
+
+        volume.mark_deleting().unwrap();
+        repository.save(&volume).await.unwrap();
+
+        let found = repository.find_deleting(10).await.unwrap();
+        assert_eq!(found.iter().map(|v| v.id).collect::<Vec<_>>(), [volume.id]);
+        assert!(repository
+            .find_by_owner(&tenant, "user-372")
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            repository
+                .count_by_owner(&tenant, "user-372")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            repository
+                .sum_allocated_size_by_owner(&tenant, "user-372")
+                .await
+                .unwrap(),
+            0
+        );
+
+        volume.mark_deleted().unwrap();
+        repository.save(&volume).await.unwrap();
+        assert!(repository.find_deleting(10).await.unwrap().is_empty());
+        db.drop().await;
+    }
+
+    /// Another transaction sets the volume to `deleting` in SQL, beside its
+    /// own changes. Until it commits the clean-up leaves the volume alone;
+    /// after it, the clean-up removes the files and finishes the delete.
+    #[tokio::test]
+    async fn a_volume_another_transaction_set_to_deleting_is_finished_by_the_clean_up() {
+        use crate::application::volume_manager::{StandardVolumeService, VolumeService};
+        use crate::infrastructure::event_bus::EventBus;
+        use crate::infrastructure::storage::TestStorageProvider;
+        use std::sync::Arc;
+
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let repository = Arc::new(PostgresVolumeRepository::new(db.pool.clone()));
+        let storage = Arc::new(TestStorageProvider::new());
+        let service = StandardVolumeService::new(
+            repository.clone(),
+            storage.clone(),
+            Arc::new(EventBus::with_default_capacity()),
+            "http://localhost:8888".to_string(),
+            "seaweedfs",
+        )
+        .unwrap();
+        let id = service
+            .create_volume(
+                "set-elsewhere".to_string(),
+                TenantId::default(),
+                StorageClass::persistent(),
+                1,
+                VolumeOwnership::Persistent {
+                    owner: "user-372".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut other = db.pool.begin().await.unwrap();
+        sqlx::query("UPDATE volumes SET status = '\"deleting\"'::jsonb WHERE id = $1")
+            .bind(id.0)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 0);
+        assert_eq!(storage.directories.lock().await.len(), 1);
+        other.commit().await.unwrap();
+
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 1);
+        assert!(storage.directories.lock().await.is_empty());
+        let volume = repository.find_by_id(id).await.unwrap().unwrap();
+        assert_eq!(volume.status, VolumeStatus::Deleted);
+        db.drop().await;
+    }
+
+    /// Of two volumes in deletion, one has a row that cannot be read: a pass
+    /// finishes the other, and leaves that one as it is.
+    #[tokio::test]
+    async fn a_pass_finishes_a_delete_beside_a_row_it_cannot_read() {
+        use crate::application::volume_manager::{StandardVolumeService, VolumeService};
+        use crate::infrastructure::event_bus::EventBus;
+        use crate::infrastructure::storage::TestStorageProvider;
+        use std::sync::Arc;
+
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let repository = Arc::new(PostgresVolumeRepository::new(db.pool.clone()));
+        let storage = Arc::new(TestStorageProvider::new());
+        let service = StandardVolumeService::new(
+            repository.clone(),
+            storage.clone(),
+            Arc::new(EventBus::with_default_capacity()),
+            "http://localhost:8888".to_string(),
+            "seaweedfs",
+        )
+        .unwrap();
+        let mut ids = Vec::new();
+        for name in ["unreadable", "good"] {
+            let id = service
+                .create_volume(
+                    name.to_string(),
+                    TenantId::default(),
+                    StorageClass::persistent(),
+                    1,
+                    VolumeOwnership::persistent("user-372"),
+                )
+                .await
+                .unwrap();
+            let mut volume = repository.find_by_id(id).await.unwrap().unwrap();
+            volume.mark_deleting().unwrap();
+            repository.save(&volume).await.unwrap();
+            ids.push(id);
+        }
+        let (unreadable, good) = (ids[0], ids[1]);
+        sqlx::query("UPDATE volumes SET backend = '{\"type\": \"unknown\"}'::jsonb WHERE id = $1")
+            .bind(unreadable.0)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 1);
+        let volume = repository.find_by_id(good).await.unwrap().unwrap();
+        assert_eq!(volume.status, VolumeStatus::Deleted);
+        assert_eq!(storage.directories.lock().await.len(), 1);
+        let status: String =
+            sqlx::query_scalar("SELECT status #>> '{}' FROM volumes WHERE id = $1")
+                .bind(unreadable.0)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "deleting");
         db.drop().await;
     }
 

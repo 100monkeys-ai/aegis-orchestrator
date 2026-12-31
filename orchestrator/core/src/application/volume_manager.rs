@@ -34,7 +34,7 @@ use crate::domain::execution::ExecutionId;
 use crate::domain::iam::ZaruTier;
 use crate::domain::repository::VolumeRepository;
 use crate::domain::runtime::InstanceId;
-use crate::domain::storage::StorageProvider;
+use crate::domain::storage::{StorageError, StorageProvider};
 use crate::domain::volume::{
     AccessMode, FilerEndpoint, StorageClass, TenantId, Volume, VolumeBackend, VolumeId,
     VolumeMount, VolumeOwnership,
@@ -130,14 +130,16 @@ pub trait VolumeService: Send + Sync {
     /// Publishes [`crate::domain::events::VolumeEvent::VolumeDetached`].
     async fn detach_volume(&self, volume_id: VolumeId, instance_id: InstanceId) -> Result<()>;
 
-    /// Mark a volume for deletion.
+    /// Delete a volume and its files.
     ///
-    /// Actual data removal is performed asynchronously by the storage backend.
-    /// Publishes [`crate::domain::events::VolumeEvent::VolumeDeleted`].
+    /// Publishes [`crate::domain::events::VolumeEvent::VolumeDeleted`] once the
+    /// storage has removed the files.
     ///
     /// # Errors
     ///
-    /// Returns an error if the volume is currently attached to a running instance.
+    /// Returns an error if the volume is being deleted or is deleted already,
+    /// and if the storage did not remove the files. The volume then stays in
+    /// `Deleting`, and [`Self::cleanup_expired_volumes`] finishes it.
     async fn delete_volume(&self, volume_id: VolumeId) -> Result<()>;
 
     /// Return the current used-bytes count for `volume_id`.
@@ -145,10 +147,11 @@ pub trait VolumeService: Send + Sync {
     /// Used by the NFS FSAL layer to enforce `VolumeQuotaExceeded` limits.
     async fn get_volume_usage(&self, volume_id: VolumeId) -> Result<u64>;
 
-    /// Garbage-collect expired ephemeral volumes (`StorageClass::Ephemeral`).
+    /// Delete expired ephemeral volumes (`StorageClass::Ephemeral`), and finish
+    /// every delete that was started and not finished (`VolumeStatus::Deleting`).
     ///
-    /// Should be called on a scheduled interval (e.g. every 60 s). Volumes
-    /// whose TTL has elapsed are deleted; their NFS exports are removed.
+    /// Should be called on a scheduled interval. Volumes whose TTL has elapsed
+    /// are deleted; their NFS exports are removed.
     ///
     /// Returns the number of volumes purged.
     async fn cleanup_expired_volumes(&self) -> Result<usize>;
@@ -483,30 +486,11 @@ impl VolumeService for StandardVolumeService {
             .await
             .context("Failed to mark volume as deleting")?;
 
-        // Delete directory from backend if applicable
-        let path_to_delete = match &volume.backend {
-            VolumeBackend::SeaweedFS { remote_path, .. } => Some(remote_path.clone()),
-            VolumeBackend::HostPath { path } => Some(path.to_string_lossy().to_string()),
-            VolumeBackend::OpenDal { .. } | VolumeBackend::Seal { .. } => None, // Handled implicitly or unmanaged natively here
-        };
-
-        if let Some(remote_path) = path_to_delete {
-            match self.storage_provider.delete_directory(&remote_path).await {
-                Ok(_) => {
-                    debug!(
-                        "Volume direction {} deleted from storage backend",
-                        remote_path
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to delete volume directory {} from storage backend: {}. Marking as deleted anyway.",
-                        remote_path, e
-                    );
-                    // Continue even if storage deletion fails - volume is orphaned but marked deleted
-                }
-            }
-        }
+        // A removal the storage refuses leaves the volume in `Deleting`: the
+        // clean-up duty tries it again until the storage confirms.
+        self.remove_files(&volume).await.with_context(|| {
+            format!("Volume {volume_id} is still being deleted and will be tried again")
+        })?;
 
         // Mark volume as deleted (final state)
         volume.mark_deleted()?;
@@ -613,6 +597,9 @@ impl VolumeService for StandardVolumeService {
             "Cleanup completed: {}/{} expired volumes deleted",
             deleted_count, count
         );
+
+        // Then the deletes that were started and not finished.
+        deleted_count += self.finish_deletes().await;
         Ok(deleted_count)
     }
 
@@ -867,6 +854,70 @@ impl VolumeService for StandardVolumeService {
     }
 }
 
+/// The most unfinished deletes one clean-up pass takes up.
+const FINISH_DELETES_PER_PASS: i64 = 500;
+
+impl StandardVolumeService {
+    /// Remove the volume's directory and everything in it from the storage. A
+    /// directory that is not there is removed already.
+    async fn remove_files(&self, volume: &Volume) -> Result<(), StorageError> {
+        let path = match &volume.backend {
+            VolumeBackend::SeaweedFS { remote_path, .. } => remote_path.clone(),
+            VolumeBackend::HostPath { path } => path.to_string_lossy().to_string(),
+            // Not this node's to remove.
+            VolumeBackend::OpenDal { .. } | VolumeBackend::Seal { .. } => return Ok(()),
+        };
+        match self.storage_provider.delete_directory(&path).await {
+            Ok(()) | Err(StorageError::NotFound(_)) => {
+                debug!("Volume directory {} removed from the storage", path);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Take up every volume left in `Deleting`, by a storage that refused or
+    /// a process that stopped, and answer how many are deleted now.
+    async fn finish_deletes(&self) -> usize {
+        let unfinished = match self.repository.find_deleting(FINISH_DELETES_PER_PASS).await {
+            Ok(volumes) => volumes,
+            Err(e) => {
+                error!("The unfinished volume deletes could not be read: {}", e);
+                return 0;
+            }
+        };
+        let mut finished = 0;
+        for volume in unfinished {
+            let volume_id = volume.id;
+            match self.finish_delete(volume).await {
+                Ok(()) => finished += 1,
+                Err(e) => warn!(
+                    "Volume {} stays in deletion, to be tried again: {:#}",
+                    volume_id, e
+                ),
+            }
+        }
+        finished
+    }
+
+    async fn finish_delete(&self, mut volume: Volume) -> Result<()> {
+        self.remove_files(&volume)
+            .await
+            .context("its files are not removed yet")?;
+        volume.mark_deleted()?;
+        self.repository
+            .save(&volume)
+            .await
+            .context("Failed to mark volume as deleted")?;
+        self.event_bus
+            .publish_volume_event(VolumeEvent::VolumeDeleted {
+                volume_id: volume.id,
+                deleted_at: Utc::now(),
+            });
+        Ok(())
+    }
+}
+
 /// Parse size string like "1Gi", "500Mi", "100Ki" to bytes
 fn parse_size_string(size: &str) -> Result<u64> {
     let size = size.trim();
@@ -905,6 +956,7 @@ mod tests {
     use super::*;
     use crate::domain::execution::ExecutionId;
     use crate::domain::repository::RepositoryError;
+    use crate::domain::volume::VolumeStatus;
     use crate::infrastructure::storage::LocalHostStorageProvider;
     use crate::infrastructure::storage::TestStorageProvider;
     use chrono::Duration;
@@ -961,6 +1013,15 @@ mod tests {
 
         async fn find_owned_by_people(&self) -> Result<Vec<Volume>, RepositoryError> {
             Ok(Vec::new())
+        }
+
+        async fn find_deleting(&self, _limit: i64) -> Result<Vec<Volume>, RepositoryError> {
+            let volumes = self.volumes.lock().await;
+            Ok(volumes
+                .values()
+                .filter(|v| v.status == VolumeStatus::Deleting)
+                .cloned()
+                .collect())
         }
 
         async fn find_by_ownership(
@@ -1257,6 +1318,130 @@ mod tests {
             !directories.contains_key(&remote_path),
             "Directory should be deleted"
         );
+    }
+
+    /// A volume whose files the storage did not remove was saved as deleted,
+    /// and nothing tried again (aegis-architecture ITEM-372).
+    #[tokio::test]
+    async fn a_refused_removal_leaves_the_volume_in_deletion_and_the_next_pass_finishes_it() {
+        use std::sync::atomic::Ordering;
+        let (service, repository, storage_provider) = create_test_service();
+        let volume_id = service
+            .create_volume(
+                "kept-volume".to_string(),
+                TenantId::default(),
+                StorageClass::persistent(),
+                100,
+                VolumeOwnership::Persistent {
+                    owner: "test-owner".to_string(),
+                },
+            )
+            .await
+            .expect("Failed to create volume");
+        let remote_path = format!("/aegis/volumes/{}/{}", TenantId::default(), volume_id);
+        let status = || async {
+            repository
+                .find_by_id(volume_id)
+                .await
+                .expect("Repository error")
+                .expect("Volume not found")
+                .status
+        };
+
+        storage_provider
+            .refuse_deletes
+            .store(true, Ordering::SeqCst);
+        service
+            .delete_volume(volume_id)
+            .await
+            .expect_err("a delete whose files stay is not answered as done");
+        assert_eq!(status().await, VolumeStatus::Deleting);
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 0);
+        assert_eq!(status().await, VolumeStatus::Deleting);
+        assert!(storage_provider
+            .directories
+            .lock()
+            .await
+            .contains_key(&remote_path));
+
+        storage_provider
+            .refuse_deletes
+            .store(false, Ordering::SeqCst);
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 1);
+        assert_eq!(status().await, VolumeStatus::Deleted);
+        assert!(!storage_provider
+            .directories
+            .lock()
+            .await
+            .contains_key(&remote_path));
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 0);
+    }
+
+    /// A volume may be set to `Deleting` without `delete_volume`, by a change
+    /// that removes what uses it: the clean-up pass owes it the same.
+    #[tokio::test]
+    async fn a_volume_set_to_deleting_elsewhere_is_finished_by_the_clean_up() {
+        use std::sync::atomic::Ordering;
+        let (service, repository, storage_provider) = create_test_service();
+        let volume_id = service
+            .create_volume(
+                "set-elsewhere".to_string(),
+                TenantId::default(),
+                StorageClass::persistent(),
+                100,
+                VolumeOwnership::Persistent {
+                    owner: "test-owner".to_string(),
+                },
+            )
+            .await
+            .expect("Failed to create volume");
+        let remote_path = format!("/aegis/volumes/{}/{}", TenantId::default(), volume_id);
+        let mut volume = repository.find_by_id(volume_id).await.unwrap().unwrap();
+        volume.mark_deleting().unwrap();
+        repository.save(&volume).await.unwrap();
+
+        storage_provider
+            .refuse_deletes
+            .store(true, Ordering::SeqCst);
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 0);
+        let volume = repository.find_by_id(volume_id).await.unwrap().unwrap();
+        assert_eq!(volume.status, VolumeStatus::Deleting);
+
+        storage_provider
+            .refuse_deletes
+            .store(false, Ordering::SeqCst);
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 1);
+        let volume = repository.find_by_id(volume_id).await.unwrap().unwrap();
+        assert_eq!(volume.status, VolumeStatus::Deleted);
+        assert!(!storage_provider
+            .directories
+            .lock()
+            .await
+            .contains_key(&remote_path));
+    }
+
+    /// Files that are not there are removed: the delete is finished.
+    #[tokio::test]
+    async fn a_volume_whose_directory_is_gone_is_deleted() {
+        let (service, repository, storage_provider) = create_test_service();
+        let volume_id = service
+            .create_volume(
+                "gone-volume".to_string(),
+                TenantId::default(),
+                StorageClass::persistent(),
+                100,
+                VolumeOwnership::Persistent {
+                    owner: "test-owner".to_string(),
+                },
+            )
+            .await
+            .expect("Failed to create volume");
+        storage_provider.directories.lock().await.clear();
+
+        service.delete_volume(volume_id).await.unwrap();
+
+        let volume = repository.find_by_id(volume_id).await.unwrap().unwrap();
+        assert_eq!(volume.status, VolumeStatus::Deleted);
     }
 
     #[tokio::test]

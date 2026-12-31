@@ -1702,6 +1702,19 @@ impl crate::domain::repository::VolumeRepository for InMemoryVolumeRepository {
             .collect())
     }
 
+    async fn find_deleting(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<crate::domain::volume::Volume>, RepositoryError> {
+        let volumes = self.volumes.read().unwrap();
+        Ok(volumes
+            .values()
+            .filter(|v| v.status == crate::domain::volume::VolumeStatus::Deleting)
+            .take(usize::try_from(limit).unwrap_or_default())
+            .cloned()
+            .collect())
+    }
+
     async fn find_by_ownership(
         &self,
         ownership: &crate::domain::volume::VolumeOwnership,
@@ -1730,7 +1743,11 @@ impl crate::domain::repository::VolumeRepository for InMemoryVolumeRepository {
             .values()
             .filter(|v| {
                 v.tenant_id == *tenant_id
-                    && v.status != crate::domain::volume::VolumeStatus::Deleted
+                    && !matches!(
+                        v.status,
+                        crate::domain::volume::VolumeStatus::Deleting
+                            | crate::domain::volume::VolumeStatus::Deleted
+                    )
                     && matches!(&v.ownership, crate::domain::volume::VolumeOwnership::Persistent { owner } if owner == owner_user_id)
             })
             .cloned()
@@ -1747,7 +1764,11 @@ impl crate::domain::repository::VolumeRepository for InMemoryVolumeRepository {
             .values()
             .filter(|v| {
                 v.tenant_id == *tenant_id
-                    && v.status != crate::domain::volume::VolumeStatus::Deleted
+                    && !matches!(
+                        v.status,
+                        crate::domain::volume::VolumeStatus::Deleting
+                            | crate::domain::volume::VolumeStatus::Deleted
+                    )
                     && matches!(&v.ownership, crate::domain::volume::VolumeOwnership::Persistent { owner } if owner == owner_user_id)
             })
             .count();
@@ -1764,7 +1785,11 @@ impl crate::domain::repository::VolumeRepository for InMemoryVolumeRepository {
             .values()
             .filter(|v| {
                 v.tenant_id == *tenant_id
-                    && v.status != crate::domain::volume::VolumeStatus::Deleted
+                    && !matches!(
+                        v.status,
+                        crate::domain::volume::VolumeStatus::Deleting
+                            | crate::domain::volume::VolumeStatus::Deleted
+                    )
                     && matches!(&v.ownership, crate::domain::volume::VolumeOwnership::Persistent { owner } if owner == owner_user_id)
             })
             .map(|v| v.size_limit_bytes)

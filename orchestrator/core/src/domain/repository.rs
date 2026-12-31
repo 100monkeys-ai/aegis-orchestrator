@@ -1528,6 +1528,13 @@ pub trait VolumeRepository: Send + Sync {
     /// Find expired volumes (for garbage collection)
     async fn find_expired(&self) -> Result<Vec<Volume>, RepositoryError>;
 
+    /// Up to `limit` volumes whose delete was started and not finished
+    /// (`VolumeStatus::Deleting`), so that it is taken up again. A store that
+    /// outlives no process holds none.
+    async fn find_deleting(&self, _limit: i64) -> Result<Vec<Volume>, RepositoryError> {
+        Ok(Vec::new())
+    }
+
     /// Every volume a person owns, of all tenants, that can hold files: none
     /// being deleted, deleted or failed.
     async fn find_owned_by_people(&self) -> Result<Vec<Volume>, RepositoryError>;
@@ -1543,9 +1550,8 @@ pub trait VolumeRepository: Send + Sync {
 
     /// Find all volumes owned by a specific user within a tenant.
     ///
-    /// Excludes volumes in `VolumeStatus::Deleted` — that status is a transient
-    /// artifact of the delete pipeline and must never appear in user-facing
-    /// queries (per ADR-079).
+    /// Excludes volumes in `VolumeStatus::Deleting` and `VolumeStatus::Deleted`:
+    /// a deleted volume never appears in user-facing queries (per ADR-079).
     async fn find_by_owner(
         &self,
         tenant_id: &TenantId,
@@ -1554,7 +1560,7 @@ pub trait VolumeRepository: Send + Sync {
 
     /// Count volumes owned by a specific user within a tenant.
     ///
-    /// Excludes volumes in `VolumeStatus::Deleted`, matching `find_by_owner`.
+    /// Excludes the volumes `find_by_owner` excludes.
     async fn count_by_owner(
         &self,
         tenant_id: &TenantId,

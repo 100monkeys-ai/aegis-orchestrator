@@ -346,7 +346,7 @@ impl UserVolumeService {
         tenant_id: &TenantId,
         owner: &str,
     ) -> Result<Vec<Volume>, UserVolumeError> {
-        // Repo layer already excludes `VolumeStatus::Deleted` (ADR-079).
+        // The repository leaves out volumes in deletion and deleted (ADR-079).
         let volumes = self.volume_repo.find_by_owner(tenant_id, owner).await?;
         Ok(volumes)
     }

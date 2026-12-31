@@ -1630,7 +1630,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     match volume_service_cleanup.cleanup_expired_volumes().await {
                         Ok(0) => {}
                         Ok(count) => {
-                            tracing::info!("Volume cleanup: {} expired volumes deleted", count)
+                            tracing::info!("Volume cleanup: {} volumes deleted", count)
                         }
                         Err(e) => tracing::error!("Volume cleanup failed: {}", e),
                     }

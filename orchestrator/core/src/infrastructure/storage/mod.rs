@@ -206,6 +206,8 @@ mod test_support {
     pub struct TestStorageProvider {
         pub directories: Arc<Mutex<HashMap<String, u64>>>,
         pub quotas: Arc<Mutex<HashMap<String, u64>>>,
+        /// While set, every delete is refused, as by a storage that is down.
+        pub refuse_deletes: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl TestStorageProvider {
@@ -213,6 +215,7 @@ mod test_support {
             Self {
                 directories: Arc::new(Mutex::new(HashMap::new())),
                 quotas: Arc::new(Mutex::new(HashMap::new())),
+                refuse_deletes: Arc::default(),
             }
         }
     }
@@ -235,6 +238,12 @@ mod test_support {
         }
 
         async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
+            if self
+                .refuse_deletes
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(StorageError::Unknown("the storage is down".to_string()));
+            }
             let mut dirs = self.directories.lock().await;
             if !dirs.contains_key(path) {
                 return Err(StorageError::NotFound(path.to_string()));
