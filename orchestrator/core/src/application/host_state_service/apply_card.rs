@@ -16,7 +16,7 @@ use crate::domain::shared_kernel::{NodeId, TenantId};
 use crate::domain::tool_approval::SUMMARY_ARGUMENT_CHARS;
 
 /// How much of one name, and of one line, a card shows.
-const NAME_CHARS: usize = 80;
+pub(super) const NAME_CHARS: usize = 80;
 const LINE_CHARS: usize = 400;
 
 /// One host an apply's card named, as the stored call carries it.
@@ -267,7 +267,7 @@ fn host_values(
 
 /// `lines`, each a `thing`, under a line that counts them, in as many
 /// characters as the gate shows. That line also counts those left out.
-fn counted(thing: &str, lines: &[String]) -> String {
+pub(super) fn counted(thing: &str, lines: &[String]) -> String {
     let count = match lines.len() {
         1 => format!("1 {thing}"),
         n => format!("{n} {thing}s"),
@@ -293,7 +293,7 @@ fn counted(thing: &str, lines: &[String]) -> String {
 }
 
 /// `text`, or its first `max` characters with a sign that more follows.
-fn cut(text: &str, max: usize) -> String {
+pub(super) fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -310,6 +310,6 @@ fn flat(text: &str) -> String {
 }
 
 /// [`flat`], cut when it is long.
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     cut(&flat(text), LINE_CHARS)
 }

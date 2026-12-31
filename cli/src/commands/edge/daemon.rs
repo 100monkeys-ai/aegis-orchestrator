@@ -25,7 +25,9 @@ use std::time::Duration;
 use tokio::signal;
 use tracing::{info, warn};
 
-use aegis_orchestrator_core::domain::edge::{EDGE_RUNNER_TOOL, EDGE_SERVICES_TOOL};
+use aegis_orchestrator_core::domain::edge::{
+    security_contexts_label, EDGE_RUNNER_TOOL, EDGE_SERVICES_TOOL, SECURITY_CONTEXTS_LABEL,
+};
 use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
 use aegis_orchestrator_core::domain::secrets::SensitiveUrl;
 use aegis_orchestrator_core::domain::security_context::SecurityContext;
@@ -170,12 +172,12 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
     } else {
         None
     };
-    //    A closed context is named in a label, where the machine's owner
-    //    sees it in Zaru.
-    let mut custom_labels = edge_cfg.capabilities.custom_labels.clone();
-    if let Some(closed) = closed_contexts_label(&closed_contexts) {
-        custom_labels.insert(CLOSED_CONTEXTS_LABEL.to_string(), closed);
-    }
+    let held = config.spec.security_contexts.iter().flatten();
+    let custom_labels = declared_labels(
+        &edge_cfg.capabilities.custom_labels,
+        held.map(|context| context.name.as_str()),
+        &closed_contexts,
+    );
     let capabilities = EdgeCapabilities {
         os: edge_cfg.capabilities.os.clone(),
         arch: edge_cfg.capabilities.arch.clone(),
@@ -344,6 +346,26 @@ fn closed_contexts_label(
             .collect::<Vec<_>>()
             .join("; ")
     })
+}
+
+/// The labels a daemon declares: its `configured` ones, the names of the
+/// security contexts it `held`, which the orchestrator reads before a person
+/// is asked about a call that runs under one, and the `closed` ones. The
+/// machine's owner sees them in Zaru.
+fn declared_labels<'a>(
+    configured: &std::collections::HashMap<String, String>,
+    held: impl IntoIterator<Item = &'a str>,
+    closed: &[aegis_orchestrator_core::domain::node_config::ClosedContext],
+) -> std::collections::HashMap<String, String> {
+    let mut labels = configured.clone();
+    labels.insert(
+        SECURITY_CONTEXTS_LABEL.to_string(),
+        security_contexts_label(held),
+    );
+    if let Some(closed) = closed_contexts_label(closed) {
+        labels.insert(CLOSED_CONTEXTS_LABEL.to_string(), closed);
+    }
+    labels
 }
 
 /// The local tools a daemon advertises: its configured ones, and `ssh-hub`
@@ -540,6 +562,30 @@ mod tests {
             closed_contexts_label(&[closed("a", "one"), closed("b", "two")]).as_deref(),
             Some("a: one; b: two")
         );
+    }
+
+    /// The contexts a daemon names are those it evaluates calls against,
+    /// whatever its configured labels say; a closed one is not among them.
+    #[test]
+    fn a_daemon_names_the_contexts_it_holds_in_a_label() {
+        use aegis_orchestrator_core::domain::node_config::ClosedContext;
+        let configured = std::collections::HashMap::from([
+            ("region".to_string(), "home".to_string()),
+            (SECURITY_CONTEXTS_LABEL.to_string(), "mine".to_string()),
+        ]);
+        let closed = [ClosedContext {
+            name: "broken".to_string(),
+            reason: "unread".to_string(),
+        }];
+        let labels = declared_labels(&configured, ["host-admin"], &closed);
+        assert_eq!(labels["region"], "home");
+        assert_eq!(
+            labels[SECURITY_CONTEXTS_LABEL],
+            security_contexts_label(["host-admin"])
+        );
+        assert_eq!(labels[CLOSED_CONTEXTS_LABEL], "broken: unread");
+        let none = declared_labels(&configured, [], &[]);
+        assert_eq!(none[SECURITY_CONTEXTS_LABEL], security_contexts_label([]));
     }
 
     #[test]

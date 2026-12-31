@@ -20,6 +20,7 @@ mod edge_step_secrets;
 mod enrollment_door_tests;
 mod execute;
 mod facade;
+mod fleet_contexts;
 mod gateway;
 #[cfg(test)]
 mod goal_tests;

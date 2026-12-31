@@ -31,6 +31,17 @@ pub const EDGE_RUNNER_TOOL: &str = "runner";
 /// older than that never does.
 pub const EDGE_SERVICES_TOOL: &str = "runner.services";
 
+/// The label in which an edge daemon names the security contexts it holds, as
+/// [`security_contexts_label`] writes them. A daemon older than that never
+/// does.
+pub const SECURITY_CONTEXTS_LABEL: &str = "security-contexts";
+
+/// The value of [`SECURITY_CONTEXTS_LABEL`] for `names`: a JSON list, since a
+/// name may hold any character.
+pub fn security_contexts_label<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    serde_json::json!(names.into_iter().collect::<Vec<_>>()).to_string()
+}
+
 /// Capabilities advertised by an edge daemon (ADR-117 §A).
 ///
 /// `tags` are operator-managed server-side; the daemon never originates them.
@@ -47,6 +58,13 @@ pub struct EdgeCapabilities {
 }
 
 impl EdgeCapabilities {
+    /// The security contexts the host's daemon said it holds when it last
+    /// connected; `None` when it did not say. The host's word: it may refuse a
+    /// call earlier, and it admits none.
+    pub fn security_contexts(&self) -> Option<Vec<String>> {
+        serde_json::from_str(self.custom_labels.get(SECURITY_CONTEXTS_LABEL)?).ok()
+    }
+
     /// True iff this capability set satisfies every predicate in `selector`.
     /// AND-semantics across `tools`, `labels`, `tags`, plus `os`/`arch` exact match.
     pub fn satisfies(&self, selector: &EdgeSelector) -> bool {
@@ -766,6 +784,26 @@ mod tests {
             tags: vec![TagMatch::NoneOf(vec!["prod".into()])],
             ..Default::default()
         }));
+    }
+
+    /// A label an owner wrote in words is no list, so it says nothing.
+    #[test]
+    fn a_host_says_which_security_contexts_it_holds_or_says_nothing() {
+        let said = |label: Option<&str>| {
+            let labels: Vec<(&str, &str)> = label
+                .map(|label| (SECURITY_CONTEXTS_LABEL, label))
+                .into_iter()
+                .collect();
+            caps_with("linux", "x86_64", &[], &labels, &[]).security_contexts()
+        };
+        let two = security_contexts_label(["host-admin", "a, b"]);
+        assert_eq!(
+            said(Some(&two)),
+            Some(vec!["host-admin".to_string(), "a, b".to_string()])
+        );
+        assert_eq!(said(Some(&security_contexts_label([]))), Some(vec![]));
+        assert_eq!(said(Some("host-admin")), None);
+        assert_eq!(said(None), None);
     }
 
     #[test]

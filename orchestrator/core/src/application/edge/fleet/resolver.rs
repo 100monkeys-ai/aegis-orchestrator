@@ -458,6 +458,23 @@ impl EdgeFleetResolver {
             .collect())
     }
 
+    /// The security contexts each of the tenant's edges said it holds; none
+    /// for an edge that did not say.
+    pub async fn declared_contexts(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<HashMap<NodeId, Option<Vec<String>>>, EdgeRouterError> {
+        let edges = self
+            .edge_repo
+            .list_by_tenant(tenant)
+            .await
+            .map_err(|_| EdgeRouterError::NoMatchingEdges)?;
+        Ok(edges
+            .into_iter()
+            .map(|e| (e.node_id, e.capabilities.security_contexts()))
+            .collect())
+    }
+
     /// The edges `target` names whose hosts are not among `hosts`, what it
     /// resolved to: away, and with no live hub that holds a spoke for them.
     pub async fn unreached(

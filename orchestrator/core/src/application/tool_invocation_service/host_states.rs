@@ -1461,6 +1461,15 @@ impl ToolInvocationService {
                 if managers {
                     arguments["security_context"] = json!(fleet_step_context(args));
                 }
+                if action == "edge_fleet_invoke" {
+                    let context = fleet_step_context(args);
+                    if let Err(sentence) = self
+                        .show_hosts_that_may_refuse(tenant, "tool", context, &mut arguments)
+                        .await
+                    {
+                        return HostActionAnswer::refused(sentence);
+                    }
+                }
                 // A step that sets `vars` makes the version it applies, so its
                 // card shows those instead of the version and the manifest;
                 // one that names its tree's file carries that file's text and

@@ -42,6 +42,7 @@ mod apply_card;
 pub use apply_card::{ApplyCard, ApprovedHost, ApprovedSpoke};
 mod compare;
 pub use compare::Comparison;
+mod context_check;
 mod errors_told;
 mod facts_reads;
 mod named_servers;

@@ -353,8 +353,9 @@ struct EdgeHostView {
     /// staleness derivation.
     connected: bool,
     tags: Vec<String>,
-    /// The labels the host advertises, its closed security contexts among
-    /// them (`CLOSED_CONTEXTS_LABEL` of the edge daemon).
+    /// The labels the host advertises, among them the security contexts it
+    /// holds ([`crate::domain::edge::SECURITY_CONTEXTS_LABEL`]) and those it
+    /// has closed (`CLOSED_CONTEXTS_LABEL` of the edge daemon).
     labels: std::collections::HashMap<String, String>,
     os: String,
     arch: String,

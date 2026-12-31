@@ -2890,6 +2890,30 @@ impl ToolInvocationService {
             }
         }
 
+        // --- The hosts of a fleet call, asked before the gate whether they
+        // hold the context it runs under ---
+        if tool_name == super::fleet_contexts::FLEET_INVOKE
+            && self.tool_router.requires_approval(&tool_name)
+        {
+            let shown = self
+                .show_hosts_that_may_refuse(
+                    tenant_id,
+                    "tool_name",
+                    &security_context.name,
+                    &mut args,
+                )
+                .await;
+            if let Err(sentence) = shown {
+                self.publish_invocation_failed(
+                    invocation_id,
+                    execution_id,
+                    *agent_id,
+                    sentence.clone(),
+                );
+                return Err(SealSessionError::InvalidArguments(sentence));
+            }
+        }
+
         // The person who is asked reads whether the call's run is a lane's.
         self.show_lane_on_card(tenant_scope, execution_id, &tool_name, &mut args)
             .await;
