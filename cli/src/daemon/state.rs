@@ -269,6 +269,7 @@ impl AppState {
             membership_repo: self.membership_repo.clone(),
             event_bus: self.event_bus.clone(),
             team_access: self.team_access.clone(),
+            tenant_repo: self.tenant_repo.clone(),
         }
     }
 }

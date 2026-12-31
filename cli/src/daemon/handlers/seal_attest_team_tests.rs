@@ -65,6 +65,7 @@ fn world() -> World {
             membership_repo: Some(memberships.clone()),
             event_bus: Arc::new(EventBus::new(16)),
             team_access: Default::default(),
+            tenant_repo: None,
         },
         team,
         suspended,

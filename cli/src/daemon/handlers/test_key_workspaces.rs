@@ -256,6 +256,7 @@ pub(crate) fn team_world() -> TeamWorld {
         ]))),
         event_bus: bus.clone(),
         team_access: Default::default(),
+        tenant_repo: None,
     };
     TeamWorld {
         platform,

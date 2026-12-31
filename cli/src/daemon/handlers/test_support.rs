@@ -13,12 +13,13 @@ use aegis_orchestrator_core::domain::iam::{
     AegisRole, IamError, IdentityKind, IdentityProvider, IdentityRealm, UserIdentity,
     ValidatedIdentityToken, ZaruTier,
 };
-use aegis_orchestrator_core::domain::repository::RepositoryError;
+use aegis_orchestrator_core::domain::repository::{RepositoryError, TenantRepository};
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
 use aegis_orchestrator_core::domain::team::{
     Membership, MembershipRepository, MembershipRole, MembershipStatus, Team, TeamId,
     TeamRepository, TeamSlug,
 };
+use aegis_orchestrator_core::domain::tenancy::{Tenant, TenantStatus};
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState;
 use async_trait::async_trait;
@@ -157,6 +158,28 @@ pub(crate) fn service_account() -> UserIdentity {
     }
 }
 
+/// A tenant registry in which every tenant exists and is active, so an
+/// administrator's `X-Aegis-Tenant` names one (ADR-056).
+pub(crate) struct EveryTenantActive;
+
+#[async_trait]
+impl TenantRepository for EveryTenantActive {
+    async fn find_by_slug(&self, slug: &TenantId) -> Result<Option<Tenant>, RepositoryError> {
+        let name = slug.as_str().to_string();
+        let tenant = Tenant::new(slug.clone(), name.clone(), name.clone(), name);
+        Ok(Some(tenant))
+    }
+    async fn find_all_active(&self) -> Result<Vec<Tenant>, RepositoryError> {
+        unimplemented!("not read here")
+    }
+    async fn insert(&self, _: &Tenant) -> Result<(), RepositoryError> {
+        unimplemented!("not written here")
+    }
+    async fn update_status(&self, _: &TenantId, _: &TenantStatus) -> Result<(), RepositoryError> {
+        unimplemented!("not written here")
+    }
+}
+
 /// Serve `router` beneath the daemon's authentication stack on a loopback
 /// port and return its base URL. `iam` of `None` reproduces a node
 /// configured without `spec.iam`, where no authentication layer is mounted.
@@ -184,6 +207,7 @@ pub(crate) async fn serve_with_teams(
             membership_repo,
             event_bus: Arc::new(EventBus::new(16)),
             team_access: Default::default(),
+            tenant_repo: Some(Arc::new(EveryTenantActive)),
         },
         iam,
         None,
@@ -215,6 +239,7 @@ pub(crate) async fn serve_with_cli_sessions(
             membership_repo: None,
             event_bus: Arc::new(EventBus::new(16)),
             team_access: Default::default(),
+            tenant_repo: Some(Arc::new(EveryTenantActive)),
         },
         iam,
         None,
@@ -245,6 +270,7 @@ pub(crate) async fn serve_connected(
             membership_repo: None,
             event_bus: Arc::new(EventBus::new(16)),
             team_access: Default::default(),
+            tenant_repo: Some(Arc::new(EveryTenantActive)),
         },
         iam,
         None,

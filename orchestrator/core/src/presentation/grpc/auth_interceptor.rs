@@ -306,6 +306,7 @@ mod tests {
             membership_repo: Some(memberships),
             event_bus: Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
             team_access: Default::default(),
+            tenant_repo: None,
         }
     }
 

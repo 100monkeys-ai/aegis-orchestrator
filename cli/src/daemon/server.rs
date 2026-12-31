@@ -5102,6 +5102,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             membership_repo: membership_repo_opt.clone(),
             event_bus: event_bus.clone(),
             team_access: team_access.clone(),
+            tenant_repo: colony_tenant_repo.clone(),
         },
     ));
     let request_tiers = tier_cache.map(|tiers| {

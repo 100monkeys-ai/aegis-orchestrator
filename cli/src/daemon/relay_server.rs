@@ -526,6 +526,8 @@ pub(crate) fn build_relay_cluster(
                     std::time::Duration::ZERO,
                 ),
             ),
+            // The relay serves gRPC: its interceptor holds the registry, below.
+            tenant_repo: None,
         };
     // ADR-056: the core names the tenant on every call it forwards, an
     // administrator's own included; it is looked up in the database the

@@ -8,7 +8,8 @@
 //! # Tenant Resolution Order
 //!
 //! 1. **Operator override** — `X-Aegis-Tenant` on an admin `Operator`
-//!    identity. Audited via [`TenantEvent::AdminCrossTenantAccess`].
+//!    identity. The tenant exists and is active, or the request is refused.
+//!    Audited via [`TenantEvent::AdminCrossTenantAccess`].
 //! 2. **Service-account delegation** — `X-Tenant-Id` on a `ServiceAccount`
 //!    identity (ADR-100).
 //! 3. **Consumer team switch** — `X-Tenant-Id: t-{uuid}` on a `ConsumerUser`
@@ -32,6 +33,7 @@ use chrono::Utc;
 
 use crate::domain::events::TenantEvent;
 use crate::domain::iam::{IdentityKind, UserIdentity};
+use crate::domain::repository::TenantRepository;
 use crate::domain::team::{MembershipRepository, Team, TeamEvent, TeamRepository, TeamSlug};
 use crate::domain::tenant::TenantId;
 use crate::infrastructure::event_bus::EventBus;
@@ -65,6 +67,10 @@ pub struct TenantMiddlewareState {
     /// ([`crate::application::request_context_cache`]). One per process,
     /// shared by every router built from it.
     pub team_access: Arc<TeamAccessCache>,
+    /// The registry the tenant an administrator names in `X-Aegis-Tenant` is
+    /// looked up in (ADR-056 §Admin Cross-Tenant Access). A node with none
+    /// refuses the override, and its administrators act in their own tenant.
+    pub tenant_repo: Option<Arc<dyn TenantRepository>>,
 }
 
 /// Derive the base [`TenantId`] from a [`UserIdentity`] — the JWT-default
@@ -107,6 +113,56 @@ fn forbid(code: &'static str, message: &'static str) -> Response {
         Json(serde_json::json!({ "error": code, "message": message })),
     )
         .into_response()
+}
+
+/// The tenant an administrator names in `X-Aegis-Tenant` (ADR-056 §Admin
+/// Cross-Tenant Access): one that exists and is active. Any other is refused,
+/// never served in the administrator's own tenant: a result in another tenant
+/// than the one asked for would be wrong without saying so. gRPC decides alike
+/// ([`crate::presentation::grpc::auth_interceptor`]).
+async fn named_tenant(
+    state: &TenantMiddlewareState,
+    named: &axum::http::HeaderValue,
+) -> Result<TenantId, Response> {
+    let refuse = |status: StatusCode, code: &'static str, message: &'static str| {
+        let body = Json(serde_json::json!({ "error": code, "message": message }));
+        (status, body).into_response()
+    };
+    let target = named
+        .to_str()
+        .ok()
+        .and_then(|slug| TenantId::from_realm_slug(slug).ok())
+        .ok_or_else(|| {
+            refuse(
+                StatusCode::BAD_REQUEST,
+                "invalid_tenant_slug",
+                "X-Aegis-Tenant is not a tenant slug",
+            )
+        })?;
+    let Some(tenants) = state.tenant_repo.as_ref() else {
+        tracing::warn!(target_tenant = %target, "a tenant was named on a node with no tenant registry");
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "tenant_registry_unavailable",
+            "X-Aegis-Tenant cannot be looked up on this node",
+        ));
+    };
+    match tenants.find_by_slug(&target).await {
+        Ok(Some(tenant)) if tenant.is_active() => Ok(target),
+        Ok(_) => Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "unknown_or_inactive_tenant",
+            "X-Aegis-Tenant names no active tenant",
+        )),
+        Err(e) => {
+            tracing::error!(error = %e, target_tenant = %target, "the named tenant could not be read");
+            Err(refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tenant_lookup_failed",
+                "The tenant could not be looked up. Try again.",
+            ))
+        }
+    }
 }
 
 /// Recovery allowlist for suspended team tenants.
@@ -753,34 +809,32 @@ pub async fn tenant_context_middleware(
     };
 
     // 1. Operator cross-tenant override.
-    if let Some(override_slug) = request.headers().get("x-aegis-tenant") {
+    if let Some(named) = request.headers().get("x-aegis-tenant").cloned() {
         if let IdentityKind::Operator { ref aegis_role } = id.identity_kind {
             if aegis_role.is_admin() {
-                if let Ok(slug_str) = override_slug.to_str() {
-                    if let Ok(target_tenant) = TenantId::from_realm_slug(slug_str) {
-                        tracing::info!(
-                            admin_sub = %id.sub,
-                            source_tenant = %base_tenant,
-                            target_tenant = %target_tenant,
-                            "Admin cross-tenant access"
-                        );
-                        state
-                            .event_bus
-                            .publish_tenant_event(TenantEvent::AdminCrossTenantAccess {
-                                admin_identity: id.sub.clone(),
-                                target_tenant_id: target_tenant.clone(),
-                                accessed_at: Utc::now(),
-                            });
-                        if let Some(gate) =
-                            suspension_gate(&state, &method, &path, &target_tenant).await
-                        {
-                            return gate;
-                        }
-                        let mut request = request;
-                        request.extensions_mut().insert(target_tenant);
-                        return next.run(request).await;
-                    }
+                let target_tenant = match named_tenant(&state, &named).await {
+                    Ok(tenant) => tenant,
+                    Err(refusal) => return refusal,
+                };
+                tracing::info!(
+                    admin_sub = %id.sub,
+                    source_tenant = %base_tenant,
+                    target_tenant = %target_tenant,
+                    "Admin cross-tenant access"
+                );
+                state
+                    .event_bus
+                    .publish_tenant_event(TenantEvent::AdminCrossTenantAccess {
+                        admin_identity: id.sub.clone(),
+                        target_tenant_id: target_tenant.clone(),
+                        accessed_at: Utc::now(),
+                    });
+                if let Some(gate) = suspension_gate(&state, &method, &path, &target_tenant).await {
+                    return gate;
                 }
+                let mut request = request;
+                request.extensions_mut().insert(target_tenant);
+                return next.run(request).await;
             }
         }
     }
@@ -853,6 +907,7 @@ pub(crate) mod tests {
         Membership, MembershipRole, MembershipStatus, Team, TeamId, TeamInvitation,
         TeamInvitationId, TeamInvitationRepository,
     };
+    use crate::domain::tenancy::{Tenant, TenantStatus};
     use async_trait::async_trait;
     use axum::{body::Body, http::Request as HttpRequest, routing::get, Router};
     use std::collections::HashMap;
@@ -1297,7 +1352,44 @@ pub(crate) mod tests {
             membership_repo: Some(membership_repo),
             event_bus: Arc::new(EventBus::new(64)),
             team_access: Default::default(),
+            tenant_repo: None,
         }
+    }
+
+    /// A tenant registry; one that cannot be read when `None`.
+    struct Tenants(Option<Vec<Tenant>>);
+
+    #[async_trait]
+    impl TenantRepository for Tenants {
+        async fn find_by_slug(&self, slug: &TenantId) -> Result<Option<Tenant>, RepositoryError> {
+            match &self.0 {
+                Some(tenants) => Ok(tenants.iter().find(|t| &t.slug == slug).cloned()),
+                None => Err(RepositoryError::Database("unreachable".into())),
+            }
+        }
+        async fn find_all_active(&self) -> Result<Vec<Tenant>, RepositoryError> {
+            unimplemented!("not read here")
+        }
+        async fn insert(&self, _: &Tenant) -> Result<(), RepositoryError> {
+            unimplemented!("not written here")
+        }
+        async fn update_status(
+            &self,
+            _: &TenantId,
+            _: &TenantStatus,
+        ) -> Result<(), RepositoryError> {
+            unimplemented!("not written here")
+        }
+    }
+
+    fn registry(tenants: &[(&str, TenantStatus)]) -> Option<Arc<dyn TenantRepository>> {
+        let tenants = tenants.iter().map(|(slug, status)| {
+            let id = TenantId::from_realm_slug(slug).unwrap();
+            let mut tenant = Tenant::new(id, slug.to_string(), slug.to_string(), slug.to_string());
+            tenant.status = status.clone();
+            tenant
+        });
+        Some(Arc::new(Tenants(Some(tenants.collect()))))
     }
 
     async fn call(app: Router, req: HttpRequest<Body>) -> (StatusCode, String) {
@@ -1330,6 +1422,7 @@ pub(crate) mod tests {
             membership_repo: None,
             event_bus: Arc::new(EventBus::new(8)),
             team_access: Default::default(),
+            tenant_repo: None,
         };
         let app = Router::new()
             .route(
@@ -1503,7 +1596,8 @@ pub(crate) mod tests {
             "user-1".into(),
             MembershipRole::Member,
         ));
-        let state = state_with_repos(team_repo.clone(), membership_repo.clone());
+        let mut state = state_with_repos(team_repo.clone(), membership_repo.clone());
+        state.tenant_repo = registry(&[(team.tenant_id.as_str(), TenantStatus::Active)]);
         (team_repo, membership_repo, state, team)
     }
 
@@ -2052,9 +2146,10 @@ pub(crate) mod tests {
         assert_eq!(body, "u-some-tenant");
     }
 
-    /// A team tenant the store answers has no team (a deleted team's) was
-    /// read, and is not suspended: an operator and a service account still
-    /// reach what is left in it. A person's switch and a key are refused.
+    /// A team tenant the store answers has no team was read, and is not
+    /// suspended: an operator, while the registry holds the tenant as active,
+    /// and a service account still reach what is left in it. A person's switch
+    /// and a key are refused.
     #[tokio::test]
     async fn a_tenant_whose_team_is_gone_stays_open_to_operators_and_services() {
         let (team_repo, _, state, team) = member_of_a_team();
@@ -2076,16 +2171,79 @@ pub(crate) mod tests {
         // Regression guard: the admin cross-tenant path must still function.
         let team_repo = Arc::new(InMemoryTeamRepo::default());
         let membership_repo = Arc::new(InMemoryMembershipRepo::default());
-        let state = state_with_repos(team_repo, membership_repo);
-        let app = build_app(state, Some(operator_identity()));
+        let mut state = state_with_repos(team_repo, membership_repo);
+        state.tenant_repo = registry(&[("u-target", TenantStatus::Active)]);
 
-        let req = HttpRequest::builder()
-            .uri("/v1/agents")
-            .header("x-aegis-tenant", "u-target")
-            .body(Body::empty())
-            .unwrap();
-        let (status, body) = call(app, req).await;
+        let (status, body) = an_administrator_naming(&state, Some("u-target")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, "u-target");
+    }
+
+    /// What an administrator is answered who names `named` in
+    /// `X-Aegis-Tenant`: the resolved tenant when the request goes on.
+    async fn an_administrator_naming(
+        state: &TenantMiddlewareState,
+        named: Option<&str>,
+    ) -> (StatusCode, String) {
+        let mut request = HttpRequest::builder().uri("/v1/agents");
+        if let Some(named) = named {
+            request = request.header("x-aegis-tenant", named);
+        }
+        let app = build_app(state.clone(), Some(operator_identity()));
+        call(app, request.body(Body::empty()).unwrap()).await
+    }
+
+    /// ADR-056 §Admin Cross-Tenant Access: the tenant an administrator names
+    /// exists and is active. Any other is answered 400 with the reason, and
+    /// the request is not served in their own tenant instead.
+    #[tokio::test]
+    async fn an_administrator_names_a_tenant_that_exists_and_is_active() {
+        let mut state = state_with_repos(
+            Arc::new(InMemoryTeamRepo::default()),
+            Arc::new(InMemoryMembershipRepo::default()),
+        );
+        state.tenant_repo = registry(&[
+            ("u-active", TenantStatus::Active),
+            ("u-suspended", TenantStatus::Suspended),
+            ("u-deleted", TenantStatus::Deleted),
+        ]);
+
+        let (status, body) = an_administrator_naming(&state, Some("u-active")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "u-active");
+
+        for (named, reason) in [
+            ("u-suspended", "unknown_or_inactive_tenant"),
+            ("u-deleted", "unknown_or_inactive_tenant"),
+            ("u-unknown", "unknown_or_inactive_tenant"),
+            ("Bad Slug!", "invalid_tenant_slug"),
+        ] {
+            let (status, body) = an_administrator_naming(&state, Some(named)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{named}: {body}");
+            assert!(body.contains(reason), "{named}: {body}");
+        }
+    }
+
+    /// A registry that cannot be read is a fault of this node; a node that
+    /// has none answers that it cannot look the tenant up. Without the header
+    /// an administrator acts in their own tenant either way.
+    #[tokio::test]
+    async fn an_administrators_tenant_is_looked_up_or_the_answer_says_why_not() {
+        let mut state = state_with_repos(
+            Arc::new(InMemoryTeamRepo::default()),
+            Arc::new(InMemoryMembershipRepo::default()),
+        );
+        let (status, body) = an_administrator_naming(&state, Some("u-target")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("tenant_registry_unavailable"), "{body}");
+
+        let (status, body) = an_administrator_naming(&state, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, TenantId::system().as_str());
+
+        state.tenant_repo = Some(Arc::new(Tenants(None)));
+        let (status, body) = an_administrator_naming(&state, Some("u-target")).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body.contains("tenant_lookup_failed"), "{body}");
     }
 }

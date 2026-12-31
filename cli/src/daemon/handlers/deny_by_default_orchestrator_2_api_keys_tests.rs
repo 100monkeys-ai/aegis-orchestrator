@@ -164,6 +164,7 @@ fn no_teams() -> aegis_orchestrator_core::presentation::tenant_middleware::Tenan
             aegis_orchestrator_core::infrastructure::event_bus::EventBus::new(16),
         ),
         team_access: Default::default(),
+        tenant_repo: None,
     }
 }
 
