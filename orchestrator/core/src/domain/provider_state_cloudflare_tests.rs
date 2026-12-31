@@ -243,6 +243,88 @@ fn a_value_never_escapes_its_literal() {
     );
 }
 
+const POLICY_STATE: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: pool-health }
+spec:
+  provider: cloudflare
+  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  resources:
+    - { id: vm, kind: lb_pool, name: pool-a, origins: [ { name: a, address: 192.0.2.1, enabled: true } ] }
+    - id: mail
+      kind: notification_policy
+      name: pool a is down or back
+      alert_type: load_balancing_health_alert
+      filters: { pools: [vm], new_health: [Unhealthy, Healthy], event_source: [pool, origin] }
+      mechanisms: { email: [ { id: ops@example.com } ] }
+"#;
+
+/// A notification policy is an object of the account found by its name; its
+/// `filters.pools` names pools of the state by id and is sent as `pool_id`.
+#[test]
+fn a_notification_policy_names_its_pools_by_id() {
+    let m = parse(POLICY_STATE).expect("valid");
+    let w = &wants(&m, true)[1].1;
+    assert_eq!(w["scope"], "account");
+    assert_eq!(w["collection"], "alerting/v3/policies");
+    assert_eq!(w["name_field"], "name");
+    assert_eq!(w["name"], "pool a is down or back");
+    assert_eq!(
+        w["body"],
+        json!({
+            "name": "pool a is down or back",
+            "alert_type": "load_balancing_health_alert",
+            "enabled": true,
+            "filters": {
+                "pool_id": [{ "$ref": {
+                    "collection": "load_balancers/pools", "name_field": "name", "name": "pool-a",
+                } }],
+                "new_health": ["Unhealthy", "Healthy"],
+                "event_source": ["pool", "origin"],
+            },
+            "mechanisms": { "email": [{ "id": "ops@example.com" }] },
+        })
+    );
+}
+
+/// A pool that another state declares is named by its name at Cloudflare.
+#[test]
+fn a_notification_policy_names_a_pool_of_another_state_by_name() {
+    let m = parse(&POLICY_STATE.replace("pools: [vm]", "pools: [vm, { name: pool-b }]"))
+        .expect("valid");
+    let pools = wants(&m, true)[1].1["body"]["filters"]["pool_id"].clone();
+    assert_eq!(pools[0]["$ref"]["name"], "pool-a");
+    assert_eq!(
+        pools[1],
+        json!({ "$ref": {
+            "collection": "load_balancers/pools", "name_field": "name", "name": "pool-b",
+        } })
+    );
+}
+
+/// A filter or a health word Cloudflare does not have would leave a policy
+/// that never mails, so each is refused before anything is asked.
+#[test]
+fn a_notification_policy_that_could_stay_silent_is_refused() {
+    for (from, to, problem) in [
+        ("load_balancing_health_alert", "dos_attack_l7", "alert_type"),
+        ("pools: [vm]", "pools: []", "needs filters.pools"),
+        ("pools: [vm]", "pools: [nope]", "\"nope\""),
+        ("pools: [vm]", "pool_id: [vm]", "pool_id"),
+        ("pools: [vm]", "pools: [{ name: a, id: b }]", "filters.pools"),
+        ("[Unhealthy, Healthy]", "[unhealthy]", "filters.new_health"),
+        ("[pool, origin]", "[]", "filters.event_source"),
+        ("email: [ { id: ops@example.com } ]", "email: []", "mechanisms.email"),
+        ("{ id: ops@example.com }", "ops@example.com", "mechanisms.email"),
+        ("email: [", "webhooks: [", "mechanisms.email"),
+    ] {
+        assert!(POLICY_STATE.contains(from), "{from}");
+        let p = parse(&POLICY_STATE.replace(from, to)).expect_err(to);
+        assert!(p.iter().any(|x| x.contains(problem)), "{to}: {p:?}");
+    }
+}
+
 const ZONE_SETTINGS_STATE: &str = r#"
 apiVersion: 100monkeys.ai/v1
 kind: ProviderState

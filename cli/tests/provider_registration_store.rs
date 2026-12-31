@@ -165,8 +165,9 @@ async fn the_platform_cloudflare_registration_maps_every_generated_kind() {
         let kinds: Vec<&str> = cf.spec.kinds.iter().map(|k| k.kind.as_str()).collect();
         // Migration 074 seeds the Load Balancing and DNS kinds; 075 adds the
         // Workers and Pages kinds, 130 the zone's settings, 162 the D1
-        // databases and R2 buckets and 197 the Spectrum applications, so
-        // every kind the generator writes is offered.
+        // databases and R2 buckets, 197 the Spectrum applications and 200 the
+        // notification policies, so every kind the generator writes is
+        // offered.
         assert_eq!(
             kinds,
             [
@@ -182,7 +183,8 @@ async fn the_platform_cloudflare_registration_maps_every_generated_kind() {
                 "zone_setting",
                 "d1_database",
                 "r2_bucket",
-                "spectrum_application"
+                "spectrum_application",
+                "notification_policy"
             ]
         );
         assert_eq!(kinds, CLOUDFLARE_KINDS);

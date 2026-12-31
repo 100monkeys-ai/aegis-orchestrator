@@ -295,7 +295,7 @@ fn generate(
 ) -> Result<String, String> {
     match (generator, kind) {
         ("cloudflare", "dns_record") => Ok(DnsRecord::from_resource(r)?.code(check)),
-        ("cloudflare", "lb_monitor" | "lb_pool" | "load_balancer") => {
+        ("cloudflare", "lb_monitor" | "lb_pool" | "load_balancer" | "notification_policy") => {
             Ok(ApiObject::from_resource(r, spec)?.code(check))
         }
         (
@@ -366,8 +366,91 @@ fn tools_resource(
     })
 }
 
+/// The health changes a `notification_policy` tells of, and whose they are
+/// (Cloudflare's "Health monitor notifications").
+const POLICY_HEALTH: &[&str] = &["Unhealthy", "Healthy"];
+const POLICY_SOURCES: &[&str] = &["pool", "origin"];
+
+/// The body of a `notification_policy` that is to be present: its
+/// `filters.pools`, ids of this state's pools or names of others (`{ name }`),
+/// becomes `filters.pool_id`. A filter or a mechanism the kind does not have
+/// is refused, since a policy with a wrong one would send nothing and say
+/// nothing.
+fn policy_body(r: &Value, mut body: Value, spec: &ProviderStateSpec) -> Result<Value, String> {
+    if str_field(r, "alert_type") != Some("load_balancing_health_alert") {
+        return Err("alert_type must be load_balancing_health_alert".into());
+    }
+    let filters = r.get("filters").and_then(Value::as_object);
+    let filters = filters.ok_or("needs filters: pools, new_health and event_source")?;
+    if let Some(other) = filters
+        .keys()
+        .find(|k| !["pools", "new_health", "event_source"].contains(&k.as_str()))
+    {
+        return Err(format!(
+            "filters has pools, new_health and event_source, not {other}"
+        ));
+    }
+    let list = |field: &str| {
+        filters
+            .get(field)
+            .and_then(Value::as_array)
+            .filter(|l| !l.is_empty())
+    };
+    let pools = list("pools").ok_or("needs filters.pools, the pools it is about")?;
+    let pools = pools
+        .iter()
+        .map(|p| {
+            if let Some(id) = p.as_str() {
+                return reference(spec, id, "lb_pool");
+            }
+            let name = p.as_object().filter(|o| o.len() == 1);
+            let name = name.and_then(|o| o.get("name")).and_then(Value::as_str);
+            let name = name.ok_or(
+                "filters.pools names a pool of this state by id, or another as { name: … }",
+            )?;
+            Ok(json!({ "$ref": {
+                "collection": "load_balancers/pools", "name_field": "name", "name": name,
+            } }))
+        })
+        .collect::<Result<Vec<Value>, String>>()?;
+    for (field, words) in [("new_health", POLICY_HEALTH), ("event_source", POLICY_SOURCES)] {
+        let known = |l: &Vec<Value>| {
+            l.iter()
+                .all(|w| w.as_str().is_some_and(|w| words.contains(&w)))
+        };
+        if !list(field).is_some_and(known) {
+            return Err(format!(
+                "filters.{field} must name one or more of {}",
+                words.join(", ")
+            ));
+        }
+    }
+    let mechanisms = r.get("mechanisms").and_then(Value::as_object);
+    let addresses = mechanisms
+        .filter(|m| m.len() == 1)
+        .and_then(|m| m.get("email"))
+        .and_then(Value::as_array);
+    if !addresses.is_some_and(|a| {
+        !a.is_empty()
+            && a.iter()
+                .all(|to| str_field(to, "id").is_some_and(|id| !id.is_empty()))
+    }) {
+        return Err("needs mechanisms.email alone, a list of { id: the address }".into());
+    }
+    body["filters"] = json!({
+        "pool_id": pools,
+        "new_health": filters["new_health"],
+        "event_source": filters["event_source"],
+    });
+    if body.get("enabled").is_none() {
+        body["enabled"] = json!(true);
+    }
+    Ok(body)
+}
+
 /// A Cloudflare Load Balancing object a state declares (`lb_monitor`,
-/// `lb_pool`, `load_balancer`), found at its collection by its name field.
+/// `lb_pool`, `load_balancer`), or the `notification_policy` about its
+/// pools, found at its collection by its name field.
 /// A reference to another resource of the state (a pool's `monitor`, a load
 /// balancer's pools) names that resource's `id`; the generated code finds
 /// the referenced object by its name and uses its Cloudflare id. Only the
@@ -386,6 +469,9 @@ pub struct ApiObject {
     body: Value,
     present: bool,
 }
+
+/// The account's notification policies.
+const POLICIES: &str = "alerting/v3/policies";
 
 fn reference(spec: &ProviderStateSpec, id: &str, want_kind: &str) -> Result<Value, String> {
     let target = spec
@@ -410,7 +496,7 @@ impl ApiObject {
         let kind = str_field(r, "kind").unwrap_or("");
         let Some(account) = spec.account_id.clone() else {
             return Err(
-                "needs spec.account_id: Load Balancing monitors and pools belong to an account"
+                "needs spec.account_id: Load Balancing objects and notification policies belong to an account"
                     .into(),
             );
         };
@@ -425,6 +511,7 @@ impl ApiObject {
             "lb_monitor" => ("account", "load_balancers/monitors", "description"),
             "lb_pool" => ("account", "load_balancers/pools", "name"),
             "load_balancer" => ("zone", "load_balancers", "name"),
+            "notification_policy" => ("account", POLICIES, "name"),
             other => return Err(format!("kind {other:?} is not a Load Balancing object")),
         };
         let name = str_field(r, name_field)
@@ -446,6 +533,11 @@ impl ApiObject {
                     if let Some(monitor) = str_field(r, "monitor") {
                         body["monitor"] = reference(spec, monitor, "lb_monitor")?;
                     }
+                }
+            }
+            "notification_policy" => {
+                if present {
+                    body = policy_body(r, body, spec)?;
                 }
             }
             _ => {
@@ -497,6 +589,7 @@ impl ApiObject {
     /// The code `cloudflare.execute` runs for this object, answering
     /// `{status, diff}`. Everything declared is one JSON literal.
     pub fn code(&self, check: bool) -> String {
+        let policy = self.collection == POLICIES;
         let want = json!({
             "scope": self.scope,
             "account": self.account,
@@ -506,20 +599,41 @@ impl ApiObject {
             "name": self.name,
             "body": self.body,
             "present": self.present,
+            // The order of a policy's lists means nothing; a load balancer's
+            // pools are tried in theirs.
+            "unordered": policy,
+            // Another object with this field's value does the same again.
+            "alike": policy.then_some("alert_type"),
+            "right": policy.then_some("Notifications Write"),
             "check": check,
         });
         format!(
             r#"async () => {{
   const want = {want};
   let readError = "";
-  const listed = (what, res) => {{
+  const ask = async (request) => {{
+    try {{
+      return await cloudflare.request(request);
+    }} catch (e) {{
+      return {{ success: false, errors: [String((e && e.message) || e)] }};
+    }}
+  }};
+  const failure = (what, res, right) =>
+    (what + " failed: " + JSON.stringify(res && Array.isArray(res.errors) && res.errors.length ? res.errors : res)).slice(0, 600)
+    + (right ? "; if the token was refused, it needs the right " + right : "");
+  const listed = (what, res, right) => {{
     if (res && res.success !== false && Array.isArray(res.result)) return res.result;
-    readError = ("reading " + what + " failed: " + JSON.stringify(res && Array.isArray(res.errors) && res.errors.length ? res.errors : res)).slice(0, 600);
+    readError = failure("reading " + what, res, right);
     return null;
+  }};
+  const write = async (request, done) => {{
+    const res = await ask(request);
+    if (res && res.success === false) return {{ status: "failed", diff: failure(request.method + " of " + want.name, res, want.right) }};
+    return {{ status: "changed", diff: done }};
   }};
   let base;
   if (want.scope === "zone") {{
-    const zones = listed("the zone " + want.zone, await cloudflare.request({{ method: "GET", path: "/zones?name=" + encodeURIComponent(want.zone) }}));
+    const zones = listed("the zone " + want.zone, await ask({{ method: "GET", path: "/zones?name=" + encodeURIComponent(want.zone) }}));
     if (!zones) return {{ status: "failed", diff: readError }};
     const zone = zones[0];
     if (!zone) return {{ status: "failed", diff: "no zone " + want.zone }};
@@ -528,18 +642,18 @@ impl ApiObject {
     base = "/accounts/" + want.account + "/" + want.collection;
   }}
   const named = async (path, field, name) => {{
-    const all = listed(path, await cloudflare.request({{ method: "GET", path }}));
+    const all = listed(path, await ask({{ method: "GET", path }}));
     return all && all.filter((o) => o[field] === name);
   }};
-  const found = await named(base, want.name_field, want.name);
-  if (!found) return {{ status: "failed", diff: readError }};
+  const held = listed(base, await ask({{ method: "GET", path: base }}), want.right);
+  if (!held) return {{ status: "failed", diff: readError }};
+  const found = held.filter((o) => o[want.name_field] === want.name);
   if (found.length > 1) return {{ status: "failed", diff: found.length + " objects named " + want.name + "; declare one" }};
   const have = found[0];
   if (!want.present) {{
     if (!have) return {{ status: "ok", diff: "absent" }};
     if (want.check) return {{ status: "changed", diff: "would delete " + want.name }};
-    await cloudflare.request({{ method: "DELETE", path: base + "/" + have.id }});
-    return {{ status: "changed", diff: "deleted " + want.name }};
+    return write({{ method: "DELETE", path: base + "/" + have.id }}, "deleted " + want.name);
   }}
   const missing = [];
   const resolve = async (v) => {{
@@ -576,15 +690,18 @@ impl ApiObject {
     return h === undefined ? null : h;
   }};
   if (!have) {{
-    if (want.check) return {{ status: "changed", diff: "would create " + want.name }};
-    await cloudflare.request({{ method: "POST", path: base, body }});
-    return {{ status: "changed", diff: "created " + want.name }};
+    const alike = want.alike ? held.filter((o) => o[want.alike] === body[want.alike]).map((o) => o.name) : [];
+    const beside = alike.length ? "; already there with the same " + want.alike + ": " + alike.join(", ") : "";
+    if (want.check) return {{ status: "changed", diff: "would create " + want.name + beside }};
+    return write({{ method: "POST", path: base, body }}, "created " + want.name + beside);
   }}
-  const diffs = Object.keys(body).filter((k) => JSON.stringify(project(have[k], body[k])) !== JSON.stringify(body[k]));
+  const text = (v) => JSON.stringify(v, (_, x) => want.unordered && Array.isArray(x)
+    ? [...x].sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1))
+    : x);
+  const diffs = Object.keys(body).filter((k) => text(project(have[k], body[k])) !== text(body[k]));
   if (diffs.length === 0) return {{ status: "ok", diff: "in place" }};
   if (want.check) return {{ status: "changed", diff: "would set " + diffs.join(", ") }};
-  await cloudflare.request({{ method: "PUT", path: base + "/" + have.id, body }});
-  return {{ status: "changed", diff: "set " + diffs.join(", ") }};
+  return write({{ method: "PUT", path: base + "/" + have.id, body }}, "set " + diffs.join(", "));
 }}"#
         )
     }

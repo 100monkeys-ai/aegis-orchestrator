@@ -559,6 +559,118 @@ fn a_dns_record_whose_read_failed_is_not_created() {
     }
 }
 
+/// A pool and a notification policy about it; `code_of` runs the last one.
+const POLICY: &str = "{ id: vm, kind: lb_pool, name: pool-a, origins: [ { name: a, address: 192.0.2.1 } ] }
+    - { id: mail, kind: notification_policy, name: pool a, alert_type: load_balancing_health_alert, filters: { pools: [vm], new_health: [Unhealthy, Healthy], event_source: [pool, origin] }, mechanisms: { email: [ { id: ops@example.com } ] } }";
+
+/// The rules of an account that holds pool-a and the policies `held`.
+fn policy_rules(held: Value) -> Vec<Value> {
+    vec![
+        json!({ "path": format!("/accounts/{ACCOUNT}/load_balancers/pools"),
+                "answer": { "success": true, "result": [{ "id": "p1", "name": "pool-a" }] } }),
+        json!({ "path": format!("/accounts/{ACCOUNT}/alerting/v3/policies"),
+                "answer": { "success": true, "result": held } }),
+    ]
+}
+
+/// The order Cloudflare answers a policy's filters in is no difference; a
+/// filter that is missing is one.
+#[test]
+fn a_notification_policy_is_in_place_in_any_order() {
+    let held = |health: Value| {
+        json!([{ "id": "n1", "name": "pool a", "alert_type": "load_balancing_health_alert",
+                 "enabled": true, "created": "2026-12-25T00:00:00Z",
+                 "filters": { "pool_id": ["p1"], "new_health": health, "event_source": ["origin", "pool"] },
+                 "mechanisms": { "email": [{ "id": "ops@example.com" }], "webhooks": [] } }])
+    };
+    let ran = run(
+        &code_of(POLICY, false),
+        json!(policy_rules(held(json!(["Healthy", "Unhealthy"])))),
+    );
+    assert_eq!((ran.status(), ran.diff()), ("ok", "in place"), "{}", ran.out);
+    assert!(!ran.wrote(), "wrote {:?}", ran.sent);
+
+    let ran = run(
+        &code_of(POLICY, true),
+        json!(policy_rules(held(json!(["Healthy"])))),
+    );
+    assert_eq!((ran.status(), ran.diff()), ("changed", "would set filters"));
+    assert!(!ran.wrote(), "wrote {:?}", ran.sent);
+}
+
+/// A plan of a new policy names those of the same alert type that are there
+/// already, since each of them sends its own mail.
+#[test]
+fn a_plan_of_a_notification_policy_names_the_ones_alike() {
+    let alike = json!([
+        { "id": "n1", "name": "made by hand", "alert_type": "load_balancing_health_alert" },
+        { "id": "n2", "name": "certificates", "alert_type": "universal_ssl_event_type" },
+    ]);
+    let ran = run(&code_of(POLICY, true), json!(policy_rules(alike)));
+    assert_eq!(ran.status(), "changed", "{}", ran.out);
+    assert_eq!(
+        ran.diff(),
+        "would create pool a; already there with the same alert_type: made by hand"
+    );
+    let ran = run(&code_of(POLICY, true), json!(policy_rules(json!([]))));
+    assert_eq!(ran.diff(), "would create pool a");
+}
+
+/// Without its right the token's read or write is refused, by an answer or
+/// by an error: the policy fails, and the failure names the right.
+#[test]
+fn a_refused_notification_policy_names_the_right_the_token_needs() {
+    let path = format!("/accounts/{ACCOUNT}/alerting/v3/policies");
+    let mut write_refused = policy_rules(json!([]));
+    write_refused.push(json!({ "method": "POST", "path": path, "answer": refused() }));
+    for (case, check, rules) in [
+        ("read answered", true, json!([{ "path": path, "answer": refused() }])),
+        ("read thrown", true, json!([])),
+        ("write answered", false, json!(write_refused)),
+        ("write thrown", false, json!(policy_rules(json!([])))),
+    ] {
+        let ran = run(&code_of(POLICY, check), rules);
+        assert_eq!(ran.status(), "failed", "{case}: {}", ran.out);
+        assert!(
+            ran.diff()
+                .ends_with("; if the token was refused, it needs the right Notifications Write"),
+            "{case}: {}",
+            ran.out
+        );
+    }
+}
+
+/// A pool list that is refused is no matter of the policies' right.
+#[test]
+fn a_refused_pool_list_does_not_name_the_right_for_policies() {
+    let rules = json!([
+        { "path": format!("/accounts/{ACCOUNT}/alerting/v3/policies"), "answer": ok(json!([])) },
+        { "path": format!("/accounts/{ACCOUNT}/load_balancers/pools"), "answer": refused() },
+    ]);
+    for check in [true, false] {
+        let ran = run(&code_of(POLICY, check), rules.clone());
+        assert_eq!(ran.status(), "failed", "check {check}: {}", ran.out);
+        assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
+        assert!(!ran.diff().contains("Notifications"), "{}", ran.out);
+        assert!(!ran.wrote(), "wrote {:?}", ran.sent);
+    }
+}
+
+/// A write Cloudflare refuses is the object's failure, not a change.
+#[test]
+fn a_refused_load_balancing_write_fails_with_cloudflares_errors() {
+    let path = format!("/accounts/{ACCOUNT}/load_balancers/monitors");
+    let ran = run(
+        &code_of("{ id: m, kind: lb_monitor, description: edge readiness, type: https }", false),
+        json!([
+            { "path": path, "answer": { "success": true, "result": [] } },
+            { "method": "POST", "path": path, "answer": refused() },
+        ]),
+    );
+    assert_eq!(ran.status(), "failed", "{}", ran.out);
+    assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
+}
+
 /// A Load Balancing monitor whose list read was refused fails with
 /// Cloudflare's errors; it is never created.
 #[test]
