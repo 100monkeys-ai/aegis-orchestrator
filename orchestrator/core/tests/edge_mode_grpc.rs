@@ -1491,6 +1491,84 @@ async fn rotate_edge_key_dispatches_when_edge_services_wired() {
     }
 }
 
+/// zaru ITEM-1864: controller keys that no read answers.
+struct UnreadableControllerKeys;
+
+#[async_trait]
+impl aegis_orchestrator_core::infrastructure::edge::ControllerKeys for UnreadableControllerKeys {
+    async fn document(&self) -> anyhow::Result<String> {
+        anyhow::bail!("the keys cannot be read")
+    }
+}
+
+/// zaru ITEM-1864: an enrolled edge gets its new token also while the
+/// controller's keys cannot be read; the answer then carries no keys. A
+/// refused renewal would cut a working edge off when its token runs out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_is_answered_without_keys_when_they_cannot_be_read() {
+    use aegis_orchestrator_core::application::edge::rotate_edge_key::RotateEdgeKeyService;
+    use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::RotateEdgeKeyInner;
+    use aegis_orchestrator_core::infrastructure::edge::command_seal::CONTROLLER_KEYS_METADATA;
+    use ed25519_dalek::Signer;
+    use prost::Message;
+
+    let edge_repo: Arc<dyn EdgeDaemonRepository> = Arc::new(StubEdgeRepo::default());
+    let registry = EdgeConnectionRegistry::new();
+    let tenant = TenantId::new("tenant-a").unwrap();
+    let node_id = NodeId::new();
+    edge_repo
+        .upsert(&make_test_edge(node_id, &tenant))
+        .await
+        .unwrap();
+    let handler = build_prod_handler(edge_repo.clone(), registry.clone(), /* wire_edge */ false)
+        .with_edge_services(
+            Arc::new(ConnectEdgeService::new(
+                edge_repo.clone(),
+                registry,
+                envelope_verifier(),
+            )),
+            Arc::new(RotateEdgeKeyService::with_default_ttl(
+                edge_repo,
+                Arc::new(keyed_transit::KeyedTransit),
+                EDGE_TOKEN_KEY.to_string(),
+            )),
+        )
+        .with_controller_keys(Arc::new(UnreadableControllerKeys));
+
+    let key = edge_signing_key();
+    let public_key = key.verifying_key().to_bytes().to_vec();
+    let nonce = vec![5u8; 32];
+    let payload = RotateEdgeKeyInner {
+        node_id: node_id.0.to_string(),
+        new_public_key: public_key.clone(),
+        nonce: nonce.clone(),
+    }
+    .encode_to_vec();
+    let proof = RotateEdgeKeyService::rotation_challenge(&node_id, &public_key, &nonce);
+    let renewed = handler
+        .rotate_edge_key(Request::new(RotateEdgeKeyRequest {
+            current_envelope: Some(SealNodeEnvelope {
+                node_security_token: edge_token(node_id, &tenant).await,
+                signature: key.sign(&payload).to_bytes().to_vec(),
+                payload,
+                issued_at_ms: 0,
+                nonce: Vec::new(),
+            }),
+            new_public_key: public_key,
+            signature_with_new_key: key.sign(&proof).to_bytes().to_vec(),
+        }))
+        .await
+        .expect("a renewal needs no keys");
+    assert!(
+        renewed.metadata().get(CONTROLLER_KEYS_METADATA).is_none(),
+        "no keys are offered that were not read"
+    );
+    assert!(
+        !renewed.into_inner().node_security_token.is_empty(),
+        "the edge has its new token"
+    );
+}
+
 /// Regression: RotateEdgeKey returns `Status::failed_precondition` when
 /// `with_edge_services` has NOT been called.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
