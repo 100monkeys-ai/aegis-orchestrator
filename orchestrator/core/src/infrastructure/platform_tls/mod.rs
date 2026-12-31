@@ -300,9 +300,9 @@ pub enum ServerIdentityError {
     Listener(#[from] listener::ListenerError),
 }
 
-/// Why the platform listener does not start. Nothing falls back: a CA key
-/// configured in one place is read there or the listener stays down, saying
-/// why (ADR-171 Update U1).
+/// Why the orchestrator does not start. Nothing falls back: a CA key
+/// configured in one place is read there or the orchestrator does not start,
+/// saying why (ADR-171 Update U1).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlatformStartError {
     #[error(
@@ -311,12 +311,9 @@ pub enum PlatformStartError {
          {{ source: file, path: ... }})"
     )]
     NotConfigured,
-    #[error(
-        "spec.platform.ca_key is transit, but spec.secrets.backend names no OpenBao: \
-         the platform listener does not start"
-    )]
+    #[error("spec.platform.ca_key is transit, but spec.secrets.backend names no OpenBao")]
     NoSecretsBackend,
-    #[error("the platform CA: {0}: the platform listener does not start")]
+    #[error("the platform CA: {0}")]
     Ca(#[from] ca::CaError),
 }
 

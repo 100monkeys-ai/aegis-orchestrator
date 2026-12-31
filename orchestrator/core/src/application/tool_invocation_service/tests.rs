@@ -8688,7 +8688,6 @@ spec:
   temporal:
     address: "u:Mk5-temporal-address@temporal:7233"
     worker_http_endpoint: "http://u:Mk5-temporal-worker-endpoint@worker:3000"
-    worker_secret: "Mk5-temporal-worker-secret"
   cortex:
     grpc_url: "http://u:Mk5-cortex-grpc-url@cortex:50052"
     api_key: "Mk5-cortex-api-key"

@@ -99,7 +99,7 @@ pub struct TransitCaKey {
 
 impl TransitCaKey {
     /// Read the key's latest version. A key that cannot be read, or is not
-    /// P-256, is an error: the platform listener does not start (U1).
+    /// P-256, is an error: the orchestrator does not start (U1).
     pub async fn connect(backend: Arc<dyn TransitSigning>) -> Result<Self, CaError> {
         let (version, pem) = backend.transit_public_key(TRANSIT_KEY).await.map_err(|e| {
             CaError::Key(format!("Transit key {TRANSIT_KEY} could not be read: {e}"))

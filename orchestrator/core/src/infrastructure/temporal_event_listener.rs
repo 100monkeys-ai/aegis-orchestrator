@@ -18,7 +18,7 @@
 //! ```text
 //! Temporal Worker (TypeScript)
 //!   |
-//!   | HTTP POST /temporal-events
+//!   | ExecutionEvents.Publish (gRPC, platform mutual TLS)
 //!   v
 //! TemporalEventListener
 //!   |
@@ -94,8 +94,8 @@ const ENDED_BY_ENGINE: &str =
      finished. Check them before you run it again.";
 
 /// How long core may take to handle one event from the worker before
-/// `POST /v1/temporal-events` answers 503 so the worker retries: under the
-/// worker's own 30 s publish timeout.
+/// `ExecutionEvents.Publish` answers Unavailable so the worker retries: under
+/// the worker's own 30 s publish deadline.
 pub const TEMPORAL_EVENT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Handling an event did not finish by its deadline.

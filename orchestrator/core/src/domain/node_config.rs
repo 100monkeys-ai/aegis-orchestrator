@@ -1548,12 +1548,6 @@ pub struct TemporalConfig {
     #[serde(default = "default_temporal_worker_http_endpoint")]
     pub worker_http_endpoint: SensitiveUrl,
 
-    /// Shared HMAC secret for authenticating Temporal event callbacks.
-    /// Supports `env:VAR_NAME` and `secret:` credential resolution patterns.
-    /// If omitted, the `/v1/temporal-events` endpoint is unauthenticated (warns at startup).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worker_secret: Option<SensitiveString>,
-
     /// Temporal namespace.
     #[serde(default = "default_temporal_namespace")]
     pub namespace: String,
@@ -1573,7 +1567,6 @@ impl Default for TemporalConfig {
         Self {
             address: default_temporal_address(),
             worker_http_endpoint: default_temporal_worker_http_endpoint(),
-            worker_secret: None,
             namespace: default_temporal_namespace(),
             task_queue: default_temporal_task_queue(),
             max_connection_retries: None,
@@ -1720,7 +1713,7 @@ fn default_node_role() -> NodeRole {
 /// The platform listener (AEGIS ADR-171): the port platform services such as
 /// the temporal worker call with their platform certificates, and where the
 /// platform CA's key is. The key's place is named, never inferred: a
-/// configured Transit key that cannot be read stops the listener with the
+/// configured Transit key that cannot be read stops the start with the
 /// reason, and nothing falls back to a key file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformConfig {

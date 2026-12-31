@@ -16,7 +16,7 @@ async fn a_core_whose_platform_ca_does_not_open_reports_its_listener_down() {
 
     let mut config = NodeConfigManifest::default();
     config.spec.platform = None;
-    assert!(open_platform_ca(&config, None).await.is_none());
+    assert!(open_platform_ca(&config, None).await.is_err());
 
     let scrape = handle.render();
     assert!(

@@ -115,6 +115,15 @@ spec:
   llm_selection:
     strategy: prefer-local
     default_provider: local
+  platform: # required: the listener the temporal worker reports run events to
+    port: 50057
+    ca_key:
+      source: file # made on the first start
+      path: /var/lib/aegis/platform-ca.key
+    first_certificates:
+      source: volumes
+      services:
+        temporal-worker: /var/lib/aegis/platform/temporal-worker
   temporal:
     address: temporal:7233
     namespace: default

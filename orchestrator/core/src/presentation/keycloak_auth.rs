@@ -20,9 +20,6 @@
 //! Note: ALL `/v1/executions/*` endpoints require JWT auth — each handler
 //! enforces a fine-grained scope via `scope_guard.require(...)`. These paths
 //! are NOT exempt.
-//!
-//! Note: `/v1/temporal-events` is NOT exempt — it validates its own Bearer JWT
-//! from the `aegis-temporal-worker` service account directly in the handler.
 
 use crate::domain::iam::IdentityProvider;
 use axum::{
@@ -364,8 +361,6 @@ mod tests {
         assert!(!is_exempt("/v1/stimuli"));
         assert!(!is_exempt("/v1/agents"));
         assert!(!is_exempt("/v1/swarms"));
-        // temporal-events authenticates via JWT in the handler itself
-        assert!(!is_exempt("/v1/temporal-events"));
         // api-keys CRUD requires JWT; only /validate is exempt
         assert!(!is_exempt("/v1/api-keys"));
     }

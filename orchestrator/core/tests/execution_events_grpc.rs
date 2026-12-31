@@ -511,7 +511,7 @@ fn spec_platform_names_where_the_ca_key_is() {
 }
 
 #[tokio::test]
-async fn a_transit_ca_key_without_a_secrets_backend_stops_the_listener_and_says_why() {
+async fn a_transit_ca_key_without_a_secrets_backend_is_refused_and_says_why() {
     let refused = open_ca(&PlatformCaKeyConfig::Transit, None)
         .await
         .err()
@@ -519,7 +519,6 @@ async fn a_transit_ca_key_without_a_secrets_backend_stops_the_listener_and_says_
     assert!(matches!(refused, PlatformStartError::NoSecretsBackend));
     assert_eq!(
         refused.to_string(),
-        "spec.platform.ca_key is transit, but spec.secrets.backend names no OpenBao: \
-         the platform listener does not start"
+        "spec.platform.ca_key is transit, but spec.secrets.backend names no OpenBao"
     );
 }

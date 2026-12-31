@@ -413,6 +413,27 @@ spec:
   #             protocol: tls
 
   # --------------------------------------------------------------------------
+  # Platform Mutual TLS (Required)
+  # --------------------------------------------------------------------------
+  # Mutual TLS between AEGIS's own services (required): the temporal worker
+  # publishes run events to this listener with its platform certificate, and
+  # the orchestrator does not start without it. With OpenBao, use
+  # `ca_key: { source: transit }`; otherwise the platform CA's key is a 0600
+  # file, made on the first start. Each service named under
+  # first_certificates gets its certificate written into its own directory,
+  # renewed at half-life. In Kubernetes, use
+  # `first_certificates: { source: token_review }` instead.
+  platform:
+    port: 50057
+    ca_key:
+      source: file
+      path: "/var/lib/aegis/platform-ca.key"
+    first_certificates:
+      source: volumes
+      services:
+        temporal-worker: "/var/lib/aegis/platform/temporal-worker"
+
+  # --------------------------------------------------------------------------
   # Deploy Built-In Templates (Optional)
   # --------------------------------------------------------------------------
   # Deploy vendored built-in agent and workflow templates on startup.
@@ -500,9 +521,6 @@ spec:
   #   address: "temporal:7233"
   #   # HTTP endpoint for Temporal worker callbacks (default: "http://localhost:3000")
   #   worker_http_endpoint: "http://localhost:3000"
-  #   # Shared secret for worker callback authentication (supports "env:VAR_NAME")
-  #   # If omitted, worker callback authentication is disabled (dev only)
-  #   worker_secret: "env:TEMPORAL_WORKER_SECRET"
   #   # Temporal namespace (default: "default")
   #   namespace: "default"
   #   # Temporal task queue (default: "aegis-agents")

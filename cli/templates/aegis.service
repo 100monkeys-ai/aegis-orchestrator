@@ -11,6 +11,11 @@ PIDFile=/var/run/aegis.pid
 Restart=on-failure
 RestartSec=10s
 User={{USER}}
+# /var/lib/aegis, made by systemd and owned by User=: where the daemon makes
+# its platform CA key on the first start (spec.platform.ca_key) and writes
+# the temporal worker's platform certificate. Writable under
+# ProtectSystem=strict.
+StateDirectory=aegis
 
 # Security hardening
 NoNewPrivileges=true

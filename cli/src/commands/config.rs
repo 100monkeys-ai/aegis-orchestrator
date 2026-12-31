@@ -300,4 +300,56 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name}: the model configuration is refused: {e}"));
         }
     }
+
+    /// The orchestrator does not start without `spec.platform` (AEGIS
+    /// ADR-171): every generated template carries one that parses, with the
+    /// temporal worker's first certificate written where it is named.
+    #[test]
+    fn the_generated_templates_carry_the_platform_listener() {
+        use aegis_orchestrator_core::domain::node_config::{PlatformCaKeyConfig, PlatformConfig};
+        for (name, yaml) in [
+            (
+                "config-minimal.yaml",
+                include_str!("../../templates/config-minimal.yaml"),
+            ),
+            (
+                "config-with-examples.yaml",
+                include_str!("../../templates/config-with-examples.yaml"),
+            ),
+        ] {
+            let doc: serde_yaml::Value =
+                serde_yaml::from_str(yaml).unwrap_or_else(|e| panic!("{name} parses: {e}"));
+            let platform: PlatformConfig = serde_yaml::from_value(doc["spec"]["platform"].clone())
+                .unwrap_or_else(|e| panic!("{name}: spec.platform parses: {e}"));
+            assert_eq!(platform.port, 50057, "{name}");
+            // Under the unit's StateDirectory, which the daemon may write
+            // under ProtectSystem=strict.
+            let PlatformCaKeyConfig::File { path } = &platform.ca_key else {
+                panic!("{name}: the CA's key is not a file");
+            };
+            assert!(
+                path.starts_with("/var/lib/aegis/"),
+                "{name}: {}",
+                path.display()
+            );
+            let services = platform.first_certificates.volume_services().unwrap();
+            assert_eq!(
+                services.len(),
+                1,
+                "{name}: the temporal worker's certificate directory"
+            );
+            for (_, dir) in &services {
+                assert!(
+                    dir.starts_with("/var/lib/aegis/"),
+                    "{name}: {}",
+                    dir.display()
+                );
+            }
+        }
+        let unit = include_str!("../../templates/aegis.service");
+        assert!(
+            unit.lines().any(|l| l.trim() == "StateDirectory=aegis"),
+            "the daemon's unit gives it no /var/lib/aegis to make its platform CA key in"
+        );
+    }
 }
