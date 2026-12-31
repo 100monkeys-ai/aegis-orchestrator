@@ -5272,6 +5272,8 @@ impl ToolInvocationService {
     ///   3. tool descriptor `executor=="edge"` and tenant has exactly one
     ///      connected edge → DispatchToEdge that node.
     ///   4. fall through.
+    ///
+    /// Once a host is chosen, an agent of a narrowed run is refused.
     pub(super) async fn try_dispatch_via_edge(
         &self,
         tool_name: &str,
@@ -5348,6 +5350,18 @@ impl ToolInvocationService {
         };
 
         let node_id = resolved_node?;
+
+        // Whatever the tool, an agent of a narrowed run sends nothing to a
+        // host: it would run outside the run's network (AEGIS ADR-169).
+        let on_a_host = format!("{tool_name} on an enrolled host");
+        if let Some(sentence) = self
+            .refused_when_narrowed(tenant, execution_id, &on_a_host)
+            .await
+        {
+            return Some(Err(SealSessionError::InvalidArguments(sentence.clone())
+                .answered(CallerAnswer::RunNetworkNarrowed(sentence))));
+        }
+
         let answered = match AnsweredOutput::new(tool_name, args, 1) {
             Ok(answered) => answered,
             Err(e) => return Some(Err(edge_refusal("edge dispatch", e.into()))),

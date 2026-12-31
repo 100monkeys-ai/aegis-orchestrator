@@ -5073,7 +5073,7 @@ impl Harness {
 /// What an agent of a run narrowed by a `network` is refused (AEGIS ADR-169,
 /// Update of 2026-12-23): each starts something, fetches, or changes what a
 /// later run does.
-const REFUSED_IN_A_NARROWED_RUN: [&str; 37] = [
+const REFUSED_IN_A_NARROWED_RUN: [&str; 45] = [
     "web.fetch",
     "web.search",
     "aegis.agent.archive",
@@ -5084,10 +5084,18 @@ const REFUSED_IN_A_NARROWED_RUN: [&str; 37] = [
     "aegis.agent.unarchive",
     "aegis.agent.update",
     "aegis.document.render",
+    "aegis.edge.daemon.release",
+    "aegis.edge.fleet.cancel",
+    "aegis.edge.fleet.invoke",
+    "aegis.edge.spoke.bootstrap",
     "aegis.execute.intent",
     "aegis.goal.cancel",
     "aegis.goal.create",
     "aegis.goal.evaluate",
+    "aegis.host_state.apply",
+    "aegis.host_state.plan",
+    "aegis.provider_state.apply",
+    "aegis.provider_state.plan",
     "aegis.schedule.create",
     "aegis.schedule.delete",
     "aegis.schedule.pause",

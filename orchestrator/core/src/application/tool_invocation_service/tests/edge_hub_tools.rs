@@ -3281,6 +3281,105 @@ async fn a_call_routed_to_one_edge_attests_its_caller() {
     assert_attests(&inner[0], ALICE);
 }
 
+/// Alice's edge, and the answer to `tool` sent to it by a harness child whose
+/// run's stored input is `input`, with the number of calls the edge was sent.
+async fn sent_to_a_host_from_a_run(
+    tool: &str,
+    input: Value,
+    by_selector: bool,
+) -> (Result<ToolInvocationResult, SealSessionError>, usize) {
+    use crate::domain::harness::{
+        HarnessExecution, HarnessExecutionId, HarnessParent, HarnessProfiles, HarnessRepository,
+        HarnessState, HarnessUsage,
+    };
+    use crate::infrastructure::repositories::postgres_harness::InMemoryHarnessRepository;
+
+    let w = world();
+    let a = tenant(ALICE);
+    let box_a = edge(&a, &[tool]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let (guard, seen) = hub(&w, box_a.node_id, facts);
+    let run = run_with_input(&w, ALICE, input).await;
+    let child = HarnessExecution {
+        id: HarnessExecutionId::new(),
+        tenant_id: a.clone(),
+        parent: HarnessParent::WorkflowExecution {
+            id: run,
+            state: "RELEASE".to_string(),
+        },
+        root_person: Some(ALICE.to_string()),
+        root_run: Some(run),
+        security_context_name: "zaru-pro".to_string(),
+        profile: HarnessProfiles::built_in().get("codex").unwrap().clone(),
+        image: "node".to_string(),
+        task: "print 1".to_string(),
+        working_volume_id: crate::domain::shared_kernel::VolumeId::new(),
+        node_id: "node-1".to_string(),
+        endpoint: None,
+        state: HarnessState::Running,
+        exit_code: None,
+        error: None,
+        usage: HarnessUsage::default(),
+        started_at: chrono::Utc::now(),
+        ended_at: None,
+    };
+    let children = Arc::new(InMemoryHarnessRepository::default());
+    children.insert(&child).await.unwrap();
+    let service = w.service.with_harness_children(children);
+    let target = if by_selector {
+        json!({ "edge_selector": { "tools": [tool] } })
+    } else {
+        json!({ "edge_node_id": box_a.node_id.to_string() })
+    };
+    let id = identity(ALICE);
+    let answer = service
+        .try_dispatch_via_edge(
+            tool,
+            &json!({ "target": target }),
+            ExecutionId(child.id.0),
+            Some(&id),
+            &operator_context(),
+            &scope(ALICE),
+        )
+        .await
+        .expect("a host was chosen");
+    drop(guard);
+    (answer, seen.await.unwrap().len())
+}
+
+/// A narrowed run sends nothing to an enrolled host, whatever the tool: a
+/// tool that is harmless in the run's own container runs on another machine
+/// there, outside the run's network (AEGIS ADR-169, clause 17).
+#[tokio::test]
+async fn a_narrowed_run_sends_no_tool_to_a_host() {
+    for tool in ["cmd.run", "fs.read", "host.facts"] {
+        for by_selector in [false, true] {
+            let (answer, sent) = sent_to_a_host_from_a_run(
+                tool,
+                json!({ "run_network": { "egress": [] } }),
+                by_selector,
+            )
+            .await;
+            let refusal = match answer {
+                Ok(_) => panic!("{tool} was sent to the host"),
+                Err(refusal) => refusal.to_string(),
+            };
+            assert!(refusal.contains("narrowed"), "{tool}: {refusal}");
+            assert_eq!(sent, 0, "{tool} reached the host");
+        }
+    }
+}
+
+/// A run nobody narrowed still sends a tool to the host it names.
+#[tokio::test]
+async fn a_run_that_is_not_narrowed_sends_a_tool_to_a_host() {
+    for by_selector in [false, true] {
+        let (answer, sent) = sent_to_a_host_from_a_run("host.facts", json!({}), by_selector).await;
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(sent, 1);
+    }
+}
+
 /// The edge actions the REST routes had without a tool (seal-on-rest step
 /// 2): an enrollment token, a host's name and tags, a host's revocation,
 /// a group's life, and a ring's removal. Each acts in its caller's tenant

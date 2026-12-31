@@ -24,7 +24,7 @@ const MAX_LEVELS: usize = 32;
 
 /// The tools an agent of a narrowed run is refused. A signal or a cancel is
 /// among them because such an agent starts nothing it could signal or cancel.
-const REFUSED_TOOLS: [&str; 39] = [
+const REFUSED_TOOLS: [&str; 47] = [
     "aegis.agent.archive",
     "aegis.agent.create",
     "aegis.agent.demote",
@@ -33,10 +33,18 @@ const REFUSED_TOOLS: [&str; 39] = [
     "aegis.agent.unarchive",
     "aegis.agent.update",
     "aegis.document.render",
+    "aegis.edge.daemon.release",
+    "aegis.edge.fleet.cancel",
+    "aegis.edge.fleet.invoke",
+    "aegis.edge.spoke.bootstrap",
     "aegis.execute.intent",
     "aegis.goal.cancel",
     "aegis.goal.create",
     "aegis.goal.evaluate",
+    "aegis.host_state.apply",
+    "aegis.host_state.plan",
+    "aegis.provider_state.apply",
+    "aegis.provider_state.plan",
     "aegis.identity.binding.delete",
     "aegis.identity.binding.put",
     "aegis.identity.issuer.delete",
@@ -86,6 +94,19 @@ impl ToolInvocationService {
         if !REFUSED_TOOLS.contains(&tool_name) {
             return None;
         }
+        self.refused_when_narrowed(tenant_id, execution_id, tool_name)
+            .await
+    }
+
+    /// Why a call of `tool_name` made as `execution_id` is refused because
+    /// its run is narrowed, whatever the tool: asked where a call is sent to
+    /// an enrolled host, which no narrowed run reaches with any tool.
+    pub(super) async fn refused_when_narrowed(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        tool_name: &str,
+    ) -> Option<String> {
         match self.in_narrowed_run(tenant_id, execution_id).await {
             Ok(false) => None,
             Ok(true) => Some(format!(
@@ -178,29 +199,89 @@ mod tests {
     use super::REFUSED_TOOLS;
     use crate::infrastructure::tool_router::ToolRouter;
 
-    /// The built-in tools that change something and are left to a narrowed
-    /// run's agent: they work in the run's own container and files, on a
-    /// connection its person chose, or on the node's own records.
-    const LEFT: [&str; 18] = [
+    /// The built-in tools not marked read-only that are left to a narrowed
+    /// run's agent, each by its whole name: they work in the run's own
+    /// container and files, on a connection its person chose, or on the
+    /// node's own records. A call of one that is sent to an enrolled host is
+    /// refused where the host is chosen. No family is named here, so a new
+    /// tool of any family has to be placed.
+    const LEFT: &[&str] = &[
         "aegis.archive.push",
-        "aegis.edge.",
-        "aegis.environment.",
-        "aegis.git.",
-        // A harness child is held to its root run's network (AEGIS ADR-172 D4).
-        "aegis.harness.",
-        "aegis.host_state.",
+        "aegis.edge.enrollment.issue",
+        "aegis.edge.fleet.list",
+        "aegis.edge.group.create",
+        "aegis.edge.group.delete",
+        "aegis.edge.group.update",
+        "aegis.edge.host.revoke",
+        "aegis.edge.host.update",
+        "aegis.edge.ring.declare",
+        "aegis.edge.ring.delete",
+        "aegis.edge.ring.get",
+        "aegis.edge.ring.list",
+        "aegis.edge.spoke.delete",
+        "aegis.edge.spoke.get",
+        "aegis.edge.spoke.list",
+        "aegis.edge.spoke.register",
+        "aegis.environment.delete",
+        "aegis.environment.put",
+        "aegis.git.commit",
+        "aegis.git.land",
+        "aegis.git.push",
+        "aegis.host_state.archive",
+        "aegis.host_state.create",
+        "aegis.host_state.get",
+        "aegis.host_state.list",
+        "aegis.host_state.update",
+        "aegis.host_state.validate",
         "aegis.image.generate",
-        "aegis.provider_state.",
-        "aegis.publish.",
-        "aegis.secret.",
-        "aegis.system.",
+        "aegis.provider_state.archive",
+        "aegis.provider_state.create",
+        "aegis.provider_state.get",
+        "aegis.provider_state.list",
+        "aegis.provider_state.provider.delete",
+        "aegis.provider_state.provider.get",
+        "aegis.provider_state.provider.list",
+        "aegis.provider_state.provider.put",
+        "aegis.provider_state.update",
+        "aegis.provider_state.validate",
+        "aegis.publish.binding.delete",
+        "aegis.publish.binding.put",
+        "aegis.secret.delete",
+        "aegis.secret.list",
+        "aegis.secret.write",
+        "aegis.system.config",
+        "aegis.system.info",
         "aegis.task.remove",
         "aegis.tree.land",
         "aegis.workflow.remove",
-        "calendar.",
-        "cmd.",
-        "fs.",
-        "mail.",
+        "calendar.calendars",
+        "calendar.create",
+        "calendar.delete",
+        "calendar.list",
+        "calendar.read",
+        "calendar.respond",
+        "calendar.update",
+        "cmd.run",
+        "fs.create_dir",
+        "fs.delete",
+        "fs.edit",
+        "fs.glob",
+        "fs.grep",
+        "fs.list",
+        "fs.multi_edit",
+        "fs.read",
+        "fs.search",
+        "fs.write",
+        "mail.archive",
+        "mail.attachment",
+        "mail.delete",
+        "mail.draft",
+        "mail.forward",
+        "mail.label",
+        "mail.list",
+        "mail.read",
+        "mail.reply",
+        "mail.send",
     ];
 
     /// A new built-in tool that changes something is put on one list or the
@@ -212,8 +293,21 @@ mod tests {
             .map(|tool| tool.name)
             .filter(|name| !ToolRouter::builtin_is_read_only(name))
             .filter(|name| !REFUSED_TOOLS.contains(&name.as_str()))
-            .filter(|name| !LEFT.iter().any(|left| name.starts_with(left)))
+            .filter(|name| !LEFT.contains(&name.as_str()))
             .collect();
         assert!(unplaced.is_empty(), "{unplaced:?}");
+    }
+
+    /// What is left is the whole name of a built-in tool, and no refused one.
+    #[test]
+    fn what_is_left_is_named_tool_by_tool() {
+        let builtins: Vec<String> = ToolRouter::builtin_dispatchers()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        for left in LEFT {
+            assert!(!REFUSED_TOOLS.contains(left), "{left} is refused");
+            assert!(builtins.iter().any(|name| name == left), "no tool {left}");
+        }
     }
 }
