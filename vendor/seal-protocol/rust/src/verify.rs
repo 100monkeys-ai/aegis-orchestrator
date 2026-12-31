@@ -154,7 +154,8 @@ impl RoleTable {
 /// Remembers which envelopes have been seen (check 4).
 pub trait ReplayStore: Send + Sync {
     /// Record `key` until `expires_at`; answer false when it was already
-    /// recorded and has not expired.
+    /// recorded and has not expired. A key has expired once `now >=
+    /// expires_at`.
     fn first_use(&self, key: &str, now: i64, expires_at: i64) -> bool;
 }
 
@@ -408,7 +409,10 @@ impl Verifier {
             );
         }
         let key = format!("{jti}:{digest}");
-        if !self.replay.first_use(&key, now, now + 2 * MAX_SKEW_SECONDS) {
+        // Remembered while freshness still admits the envelope, through
+        // `now == timestamp + MAX_SKEW_SECONDS`: a store drops a key at
+        // `expires_at`, so the record ends one second after that.
+        if !self.replay.first_use(&key, now, envelope.timestamp + MAX_SKEW_SECONDS + 1) {
             return refuse(Check::Freshness, "the envelope was already used");
         }
         Ok(())

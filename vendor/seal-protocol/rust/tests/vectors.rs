@@ -217,3 +217,26 @@ fn a_proof_of_possession_is_taken_on_the_attestation_route_alone() {
         );
     }
 }
+
+/// aegis-architecture ITEM-47: an envelope is remembered for as long as
+/// freshness still admits it. First seen when the receiver's clock is
+/// `MAX_SKEW_SECONDS` behind its timestamp, it is still fresh
+/// `MAX_SKEW_SECONDS` after its timestamp; a copy replayed at that edge is
+/// refused at check 4 as already used, not admitted a second time.
+#[test]
+fn an_envelope_replayed_at_the_far_edge_of_its_window_is_refused() {
+    let v = vectors();
+    let case = &v["valid"][0];
+    let e = envelope(&case["envelope"]);
+    let req = Req::of(&case["request"]);
+    let skew = seal_protocol::MAX_SKEW_SECONDS;
+    let verifier = verifier(&v);
+    verifier
+        .verify(&e, &req.request(), e.timestamp - skew)
+        .unwrap_or_else(|r| panic!("the first use is refused: {r}"));
+    let refusal = verifier
+        .verify(&e, &req.request(), e.timestamp + skew)
+        .expect_err("the replay at the far edge of the window was admitted");
+    assert_eq!(refusal.check, Check::Freshness, "{refusal}");
+    assert_eq!(refusal.reason, "the envelope was already used", "{refusal}");
+}
