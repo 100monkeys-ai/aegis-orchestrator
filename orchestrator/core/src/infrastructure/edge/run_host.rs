@@ -105,7 +105,7 @@ const OLDEST_DOCKER: u32 = 28;
 
 /// Why `docker`'s engine is given no run's containers, in a sentence, or
 /// `None` when it is: it is rootless, and Podman or a Docker that is not older
-/// than [`OLDEST_DOCKER`]. An engine that does not say is refused.
+/// than `OLDEST_DOCKER`. An engine that does not say is refused.
 pub async fn engine_refusal(docker: &Docker) -> Option<String> {
     match is_rootless(docker).await {
         Ok(true) => {}

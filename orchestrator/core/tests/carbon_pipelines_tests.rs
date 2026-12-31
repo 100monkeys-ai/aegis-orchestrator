@@ -94,13 +94,21 @@ fn state_of_job(job: &str) -> String {
 }
 
 #[test]
-fn the_pipelines_are_ci_and_nothing_else() {
+fn the_pipelines_are_ci_and_the_formatter() {
     let mut names: Vec<String> = std::fs::read_dir(format!("{ROOT}/.carbon/pipelines"))
         .expect(".carbon/pipelines exists")
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["ci.yaml"]);
+    assert_eq!(names, ["ci.yaml", "format.yaml"]);
+}
+
+/// The formatter's result is read before it lands, so its run never lands it.
+#[test]
+fn the_formatter_writes_to_a_lane_and_lands_nothing() {
+    let format = read(".carbon/pipelines/format.yaml");
+    assert!(format.contains("action: tree_write"));
+    assert!(!format.contains("action: tree_land"));
 }
 
 #[test]

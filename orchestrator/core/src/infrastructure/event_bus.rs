@@ -1350,7 +1350,7 @@ impl EventBus {
 
     /// Publish an execution event, then wait while too many bytes of its run
     /// are still to be written to the durable trail, for
-    /// [`TRAIL_WAIT_LIMIT`] at most. The event is on the
+    /// `TRAIL_WAIT_LIMIT` at most. The event is on the
     /// trail before the wait, so a caller that is cancelled loses none.
     pub async fn record_execution_event(&self, event: ExecutionEvent) {
         let event = DomainEvent::Execution(event);

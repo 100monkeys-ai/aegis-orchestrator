@@ -54,6 +54,7 @@ impl GitBindingCleanUp {
                             id,
                             volume_id,
                             deleted_at: Utc::now(),
+                            removed_by: None,
                         });
                 }
                 // Removed meanwhile by somebody else.

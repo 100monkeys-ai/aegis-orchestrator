@@ -178,7 +178,7 @@ impl ProviderStateService {
     /// longer validates against it is refused, and so is one naming a
     /// platform value this orchestrator does not have. A plan calls what a
     /// platform registration names; through one of the workspace's own it
-    /// calls only what [`Self::plan_may_call`] allows `person`, for whom the
+    /// calls only what `plan_may_call` allows `person`, for whom the
     /// plan or apply acts.
     pub async fn calls(
         &self,

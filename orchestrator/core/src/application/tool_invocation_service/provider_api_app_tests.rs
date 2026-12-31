@@ -64,6 +64,7 @@ impl Shared {
             service: Arc::new(service),
             bindings: self.bindings.clone(),
             secrets,
+            team: TeamNow::of(&[USER]),
         }
     }
 }

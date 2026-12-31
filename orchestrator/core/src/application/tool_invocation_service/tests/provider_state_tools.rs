@@ -591,6 +591,7 @@ async fn a_workflows_plan_calls_no_tool_of_a_version_not_approved() {
             tenant_id: tenant.clone(),
             status: crate::domain::execution::ExecutionStatus::Running,
             current_state: StateName::new("PLAN").unwrap(),
+            edge_id: None,
             blackboard: Blackboard::new(),
             input: json!({}),
             state_outputs: HashMap::new(),
@@ -1485,12 +1486,21 @@ impl crate::application::credential_service::ToolCredentialSource for SharedServ
         server: &str,
         _: Option<crate::domain::credential::CredentialBindingId>,
     ) -> anyhow::Result<Option<crate::domain::own_mcp::OwnMcpHandover>> {
+        let binding_id = crate::domain::credential::CredentialBindingId::new();
+        let address = "https://notes.example.test/mcp".to_string();
         Ok(
             (server == "team-notes").then(|| crate::domain::own_mcp::OwnMcpHandover {
-                binding_id: crate::domain::credential::CredentialBindingId::new(),
+                binding_id,
                 label: "Notes".to_string(),
-                server_url: "https://notes.example.test/mcp".to_string(),
+                server_url: address.clone(),
                 headers: Vec::new(),
+                stored: crate::domain::provider_read_confirmation::OwnServer {
+                    binding_id: binding_id.0,
+                    label: "Notes".to_string(),
+                    address,
+                    template: None,
+                    secret_replaced_at: None,
+                },
             }),
         )
     }

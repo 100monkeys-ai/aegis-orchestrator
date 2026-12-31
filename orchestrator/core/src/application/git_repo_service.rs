@@ -1084,7 +1084,7 @@ impl GitRepoService {
     /// clone afresh and a refresh as a refresh; interrupted again, it is
     /// `Failed` with the reason. Each binding is taken by one process only
     /// ([`GitRepoBindingRepository::claim_interrupted`]). Few workspaces are
-    /// dealt with side by side ([`WORKSPACES_RETRIED_AT_ONCE`]), the bindings
+    /// dealt with side by side (`WORKSPACES_RETRIED_AT_ONCE`), the bindings
     /// of one in turn. Answers how many this pass took.
     pub async fn reconcile_interrupted(&self) -> Result<usize, GitRepoError> {
         let cutoff =
@@ -1278,7 +1278,7 @@ impl GitRepoService {
 
     /// The credential `named` for a clone made inside a run whose GitHub
     /// choice is `github`: one of the bindings the run chose, held to
-    /// [`Self::named_github_credential`]'s rules. One the run did not choose
+    /// `named_github_credential`'s rules. One the run did not choose
     /// is refused with [`CREDENTIAL_NOT_THE_RUNS`].
     pub async fn credential_for_run_clone(
         &self,
@@ -5022,7 +5022,7 @@ mod tests {
             None,
             &[],
         );
-        let landed = land_to_remote(workdir, &url, "main", "other", None, &[]);
+        let landed = land_to_remote(workdir, &url, "main", "other", None, None, &[]);
         let branched = work_branch_in_dir(workdir, &url, &main, "work", &tree, None, &[]);
         for (act, error) in [
             ("push", pushed.err()),
@@ -5046,7 +5046,7 @@ mod tests {
             None,
             &[],
         );
-        let landed = land_to_remote(workdir, &url, "main", "other", None, &[]);
+        let landed = land_to_remote(workdir, &url, "main", "other", None, None, &[]);
         let branched = work_branch_in_dir(workdir, &url, &main, "work", &tree, None, &[]);
         for (act, error) in [
             ("push", pushed.err()),

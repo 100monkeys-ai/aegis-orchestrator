@@ -1308,7 +1308,7 @@ impl SecretsManager {
     }
 
     /// Write a secret to the KV engine and invalidate the cache entry. One
-    /// whose answer does not come within [`WRITE_LIMIT`] fails, and it may
+    /// whose answer does not come within `WRITE_LIMIT` fails, and it may
     /// have been made all the same.
     pub async fn write_secret(
         &self,

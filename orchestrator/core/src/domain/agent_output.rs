@@ -12,6 +12,7 @@
 //! beginning and its end, as a workflow step's output does.
 
 use crate::domain::runtime::RuntimeError;
+use crate::domain::step_log::LogStream;
 use crate::domain::step_output::{KeptOutput, StreamCapture};
 use std::collections::HashMap;
 
@@ -55,11 +56,15 @@ impl AgentOutput {
         Self {
             limits,
             stdout: Vec::new(),
-            stderr: StreamCapture::new(&KeptOutput {
-                first,
-                last: limits.kept_stderr_bytes - first,
-                secrets: HashMap::new(),
-            }),
+            stderr: StreamCapture::of(
+                &KeptOutput {
+                    first,
+                    last: limits.kept_stderr_bytes - first,
+                    secrets: HashMap::new(),
+                    live: None,
+                },
+                LogStream::Stderr,
+            ),
             stderr_read: 0,
         }
     }

@@ -2868,7 +2868,7 @@ mod tests {
     /// and a container of no run is no run's.
     #[test]
     fn a_step_container_left_by_a_dead_core_says_whose_it_is() {
-        use super::{left_step_of, step_labels};
+        use super::{left_step_of, step_labels, StepCall, STEP_ATTEMPT_LABEL};
         use crate::domain::execution::ExecutionId;
         use crate::domain::runtime::{ContainerResources, ContainerVolumeMount, RunEndpoint};
         use crate::domain::workflow::StateName;

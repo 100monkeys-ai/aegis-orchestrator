@@ -149,8 +149,8 @@ pub struct CommitsToPush {
     pub head: String,
     /// How many commits the push would send.
     pub count: usize,
-    /// The newest of them, at most [`COMMITS_SHOWN`], newest first, each as
-    /// [`commit_line`] writes it.
+    /// The newest of them, at most `COMMITS_SHOWN`, newest first, each as
+    /// `commit_line` writes it.
     pub newest: Vec<String>,
 }
 
@@ -4561,7 +4561,7 @@ mod credential_tests {
         for name in ["one", "two"] {
             std::fs::write(tree.join(name), "a line\n").unwrap();
             let commit = engine
-                .commit_in_volume(&volume, name, "Jane Person", "jane@example.invalid")
+                .commit_in_volume(&volume, name, "Jane Person", "jane@example.invalid", &[])
                 .await
                 .expect("the commit")
                 .expect("a change to commit");
@@ -4662,7 +4662,7 @@ mod credential_tests {
             for name in ["one", "two"] {
                 std::fs::write(tree.join(name), "a line\n").unwrap();
                 let commit = engine
-                    .commit_in_volume(&volume, name, "Jane Person", "jane@example.invalid")
+                    .commit_in_volume(&volume, name, "Jane Person", "jane@example.invalid", &[])
                     .await
                     .expect("the commit")
                     .expect("a change to commit");
@@ -4894,7 +4894,7 @@ mod credential_tests {
             .push_ephemeral(&b, &volume, Some("work"), None, None)
             .await;
         let landed = executor
-            .land_ephemeral(&b, &volume, "work", "main", None)
+            .land_ephemeral(&b, &volume, "work", "main", None, None)
             .await;
         let committed = executor
             .commit_ephemeral(&b, &volume, "m", "A", "a@example.invalid")

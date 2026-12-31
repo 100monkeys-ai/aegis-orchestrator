@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 100monkeys.ai
+#
+# Formats the whole tree with the toolchain rust-toolchain.toml pins and writes
+# the result to a lane of the run's own (`tree_write`). It lands nothing: the
+# lane is read and landed like any other. Started by hand, on the trunk.
+name: format
+
+on:
+  manual: {}
+
+spec:
+  apiVersion: 100monkeys.ai/v1
+  kind: Workflow
+  metadata:
+    name: aegis-orchestrator-format
+    version: '1.0.0'
+    description: Formats the aegis-orchestrator tree onto a lane.
+    labels:
+      pipeline: format
+  spec:
+    initial_state: START
+    states:
+      START:
+        kind: Action
+        action: update_blackboard
+        args:
+          pipeline: format
+          revision: '{{input.carbon_pipeline.revision_id}}'
+        transitions: []
+
+      # Works on a copy, as ci.yaml's steps do, and puts back only the files
+      # the formatter changed. vendor/ holds other trees.
+      FORMAT:
+        kind: ContainerRun
+        name: Format
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            cp -a /workspace/. /src/ && cd /src
+            cargo fmt --all -- -l > /tmp/changed
+            sort -u /tmp/changed | while read -r file; do
+              path="${file#/src/}"
+              case "$path" in
+                vendor/*) ;;
+                *) cat "$file" > "/workspace/$path"; echo "$path" ;;
+              esac
+            done
+        volumes:
+          - { name: tree, mount_path: /workspace }
+        resources: { cpu: 1000, memory: 2Gi, timeout: 20m }
+        cache:
+          key: rustup-aegis-orchestrator
+          restore_keys: [rustup-]
+          paths: [/usr/local/rustup]
+        network:
+          egress:
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+        transitions: []
+
+      WRITE:
+        kind: Action
+        needs: [FORMAT]
+        action: tree_write
+        args:
+          message: Format the tree with rustfmt
+        transitions: []

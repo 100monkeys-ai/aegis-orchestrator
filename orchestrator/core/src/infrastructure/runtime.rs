@@ -3884,7 +3884,7 @@ mod tests {
     /// already holds a file at the bootstrap's path: every exec exits 0, as
     /// `test -f` does on a file that exists. It keeps the path and the body of
     /// every archive put into the container.
-    async fn starting_engine(
+    async fn engine_with_a_bootstrap(
         socket: std::path::PathBuf,
     ) -> std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>> {
         use axum::http::{Method, StatusCode, Uri};
@@ -3940,7 +3940,7 @@ mod tests {
     ) -> Vec<(String, Vec<u8>)> {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("engine.sock");
-        let archives = starting_engine(socket.clone()).await;
+        let archives = engine_with_a_bootstrap(socket.clone()).await;
         let bootstrap = dir.path().join("bootstrap.py");
         std::fs::write(&bootstrap, script).unwrap();
         let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {

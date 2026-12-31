@@ -728,7 +728,10 @@ pub(crate) mod cortex_bearer_tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let service = RecordingCortex { seen: seen.clone() };
+        let service = RecordingCortex {
+            seen: seen.clone(),
+            ..Default::default()
+        };
         tokio::spawn(async move {
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
             let _ = tonic::transport::Server::builder()
