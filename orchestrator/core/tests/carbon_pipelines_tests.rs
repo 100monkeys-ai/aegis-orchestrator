@@ -552,6 +552,43 @@ fn the_audit_tool_is_cached_with_its_install_record() {
     );
 }
 
+/// GitHub's audit gives its verdict by cargo-audit's own exit status: red for
+/// a vulnerability, green with a printed warning for anything less, on a
+/// schedule as on a push. It writes nothing to GitHub, so no setting of the
+/// repository, such as issues switched off, can fail it (zaru ITEM-2564).
+#[test]
+fn githubs_audit_needs_only_to_read_the_tree() {
+    let workflow: Value = serde_yaml::from_str(&read(".github/workflows/security.yml")).unwrap();
+    let job = &workflow["jobs"]["rust-audit"];
+    let granted: Vec<(&str, &str)> = job["permissions"]
+        .as_mapping()
+        .expect("rust-audit names its permissions")
+        .iter()
+        .filter_map(|(scope, access)| Some((scope.as_str()?, access.as_str()?)))
+        .collect();
+    assert_eq!(granted, [("contents", "read")]);
+
+    let steps = job["steps"].as_sequence().expect("rust-audit has steps");
+    let actions: Vec<&str> = steps.iter().filter_map(|s| s["uses"].as_str()).collect();
+    assert!(
+        actions.iter().all(|a| a.starts_with("actions/checkout@")),
+        "rust-audit uses an action beside the checkout: {actions:?}"
+    );
+    let pins = |run: &str| run.contains("sha256sum --check --strict");
+    assert!(
+        steps.iter().any(|s| s["run"].as_str().is_some_and(pins)),
+        "rust-audit does not check the archive it runs"
+    );
+    let audit = steps.last().expect("rust-audit has a last step");
+    assert_eq!(
+        audit["run"].as_str().map(str::trim),
+        Some("\"$RUNNER_TEMP/bin/cargo-audit\" audit"),
+        "rust-audit does not end with the audit's own exit status"
+    );
+    assert!(audit.get("continue-on-error").is_none());
+    assert!(job.get("continue-on-error").is_none());
+}
+
 /// TEST's PgBouncer opens connections to its Postgres, so it names it as a
 /// peer; without the rule the name does not exist for it and every query
 /// through it fails (zaru ITEM-1719).

@@ -14,13 +14,26 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      checks: write
-      issues: write
+    env:
+      CARGO_AUDIT_VERSION: "0.22.2"
+      CARGO_AUDIT_SHA256: 7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cargo-audit, pinned by version and by archive hash
+        run: |
+          set -euo pipefail
+          archive="cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/$archive.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/$archive.tgz"
+          echo "${CARGO_AUDIT_SHA256}  $RUNNER_TEMP/$archive.tgz" | sha256sum --check --strict
+          tar --extract --gzip --file "$RUNNER_TEMP/$archive.tgz" --directory "$RUNNER_TEMP"
+          install -D --mode 0755 "$RUNNER_TEMP/$archive/cargo-audit" "$RUNNER_TEMP/bin/cargo-audit"
+      # Red for a vulnerability; a warning (unmaintained, unsound, yanked) is
+      # printed and stays green. The same on a schedule as on a push.
+      - name: Audit Cargo.lock
+        run: |
+          "$RUNNER_TEMP/bin/cargo-audit" audit
 
   codeql:
     name: CodeQL Analysis
