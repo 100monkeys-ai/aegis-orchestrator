@@ -23,7 +23,7 @@ pub struct HostApplyArgs {
 /// The report of applying the state in `input` (JSON).
 pub async fn apply_input(input: &[u8], check: bool) -> Result<Value> {
     let state: Value = serde_json::from_slice(input).context("the state is not JSON")?;
-    Ok(crate::daemon::edge_host::apply(&state, check).await)
+    Ok(crate::daemon::edge_apply_lock::apply(&state, check).await)
 }
 
 pub async fn run(args: HostApplyArgs) -> Result<()> {

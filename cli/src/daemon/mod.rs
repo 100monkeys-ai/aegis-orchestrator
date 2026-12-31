@@ -36,6 +36,9 @@ pub(crate) mod container_helpers;
 #[cfg(test)]
 mod credential_log_tests;
 pub mod db_timing;
+pub mod edge_apply_lock;
+#[cfg(test)]
+mod edge_apply_lock_tests;
 pub mod edge_checkout;
 pub mod edge_facts;
 #[cfg(test)]

@@ -926,7 +926,7 @@ async fn handle_invoke_tool(
             .get("check")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let report = crate::daemon::edge_host::apply(state, check).await;
+        let report = crate::daemon::edge_apply_lock::apply(state, check).await;
         let ok = report.get("failed").and_then(|v| v.as_u64()) == Some(0);
         return structured(report, ok);
     }
