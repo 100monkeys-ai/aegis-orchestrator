@@ -4,7 +4,12 @@
 //! ADR-158 R14–R15). The binding is a row of `credential_bindings`. The secret
 //! is OpenBao field `value`. The template is metadata, not a secret.
 
+use crate::domain::credential::{
+    CredentialBindingId, CredentialStatus, CredentialType, UserCredentialBinding,
+};
+use crate::domain::node_config::RemoteServer;
 use crate::domain::secrets::SensitiveString;
+use crate::domain::shared_kernel::TenantId;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -310,6 +315,72 @@ pub fn own_name_of<'a>(family: &'a str, short: &str) -> &'a str {
 pub fn binding_own_name(binding: &crate::domain::credential::UserCredentialBinding) -> String {
     let owner = scope_owner_id(&binding.scope, &binding.owner_user_id, &binding.tenant_id);
     own_name_of(binding.provider.as_str(), &short_id(&owner)).to_string()
+}
+
+/// The name an own server is to take in its scope, and what is needed to say
+/// whether it is free there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnServerName {
+    pub name: String,
+    /// The [`scope_owner_id`] of its scope.
+    pub owner: String,
+    pub tenant_id: TenantId,
+    /// The binding that takes the name, when it is stored already.
+    pub except: Option<CredentialBindingId>,
+    /// This node's remote servers, whose bindings are no own servers.
+    pub remote_servers: Vec<RemoteServer>,
+}
+
+impl OwnServerName {
+    /// The tool family it takes (N1).
+    pub fn family(&self) -> String {
+        own_family(&self.name, &short_id(&self.owner))
+    }
+
+    /// What the providers of every server it is held to end with: those of
+    /// its own scope, and of a scope with the same short id.
+    pub fn suffix(&self) -> String {
+        format!("{FAMILY_SEPARATOR}{}", short_id(&self.owner))
+    }
+
+    /// Refused when another scope's servers carry the same short id (N2), or
+    /// this scope already has a server of the name in the tenant (N3).
+    /// `others` are the bindings whose provider ends with [`Self::suffix`]. A
+    /// person's own server has one short id in every workspace, and the same
+    /// name in another workspace is another server (Zaru ADR-0085 S5).
+    pub fn check(&self, others: &[UserCredentialBinding]) -> Result<(), OwnMcpRefusal> {
+        let short = short_id(&self.owner);
+        let family = self.family();
+        for other in others {
+            let own_server = other.credential_type == CredentialType::Secret
+                && other.metadata.service_url.is_some()
+                && !self
+                    .remote_servers
+                    .iter()
+                    .any(|server| server.is_named(other.provider.as_str()));
+            if Some(other.id) == self.except
+                || other.status != CredentialStatus::Active
+                || !own_server
+            {
+                continue;
+            }
+            let owner = scope_owner_id(&other.scope, &other.owner_user_id, &other.tenant_id);
+            if short_id(&owner) != short {
+                // Its name merely ends like this short id.
+                continue;
+            }
+            if owner != self.owner {
+                return Err(OwnMcpRefusal::Unprocessable(short_id_clash_refusal(&short)));
+            }
+            if other.tenant_id == self.tenant_id && other.provider.as_str() == family {
+                return Err(OwnMcpRefusal::Unprocessable(duplicate_name_refusal(
+                    &self.name,
+                    &other.metadata.label,
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// N3: a second server of one name in one scope.

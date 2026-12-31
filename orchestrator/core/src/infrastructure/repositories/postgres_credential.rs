@@ -24,6 +24,7 @@ use crate::domain::credential::{
     CredentialMetadata, CredentialProvider, CredentialScope, CredentialStatus, CredentialType,
     GrantTarget, MoveAnswer, MoveRight, OAuthPendingState, UserCredentialBinding,
 };
+use crate::domain::own_mcp::OwnServerName;
 use crate::domain::secrets::SecretPath;
 use crate::domain::shared_kernel::{AgentId, TenantId};
 use crate::domain::team::MembershipRole;
@@ -442,17 +443,47 @@ async fn right_stands(conn: &mut PgConnection, right: &MoveRight) -> Result<bool
         }))
 }
 
-// ============================================================================
-// Repository implementation
-// ============================================================================
+/// Every binding, in any tenant, whose provider ends with `suffix`, without
+/// its grants.
+async fn with_provider_suffix(
+    conn: &mut PgConnection,
+    suffix: &str,
+) -> anyhow::Result<Vec<UserCredentialBinding>> {
+    // The suffix is a separator and hex (never `%` or `_`), so it is
+    // matched literally.
+    let rows = sqlx::query(bindings!(
+        "WHERE right(provider, char_length($1)) = $1 \
+         ORDER BY created_at"
+    ))
+    .bind(suffix)
+    .fetch_all(conn)
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to list bindings by provider suffix: {e}"))?;
+    rows.iter().map(hydrate_binding).collect()
+}
 
-#[async_trait]
-impl CredentialBindingRepository for PostgresCredentialBindingRepository {
-    // -----------------------------------------------------------------------
-    // save
-    // -----------------------------------------------------------------------
+/// Hold `name` to the servers that are stored, in the caller's transaction,
+/// and keep every other taker of a name in its scope waiting until that
+/// transaction ends. The lock is taken in a statement of its own, so the
+/// servers are read as the last holder left them.
+async fn hold_name(conn: &mut PgConnection, name: &OwnServerName) -> anyhow::Result<()> {
+    let suffix = name.suffix();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("aegis.own_server_name:{suffix}"))
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to lock the own servers' names: {e}"))?;
+    name.check(&with_provider_suffix(conn, &suffix).await?)?;
+    Ok(())
+}
 
-    async fn save(&self, binding: &UserCredentialBinding) -> anyhow::Result<()> {
+impl PostgresCredentialBindingRepository {
+    /// Insert `binding`, or write over its tenant's own row of that id, with
+    /// its grants.
+    async fn write_binding(
+        conn: &mut PgConnection,
+        binding: &UserCredentialBinding,
+    ) -> anyhow::Result<()> {
         let (scope_str, scope_team_id) = scope_to_db(&binding.scope);
         let mailbox_settings: Option<serde_json::Value> = binding
             .metadata
@@ -546,7 +577,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         .bind(&credential_template)
         .bind(binding.metadata.secret_replaced_at)
         .bind(&app_settings)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to save credential binding {}: {e}", binding.id))?;
         // Only the saving tenant's own row is updated (ADR-056;
@@ -558,12 +589,39 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
             binding.tenant_id.as_str()
         );
 
-        let mut conn = self.pool.acquire().await.map_err(|e| {
-            anyhow::anyhow!("Failed to save the grants of binding {}: {e}", binding.id)
-        })?;
-        replace_grants(&mut conn, binding).await?;
+        replace_grants(conn, binding).await
+    }
+}
 
-        Ok(())
+// ============================================================================
+// Repository implementation
+// ============================================================================
+
+#[async_trait]
+impl CredentialBindingRepository for PostgresCredentialBindingRepository {
+    // -----------------------------------------------------------------------
+    // save
+    // -----------------------------------------------------------------------
+
+    async fn save(&self, binding: &UserCredentialBinding) -> anyhow::Result<()> {
+        let mut conn = self.pool.acquire().await.map_err(|e| {
+            anyhow::anyhow!("Failed to save credential binding {}: {e}", binding.id)
+        })?;
+        Self::write_binding(&mut conn, binding).await
+    }
+
+    async fn add_own_server(
+        &self,
+        binding: &UserCredentialBinding,
+        name: &OwnServerName,
+    ) -> anyhow::Result<()> {
+        let id = binding.id;
+        let failed = |e: sqlx::Error| anyhow::anyhow!("Failed to add own server {id}: {e}");
+        // A transaction that is not committed below is rolled back on drop.
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        hold_name(&mut tx, name).await?;
+        Self::write_binding(&mut tx, binding).await?;
+        tx.commit().await.map_err(failed)
     }
 
     // -----------------------------------------------------------------------
@@ -631,17 +689,10 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         &self,
         suffix: &str,
     ) -> anyhow::Result<Vec<UserCredentialBinding>> {
-        // The suffix is a separator and hex (never `%` or `_`), so it is
-        // matched literally.
-        let rows = sqlx::query(bindings!(
-            "WHERE right(provider, char_length($1)) = $1 \
-             ORDER BY created_at"
-        ))
-        .bind(suffix)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to list bindings by provider suffix: {e}"))?;
-        rows.iter().map(hydrate_binding).collect()
+        let mut conn = self.pool.acquire().await.map_err(|e| {
+            anyhow::anyhow!("Failed to list bindings by provider suffix: {e}")
+        })?;
+        with_provider_suffix(&mut conn, suffix).await
     }
 
     // -----------------------------------------------------------------------
@@ -785,6 +836,9 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         if !right_stands(&mut tx, right).await.map_err(failed)? {
             return Ok(MoveAnswer::RightEnded);
         }
+        if let Some(name) = &right.name {
+            hold_name(&mut tx, name).await?;
+        }
         let row = sqlx::query(
             r#"
             UPDATE credential_bindings SET
@@ -918,6 +972,9 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         if !right_stands(&mut tx, right).await.map_err(failed)? {
             return Ok(MoveAnswer::RightEnded);
+        }
+        if let Some(name) = &right.name {
+            hold_name(&mut tx, name).await?;
         }
         let row = sqlx::query(
             r#"

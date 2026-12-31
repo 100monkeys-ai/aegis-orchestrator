@@ -24,6 +24,7 @@
 //! | [`UserCredentialBinding`] | Aggregate root |
 //! | [`CredentialBindingRepository`] | Repository trait (infrastructure impl in BC-11) |
 
+use crate::domain::own_mcp::OwnServerName;
 use crate::domain::secrets::SecretPath;
 use crate::domain::shared_kernel::{AgentId, TenantId};
 use async_trait::async_trait;
@@ -531,6 +532,10 @@ pub struct MoveRight {
     /// The teams the binding leaves and enters, each once. Each must be
     /// active.
     pub teams: Vec<Uuid>,
+    /// The new name an own server takes, which must be free. Taken, nothing
+    /// changes and the error is the
+    /// [`OwnMcpRefusal`](crate::domain::own_mcp::OwnMcpRefusal) that says so.
+    pub name: Option<OwnServerName>,
 }
 
 /// The answer of [`CredentialBindingRepository::move_binding`] and of
@@ -560,6 +565,23 @@ pub trait CredentialBindingRepository: Send + Sync {
     /// It writes over whatever the row holds, so it is for a binding that is
     /// new; a change of one that was read is [`Self::update`].
     async fn save(&self, binding: &UserCredentialBinding) -> anyhow::Result<()>;
+
+    /// Store `binding`, a new own server that takes `name`, if the name is
+    /// free. The look and the write are one: of two servers that take one
+    /// name at the same moment, one is stored. Taken, nothing is stored and
+    /// the error is the
+    /// [`OwnMcpRefusal`](crate::domain::own_mcp::OwnMcpRefusal) that says so.
+    ///
+    /// The default looks and saves in two steps, which is enough for an
+    /// in-memory repository that nobody else writes.
+    async fn add_own_server(
+        &self,
+        binding: &UserCredentialBinding,
+        name: &OwnServerName,
+    ) -> anyhow::Result<()> {
+        name.check(&self.find_by_provider_suffix(&name.suffix()).await?)?;
+        self.save(binding).await
+    }
 
     /// Store `changed`, with its grants, over the row of its id and tenant as
     /// it was read, when it was last changed at `as_read`. A row that was

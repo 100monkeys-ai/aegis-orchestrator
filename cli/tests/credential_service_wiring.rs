@@ -10,34 +10,43 @@
 //! team does. The stores are the ones the daemon gives the service, so a
 //! store it is not given shows here as a refusal.
 //!
+//! A scope holds one own server of a name (ADR-137, Update of 2026-12-05,
+//! N3), also when two are added, or one is added and one renamed, together.
+//!
 //! CI sets `AEGIS_TEST_POSTGRES_URL`; each test makes its own database there
 //! and drops it at the end. In CI (`CI` set) a missing URL fails the test;
 //! elsewhere the tests say they were skipped and pass.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use aegis_orchestrator::daemon::migrations::apply_migrations;
 use aegis_orchestrator::daemon::server::daemon_credential_service;
 use aegis_orchestrator_core::application::credential_service::{
     CredentialActor, CredentialManagementService, OAuthProviderRegistry,
     StandardCredentialManagementService, StoreOwnMcpServer, ToolCredentialSource,
+    UpdateOwnMcpServer,
 };
-use aegis_orchestrator_core::domain::credential::CredentialScope;
+use aegis_orchestrator_core::application::vault_delete_outbox::VaultDeleteDrain;
+use aegis_orchestrator_core::domain::credential::{CredentialScope, UserCredentialBinding};
 use aegis_orchestrator_core::domain::own_mcp::{
-    OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing, OwnMcpRefusal, OwnMcpTool,
+    duplicate_name_refusal, OwnMcpListFailure, OwnMcpListRequest, OwnMcpListing, OwnMcpRefusal,
+    OwnMcpTool,
 };
-use aegis_orchestrator_core::domain::secrets::SensitiveString;
+use aegis_orchestrator_core::domain::secrets::{SecretStore, SensitiveString};
 use aegis_orchestrator_core::domain::team::{
     Membership, MembershipRepository, MembershipRole, Team, TeamRepository,
 };
 use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_vault_delete_queue::PgVaultDeleteQueue;
 use aegis_orchestrator_core::infrastructure::repositories::{
     PgMembershipRepository, PgTeamRepository,
 };
 use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use tokio::sync::Barrier;
 
 /// The owner of the team.
 const OWNER: &str = "5b0e7c11-93a4-4d27-8f60-1c2d3e4f5a6b";
@@ -103,7 +112,12 @@ impl Db {
 }
 
 /// The gateway's listing of a server's tools: two tools, whatever is asked.
-struct Listing;
+#[derive(Default)]
+struct Listing {
+    /// Set, a listing waits here for the others: each request has then passed
+    /// what is asked before the listing, and none has stored anything.
+    together: Mutex<Option<Arc<Barrier>>>,
+}
 
 #[async_trait::async_trait]
 impl OwnMcpListing for Listing {
@@ -111,6 +125,10 @@ impl OwnMcpListing for Listing {
         &self,
         _: &OwnMcpListRequest,
     ) -> Result<Vec<OwnMcpTool>, OwnMcpListFailure> {
+        let together = self.together.lock().unwrap().clone();
+        if let Some(together) = together {
+            together.wait().await;
+        }
         Ok((0..2)
             .map(|n| OwnMcpTool {
                 name: format!("notes.tool-{n}"),
@@ -125,7 +143,8 @@ impl OwnMcpListing for Listing {
 struct Daemon {
     service: StandardCredentialManagementService,
     /// Holds the listing the service keeps only weakly.
-    _listing: Arc<dyn OwnMcpListing>,
+    listing: Arc<Listing>,
+    vault: Arc<TestSecretStore>,
     team: Team,
 }
 
@@ -157,10 +176,8 @@ async fn daemon(pool: &PgPool) -> Daemon {
     }
 
     let bus = Arc::new(EventBus::new(64));
-    let secrets = Arc::new(SecretsManager::from_store(
-        Arc::new(TestSecretStore::new()),
-        bus.clone(),
-    ));
+    let vault = Arc::new(TestSecretStore::new());
+    let secrets = Arc::new(SecretsManager::from_store(vault.clone(), bus.clone()));
     let service = daemon_credential_service(
         pool,
         secrets,
@@ -168,11 +185,13 @@ async fn daemon(pool: &PgPool) -> Daemon {
         Arc::new(OAuthProviderRegistry::new()),
         "https://apps.example.com/token".to_string(),
     );
-    let listing: Arc<dyn OwnMcpListing> = Arc::new(Listing);
-    assert!(service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let listing = Arc::new(Listing::default());
+    let listing_dyn: Arc<dyn OwnMcpListing> = listing.clone();
+    assert!(service.set_own_mcp_listing(Arc::downgrade(&listing_dyn)));
     Daemon {
         service,
-        _listing: listing,
+        listing,
+        vault,
         team,
     }
 }
@@ -282,5 +301,126 @@ async fn a_server_for_a_teams_tenant_is_changed_by_another_admin_and_not_by_a_me
         handed.headers,
         vec![("Authorization".to_string(), "Bearer fresh".to_string())]
     );
+    db.drop().await;
+}
+
+/// The one that was stored and the refusal of the other, of two requests that
+/// both passed the first look at the name before either stored anything.
+async fn one_stored_one_refused(
+    daemon: &Daemon,
+    one: impl std::future::Future<Output = Result<UserCredentialBinding, OwnMcpRefusal>>,
+    other: impl std::future::Future<Output = Result<UserCredentialBinding, OwnMcpRefusal>>,
+) -> (UserCredentialBinding, OwnMcpRefusal) {
+    *daemon.listing.together.lock().unwrap() = Some(Arc::new(Barrier::new(2)));
+    let answers = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(one, other)
+    })
+    .await
+    .expect("both requests are answered");
+    match answers {
+        (Ok(stored), Err(refused)) | (Err(refused), Ok(stored)) => (stored, refused),
+        (Ok(_), Ok(_)) => panic!("two servers of one name were stored in one scope"),
+        (Err(one), Err(other)) => panic!("neither was stored: {one:?}, {other:?}"),
+    }
+}
+
+/// How many active servers are stored under `provider`.
+async fn servers_named(pool: &PgPool, provider: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM credential_bindings WHERE provider = $1 AND status = 'active'",
+    )
+    .bind(provider)
+    .fetch_one(pool)
+    .await
+    .expect("count the servers")
+}
+
+#[tokio::test]
+async fn of_two_servers_added_together_under_one_name_one_is_stored_with_its_secret() {
+    let Some(db) = Db::new().await else { return };
+    let daemon = daemon(&db.pool).await;
+    let add = |by: &str, label: &str| {
+        daemon.service.store_own_mcp_server(StoreOwnMcpServer {
+            label: label.to_string(),
+            ..shared_with_the_tenant(by, &daemon.team)
+        })
+    };
+
+    let (stored, refused) =
+        one_stored_one_refused(&daemon, add(OWNER, "First"), add(ADMIN, "Second")).await;
+
+    assert_eq!(
+        refused,
+        OwnMcpRefusal::Unprocessable(duplicate_name_refusal("notes", &stored.metadata.label))
+    );
+    assert_eq!(servers_named(&db.pool, stored.provider.as_str()).await, 1);
+
+    // The refused one's secret was written before its row was refused.
+    let owed: Vec<(String, String)> =
+        sqlx::query_as("SELECT mount, path FROM pending_vault_deletes")
+            .fetch_all(&db.pool)
+            .await
+            .expect("read the deletes that are owed");
+    assert_eq!(owed.len(), 1, "the refused server's secret is owed a delete");
+    let (mount, path) = &owed[0];
+    assert_ne!(path, stored.secret_path.path());
+    assert!(daemon.vault.read(mount, path).await.is_ok());
+    VaultDeleteDrain::new(
+        daemon.vault.clone(),
+        Arc::new(PgVaultDeleteQueue::new(db.pool.clone())),
+        "node-a",
+    )
+    .drain_once(chrono::Utc::now() + chrono::Duration::seconds(5))
+    .await
+    .expect("the drain runs");
+    assert!(daemon.vault.read(mount, path).await.is_err());
+    let kept = &stored.secret_path;
+    assert!(daemon
+        .vault
+        .read(&kept.effective_mount(), kept.path())
+        .await
+        .is_ok());
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn of_a_server_added_and_one_renamed_together_to_one_name_one_gets_it() {
+    let Some(db) = Db::new().await else { return };
+    let daemon = daemon(&db.pool).await;
+    let drafts = daemon
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            name: "drafts".to_string(),
+            label: "Drafts".to_string(),
+            ..shared_with_the_tenant(OWNER, &daemon.team)
+        })
+        .await
+        .expect("the server to rename is stored");
+    let owner = CredentialActor::User {
+        user_id: OWNER.to_string(),
+        tenant_id: daemon.team.tenant_id.clone(),
+    };
+
+    let (stored, refused) = one_stored_one_refused(
+        &daemon,
+        daemon
+            .service
+            .store_own_mcp_server(shared_with_the_tenant(ADMIN, &daemon.team)),
+        daemon.service.update_own_mcp_server(
+            &owner,
+            &drafts.id,
+            UpdateOwnMcpServer {
+                name: Some("notes".to_string()),
+                ..UpdateOwnMcpServer::default()
+            },
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        refused,
+        OwnMcpRefusal::Unprocessable(duplicate_name_refusal("notes", &stored.metadata.label))
+    );
+    assert_eq!(servers_named(&db.pool, stored.provider.as_str()).await, 1);
     db.drop().await;
 }

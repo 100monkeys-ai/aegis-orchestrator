@@ -27,6 +27,9 @@ use aegis_orchestrator_core::domain::credential::{
     CredentialScope, CredentialStatus, CredentialType, GrantTarget, MoveAnswer, MoveRight,
     UserCredentialBinding,
 };
+use aegis_orchestrator_core::domain::own_mcp::{
+    duplicate_name_refusal, OwnMcpRefusal, OwnServerName,
+};
 use aegis_orchestrator_core::domain::repository::TenantRepository;
 use aegis_orchestrator_core::domain::secrets::{SecretPath, SecretStore, SensitiveString};
 use aegis_orchestrator_core::domain::team::{TeamId, TeamRepository};
@@ -276,6 +279,7 @@ async fn a_teams_server(repo: &PostgresCredentialBindingRepository) -> UserCrede
 const ANY: MoveRight = MoveRight {
     manager: None,
     teams: Vec::new(),
+    name: None,
 };
 
 /// `from` as its owner's own, in their own tenant.
@@ -563,6 +567,7 @@ async fn a_move_is_made_only_while_its_right_holds() {
     let right = MoveRight {
         manager: Some("sub-1".to_string()),
         teams: vec![team],
+        name: None,
     };
     let due = Utc::now() + chrono::Duration::minutes(10);
     assert!(repo
@@ -626,6 +631,80 @@ async fn a_move_is_made_only_while_its_right_holds() {
         .unwrap();
     assert_eq!(
         repo.move_binding(&from, &moved, &right).await.unwrap(),
+        MoveAnswer::Moved
+    );
+    db.remove().await;
+}
+
+/// A name that another server of the scope has is refused in the transaction
+/// of a change and of a move, with the sentence a person reads, and nothing
+/// changes.
+#[tokio::test]
+async fn a_change_or_a_move_to_a_name_that_is_taken_changes_nothing() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let acme = a_teams_server(&repo).await;
+    let mut from = a_teams_server(&repo).await;
+    from.provider = CredentialProvider::new("notes-465fa94f");
+    repo.save(&from).await.unwrap();
+    let from = repo.find_by_id(&from.id).await.unwrap().expect("stored");
+    let acme_in = |tenant: &str, owner: &str| OwnServerName {
+        name: "acme".to_string(),
+        owner: owner.to_string(),
+        tenant_id: TenantId::from_string(tenant).unwrap(),
+        except: Some(from.id),
+        remote_servers: Vec::new(),
+    };
+    let to_name = |name: &OwnServerName| MoveRight {
+        name: Some(name.clone()),
+        ..ANY
+    };
+    let taken = OwnMcpRefusal::Unprocessable(duplicate_name_refusal("acme", "Acme"));
+
+    let in_team = acme_in(TEAM_TENANT, TEAM_TENANT);
+    assert_eq!(in_team.family(), acme.provider.as_str());
+    let mut renamed = from.clone();
+    renamed.provider = CredentialProvider::new(in_team.family());
+    renamed.updated_at = from.updated_at + chrono::Duration::seconds(1);
+    let refused = repo
+        .update(&renamed, from.updated_at, &to_name(&in_team))
+        .await
+        .expect_err("the team has a server of that name");
+    assert_eq!(refused.downcast::<OwnMcpRefusal>().unwrap(), taken);
+
+    let of_person = acme_in(PERSON, "sub-1");
+    let mut held = made_personal(&acme);
+    held.id = CredentialBindingId(Uuid::new_v4());
+    held.secret_path = path_in(&held.tenant_id, held.id.0);
+    held.provider = CredentialProvider::new(of_person.family());
+    held.grants.clear();
+    repo.save(&held).await.unwrap();
+    let mut moved = made_personal(&from);
+    moved.provider = held.provider.clone();
+    let due = Utc::now() + chrono::Duration::minutes(10);
+    assert!(repo
+        .prepare_move(&from, &moved.secret_path, due)
+        .await
+        .unwrap());
+    let refused = repo
+        .move_binding(&from, &moved, &to_name(&of_person))
+        .await
+        .expect_err("the person has a server of that name");
+    assert_eq!(refused.downcast::<OwnMcpRefusal>().unwrap(), taken);
+
+    let kept = repo.find_by_id(&from.id).await.unwrap().expect("kept");
+    assert_eq!(kept.provider, from.provider);
+    assert_eq!(kept.tenant_id, from.tenant_id);
+    assert_eq!(kept.updated_at, from.updated_at);
+
+    // The name is free once its server is gone.
+    repo.delete(&held.id).await.unwrap();
+    assert_eq!(
+        repo.move_binding(&from, &moved, &to_name(&of_person))
+            .await
+            .unwrap(),
         MoveAnswer::Moved
     );
     db.remove().await;

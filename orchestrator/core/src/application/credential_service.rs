@@ -2731,6 +2731,7 @@ const UNUSED_COPY_KEPT_MINUTES: i64 = 10;
 const NO_TEAMS: MoveRight = MoveRight {
     manager: None,
     teams: Vec::new(),
+    name: None,
 };
 
 /// The tenant a binding of `owner_user_id` is stored in at `scope`, when it
@@ -3515,60 +3516,49 @@ impl StandardCredentialManagementService {
         Ok(binding)
     }
 
-    /// Whether `binding` is a person's, team's or tenant's own MCP server
-    /// (AEGIS ADR-137 R1): a `secret` with `metadata.service_url`, whose
-    /// provider is no remote server of this node.
-    /// The tool family `name` takes in `scope` (AEGIS ADR-137 Update
-    /// 2026-12-05 N1), refused when another scope's servers carry the same
-    /// short id (N2) or this scope already has a server of that name in
-    /// `tenant_id` (N3), `except` the binding being edited. A person's own
-    /// server has one short id in every workspace, and the same name in
-    /// another workspace is another server (Zaru ADR-0085 S5).
-    async fn own_family_for(
+    /// `name` as a server of `owner_user_id` in `tenant_id` takes it in
+    /// `scope`, `except` the binding being edited.
+    fn own_server_name(
         &self,
         name: &str,
         scope: &CredentialScope,
         owner_user_id: &str,
         tenant_id: &TenantId,
-        except: Option<&CredentialBindingId>,
-    ) -> Result<String, crate::domain::own_mcp::OwnMcpRefusal> {
-        use crate::domain::own_mcp::{
-            duplicate_name_refusal, own_family, scope_owner_id, short_id, short_id_clash_refusal,
-            OwnMcpRefusal, FAMILY_SEPARATOR,
-        };
-        let owner = scope_owner_id(scope, owner_user_id, tenant_id);
-        let short = short_id(&owner);
-        let family = own_family(name, &short);
-        let others = self
-            .repo
-            .find_by_provider_suffix(&format!("{FAMILY_SEPARATOR}{short}"))
-            .await
-            .map_err(|_| OwnMcpRefusal::Unavailable)?;
-        for other in others {
-            if Some(&other.id) == except
-                || other.status != CredentialStatus::Active
-                || !self.is_own_server(&other)
-            {
-                continue;
-            }
-            let other_owner = scope_owner_id(&other.scope, &other.owner_user_id, &other.tenant_id);
-            if short_id(&other_owner) != short {
-                // Its name merely ends like this short id.
-                continue;
-            }
-            if other_owner != owner {
-                return Err(OwnMcpRefusal::Unprocessable(short_id_clash_refusal(&short)));
-            }
-            if &other.tenant_id == tenant_id && other.provider.as_str() == family {
-                return Err(OwnMcpRefusal::Unprocessable(duplicate_name_refusal(
-                    name,
-                    &other.metadata.label,
-                )));
-            }
+        except: Option<CredentialBindingId>,
+    ) -> crate::domain::own_mcp::OwnServerName {
+        crate::domain::own_mcp::OwnServerName {
+            name: name.to_string(),
+            owner: crate::domain::own_mcp::scope_owner_id(scope, owner_user_id, tenant_id),
+            tenant_id: tenant_id.clone(),
+            except,
+            remote_servers: self
+                .remote_grounding
+                .get()
+                .map(|handle| handle.servers.clone())
+                .unwrap_or_default(),
         }
-        Ok(family)
     }
 
+    /// The tool family `wanted` takes (AEGIS ADR-137 Update 2026-12-05 N1),
+    /// or the refusal of a name that is not free (N2, N3). It is asked before
+    /// the server is dialled, and once more in the transaction that stores
+    /// the name: another server may have taken it meanwhile.
+    async fn own_family_for(
+        &self,
+        wanted: &crate::domain::own_mcp::OwnServerName,
+    ) -> Result<String, crate::domain::own_mcp::OwnMcpRefusal> {
+        let others = self
+            .repo
+            .find_by_provider_suffix(&wanted.suffix())
+            .await
+            .map_err(|_| crate::domain::own_mcp::OwnMcpRefusal::Unavailable)?;
+        wanted.check(&others)?;
+        Ok(wanted.family())
+    }
+
+    /// Whether `binding` is a person's, team's or tenant's own MCP server
+    /// (AEGIS ADR-137 R1): a `secret` with `metadata.service_url`, whose
+    /// provider is no remote server of this node.
     fn is_own_server(&self, binding: &UserCredentialBinding) -> bool {
         binding.credential_type == CredentialType::Secret
             && binding.metadata.service_url.is_some()
@@ -4519,9 +4509,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
         )?;
 
         // N1 to N3: the family it takes in its scope, or the refusal.
-        let family = self
-            .own_family_for(&prepared.name, &scope, &owner_user_id, &tenant_id, None)
-            .await?;
+        let wanted = self.own_server_name(&prepared.name, &scope, &owner_user_id, &tenant_id, None);
+        let family = self.own_family_for(&wanted).await?;
 
         let tool_count = self
             .list_own_tools(
@@ -4585,8 +4574,14 @@ impl CredentialManagementService for StandardCredentialManagementService {
             created_at: now,
             updated_at: now,
         };
-        if self.repo.save(&binding).await.is_err() {
-            return Err(OwnMcpRefusal::GatewayUnreachable(OwnMcpStage::Store));
+        if let Err(e) = self.repo.add_own_server(&binding, &wanted).await {
+            let Ok(taken) = e.downcast::<OwnMcpRefusal>() else {
+                return Err(OwnMcpRefusal::GatewayUnreachable(OwnMcpStage::Store));
+            };
+            // Another server took the name while this one was dialled; the
+            // secret that was just written is no server's.
+            self.owe_if_unnamed(&binding).await;
+            return Err(taken);
         }
         self.event_bus
             .publish_credential_event(CredentialEvent::CredentialCreated {
@@ -4672,6 +4667,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         let owner = crate::domain::own_mcp::scope_owner_id(&scope, &binding.owner_user_id, &tenant);
         let mut family =
             crate::domain::own_mcp::own_family(&name, &crate::domain::own_mcp::short_id(&owner));
+        let mut new_name = None;
         if family != binding.provider.as_str() {
             prepare_own_mcp(
                 &name,
@@ -4682,15 +4678,15 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 None,
                 &reserved,
             )?;
-            family = self
-                .own_family_for(
-                    &name,
-                    &scope,
-                    &binding.owner_user_id,
-                    &tenant,
-                    Some(&binding.id),
-                )
-                .await?;
+            let wanted = self.own_server_name(
+                &name,
+                &scope,
+                &binding.owner_user_id,
+                &tenant,
+                Some(binding.id),
+            );
+            family = self.own_family_for(&wanted).await?;
+            new_name = Some(wanted);
         }
         let dials_anew = family != binding.provider.as_str()
             || url != stored_url
@@ -4750,10 +4746,13 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 .map_err(|e| OwnMcpRefusal::Unprocessable(e.to_string()))?;
         }
         // A change of scope reads its right once more with the row's change,
-        // whether or not it changes the tenant.
+        // whether or not it changes the tenant. So is a new name.
         let scope = binding.scope.clone();
         let right = if scope == from.scope {
-            NO_TEAMS
+            MoveRight {
+                name: new_name,
+                ..NO_TEAMS
+            }
         } else {
             MoveRight {
                 manager: match actor {
@@ -4761,6 +4760,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
                     CredentialActor::User { user_id, .. } => Some(user_id.clone()),
                 },
                 teams: teams_of_change(&from, &scope, &tenant),
+                name: new_name,
             }
         };
         let stored = if tenant == binding.tenant_id {
@@ -4776,6 +4776,11 @@ impl CredentialManagementService for StandardCredentialManagementService {
             self.move_to_tenant(&from, binding, &right).await
         };
         let stored = stored.map_err(|e| {
+            // The new name was taken meanwhile.
+            let e = match e.downcast::<OwnMcpRefusal>() {
+                Ok(taken) => return taken,
+                Err(e) => e,
+            };
             if matches!(e.downcast_ref(), Some(CredentialError::ChangedMeanwhile)) {
                 return OwnMcpRefusal::ChangedMeanwhile;
             }
