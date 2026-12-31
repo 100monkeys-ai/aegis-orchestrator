@@ -11,11 +11,19 @@
 //! Each node hears every end (ADR-152 D3) and may ask; a second cancel changes
 //! nothing. On one node a run's agents are cancelled in one pass at a time:
 //! whoever asks during it waits for that pass.
+//!
+//! An end can go unheard: events are delivered at most once, and a node can
+//! stop between writing an end and telling it. [`LeftRunAgents`] therefore
+//! finds the cancelled runs with an unfinished agent by their records.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::{BoxFuture, FutureExt, Shared};
+use futures::stream::StreamExt;
+use parking_lot::Mutex;
+use uuid::Uuid;
 
 use crate::application::execution::ExecutionService;
 use crate::domain::events::WorkflowEvent;
@@ -29,6 +37,71 @@ pub trait RunAgentsCanceller: Send + Sync {
     /// Cancel every unfinished agent execution of the workflow run `run`.
     /// Returns how many were.
     async fn cancel_agents_of(&self, run: ExecutionId) -> usize;
+}
+
+/// How many runs one pass of [`LeftRunAgents`] asks for.
+pub const RUNS_PER_PASS: usize = 50;
+
+/// How many of them are cancelled at once.
+const AT_ONCE: usize = 8;
+
+/// How long a pass waits for one run's agents. Their cancel goes on by
+/// itself.
+const CANCELLED_WITHIN: Duration = Duration::from_secs(30);
+
+/// The cancelled workflow runs that have an unfinished agent on record.
+#[async_trait]
+pub trait RunsWithAgentsLeft: Send + Sync {
+    /// The first `limit` of them in the order of their ids, after `after`.
+    async fn left(&self, after: Option<Uuid>, limit: usize) -> anyhow::Result<Vec<Uuid>>;
+}
+
+/// Cancels the agents of the runs whose cancel nobody heard.
+pub struct LeftRunAgents {
+    runs: Arc<dyn RunsWithAgentsLeft>,
+    agents: Arc<dyn RunAgentsCanceller>,
+    /// The last run the pass before asked for, while there may be more: runs
+    /// whose agents cannot be cancelled keep no other waiting.
+    after: Mutex<Option<Uuid>>,
+}
+
+impl LeftRunAgents {
+    pub fn new(runs: Arc<dyn RunsWithAgentsLeft>, agents: Arc<dyn RunAgentsCanceller>) -> Self {
+        Self {
+            runs,
+            agents,
+            after: Mutex::default(),
+        }
+    }
+
+    /// Ask for the next [`RUNS_PER_PASS`] runs. Two nodes that do so at once
+    /// do no harm: a second cancel changes nothing.
+    pub async fn pass(&self) {
+        let after = *self.after.lock();
+        let runs = match self.runs.left(after, RUNS_PER_PASS).await {
+            Ok(runs) => runs,
+            Err(e) => {
+                tracing::warn!(error = %e, "the cancelled workflow runs with an unfinished agent could not be read");
+                return;
+            }
+        };
+        let more = runs.len() == RUNS_PER_PASS;
+        *self.after.lock() = runs.last().copied().filter(|_| more);
+        futures::stream::iter(runs)
+            .for_each_concurrent(AT_ONCE, |run| async move {
+                let cancelled = self.agents.cancel_agents_of(ExecutionId(run));
+                match tokio::time::timeout(CANCELLED_WITHIN, cancelled).await {
+                    Ok(0) => {}
+                    Ok(cancelled) => {
+                        tracing::info!(workflow_execution_id = %run, cancelled, "a workflow run was cancelled unheard; its agents are cancelled");
+                    }
+                    Err(_) => {
+                        tracing::warn!(workflow_execution_id = %run, "the agents of a cancelled workflow run are not all cancelled yet");
+                    }
+                }
+            })
+            .await;
+    }
 }
 
 /// The passes under way, by workflow run, each with how many agents it

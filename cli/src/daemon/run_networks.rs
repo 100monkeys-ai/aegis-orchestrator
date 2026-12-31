@@ -62,10 +62,11 @@ use sqlx::{PgPool, Row};
 use tracing::{error, info, warn};
 
 /// A workflow run's networks here, with the services and the left containers
-/// on them.
+/// on them, and its place on an edge host.
 struct NetworksOfRuns {
     services: Arc<StateServicesUseCase>,
     steps: Arc<RunContainerStepUseCase>,
+    placed: Arc<PlacedNetworks>,
     layer: Arc<RunNetworkLayer>,
 }
 
@@ -76,13 +77,21 @@ impl HeldByRuns for NetworksOfRuns {
     }
 
     async fn runs(&self) -> Vec<uuid::Uuid> {
-        self.layer.held_runs().await
+        let mut runs = self.layer.held_runs().await;
+        for run in self.placed.runs_on_hosts() {
+            if !runs.contains(&run) {
+                runs.push(run);
+            }
+        }
+        runs
     }
 
     /// In the order of a run's end: what is on a network goes before it.
     async fn free(&self, run: uuid::Uuid) {
         self.steps.end_run(run).await;
         self.services.stop_run(run).await;
+        self.placed.end_run(run).await;
+        // Where the run was on an edge host, its agents' network is here.
         self.layer.end_run(run).await;
     }
 }
@@ -500,6 +509,7 @@ pub async fn wire(
             Arc::new(NetworksOfRuns {
                 services: services.clone(),
                 steps: steps.clone(),
+                placed: networks.clone(),
                 layer: layer.clone(),
             }),
         )

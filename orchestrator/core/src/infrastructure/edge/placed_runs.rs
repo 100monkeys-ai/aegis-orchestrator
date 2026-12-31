@@ -113,6 +113,12 @@ impl PlacedNetworks {
         }
     }
 
+    /// The runs on edge hosts that this node holds. [`StepNetworks::end_run`]
+    /// ends each.
+    pub fn runs_on_hosts(&self) -> Vec<Uuid> {
+        self.here.get().map(|runs| runs.held()).unwrap_or_default()
+    }
+
     /// The networks a container of `run` was placed on.
     fn given_by(&self, run: Uuid) -> Arc<dyn RunNetworks> {
         self.edge_host(run)

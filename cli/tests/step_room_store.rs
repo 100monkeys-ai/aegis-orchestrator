@@ -714,6 +714,69 @@ async fn a_running_run_that_holds_no_room_is_named_once_it_stands_still() {
     db.drop().await;
 }
 
+/// Of the cancelled workflow runs, those with an unfinished agent are named,
+/// each once and in pages: not one whose agents have all ended, not one that
+/// goes on, and none for another workspace's agent (ITEM-695).
+#[tokio::test]
+async fn cancelled_runs_with_an_unfinished_agent_are_named_in_pages() {
+    use aegis_orchestrator_core::application::cancelled_run_agents::RunsWithAgentsLeft;
+    use aegis_orchestrator_core::infrastructure::cluster::ended_runs_repo::PgRunsWithAgentsLeft;
+
+    let Some(db) = Db::new().await else { return };
+    let mut left = vec![db.run().await, db.run().await, db.run().await];
+    let (done, going) = (db.run().await, db.run().await);
+    for run in left.iter().chain([&done]) {
+        sqlx::query("UPDATE workflow_executions SET status = 'cancelled' WHERE id = $1")
+            .bind(run)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let of = |run: Uuid| format!(r#"{{"workflow_execution_id": "{run}"}}"#);
+    for (tenant, input, status) in [
+        (TENANT, of(left[0]), "running"),
+        (TENANT, of(left[1]), "pending"),
+        (TENANT, of(left[1]), "running"),
+        (TENANT, of(left[2]), "running"),
+        (TENANT, of(left[2]), "completed"),
+        (TENANT, of(done), "completed"),
+        (OTHER, of(done), "running"),
+        (TENANT, of(going), "running"),
+        (TENANT, "{}".to_string(), "running"),
+        (
+            TENANT,
+            r#"{"workflow_execution_id": "none"}"#.to_string(),
+            "running",
+        ),
+    ] {
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO executions (id, tenant_id, agent_id, input, status, \
+             security_context_name) VALUES ($1, $2, $3, $4::text::jsonb, $5, 'zaru-free')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(tenant)
+        .bind(Uuid::new_v4())
+        .bind(input)
+        .bind(status)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    left.sort();
+
+    let runs = PgRunsWithAgentsLeft::new(db.pool.clone());
+    assert_eq!(runs.left(None, 10).await.unwrap(), left);
+    assert_eq!(runs.left(None, 2).await.unwrap(), left[..2]);
+    assert_eq!(runs.left(Some(left[1]), 2).await.unwrap(), left[2..]);
+    db.drop().await;
+}
+
 /// Of the runs asked about, those on record as ended are named: never one
 /// that goes on, nor one that is not on record. An agent execution counts
 /// only where agent executions are asked about.

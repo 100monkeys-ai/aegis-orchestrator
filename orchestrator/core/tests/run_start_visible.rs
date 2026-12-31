@@ -10,6 +10,7 @@ use aegis_orchestrator_core::application::start_workflow_execution::{
     StartWorkflowExecutionUseCase,
 };
 use aegis_orchestrator_core::application::temporal_mapper::TemporalWorkflowDefinition;
+use aegis_orchestrator_core::domain::events::WorkflowEvent;
 use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
 use aegis_orchestrator_core::domain::repository::{
     WorkflowExecutionRepository, WorkflowRepository,
@@ -17,7 +18,7 @@ use aegis_orchestrator_core::domain::repository::{
 use aegis_orchestrator_core::domain::run_start::{RunStarts, StartPhase, StartSaid};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{Workflow, WorkflowExecution};
-use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus, EventReceiver};
 use aegis_orchestrator_core::infrastructure::repositories::postgres_run_starts::InMemoryRunStarts;
 use aegis_orchestrator_core::infrastructure::repositories::{
     InMemoryWorkflowExecutionRepository, InMemoryWorkflowRepository,
@@ -53,7 +54,25 @@ spec:
 struct Stores {
     runs: Arc<InMemoryWorkflowExecutionRepository>,
     starts: Arc<InMemoryRunStarts>,
+    bus: Arc<EventBus>,
     tenant: TenantId,
+}
+
+/// Asserts that the next event told is that `id` failed for `why`.
+async fn told_failed(told: &mut EventReceiver, id: ExecutionId, why: &str) {
+    let within = std::time::Duration::from_secs(10);
+    let event = tokio::time::timeout(within, told.recv()).await;
+    match event.expect("the end is told").unwrap() {
+        DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionFailed {
+            execution_id,
+            reason,
+            ..
+        }) => {
+            assert_eq!(execution_id, id);
+            assert!(reason.contains(why), "{reason}");
+        }
+        other => panic!("expected WorkflowExecutionFailed, got {other:?}"),
+    }
 }
 
 impl Stores {
@@ -61,6 +80,7 @@ impl Stores {
         Self {
             runs: Arc::new(InMemoryWorkflowExecutionRepository::new()),
             starts: Arc::new(InMemoryRunStarts::default()),
+            bus: Arc::new(EventBus::new(8)),
             tenant: TenantId::consumer(),
         }
     }
@@ -76,6 +96,7 @@ impl Stores {
             self.starts.clone(),
             self.runs.clone(),
             None,
+            self.bus.clone(),
             self.tenant.clone(),
             run,
         )
@@ -132,8 +153,10 @@ async fn a_failed_start_leaves_its_run_failed() {
     let stores = Stores::new();
     let id = ExecutionId::new();
     let mut starting = stores.begin(id).await;
+    let mut told = stores.bus.subscribe();
     starting.failed("the tree could not be read").await;
     assert_eq!(stores.status(id).await, ExecutionStatus::Failed);
+    told_failed(&mut told, id, "the tree could not be read").await;
     let left = stores.starts.find(&stores.tenant, &[id.0]).await.unwrap();
     assert!(left.is_empty());
 }
@@ -142,14 +165,10 @@ async fn a_failed_start_leaves_its_run_failed() {
 async fn a_start_that_is_dropped_leaves_its_run_failed() {
     let stores = Stores::new();
     let id = ExecutionId::new();
+    let mut told = stores.bus.subscribe();
     drop(stores.begin(id).await);
-    for _ in 0..500 {
-        if stores.status(id).await == ExecutionStatus::Failed {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("the run of a dropped start is still pending");
+    told_failed(&mut told, id, "was cut off").await;
+    assert_eq!(stores.status(id).await, ExecutionStatus::Failed);
 }
 
 #[tokio::test]
@@ -158,8 +177,10 @@ async fn a_start_that_was_taken_over_does_not_fail_the_run() {
     let id = ExecutionId::new();
     let mut first = stores.begin(id).await;
     let mut second = stores.begin(id).await;
+    let mut told = stores.bus.subscribe();
     first.failed("its key was taken over").await;
     assert_eq!(stores.status(id).await, ExecutionStatus::Pending);
+    assert!(told.try_recv().is_err(), "the run goes on");
     second.begun().await;
 }
 
@@ -191,10 +212,15 @@ async fn a_start_whose_server_is_gone_is_ended() {
     let starting = stores.begin(id).await;
     stores.says(id, StartPhase::Accepted).await;
     let (starts, runs) = (stores.starts.as_ref(), stores.runs.as_ref());
-    assert_eq!(end_lost_starts(starts, runs, Utc::now()).await.unwrap(), 0);
+    let bus = stores.bus.as_ref();
+    let mut told = bus.subscribe();
+    let ended = end_lost_starts(starts, runs, bus, Utc::now()).await;
+    assert_eq!(ended.unwrap(), 0);
     let later = Utc::now() + Duration::hours(1);
-    assert_eq!(end_lost_starts(starts, runs, later).await.unwrap(), 1);
+    let ended = end_lost_starts(starts, runs, bus, later).await;
+    assert_eq!(ended.unwrap(), 1);
     assert_eq!(stores.status(id).await, ExecutionStatus::Failed);
+    told_failed(&mut told, id, "server that was starting this run stopped").await;
     drop(starting);
 }
 
@@ -244,7 +270,7 @@ async fn start(input: Value) -> (anyhow::Result<String>, Arc<Stores>, Arc<Engine
         Arc::new(tokio::sync::RwLock::new(Some(
             engine.clone() as Arc<dyn WorkflowEnginePort>
         ))),
-        Arc::new(EventBus::new(8)),
+        stores.bus.clone(),
     ));
     use_case.set_run_contexts(Arc::new(TenantTier));
     use_case.set_run_starts(stores.starts.clone());
@@ -302,7 +328,8 @@ async fn repositories_of_another_shape_start_nothing() {
             .unwrap();
         assert!(listed.is_empty(), "no run is on record");
         let later = Utc::now() + Duration::hours(1);
-        let ended = end_lost_starts(stores.starts.as_ref(), stores.runs.as_ref(), later).await;
+        let (starts, runs) = (stores.starts.as_ref(), stores.runs.as_ref());
+        let ended = end_lost_starts(starts, runs, stores.bus.as_ref(), later).await;
         assert_eq!(ended.unwrap(), 0, "no start is on record");
     }
 }

@@ -6,7 +6,9 @@
 
 use super::tests::{make_agent, TestVolumeService};
 use super::*;
-use crate::application::cancelled_run_agents::{CancelledRunAgents, RunAgentsCanceller};
+use crate::application::cancelled_run_agents::{
+    CancelledRunAgents, LeftRunAgents, RunAgentsCanceller, RunsWithAgentsLeft, RUNS_PER_PASS,
+};
 use crate::application::cluster::{LeftBelow, OwnedExecutionCanceller};
 use crate::application::output_handler_service::{
     OutputHandlerError, OutputHandlerService, StandardOutputHandlerService,
@@ -1080,6 +1082,87 @@ async fn an_agent_left_by_a_cancelled_workflow_run_is_tried_again() {
     assert_eq!(node.status(agent).await, ExecutionStatus::Running);
     assert_eq!(agents.cancel_agents_of(cancelled).await, 1);
     assert_eq!(node.status(agent).await, ExecutionStatus::Cancelled);
+}
+
+/// Cancelled workflow runs with an unfinished agent, in the order of their
+/// ids. `None` is a store that does not answer.
+struct Left(Mutex<Option<Vec<uuid::Uuid>>>);
+
+#[async_trait]
+impl RunsWithAgentsLeft for Left {
+    async fn left(
+        &self,
+        after: Option<uuid::Uuid>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<uuid::Uuid>> {
+        let runs = self.0.lock().unwrap().clone();
+        let runs = runs.ok_or_else(|| anyhow::anyhow!("no answer"))?;
+        let later = runs.into_iter().filter(|run| Some(*run) > after);
+        Ok(later.take(limit).collect())
+    }
+}
+
+/// ITEM-695: the end of a cancelled workflow run was told to nobody. Its
+/// agent is found by the records and cancelled.
+#[tokio::test]
+async fn an_agent_of_a_run_whose_cancel_nobody_heard_is_cancelled() {
+    let node = node(&[], &[]).await;
+    let cancelled = node.workflow_run(ExecutionStatus::Cancelled).await;
+    let agent = node
+        .on_record_in(Some(cancelled), ExecutionStatus::Running)
+        .await;
+    let agents = CancelledRunAgents::new(
+        node.service.clone(),
+        node.records.clone(),
+        node.workflow_runs.clone(),
+    );
+    let left = LeftRunAgents::new(
+        Arc::new(Left(Mutex::new(Some(vec![cancelled.0])))),
+        Arc::new(agents),
+    );
+
+    left.pass().await;
+
+    assert_eq!(node.status(agent).await, ExecutionStatus::Cancelled);
+}
+
+/// Notes the runs whose agents it is asked to cancel, and cancels none.
+#[derive(Default)]
+struct Asked(Mutex<Vec<uuid::Uuid>>);
+
+#[async_trait]
+impl RunAgentsCanceller for Asked {
+    async fn cancel_agents_of(&self, run: ExecutionId) -> usize {
+        self.0.lock().unwrap().push(run.0);
+        0
+    }
+}
+
+/// One pass asks for a bounded number of runs. The next goes on after them,
+/// so runs whose agents cannot be cancelled keep no other waiting, and once
+/// all were asked for it begins again.
+#[tokio::test]
+async fn the_passes_over_left_agents_are_bounded_and_reach_every_run() {
+    let mut runs: Vec<_> = (0..RUNS_PER_PASS + 2)
+        .map(|_| uuid::Uuid::new_v4())
+        .collect();
+    runs.sort();
+    let store = Arc::new(Left(Mutex::new(Some(runs.clone()))));
+    let asked = Arc::new(Asked::default());
+    let left = LeftRunAgents::new(store.clone(), asked.clone());
+    let pass = || async {
+        left.pass().await;
+        let mut asked = std::mem::take(&mut *asked.0.lock().unwrap());
+        asked.sort();
+        asked
+    };
+
+    assert_eq!(pass().await, runs[..RUNS_PER_PASS]);
+    *store.0.lock().unwrap() = None;
+    assert!(pass().await.is_empty(), "the store did not answer");
+    *store.0.lock().unwrap() = Some(runs.clone());
+    assert_eq!(pass().await, runs[RUNS_PER_PASS..]);
+    assert_eq!(pass().await, runs[..RUNS_PER_PASS]);
 }
 
 /// Two cancels of a workflow run at the same time are one pass over its

@@ -1817,6 +1817,7 @@ impl StandardStartWorkflowExecutionUseCase {
                     starts.clone(),
                     self.execution_repository.clone(),
                     self.run_trees.get().cloned(),
+                    self.event_bus.clone(),
                     tenant_id.clone(),
                     Self::run_record(
                         &workflow,

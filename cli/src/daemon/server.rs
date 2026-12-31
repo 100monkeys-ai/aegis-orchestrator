@@ -4107,12 +4107,28 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 }),
                 temporal_event_listener.clone(),
             ));
+            // The agents of a run whose cancel nobody heard, at the duty's
+            // start and in each pass.
+            let left_agents = Arc::new(
+                aegis_orchestrator_core::application::cancelled_run_agents::LeftRunAgents::new(
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::cluster::ended_runs_repo::PgRunsWithAgentsLeft::new(
+                            pool.clone(),
+                        ),
+                    ),
+                    cancelled_run_agents.clone(),
+                ),
+            );
             duty_runner.register(
                 aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::ENDED_RUNS,
                 aegis_orchestrator_core::application::cluster::DutySchedule::every(SWEEP_INTERVAL),
                 move |_fence| {
                     let ended = ended.clone();
-                    async move { ended.sweep().await }
+                    let left_agents = left_agents.clone();
+                    async move {
+                        ended.sweep().await;
+                        left_agents.pass().await;
+                    }
                 },
             );
         }
@@ -4929,6 +4945,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         }));
     }
     let starting_runs = workflow_execution_repo.clone();
+    let lost_starts_bus = event_bus.clone();
     tokio::spawn(async move {
         let mut every_minute = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
@@ -4936,6 +4953,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             match aegis_orchestrator_core::application::run_start::end_lost_starts(
                 run_starts.as_ref(),
                 starting_runs.as_ref(),
+                lost_starts_bus.as_ref(),
                 chrono::Utc::now(),
             )
             .await
@@ -8138,6 +8156,8 @@ models:
         for (wiring, times) in [
             ("cancelled_run_agents::CancelledRunAgents::new(", 1),
             ("cancelled_run_agents.clone().listen(&event_bus);", 1),
+            ("cancelled_run_agents::LeftRunAgents::new(", 1),
+            ("left_agents.pass().await;", 1),
             ("run_agents: cancelled_run_agents.clone(),", 2),
             (".with_canceller(execution_service.clone()),", 1),
         ] {

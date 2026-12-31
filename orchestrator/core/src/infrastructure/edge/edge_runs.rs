@@ -286,6 +286,11 @@ impl EdgeRuns {
         Some(self.run(run)?.edge.node_id.0)
     }
 
+    /// The runs held here, those with no network yet included.
+    pub fn held(&self) -> Vec<Uuid> {
+        self.runs.lock().keys().copied().collect()
+    }
+
     /// Whether a run held here is on `edge`.
     pub fn any_on(&self, edge: Uuid) -> bool {
         let runs = self.runs.lock();

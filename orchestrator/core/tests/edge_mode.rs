@@ -1903,9 +1903,11 @@ spec:
             assert!(why.contains("not run hosted instead"), "{why}");
         };
         refused(place(held).await);
+        assert!(networks.runs_on_hosts().is_empty());
 
         assert!(here.set(runs.clone()).is_ok());
         runs.place(held, host);
+        assert_eq!(networks.runs_on_hosts(), [held], "held before any step");
         assert_eq!(place(held).await, Ok("edge".to_string()));
         assert_eq!(networks.edge_host(held), Some(edge));
         assert_eq!(place(hosted).await, Ok("hosted".to_string()));
@@ -1920,6 +1922,7 @@ spec:
 
         networks.end_run(held).await;
         assert_eq!(runs.edge_of(held), None);
+        assert!(networks.runs_on_hosts().is_empty());
         refused(place(held).await);
     }
 }
