@@ -872,6 +872,79 @@ pub trait ExecutionRepository: Send + Sync {
         self.find_by_id_for_tenant(&tenant_id, id).await
     }
 
+    /// The run's record alone, for a caller that reads no step of it and for
+    /// one that changes the record and saves it (aegis-architecture
+    /// ITEM-642). Where a store keeps the steps of a run in rows of their
+    /// own, this read loads none of them: an iteration holds only the steps
+    /// stored in the record itself, as a run stored before the rows has
+    /// them. Every other read holds a run's steps whole, from both places. A
+    /// save of what this read answered loses no step. The default is the
+    /// whole read, for a store that keeps a run in one piece.
+    async fn find_record_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<Option<Execution>, RepositoryError> {
+        self.find_by_id_for_tenant(tenant_id, id).await
+    }
+
+    /// [`Self::find_record_for_tenant`] without a tenant filter, under the
+    /// trust rules of [`Self::find_by_id_unscoped`].
+    async fn find_record_unscoped(
+        &self,
+        id: ExecutionId,
+    ) -> Result<Option<Execution>, RepositoryError> {
+        self.find_by_id_unscoped(id).await
+    }
+
+    /// [`Self::find_by_id_for_operator`] for the run's record alone
+    /// ([`Self::find_record_for_tenant`]): the same audited lookup in the
+    /// execution's own tenant.
+    async fn find_record_for_operator(
+        &self,
+        operator: &OperatorRead,
+        id: ExecutionId,
+    ) -> Result<Option<Execution>, RepositoryError> {
+        let Some(tenant_id) = self.tenant_of_execution_for_operator(operator, id).await? else {
+            return Ok(None);
+        };
+        tracing::info!(
+            target: "aegis::audit",
+            operator = operator.operator(),
+            execution_id = %id.0,
+            tenant_id = tenant_id.as_str(),
+            "operator cross-tenant execution read (DEC-83 c7)"
+        );
+        self.find_record_for_tenant(&tenant_id, id).await
+    }
+
+    /// Store the steps of try `iteration` of the tenant's execution `id` as
+    /// they stand: afterwards the try holds exactly `steps`, in their order
+    /// (aegis-architecture ITEM-642). A store that keeps each step in a row
+    /// of its own writes only the steps that are new or changed, never the
+    /// run's other steps and never its record, and only while this process
+    /// may write the run (ADR-152 D5.2): all of the call's steps are stored
+    /// or none. An execution that is not the tenant's, or has no such try,
+    /// is `NotFound`.
+    ///
+    /// The default reads the run, sets the try's steps and saves it, for a
+    /// store that keeps a run in one piece.
+    async fn store_steps_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+        iteration: u8,
+        steps: &[crate::domain::execution::TrajectoryStep],
+    ) -> Result<(), RepositoryError> {
+        let Some(mut execution) = self.find_by_id_for_tenant(tenant_id, id).await? else {
+            return Err(RepositoryError::NotFound(format!("execution {id}")));
+        };
+        execution
+            .store_iteration_trajectory(iteration, steps.to_vec())
+            .map_err(|e| RepositoryError::NotFound(format!("execution {id}: {e}")))?;
+        self.save_for_tenant(tenant_id, &execution).await
+    }
+
     /// Count executions with `status IN ('running', 'pending')` for a tenant (quota enforcement).
     async fn count_running(&self, tenant_id: &TenantId) -> Result<u64, RepositoryError>;
 

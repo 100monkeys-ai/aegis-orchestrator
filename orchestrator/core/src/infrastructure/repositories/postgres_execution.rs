@@ -19,6 +19,13 @@
 //! - Final output and error messages
 //! - Execution hierarchy (parent/child relationships)
 //!
+//! The `execution_steps` table stores the steps of a try, one row for each
+//! (migration 206; aegis-architecture ITEM-642). A try's steps are read from
+//! its rows and, where it has none, from its iteration in
+//! `executions.iterations`, where every run stored before the table keeps
+//! them. A save of a run never copies the steps of a try's rows into the
+//! record.
+//!
 //! # Features
 //!
 //! - **Full History Tracking**: All iterations with token usage
@@ -46,6 +53,7 @@ use crate::domain::agent::AgentId;
 use crate::domain::cluster_membership::{ExecutionOwnership, NodeProcess};
 use crate::domain::execution::{
     Execution, ExecutionHierarchy, ExecutionId, ExecutionInput, ExecutionStatus, Iteration,
+    TrajectoryStep,
 };
 use crate::domain::repository::{
     ExecutionListRow, ExecutionRepository, ExecutionsOf, RepositoryError, LISTED_INTENT_CHARS,
@@ -53,6 +61,7 @@ use crate::domain::repository::{
 use crate::domain::tenant::TenantId;
 use anyhow::Result;
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPool;
 use sqlx::Row;
 
@@ -204,6 +213,89 @@ pub const UNFINISHED_BELOW_SQL: &str = r#"
             ORDER BY started_at, id
             "#;
 
+/// The lock a write of steps takes on its run's record, outside a cluster:
+/// the record of the tenant's own execution, answering the number of tries
+/// it records. The record itself is not written.
+pub const STEPS_RUN_LOCK_UNOWNED_SQL: &str = r#"
+            SELECT current_iteration FROM executions
+            WHERE id = $1 AND tenant_id = $2
+            FOR UPDATE
+            "#;
+
+/// The same lock on a cluster node (ADR-152 D5.2): taken only while this
+/// process owns the execution at epoch 0, and held until the steps are
+/// stored, so an adoption comes wholly before the write or wholly after it.
+pub const STEPS_RUN_LOCK_OWNED_SQL: &str = r#"
+            SELECT current_iteration FROM executions
+            WHERE id = $1 AND tenant_id = $2
+              AND owner_node_id = $3
+              AND owner_incarnation = $4
+              AND owner_epoch = 0
+            FOR UPDATE
+            "#;
+
+/// The place and digest of each step row of one try.
+pub const STORED_STEPS_SQL: &str = r#"
+            SELECT step_index, step_sha256 FROM execution_steps
+            WHERE execution_id = $1 AND iteration = $2
+            "#;
+
+/// One step in its row: a new one, or one that changed since it was stored.
+pub const STORE_STEP_SQL: &str = r#"
+            INSERT INTO execution_steps (
+                execution_id, tenant_id, iteration, step_index, step, step_sha256
+            )
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (execution_id, iteration, step_index) DO UPDATE SET
+                step = EXCLUDED.step,
+                step_sha256 = EXCLUDED.step_sha256,
+                stored_at = now()
+            "#;
+
+/// The rows of a try past the steps it now holds.
+pub const DROP_STEPS_FROM_SQL: &str = r#"
+            DELETE FROM execution_steps
+            WHERE execution_id = $1 AND iteration = $2 AND step_index >= $3
+            "#;
+
+/// The step rows of some executions, each try's in their order.
+pub const STEPS_OF_SQL: &str = r#"
+            SELECT execution_id, iteration, step FROM execution_steps
+            WHERE execution_id = ANY($1)
+            ORDER BY execution_id, iteration, step_index
+            "#;
+
+/// The tries of an execution that keep their steps in rows.
+pub const TRIES_WITH_STEP_ROWS_SQL: &str = r#"
+            SELECT DISTINCT iteration FROM execution_steps
+            WHERE execution_id = $1
+            "#;
+
+/// Take out of the stored form of a run's iterations the steps of each try
+/// numbered in `in_rows`: those steps are kept in rows of their own and are
+/// not copied into the record. Every other try keeps what it holds, so the
+/// steps a run stored before the rows keeps in its record are written back
+/// as they were read.
+pub fn without_steps_kept_in_rows(iterations: &mut serde_json::Value, in_rows: &[i32]) {
+    let Some(iterations) = iterations.as_array_mut() else {
+        return;
+    };
+    for iteration in iterations {
+        let number = iteration.get("number").and_then(serde_json::Value::as_i64);
+        let kept_in_rows = number.is_some_and(|n| in_rows.iter().any(|row| i64::from(*row) == n));
+        if !kept_in_rows {
+            continue;
+        }
+        if let Some(fields) = iteration.as_object_mut() {
+            fields.insert("trajectory".to_string(), serde_json::Value::Null);
+        }
+    }
+}
+
+fn steps_error(error: sqlx::Error) -> RepositoryError {
+    RepositoryError::Database(format!("Failed to store the steps: {error}"))
+}
+
 /// The identity kind recorded with an execution's person (AEGIS
 /// security-audits/014 §5, B's caveat; migration 094). A row written before
 /// it holds none; a value that does not read as a kind is treated as none,
@@ -229,8 +321,20 @@ impl PostgresExecutionRepository {
         execution: &Execution,
         end: bool,
     ) -> Result<bool, RepositoryError> {
-        let iterations_json = serde_json::to_value(execution.iterations())
+        let mut iterations_json = serde_json::to_value(execution.iterations())
             .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+        // The steps a try keeps in rows of their own stay there: a run read
+        // with its steps is saved without copying them into its record.
+        let in_rows: Vec<i32> = sqlx::query_scalar(TRIES_WITH_STEP_ROWS_SQL)
+            .bind(execution.id.0)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                RepositoryError::Database(format!(
+                    "Failed to read which tries keep their steps in rows: {e}"
+                ))
+            })?;
+        without_steps_kept_in_rows(&mut iterations_json, &in_rows);
 
         let input_json = serde_json::to_value(&execution.input)
             .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
@@ -345,6 +449,40 @@ impl PostgresExecutionRepository {
 
         Ok(true)
     }
+
+    /// Put into each run of `executions` the steps its tries keep in rows of
+    /// their own, in their order. A try with no row keeps what its record
+    /// holds: the steps of a run stored before the rows.
+    async fn attach_step_rows(&self, executions: &mut [Execution]) -> Result<(), RepositoryError> {
+        if executions.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<uuid::Uuid> = executions.iter().map(|e| e.id.0).collect();
+        let rows: Vec<(uuid::Uuid, i32, serde_json::Value)> = sqlx::query_as(STEPS_OF_SQL)
+            .bind(ids)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RepositoryError::Database(format!("Failed to read the steps: {e}")))?;
+        let mut steps: std::collections::HashMap<(uuid::Uuid, i32), Vec<TrajectoryStep>> =
+            std::collections::HashMap::new();
+        for (execution_id, iteration, step) in rows {
+            let step: TrajectoryStep = serde_json::from_value(step).map_err(|e| {
+                RepositoryError::Serialization(format!(
+                    "Failed to deserialize a step of execution {execution_id}: {e}"
+                ))
+            })?;
+            steps.entry((execution_id, iteration)).or_default().push(step);
+        }
+        for execution in executions.iter_mut() {
+            let id = execution.id.0;
+            for iteration in execution.iterations.iter_mut() {
+                if let Some(of_try) = steps.remove(&(id, i32::from(iteration.number))) {
+                    iteration.trajectory = Some(of_try);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -366,6 +504,19 @@ impl ExecutionRepository for PostgresExecutionRepository {
     }
 
     async fn find_by_id_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<Option<Execution>, RepositoryError> {
+        let Some(record) = self.find_record_for_tenant(tenant_id, id).await? else {
+            return Ok(None);
+        };
+        let mut read = vec![record];
+        self.attach_step_rows(&mut read).await?;
+        Ok(read.pop())
+    }
+
+    async fn find_record_for_tenant(
         &self,
         tenant_id: &TenantId,
         id: ExecutionId,
@@ -635,6 +786,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             });
         }
 
+        self.attach_step_rows(&mut executions).await?;
         Ok(executions)
     }
 
@@ -759,6 +911,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             });
         }
 
+        self.attach_step_rows(&mut executions).await?;
         Ok(executions)
     }
 
@@ -991,6 +1144,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             });
         }
+        self.attach_step_rows(&mut executions).await?;
         Ok(executions)
     }
 
@@ -1222,6 +1376,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             });
         }
+        self.attach_step_rows(&mut executions).await?;
         Ok(executions)
     }
 
@@ -1284,6 +1439,20 @@ impl ExecutionRepository for PostgresExecutionRepository {
     /// provisioned ExecutionId and must use execution.tenant_id for all downstream
     /// tenant-scoped operations.
     async fn find_by_id_unscoped(
+        &self,
+        id: ExecutionId,
+    ) -> Result<Option<Execution>, RepositoryError> {
+        let Some(record) = self.find_record_unscoped(id).await? else {
+            return Ok(None);
+        };
+        let mut read = vec![record];
+        self.attach_step_rows(&mut read).await?;
+        Ok(read.pop())
+    }
+
+    /// The run's record without a tenant filter and without the steps its
+    /// tries keep in rows, under the trust rules of `find_by_id_unscoped`.
+    async fn find_record_unscoped(
         &self,
         id: ExecutionId,
     ) -> Result<Option<Execution>, RepositoryError> {
@@ -1398,6 +1567,104 @@ impl ExecutionRepository for PostgresExecutionRepository {
         } else {
             Ok(None)
         }
+    }
+
+    async fn store_steps_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+        iteration: u8,
+        steps: &[TrajectoryStep],
+    ) -> Result<(), RepositoryError> {
+        let owner = self.owner();
+        let mut tx = self.pool.begin().await.map_err(steps_error)?;
+
+        // The run's record is locked and not written: the steps are stored
+        // only while the record is the tenant's and, on a cluster node, this
+        // process's (ADR-152 D5.2).
+        let lock = match owner {
+            Some(owner) => sqlx::query_scalar::<_, i32>(STEPS_RUN_LOCK_OWNED_SQL)
+                .bind(id.0)
+                .bind(tenant_id.as_str())
+                .bind(owner.node_id.0)
+                .bind(owner.incarnation.0),
+            None => sqlx::query_scalar::<_, i32>(STEPS_RUN_LOCK_UNOWNED_SQL)
+                .bind(id.0)
+                .bind(tenant_id.as_str()),
+        };
+        let tries: Option<i32> = lock.fetch_optional(&mut *tx).await.map_err(steps_error)?;
+        let Some(tries) = tries else {
+            let _ = tx.rollback().await;
+            let holder: Option<String> =
+                sqlx::query_scalar("SELECT tenant_id FROM executions WHERE id = $1")
+                    .bind(id.0)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(steps_error)?;
+            if owner.is_some() && holder.as_deref() == Some(tenant_id.as_str()) {
+                if let Some(ownership) = &self.ownership {
+                    ownership.fenced(id);
+                }
+                return Err(RepositoryError::Fenced(id.to_string()));
+            }
+            return Err(RepositoryError::NotFound(format!(
+                "execution {id} is not tenant {}'s; no step was stored",
+                tenant_id.as_str()
+            )));
+        };
+        if iteration == 0 || i32::from(iteration) > tries {
+            let _ = tx.rollback().await;
+            return Err(RepositoryError::NotFound(format!(
+                "execution {id} has no iteration {iteration}; no step was stored"
+            )));
+        }
+
+        let stored: Vec<(i32, String)> = sqlx::query_as(STORED_STEPS_SQL)
+            .bind(id.0)
+            .bind(i32::from(iteration))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(steps_error)?;
+        let stored: std::collections::HashMap<i32, String> = stored.into_iter().collect();
+        let too_many = || {
+            RepositoryError::Serialization(format!(
+                "execution {id} has more steps in iteration {iteration} than a row can number"
+            ))
+        };
+        for (index, step) in steps.iter().enumerate() {
+            let index = i32::try_from(index).map_err(|_| too_many())?;
+            let bytes = serde_json::to_vec(step)
+                .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+            let digest = hex::encode(Sha256::digest(&bytes));
+            if stored.get(&index) == Some(&digest) {
+                continue;
+            }
+            drop(bytes);
+            let step = serde_json::to_value(step)
+                .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+            sqlx::query(STORE_STEP_SQL)
+                .bind(id.0)
+                .bind(tenant_id.as_str())
+                .bind(i32::from(iteration))
+                .bind(index)
+                .bind(step)
+                .bind(digest)
+                .execute(&mut *tx)
+                .await
+                .map_err(steps_error)?;
+        }
+        let held = i32::try_from(steps.len()).map_err(|_| too_many())?;
+        if stored.keys().any(|index| *index >= held) {
+            sqlx::query(DROP_STEPS_FROM_SQL)
+                .bind(id.0)
+                .bind(i32::from(iteration))
+                .bind(held)
+                .execute(&mut *tx)
+                .await
+                .map_err(steps_error)?;
+        }
+        tx.commit().await.map_err(steps_error)?;
+        Ok(())
     }
 
     async fn count_running(&self, tenant_id: &TenantId) -> Result<u64, RepositoryError> {

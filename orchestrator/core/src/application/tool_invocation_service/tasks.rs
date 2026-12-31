@@ -233,7 +233,7 @@ impl ToolInvocationService {
             self.execution_for_operator(scope, exec_id).await
         } else {
             self.execution_service
-                .get_execution_for_tenant(&tenant_id, exec_id)
+                .get_execution_record_for_tenant(&tenant_id, exec_id)
                 .await
         };
         match fetched {
@@ -297,7 +297,7 @@ impl ToolInvocationService {
         loop {
             match self
                 .execution_service
-                .get_execution_for_tenant(&tenant_id, exec_id)
+                .get_execution_record_for_tenant(&tenant_id, exec_id)
                 .await
             {
                 Ok(exec) => {

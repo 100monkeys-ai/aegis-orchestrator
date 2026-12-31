@@ -371,11 +371,11 @@ pub(crate) async fn execution_status(
         // audited operator lookup, never `find_by_id_unscoped` (AEGIS DEC-83
         // c7). Each Execution carries its own `tenant_id` for the projection.
         execution_repo
-            .find_by_id_for_operator(&operator, ExecutionId(execution_id))
+            .find_record_for_operator(&operator, ExecutionId(execution_id))
             .await
     } else {
         execution_repo
-            .find_by_id_for_tenant(&tenant_id, ExecutionId(execution_id))
+            .find_record_for_tenant(&tenant_id, ExecutionId(execution_id))
             .await
     };
     let asker = who_asks(identity, &tenant_id);

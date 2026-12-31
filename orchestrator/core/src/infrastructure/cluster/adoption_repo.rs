@@ -73,7 +73,9 @@ impl ExecutionAdoptionRepository for PgExecutionAdoptionRepository {
             .await?;
         let mut unfinished = Vec::with_capacity(rows.len());
         for (id, cancel_requested) in rows {
-            if let Some(execution) = self.executions.find_by_id_unscoped(ExecutionId(id)).await? {
+            // The record alone: the adoption writes the run's iterations as
+            // it read them, and the steps kept in rows stay in their rows.
+            if let Some(execution) = self.executions.find_record_unscoped(ExecutionId(id)).await? {
                 unfinished.push((execution, cancel_requested));
             }
         }

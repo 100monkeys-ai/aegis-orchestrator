@@ -200,6 +200,19 @@ pub trait ExecutionService: Send + Sync {
         id: ExecutionId,
     ) -> Result<Execution>;
 
+    /// [`Self::get_execution_for_tenant`] for a caller that reads no step of
+    /// the run: its status, its output, its error, its files
+    /// (aegis-architecture ITEM-642). A service whose store keeps the steps
+    /// of a run in rows of their own loads none of them here. The default is
+    /// the whole read.
+    async fn get_execution_record_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<Execution> {
+        self.get_execution_for_tenant(tenant_id, id).await
+    }
+
     /// Retrieve an execution by ID without a tenant filter.
     ///
     /// **Internal orchestrator-to-orchestrator use only.** The caller MUST
@@ -15721,6 +15734,17 @@ impl ExecutionService for StandardExecutionService {
         StandardExecutionService::get_execution_for_tenant(self, tenant_id, id).await
     }
 
+    async fn get_execution_record_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<Execution> {
+        self.repository
+            .find_record_for_tenant(tenant_id, id)
+            .await?
+            .ok_or_else(|| anyhow!("Execution not found"))
+    }
+
     async fn get_execution_unscoped(&self, id: ExecutionId) -> Result<Execution> {
         self.repository
             .find_by_id_unscoped(id)
@@ -16546,7 +16570,7 @@ impl ExecutionService for StandardExecutionService {
         iteration: u8,
         interaction: crate::domain::execution::LlmInteraction,
     ) -> Result<()> {
-        if let Some(mut exec) = self.repository.find_by_id_unscoped(execution_id).await? {
+        if let Some(mut exec) = self.repository.find_record_unscoped(execution_id).await? {
             let tenant_id = exec.tenant_id.clone();
             if let Err(e) = exec.add_llm_interaction(iteration, interaction) {
                 tracing::warn!(
@@ -16589,7 +16613,7 @@ impl ExecutionService for StandardExecutionService {
         execution_id: ExecutionId,
         tool_name: String,
     ) -> Result<()> {
-        if let Some(mut exec) = self.repository.find_by_id_unscoped(execution_id).await? {
+        if let Some(mut exec) = self.repository.find_record_unscoped(execution_id).await? {
             let tenant_id = exec.tenant_id.clone();
             exec.add_policy_violation(tool_name);
             self.repository.save_for_tenant(&tenant_id, &exec).await?;
@@ -16603,7 +16627,7 @@ impl ExecutionService for StandardExecutionService {
         iteration: u8,
         refinement: crate::domain::execution::CodeDiff,
     ) -> Result<()> {
-        if let Some(mut exec) = self.repository.find_by_id_unscoped(execution_id).await? {
+        if let Some(mut exec) = self.repository.find_record_unscoped(execution_id).await? {
             let tenant_id = exec.tenant_id.clone();
             if let Err(e) = exec.store_refinement(iteration, refinement) {
                 tracing::warn!(
@@ -16625,7 +16649,7 @@ impl ExecutionService for StandardExecutionService {
         iteration: u8,
         exhaustion: crate::domain::execution::Exhaustion,
     ) -> Result<()> {
-        if let Some(mut exec) = self.repository.find_by_id_unscoped(execution_id).await? {
+        if let Some(mut exec) = self.repository.find_record_unscoped(execution_id).await? {
             let tenant_id = exec.tenant_id.clone();
             if let Err(e) = exec.store_constructed_history(iteration, exhaustion) {
                 tracing::warn!(
