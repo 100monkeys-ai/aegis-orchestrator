@@ -666,18 +666,7 @@ impl RunNetworkLayer {
     ) -> Result<(), RunNetworkError> {
         self.check_open(&binding.policy)
             .map_err(RunNetworkError::Refused)?;
-        let run = {
-            let mut runs = self.runs.lock().await;
-            match runs.get(&execution_id) {
-                Some(run) => run.clone(),
-                None => {
-                    self.claim_left().await?;
-                    let run = Arc::new(self.adopt_run(execution_id).await?);
-                    runs.insert(execution_id, run.clone());
-                    run
-                }
-            }
-        };
+        let run = self.taken_up(execution_id).await?;
         let subnet = run.subnet(kind);
         if !subnet.container_addresses().any(|a| a == address) {
             return Err(RunNetworkError::Runtime(format!(
@@ -698,6 +687,71 @@ impl RunNetworkLayer {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// [`Self::adopt`] for the service still running at `address`. The network
+    /// layer joins the service's network again, where that is not the run's
+    /// first; once the service has ended, it serves a later one.
+    pub async fn adopt_service(
+        &self,
+        execution_id: uuid::Uuid,
+        address: Ipv4Addr,
+        binding: ContainerBinding,
+    ) -> Result<(), RunNetworkError> {
+        self.check_open(&binding.policy)
+            .map_err(RunNetworkError::Refused)?;
+        let run = self.taken_up(execution_id).await?;
+        let holds = |network: &RunNetwork| {
+            network
+                .subnet
+                .is_some_and(|subnet| subnet.container_addresses().any(|a| a == address))
+        };
+        // Held until the address is taken, as where a service is placed.
+        let mut further = run.further_services.lock().await;
+        let network = if holds(&run.services) {
+            run.services.clone()
+        } else if let Some(at) = further.made.iter().position(holds) {
+            further.made[at].clone()
+        } else if let Some(at) = further.left.iter().position(holds) {
+            let network = further.left[at].clone();
+            let member = self.member(&run).ok_or(RunNetworkError::NotBuilt)?;
+            let nal_address = network.subnet.map(|subnet| subnet.nal_address());
+            // What the last process attached may be on it still.
+            let _ = self.provider.disconnect(&network, member).await;
+            self.provider.connect(&network, member, nal_address).await?;
+            further.left.remove(at);
+            further.made.push(network.clone());
+            network
+        } else {
+            return Err(RunNetworkError::Runtime(format!(
+                "{address} is not a container's address on a service network of run {execution_id}"
+            )));
+        };
+        run.in_use.lock().insert(address, None);
+        drop(further);
+        let subnet = network
+            .subnet
+            .expect("a network that holds an address has a subnet");
+        run.nal
+            .bind_container_at(IpAddr::V4(address), binding, subnet.nal_address());
+        if let Err(e) = self.listen(&run).await {
+            self.release(execution_id, address).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// The run of `execution_id` this process has, or the one the last
+    /// process left, taken up now.
+    async fn taken_up(&self, execution_id: uuid::Uuid) -> Result<Arc<Run>, RunNetworkError> {
+        let mut runs = self.runs.lock().await;
+        if let Some(run) = runs.get(&execution_id) {
+            return Ok(run.clone());
+        }
+        self.claim_left().await?;
+        let run = Arc::new(self.adopt_run(execution_id).await?);
+        runs.insert(execution_id, run.clone());
+        Ok(run)
     }
 
     /// The address of the network layer on `execution_id`'s `kind` network,
@@ -878,9 +932,9 @@ impl RunNetworkLayer {
                 let _ = std::fs::remove_dir_all(run_root.join(execution_id.simple().to_string()));
             }
         }
-        // Taken up or, on a failure, removed: either way they are left no more.
+        // Taken up or, on a failure, removed; one the engine does not remove
+        // is left again.
         let taken_up = [steps.name.clone(), services.name.clone()];
-        let run = self.attach_run(execution_id, steps, services).await;
         let further: Vec<RunNetwork> = self
             .left
             .lock()
@@ -889,7 +943,7 @@ impl RunNetworkLayer {
             .into_iter()
             .filter(|network| !taken_up.contains(&network.name))
             .collect();
-        match run {
+        match self.attach_run(execution_id, steps, services).await {
             Ok(run) => {
                 self.adopt_service_networks(execution_id, &run, further)
                     .await;
@@ -898,7 +952,11 @@ impl RunNetworkLayer {
             Err(e) => {
                 // The run's further service networks are on the engine still.
                 if !further.is_empty() {
-                    self.left.lock().insert(execution_id, further);
+                    self.left
+                        .lock()
+                        .entry(execution_id)
+                        .or_default()
+                        .extend(further);
                 }
                 Err(e)
             }
@@ -1142,9 +1200,20 @@ impl RunNetworkLayer {
         Ok((nal, control, id, dir))
     }
 
+    /// Remove `networks`. One the engine does not remove, as while a service
+    /// of the last process is on it, stays left with its subnet held, to be
+    /// tried again.
     async fn undo(&self, networks: &[&RunNetwork]) {
-        for network in networks {
-            let _ = self.provider.destroy(network).await;
+        for &network in networks {
+            if let Err(e) = self.provider.destroy(network).await {
+                warn!(network = %network.name, error = %e, "a run network was not removed");
+                self.left
+                    .lock()
+                    .entry(network.execution_id)
+                    .or_default()
+                    .push(network.clone());
+                continue;
+            }
             if let Some(subnet) = network.subnet {
                 self.pool.release(subnet);
             }

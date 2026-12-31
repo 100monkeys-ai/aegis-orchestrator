@@ -11,7 +11,7 @@
 use super::nal::ContainerBinding;
 use super::run::RunNetworkLayer;
 use crate::application::run_container_step::StepNetworks;
-use crate::application::state_services::{ServiceNetworks, StatePeers};
+use crate::application::state_services::{ServiceNetworks, ServicePlace, StatePeers};
 use crate::domain::network_decision::{AnyPublicHostGrant, NetworkCeiling};
 use crate::domain::network_event::{NetworkEventContext, NetworkSummary};
 use crate::domain::network_layer::RunNetworkKind;
@@ -77,6 +77,16 @@ pub trait RunContexts: Send + Sync {
         _state: &StateName,
     ) -> Result<Option<Duration>, String> {
         Ok(None)
+    }
+    /// The names of the services that `state` declares in the workflow the
+    /// run was started with. None by default.
+    async fn state_services(
+        &self,
+        _tenant_id: &TenantId,
+        _run: uuid::Uuid,
+        _state: &StateName,
+    ) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
     }
 }
 
@@ -165,6 +175,61 @@ impl RunStepNetworks {
         Ok(bounded)
     }
 
+    /// Refuse a step of `state` that names, in a peer rule, a service of its
+    /// state that is not among `running`: the step would run without it. A
+    /// rule for a service the state does not declare is its workflow's, for
+    /// another state.
+    async fn refuse_without_services(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        state: &StateName,
+        declared: &NetworkPolicy,
+        running: &HashMap<String, std::net::IpAddr>,
+    ) -> Result<(), String> {
+        let missing: Vec<&String> = declared
+            .peers
+            .iter()
+            .map(|peer| &peer.service)
+            .filter(|service| !running.contains_key(service.as_str()))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let services = self.contexts.state_services(tenant_id, run, state).await?;
+        match missing.into_iter().find(|name| services.contains(*name)) {
+            Some(service) => Err(format!(
+                "service {service} of state {state} is not running on this server, so the step was not run without it: the server was restarted and could not take the service up again, or the step was sent to another server than its services. Run the workflow again"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// What a service of `state` is bound to: `declared` as its run's context
+    /// bounds it, no egress when it declares none (D6), and `peers`.
+    async fn service_binding(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        state: &StateName,
+        (service, declared): (&str, Option<&NetworkPolicy>),
+        peers: HashMap<String, std::net::IpAddr>,
+    ) -> Result<ContainerBinding, String> {
+        let declared = declared.cloned().unwrap_or_else(NetworkPolicy::deny_all);
+        refuse_termination(&declared, "a service")?;
+        Ok(ContainerBinding {
+            policy: self.effective(tenant_id, run, &declared).await?,
+            context: NetworkEventContext {
+                tenant_id: tenant_id.as_str().to_string(),
+                execution_id: run,
+                state_name: Some(state.as_str().to_string()),
+                container_role: format!("service {service}"),
+                workload_identity: None,
+            },
+            peers,
+        })
+    }
+
     /// What a step of `state` is bound to: `declared` as its run's context
     /// bounds it, and its state's services as its peers.
     async fn step_binding(
@@ -174,6 +239,9 @@ impl RunStepNetworks {
         state: &StateName,
         declared: &NetworkPolicy,
     ) -> Result<ContainerBinding, String> {
+        let peers = self.peers.of(run, state);
+        self.refuse_without_services(run, tenant_id, state, declared, &peers)
+            .await?;
         Ok(ContainerBinding {
             policy: self.effective(tenant_id, run, declared).await?,
             context: NetworkEventContext {
@@ -183,7 +251,7 @@ impl RunStepNetworks {
                 container_role: "step".to_string(),
                 workload_identity: None,
             },
-            peers: self.peers.of(run, state),
+            peers,
         })
     }
 }
@@ -337,25 +405,10 @@ impl ServiceNetworks for RunStepNetworks {
         service: &ContainerService,
         peers: HashMap<String, std::net::IpAddr>,
     ) -> Result<RunEndpoint, String> {
-        // A service has no egress of its own unless it declares one (D6),
-        // and what it declares is bounded by the run's context, as a step's.
-        let declared = service
-            .network
-            .clone()
-            .unwrap_or_else(NetworkPolicy::deny_all);
-        refuse_termination(&declared, "a service")?;
-        let policy = self.effective(tenant_id, run, &declared).await?;
-        let binding = ContainerBinding {
-            policy,
-            context: NetworkEventContext {
-                tenant_id: tenant_id.as_str().to_string(),
-                execution_id: run,
-                state_name: Some(state.as_str().to_string()),
-                container_role: format!("service {}", service.name),
-                workload_identity: None,
-            },
-            peers,
-        };
+        let named = (service.name.as_str(), service.network.as_ref());
+        let binding = self
+            .service_binding(run, tenant_id, state, named, peers)
+            .await?;
         let placement = self
             .layer
             .place(run, RunNetworkKind::Services, binding, Duration::ZERO)
@@ -366,6 +419,21 @@ impl ServiceNetworks for RunStepNetworks {
             address: placement.address,
             nal_address: placement.nal_address,
         })
+    }
+
+    async fn adopt_service(
+        &self,
+        place: &ServicePlace,
+        peers: HashMap<String, std::net::IpAddr>,
+    ) -> Result<(), String> {
+        let named = (place.service.as_str(), place.network.as_ref());
+        let binding = self
+            .service_binding(place.run, &place.tenant_id, &place.state, named, peers)
+            .await?;
+        self.layer
+            .adopt_service(place.run, place.endpoint.address, binding)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn release_service(&self, run: uuid::Uuid, endpoint: &RunEndpoint) {
@@ -451,6 +519,19 @@ impl RunContexts for HarnessRunContexts {
             None => self.runs.state_timeout(tenant_id, run, state).await,
         }
     }
+
+    /// A harness child has no services.
+    async fn state_services(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        state: &StateName,
+    ) -> Result<Vec<String>, String> {
+        match self.harness(tenant_id, run).await? {
+            Some(_) => Ok(Vec::new()),
+            None => self.runs.state_services(tenant_id, run, state).await,
+        }
+    }
 }
 
 /// [`RunContexts`] read from the run's record and the grants table.
@@ -473,6 +554,20 @@ impl RecordRunContexts {
             workflows,
             grants,
         }
+    }
+
+    /// The workflow the run `run` was started with.
+    async fn workflow_of(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+    ) -> Result<crate::domain::workflow::Workflow, String> {
+        let (workflow_id, _) = self.context_of(tenant_id, run).await?;
+        self.workflows
+            .find_by_id_for_tenant(tenant_id, crate::domain::workflow::WorkflowId(workflow_id))
+            .await
+            .map_err(|e| format!("the run's workflow could not be read: {e}"))?
+            .ok_or_else(|| format!("the workflow of run {run} has no record"))
     }
 }
 
@@ -539,14 +634,23 @@ impl RunContexts for RecordRunContexts {
         run: uuid::Uuid,
         state: &StateName,
     ) -> Result<Option<Duration>, String> {
-        let (workflow_id, _) = self.context_of(tenant_id, run).await?;
-        let workflow = self
-            .workflows
-            .find_by_id_for_tenant(tenant_id, crate::domain::workflow::WorkflowId(workflow_id))
-            .await
-            .map_err(|e| format!("the run's workflow could not be read: {e}"))?
-            .ok_or_else(|| format!("the workflow of run {run} has no record"))?;
+        let workflow = self.workflow_of(tenant_id, run).await?;
         Ok(workflow.get_state(state).and_then(|state| state.timeout))
+    }
+
+    async fn state_services(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        state: &StateName,
+    ) -> Result<Vec<String>, String> {
+        let workflow = self.workflow_of(tenant_id, run).await?;
+        let services = workflow.get_state(state).map(|state| &state.services);
+        Ok(services
+            .into_iter()
+            .flatten()
+            .map(|service| service.name.clone())
+            .collect())
     }
 }
 
@@ -1263,6 +1367,111 @@ mod tests {
         restarted.end_run(run).await;
         assert!(restarted.held_runs().await.is_empty());
         assert!(engine.kept.0.lock().is_empty(), "a network was left");
+    }
+
+    /// aegis-architecture ITEM-666: the network layer joins the networks of
+    /// the services the last process left running, each stays alone on its
+    /// own, and one that ends frees its network for the next.
+    #[tokio::test]
+    async fn a_service_still_running_after_a_restart_is_bound_where_it_was() {
+        let engine = Arc::new(JoinedNetworks::default());
+        let run_root = tempfile::tempdir().unwrap();
+        let run = uuid::Uuid::new_v4();
+        let last = layer_on(&engine, &run_root);
+        let first = place_a_service(&last, run).await;
+        let second = place_a_service(&last, run).await;
+        // Its sidecar goes with it.
+        engine.joined.lock().clear();
+
+        let restarted = layer_on(&engine, &run_root);
+        restarted.claim_left().await.unwrap();
+        for service in [&first, &second] {
+            restarted
+                .adopt_service(run, service.address, deny_all(run))
+                .await
+                .unwrap();
+        }
+        assert!(
+            engine.has(&second.network, "sidecar"),
+            "the network layer is not on the second service's network"
+        );
+        let third = place_a_service(&restarted, run).await;
+        assert_ne!(third.network, first.network);
+        assert_ne!(third.network, second.network);
+
+        restarted.release(run, second.address).await;
+        let next = place_a_service(&restarted, run).await;
+        assert_eq!(next.network, second.network);
+
+        let nowhere = Ipv4Addr::new(10, 200, 0, 250);
+        restarted
+            .adopt_service(run, nowhere, deny_all(run))
+            .await
+            .expect_err("it is on none of the run's service networks");
+
+        restarted.end_run(run).await;
+        assert!(engine.kept.0.lock().is_empty(), "a network was left");
+    }
+
+    /// Every run's state TEST declares the service postgres, and no other
+    /// state declares one.
+    struct PostgresInTest;
+
+    #[async_trait::async_trait]
+    impl RunContexts for PostgresInTest {
+        async fn context_of(
+            &self,
+            tenant_id: &TenantId,
+            run: uuid::Uuid,
+        ) -> Result<(uuid::Uuid, String), String> {
+            CiRuns.context_of(tenant_id, run).await
+        }
+
+        async fn any_public_host_grant(
+            &self,
+            context: &str,
+            workflow_id: uuid::Uuid,
+        ) -> Result<AnyPublicHostGrant, String> {
+            CiRuns.any_public_host_grant(context, workflow_id).await
+        }
+
+        async fn state_services(
+            &self,
+            _: &TenantId,
+            _: uuid::Uuid,
+            state: &StateName,
+        ) -> Result<Vec<String>, String> {
+            Ok(match state.as_str() {
+                "TEST" => vec!["postgres".to_string()],
+                _ => Vec::new(),
+            })
+        }
+    }
+
+    /// aegis-architecture ITEM-666: a step whose service is gone does not run
+    /// without it. A state that declares no service may still have the peer
+    /// rule, from its workflow's `spec.network`, and its step runs.
+    #[tokio::test]
+    async fn a_step_whose_service_is_gone_is_refused_and_told_of_the_restart() {
+        let node = node(Arc::new(PostgresInTest));
+        let declared: NetworkPolicy =
+            serde_yaml::from_str("peers:\n  - service: postgres\n    ports: [5432]\n").unwrap();
+        let place = |state: &'static str| {
+            let (networks, declared) = (&node.networks, &declared);
+            async move {
+                let state = StateName::new(state).unwrap();
+                let run = uuid::Uuid::new_v4();
+                networks
+                    .place_step(run, &TenantId::consumer(), &state, declared)
+                    .await
+            }
+        };
+        let refused = place("TEST").await.unwrap_err();
+        assert!(
+            refused.contains("service postgres of state TEST") && refused.contains("restarted"),
+            "{refused}"
+        );
+        place("LINT").await.expect("it declares no service");
     }
 
     /// A service the last process started may still run on its network. This

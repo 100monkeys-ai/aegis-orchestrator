@@ -8,7 +8,7 @@
 //! the host says of it is kept until the service is removed.
 
 use super::{told, EdgeRuns, Run, Unfinished};
-use crate::application::state_services::ServiceContainers;
+use crate::application::state_services::{LeftService, ServiceContainers};
 use crate::domain::edge_run::{service_refusal, ContainerEnd, ContainerOrder, OrderedOutput};
 use crate::domain::network_layer::RunNetwork;
 use crate::domain::runtime::RunEndpoint;
@@ -277,5 +277,11 @@ impl ServiceContainers for ServicesByRun {
 
     async fn remove_service(&self, id: &str) {
         self.starter_of(id).remove_service(id).await
+    }
+
+    /// Those on this server's own engine: an edge host's daemon removes what
+    /// is left there.
+    async fn left_services(&self) -> Result<Vec<LeftService>, String> {
+        self.hosted.left_services().await
     }
 }

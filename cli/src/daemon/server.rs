@@ -3125,16 +3125,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             }
         });
     }
-    // AEGIS ADR-169, Update of 2026-12-19 (where a service is declared): a
-    // service is held only in this process's memory, so one found at start
-    // has nothing left to stop it.
-    let orphaned_services = step_runner.remove_orphaned_services().await;
-    if orphaned_services > 0 {
-        info!(
-            removed = orphaned_services,
-            "orphaned service containers removed"
-        );
-    }
     // AEGIS ADR-117, Update of 2026-12-30 on services: a run on an edge host
     // has its services there.
     let services_by_run = Arc::new(
@@ -3362,6 +3352,25 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         seal_issuer.clone(),
     )
     .await?;
+    // aegis-architecture ITEM-666: a run goes on over a restart, so its
+    // services are taken up before any step can be sent again. Those of ended
+    // runs are removed.
+    {
+        use aegis_orchestrator_core::application::held_runs::RunRecords;
+        use aegis_orchestrator_core::infrastructure::cluster::run_records_repo::PgRunRecords;
+        let records = db_pool
+            .as_ref()
+            .map(|pool| PgRunRecords::of_workflow_runs(pool.clone()));
+        let records = records.as_ref().map(|records| records as &dyn RunRecords);
+        let left = state_services.take_up_left(records).await;
+        if left.taken_up + left.removed > 0 {
+            info!(
+                taken_up = left.taken_up,
+                removed = left.removed,
+                "services left by the last process are settled"
+            );
+        }
+    }
     info!("Container step runner initialized");
 
     // AEGIS ADR-172 D1, D2: this node's harness children, run by the same

@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::edge_runs::{run_of_network, EdgeRuns};
 use crate::application::run_container_step::StepNetworks;
-use crate::application::state_services::ServiceNetworks;
+use crate::application::state_services::{ServiceNetworks, ServicePlace};
 use crate::domain::execution::ExecutionId;
 use crate::domain::network_policy::NetworkPolicy;
 use crate::domain::repository::{RepositoryError, WorkflowExecutionRepository};
@@ -243,6 +243,15 @@ impl ServiceNetworks for PlacedNetworks {
         networks
             .place_service(run, tenant_id, state, service, peers)
             .await
+    }
+
+    /// What a process that has since died left is on this node's own engine.
+    async fn adopt_service(
+        &self,
+        place: &ServicePlace,
+        peers: HashMap<String, IpAddr>,
+    ) -> Result<(), String> {
+        self.hosted.adopt_service(place, peers).await
     }
 
     async fn release_service(&self, run: Uuid, endpoint: &RunEndpoint) {

@@ -2654,6 +2654,12 @@ fn directories_archive(path: &str) -> Result<Vec<u8>, String> {
 /// The name every service container's name starts with.
 pub const SERVICE_CONTAINER_PREFIX: &str = "aegis-service-";
 
+/// The label that says whose a service container is and where, as a
+/// [`ServicePlace`] in JSON.
+///
+/// [`ServicePlace`]: crate::application::state_services::ServicePlace
+const SERVICE_PLACE_LABEL: &str = "aegis.ai/service-place";
+
 /// A service container's name: its run, its state and its peer name, so an
 /// engine's listing says whose it is.
 fn service_container_name(
@@ -2673,50 +2679,6 @@ fn service_container_name(
         })
         .collect();
     format!("{SERVICE_CONTAINER_PREFIX}{execution_id}-{state}-{service}")
-}
-
-impl ContainerStepRunnerImpl {
-    /// Remove every service container on this engine. Called once at the
-    /// daemon's start, before any run: a service is held only in the memory
-    /// of the process that started it, so one found then has no state left
-    /// to stop it.
-    pub async fn remove_orphaned_services(&self) -> usize {
-        use bollard::query_parameters::ListContainersOptionsBuilder;
-        let mut filters = HashMap::new();
-        filters.insert(
-            "name".to_string(),
-            vec![SERVICE_CONTAINER_PREFIX.to_string()],
-        );
-        let listed = match self
-            .docker
-            .list_containers(Some(
-                ListContainersOptionsBuilder::new()
-                    .all(true)
-                    .filters(&filters)
-                    .build(),
-            ))
-            .await
-        {
-            Ok(listed) => listed,
-            Err(e) => {
-                warn!(error = %e, "service containers could not be listed");
-                return 0;
-            }
-        };
-        let mut removed = 0;
-        for container in listed {
-            let named = container.names.iter().flatten().any(|n| {
-                n.trim_start_matches('/')
-                    .starts_with(SERVICE_CONTAINER_PREFIX)
-            });
-            let Some(id) = container.id.filter(|_| named) else {
-                continue;
-            };
-            crate::application::state_services::ServiceContainers::remove_service(self, &id).await;
-            removed += 1;
-        }
-        removed
-    }
 }
 
 #[async_trait]
@@ -2782,6 +2744,16 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
         // (ADR-152, Update `steps-by-size-2026-12-23`, P2).
         let size = crate::domain::step_room::Room::of(service.resources.as_ref());
         let name = service_container_name(execution_id, state, &service.name);
+        let place = crate::application::state_services::ServicePlace {
+            run: execution_id,
+            tenant_id: tenant_id.clone(),
+            state: state.clone(),
+            service: service.name.clone(),
+            network: service.network.clone(),
+            endpoint: endpoint.clone(),
+        };
+        let place = serde_json::to_string(&place)
+            .map_err(|e| format!("its container could not be labelled: {e}"))?;
         let body = ContainerCreateBody {
             image: Some(service.image.clone()),
             cmd: (!service.command.is_empty()).then(|| service.command.clone()),
@@ -2800,6 +2772,7 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
                     "ai.100monkeys.aegis.service".to_string(),
                     service.name.clone(),
                 ),
+                (SERVICE_PLACE_LABEL.to_string(), place),
             ])),
             host_config: Some(service_host_config(
                 &size,
@@ -2897,6 +2870,45 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
         {
             warn!(container = %container_id, error = %e, "a service container was not removed");
         }
+    }
+
+    async fn left_services(
+        &self,
+    ) -> Result<Vec<crate::application::state_services::LeftService>, String> {
+        use bollard::query_parameters::ListContainersOptionsBuilder;
+        let filters = HashMap::from([(
+            "name".to_string(),
+            vec![SERVICE_CONTAINER_PREFIX.to_string()],
+        )]);
+        let options = ListContainersOptionsBuilder::new()
+            .all(true)
+            .filters(&filters)
+            .build();
+        let listed = self
+            .docker
+            .list_containers(Some(options))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(listed
+            .into_iter()
+            .filter_map(|container| {
+                // An engine matches the name anywhere in a container's.
+                let named = container.names.iter().flatten().any(|n| {
+                    n.trim_start_matches('/')
+                        .starts_with(SERVICE_CONTAINER_PREFIX)
+                });
+                let state = container.state.map(|s| s.to_string());
+                Some(crate::application::state_services::LeftService {
+                    container: container.id.filter(|_| named)?,
+                    running: state.as_deref() == Some("running"),
+                    place: container
+                        .labels
+                        .as_ref()
+                        .and_then(|labels| labels.get(SERVICE_PLACE_LABEL))
+                        .and_then(|place| serde_json::from_str(place).ok()),
+                })
+            })
+            .collect())
     }
 }
 
@@ -3290,6 +3302,119 @@ mod tests {
             assert!(!added.contains("NET_ADMIN"), "{host}");
         }
         assert_eq!(asked[0]["HostConfig"]["CapDrop"], json!(["ALL"]));
+    }
+
+    /// aegis-architecture ITEM-666: a service's container says whose it is and
+    /// where, so the core that starts after its own died can take it up. A
+    /// container that only looks like one is not listed.
+    #[tokio::test]
+    async fn a_service_left_by_a_dead_core_says_whose_it_is_and_where() {
+        use crate::application::git_test_server::container_runner;
+        use crate::application::state_services::{LeftService, ServiceContainers, ServicePlace};
+        use crate::domain::network_policy::{NetworkPolicy, PeerRule};
+        use crate::domain::runtime::RunEndpoint;
+        use crate::domain::tenant::TenantId;
+        use crate::domain::workflow::{ContainerService, StateName};
+        use crate::infrastructure::event_bus::EventBus;
+        use axum::http::{StatusCode, Uri};
+        use serde_json::{json, Value};
+        use std::net::Ipv4Addr;
+        use std::sync::{Arc, Mutex};
+
+        // It lists the one container it was asked to create, beside one with
+        // no word of whose it is and one whose name is no service's.
+        let labels = Arc::new(Mutex::new(Value::Null));
+        let kept = labels.clone();
+        let answer = move |uri: Uri, body: axum::body::Bytes| {
+            let kept = kept.clone();
+            async move {
+                let path = uri.path();
+                if path.contains("/images/") {
+                    let image = json!({ "Id": "sha256:0", "Config": { "User": "" } });
+                    return (StatusCode::OK, image.to_string());
+                }
+                if path.ends_with("/containers/create") {
+                    let create: Value = serde_json::from_slice(&body).expect("a JSON request");
+                    *kept.lock().unwrap() = create["Labels"].clone();
+                    let created = json!({ "Id": "c1", "Warnings": [] });
+                    return (StatusCode::CREATED, created.to_string());
+                }
+                if path.ends_with("/start") {
+                    return (StatusCode::NO_CONTENT, String::new());
+                }
+                let labels = kept.lock().unwrap().clone();
+                let listed = json!([
+                    { "Id": "c1", "Names": ["/aegis-service-one"], "State": "running", "Labels": labels },
+                    { "Id": "c2", "Names": ["/aegis-service-two"], "State": "exited", "Labels": {} },
+                    { "Id": "c3", "Names": ["/my-aegis-service-three"], "State": "running", "Labels": {} },
+                ]);
+                (StatusCode::OK, listed.to_string())
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker =
+            bollard::Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION).unwrap();
+        let runner = container_runner(docker, Arc::new(EventBus::new(16)));
+
+        let place = ServicePlace {
+            run: uuid::Uuid::new_v4(),
+            tenant_id: TenantId::consumer(),
+            state: StateName::new("TEST").unwrap(),
+            service: "pgbouncer".to_string(),
+            network: Some(NetworkPolicy {
+                peers: vec![PeerRule {
+                    service: "postgres".to_string(),
+                    ports: vec![5432],
+                }],
+                ..NetworkPolicy::deny_all()
+            }),
+            endpoint: RunEndpoint {
+                network: "aegis-svc-test-2".to_string(),
+                address: Ipv4Addr::new(10, 89, 0, 19),
+                nal_address: Ipv4Addr::new(10, 89, 0, 18),
+            },
+        };
+        let service = ContainerService {
+            name: place.service.clone(),
+            image: "pgbouncer:1".to_string(),
+            env: HashMap::new(),
+            command: vec![],
+            ports: vec![6432],
+            registry_credentials: None,
+            network: place.network.clone(),
+            resources: None,
+        };
+        runner
+            .start_service(
+                place.run,
+                &place.tenant_id,
+                &place.state,
+                &service,
+                &place.endpoint,
+                &HashMap::new(),
+            )
+            .await
+            .expect("the engine takes it");
+
+        let left = runner.left_services().await.expect("the engine lists them");
+        assert_eq!(
+            left,
+            [
+                LeftService {
+                    container: "c1".to_string(),
+                    running: true,
+                    place: Some(place),
+                },
+                LeftService {
+                    container: "c2".to_string(),
+                    running: false,
+                    place: None,
+                },
+            ]
+        );
     }
 
     /// A FUSE daemon stand-in: mounts every volume but `failing` and records

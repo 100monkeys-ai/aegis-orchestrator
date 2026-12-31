@@ -14,12 +14,19 @@
 //! names peers of its own starts once every service before it is ready, and
 //! reaches them the same way. A run's services still running when the run
 //! ends are removed with it.
+//!
+//! A service outlives the process that started it. The next one takes up the
+//! services of the runs that go on ([`StateServicesUseCase::take_up_left`]),
+//! so that a step sent again after a restart still has them.
 
+use crate::application::held_runs::RunRecords;
+use crate::domain::network_policy::NetworkPolicy;
 use crate::domain::runtime::{ContainerResources, RunEndpoint};
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{ContainerService, StateName};
 use crate::domain::workspace_secrets::{openings, scrub_lines, SecretValues};
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +37,38 @@ pub const SERVICES_READY_WITHIN: Duration = Duration::from_secs(600);
 
 /// How often a service's ports are tried while it starts.
 const READINESS_POLL: Duration = Duration::from_millis(500);
+
+/// Whose a service is, where it is and what it may reach: what its container
+/// says of it to a process that did not start it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServicePlace {
+    pub run: uuid::Uuid,
+    pub tenant_id: TenantId,
+    pub state: StateName,
+    /// Its peer name.
+    pub service: String,
+    /// Its own policy, as its state declares it.
+    pub network: Option<NetworkPolicy>,
+    pub endpoint: RunEndpoint,
+}
+
+/// A service's container that a process that has since died started, as the
+/// engine still holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftService {
+    /// The engine's id of the container.
+    pub container: String,
+    pub running: bool,
+    /// `None` when the container does not say.
+    pub place: Option<ServicePlace>,
+}
+
+/// What became of the services the last process left.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeftSettled {
+    pub taken_up: usize,
+    pub removed: usize,
+}
 
 /// A service's container, as an engine starts, inspects and removes it.
 #[async_trait::async_trait]
@@ -52,6 +91,12 @@ pub trait ServiceContainers: Send + Sync {
     async fn exited(&self, container_id: &str, secrets: &SecretValues) -> Option<String>;
     /// Remove the container, running or not.
     async fn remove_service(&self, container_id: &str);
+    /// Every service container the engine holds. Asked at start, before any
+    /// run, when a process that has since died started them all. By default,
+    /// none.
+    async fn left_services(&self) -> Result<Vec<LeftService>, String> {
+        Ok(Vec::new())
+    }
 }
 
 /// The size each service of a state names, read from the run's own manifest:
@@ -98,6 +143,16 @@ pub trait ServiceNetworks: Send + Sync {
         service: &ContainerService,
         peers: HashMap<String, IpAddr>,
     ) -> Result<RunEndpoint, String>;
+    /// Bind the service still running at `place` after this process
+    /// restarted, as [`Self::place_service`] bound it, with `peers` as its
+    /// state's services. By default, refused.
+    async fn adopt_service(
+        &self,
+        _place: &ServicePlace,
+        _peers: HashMap<String, IpAddr>,
+    ) -> Result<(), String> {
+        Err("this node's run networks do not outlive its process".to_string())
+    }
     /// Give the service's address back.
     async fn release_service(&self, run: uuid::Uuid, endpoint: &RunEndpoint);
     /// Whether `address` accepts a TCP connection from the network layer.
@@ -159,6 +214,8 @@ struct RunningService {
     /// The tenant the state's services were started in; only a stop in
     /// that tenant removes them (ITEM-73).
     tenant_id: TenantId,
+    /// Started by a process that has since died.
+    left: bool,
 }
 
 /// The started services by peer name, at their addresses.
@@ -261,10 +318,114 @@ impl StateServicesUseCase {
         self
     }
 
+    /// Settle the services the last process left on this node's engine. Those
+    /// of a run that goes on are its state's again: its steps reach them and
+    /// its end removes them. The others are removed: those of a run on record
+    /// as ended, those that do not say whose they are, and those whose place
+    /// on the run's networks cannot be taken up. With no `records`, no run
+    /// outlived the process; with no network layer, no service can be reached.
+    ///
+    /// Called once at start, after [`Self::set_service_networks`] and before
+    /// any service is started.
+    pub async fn take_up_left(&self, records: Option<&dyn RunRecords>) -> LeftSettled {
+        let mut settled = LeftSettled::default();
+        let left = match self.containers.left_services().await {
+            Ok(left) => left,
+            Err(e) => {
+                warn!(error = %e, "the services the last process left could not be listed");
+                return settled;
+            }
+        };
+        let runs: Vec<uuid::Uuid> = left
+            .iter()
+            .filter_map(|service| service.place.as_ref().map(|place| place.run))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let networks = self.networks.read().clone();
+        let goes_on: HashSet<uuid::Uuid> = match (records, &networks) {
+            (Some(records), Some(_)) if !runs.is_empty() => {
+                let ended = records.ended(&runs).await.unwrap_or_else(|e| {
+                    // The comparison with the runs' records ends them later.
+                    warn!(error = %e, "which runs have ended could not be read; their services are kept");
+                    Vec::new()
+                });
+                runs.into_iter().filter(|run| !ended.contains(run)).collect()
+            }
+            _ => HashSet::new(),
+        };
+        type OfState = Vec<(String, bool, ServicePlace)>;
+        let mut states: HashMap<(uuid::Uuid, String), OfState> = HashMap::new();
+        for service in left {
+            match service.place {
+                Some(place) if goes_on.contains(&place.run) => states
+                    .entry((place.run, place.state.as_str().to_string()))
+                    .or_default()
+                    .push((service.container, service.running, place)),
+                _ => {
+                    self.containers.remove_service(&service.container).await;
+                    settled.removed += 1;
+                }
+            }
+        }
+        let Some(networks) = networks else {
+            return settled;
+        };
+        for (key, services) in states {
+            let run = key.0;
+            // A rule of a service names only those declared before it, so it
+            // may be told of every one.
+            let peers: HashMap<String, IpAddr> = services
+                .iter()
+                .filter(|(_, running, _)| *running)
+                .map(|(_, _, place)| (place.service.clone(), IpAddr::V4(place.endpoint.address)))
+                .collect();
+            let state = services[0].2.state.clone();
+            let mut reachable = HashMap::new();
+            let mut taken = Vec::new();
+            for (container, running, place) in services {
+                if running {
+                    if let Err(e) = networks.adopt_service(&place, peers.clone()).await {
+                        warn!(execution_id = %run, state = %state, service = %place.service, error = %e, "a service left by the last process could not be taken up and is removed");
+                        self.containers.remove_service(&container).await;
+                        settled.removed += 1;
+                        continue;
+                    }
+                    let address = IpAddr::V4(place.endpoint.address);
+                    reachable.insert(place.service.clone(), address);
+                } else {
+                    warn!(execution_id = %run, state = %state, service = %place.service, "a service ended while no server watched it");
+                }
+                taken.push(RunningService {
+                    name: place.service,
+                    container_id: Some(container),
+                    endpoint: place.endpoint,
+                    // Only a service that is starting has its end told.
+                    secrets: SecretValues::new(),
+                    tenant_id: place.tenant_id,
+                    left: true,
+                });
+            }
+            if taken.is_empty() {
+                continue;
+            }
+            settled.taken_up += taken.len();
+            info!(execution_id = %run, state = %state, services = taken.len(), "a state's services left by the last process are taken up");
+            self.peers.set(run, &state, reachable);
+            self.running
+                .lock()
+                .await
+                .insert(key, Arc::new(tokio::sync::Mutex::new(Some(taken))));
+        }
+        settled
+    }
+
     /// Start `services` of `state` in run `run` and answer once every
     /// declared port of every one accepts a TCP connection from the network
     /// layer. Asked again while they run, answers the same and starts nothing;
-    /// asked for a tenant other than the one they run in, it refuses.
+    /// asked for a tenant other than the one they run in, it refuses. Asked
+    /// again after a restart, the answer to the first start was lost and no
+    /// step has used what it started: that is removed, and they start anew.
     /// A service that does not start, exits or does not open its ports in
     /// time fails the state with `service <name> of state <STATE> did not
     /// start: <reason>`, and every service of the state is removed.
@@ -293,13 +454,20 @@ impl StateServicesUseCase {
                     "state {state} of run {run} has no services in this tenant"
                 ));
             }
-            return Ok(started
-                .iter()
-                .map(|s| StartedService {
-                    name: s.name.clone(),
-                    address: s.endpoint.address,
-                })
-                .collect());
+            if !started.iter().any(|s| s.left) {
+                return Ok(started
+                    .iter()
+                    .map(|s| StartedService {
+                        name: s.name.clone(),
+                        address: s.endpoint.address,
+                    })
+                    .collect());
+            }
+        }
+        if let Some(left) = held.take() {
+            info!(execution_id = %run, state = %state, services = left.len(), "a state's start is sent again after a restart; what the first one started is removed");
+            self.peers.clear(run, state);
+            self.remove(run, left, networks.as_ref()).await;
         }
         let did_not_start = |name: &str, reason: String| {
             format!("service {name} of state {state} did not start: {reason}")
@@ -394,6 +562,7 @@ impl StateServicesUseCase {
                     endpoint: endpoint.clone(),
                     secrets,
                     tenant_id: tenant_id.clone(),
+                    left: false,
                 });
                 let placed = started.last_mut().expect("just pushed");
                 let secrets = &placed.secrets;
@@ -611,6 +780,8 @@ mod tests {
         /// The env and the secrets each started service was given, by its
         /// name.
         given: parking_lot::Mutex<HashMap<String, (HashMap<String, String>, SecretValues)>>,
+        /// What the last process left on the engine.
+        left: Vec<LeftService>,
     }
 
     /// Reads this value for each secret a service names, or refuses so.
@@ -844,6 +1015,9 @@ mod tests {
         async fn remove_service(&self, id: &str) {
             self.removed.lock().push(id.to_string());
         }
+        async fn left_services(&self) -> Result<Vec<LeftService>, String> {
+            Ok(self.left.clone())
+        }
     }
 
     type Placed = (String, HashMap<String, IpAddr>, usize);
@@ -862,6 +1036,10 @@ mod tests {
         /// The peers each service was placed with, and how many ports had
         /// been tried by then.
         placed: parking_lot::Mutex<Vec<Placed>>,
+        /// The services taken up, by name, with the peers each was bound to.
+        adopted: parking_lot::Mutex<HashMap<String, HashMap<String, IpAddr>>>,
+        /// Services whose place cannot be taken up.
+        lost: Vec<String>,
     }
 
     impl FakeNetworks {
@@ -875,6 +1053,8 @@ mod tests {
                 opens_after: HashMap::new(),
                 first_try: parking_lot::Mutex::new(None),
                 placed: parking_lot::Mutex::new(Vec::new()),
+                adopted: parking_lot::Mutex::new(HashMap::new()),
+                lost: Vec::new(),
             }
         }
     }
@@ -903,6 +1083,17 @@ mod tests {
         }
         async fn release_service(&self, _: uuid::Uuid, endpoint: &RunEndpoint) {
             self.released.lock().push(endpoint.address);
+        }
+        async fn adopt_service(
+            &self,
+            place: &ServicePlace,
+            peers: HashMap<String, IpAddr>,
+        ) -> Result<(), String> {
+            if self.lost.contains(&place.service) {
+                return Err("its network is gone".to_string());
+            }
+            self.adopted.lock().insert(place.service.clone(), peers);
+            Ok(())
         }
         async fn accepts(&self, _: uuid::Uuid, address: SocketAddr) -> Result<(), String> {
             let n = self.probes.fetch_add(1, Ordering::SeqCst);
@@ -1460,6 +1651,180 @@ mod tests {
             1,
             "another run's are kept"
         );
+    }
+
+    /// The runs on record as ended.
+    struct Ended(Vec<uuid::Uuid>);
+
+    #[async_trait::async_trait]
+    impl RunRecords for Ended {
+        async fn ended(&self, runs: &[uuid::Uuid]) -> anyhow::Result<Vec<uuid::Uuid>> {
+            Ok(runs
+                .iter()
+                .copied()
+                .filter(|run| self.0.contains(run))
+                .collect())
+        }
+    }
+
+    /// The service `service` of the state TEST in `run`, as the last process
+    /// left it at `10.1.0.<host>`.
+    fn left(run: uuid::Uuid, service: &str, host: u8) -> LeftService {
+        LeftService {
+            container: format!("left-{service}-{host}"),
+            running: true,
+            place: Some(ServicePlace {
+                run,
+                tenant_id: TenantId::consumer(),
+                state: test_state(),
+                service: service.to_string(),
+                network: None,
+                endpoint: RunEndpoint {
+                    network: format!("aegis-svc-{run}"),
+                    address: Ipv4Addr::new(10, 1, 0, host),
+                    nal_address: Ipv4Addr::new(10, 1, 0, 1),
+                },
+            }),
+        }
+    }
+
+    /// aegis-architecture ITEM-666: the services of a run that goes on are
+    /// its state's again after a restart, for its steps and for its end.
+    /// Before, all of them were removed, and a step sent again ran without
+    /// its database.
+    #[tokio::test]
+    async fn after_a_restart_a_run_that_goes_on_keeps_its_services() {
+        let (run, over) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let unsaid = LeftService {
+            container: "left-unsaid".to_string(),
+            running: true,
+            place: None,
+        };
+        let containers = Arc::new(FakeContainers {
+            left: vec![
+                left(run, "postgres", 3),
+                left(over, "postgres", 4),
+                left(run, "redis", 5),
+                unsaid,
+            ],
+            ..Default::default()
+        });
+        let networks = Arc::new(FakeNetworks::new(vec![], vec![]));
+        let services = use_case(containers.clone(), networks.clone());
+
+        let settled = services.take_up_left(Some(&Ended(vec![over]))).await;
+
+        assert_eq!((settled.taken_up, settled.removed), (2, 2));
+        assert_eq!(
+            *containers.removed.lock(),
+            ["left-postgres-4", "left-unsaid"],
+            "those of the run that ended, and those that do not say whose they are"
+        );
+        let both = HashMap::from([
+            (
+                "postgres".to_string(),
+                IpAddr::V4(Ipv4Addr::new(10, 1, 0, 3)),
+            ),
+            ("redis".to_string(), IpAddr::V4(Ipv4Addr::new(10, 1, 0, 5))),
+        ]);
+        assert_eq!(services.peers().of(run, &test_state()), both);
+        assert!(services.peers().of(over, &test_state()).is_empty());
+        assert_eq!(networks.adopted.lock()["redis"], both);
+
+        let stopped = services
+            .stop(run, &TenantId::consumer(), &test_state())
+            .await;
+        assert_eq!(stopped, 2, "the state's end removes them");
+        assert_eq!(containers.removed.lock().len(), 4);
+        assert!(services.peers().of(run, &test_state()).is_empty());
+    }
+
+    /// A server with no database lost its runs' records with its process, and
+    /// one with no network layer runs no service: neither keeps any.
+    #[tokio::test]
+    async fn after_a_restart_no_service_of_an_unknown_run_is_kept() {
+        let containers = Arc::new(FakeContainers {
+            left: vec![left(uuid::Uuid::new_v4(), "postgres", 3)],
+            ..Default::default()
+        });
+        let networks = Arc::new(FakeNetworks::new(vec![], vec![]));
+        let settled = use_case(containers.clone(), networks)
+            .take_up_left(None)
+            .await;
+        assert_eq!((settled.taken_up, settled.removed), (0, 1));
+
+        let unplaced =
+            StateServicesUseCase::new(containers.clone(), Arc::new(StatePeers::new()));
+        let settled = unplaced.take_up_left(Some(&Ended(vec![]))).await;
+        assert_eq!((settled.taken_up, settled.removed), (0, 1));
+        assert_eq!(containers.removed.lock().len(), 2);
+    }
+
+    /// A service that ended meanwhile, or whose place is gone, is no peer of
+    /// its state's steps. The first is removed with its state, the second at
+    /// once.
+    #[tokio::test]
+    async fn a_left_service_that_cannot_be_reached_is_no_peer() {
+        let run = uuid::Uuid::new_v4();
+        let ended = LeftService {
+            running: false,
+            ..left(run, "redis", 4)
+        };
+        let containers = Arc::new(FakeContainers {
+            left: vec![left(run, "postgres", 3), ended, left(run, "mail", 5)],
+            ..Default::default()
+        });
+        let networks = Arc::new(FakeNetworks {
+            lost: vec!["mail".to_string()],
+            ..FakeNetworks::new(vec![], vec![])
+        });
+        let services = use_case(containers.clone(), networks);
+
+        services.take_up_left(Some(&Ended(vec![]))).await;
+
+        let peers = services.peers().of(run, &test_state());
+        assert_eq!(peers.keys().collect::<Vec<_>>(), ["postgres"]);
+        assert_eq!(*containers.removed.lock(), ["left-mail-5"]);
+        services.stop_run(run).await;
+        assert_eq!(containers.removed.lock().len(), 3);
+    }
+
+    /// A start asked for after the restart is one whose answer was lost, so
+    /// no step has used what it started, and some of it may be missing: it
+    /// is removed and the state's services start anew.
+    #[tokio::test]
+    async fn a_start_sent_again_after_a_restart_starts_anew() {
+        let run = uuid::Uuid::new_v4();
+        let containers = Arc::new(FakeContainers {
+            left: vec![left(run, "postgres", 30)],
+            ..Default::default()
+        });
+        let networks = Arc::new(FakeNetworks::new(vec![], vec![]));
+        let services = use_case(containers.clone(), networks.clone());
+        services.take_up_left(Some(&Ended(vec![]))).await;
+
+        let other = TenantId::from_realm_slug("tenant-a").expect("tenant slug");
+        services
+            .start(run, &other, &test_state(), &[postgres(), redis()])
+            .await
+            .expect_err("another tenant's start is refused");
+        assert!(containers.removed.lock().is_empty());
+
+        let tenant = TenantId::consumer();
+        let both = [postgres(), redis()];
+        let started = services
+            .start(run, &tenant, &test_state(), &both)
+            .await
+            .expect("the services start");
+        assert_eq!(*containers.removed.lock(), ["left-postgres-30"]);
+        assert_eq!(*containers.started.lock(), ["postgres", "redis"]);
+        assert_eq!(
+            services.peers().of(run, &test_state())["postgres"],
+            IpAddr::V4(started[0].address)
+        );
+        let again = services.start(run, &tenant, &test_state(), &both).await;
+        assert_eq!(again, Ok(started), "these are this process's own");
+        assert_eq!(containers.started.lock().len(), 2);
     }
 
     /// A run that carries a lane's code, as the record would say.
