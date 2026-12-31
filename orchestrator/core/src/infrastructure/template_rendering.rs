@@ -13,6 +13,10 @@
 //! loop's key, a quoted text) is small ([`MAX_COPIED_BYTES`]), and so are the
 //! keys on the way to a loop's value ([`MAX_PATH_BYTES`]).
 //!
+//! One key of the data may be written whole ([`Whole`]): a tag that names it
+//! alone writes an object or a list as its JSON text, piece by piece and
+//! without a copy of it, where Handlebars writes `[object]`.
+//!
 //! Nothing is escaped: a prompt and a webhook's body are plain text or JSON,
 //! and backticks, quotes and angle brackets reach them as they are.
 
@@ -80,6 +84,29 @@ pub fn render<T: Serialize>(
     render_until(template, data, missing, Instant::now() + MAX_TIME)
 }
 
+/// A key of the data that is written whole: a tag that names `key` alone
+/// (`{{input}}`) writes an object or a list as its JSON text, where
+/// Handlebars writes `[object]`. A tag that names a field of it
+/// (`{{input.KEY}}`) and a block that tests it (`{{#if input}}`) read the
+/// data as they read any other key.
+#[derive(Debug, Clone, Copy)]
+pub struct Whole<'a> {
+    pub key: &'static str,
+    /// What the tag writes in place of the JSON text of the data's own `key`:
+    /// the text a value was read from, as it was written.
+    pub text: Option<&'a str>,
+}
+
+/// `template` rendered with `data`, the key that `whole` names written whole.
+pub fn render_whole<T: Serialize>(
+    template: &str,
+    data: &T,
+    missing: MissingKey,
+    whole: Whole<'_>,
+) -> Result<String, NotRendered> {
+    render_all(template, data, missing, Some(whole), Instant::now() + MAX_TIME)
+}
+
 #[cfg(test)]
 thread_local! {
     static RENDERED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -95,6 +122,16 @@ fn render_until<T: Serialize>(
     template: &str,
     data: &T,
     missing: MissingKey,
+    until: Instant,
+) -> Result<String, NotRendered> {
+    render_all(template, data, missing, None, until)
+}
+
+fn render_all<T: Serialize>(
+    template: &str,
+    data: &T,
+    missing: MissingKey,
+    whole: Option<Whole<'_>>,
     until: Instant,
 ) -> Result<String, NotRendered> {
     #[cfg(test)]
@@ -130,6 +167,15 @@ fn render_until<T: Serialize>(
         }),
     );
     handlebars.register_helper("lookup", Box::new(Lookup { over: over.clone() }));
+    if let Some(whole) = whole {
+        handlebars.register_helper(
+            whole.key,
+            Box::new(WritesWhole {
+                key: whole.key,
+                text: whole.text.map(str::to_owned),
+            }),
+        );
+    }
     for (name, compare) in COMPARISONS {
         handlebars.register_helper(
             name,
@@ -380,6 +426,70 @@ impl HelperDef for Lookup {
             ));
         }
         Ok(ScopedJson::Derived(found.clone()))
+    }
+}
+
+/// Writes the value of one key whole, for a tag that names the key alone
+/// ([`Whole`]). The value is lent: its JSON text goes to the output piece by
+/// piece, so the limit on the text holds while it is written.
+struct WritesWhole {
+    key: &'static str,
+    text: Option<String>,
+}
+
+impl HelperDef for WritesWhole {
+    fn call<'reg: 'rc, 'rc>(
+        &self,
+        h: &Helper<'rc>,
+        r: &'reg Handlebars<'reg>,
+        ctx: &'rc Context,
+        rc: &mut RenderContext<'reg, 'rc>,
+        out: &mut dyn Output,
+    ) -> HelperResult {
+        // Only the name alone is the value. With something handed to it, or
+        // as a block, it is the call of a helper that there is not.
+        if h.is_block() || !h.params().is_empty() || !h.hash().is_empty() {
+            return Err(RenderErrorReason::HelperNotFound(self.key.to_string()).into());
+        }
+        let found = rc.evaluate(ctx, self.key)?;
+        if found.is_missing() {
+            if r.strict_mode() {
+                return Err(RenderErrorReason::MissingVariable(Some(self.key.to_string())).into());
+            }
+            return Ok(());
+        }
+        let value = found.as_json();
+        // Inside a block the name may be a key of the block's own value; the
+        // text stands only for the key of the data itself.
+        let of_the_data = ctx
+            .data()
+            .get(self.key)
+            .is_some_and(|own| std::ptr::eq(own, value));
+        match (value, &self.text) {
+            (_, Some(text)) if of_the_data => out.write(text)?,
+            (Value::Object(_) | Value::Array(_), _) => {
+                serde_json::to_writer(Lent(&mut *out), value)
+                    .map_err(|e| RenderErrorReason::Other(e.to_string()))?
+            }
+            (Value::String(text), _) => out.write(text)?,
+            (value, _) => out.write(&value.render())?,
+        }
+        Ok(())
+    }
+}
+
+/// The output a helper is lent, as the writer of a JSON text.
+struct Lent<'o, 'd>(&'o mut (dyn Output + 'd));
+
+impl Write for Lent<'_, '_> {
+    fn write(&mut self, more: &[u8]) -> io::Result<usize> {
+        let text = std::str::from_utf8(more).map_err(io::Error::other)?;
+        self.0.write(text)?;
+        Ok(more.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

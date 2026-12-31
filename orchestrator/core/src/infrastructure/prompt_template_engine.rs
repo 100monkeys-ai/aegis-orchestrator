@@ -16,6 +16,7 @@
 //! - `{{intent}}` - Caller-supplied free-text intent (ADR-092)
 //! - `{{instruction}}` - Agent's task instruction
 //! - `{{input}}` - User input (always rendered as a string; objects are JSON-serialized)
+//! - `{{input.KEY}}` - One field of a structured input (ADR-092 D9)
 //! - `{{iteration_number}}` - Current iteration count
 //! - `{{previous_error}}` - Error from previous iteration
 //! - `{{context}}` - Concatenated context attachments
@@ -34,7 +35,7 @@
 
 use anyhow::{Context, Result};
 
-use crate::infrastructure::template_rendering::{self, MissingKey, NotRendered};
+use crate::infrastructure::template_rendering::{self, MissingKey, NotRendered, Whole};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -58,11 +59,18 @@ pub struct PromptContext {
     /// Agent's task instruction
     pub instruction: Option<String>,
 
-    /// Normalized user input for this execution.  Always a `Value::String`
-    /// after passing through `PromptContext::input()` — non-string values are
-    /// JSON-serialized at the builder layer so `{{input}}` renders the full
-    /// JSON text rather than Handlebars' `[object]` fallback (ADR-092).
+    /// User input for this execution, as `PromptContext::input()` keeps it: an
+    /// object with fields stays one, so `{{input.KEY}}` resolves; anything
+    /// else is text. `{{input}}` on its own writes an object as its full JSON
+    /// text, never Handlebars' `[object]` (ADR-092).
     pub input: Option<serde_json::Value>,
+
+    /// The text that `{{input}}` on its own writes in place of the JSON text
+    /// of `input`: an input that arrived as text and is a JSON object keeps
+    /// its text as it was written (`PromptContext::input_text_with_fields()`).
+    /// It is no variable of the template.
+    #[serde(skip)]
+    pub input_text: Option<String>,
 
     /// Current iteration number (1-based)
     pub iteration_number: Option<u32>,
@@ -85,6 +93,7 @@ impl PromptContext {
             intent: None,
             instruction: None,
             input: None,
+            input_text: None,
             iteration_number: None,
             previous_error: None,
             context: None,
@@ -106,19 +115,44 @@ impl PromptContext {
 
     /// Builder-style setter for input.
     ///
-    /// Accepts a `serde_json::Value`. Non-string values (objects, arrays,
-    /// numbers, booleans) are serialized to a JSON string so that `{{input}}`
-    /// renders the full JSON text rather than Handlebars' `[object]` fallback.
-    /// `Value::String` is passed through unchanged.
+    /// Accepts a `serde_json::Value`. A string, and an object with fields, are
+    /// passed through unchanged; other values (an empty object, arrays,
+    /// numbers, booleans) are serialized to a JSON string. Either way
+    /// `{{input}}` renders the full JSON text of a structured input, and
+    /// `{{input.KEY}}` a field of an object.
     pub fn input(mut self, input: serde_json::Value) -> Self {
-        let normalized = match input {
-            serde_json::Value::String(_) => input,
-            other => serde_json::Value::String(
-                serde_json::to_string(&other)
+        let kept = match &input {
+            serde_json::Value::String(_) => true,
+            serde_json::Value::Object(fields) => !fields.is_empty(),
+            _ => false,
+        };
+        let normalized = if kept {
+            input
+        } else {
+            serde_json::Value::String(
+                serde_json::to_string(&input)
                     .unwrap_or_else(|_| "[unserializable input]".to_string()),
-            ),
+            )
         };
         self.input = Some(normalized);
+        self.input_text = None;
+        self
+    }
+
+    /// Builder-style setter for an input that arrived as text and is a JSON
+    /// object: `{{input.KEY}}` reads `fields`, and `{{input}}` on its own
+    /// writes `text` as it is. With no fields the input is the text alone.
+    pub fn input_text_with_fields(
+        mut self,
+        text: impl Into<String>,
+        fields: serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        let text = text.into();
+        if fields.is_empty() {
+            return self.input(serde_json::Value::String(text));
+        }
+        self.input = Some(serde_json::Value::Object(fields));
+        self.input_text = Some(text);
         self
     }
 
@@ -187,8 +221,15 @@ impl PromptTemplateEngine {
     /// helper's parameter (`{{#if x}}`) stays falsy.
     ///
     /// A template over a limit ([`template_rendering`]) is an error.
+    ///
+    /// `{{input}}` on its own writes a structured input whole, as its JSON
+    /// text ([`Whole`]); `{{input.KEY}}` reads a field of it (ADR-092 D9).
     pub fn render(&self, template: &str, context: &PromptContext) -> Result<String> {
-        match template_rendering::render(template, context, MissingKey::Fails) {
+        let input = Whole {
+            key: "input",
+            text: context.input_text.as_deref(),
+        };
+        match template_rendering::render_whole(template, context, MissingKey::Fails, input) {
             Ok(text) => Ok(text),
             Err(NotRendered::Refused(refusal)) => Err(Self::refused(&refusal)),
             Err(NotRendered::Failed(e)) => Ok(render_error_placeholder(template, &e)),
@@ -280,6 +321,102 @@ mod tests {
 
         assert!(result.contains("Write a function"));
         assert!(result.contains("add two numbers"));
+    }
+
+    /// A structured input's fields resolve by name, and the input on its own
+    /// is its JSON text (ADR-092 D9).
+    #[test]
+    fn a_structured_inputs_fields_resolve_and_the_input_alone_is_its_json_text() {
+        let engine = PromptTemplateEngine::new();
+        let input = serde_json::json!({
+            "repo_url": "https://example.test/a?b=1&c=2",
+            "options": { "depth": 3 },
+        });
+        let context = PromptContext::new().input(input.clone());
+
+        assert_eq!(
+            engine
+                .render("{{input.repo_url}}|{{input.options.depth}}", &context)
+                .unwrap(),
+            "https://example.test/a?b=1&c=2|3"
+        );
+        let whole = engine.render("{{input}}", &context).unwrap();
+        assert_eq!(whole, serde_json::to_string(&input).unwrap());
+        assert_eq!(
+            engine
+                .render(PromptTemplateEngine::default_template(), &context)
+                .unwrap(),
+            format!("Input: {whole}")
+        );
+        let missing = engine.render("{{input.no_such_field}}", &context).unwrap();
+        assert!(missing.starts_with("{{ ERROR: "), "{missing}");
+    }
+
+    /// An input that is no object with fields renders as it did: text as it
+    /// is, an empty object, a list and a number as their JSON text.
+    #[test]
+    fn an_input_without_fields_renders_as_text() {
+        let engine = PromptTemplateEngine::new();
+        for (input, text) in [
+            (serde_json::json!("plain \"text\""), "plain \"text\""),
+            (serde_json::json!({}), "{}"),
+            (serde_json::json!([1, "two"]), "[1,\"two\"]"),
+            (serde_json::json!(7), "7"),
+        ] {
+            let context = PromptContext::new().input(input);
+            assert_eq!(
+                engine
+                    .render("{{#if input}}{{input}}{{/if}}", &context)
+                    .unwrap(),
+                text
+            );
+        }
+    }
+
+    /// Every variable an agent shares with a workflow resolves, and the
+    /// caller-input names the shared namespace replaced do not (ADR-092 D9).
+    #[test]
+    fn each_shared_variable_resolves_and_the_removed_names_do_not() {
+        let engine = PromptTemplateEngine::new();
+        let context = PromptContext::new()
+            .intent("the intent")
+            .instruction("the instruction")
+            .input(serde_json::json!({ "key": "the field" }))
+            .iteration_number(2)
+            .previous_error("the error")
+            .context("the context");
+        for (template, text) in [
+            ("{{intent}}", "the intent"),
+            ("{{input}}", "{\"key\":\"the field\"}"),
+            ("{{input.key}}", "the field"),
+            ("{{instruction}}", "the instruction"),
+            ("{{iteration_number}}", "2"),
+            ("{{previous_error}}", "the error"),
+            ("{{context}}", "the context"),
+        ] {
+            assert_eq!(engine.render(template, &context).unwrap(), text, "{template}");
+        }
+        for template in [
+            "{{workflow.task}}",
+            "{{workflow.intent}}",
+            "{{workflow.inputs.key}}",
+        ] {
+            let text = engine.render(template, &context).unwrap();
+            assert!(text.starts_with("{{ ERROR: "), "{template}: {text}");
+        }
+    }
+
+    /// `{{input}}` is the one name that is written whole: with something
+    /// handed to it, or as a block, it is no helper a template may call.
+    #[test]
+    fn the_input_is_no_helper_a_template_may_call() {
+        let engine = PromptTemplateEngine::new();
+        let input = serde_json::json!({ "key": "the field" });
+        let context = PromptContext::new().input(input);
+        for template in ["{{input instruction}}", "{{#input}}text{{/input}}"] {
+            let text = engine.render(template, &context).unwrap();
+            assert!(text.starts_with("{{ ERROR: "), "{template}: {text}");
+        }
     }
 
     #[test]

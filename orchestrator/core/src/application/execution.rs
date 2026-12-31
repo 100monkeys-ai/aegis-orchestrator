@@ -4164,6 +4164,58 @@ mod tests {
         );
     }
 
+    /// An agent's prompt template reads the fields of its execution's input
+    /// (ADR-092 D9).
+    #[test]
+    fn render_task_resolves_a_field_of_a_structured_input() {
+        let mut agent = make_agent("cloner-agent", None, None);
+        if let Some(task) = agent.manifest.spec.task.as_mut() {
+            task.prompt_template = Some("Clone {{input.repo_url}}".to_string());
+        }
+        let input = ExecutionInput {
+            intent: None,
+            input: serde_json::json!({ "repo_url": "https://example.test/repo" }),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        };
+        let rendered = StandardExecutionService::render_task(&input, &agent)
+            .unwrap()
+            .expect("structured input renders the template");
+        assert_eq!(rendered, "Clone https://example.test/repo");
+    }
+
+    /// A workflow's Agent state hands its input over as text. Text that is a
+    /// JSON object gives the template its fields, and `{{input}}` on its own
+    /// stays that text as the state wrote it; the blackboard's own `input`
+    /// reaches neither (ADR-092 D9).
+    #[test]
+    fn render_task_resolves_a_field_of_a_workflow_states_input_and_keeps_its_text() {
+        let mut agent = make_agent("cloner-agent", None, None);
+        if let Some(task) = agent.manifest.spec.task.as_mut() {
+            task.prompt_template = Some("{{input.repo_url}}|{{input}}".to_string());
+        }
+        let state_input = "{ \"repo_url\": \"https://example.test/repo\",  \"depth\": 1.0 }";
+        let input = ExecutionInput {
+            intent: None,
+            input: serde_json::json!({
+                "workflow_input": state_input,
+                "context_overrides": { "input": { "repo_url": "the workflow's" } },
+            }),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        };
+        let rendered = StandardExecutionService::render_task(&input, &agent)
+            .unwrap()
+            .expect("structured input renders the template");
+        assert_eq!(rendered, format!("https://example.test/repo|{state_input}"));
+    }
+
     /// The other context override keys still reach the template as extras.
     #[test]
     fn render_task_still_renders_other_context_override_keys() {
@@ -12876,6 +12928,11 @@ impl StandardExecutionService {
     /// The template controls layout; the caller's `intent` is passed through
     /// unmodified (no hardcoded prepend logic).
     ///
+    /// A workflow state's input arrives as text. Text that is a JSON object
+    /// with fields gives the template those fields as `{{input.KEY}}`, as it
+    /// gives `input_schema` the object (`input_schema_instance`); `{{input}}`
+    /// on its own stays the text as the state wrote it.
+    ///
     /// The `context_overrides` object's keys are further template variables,
     /// with one precedence: an override never replaces a first-class
     /// variable. Its `input` and `intent` keys are left out, so `{{input}}`
@@ -12961,10 +13018,26 @@ impl StandardExecutionService {
 
             // Build PromptContext with intent as a first-class template variable.
             // The template controls layout — no hardcoded prepend logic.
-            let mut context = PromptContext::new()
-                .instruction(agent_instruction)
-                .input(user_input)
-                .iteration_number(1);
+            // A workflow state's input arrives as text. Text that is a JSON
+            // object with fields gives the template those fields, as it gives
+            // `input_schema` the object (`input_schema_instance`).
+            let state_fields = match &user_input {
+                serde_json::Value::String(text) if input.input.get("workflow_input").is_some() => {
+                    match serde_json::from_str::<serde_json::Value>(text) {
+                        Ok(serde_json::Value::Object(fields)) if !fields.is_empty() => Some(fields),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let context = PromptContext::new().instruction(agent_instruction);
+            let mut context = match (state_fields, user_input) {
+                (Some(fields), serde_json::Value::String(text)) => {
+                    context.input_text_with_fields(text, fields)
+                }
+                (_, user_input) => context.input(user_input),
+            }
+            .iteration_number(1);
 
             // Pass caller's intent into the template context so `{{intent}}` resolves.
             if let Some(ref caller_intent) = input.intent {
