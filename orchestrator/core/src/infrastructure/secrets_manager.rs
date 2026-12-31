@@ -385,6 +385,56 @@ impl SecretStore for OpenBaoSecretStore {
         })
     }
 
+    /// KV v2 `POST <engine>/data/<path>` with check-and-set: OpenBao refuses
+    /// the write with 400 when the secret's version is not `version` now.
+    async fn write_if_version(
+        &self,
+        engine: &str,
+        path: &str,
+        secret: HashMap<String, SensitiveString>,
+        version: u64,
+    ) -> Result<bool, SecretsError> {
+        self.locate(&[engine, "data", path]).await?;
+        let (address, token, namespace) = {
+            let client = self.client.read().await;
+            let settings = client.settings();
+            (
+                settings.address.clone(),
+                settings.token.clone(),
+                settings.namespace.clone(),
+            )
+        };
+        let data: HashMap<&str, &str> = secret
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.expose()))
+            .collect();
+        let mut request = vault_http_client()
+            .post(format!("{address}v1/{engine}/data/{path}"))
+            .header("X-Vault-Token", &token)
+            .json(&serde_json::json!({ "options": { "cas": version }, "data": data }));
+        if let Some(namespace) = namespace {
+            request = request.header("X-Vault-Namespace", namespace);
+        }
+        let response = request.send().await.map_err(|e| {
+            warn!(%engine, error = %e, "vault write by version failed");
+            SecretsError::ConnectionError(format!("secret write failed: {}", public_http_error(e)))
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(true);
+        }
+        let answer = response.text().await.unwrap_or_default();
+        // Of the 400s only this one is about the version: others name the
+        // check-and-set parameter too, and trying again would not help them.
+        if status == reqwest::StatusCode::BAD_REQUEST && answer.contains("did not match") {
+            return Ok(false);
+        }
+        warn!(%status, %engine, "vault write by version was refused");
+        Err(SecretsError::ConnectionError(format!(
+            "secret write returned status {status}"
+        )))
+    }
+
     /// KV v2 metadata `DELETE` of `<engine>/metadata/<path>`: the secret
     /// with every version and its metadata, so it is neither read, listed
     /// nor restorable. A secret that is not there is already deleted.
@@ -970,6 +1020,24 @@ impl SecretStore for TestSecretStore {
         Ok(VersionedSecret { values, version })
     }
 
+    async fn write_if_version(
+        &self,
+        engine: &str,
+        path: &str,
+        secret: HashMap<String, SensitiveString>,
+        version: u64,
+    ) -> Result<bool, SecretsError> {
+        let key = Self::kv_key(engine, path);
+        let mut store = self.kv_store.write().await;
+        let mut versions = self.versions.write().await;
+        if versions.get(&key).copied().unwrap_or(0) != version {
+            return Ok(false);
+        }
+        versions.insert(key.clone(), version + 1);
+        store.insert(key, secret);
+        Ok(true)
+    }
+
     async fn delete(&self, engine: &str, path: &str) -> Result<(), SecretsError> {
         let key = Self::kv_key(engine, path);
         self.kv_store.write().await.remove(&key);
@@ -1291,6 +1359,34 @@ impl SecretsManager {
         result
     }
 
+    /// [`Self::read_secret_live`] with the store's version of what it read,
+    /// for [`Self::write_secret_if_version`].
+    pub async fn read_secret_versioned(
+        &self,
+        engine: &str,
+        path: &str,
+        context: &AccessContext,
+    ) -> Result<VersionedSecret, SecretsError> {
+        self.admit(engine, path, context)?;
+        let result = self.store.read_versioned(engine, path).await;
+        self.event_bus.publish_secret_event(match &result {
+            Ok(_) => SecretEvent::SecretRetrieved {
+                engine: engine.to_string(),
+                path: path.to_string(),
+                access_context: context.clone(),
+                retrieved_at: Utc::now(),
+            },
+            Err(e) => SecretEvent::SecretAccessDenied {
+                engine: Some(engine.to_string()),
+                path: Some(path.to_string()),
+                reason: e.to_string(),
+                access_context: context.clone(),
+                denied_at: Utc::now(),
+            },
+        });
+        result
+    }
+
     /// Read a single field from a KV engine path.
     pub async fn read_secret_field(
         &self,
@@ -1339,6 +1435,50 @@ impl SecretsManager {
                         written_at: Utc::now(),
                     });
             }
+            Err(e) => {
+                self.event_bus
+                    .publish_secret_event(SecretEvent::SecretAccessDenied {
+                        engine: Some(engine.to_string()),
+                        path: Some(path.to_string()),
+                        reason: e.to_string(),
+                        access_context: context.clone(),
+                        denied_at: Utc::now(),
+                    });
+            }
+        }
+
+        result
+    }
+
+    /// [`Self::write_secret`] only if the store's version is still `version`:
+    /// false, and nothing written, when another writer came first.
+    pub async fn write_secret_if_version(
+        &self,
+        engine: &str,
+        path: &str,
+        secret: HashMap<String, SensitiveString>,
+        version: u64,
+        context: &AccessContext,
+    ) -> Result<bool, SecretsError> {
+        self.admit(engine, path, context)?;
+        let result = self
+            .store
+            .write_if_version(engine, path, secret, version)
+            .await;
+        // Invalidate cache regardless of success/failure
+        self.cache.lock().await.pop(&Self::cache_key(engine, path));
+
+        match &result {
+            Ok(true) => {
+                self.event_bus
+                    .publish_secret_event(SecretEvent::SecretWritten {
+                        engine: engine.to_string(),
+                        path: path.to_string(),
+                        access_context: context.clone(),
+                        written_at: Utc::now(),
+                    });
+            }
+            Ok(false) => {}
             Err(e) => {
                 self.event_bus
                     .publish_secret_event(SecretEvent::SecretAccessDenied {
@@ -2276,6 +2416,115 @@ mod tests {
         );
     }
 
+    // -- A write that holds only while nobody else wrote --
+
+    /// The write names the version it read (KV v2's check-and-set); the
+    /// store's refusal of an outdated one is an answer, any other is an
+    /// error, and neither holds a value.
+    #[tokio::test]
+    async fn a_write_names_the_version_it_replaces() {
+        let outdated =
+            r#"{"errors":["check-and-set parameter did not match the current version"]}"#;
+        let unversioned = r#"{"errors":["check-and-set parameter required for this call"]}"#;
+        let unreadable = r#"{"errors":["error parsing check-and-set parameter"]}"#;
+        for (status, body, expected) in [
+            (200, r#"{"data":{"version":8}}"#, Some(true)),
+            (400, outdated, Some(false)),
+            (400, r#"{"errors":["no data provided"]}"#, None),
+            (400, unversioned, None),
+            (400, unreadable, None),
+            (412, outdated, None),
+            (403, r#"{"errors":["permission denied"]}"#, None),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let write = server
+                .mock("POST", "/v1/tenant-t/kv/data/teams/t-1/webhooks/ci")
+                .match_header("x-vault-token", "test-token")
+                .match_body(mockito::Matcher::Json(serde_json::json!({
+                    "options": { "cas": 7 },
+                    "data": { "secret": "a-new-one" },
+                })))
+                .with_status(status)
+                .with_header("content-type", "application/json")
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+
+            let written = openbao_at(&server.url())
+                .write_if_version(
+                    "tenant-t/kv",
+                    "teams/t-1/webhooks/ci",
+                    sensitive_map(&[("secret", "a-new-one")]),
+                    7,
+                )
+                .await;
+
+            write.assert_async().await;
+            match expected {
+                Some(expected) => assert_eq!(written.unwrap(), expected, "{body}"),
+                None => {
+                    let error = written.unwrap_err().to_string();
+                    assert!(!error.contains("a-new-one"), "{error}");
+                }
+            }
+        }
+    }
+
+    /// The answers of a real OpenBao, started empty for this test:
+    /// `bao server -dev -dev-root-token-id=test-token`, whose `secret/` is a
+    /// KV v2 engine, with its address in `OPENBAO_TEST_ADDR`.
+    #[tokio::test]
+    #[ignore = "needs a throwaway OpenBao dev server at OPENBAO_TEST_ADDR"]
+    async fn a_real_store_refuses_an_outdated_version() {
+        let address = std::env::var("OPENBAO_TEST_ADDR").expect("OPENBAO_TEST_ADDR");
+        let address = address.trim_end_matches('/');
+        let store = openbao_at(address);
+        let path = format!("write-if-version/{}", uuid::Uuid::new_v4());
+        for (value, version, expected) in [
+            ("one", 0, true),
+            ("two", 1, true),
+            ("late", 1, false),
+            ("late", 0, false),
+        ] {
+            let secret = sensitive_map(&[("secret", value)]);
+            let written = store.write_if_version("secret", &path, secret, version);
+            assert_eq!(written.await.unwrap(), expected, "{value} over {version}");
+        }
+        assert_eq!(
+            store.read("secret", &path).await.unwrap()["secret"].expose(),
+            "two"
+        );
+
+        let refusal = vault_http_client()
+            .post(format!("{address}/v1/secret/data/{path}"))
+            .header("X-Vault-Token", "test-token")
+            .json(&serde_json::json!({ "options": { "cas": 1 }, "data": { "secret": "late" } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refusal.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            refusal.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!({
+                "errors": ["check-and-set parameter did not match the current version"]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn the_test_store_writes_only_over_the_version_it_is_given() {
+        let store = TestSecretStore::new();
+        let (at, path) = ("tenant-x/kv", "a/b");
+        let first = sensitive_map(&[("f", "1")]);
+        assert!(store.write_if_version(at, path, first, 0).await.unwrap());
+        let second = sensitive_map(&[("f", "2")]);
+        assert!(store.write_if_version(at, path, second, 1).await.unwrap());
+        let late = sensitive_map(&[("f", "3")]);
+        assert!(!store.write_if_version(at, path, late, 1).await.unwrap());
+        assert_eq!(store.read(at, path).await.unwrap()["f"].expose(), "2");
+    }
+
     // -- Transit batch decrypt: one request for many ciphertexts --
 
     fn openbao_at(address: &str) -> OpenBaoSecretStore {
@@ -2462,6 +2711,11 @@ mod tests {
             refused("read", text, store.read("kv", text).await.err());
             refused("write", text, store.write("kv", text, secret()).await.err());
             refused(
+                "write_if_version",
+                text,
+                store.write_if_version("kv", text, secret(), 1).await.err(),
+            );
+            refused(
                 "read_versioned",
                 text,
                 store.read_versioned("kv", text).await.err(),
@@ -2556,6 +2810,11 @@ mod tests {
                     .await
                     .err(),
                 manager.delete_secret("kv", text, &ctx).await.err(),
+                manager.read_secret_versioned("kv", text, &ctx).await.err(),
+                manager
+                    .write_secret_if_version("kv", text, sensitive_map(&[("f", "v")]), 1, &ctx)
+                    .await
+                    .err(),
             ];
             for refusal in refusals {
                 assert!(

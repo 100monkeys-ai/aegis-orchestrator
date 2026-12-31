@@ -1042,6 +1042,25 @@ pub trait SecretStore: Send + Sync {
         ))
     }
 
+    /// Write `secret` at `engine/path` only if its KV v2 version is still
+    /// `version`, the one [`SecretStore::read_versioned`] answered (0: only
+    /// if nothing is there). False, and nothing written, when it is not: a
+    /// writer in another process came first.
+    ///
+    /// The default refuses, as [`SecretStore::read_versioned`]'s does.
+    async fn write_if_version(
+        &self,
+        engine: &str,
+        path: &str,
+        secret: HashMap<String, SensitiveString>,
+        version: u64,
+    ) -> Result<bool, SecretsError> {
+        let _ = (engine, path, secret, version);
+        Err(SecretsError::ConfigError(
+            "this secret store does not write by version".to_string(),
+        ))
+    }
+
     /// The paths directly under `prefix` in the KV v2 engine `engine`, as
     /// OpenBao's KV v2 metadata `LIST` answers them (AEGIS ADR-150 V8): each
     /// is `prefix` (with a trailing `/` added when it is not empty and has

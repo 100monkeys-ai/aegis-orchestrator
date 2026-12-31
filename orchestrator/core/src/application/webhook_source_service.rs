@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! Webhook sources (ADR-157 D4): register a tenant's signed sender, keep its
 //! secret in the tenant's own secret store, and verify deliveries with it.
+//! The secret has versions (ADR-068 D3): after a rotation the one before
+//! verifies for [`OLD_SECRET_GRACE_HOURS`], unless its person ends it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::application::registration_authority::holds_registration_authority;
@@ -15,14 +18,31 @@ use crate::application::vault_delete_outbox::LATE_WRITE;
 use crate::domain::iam::UserIdentity;
 use crate::domain::repository::RepositoryError;
 use crate::domain::schedule::ScheduleOwner;
-use crate::domain::secrets::{AccessContext, SecretPath, SensitiveString};
+use crate::domain::secrets::{AccessContext, SecretPath, SecretsError, SensitiveString};
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::team::{MembershipRepository, TeamRepository};
 use crate::domain::webhook_source::{WebhookSource, WebhookSourceRepository, WebhookSourceSpec};
 use crate::infrastructure::secrets_manager::SecretsManager;
-use crate::presentation::webhook_guard::WebhookSecretProvider;
+use crate::presentation::webhook_guard::{ActiveSecret, WebhookSecretProvider};
 
+/// The current secret.
 const SECRET_FIELD: &str = "secret";
+/// Its version; a secret stored without one is version 1.
+const VERSION_FIELD: &str = "version";
+/// The earlier secrets that still verify, as JSON ([`OldSecret`]).
+const OLD_SECRETS_FIELD: &str = "old_secrets";
+
+/// How long the secret before still verifies after a rotation that keeps it
+/// (ADR-068 D3): the time its person has to set the new one at the sender.
+pub const OLD_SECRET_GRACE_HOURS: i64 = 24;
+
+/// How many secrets of one source verify at a time, the current one among
+/// them (ADR-068 D3).
+const MAX_ACTIVE_SECRETS: usize = 3;
+
+/// How often a change reads the secrets again when another orchestrator
+/// process has changed them since.
+const CHANGE_ATTEMPTS: usize = 5;
 
 /// The sentence a caller who may not change a source is refused with.
 pub const NOT_YOURS_REFUSAL: &str = "Only the source's owner, or the team's owner or an admin, can change this webhook source; a delivery it verifies runs as its owner.";
@@ -55,6 +75,98 @@ pub enum WebhookSourceError {
     Repository(#[from] RepositoryError),
 }
 
+/// What a rotation does with the secrets before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OldSecrets {
+    /// The current one verifies for [`OLD_SECRET_GRACE_HOURS`] more, and
+    /// those before it until the end they already have.
+    KeepForGrace,
+    /// None verifies any more.
+    End,
+}
+
+/// A new secret, answered once to the person who asked for it.
+pub struct RotatedSecret {
+    pub secret: String,
+    /// What a sender may name as `;keyid=` beside its signature.
+    pub version: u32,
+    /// Until when the secret before still verifies; `None` when it does not.
+    pub old_works_until: Option<DateTime<Utc>>,
+}
+
+/// Without the secret, so none reaches a log.
+impl std::fmt::Debug for RotatedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RotatedSecret")
+            .field("version", &self.version)
+            .field("old_works_until", &self.old_works_until)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An earlier secret that verifies until its end.
+#[derive(Clone, Serialize, Deserialize)]
+struct OldSecret {
+    version: u32,
+    secret: String,
+    until: DateTime<Utc>,
+}
+
+/// A source's secrets as they are stored.
+struct StoredSecrets {
+    current: String,
+    version: u32,
+    /// The latest first.
+    old: Vec<OldSecret>,
+}
+
+impl StoredSecrets {
+    /// `None` without a current secret. Old ones that cannot be read verify
+    /// nothing.
+    fn from_fields(fields: &HashMap<String, SensitiveString>) -> Option<Self> {
+        Some(Self {
+            current: fields.get(SECRET_FIELD)?.expose().to_string(),
+            version: fields
+                .get(VERSION_FIELD)
+                .and_then(|v| v.expose().parse().ok())
+                .unwrap_or(1),
+            old: fields
+                .get(OLD_SECRETS_FIELD)
+                .and_then(|v| serde_json::from_str(v.expose()).ok())
+                .unwrap_or_default(),
+        })
+    }
+
+    fn into_fields(self) -> Result<HashMap<String, SensitiveString>, serde_json::Error> {
+        let old = serde_json::to_string(&self.old)?;
+        Ok(HashMap::from([
+            (SECRET_FIELD.to_string(), SensitiveString::new(self.current)),
+            (
+                VERSION_FIELD.to_string(),
+                SensitiveString::new(self.version.to_string()),
+            ),
+            (OLD_SECRETS_FIELD.to_string(), SensitiveString::new(old)),
+        ]))
+    }
+
+    /// Those that verify at `now_unix`, the current one first.
+    fn active(self, now_unix: i64) -> Vec<ActiveSecret> {
+        let current = ActiveSecret {
+            version: self.version,
+            secret: self.current.into_bytes(),
+        };
+        let old = self
+            .old
+            .into_iter()
+            .filter(|o| now_unix < o.until.timestamp())
+            .map(|o| ActiveSecret {
+                version: o.version,
+                secret: o.secret.into_bytes(),
+            });
+        std::iter::once(current).chain(old).collect()
+    }
+}
+
 pub struct WebhookSourceService {
     repo: Arc<dyn WebhookSourceRepository>,
     secrets: Arc<SecretsManager>,
@@ -80,6 +192,10 @@ pub fn secret_path(tenant: &TenantId, name: &str, secret_id: Option<Uuid>) -> Se
         place
     };
     SecretPath::for_tenant(tenant.clone(), "kv", inner)
+}
+
+fn not_stored(name: &str) -> WebhookSourceError {
+    WebhookSourceError::Unavailable(format!("the secret of {name} could not be stored"))
 }
 
 fn new_secret() -> String {
@@ -215,12 +331,10 @@ impl WebhookSourceService {
                 // the secret then change together. Until then its delete is
                 // owed, late enough for a write the vault makes late.
                 let id = Uuid::new_v4();
-                let due = Utc::now() + chrono::Duration::seconds(LATE_WRITE.as_secs() as i64);
+                let due = Utc::now() + Duration::seconds(LATE_WRITE.as_secs() as i64);
                 self.repo.prepare_secret(tenant, name, id, due).await?;
-                (
-                    Some(id),
-                    Some(self.store_secret(tenant, name, Some(id)).await?),
-                )
+                let first = self.only_version(tenant, name, Some(id), 1).await?;
+                (Some(id), Some(first.secret))
             }
         };
         let source = WebhookSource {
@@ -239,47 +353,190 @@ impl WebhookSourceService {
     }
 
     /// A new secret for `name`, answered once to `caller`, who must be
-    /// allowed to change the source; the old one stops verifying. When the
-    /// source was registered anew or got a new owner meanwhile, the secret is
-    /// not the source's, and is not answered.
+    /// allowed to change the source. The one before verifies until the time
+    /// answered with it, or no longer, as `old` says. When the source was
+    /// registered anew or got a new owner meanwhile, the secret is not the
+    /// source's, and is not answered.
     pub async fn rotate_secret(
         &self,
         tenant: &TenantId,
         name: &str,
         caller: &UserIdentity,
-    ) -> Result<String, WebhookSourceError> {
+        old: OldSecrets,
+    ) -> Result<RotatedSecret, WebhookSourceError> {
         let source = self.get(tenant, name).await?;
         self.may_change(tenant, &source, caller).await?;
-        let secret = self.store_secret(tenant, name, source.secret_id).await?;
+        let rotated = self
+            .new_version(tenant, name, source.secret_id, old)
+            .await?;
         if self.get(tenant, name).await?.secret_id != source.secret_id {
             return Err(WebhookSourceError::ChangedMeanwhile(name.to_string()));
         }
-        Ok(secret)
+        Ok(rotated)
     }
 
-    async fn store_secret(
+    /// End every secret of `name` but the current one now, for a `caller`
+    /// allowed to change the source.
+    pub async fn end_old_secrets(
         &self,
         tenant: &TenantId,
         name: &str,
-        secret_id: Option<Uuid>,
-    ) -> Result<String, WebhookSourceError> {
+        caller: &UserIdentity,
+    ) -> Result<(), WebhookSourceError> {
+        let source = self.get(tenant, name).await?;
+        self.may_change(tenant, &source, caller).await?;
+        let id = source.secret_id;
+        for _ in 0..CHANGE_ATTEMPTS {
+            let Some((mut stored, read_at)) = self.stored_secrets(tenant, name, id).await? else {
+                return Ok(());
+            };
+            if stored.old.is_empty() {
+                return Ok(());
+            }
+            stored.old.clear();
+            if self
+                .replace_secrets(tenant, name, id, stored, read_at)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(WebhookSourceError::ChangedMeanwhile(name.to_string()))
+    }
+
+    /// Generate and store the next version of the secret kept at `name`'s
+    /// place `id`.
+    async fn new_version(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        id: Option<Uuid>,
+        old: OldSecrets,
+    ) -> Result<RotatedSecret, WebhookSourceError> {
+        if old == OldSecrets::End {
+            // What is ended need not be read first, nor waited for.
+            let version = match self.stored_secrets(tenant, name, id).await {
+                Ok(Some((stored, _))) => stored.version.saturating_add(1),
+                _ => 1,
+            };
+            return self.only_version(tenant, name, id, version).await;
+        }
+        for _ in 0..CHANGE_ATTEMPTS {
+            let Some((stored, read_at)) = self.stored_secrets(tenant, name, id).await? else {
+                return self.only_version(tenant, name, id, 1).await;
+            };
+            let now = Utc::now();
+            let until = now + Duration::hours(OLD_SECRET_GRACE_HOURS);
+            let version = stored.version.saturating_add(1);
+            let mut kept = vec![OldSecret {
+                version: stored.version,
+                secret: stored.current,
+                until,
+            }];
+            kept.extend(stored.old.into_iter().filter(|o| o.until > now));
+            kept.truncate(MAX_ACTIVE_SECRETS - 1);
+            let secret = new_secret();
+            let next = StoredSecrets {
+                current: secret.clone(),
+                version,
+                old: kept,
+            };
+            if self
+                .replace_secrets(tenant, name, id, next, read_at)
+                .await?
+            {
+                return Ok(RotatedSecret {
+                    secret,
+                    version,
+                    old_works_until: Some(until),
+                });
+            }
+        }
+        Err(WebhookSourceError::ChangedMeanwhile(name.to_string()))
+    }
+
+    /// Store a new secret as the only one at `name`'s place `id`, over
+    /// whatever is there.
+    async fn only_version(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        id: Option<Uuid>,
+        version: u32,
+    ) -> Result<RotatedSecret, WebhookSourceError> {
         let secret = new_secret();
-        let at = secret_path(tenant, name, secret_id);
+        let only = StoredSecrets {
+            current: secret.clone(),
+            version,
+            old: Vec::new(),
+        };
+        let at = secret_path(tenant, name, id);
         self.secrets
             .write_secret(
                 &at.effective_mount(),
                 at.path(),
-                HashMap::from([(
-                    SECRET_FIELD.to_string(),
-                    SensitiveString::new(secret.clone()),
-                )]),
+                only.into_fields().map_err(|_| not_stored(name))?,
                 &AccessContext::system("aegis-webhook-sources"),
             )
             .await
-            .map_err(|_| {
-                WebhookSourceError::Unavailable(format!("the secret of {name} could not be stored"))
-            })?;
-        Ok(secret)
+            .map_err(|_| not_stored(name))?;
+        Ok(RotatedSecret {
+            secret,
+            version,
+            old_works_until: None,
+        })
+    }
+
+    /// The secrets at `name`'s place `id` as they are stored now, never from
+    /// the read cache, and the store's version they were read at; `None`
+    /// when there are none.
+    async fn stored_secrets(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        id: Option<Uuid>,
+    ) -> Result<Option<(StoredSecrets, u64)>, WebhookSourceError> {
+        let at = secret_path(tenant, name, id);
+        match self
+            .secrets
+            .read_secret_versioned(
+                &at.effective_mount(),
+                at.path(),
+                &AccessContext::system("aegis-webhook-sources"),
+            )
+            .await
+        {
+            Ok(read) => {
+                Ok(StoredSecrets::from_fields(&read.values).map(|stored| (stored, read.version)))
+            }
+            Err(SecretsError::SecretNotFound { .. }) => Ok(None),
+            Err(_) => Err(WebhookSourceError::Unavailable(format!(
+                "the secret of {name} could not be read, so nothing was changed"
+            ))),
+        }
+    }
+
+    /// Store `secrets` at `name`'s place `id` over the version `read_at`;
+    /// false, and nothing stored, when another process has written since.
+    async fn replace_secrets(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        id: Option<Uuid>,
+        secrets: StoredSecrets,
+        read_at: u64,
+    ) -> Result<bool, WebhookSourceError> {
+        let at = secret_path(tenant, name, id);
+        self.secrets
+            .write_secret_if_version(
+                &at.effective_mount(),
+                at.path(),
+                secrets.into_fields().map_err(|_| not_stored(name))?,
+                read_at,
+                &AccessContext::system("aegis-webhook-sources"),
+            )
+            .await
+            .map_err(|_| not_stored(name))
     }
 
     pub async fn get(
@@ -338,29 +595,36 @@ impl WebhookSourceService {
         }
     }
 
-    /// The secret kept at the place `source` names.
-    async fn secret_of(&self, source: &WebhookSource) -> Option<Vec<u8>> {
+    /// The secrets kept at the place `source` names that verify at
+    /// `now_unix`.
+    async fn secrets_of(&self, source: &WebhookSource, now_unix: i64) -> Vec<ActiveSecret> {
         let at = secret_path(&source.tenant_id, &source.name, source.secret_id);
-        let fields = self
-            .secrets
+        self.secrets
             .read_secret(
                 &at.effective_mount(),
                 at.path(),
                 &AccessContext::system("aegis-webhook-sources"),
             )
             .await
-            .ok()?;
-        fields
-            .get(SECRET_FIELD)
-            .map(|s| s.expose().as_bytes().to_vec())
+            .ok()
+            .and_then(|fields| StoredSecrets::from_fields(&fields))
+            .map(|stored| stored.active(now_unix))
+            .unwrap_or_default()
     }
 }
 
 #[async_trait]
 impl WebhookSecretProvider for WebhookSourceService {
-    async fn get_secret(&self, tenant_id: &TenantId, source_name: &str) -> Option<Vec<u8>> {
-        let source = self.source_to_verify(tenant_id, source_name).await?;
-        self.secret_of(&source).await
+    async fn active_secrets(
+        &self,
+        tenant_id: &TenantId,
+        source_name: &str,
+        now_unix: i64,
+    ) -> Vec<ActiveSecret> {
+        match self.source_to_verify(tenant_id, source_name).await {
+            Some(source) => self.secrets_of(&source, now_unix).await,
+            None => Vec::new(),
+        }
     }
 
     /// The source's own signed-timestamp setting (aegis-architecture
@@ -376,13 +640,20 @@ impl WebhookSecretProvider for WebhookSourceService {
     }
 }
 
-/// The sources one delivery is verified against. It remembers which secret of
-/// each was read, so that the delivery runs only as the owner that secret was
-/// made for: a new owner always comes with a new one.
+/// The sources one delivery is verified against. It remembers which secrets
+/// of each were read, so that the delivery runs only as the owner they were
+/// made for, a new owner always comes with a new one, and only while the one
+/// that verified it is stored.
 pub struct DeliverySources<'a> {
     sources: &'a WebhookSourceService,
-    /// The `secret_id` read, by tenant and source name.
-    read: Mutex<HashMap<(String, String), Option<Uuid>>>,
+    /// What was read, by tenant and source name.
+    read: Mutex<HashMap<(String, String), ReadSecrets>>,
+}
+
+/// The place a source's secrets were read at, and those that verified then.
+struct ReadSecrets {
+    secret_id: Option<Uuid>,
+    active: Vec<ActiveSecret>,
 }
 
 impl<'a> DeliverySources<'a> {
@@ -394,23 +665,35 @@ impl<'a> DeliverySources<'a> {
     }
 
     /// The source a verified delivery starts its run from, read now with its
-    /// owner. Refused when its secret is not the one the delivery was
-    /// verified with.
+    /// owner. `key_version` is the version of the secret that verified the
+    /// delivery. Refused when that secret is no longer one of the source's
+    /// in the store, which is asked itself, not the read cache.
     pub async fn verified(
         &self,
         tenant: &TenantId,
         name: &str,
+        key_version: u32,
     ) -> Result<WebhookSource, WebhookSourceError> {
+        let changed = || WebhookSourceError::ChangedMeanwhile(name.to_string());
         let source = self.sources.get(tenant, name).await?;
         let key = (tenant.as_str().to_string(), name.to_string());
-        let read = self
+        let used = self
             .read
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
-            .copied();
-        if read != Some(source.secret_id) {
-            return Err(WebhookSourceError::ChangedMeanwhile(name.to_string()));
+            .filter(|read| read.secret_id == source.secret_id)
+            .and_then(|read| read.active.iter().find(|a| a.version == key_version))
+            .map(|active| active.secret.clone())
+            .ok_or_else(changed)?;
+        let (stored, _) = self
+            .sources
+            .stored_secrets(tenant, name, source.secret_id)
+            .await?
+            .ok_or_else(changed)?;
+        let active = stored.active(Utc::now().timestamp());
+        if !active.iter().any(|a| a.secret == used) {
+            return Err(changed());
         }
         Ok(source)
     }
@@ -418,17 +701,26 @@ impl<'a> DeliverySources<'a> {
 
 #[async_trait]
 impl WebhookSecretProvider for DeliverySources<'_> {
-    async fn get_secret(&self, tenant_id: &TenantId, source_name: &str) -> Option<Vec<u8>> {
-        let source = self
-            .sources
-            .source_to_verify(tenant_id, source_name)
-            .await?;
+    async fn active_secrets(
+        &self,
+        tenant_id: &TenantId,
+        source_name: &str,
+        now_unix: i64,
+    ) -> Vec<ActiveSecret> {
+        let Some(source) = self.sources.source_to_verify(tenant_id, source_name).await else {
+            return Vec::new();
+        };
+        let active = self.sources.secrets_of(&source, now_unix).await;
         let key = (tenant_id.as_str().to_string(), source_name.to_string());
+        let read = ReadSecrets {
+            secret_id: source.secret_id,
+            active: active.clone(),
+        };
         self.read
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, source.secret_id);
-        self.sources.secret_of(&source).await
+            .insert(key, read);
+        active
     }
 
     async fn requires_timestamp(&self, tenant_id: &TenantId, source_name: &str) -> bool {

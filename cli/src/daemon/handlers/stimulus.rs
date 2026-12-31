@@ -518,12 +518,21 @@ async fn start_registered_delivery(
     use aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionUseCase as _;
     use aegis_orchestrator_core::application::webhook_source_service::WebhookSourceError;
     use aegis_orchestrator_core::domain::webhook_source::Delivery;
-    let registered = match read.verified(&guard.tenant_id, source).await {
+    let verified = read.verified(&guard.tenant_id, source, guard.key_version);
+    let registered = match verified.await {
         Ok(s) => s,
         Err(e @ WebhookSourceError::ChangedMeanwhile(_)) => {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": "source_changed", "message": e.to_string() })),
+            )
+                .into_response()
+        }
+        Err(WebhookSourceError::Unavailable(_) | WebhookSourceError::Repository(_)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "unavailable",
+                    "message": "the webhook source could not be read; send the delivery again" })),
             )
                 .into_response()
         }
@@ -969,6 +978,7 @@ mod unregistered_source_tests {
             tenant_id: aegis_orchestrator_core::domain::tenant::TenantId::consumer(),
             body: axum::body::Bytes::from_static(b"{}"),
             digest: "ab12".to_string(),
+            key_version: 1,
         };
         let id = "webhook:ci:consumer:d-1";
         for failed in [

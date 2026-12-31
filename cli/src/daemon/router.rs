@@ -246,6 +246,12 @@ pub(crate) fn create_router(
             post(crate::daemon::handlers::webhook_sources::rotate_webhook_source_secret_handler),
         )
         .route(
+            "/v1/webhook-sources/{name}/old-secrets",
+            delete(
+                crate::daemon::handlers::webhook_sources::end_old_webhook_source_secrets_handler,
+            ),
+        )
+        .route(
             "/v1/security/incidents",
             get(list_security_incidents_handler),
         )

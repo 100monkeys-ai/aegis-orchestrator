@@ -98,16 +98,30 @@ pub const WEBHOOK_TIMESTAMP_TOLERANCE_SECS: u64 = 300;
 // WebhookSecretProvider trait
 // ──────────────────────────────────────────────────────────────────────────────
 
+/// One secret of a source that verifies now, and its version: what a sender
+/// may name as `;keyid=<version>` beside its signature.
+#[derive(Clone)]
+pub struct ActiveSecret {
+    pub version: u32,
+    pub secret: Vec<u8>,
+}
+
 /// Provides HMAC secrets for webhook sources, keyed by `(tenant_id, source_name)`.
 ///
 /// Phase 1: [`EnvWebhookSecretProvider`] reads environment variables.
 /// Phase 2: Replace with OpenBao KV-backed implementation (ADR-034).
 #[async_trait]
 pub trait WebhookSecretProvider: Send + Sync {
-    /// Return the raw secret bytes for the given `(tenant, source)` pair.
+    /// The secrets of the given `(tenant, source)` pair that verify at
+    /// `now_unix`, the current one first (ADR-068 D3).
     ///
-    /// Returns `None` when no secret is configured for that pair.
-    async fn get_secret(&self, tenant_id: &TenantId, source_name: &str) -> Option<Vec<u8>>;
+    /// Empty when no secret is configured for that pair.
+    async fn active_secrets(
+        &self,
+        tenant_id: &TenantId,
+        source_name: &str,
+        now_unix: i64,
+    ) -> Vec<ActiveSecret>;
 
     /// Whether the `(tenant, source)` turned signed timestamps on (ITEM-14):
     /// its deliveries sign `"<ts>.<body>"` and carry `X-Aegis-Timestamp`.
@@ -135,13 +149,25 @@ fn env_token(s: &str) -> String {
 
 #[async_trait]
 impl WebhookSecretProvider for EnvWebhookSecretProvider {
-    async fn get_secret(&self, tenant_id: &TenantId, source_name: &str) -> Option<Vec<u8>> {
+    /// One secret, version 1.
+    async fn active_secrets(
+        &self,
+        tenant_id: &TenantId,
+        source_name: &str,
+        _now_unix: i64,
+    ) -> Vec<ActiveSecret> {
         let env_key = format!(
             "AEGIS_WEBHOOK_SECRET_{}_{}",
             env_token(tenant_id.as_str()),
             env_token(source_name)
         );
-        std::env::var(&env_key).ok().map(|s| s.into_bytes())
+        std::env::var(&env_key)
+            .map(|s| ActiveSecret {
+                version: 1,
+                secret: s.into_bytes(),
+            })
+            .into_iter()
+            .collect()
     }
 }
 
@@ -153,7 +179,8 @@ impl WebhookSecretProvider for EnvWebhookSecretProvider {
 pub enum WebhookAuthError {
     /// The `X-Aegis-Signature` header is absent.
     MissingSignature,
-    /// The header value is malformed (not `sha256=<hex>`).
+    /// The header value is malformed (not `sha256=<hex>`, with an optional
+    /// `;keyid=<version>`).
     MalformedSignature,
     /// The hex-encoded signature is not valid hex.
     InvalidHex,
@@ -219,7 +246,10 @@ impl std::fmt::Display for WebhookAuthError {
         match self {
             WebhookAuthError::MissingSignature => write!(f, "X-Aegis-Signature header is required"),
             WebhookAuthError::MalformedSignature => {
-                write!(f, "X-Aegis-Signature must be in the format 'sha256=<hex>'")
+                write!(
+                    f,
+                    "X-Aegis-Signature must be in the format 'sha256=<hex>', with an optional ';keyid=<version>'"
+                )
             }
             WebhookAuthError::InvalidHex => {
                 write!(f, "X-Aegis-Signature contains invalid hex encoding")
@@ -274,6 +304,8 @@ pub struct WebhookHmacGuard {
     /// The verified HMAC, hex: what a replay of this delivery is known by
     /// (ITEM-14). Unsigned headers play no part in it.
     pub digest: String,
+    /// The version of the secret that verified the HMAC (ADR-068 D3).
+    pub key_version: u32,
 }
 
 impl WebhookHmacGuard {
@@ -336,9 +368,21 @@ impl WebhookHmacGuard {
             .map_err(|_| WebhookAuthError::MalformedSignature)?
             .to_string();
 
-        let hex_sig = sig_header
+        // ADR-068 D3: a sender may name the version of the secret it signed
+        // with. It only narrows which secret is tried, so it needs no
+        // signature of its own.
+        let signed = sig_header
             .strip_prefix("sha256=")
             .ok_or(WebhookAuthError::MalformedSignature)?;
+        let (hex_sig, named_version) = match signed.split_once(";keyid=") {
+            Some((hex_sig, version)) => {
+                let version = version
+                    .parse::<u32>()
+                    .map_err(|_| WebhookAuthError::MalformedSignature)?;
+                (hex_sig, Some(version))
+            }
+            None => (signed, None),
+        };
 
         let expected_bytes = hex::decode(hex_sig).map_err(|_| WebhookAuthError::InvalidHex)?;
 
@@ -365,18 +409,17 @@ impl WebhookHmacGuard {
             .map_err(|e| WebhookAuthError::BodyReadError(e.to_string()))?;
 
         // ── Try every (tenant, source) secret with constant-time compare ─────
-        let mut matched: Option<(TenantId, Vec<u8>)> = None;
+        let mut matched: Option<(TenantId, u32, Vec<u8>)> = None;
         // Why a source that signs timestamps could not verify, answered when
         // no candidate matched (ITEM-14).
         let mut timestamp_refusal: Option<WebhookAuthError> = None;
         for tenant in candidate_tenants {
-            let secret = match provider.get_secret(tenant, &source).await {
-                Some(s) => s,
-                None => continue,
-            };
+            let secrets = provider.active_secrets(tenant, &source, now_unix).await;
+            if secrets.is_empty() {
+                continue;
+            }
 
-            let mut mac = HmacSha256::new_from_slice(&secret).expect("HMAC accepts any key length");
-            if provider.requires_timestamp(tenant, &source).await {
+            let signed_ts = if provider.requires_timestamp(tenant, &source).await {
                 // This source signs "<ts>.<body>": a missing, malformed or
                 // old timestamp cannot verify.
                 let Some(ts) = timestamp.as_deref() else {
@@ -390,20 +433,34 @@ impl WebhookHmacGuard {
                         continue;
                     }
                 }
-                mac.update(ts.as_bytes());
-                mac.update(b".");
-            }
-            mac.update(&body_bytes);
-            let computed = mac.finalize().into_bytes();
+                Some(ts)
+            } else {
+                None
+            };
 
-            let ct_match = computed.ct_eq(expected_bytes.as_slice());
-            if ct_match.unwrap_u8() == 1 && matched.is_none() {
-                matched = Some((tenant.clone(), computed.as_slice().to_vec()));
-                // Do not break: keep iteration count flat for timing.
+            for active in &secrets {
+                if named_version.is_some_and(|named| named != active.version) {
+                    continue;
+                }
+                let mut mac = HmacSha256::new_from_slice(&active.secret)
+                    .expect("HMAC accepts any key length");
+                if let Some(ts) = signed_ts {
+                    mac.update(ts.as_bytes());
+                    mac.update(b".");
+                }
+                mac.update(&body_bytes);
+                let computed = mac.finalize().into_bytes();
+
+                let ct_match = computed.ct_eq(expected_bytes.as_slice());
+                if ct_match.unwrap_u8() == 1 && matched.is_none() {
+                    let digest = computed.as_slice().to_vec();
+                    matched = Some((tenant.clone(), active.version, digest));
+                    // Do not break: keep iteration count flat for timing.
+                }
             }
         }
 
-        let (tenant_id, digest) = matched.ok_or_else(|| {
+        let (tenant_id, key_version, digest) = matched.ok_or_else(|| {
             warn!(
                 source = %source,
                 "Webhook HMAC signature verification failed for all candidate tenants"
@@ -414,6 +471,7 @@ impl WebhookHmacGuard {
         debug!(
             source = %source,
             tenant_id = %tenant_id,
+            key_version,
             body_len = body_bytes.len(),
             "Webhook HMAC verified"
         );
@@ -423,6 +481,7 @@ impl WebhookHmacGuard {
             tenant_id,
             body: body_bytes,
             digest: hex::encode(digest),
+            key_version,
         })
     }
 
@@ -561,20 +620,29 @@ mod tests {
         TenantId::from_realm_slug(slug).unwrap()
     }
 
+    /// The one secret the environment holds for `(tenant, source)`.
+    async fn env_secret(
+        provider: &EnvWebhookSecretProvider,
+        tenant: &str,
+        source: &str,
+    ) -> Option<Vec<u8>> {
+        let mut secrets = provider.active_secrets(&ten(tenant), source, 0).await;
+        assert!(secrets.len() <= 1);
+        secrets.pop().map(|active| active.secret)
+    }
+
     #[tokio::test]
     async fn env_provider_returns_none_for_missing_var() {
         let provider = EnvWebhookSecretProvider;
-        let result = provider
-            .get_secret(&ten("u-nonexistent"), "nonexistent-source-xyz")
-            .await;
-        assert!(result.is_none());
+        let result = env_secret(&provider, "u-nonexistent", "nonexistent-source-xyz").await;
+        assert_eq!(result, None);
     }
 
     #[tokio::test]
     async fn env_provider_normalises_tenant_and_source() {
         std::env::set_var("AEGIS_WEBHOOK_SECRET_U_TENANT_X_MY_SOURCE", "test-secret");
         let provider = EnvWebhookSecretProvider;
-        let result = provider.get_secret(&ten("u-tenant-x"), "my-source").await;
+        let result = env_secret(&provider, "u-tenant-x", "my-source").await;
         assert_eq!(result, Some(b"test-secret".to_vec()));
         std::env::remove_var("AEGIS_WEBHOOK_SECRET_U_TENANT_X_MY_SOURCE");
     }
@@ -587,12 +655,10 @@ mod tests {
         std::env::set_var("AEGIS_WEBHOOK_SECRET_U_TENANT_A_SHARED_SRC", "secret-a");
         std::env::set_var("AEGIS_WEBHOOK_SECRET_U_TENANT_B_SHARED_SRC", "secret-b");
         let provider = EnvWebhookSecretProvider;
-        let a = provider
-            .get_secret(&ten("u-tenant-a"), "shared-src")
+        let a = env_secret(&provider, "u-tenant-a", "shared-src")
             .await
             .unwrap();
-        let b = provider
-            .get_secret(&ten("u-tenant-b"), "shared-src")
+        let b = env_secret(&provider, "u-tenant-b", "shared-src")
             .await
             .unwrap();
         assert_eq!(a, b"secret-a".to_vec());
@@ -820,8 +886,16 @@ mod tests {
 
     #[async_trait]
     impl WebhookSecretProvider for OneSecret {
-        async fn get_secret(&self, _tenant_id: &TenantId, _source_name: &str) -> Option<Vec<u8>> {
-            Some(self.secret.to_vec())
+        async fn active_secrets(
+            &self,
+            _tenant_id: &TenantId,
+            _source_name: &str,
+            _now_unix: i64,
+        ) -> Vec<ActiveSecret> {
+            vec![ActiveSecret {
+                version: 1,
+                secret: self.secret.to_vec(),
+            }]
         }
         async fn requires_timestamp(&self, _tenant_id: &TenantId, _source_name: &str) -> bool {
             self.signed_timestamp
@@ -1052,6 +1126,40 @@ mod tests {
             WebhookAuthError::StaleTimestamp.into_response().status(),
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    /// ADR-068 D3: `;keyid=` names a version by its number, and anything
+    /// else after the signature is refused. A provider with one secret has
+    /// version 1.
+    #[tokio::test]
+    async fn a_signature_may_name_its_key_version_and_nothing_else() {
+        let provider = OneSecret {
+            secret: b"versioned",
+            signed_timestamp: false,
+        };
+        let body = b"payload";
+        let sig = compute_webhook_signature(body, b"versioned");
+        let sent = |tail: &str| {
+            delivery(
+                "/v1/webhooks/ci",
+                &[("X-Aegis-Signature", format!("{sig}{tail}"))],
+                body,
+            )
+        };
+        let tenants = [ten("u-versions")];
+
+        let named = WebhookHmacGuard::from_request(sent(";keyid=1"), &provider, &tenants).await;
+        assert_eq!(named.expect("version 1 verifies").key_version, 1);
+        let other = WebhookHmacGuard::from_request(sent(";keyid=2"), &provider, &tenants).await;
+        assert!(matches!(other, Err(WebhookAuthError::InvalidSignature)));
+        for tail in [";keyid=", ";keyid=one", ";keyid=-1", ";keyid=1;x=2"] {
+            let refused = WebhookHmacGuard::from_request(sent(tail), &provider, &tenants).await;
+            assert!(
+                matches!(refused, Err(WebhookAuthError::MalformedSignature)),
+                "{tail}: {:?}",
+                refused.err()
+            );
+        }
     }
 
     /// ITEM-14: a source that did not opt in keeps working as before, with

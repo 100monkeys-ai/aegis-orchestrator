@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use aegis_orchestrator_core::application::vault_delete_outbox::{VaultDeleteDrain, LATE_WRITE};
 use aegis_orchestrator_core::application::webhook_source_service::{
-    secret_path, WebhookSourceService,
+    secret_path, OldSecrets, WebhookSourceService,
 };
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::schedule::ScheduleOwner;
@@ -190,10 +190,12 @@ impl World {
         fields.get("secret").map(|s| s.expose().to_string())
     }
 
-    /// The secret a delivery to `gh` is verified with.
+    /// The current secret a delivery to `gh` is verified with.
     async fn verifies_with(&self) -> Option<String> {
-        let secret = self.service.get_secret(&self.tenant, "gh").await?;
-        Some(String::from_utf8(secret).unwrap())
+        let now = Utc::now().timestamp();
+        let secrets = self.service.active_secrets(&self.tenant, "gh", now).await;
+        let current = secrets.into_iter().next()?;
+        Some(String::from_utf8(current.secret).unwrap())
     }
 
     async fn owed(&self) -> i64 {
@@ -301,9 +303,10 @@ async fn a_source_stored_before_the_migration_keeps_verifying() {
 
     let rotated = w
         .service
-        .rotate_secret(&w.tenant, "gh", &person(DAVE))
+        .rotate_secret(&w.tenant, "gh", &person(DAVE), OldSecrets::KeepForGrace)
         .await
-        .expect("Dave rotates it");
+        .expect("Dave rotates it")
+        .secret;
     assert_eq!(w.held(&place).await.as_ref(), Some(&rotated));
     assert_eq!(w.verifies_with().await, Some(rotated));
     assert_eq!(w.owed().await, 0);

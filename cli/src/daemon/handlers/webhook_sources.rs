@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use axum::{
+    body::Bytes,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::IntoResponse,
@@ -18,7 +19,7 @@ use serde_json::json;
 
 use crate::daemon::state::AppState;
 use aegis_orchestrator_core::application::webhook_source_service::{
-    WebhookSourceError, WebhookSourceService,
+    OldSecrets, RotatedSecret, WebhookSourceError, WebhookSourceService,
 };
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
@@ -127,19 +128,151 @@ pub(crate) async fn delete_webhook_source_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// A new secret, answered once; the old one stops verifying. Only the
-/// source's owner, or a team's owner or an admin, rotates it: a delivery
-/// signed with it runs as the owner (aegis-architecture ITEM-214).
+/// Whether a rotation keeps the old secret for its day: yes, unless the body
+/// says `{"keep_old_secret": false}`. An unknown field is refused, so nobody
+/// takes a secret for ended by a misspelt one.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotateBody {
+    keep_old_secret: Option<bool>,
+}
+
+fn old_secrets(body: &[u8]) -> Result<OldSecrets, Answer> {
+    let asked = if body.is_empty() {
+        RotateBody::default()
+    } else {
+        // Not serde's own text: it repeats what was sent.
+        serde_json::from_slice(body).map_err(|_| {
+            let why = "the body may hold one field, keep_old_secret, which is true or false";
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "webhook_source", "message": why })),
+            )
+        })?
+    };
+    Ok(match asked.keep_old_secret {
+        Some(false) => OldSecrets::End,
+        _ => OldSecrets::KeepForGrace,
+    })
+}
+
+fn rotated_view(name: &str, rotated: &RotatedSecret) -> serde_json::Value {
+    let until = rotated.old_works_until.map(|t| t.to_rfc3339());
+    let old = match &until {
+        Some(until) => format!(
+            "The previous one verifies until {until}; DELETE /v1/webhook-sources/{name}/old-secrets ends it now."
+        ),
+        None => "The previous one no longer verifies.".to_string(),
+    };
+    json!({
+        "name": name,
+        "secret": rotated.secret,
+        "version": rotated.version,
+        "old_secret_works_until": until,
+        "secret_note": format!("Shown once. Set it as the sender's webhook secret. {old}"),
+    })
+}
+
+/// A new secret, answered once with the time until which the old one still
+/// verifies. Only the source's owner, or a team's owner or an admin, rotates
+/// it: a delivery signed with it runs as the owner (aegis-architecture
+/// ITEM-214).
 pub(crate) async fn rotate_webhook_source_secret_handler(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<TenantId>,
     Extension(identity): Extension<UserIdentity>,
     Path(name): Path<String>,
+    body: Bytes,
 ) -> Result<impl IntoResponse, Answer> {
-    let secret = service(&state)?
-        .rotate_secret(&tenant, &name, &identity)
+    let old = old_secrets(&body)?;
+    let rotated = service(&state)?
+        .rotate_secret(&tenant, &name, &identity, old)
         .await
         .map_err(refused)?;
-    Ok(Json(json!({ "name": name, "secret": secret,
-        "secret_note": "Shown once. Set it as the sender's webhook secret; the previous one no longer verifies." })))
+    Ok(Json(rotated_view(&name, &rotated)))
+}
+
+/// End the old secrets of a source now, for whoever may rotate it. The
+/// current one stays.
+pub(crate) async fn end_old_webhook_source_secrets_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<TenantId>,
+    Extension(identity): Extension<UserIdentity>,
+    Path(name): Path<String>,
+) -> Result<impl IntoResponse, Answer> {
+    service(&state)?
+        .end_old_secrets(&tenant, &name, &identity)
+        .await
+        .map_err(refused)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rotation keeps the old secret for its day unless the caller says
+    /// not to, and a body it does not understand changes nothing: a person
+    /// who ends a secret must not be told yes to a misspelt field.
+    #[test]
+    fn a_rotation_reads_whether_the_old_secret_is_kept() {
+        assert_eq!(old_secrets(b"").unwrap(), OldSecrets::KeepForGrace);
+        assert_eq!(old_secrets(b"{}").unwrap(), OldSecrets::KeepForGrace);
+        let keep = old_secrets(br#"{"keep_old_secret": true}"#).unwrap();
+        assert_eq!(keep, OldSecrets::KeepForGrace);
+        let end = old_secrets(br#"{"keep_old_secret": false}"#).unwrap();
+        assert_eq!(end, OldSecrets::End);
+        for body in [
+            r#"{"keep_old_secrets": false}"#,
+            r#"{"keep_old_secret": "false"}"#,
+            "no",
+        ] {
+            let (status, _) = old_secrets(body.as_bytes()).unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+    }
+
+    /// The refusal is a fixed sentence and does not repeat what was sent.
+    #[test]
+    fn a_refused_rotation_body_is_not_repeated() {
+        for body in [
+            r#"{"keep_old_secret": "what-was-sent"}"#,
+            r#"{"what-was-sent": true}"#,
+        ] {
+            let (_, Json(answer)) = old_secrets(body.as_bytes()).unwrap_err();
+            let text = answer.to_string();
+            assert!(text.contains("keep_old_secret"), "{text}");
+            assert!(!text.contains("what-was-sent"), "{text}");
+        }
+    }
+
+    /// The person is told until when the old secret works, or that it does
+    /// not any more.
+    #[test]
+    fn a_rotation_says_until_when_the_old_secret_works() {
+        let until = chrono::DateTime::from_timestamp(1_766_400_000, 0).unwrap();
+        let answer = |old_works_until| {
+            rotated_view(
+                "ci",
+                &RotatedSecret {
+                    secret: "new".to_string(),
+                    version: 2,
+                    old_works_until,
+                },
+            )
+        };
+
+        let kept = answer(Some(until));
+        assert_eq!(kept["secret"], "new");
+        assert_eq!(kept["version"], 2);
+        assert_eq!(kept["old_secret_works_until"], until.to_rfc3339());
+        let note = kept["secret_note"].as_str().unwrap();
+        assert!(note.contains(&until.to_rfc3339()), "{note}");
+        assert!(note.contains("/v1/webhook-sources/ci/old-secrets"), "{note}");
+
+        let ended = answer(None);
+        assert!(ended["old_secret_works_until"].is_null());
+        let note = ended["secret_note"].as_str().unwrap();
+        assert!(note.contains("no longer verifies"), "{note}");
+    }
 }
