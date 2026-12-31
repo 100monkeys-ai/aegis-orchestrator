@@ -9,8 +9,8 @@
 //! as long as the run it follows. What is still open when the time is up is
 //! left behind.
 
-use std::future::{Future, IntoFuture};
-use std::net::SocketAddr;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -25,11 +25,14 @@ use tokio::sync::watch;
 use tokio::time::{timeout_at, Instant};
 use tracing::{info, warn};
 
+use super::connections::{serve, Connections};
+
 /// Serve `app` on `listener` until `signal`, then stop within `share`:
 /// `drain` is given that time, and the requests still open have the same.
 pub(crate) async fn serve_until_stopped<D, F>(
     listener: TcpListener,
     app: Router,
+    connections: Arc<Connections>,
     signal: impl Future<Output = ()> + Send + 'static,
     share: Duration,
     drain: D,
@@ -41,17 +44,10 @@ where
     let (stop, stopping) = watch::channel(false);
     let (end_streams, drained) = watch::channel(false);
     let app = app.layer(from_fn_with_state(drained, end_stream_when_drained));
-    // Each request carries its socket peer (`ConnectInfo`): the token
-    // exchange keys its refusals on the address core can trust.
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(is_set(stopping))
-    .into_future();
+    let server = serve(listener, app, connections, is_set(stopping));
     tokio::pin!(server);
     tokio::select! {
-        served = &mut server => return served,
+        () = &mut server => return Ok(()),
         () = signal => {}
     }
 
@@ -63,16 +59,13 @@ where
         end_streams.send_replace(true);
     };
     let (served, ()) = tokio::join!(timeout_at(deadline, &mut server), work);
-    match served {
-        Ok(served) => served,
-        Err(_) => {
-            warn!(
-                share_secs = share.as_secs(),
-                "Requests were still open when the stop time was up; they are cut off"
-            );
-            Ok(())
-        }
+    if served.is_err() {
+        warn!(
+            share_secs = share.as_secs(),
+            "Requests were still open when the stop time was up; they are cut off"
+        );
     }
+    Ok(())
 }
 
 /// Wait until `flag` is set, or its sender is gone.
@@ -125,7 +118,7 @@ async fn end_stream_when_drained(
 
 #[cfg(test)]
 mod tests {
-    use super::serve_until_stopped;
+    use super::{serve_until_stopped, Connections};
     use axum::response::sse::{Event, Sse};
     use axum::routing::get;
     use axum::Router;
@@ -160,7 +153,15 @@ mod tests {
         let signal = async move {
             let _ = stopped.await;
         };
-        let serving = tokio::spawn(serve_until_stopped(listener, app, signal, share, drain));
+        let connections = Connections::new(Default::default(), Arc::default());
+        let serving = tokio::spawn(serve_until_stopped(
+            listener,
+            app,
+            connections,
+            signal,
+            share,
+            drain,
+        ));
         Node {
             addr,
             stop,

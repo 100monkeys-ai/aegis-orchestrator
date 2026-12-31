@@ -2578,6 +2578,7 @@ mod tests {
                 force_deploy_builtins: None,
                 max_execution_list_limit: None,
                 billing: None,
+                http_connections: Default::default(),
                 zaru: None,
                 oauth_providers: Vec::new(),
                 goals: crate::domain::node_config::GoalsConfig::default(),

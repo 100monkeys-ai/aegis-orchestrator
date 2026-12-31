@@ -11,7 +11,7 @@
 //!
 //! `X-Forwarded-For` is never read: any client can send one.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::str::FromStr;
 
 /// One CIDR block, e.g. `10.0.0.0/8` or `fd00::/8`. A bare address is a
@@ -64,6 +64,19 @@ pub fn canonical(ip: IpAddr) -> IpAddr {
             .to_ipv4_mapped()
             .map(IpAddr::V4)
             .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// What a limit for one address counts `ip` as: an IPv4 address itself, an
+/// IPv6 address its /64 network. One connection to the internet has a whole
+/// /64, so its single addresses would each have a limit of their own.
+pub fn counted_as(ip: IpAddr) -> IpAddr {
+    match canonical(ip) {
+        IpAddr::V6(v6) => {
+            let [a, b, c, d, ..] = v6.segments();
+            Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0).into()
+        }
         v4 => v4,
     }
 }
@@ -177,6 +190,16 @@ mod tests {
             trusted_client_address(peer, Some("203.0.113.9, 10.0.0.1"), &private_ranges()),
             peer
         );
+    }
+
+    #[test]
+    fn an_ipv6_address_counts_with_its_network() {
+        let counted = |address: &str| counted_as(address.parse().unwrap()).to_string();
+        assert_eq!(counted("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::");
+        assert_eq!(counted("2001:db8:1:2::9"), "2001:db8:1:2::");
+        assert_eq!(counted("2001:db8:1:3::9"), "2001:db8:1:3::");
+        assert_eq!(counted("203.0.113.9"), "203.0.113.9");
+        assert_eq!(counted("::ffff:203.0.113.9"), "203.0.113.9");
     }
 
     #[test]

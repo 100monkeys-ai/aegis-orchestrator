@@ -30,6 +30,7 @@ mod bounded_output;
 pub mod client;
 pub(crate) mod cluster_helpers;
 pub(crate) mod cluster_membership;
+pub(crate) mod connections;
 pub(crate) mod container_helpers;
 #[cfg(test)]
 mod credential_log_tests;

@@ -3954,6 +3954,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         )
         .map_err(|e| anyhow::anyhow!("spec.workload_identity.{e}"))?,
     );
+    let http_proxies = trusted_proxies.clone();
     if let Some(pool) = db_pool.as_ref() {
         let api_origin = match config.spec.workload_identity.api_origin.as_deref() {
             Some(raw) => {
@@ -6632,6 +6633,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     crate::daemon::stop::serve_until_stopped(
         listener,
         app,
+        crate::daemon::connections::Connections::new(
+            config.spec.http_connections.clone(),
+            http_proxies,
+        ),
         shutdown_signal(),
         stop_time,
         |share| async move {

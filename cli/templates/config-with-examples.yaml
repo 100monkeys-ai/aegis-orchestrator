@@ -680,6 +680,18 @@ spec:
     # cannot be met (D5).
     cannot_be_met_max_feasibility: 0.2
 
+  # The connections the HTTP server holds open. Omit the block for these
+  # defaults.
+  http_connections:
+    # The most one address holds at a time; more are closed. The proxies of
+    # workload_identity.trusted_proxies are not counted: name yours there, or
+    # all who come through it share this number. Each can take up to 64 KiB of
+    # memory while its headers arrive.
+    per_address: 8192
+    # Seconds a connection may take to send a request's headers, the wait for
+    # the next request included.
+    headers_within_secs: 120
+
   grpc_auth:
     enabled: true
     # Methods served without a token, each as the full path gRPC serves it

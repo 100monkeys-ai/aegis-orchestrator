@@ -289,6 +289,10 @@ pub struct NodeConfigSpec {
     #[serde(default)]
     pub goals: GoalsConfig,
 
+    /// The connections the HTTP server holds open. Absent: its defaults.
+    #[serde(default)]
+    pub http_connections: HttpConnectionLimits,
+
     /// `spec.vault` (AEGIS ADR-150 V10): which confidential clients may keep
     /// the secrets of their own sessions in the vault. Absent, none may.
     #[serde(default)]
@@ -343,6 +347,46 @@ impl AppConnectionsConfig {
         if !plain {
             anyhow::bail!(
                 "spec.app_connections.token_address must be an https address without a user, a query or a fragment"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `spec.http_connections`: the connections the daemon's HTTP server holds
+/// open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpConnectionLimits {
+    /// The most one address holds at a time, an IPv6 address counted with
+    /// its /64 network. The proxies of
+    /// `spec.workload_identity.trusted_proxies` are not counted. Default 8192:
+    /// many senders can arrive from one address.
+    pub per_address: usize,
+    /// How long a connection may take to send a request's headers, the wait
+    /// for the next request included. Default 120, longer than HTTP clients
+    /// keep an unused connection, so that they close it and not the node.
+    pub headers_within_secs: u64,
+}
+
+impl Default for HttpConnectionLimits {
+    fn default() -> Self {
+        Self {
+            per_address: 8192,
+            headers_within_secs: 120,
+        }
+    }
+}
+
+impl HttpConnectionLimits {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.per_address == 0 {
+            anyhow::bail!("spec.http_connections.per_address must be at least 1");
+        }
+        if !(1..=600).contains(&self.headers_within_secs) {
+            anyhow::bail!(
+                "spec.http_connections.headers_within_secs must be between 1 and 600, got {}",
+                self.headers_within_secs
             );
         }
         Ok(())
@@ -3344,6 +3388,7 @@ impl Default for NodeConfigSpec {
             zaru: None,
             oauth_providers: Vec::new(),
             goals: GoalsConfig::default(),
+            http_connections: HttpConnectionLimits::default(),
             vault: VaultConfig::default(),
             workload_identity: WorkloadIdentityConfig::default(),
             app_connections: AppConnectionsConfig::default(),
@@ -3757,6 +3802,7 @@ impl NodeConfigManifest {
         }
 
         self.spec.goals.validate()?;
+        self.spec.http_connections.validate()?;
         self.spec.event_bus.validate()?;
 
         // AEGIS ADR-164 W1: the API origin a trusted issuer's audience names.
@@ -4177,6 +4223,7 @@ mod tests {
                 zaru: None,
                 oauth_providers: Vec::new(),
                 goals: GoalsConfig::default(),
+                http_connections: HttpConnectionLimits::default(),
                 vault: VaultConfig::default(),
                 workload_identity: WorkloadIdentityConfig::default(),
                 app_connections: AppConnectionsConfig::default(),
@@ -5315,6 +5362,27 @@ goals:
 
         let misspelt = serde_yaml::from_str::<VaultConfig>("client_secrets_clients: [zaru-web]\n");
         assert!(misspelt.is_err(), "a misspelt key was accepted");
+    }
+
+    #[test]
+    fn a_node_can_change_how_many_connections_it_holds_open() {
+        let absent: HttpConnectionLimits = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(NodeConfigSpec::default().http_connections, absent);
+        assert_eq!(absent.per_address, 8192);
+        absent.validate().unwrap();
+        let more: HttpConnectionLimits = serde_yaml::from_str("per_address: 20000").unwrap();
+        assert_eq!(more.per_address, 20_000);
+        assert_eq!(more.headers_within_secs, absent.headers_within_secs);
+        more.validate().unwrap();
+        for wrong in [
+            "per_address: 0",
+            "headers_within_secs: 0",
+            "headers_within_secs: 601",
+        ] {
+            let limits: HttpConnectionLimits = serde_yaml::from_str(wrong).unwrap();
+            assert!(limits.validate().is_err(), "{wrong}");
+        }
+        assert!(serde_yaml::from_str::<HttpConnectionLimits>("limit: 9").is_err());
     }
 
     /// zaru ITEM-1466: the bus holds 1000 events unless the node says more,

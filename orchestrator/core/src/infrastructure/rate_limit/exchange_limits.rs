@@ -9,7 +9,8 @@
 //! - exchanges per issuer (`iss`, across every tenant trusting it): 600 a
 //!   minute;
 //! - refusals per client address: 20 a minute. The address is the one core
-//!   can trust ([`crate::domain::client_address`]); an address over its
+//!   can trust ([`crate::domain::client_address`]), an IPv6 address counted
+//!   with its /64 network; an address over its
 //!   budget is answered `rate_limited` without its request being read, for
 //!   the time one refusal takes to come back (3 s);
 //! - calls per issued machine token (reads, and later attests): 30 a
@@ -25,6 +26,8 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
+
+use crate::domain::client_address::counted_as;
 
 pub const EXCHANGES_PER_TENANT_PER_MINUTE: u32 = 60;
 pub const EXCHANGE_BURST_PER_TENANT: u32 = 10;
@@ -77,6 +80,7 @@ impl ExchangeRateLimits {
     /// Whether `client` has spent its refusal budget and is answered
     /// `rate_limited` before its request is read.
     pub fn client_held(&self, client: IpAddr) -> bool {
+        let client = counted_as(client);
         match self.held.get(&client).map(|until| *until) {
             Some(until) if until > Instant::now() => true,
             Some(_) => {
@@ -90,6 +94,7 @@ impl ExchangeRateLimits {
     /// Count one refusal against `client`. `false` when its budget was
     /// already spent: this refusal is answered `rate_limited` instead.
     pub fn record_refusal(&self, client: IpAddr) -> bool {
+        let client = counted_as(client);
         trim(&self.refusals);
         if self.refusals.check_key(&client).is_ok() {
             return true;
@@ -178,6 +183,18 @@ mod tests {
         assert!(!limits.record_refusal(client), "the 21st refusal");
         assert!(limits.client_held(client));
         assert!(!limits.client_held("203.0.113.10".parse().unwrap()));
+    }
+
+    #[test]
+    fn the_addresses_of_one_ipv6_network_share_their_refusals() {
+        let limits = ExchangeRateLimits::new();
+        let address = |last: u16| IpAddr::from([0x2001, 0xdb8, 1, 2, 0, 0, 0, last]);
+        for i in 0..20 {
+            assert!(limits.record_refusal(address(i)), "refusal {i}");
+        }
+        assert!(!limits.record_refusal(address(20)), "the 21st refusal");
+        assert!(limits.client_held(address(21)));
+        assert!(!limits.client_held("2001:db8:1:3::1".parse().unwrap()));
     }
 
     #[test]
