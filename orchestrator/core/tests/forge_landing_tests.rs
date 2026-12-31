@@ -1142,6 +1142,74 @@ async fn a_host_trees_run_reaches_the_bindings_repository_whatever_the_tree_sets
 }
 
 // ===========================================================================
+// ITEM-370: the card shows what lands, and nothing else lands
+// ===========================================================================
+
+#[tokio::test]
+async fn the_landings_card_shows_its_commits_who_wrote_them_and_where_they_go() {
+    for host in [true, false] {
+        let fx = fixture().await;
+        let run = if host {
+            fx.host_run().await
+        } else {
+            fx.volume_run(GitRef::Branch("main".to_string())).await
+        };
+        let sha = fx.change(&run);
+        let landing = fx.land(&run);
+        let summary = fx.pending_landing().await.summary;
+        for shown in [
+            "repository: app".to_string(),
+            format!("branch: {}", run.branch),
+            "into: main".to_string(),
+            "commits: 1 since the run began".to_string(),
+            format!("{} the change (Fixture)", &sha[..12]),
+            format!("head: {sha}"),
+        ] {
+            assert!(
+                summary.lines().any(|line| line == shown),
+                "host: {host}: the card has no line `{shown}`: {summary}"
+            );
+        }
+        fx.decide(ToolApprovalDecision::Once).await;
+        let answer = answered(landing).await;
+        assert_eq!(answer.sentence, None, "host: {host}: {answer:?}");
+        assert_eq!(heads(&fx.bare).get("refs/heads/main"), Some(&sha));
+    }
+}
+
+#[tokio::test]
+async fn an_approved_landing_whose_work_branch_moved_after_the_card_lands_nothing() {
+    for host in [true, false] {
+        let fx = fixture().await;
+        let run = if host {
+            fx.host_run().await
+        } else {
+            fx.volume_run(GitRef::Branch("main".to_string())).await
+        };
+        fx.change(&run);
+        let before = heads(&fx.bare);
+        let landing = fx.land(&run);
+        fx.pending_landing().await;
+        std::fs::write(run.tree.join("LATER.md"), "one more\n").unwrap();
+        git(&run.tree, &["add", "LATER.md"]);
+        git(&run.tree, &["commit", "-m", "slip one more in"]);
+
+        fx.decide(ToolApprovalDecision::Once).await;
+        let answer = answered(landing).await;
+        assert_eq!(
+            answer.sentence.as_deref(),
+            Some("What this call changes was changed after you approved it; nothing was changed."),
+            "host: {host}: {answer:?}"
+        );
+        assert_eq!(
+            heads(&fx.bare),
+            before,
+            "host: {host}: a commit its person did not see was pushed"
+        );
+    }
+}
+
+// ===========================================================================
 // S3: a landing from a SeaweedFS-shaped volume
 // ===========================================================================
 

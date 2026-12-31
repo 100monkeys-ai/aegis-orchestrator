@@ -308,6 +308,49 @@ pub struct ApprovalDeclaration {
 pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
     // A secret's write shows its value's length and fingerprint, never the
     // value, which the stored call does not carry.
+    // AEGIS ADR-151: a push shows the commits it sends, and a merge the pull
+    // request it merges, each as core read it before the gate.
+    ApprovalDeclaration {
+        tool: "aegis.git.push",
+        binding_argument: None,
+        approval_summary: Some(&[
+            "repository",
+            "remote_url",
+            "remote",
+            "branch",
+            "commits",
+            "head",
+        ]),
+    },
+    ApprovalDeclaration {
+        tool: "aegis.git.land",
+        binding_argument: None,
+        approval_summary: Some(&[
+            "repository",
+            "remote_url",
+            "branch",
+            "into",
+            "commits",
+            "head",
+        ]),
+    },
+    ApprovalDeclaration {
+        tool: "github.merge_pull_request",
+        binding_argument: None,
+        approval_summary: Some(&[
+            "owner",
+            "repo",
+            "pullNumber",
+            "title",
+            "from",
+            "into",
+            "merges",
+            "url",
+            "merge_method",
+            "commit_title",
+            "commit_message",
+        ]),
+    },
     ApprovalDeclaration {
         tool: "aegis.secret.write",
         binding_argument: None,

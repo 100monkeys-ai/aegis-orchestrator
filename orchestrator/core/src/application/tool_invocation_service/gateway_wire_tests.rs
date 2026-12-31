@@ -112,6 +112,9 @@ struct StubGateway {
     /// after this long: a remote server that is slow to enumerate, inside
     /// the orchestrator's listing timeout.
     slow_bound_listings: Option<std::time::Duration>,
+    /// Set at any time, shared by every clone: what `pull_request_read`
+    /// answers, in place of `answer`.
+    pull_request: Arc<StdMutex<Option<Value>>>,
     received: Arc<StdMutex<Received>>,
 }
 
@@ -128,6 +131,7 @@ impl StubGateway {
             own_refusal_now: Arc::new(StdMutex::new(None)),
             registered_refusal_now: Arc::new(StdMutex::new(None)),
             slow_bound_listings: None,
+            pull_request: Arc::new(StdMutex::new(None)),
             received: Arc::new(StdMutex::new(Received::default())),
         }
     }
@@ -345,7 +349,16 @@ impl GrpcGatewayInvocationService for StubGateway {
         &self,
         req: tonic::Request<PbInvokeToolRequest>,
     ) -> Result<tonic::Response<InvokeToolResponse>, tonic::Status> {
-        self.received.lock().unwrap().tools.push(req.into_inner());
+        let call = req.into_inner();
+        let read = call.tool == "pull_request_read";
+        self.received.lock().unwrap().tools.push(call);
+        let pull_request = self.pull_request.lock().unwrap().clone();
+        if let Some(result) = pull_request.filter(|_| read) {
+            return Ok(tonic::Response::new(InvokeToolResponse {
+                result_json: result.to_string(),
+                grounding_json: self.grounding_json.clone(),
+            }));
+        }
         self.answer(|result_json| InvokeToolResponse {
             result_json,
             grounding_json: self.grounding_json.clone(),
@@ -5673,6 +5686,188 @@ async fn a_conversations_gated_call_stores_its_contexts_and_its_approved_rerun_s
         vec![GITHUB_CHOSEN.to_string()],
         "the approved re-run did not send the chosen binding's credential"
     );
+}
+
+const MERGE: &str = "github.merge_pull_request";
+
+/// A pull request as GitHub's server answers it, with `changed` in place of
+/// its own fields.
+fn pull_request(changed: Value) -> Value {
+    let mut read = json!({
+        "number": 7,
+        "title": "Mend the sign-in",
+        "state": "open",
+        "html_url": "https://github.com/acme/app/pull/7",
+        "head": {"ref": "mend-sign-in", "sha": "a".repeat(40), "repo": {"full_name": "acme/app"}},
+        "base": {"ref": "main", "sha": "c".repeat(40), "repo": {"full_name": "acme/app"}},
+        "commits": 3,
+        "changed_files": 5,
+        "additions": 120,
+        "deletions": 8,
+    });
+    for (name, value) in changed.as_object().unwrap() {
+        read[name] = value.clone();
+    }
+    json!({"content": [{"type": "text", "text": read.to_string()}], "isError": false})
+}
+
+/// A conversation's merge of pull request 7, held at the gate, the model
+/// calling it something else.
+async fn a_held_merge(h: &Harness, vault: &Vault) -> Result<Value, SealSessionError> {
+    let chosen = github_bindings(vault, &h.tenant).await;
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), &["*"])
+        .await;
+    h.service
+        .invoke_tool_with_meta(
+            &RouteEnvelope {
+                token: token.into(),
+                tool: MERGE.to_string(),
+                args: json!({
+                    "owner": "acme",
+                    "repo": "app",
+                    "pullNumber": 7,
+                    "merge_method": "squash",
+                    "title": "A typo",
+                    "expectedHeadSha": "0".repeat(40),
+                }),
+                nonce: uuid::Uuid::new_v4().to_string(),
+            },
+            Some(&json!({ "contexts": { GITHUB: chosen.0.to_string() } })),
+        )
+        .await
+}
+
+/// The arguments of each merge the stub gateway received.
+fn merges_received(stub: &StubGateway) -> Vec<Value> {
+    stub.received
+        .lock()
+        .unwrap()
+        .tools
+        .iter()
+        .filter(|call| call.tool == "merge_pull_request")
+        .map(|call| serde_json::from_str(&call.arguments_json).unwrap())
+        .collect()
+}
+
+/// AEGIS ADR-151: the card of a merge shows the pull request as GitHub has
+/// it, read with the person's chosen credential, and the approved merge
+/// names the commit the card showed and nothing GitHub's tool does not take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merges_card_shows_the_pull_request_and_the_approved_merge_names_its_head() {
+    let stub = StubGateway::new(vec![], remote_result());
+    *stub.pull_request.lock().unwrap() = Some(pull_request(json!({})));
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let (h, approvals) = approving_github_harness(&url, &tls, &vault, None).await;
+
+    let answer = a_held_merge(&h, &vault).await.expect("the gate answers");
+    assert_eq!(answer["status"], "approval_pending", "{answer}");
+    let row = the_stored_row(&approvals.1, &h.tenant).await;
+    for shown in [
+        "owner: acme".to_string(),
+        "repo: app".to_string(),
+        "pullNumber: 7".to_string(),
+        "title: Mend the sign-in".to_string(),
+        "from: mend-sign-in".to_string(),
+        "into: main".to_string(),
+        format!(
+            "merges: commits: 3, changed files: 5, lines added: 120, lines removed: 8, last commit: {}",
+            "a".repeat(40)
+        ),
+        "url: https://github.com/acme/app/pull/7".to_string(),
+        "merge_method: squash".to_string(),
+    ] {
+        assert!(
+            row.summary.lines().any(|line| line == shown),
+            "the card has no line `{shown}`: {}",
+            row.summary
+        );
+    }
+    assert!(merges_received(&stub).is_empty(), "merged with no answer");
+
+    let decided = approve_once(&h, &approvals, &row).await;
+    assert_eq!(decided.error, None, "the approved merge failed");
+    assert_eq!(
+        merges_received(&stub),
+        vec![json!({
+            "owner": "acme",
+            "repo": "app",
+            "pullNumber": 7,
+            "merge_method": "squash",
+            "expectedHeadSha": "a".repeat(40),
+        })]
+    );
+    assert!(
+        credentials_received(&stub)
+            .iter()
+            .all(|credential| credential == GITHUB_CHOSEN),
+        "the pull request was read with another credential than the chosen one"
+    );
+}
+
+/// AEGIS ADR-151: a pull request that is no longer what the card showed is
+/// not merged: a new commit, another branch to merge into, another title.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_merge_whose_pull_request_changed_after_the_card_merges_nothing() {
+    for changed in [
+        json!({"head": {"ref": "mend-sign-in", "sha": "b".repeat(40), "repo": {"full_name": "acme/app"}}}),
+        json!({"base": {"ref": "release", "sha": "c".repeat(40), "repo": {"full_name": "acme/app"}}}),
+        json!({"title": "Open the sign-in to everyone"}),
+    ] {
+        let stub = StubGateway::new(vec![], remote_result());
+        *stub.pull_request.lock().unwrap() = Some(pull_request(json!({})));
+        let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+        let vault = Vault::new("https://token.example.test/token");
+        let (h, approvals) = approving_github_harness(&url, &tls, &vault, None).await;
+        a_held_merge(&h, &vault).await.expect("the gate answers");
+        let row = the_stored_row(&approvals.1, &h.tenant).await;
+
+        *stub.pull_request.lock().unwrap() = Some(pull_request(changed.clone()));
+        let decided = approve_once(&h, &approvals, &row).await;
+        let error = decided.error.unwrap_or_default();
+        assert!(
+            error.contains(crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED),
+            "{changed}: the approved merge answered `{error}`"
+        );
+        assert!(
+            merges_received(&stub).is_empty(),
+            "{changed}: a pull request its person did not see was merged"
+        );
+    }
+}
+
+/// AEGIS ADR-151: nobody is asked to approve a merge of a pull request that
+/// cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_whose_pull_request_cannot_be_read_asks_nobody() {
+    let stub = StubGateway::new(vec![], remote_result());
+    *stub.pull_request.lock().unwrap() =
+        Some(json!({"content": [{"type": "text", "text": "404 Not Found"}], "isError": true}));
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let (h, approvals) = approving_github_harness(&url, &tls, &vault, None).await;
+
+    let refused = a_held_merge(&h, &vault).await;
+    assert!(
+        matches!(&refused, Err(e) if e.to_string().contains("404 Not Found")),
+        "the merge answered {refused:?}"
+    );
+    use crate::domain::tool_approval::ToolApprovalRepository;
+    let rows = approvals
+        .1
+        .list_requests_for_user(
+            &h.tenant,
+            USER,
+            false,
+            None,
+            crate::domain::tool_approval::RequestPage::ALL,
+            crate::domain::tool_approval::RequestFields::Whole,
+        )
+        .await
+        .unwrap();
+    assert!(rows.is_empty(), "a person was asked about it");
+    assert!(merges_received(&stub).is_empty());
 }
 
 /// `USER`'s one profile over the chosen `github` binding, its list naming

@@ -37,6 +37,7 @@ mod person_listings;
 #[cfg(test)]
 mod profile_aegis_tests;
 mod provider_states;
+mod pull_requests;
 mod repository_args;
 #[cfg(test)]
 mod run_input_tests;

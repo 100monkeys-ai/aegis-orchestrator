@@ -115,6 +115,10 @@ pub const PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN: &str =
 pub const DIFF_TOO_LARGE: &str =
     "the diff is larger than 1 MiB; commit or narrow the change and ask again";
 
+/// What a step that lists a push's commits answers when it printed
+/// something else.
+const COMMITS_NOT_READ: &str = "ephemeral-cli did not print the commits to push";
+
 /// The most of a step's standard output that is read. A longer one is kept
 /// as [`KeptOutput::beginning`] keeps it, which is longer than this too.
 const STEP_OUTPUT_CAP: usize = 1024 * 1024;
@@ -126,6 +130,59 @@ const NOTHING_TO_COMMIT_EXIT: i32 = 3;
 /// not a fast-forward: its branch has commits the tree does not (AEGIS
 /// ADR-136 G8a).
 const PUSH_REJECTED_EXIT: i32 = 4;
+
+/// The exit status the push step uses when the branch no longer ends at the
+/// commit its person was shown (AEGIS ADR-151). Nothing was pushed.
+const PUSH_CHANGED_EXIT: i32 = 6;
+
+/// How many of a push's commits its card names; the rest are counted.
+pub(crate) const COMMITS_SHOWN: usize = 50;
+
+/// How much of a commit's subject its card shows.
+const COMMIT_SUBJECT_CHARS: usize = 100;
+
+/// What a push of a tree's branch would send (AEGIS ADR-151).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitsToPush {
+    pub branch: String,
+    /// The last commit of the branch.
+    pub head: String,
+    /// How many commits the push would send.
+    pub count: usize,
+    /// The newest of them, at most [`COMMITS_SHOWN`], newest first, each as
+    /// [`commit_line`] writes it.
+    pub newest: Vec<String>,
+}
+
+/// `text` as a card shows it: without control characters, and without those
+/// that end a line or change the direction the rest is read in.
+pub(crate) fn shown_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
+}
+
+/// A commit as a card names it: the first 12 digits of its id, its subject,
+/// and the author it names, both as [`shown_text`] leaves them, each cut at [`COMMIT_SUBJECT_CHARS`] characters.
+/// The author is what the commit says, which whoever made it chose.
+pub(crate) fn commit_line(sha: &str, author: &str, subject: &str) -> String {
+    let id: String = sha.chars().take(12).collect();
+    let cut = |text: &str| -> String {
+        let shown = shown_text(text);
+        shown.trim().chars().take(COMMIT_SUBJECT_CHARS).collect()
+    };
+    format!("{id} {} ({})", cut(subject), cut(author))
+}
 
 /// The exit status the landing step uses when the remote refuses the push
 /// of the work branch's HEAD to the binding's branch as not a fast-forward:
@@ -378,13 +435,15 @@ impl EphemeralCliEngine {
     }
 
     /// Push the tree on `volume` to `origin`, pointed at the binding's URL
-    /// first: `ref_name`, or the branch HEAD is on. Never with force.
-    /// Returns the ref pushed.
+    /// first: `ref_name`, or the branch HEAD is on. Never with force; with
+    /// `head`, that commit and only while the branch ends at it. Returns the
+    /// ref pushed.
     async fn push_in_volume(
         &self,
         binding: &GitRepoBinding,
         volume: &Volume,
         ref_name: Option<&str>,
+        head: Option<&str>,
         credential: Option<ResolvedCredential>,
     ) -> Result<String, CloneError> {
         let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
@@ -394,6 +453,7 @@ impl EphemeralCliEngine {
             &self.paths,
             &url,
             ref_name,
+            head,
             credential.as_ref(),
             host_keys.as_deref(),
         )?;
@@ -415,6 +475,9 @@ impl EphemeralCliEngine {
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
             return Err(CloneError::RemoteAhead(branch));
+        }
+        if result.exit_code == PUSH_CHANGED_EXIT {
+            return Err(CloneError::ChangedSinceShown);
         }
         if result.exit_code != 0 {
             return Err(step_failed(&result, &secrets));
@@ -438,13 +501,15 @@ impl EphemeralCliEngine {
     /// the binding's URL, the work branch pushed to `origin`, then its HEAD
     /// pushed to `refs/heads/<git_ref>`, neither with force. A refusal of
     /// the first push answers [`CloneError::RemoteAhead`] and lands nothing;
-    /// of the second, [`VolumeLanding::RefAhead`] with the ref unchanged.
+    /// of the second, [`VolumeLanding::RefAhead`] with the ref unchanged. With
+    /// `head`, that commit lands, and only while the branch ends at it.
     async fn land_in_volume(
         &self,
         binding: &GitRepoBinding,
         volume: &Volume,
         branch: &str,
         git_ref: &str,
+        head: Option<&str>,
         credential: Option<ResolvedCredential>,
     ) -> Result<VolumeLanding, CloneError> {
         let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
@@ -455,6 +520,7 @@ impl EphemeralCliEngine {
             &url,
             branch,
             git_ref,
+            head,
             credential.as_ref(),
             host_keys.as_deref(),
         )?;
@@ -478,6 +544,7 @@ impl EphemeralCliEngine {
         };
         match result.exit_code {
             PUSH_REJECTED_EXIT => Err(CloneError::RemoteAhead(last_line())),
+            PUSH_CHANGED_EXIT => Err(CloneError::ChangedSinceShown),
             LAND_REF_REJECTED_EXIT => Ok(VolumeLanding::RefAhead(last_line())),
             _ => head_sha(&result, &secrets).map(VolumeLanding::Landed),
         }
@@ -510,6 +577,53 @@ impl EphemeralCliEngine {
             return Err(CloneError::Git(DIFF_TOO_LARGE.to_string()));
         }
         Ok(result.stdout)
+    }
+
+    /// What a push of the tree on `volume` would send (AEGIS ADR-151).
+    async fn commits_to_push_in_volume(
+        &self,
+        binding: &GitRepoBinding,
+        volume: &Volume,
+        ref_name: Option<&str>,
+        since: Option<&str>,
+    ) -> Result<CommitsToPush, CloneError> {
+        let (url, _) = clone_credential(binding.repo_url.expose(), None);
+        let secrets = tree_secrets(binding);
+        let step = commits_step(&self.paths, &url, ref_name, since);
+        let result = self
+            .run_git_step(
+                volume,
+                &format!("git-commits-{}", volume.id),
+                "commits",
+                "GIT_COMMITS",
+                step,
+                &secrets,
+            )
+            .await?;
+        let head = head_sha(&result, &secrets)?;
+        let lines: Vec<&str> = result.stdout.lines().collect();
+        // The commits, then the count, the branch and its last commit.
+        let [newest @ .., count, branch, _] = lines.as_slice() else {
+            return Err(CloneError::Git(COMMITS_NOT_READ.to_string()));
+        };
+        let count = count
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| CloneError::Git(COMMITS_NOT_READ.to_string()))?;
+        Ok(CommitsToPush {
+            branch: branch.trim().to_string(),
+            head,
+            count,
+            newest: newest
+                .iter()
+                .map(|line| {
+                    let mut parts = line.splitn(3, '\t');
+                    let mut next = || parts.next().unwrap_or_default();
+                    let (sha, author) = (next(), next());
+                    commit_line(sha, author, next())
+                })
+                .collect(),
+        })
     }
 
     /// Whether the tree on `volume` holds changes, and its HEAD (AEGIS
@@ -908,6 +1022,8 @@ const REMOTE_LINE: &str = "git step remote: ";
 /// one of these, that is a link or a file naming another place) is refused,
 /// and so is one that takes objects from another repository, whose settings
 /// git would read to list its refs.
+/// The parents of a commit are read from the commit, never from the graph
+/// file that lies with the tree's objects.
 /// It never collects garbage: it does not know the tree's index and HEAD,
 /// whose objects would look unused.
 ///
@@ -921,6 +1037,7 @@ fn own_repository_script(url: &str) -> String {
         .replace('\n', "\\n");
     let config = format!(
         "[core]\n\trepositoryformatversion = 1\n\tbare = true\n\talternateRefsCommand = true\n\
+         \tcommitGraph = false\n\
          [fetch]\n\trecurseSubmodules = false\n[push]\n\trecurseSubmodules = no\n\
          [extensions]\n\tpartialClone = origin\n\
          [remote \"origin\"]\n\turl = \"{quoted}\"\n\
@@ -1414,12 +1531,15 @@ fn commit_step(
 }
 
 /// Build the push step: `origin` pointed at `url`, then `ref_name` (or the
-/// branch HEAD is on) pushed there, never with force. Prints the ref pushed
-/// as its last line.
+/// branch HEAD is on) pushed there, never with force. With `head`, that
+/// commit goes, and only while the ref ends at it; else the step exits
+/// [`PUSH_CHANGED_EXIT`], nothing pushed. Prints the ref pushed as its last
+/// line.
 fn push_step(
     paths: &EphemeralCliPaths,
     url: &str,
     ref_name: Option<&str>,
+    head: Option<&str>,
     credential: Option<&ResolvedCredential>,
     host_keys: Option<&[SshHostKey]>,
 ) -> Result<GitStep, CloneError> {
@@ -1430,11 +1550,21 @@ fn push_step(
         Some(r) => s.push_str(&format!("ref={}\n", shell_escape(r))),
         None => s.push_str(&format!("ref=$(g{OWN} rev-parse --abbrev-ref HEAD)\n")),
     }
+    match head {
+        // The commit itself is pushed, so a change of the branch between the
+        // check and the push sends nothing more.
+        Some(head) => s.push_str(&format!(
+            "source={}\n\
+             if [ \"$(g{OWN} rev-parse --verify \"refs/heads/$ref^{{commit}}\")\" != \"$source\" ]; then exit {PUSH_CHANGED_EXIT}; fi\n",
+            shell_escape(head)
+        )),
+        None => s.push_str("source=\"refs/heads/$ref\"\n"),
+    }
     // A refusal as not a fast-forward exits PUSH_REJECTED_EXIT with the
     // branch as its last line (AEGIS ADR-136 G8a); any other failure exits
     // with git's status and what git printed on standard error.
     s.push_str(&format!(
-        "if out=$(g{git_options} push --porcelain --no-verify origin \"refs/heads/$ref:refs/heads/$ref\" 2>&1); then :; else\n\
+        "if out=$(g{git_options} push --porcelain --no-verify origin \"$source:refs/heads/$ref\" 2>&1); then :; else\n\
          rc=$?\n\
          if printf '%s\\n' \"$out\" | grep -Eq '^!.*\\[rejected\\] \\((non-fast-forward|fetch first)\\)'; then\n\
          printf '%s\\n' \"$ref\"\n\
@@ -1452,19 +1582,23 @@ fn push_step(
 }
 
 /// Build the landing step (AEGIS ADR-141 F8): `origin` pointed at `url`,
-/// then `refs/heads/$branch:refs/heads/$branch` and
-/// `refs/heads/$branch:refs/heads/$ref` pushed there in turn, each with
+/// then the work branch's last commit pushed to `refs/heads/$branch` and to
+/// `refs/heads/$ref` there in turn, each with
 /// `--porcelain --no-verify` and never with force. A refusal of the first
 /// as not a fast-forward exits [`PUSH_REJECTED_EXIT`] with the branch as its
 /// last line; of the second, [`LAND_REF_REJECTED_EXIT`] with the ref; any
 /// other failure exits with git's status and what git printed on standard
 /// error. Prints the work branch's HEAD, the commit landed, as its last
 /// line.
+///
+/// With `head`, that commit is pushed to both, and only while the branch ends
+/// at it; else the step exits [`PUSH_CHANGED_EXIT`], nothing pushed.
 fn land_step(
     paths: &EphemeralCliPaths,
     url: &str,
     branch: &str,
     git_ref: &str,
+    head: Option<&str>,
     credential: Option<&ResolvedCredential>,
     host_keys: Option<&[SshHostKey]>,
 ) -> Result<GitStep, CloneError> {
@@ -1473,17 +1607,17 @@ fn land_step(
     s.push_str(&own_repository_script(url));
     s.push_str(&format!("branch={}\n", shell_escape(branch)));
     s.push_str(&format!("ref={}\n", shell_escape(git_ref)));
+    match head {
+        Some(head) => s.push_str(&format!(
+            "source={}\n\
+             if [ \"$(g{OWN} rev-parse --verify \"refs/heads/$branch^{{commit}}\")\" != \"$source\" ]; then exit {PUSH_CHANGED_EXIT}; fi\n",
+            shell_escape(head)
+        )),
+        None => s.push_str("source=\"refs/heads/$branch\"\n"),
+    }
     for (refspec, refused_name, refused_exit) in [
-        (
-            "refs/heads/$branch:refs/heads/$branch",
-            "$branch",
-            PUSH_REJECTED_EXIT,
-        ),
-        (
-            "refs/heads/$branch:refs/heads/$ref",
-            "$ref",
-            LAND_REF_REJECTED_EXIT,
-        ),
+        ("$source:refs/heads/$branch", "$branch", PUSH_REJECTED_EXIT),
+        ("$source:refs/heads/$ref", "$ref", LAND_REF_REJECTED_EXIT),
     ] {
         s.push_str(&format!(
             "if out=$(g{git_options} push --porcelain --no-verify origin \"{refspec}\" 2>&1); then :; else\n\
@@ -1498,7 +1632,7 @@ fn land_step(
         ));
     }
     s.push_str(&format!(
-        "forget\n{} || true\ng{OWN} rev-parse --verify \"refs/heads/$branch^{{commit}}\"\n",
+        "forget\n{} || true\ng{OWN} rev-parse --verify \"$source^{{commit}}\"\n",
         point_origin_script(url).trim_end()
     ));
     Ok(GitStep { script: s, stdin })
@@ -1515,6 +1649,57 @@ fn head_and_status_step(paths: &EphemeralCliPaths) -> GitStep {
         "if [ -z \"$(g status --porcelain)\" ]; then printf 'clean\\n'; else printf 'changed\\n'; fi\n\
          g rev-parse HEAD\n",
     );
+    GitStep {
+        script: s,
+        stdin: None,
+    }
+}
+
+/// Build the step that reads what a push of `ref_name` (or the branch HEAD
+/// is on) would send: the commits after `since`, or with none given those on
+/// no branch the tree knows of `origin`. Prints the newest
+/// [`COMMITS_SHOWN`], each its id, author and subject between tabs, then how
+/// many there are, the branch, and its last commit.
+/// The tree's grafts and replacements are not followed: a push does not
+/// follow them either, so neither can hide a commit from the card. Nor is its
+/// list of shallow commits: where a clone was cut lies behind `since`, and a
+/// listed commit whose parent the tree does not hold fails the step.
+/// It reads from the step's own repository ([`own_repository_script`]), as the
+/// push does, so the tree's settings change nothing in it. It is handed no
+/// credential and fetches nothing.
+fn commits_step(
+    paths: &EphemeralCliPaths,
+    url: &str,
+    ref_name: Option<&str>,
+    since: Option<&str>,
+) -> GitStep {
+    let (mut s, _, _) =
+        step_prelude(paths, url, None, None).expect("a step with no credential always builds");
+    s.push_str(&format!("cd {}\n", tree_path(paths)));
+    s.push_str(&own_repository_script(url));
+    s.push_str(
+        "rm -f \"$own/shallow\"\n\
+         GIT_NO_REPLACE_OBJECTS=1\n\
+         GIT_GRAFT_FILE=/dev/null\n\
+         GIT_NO_LAZY_FETCH=1\n\
+         export GIT_NO_REPLACE_OBJECTS GIT_GRAFT_FILE GIT_NO_LAZY_FETCH\n",
+    );
+    match ref_name {
+        Some(r) => s.push_str(&format!("ref={}\n", shell_escape(r))),
+        None => s.push_str(&format!("ref=$(g{OWN} rev-parse --abbrev-ref HEAD)\n")),
+    }
+    s.push_str(&format!(
+        "head=$(g{OWN} rev-parse --verify \"refs/heads/$ref^{{commit}}\")\n"
+    ));
+    match since {
+        Some(sha) => s.push_str(&format!("set -- \"$head\" --not {}\n", shell_escape(sha))),
+        None => s.push_str("set -- \"$head\" --not --remotes=origin\n"),
+    }
+    s.push_str(&format!(
+        "g{OWN} log --no-color --no-show-signature --max-count={COMMITS_SHOWN} --format='%H%x09%an%x09%s' \"$@\"\n\
+         g{OWN} rev-list --count \"$@\"\n\
+         printf '%s\\n%s\\n' \"$ref\" \"$head\"\n"
+    ));
     GitStep {
         script: s,
         stdin: None,
@@ -1790,6 +1975,11 @@ pub enum CloneError {
     /// (AEGIS ADR-136 G8a).
     #[error("the remote branch '{0}' has commits this run does not have; nothing was pushed")]
     RemoteAhead(String),
+
+    /// The branch to push no longer ends at the commit its person was shown
+    /// (AEGIS ADR-151).
+    #[error("{}", crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED)]
+    ChangedSinceShown,
 }
 
 impl CloneError {
@@ -2045,24 +2235,26 @@ impl GitCloneExecutor {
     }
 
     /// Push the tree on a non-HostPath `volume` to `origin`, pointed at the
-    /// binding's URL, through a git step. Returns the ref pushed.
+    /// binding's URL, through a git step; with `head`, only while the ref
+    /// ends at that commit. Returns the ref pushed.
     #[instrument(skip(self, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
     pub async fn push_ephemeral(
         &self,
         binding: &GitRepoBinding,
         volume: &Volume,
         ref_name: Option<&str>,
+        head: Option<&str>,
         credential: Option<ResolvedCredential>,
     ) -> Result<String, CloneError> {
         self.engine()?
-            .push_in_volume(binding, volume, ref_name, credential)
+            .push_in_volume(binding, volume, ref_name, head, credential)
             .await
             .map_err(|e| e.of_remote(&binding.repo_url))
     }
 
     /// Land the work branch `branch` of the tree on a non-HostPath `volume`
     /// on the binding's branch `git_ref`, through one git step (AEGIS
-    /// ADR-141 F8).
+    /// ADR-141 F8); with `head`, only while the branch ends at that commit.
     #[instrument(skip(self, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
     pub async fn land_ephemeral(
         &self,
@@ -2070,10 +2262,11 @@ impl GitCloneExecutor {
         volume: &Volume,
         branch: &str,
         git_ref: &str,
+        head: Option<&str>,
         credential: Option<ResolvedCredential>,
     ) -> Result<VolumeLanding, CloneError> {
         self.engine()?
-            .land_in_volume(binding, volume, branch, git_ref, credential)
+            .land_in_volume(binding, volume, branch, git_ref, head, credential)
             .await
             .map_err(|e| e.of_remote(&binding.repo_url))
     }
@@ -2089,6 +2282,22 @@ impl GitCloneExecutor {
     ) -> Result<String, CloneError> {
         self.engine()?
             .diff_in_volume(volume, staged, &tree_secrets(binding))
+            .await
+            .map_err(|e| e.of_remote(&binding.repo_url))
+    }
+
+    /// What a push of the tree on a non-HostPath `volume` would send,
+    /// through a git step (AEGIS ADR-151).
+    #[instrument(skip(self, binding, volume), fields(binding_id = %binding.id, volume_id = %volume.id))]
+    pub async fn commits_to_push_ephemeral(
+        &self,
+        binding: &GitRepoBinding,
+        volume: &Volume,
+        ref_name: Option<&str>,
+        since: Option<&str>,
+    ) -> Result<CommitsToPush, CloneError> {
+        self.engine()?
+            .commits_to_push_in_volume(binding, volume, ref_name, since)
             .await
             .map_err(|e| e.of_remote(&binding.repo_url))
     }
@@ -3566,6 +3775,7 @@ mod credential_tests {
                     &repo_url,
                     "origin",
                     Some("main".into()),
+                    None,
                     cred,
                     &[],
                 )
@@ -3875,7 +4085,7 @@ mod credential_tests {
                 )
                 .await;
             let pushed = engine
-                .push_in_volume(&b, &volume, Some("main"), credential(&secret))
+                .push_in_volume(&b, &volume, Some("main"), None, credential(&secret))
                 .await;
             let (seen_in, rounds) = watch.stop();
 
@@ -4015,12 +4225,12 @@ mod credential_tests {
                 .unwrap_or_else(|e| panic!("{arm}: the commit failed: {e}"))
                 .expect("a change to commit");
             let pushed = engine
-                .push_in_volume(&b, &volume, Some("work"), pat(&secret))
+                .push_in_volume(&b, &volume, Some("work"), None, pat(&secret))
                 .await
                 .map_err(|e| e.to_string());
             assert_eq!(pushed, Ok("work".to_string()), "{arm}: the push");
             let landed = engine
-                .land_in_volume(&b, &volume, "work", "main", pat(&secret))
+                .land_in_volume(&b, &volume, "work", "main", None, pat(&secret))
                 .await
                 .unwrap_or_else(|e| panic!("{arm}: the landing failed: {e}"));
             assert!(
@@ -4076,8 +4286,8 @@ mod credential_tests {
             let (url, for_push, for_landing) = (b.repo_url.clone(), pat(&secret), pat(&secret));
             let (pushed, landed) = tokio::task::spawn_blocking(move || {
                 (
-                    push_to_remote(&tree, &url, "origin", None, for_push, &[]),
-                    land_to_remote(&tree, &url, "work", "main", for_landing, &[]),
+                    push_to_remote(&tree, &url, "origin", None, None, for_push, &[]),
+                    land_to_remote(&tree, &url, "work", "main", None, for_landing, &[]),
                 )
             })
             .await
@@ -4227,17 +4437,22 @@ mod credential_tests {
             )
             .await
             .map(|_| ());
+        let listed = engine
+            .commits_to_push_in_volume(&b, &volume, Some("main"), None)
+            .await
+            .map(|_| ());
         let pushed = engine
-            .push_in_volume(&b, &volume, Some("main"), pat(&secret))
+            .push_in_volume(&b, &volume, Some("main"), None, pat(&secret))
             .await
             .map(|_| ());
         let landed = engine
-            .land_in_volume(&b, &volume, "main", "other", pat(&secret))
+            .land_in_volume(&b, &volume, "main", "other", None, pat(&secret))
             .await
             .map(|_| ());
         for (act, answer) in [
             ("refresh", refreshed),
             ("work branch", prepared),
+            ("list of commits", listed),
             ("push", pushed),
             ("landing", landed),
         ] {
@@ -4278,10 +4493,10 @@ mod credential_tests {
         let (pushed, landed) = tokio::task::spawn_blocking(move || {
             let main = Some("main".to_string());
             (
-                push_to_remote(&tree, &url, "origin", main, for_push, &[])
+                push_to_remote(&tree, &url, "origin", main, None, for_push, &[])
                     .map(|_| ())
                     .map_err(|e| e.to_string()),
-                land_to_remote(&tree, &url, "main", "other", for_landing, &[])
+                land_to_remote(&tree, &url, "main", "other", None, for_landing, &[])
                     .map(|_| ())
                     .map_err(|e| e.to_string()),
             )
@@ -4297,6 +4512,205 @@ mod credential_tests {
             assert!(refusal.contains(BORROWS), "{act}: {refusal}");
         }
         assert_eq!(requests(), before, "a refused act reached the remote");
+    }
+
+    /// What a card shows of a push, read from a volume and from a host
+    /// directory: both commits with their author, whatever the tree's own
+    /// settings and grafts say.
+    #[tokio::test]
+    async fn the_commits_a_push_sends_are_listed_whatever_the_tree_sets() {
+        use crate::application::git_repo_service::blocking_commits_to_push;
+        let secret = marker("Kq");
+        let server = GitTestServer::start(USER, &secret);
+        let dirs = tempfile::tempdir().unwrap();
+        let engine = engine_in(dirs.path(), HostShellRunner::new());
+        let tree = dirs.path().join("ws/repo");
+        let volume = seaweed_volume();
+        let b = binding(&server.url(), &volume, ephemeral());
+        engine
+            .clone_into_volume(&b, &volume, pat(&secret), true)
+            .await
+            .expect("the clone");
+        let since = engine
+            .check_out_work_branch_in_volume(
+                &b,
+                &volume,
+                "work",
+                &RunTreePreparation::default(),
+                pat(&secret),
+            )
+            .await
+            .expect("the work branch")
+            .started_from;
+        let mut commits = Vec::new();
+        for name in ["one", "two"] {
+            std::fs::write(tree.join(name), "a line\n").unwrap();
+            let commit = engine
+                .commit_in_volume(&volume, name, "Jane Person", "jane@example.invalid")
+                .await
+                .expect("the commit")
+                .expect("a change to commit");
+            commits.push(commit);
+        }
+        let (one, two) = (&commits[0], &commits[1]);
+
+        // Settings no git reads past, and a second commit without a parent.
+        let config = tree.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[core]\n\trepositoryformatversion = 99\n");
+        std::fs::write(&config, text).unwrap();
+        std::fs::create_dir_all(tree.join(".git/info")).unwrap();
+        std::fs::write(tree.join(".git/info/grafts"), format!("{two}\n")).unwrap();
+
+        let sent = CommitsToPush {
+            branch: "work".to_string(),
+            head: two.clone(),
+            count: 2,
+            newest: vec![
+                commit_line(two, "Jane Person", "two"),
+                commit_line(one, "Jane Person", "one"),
+            ],
+        };
+        let requests = || (server.authorized_requests(), server.refused_requests());
+        let before = requests();
+        let by_step = engine
+            .commits_to_push_in_volume(&b, &volume, Some("work"), Some(&since))
+            .await
+            .map_err(|e| e.to_string());
+        assert_eq!(by_step.as_ref(), Ok(&sent), "on a volume");
+        let in_process = blocking_commits_to_push(&tree, &server.url(), Some("work"), Some(&since))
+            .map_err(|e| e.to_string());
+        assert_eq!(in_process.as_ref(), Ok(&sent), "on a host directory");
+        assert_eq!(requests(), before, "a list of commits reached the remote");
+    }
+
+    /// Write the tree's commit graph, in which `commit` has no parent.
+    fn graph_without_parent(tree: &Path, commit: &str) {
+        let written = std::process::Command::new("git")
+            .arg("-C")
+            .arg(tree)
+            .args(["commit-graph", "write", "--reachable"])
+            .status()
+            .unwrap();
+        assert!(written.success());
+        let path = tree.join(".git/objects/info/commit-graph");
+        let mut graph = std::fs::read(&path).unwrap();
+        // Eight bytes, then a table of chunks: a name and where it starts.
+        let start_of = |name: &[u8]| {
+            let entry = graph[8..].chunks_exact(12).find(|e| e.starts_with(name));
+            let at: [u8; 8] = entry.expect("the chunk")[4..].try_into().unwrap();
+            u64::from_be_bytes(at) as usize
+        };
+        let (ids, commits) = (start_of(b"OIDL"), start_of(b"CDAT"));
+        let id = Oid::from_str(commit).unwrap();
+        let row = graph[ids..commits]
+            .chunks_exact(20)
+            .position(|have| have == id.as_bytes())
+            .expect("the commit is in the graph");
+        // Its tree, then its first parent.
+        let parent = commits + row * 36 + 20;
+        graph[parent..parent + 4].copy_from_slice(&0x7000_0000_u32.to_be_bytes());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, graph).unwrap();
+    }
+
+    /// The parents of a commit are what the commit says, whatever another
+    /// file of the tree says, also when the remote has them all already, as
+    /// for a landing after a push of the work branch.
+    #[tokio::test]
+    async fn the_commits_listed_are_those_the_commits_themselves_name() {
+        use crate::application::git_repo_service::blocking_commits_to_push;
+        for file in ["shallow", "commit-graph"] {
+            let secret = marker("Kq");
+            let server = GitTestServer::start(USER, &secret);
+            let dirs = tempfile::tempdir().unwrap();
+            let engine = engine_in(dirs.path(), HostShellRunner::new());
+            let tree = dirs.path().join("ws/repo");
+            let volume = seaweed_volume();
+            let b = binding(&server.url(), &volume, ephemeral());
+            engine
+                .clone_into_volume(&b, &volume, pat(&secret), file == "shallow")
+                .await
+                .expect("the clone");
+            let since = engine
+                .check_out_work_branch_in_volume(
+                    &b,
+                    &volume,
+                    "work",
+                    &RunTreePreparation::default(),
+                    pat(&secret),
+                )
+                .await
+                .expect("the work branch")
+                .started_from;
+            let mut commits = Vec::new();
+            for name in ["one", "two"] {
+                std::fs::write(tree.join(name), "a line\n").unwrap();
+                let commit = engine
+                    .commit_in_volume(&volume, name, "Jane Person", "jane@example.invalid")
+                    .await
+                    .expect("the commit")
+                    .expect("a change to commit");
+                commits.push(commit);
+            }
+            let (one, two) = (&commits[0], &commits[1]);
+            engine
+                .push_in_volume(&b, &volume, Some("work"), None, pat(&secret))
+                .await
+                .expect("the push of the work branch");
+
+            match file {
+                "shallow" => {
+                    std::fs::write(tree.join(".git/shallow"), format!("{two}\n")).unwrap()
+                }
+                _ => graph_without_parent(&tree, two),
+            }
+
+            let sent = CommitsToPush {
+                branch: "work".to_string(),
+                head: two.clone(),
+                count: 2,
+                newest: vec![
+                    commit_line(two, "Jane Person", "two"),
+                    commit_line(one, "Jane Person", "one"),
+                ],
+            };
+            let by_step = engine
+                .commits_to_push_in_volume(&b, &volume, Some("work"), Some(&since))
+                .await
+                .map_err(|e| e.to_string());
+            assert_eq!(by_step.as_ref(), Ok(&sent), "{file}, on a volume");
+            let list = || {
+                blocking_commits_to_push(&tree, &server.url(), Some("work"), Some(&since))
+                    .map_err(|e| e.to_string())
+            };
+            assert_eq!(list().as_ref(), Ok(&sent), "{file}, on a host directory");
+
+            // A commit the tree no longer holds cannot be shown, so nothing is.
+            let gone = tree.join(".git/objects").join(&one[..2]).join(&one[2..]);
+            std::fs::remove_file(gone).unwrap();
+            assert!(list().is_err(), "{file}: a list without {one}");
+        }
+    }
+
+    /// Whoever made a commit chose its first line and its author's name. A
+    /// card shows them without the characters that are not shown themselves
+    /// and change how the line reads.
+    #[test]
+    fn a_commits_line_holds_no_control_or_direction_character() {
+        assert_eq!(
+            commit_line(
+                "0123456789abcdef",
+                "Jane\u{202e} \u{200f}Person",
+                "\u{2066}fix\u{1b}[2K the\r bug\u{2069}\u{2028}",
+            ),
+            "0123456789ab fix[2K the bug (Jane Person)"
+        );
+        // Letters of every script stay.
+        assert_eq!(
+            commit_line("0123456789abcdef", "\u{05d3}\u{05e0}", "\u{4fee}\u{6b63}"),
+            "0123456789ab \u{4fee}\u{6b63} (\u{05d3}\u{05e0})"
+        );
     }
 
     #[test]
@@ -4462,7 +4876,7 @@ mod credential_tests {
             .work_branch_ephemeral(&b, &volume, "work", &tree, None)
             .await;
         let pushed = executor
-            .push_ephemeral(&b, &volume, Some("work"), None)
+            .push_ephemeral(&b, &volume, Some("work"), None, None)
             .await;
         let landed = executor
             .land_ephemeral(&b, &volume, "work", "main", None)
@@ -4773,6 +5187,7 @@ mod credential_tests {
                     &repo_url,
                     "origin",
                     Some("main".into()),
+                    None,
                     credential,
                     &keys,
                 )

@@ -92,6 +92,17 @@ impl OwnRepository {
         Ok(own)
     }
 
+    /// Open it without the tree's list of shallow commits, for reading what
+    /// each commit itself says.
+    pub(crate) fn open_unshallowed(&self) -> Result<Repository, git2::Error> {
+        match std::fs::remove_file(self.dir.join("shallow")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(git2::Error::from_str(&e.to_string()))
+            }
+            _ => self.open(),
+        }
+    }
+
     pub(crate) fn open(&self) -> Result<Repository, git2::Error> {
         Repository::open_bare(&self.dir)
     }

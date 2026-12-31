@@ -2518,6 +2518,54 @@ impl ToolInvocationService {
             }
         }
 
+        // --- What a gated push or merge sends, read before the gate (AEGIS
+        // ADR-151) ---
+        // The call names only a repository or a number, so its card shows
+        // the commits or the pull request as read here, never the model's
+        // words for them; one that cannot be read is put to nobody.
+        if self.tool_router.requires_approval(&tool_name) {
+            let shown = match tool_name.as_str() {
+                super::storage::PUSH_TOOL => {
+                    self.show_commits_to_push(
+                        &mut args,
+                        caller_identity,
+                        tenant_scope,
+                        execution_id,
+                    )
+                    .await
+                }
+                super::pull_requests::MERGE_TOOL => {
+                    let acting = self
+                        .gateway_acting(
+                            *agent_id,
+                            execution_id,
+                            tenant_id,
+                            caller_identity,
+                            call_contexts,
+                        )
+                        .await;
+                    self.show_pull_request(
+                        execution_id,
+                        tenant_id,
+                        &acting,
+                        &security_context.name,
+                        &mut args,
+                    )
+                    .await
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = shown {
+                self.publish_invocation_failed(
+                    invocation_id,
+                    execution_id,
+                    *agent_id,
+                    e.to_string(),
+                );
+                return Err(e);
+            }
+        }
+
         // --- A gated mail tool's mailbox, admitted before the gate (AEGIS
         // ADR-125's Update of 2026-10-07 (3) clause 11) ---
         // A person is never asked about a call its mailbox or its arguments
@@ -3439,15 +3487,36 @@ impl ToolInvocationService {
                     call_contexts,
                 )
                 .await;
-            self.invoke_seal_gateway_internal_grpc(
-                execution_id,
-                &tool_name,
-                args,
-                tenant_id,
-                &acting,
-                &security_context.name,
-            )
-            .await
+            // A gated merge runs only while the pull request is the one its
+            // card showed (AEGIS ADR-151).
+            let as_shown = if tool_name == super::pull_requests::MERGE_TOOL
+                && self.tool_router.requires_approval(&tool_name)
+            {
+                self.hold_merge_to_its_card(
+                    execution_id,
+                    tenant_id,
+                    &acting,
+                    &security_context.name,
+                    &mut args,
+                )
+                .await
+            } else {
+                Ok(())
+            };
+            match as_shown {
+                Ok(()) => {
+                    self.invoke_seal_gateway_internal_grpc(
+                        execution_id,
+                        &tool_name,
+                        args,
+                        tenant_id,
+                        &acting,
+                        &security_context.name,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
         } else {
             Err(super::gateway::tool_not_found(&tool_name))
         };

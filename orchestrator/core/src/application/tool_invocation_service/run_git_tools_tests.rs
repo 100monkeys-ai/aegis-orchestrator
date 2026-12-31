@@ -24,6 +24,8 @@
 //! | Push, and the credential | `the_run_pushes_only_its_work_branch_and_no_part_of_the_token_is_anywhere` |
 //! | A push waits for its person | `a_push_waits_for_its_person_and_the_remote_does_not_change` |
 //! | A non-fast-forward | `a_push_the_remote_refuses_as_not_a_fast_forward_answers_its_sentence_and_pushes_nothing` |
+//! | A gated push's card | `a_gated_pushs_card_shows_the_commits_it_sends_and_sends_those` |
+//! | A commit after the card | `an_approved_push_whose_branch_moved_after_the_card_pushes_nothing` |
 //! | The person as author (G5d) | `a_commit_inside_a_run_started_by_a_person_with_a_name_and_email_is_authored_as_them` |
 //! | No person's name, as before (G5d) | `a_run_started_with_no_identity_commits_as_before` |
 //! | A clone's credential, in a run | `a_clone_in_a_run_takes_only_the_github_connection_the_run_chose` |
@@ -883,6 +885,225 @@ async fn a_persons_own_clone_outside_a_run_takes_their_credential() {
         "a person's own clone did not take their credential"
     );
     harness.assert_clone_went_on().await;
+}
+
+// ---------------------------------------------------------------------------
+// At the approval gate (AEGIS ADR-126, ADR-151)
+// ---------------------------------------------------------------------------
+
+type Gate = crate::application::tool_approval_service::ToolApprovalService;
+type GateRows =
+    crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository;
+
+/// `aegis.git.push` waiting for its person on this harness's node, with the
+/// gate and its rows.
+fn gating_pushes(mut harness: Harness) -> (Harness, Arc<Gate>, Arc<GateRows>) {
+    let rows = Arc::new(GateRows::new());
+    let gate = Arc::new(Gate::new(rows.clone(), Arc::new(EventBus::new(64))));
+    harness.service.tool_router = Arc::new(
+        ToolRouter::new(ToolRouter::builtin_dispatchers()).with_tool_capabilities(&[
+            crate::domain::node_config::ToolCapabilityConfig {
+                tool_pattern: "aegis.git.push".to_string(),
+                requires_approval: true,
+                binding_argument: None,
+                approval_summary: None,
+            },
+        ]),
+    );
+    harness.service = harness.service.with_tool_approvals(gate.clone());
+    (harness, gate, rows)
+}
+
+/// The one call the gate holds for `USER`.
+async fn held(
+    rows: &GateRows,
+    tenant: &TenantId,
+) -> crate::domain::tool_approval::ToolApprovalRequest {
+    use crate::domain::tool_approval::ToolApprovalRepository;
+    let mut held = rows
+        .list_requests_for_user(
+            tenant,
+            USER,
+            false,
+            None,
+            crate::domain::tool_approval::RequestPage::ALL,
+            crate::domain::tool_approval::RequestFields::Whole,
+        )
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 1, "the gate holds {} calls", held.len());
+    held.remove(0)
+}
+
+/// The run commits one file named `name` with `message`; its commit.
+async fn commits(harness: &Harness, name: &str, message: &str) -> String {
+    std::fs::write(harness.tree().join(name), "a line\n").unwrap();
+    let committed = harness
+        .call(
+            "aegis.git.commit",
+            json!({"repository": LABEL, "message": message}),
+        )
+        .await;
+    direct(&committed)["commit_sha"]
+        .as_str()
+        .expect("a commit")
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_gated_pushs_card_shows_the_commits_it_sends_and_sends_those() {
+    for host in [false, true] {
+        let secret = token();
+        let server = GitTestServer::start(GIT_USER, &secret);
+        let (harness, gate, rows) =
+            gating_pushes(Harness::new_on(Some((&server, &secret)), host).await);
+        let one = commits(&harness, "ONE.md", "Add the first file").await;
+        let two = commits(&harness, "TWO.md", "Add the second file").await;
+        // A tree that claims the second commit has no first one: the push
+        // sends both, so the card must show both.
+        git(&harness.tree(), &["replace", "--graft", &two, "HEAD~2"]);
+
+        // What the model says of the commits is not what the card shows.
+        let asked = harness
+            .call(
+                "aegis.git.push",
+                json!({"repository": LABEL, "commits": "nothing much", "head": "0"}),
+            )
+            .await;
+        assert_eq!(direct(&asked)["status"], "approval_pending", "host: {host}");
+        let row = held(&rows, &harness.tenant).await;
+        for shown in [
+            format!("repository: {LABEL}"),
+            format!("branch: {}", harness.branch),
+            format!("{} Add the first file", &one[..12]),
+            format!("{} Add the second file (", &two[..12]),
+            format!("head: {two}"),
+        ] {
+            assert!(
+                row.summary.contains(&shown),
+                "host: {host}: the card does not show `{shown}`: {}",
+                row.summary
+            );
+        }
+        for hidden in ["nothing much", secret.as_str()] {
+            assert!(!row.summary.contains(hidden), "the card shows `{hidden}`");
+        }
+        assert_eq!(row.arguments["head"], json!(two), "host: {host}");
+
+        let decided = gate
+            .decide(
+                row.id,
+                &harness.tenant,
+                USER,
+                crate::domain::tool_approval::ToolApprovalDecision::Once,
+                &harness.service,
+            )
+            .await
+            .expect("the answer is taken");
+        assert_eq!(decided.error, None, "host: {host}");
+        assert_eq!(
+            remote_heads(&server, &secret).get(&format!("refs/heads/{}", harness.branch)),
+            Some(&two),
+            "host: {host}: the remote does not hold the commits shown"
+        );
+    }
+}
+
+/// Inside a run no remote is read, so the card names the one the push goes
+/// to, not the caller's words.
+#[tokio::test]
+async fn a_gated_pushs_card_names_the_remote_it_goes_to() {
+    let secret = token();
+    let server = GitTestServer::start(GIT_USER, &secret);
+    let (harness, _gate, rows) = gating_pushes(Harness::new(Some((&server, &secret))).await);
+    commits(&harness, "ONE.md", "Add the first file").await;
+    let remote = "origin\nbranch: another\ncommits: 1 since the run began";
+    let asked = harness
+        .call(
+            "aegis.git.push",
+            json!({"repository": LABEL, "remote": remote}),
+        )
+        .await;
+    assert_eq!(direct(&asked)["status"], "approval_pending");
+    let row = held(&rows, &harness.tenant).await;
+    assert_eq!(row.arguments["remote"], json!("origin"));
+    assert!(!row.summary.contains("another"), "{}", row.summary);
+}
+
+/// A gated push that names no last commit was shown to nobody.
+#[tokio::test]
+async fn a_gated_push_that_names_no_commit_is_refused() {
+    use crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED;
+    let secret = token();
+    let server = GitTestServer::start(GIT_USER, &secret);
+    let (harness, _gate, _rows) = gating_pushes(Harness::new(Some((&server, &secret))).await);
+    commits(&harness, "ONE.md", "Add the first file").await;
+    let kind = crate::domain::iam::IdentityKind::ConsumerUser {
+        zaru_tier: crate::domain::iam::ZaruTier::Pro,
+        tenant_id: harness.tenant.clone(),
+    };
+    let scope = crate::domain::iam::TenantScope::new(harness.tenant.clone(), kind.clone());
+    let caller = crate::domain::iam::UserIdentity {
+        sub: USER.to_string(),
+        realm_slug: "zaru-consumer".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: kind,
+    };
+    let pushed = harness
+        .service
+        .invoke_aegis_git_push(
+            &mut json!({"repository": LABEL}),
+            Some(&caller),
+            &scope,
+            harness.execution,
+        )
+        .await;
+    let refusal = pushed.map(|_| ()).expect_err("the push").to_string();
+    assert!(refusal.contains(CHANGED_SINCE_APPROVED), "{refusal}");
+    assert_eq!(
+        remote_heads(&server, &secret).get(&format!("refs/heads/{}", harness.branch)),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_approved_push_whose_branch_moved_after_the_card_pushes_nothing() {
+    for host in [false, true] {
+        let secret = token();
+        let server = GitTestServer::start(GIT_USER, &secret);
+        let (harness, gate, rows) =
+            gating_pushes(Harness::new_on(Some((&server, &secret)), host).await);
+        commits(&harness, "ONE.md", "Add the first file").await;
+        let asked = harness
+            .call("aegis.git.push", json!({"repository": LABEL}))
+            .await;
+        assert_eq!(direct(&asked)["status"], "approval_pending", "host: {host}");
+        let row = held(&rows, &harness.tenant).await;
+        commits(&harness, "LATER.md", "Slip one more in").await;
+
+        let decided = gate
+            .decide(
+                row.id,
+                &harness.tenant,
+                USER,
+                crate::domain::tool_approval::ToolApprovalDecision::Once,
+                &harness.service,
+            )
+            .await
+            .expect("the answer is taken");
+        let error = decided.error.unwrap_or_default();
+        assert!(
+            error.contains(crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED),
+            "host: {host}: the approved push answered `{error}`"
+        );
+        assert_eq!(
+            remote_heads(&server, &secret).get(&format!("refs/heads/{}", harness.branch)),
+            None,
+            "host: {host}: a push its person did not see reached the remote"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

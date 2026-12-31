@@ -48,9 +48,10 @@ use chrono::Utc;
 
 use crate::application::credential_service::{CredentialError, CredentialManagementService};
 use crate::application::git_clone_executor::{
-    clone_credential, redact_git_output, remote_secrets, said_of_remote, server_of,
-    strip_remote_user_info, CloneError, GitCloneExecutor, ResolvedCredential, WorkBranchCheckout,
-    GIT_STEP_KILL_AFTER, GIT_STEP_TIMEOUT, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
+    clone_credential, commit_line, redact_git_output, remote_secrets, said_of_remote, server_of,
+    strip_remote_user_info, CloneError, CommitsToPush, GitCloneExecutor, ResolvedCredential,
+    WorkBranchCheckout, COMMITS_SHOWN, GIT_STEP_KILL_AFTER, GIT_STEP_TIMEOUT,
+    PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
 };
 use crate::application::git_own_repository::{only_for, OwnRepository};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key};
@@ -315,6 +316,12 @@ pub enum GitRepoError {
     /// pushed. Maps to HTTP `409 Conflict` and the tool path's Conflict.
     #[error("the remote branch '{branch}' has commits this run does not have; nothing was pushed")]
     RemoteAhead { branch: String },
+
+    /// The branch to push no longer ends at the commit its person was shown
+    /// before approving (AEGIS ADR-151). Nothing was pushed. Maps to HTTP
+    /// `409 Conflict` and the tool path's Conflict.
+    #[error("{}", crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED)]
+    ChangedSinceShown,
 
     /// A landing's ref moved on the remote: its branch has commits the
     /// run's work branch does not (AEGIS ADR-141 F8). The work branch may
@@ -933,7 +940,9 @@ impl GitRepoService {
                     CloneError::Git(m) => format!("git: {m}"),
                     CloneError::Io(m) => format!("io: {m}"),
                     CloneError::NotYetImplemented(m) => format!("not_yet_implemented: {m}"),
-                    CloneError::RemoteAhead(_) => format!("git: {e}"),
+                    CloneError::RemoteAhead(_) | CloneError::ChangedSinceShown => {
+                        format!("git: {e}")
+                    }
                 };
                 self.fail(&mut binding, msg.clone()).await;
                 Err(GitRepoError::CloneFailed(msg))
@@ -1043,7 +1052,9 @@ impl GitRepoService {
                     CloneError::Git(m) => format!("git: {m}"),
                     CloneError::Io(m) => format!("io: {m}"),
                     CloneError::NotYetImplemented(m) => format!("not_yet_implemented: {m}"),
-                    CloneError::RemoteAhead(_) => format!("git: {e}"),
+                    CloneError::RemoteAhead(_) | CloneError::ChangedSinceShown => {
+                        format!("git: {e}")
+                    }
                 };
                 self.fail_refresh(binding, msg.clone()).await;
                 Err(GitRepoError::CloneFailed(msg))
@@ -1623,9 +1634,99 @@ impl GitRepoService {
         remote: Option<&str>,
         ref_name: Option<&str>,
     ) -> Result<(), GitRepoError> {
-        self.push_as(None, id, tenant_id, owner, remote, ref_name)
+        self.push_as(None, id, tenant_id, owner, remote, ref_name, None)
             .await
             .map(|_| ())
+    }
+
+    /// What a push of `ref_name` (or the branch HEAD is on) would send: the
+    /// commits after `since`, or with none given those the tree's record of
+    /// `origin` does not have. Reads the tree alone: nothing is fetched and
+    /// no credential is used.
+    pub async fn commits_to_push(
+        &self,
+        acting_run: Option<uuid::Uuid>,
+        id: &GitRepoBindingId,
+        tenant_id: &TenantId,
+        owner: &str,
+        ref_name: Option<&str>,
+        since: Option<&str>,
+    ) -> Result<PushToShow, GitRepoError> {
+        let binding = self.get_binding(id, tenant_id, owner).await?;
+        ensure_binding_ready(&binding)?;
+        self.refuse_if_held(&binding, acting_run)?;
+        let commits = match self.resolve_tree(&binding).await? {
+            Tree::Host(target_dir) => {
+                let repo_url = binding.repo_url.clone();
+                let ref_name = ref_name.map(str::to_string);
+                let since = since.map(str::to_string);
+                tokio::task::spawn_blocking(move || {
+                    let (url, _) = clone_credential(repo_url.expose(), None);
+                    let secrets = remote_secrets(&url, None);
+                    blocking_commits_to_push(
+                        &target_dir,
+                        &url,
+                        ref_name.as_deref(),
+                        since.as_deref(),
+                    )
+                    .map_err(|e| match e {
+                        GitRepoError::GitFailed(m) => GitRepoError::GitFailed(said_of_remote(
+                            &repo_url,
+                            redact_git_output(&m, &secrets),
+                        )),
+                        other => other,
+                    })
+                })
+                .await
+                .map_err(|e| GitRepoError::GitFailed(format!("commits task panicked: {e}")))??
+            }
+            Tree::Volume(volume) => self
+                .clone_executor
+                .commits_to_push_ephemeral(&binding, &volume, ref_name, since)
+                .await
+                .map_err(step_error)?,
+        };
+        Ok(PushToShow {
+            label: binding.label.clone(),
+            remote_url: crate::domain::secrets::RedactedUrl::new(binding.repo_url.expose())
+                .as_str()
+                .to_string(),
+            commits,
+        })
+    }
+
+    /// Push `branch` while it ends at `head`, the last commit its person was
+    /// shown, never with force; else refuse with
+    /// [`GitRepoError::ChangedSinceShown`], nothing pushed (AEGIS ADR-151).
+    #[allow(clippy::too_many_arguments)]
+    #[instrument(skip(self), fields(binding_id = %id, owner = %owner))]
+    pub async fn push_shown(
+        &self,
+        acting_run: Option<uuid::Uuid>,
+        id: &GitRepoBindingId,
+        tenant_id: &TenantId,
+        owner: &str,
+        remote: Option<&str>,
+        branch: &str,
+        head: &str,
+    ) -> Result<RunPush, GitRepoError> {
+        let (pushed, remote_url) = self
+            .push_as(
+                acting_run,
+                id,
+                tenant_id,
+                owner,
+                remote,
+                Some(branch),
+                Some(head),
+            )
+            .await?;
+        let branch_url = branch_url(&remote_url, &pushed);
+        Ok(RunPush {
+            branch: pushed,
+            remote_url,
+            branch_url,
+        })
     }
 
     /// Push the work branch `branch` of a binding the run `run` holds to
@@ -1649,6 +1750,7 @@ impl GitRepoService {
                 owner,
                 Some("origin"),
                 Some(branch),
+                None,
             )
             .await?;
         let branch_url = branch_url(&remote_url, &pushed);
@@ -1666,7 +1768,6 @@ impl GitRepoService {
     /// `refs/heads/<the binding's ref>`, neither with force. A ref that is a
     /// tag or a commit is refused before any push. A landing is never a
     /// merge, a rebase or a squash.
-    #[instrument(skip(self), fields(binding_id = %id, owner = %owner, run = %run))]
     pub async fn land_for_run(
         &self,
         run: uuid::Uuid,
@@ -1674,6 +1775,23 @@ impl GitRepoService {
         tenant_id: &TenantId,
         owner: &str,
         branch: &str,
+    ) -> Result<RunLanding, GitRepoError> {
+        self.land_shown(run, id, tenant_id, owner, branch, None)
+            .await
+    }
+
+    /// [`Self::land_for_run`]; with `head`, the last commit its person was
+    /// shown, only while the work branch ends at it, else
+    /// [`GitRepoError::ChangedSinceShown`] and nothing is pushed (ITEM-370).
+    #[instrument(skip(self), fields(binding_id = %id, owner = %owner, run = %run))]
+    pub async fn land_shown(
+        &self,
+        run: uuid::Uuid,
+        id: &GitRepoBindingId,
+        tenant_id: &TenantId,
+        owner: &str,
+        branch: &str,
+        head: Option<&str>,
     ) -> Result<RunLanding, GitRepoError> {
         let mut binding = self.get_binding(id, tenant_id, owner).await?;
         ensure_binding_ready(&binding)?;
@@ -1687,12 +1805,14 @@ impl GitRepoService {
                 let ssh_host_keys = binding.ssh_host_keys.clone();
                 let branch = branch.to_string();
                 let git_ref = git_ref.clone();
+                let head = head.map(str::to_string);
                 tokio::task::spawn_blocking(move || -> Result<String, GitRepoError> {
                     land_to_remote(
                         &target_dir,
                         &repo_url,
                         &branch,
                         &git_ref,
+                        head.as_deref(),
                         credential,
                         &ssh_host_keys,
                     )
@@ -1702,7 +1822,7 @@ impl GitRepoService {
             }
             Tree::Volume(volume) => match self
                 .clone_executor
-                .land_ephemeral(&binding, &volume, branch, &git_ref, credential)
+                .land_ephemeral(&binding, &volume, branch, &git_ref, head, credential)
                 .await
             {
                 Ok(crate::application::git_clone_executor::VolumeLanding::Landed(commit_sha)) => {
@@ -1781,7 +1901,9 @@ impl GitRepoService {
         self.diff(id, tenant_id, owner, staged).await
     }
 
-    /// Answers the ref pushed and the binding's URL with no user info.
+    /// Answers the ref pushed and the binding's URL with no user info. With
+    /// `head`, the ref goes only while it ends at that commit.
+    #[allow(clippy::too_many_arguments)]
     async fn push_as(
         &self,
         acting_run: Option<uuid::Uuid>,
@@ -1790,6 +1912,7 @@ impl GitRepoService {
         owner: &str,
         remote: Option<&str>,
         ref_name: Option<&str>,
+        head: Option<&str>,
     ) -> Result<(String, String), GitRepoError> {
         let mut binding = self.get_binding(id, tenant_id, owner).await?;
         ensure_binding_ready(&binding)?;
@@ -1810,6 +1933,7 @@ impl GitRepoService {
             Tree::Host(target_dir) => {
                 let remote_name = remote.unwrap_or("origin").to_string();
                 let explicit_ref = ref_name.map(str::to_string);
+                let head = head.map(str::to_string);
                 let repo_url = binding.repo_url.clone();
                 let ssh_host_keys = binding.ssh_host_keys.clone();
 
@@ -1819,6 +1943,7 @@ impl GitRepoService {
                         &repo_url,
                         &remote_name,
                         explicit_ref,
+                        head.as_deref(),
                         credential,
                         &ssh_host_keys,
                     )
@@ -1828,7 +1953,7 @@ impl GitRepoService {
             }
             Tree::Volume(volume) => self
                 .clone_executor
-                .push_ephemeral(&binding, &volume, ref_name, credential)
+                .push_ephemeral(&binding, &volume, ref_name, head, credential)
                 .await
                 .map_err(step_error)?,
         };
@@ -2778,6 +2903,17 @@ pub struct PreparedRepository {
     /// names none.
     pub tests: Option<Vec<String>>,
     pub prepared_at: chrono::DateTime<Utc>,
+}
+
+/// What a push would send, as its person reads it before approving (AEGIS
+/// ADR-151).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushToShow {
+    /// The binding's label.
+    pub label: String,
+    /// The binding's URL, with no user info.
+    pub remote_url: String,
+    pub commits: CommitsToPush,
 }
 
 /// What a run's push answers (AEGIS ADR-136 G5c, G8a, G8b).
@@ -3777,6 +3913,7 @@ fn step_error(e: CloneError) -> GitRepoError {
         CloneError::Git(m) | CloneError::Io(m) => GitRepoError::GitFailed(m),
         CloneError::NotYetImplemented(m) => GitRepoError::NotYetImplemented(m),
         CloneError::RemoteAhead(branch) => GitRepoError::RemoteAhead { branch },
+        CloneError::ChangedSinceShown => GitRepoError::ChangedSinceShown,
     }
 }
 
@@ -3954,12 +4091,14 @@ fn binding_host_keys(repo_url: &str, lines: &[String]) -> Result<Vec<SshHostKey>
 /// info of its URL, as for a clone. The push runs from a repository of its
 /// own ([`OwnRepository`]); afterwards user info is taken off the URL of the
 /// tree's `origin` in `.git/config`. An error's text holds no part of the
-/// credential.
+/// credential. With `head`, that commit goes, and only while the ref ends at
+/// it, else [`GitRepoError::ChangedSinceShown`] and nothing is pushed.
 pub(crate) fn push_to_remote(
     target_dir: &std::path::Path,
     repo_url: &SensitiveUrl,
     remote_name: &str,
     ref_name: Option<String>,
+    head: Option<&str>,
     credential: Option<ResolvedCredential>,
     ssh_host_keys: &[crate::domain::git_host_keys::SshHostKey],
 ) -> Result<String, GitRepoError> {
@@ -3972,7 +4111,7 @@ pub(crate) fn push_to_remote(
             ));
         }
         let keys = host_keys_for(&url, ssh_host_keys).map_err(GitRepoError::GitFailed)?;
-        blocking_push(target_dir, &url, ref_name, credential, keys)
+        blocking_push(target_dir, &url, ref_name, head, credential, keys)
     })();
     forget_remote_user_info(target_dir);
     pushed.map_err(|e| match e {
@@ -4006,6 +4145,7 @@ fn blocking_push(
     target_dir: &std::path::Path,
     url: &str,
     ref_name: Option<String>,
+    head: Option<&str>,
     credential: Option<ResolvedCredential>,
     ssh_host_keys: Option<Vec<crate::domain::git_host_keys::SshHostKey>>,
 ) -> Result<String, GitRepoError> {
@@ -4038,12 +4178,13 @@ fn blocking_push(
                 .to_string()
         }
     };
+    let source = source_of_push(&repo, &resolved_ref, head)?;
     drop(repo);
 
     match blocking_push_refs(
         &own,
         url,
-        &[(resolved_ref.clone(), resolved_ref.clone())],
+        &[(source, resolved_ref.clone())],
         credential,
         ssh_host_keys,
     )? {
@@ -4052,6 +4193,28 @@ fn blocking_push(
             branch: resolved_ref,
         }),
     }
+}
+
+/// What a push of `branch` sends: with `head`, the commit its person was
+/// shown, that commit, so a change of the branch during the push sends nothing
+/// more; [`GitRepoError::ChangedSinceShown`] when the branch does not end at
+/// it. With none, the branch.
+fn source_of_push(
+    repo: &git2::Repository,
+    branch: &str,
+    head: Option<&str>,
+) -> Result<String, GitRepoError> {
+    let branch = format!("refs/heads/{branch}");
+    let Some(head) = head else {
+        return Ok(branch);
+    };
+    let now = repo
+        .refname_to_id(&branch)
+        .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+    if now.to_string() != head {
+        return Err(GitRepoError::ChangedSinceShown);
+    }
+    Ok(head.to_string())
 }
 
 /// How far a sequence of pushes went.
@@ -4064,7 +4227,7 @@ enum Pushed {
 }
 
 /// Blocking libgit2 pushes from `own` to its `url`, in order, each of
-/// `refs/heads/<source>` to `refs/heads/<destination>`, never with force,
+/// `<source>`, a ref or a commit, to `refs/heads/<destination>`, never with force,
 /// one connection's credentials for all. A push the remote refuses as not a
 /// fast-forward stops the sequence and answers its index (AEGIS ADR-136
 /// G8a, ADR-141 F8); any other refusal is a git failure.
@@ -4138,7 +4301,7 @@ fn blocking_push_refs(
 
     for (index, (source, destination)) in refs.iter().enumerate() {
         refused.borrow_mut().take();
-        let refspec = format!("refs/heads/{source}:refs/heads/{destination}");
+        let refspec = format!("{source}:refs/heads/{destination}");
         if let Err(e) = remote.push(&[refspec.as_str()], Some(&mut push_opts)) {
             if e.code() == git2::ErrorCode::NotFastForward {
                 return Ok(Pushed::RefusedAt(index));
@@ -4164,11 +4327,14 @@ fn blocking_push_refs(
 /// with the credential a push takes ([`push_to_remote`]). Answers the commit
 /// landed. A refusal of the first push answers G8's sentence and lands
 /// nothing; of the second, [`GitRepoError::RefAhead`] with the ref unchanged.
+/// With `head`, that commit lands, and only while the branch ends at it, else
+/// [`GitRepoError::ChangedSinceShown`] and nothing is pushed.
 pub(crate) fn land_to_remote(
     target_dir: &std::path::Path,
     repo_url: &SensitiveUrl,
     branch: &str,
     git_ref: &str,
+    head: Option<&str>,
     credential: Option<ResolvedCredential>,
     ssh_host_keys: &[crate::domain::git_host_keys::SshHostKey],
 ) -> Result<String, GitRepoError> {
@@ -4177,19 +4343,22 @@ pub(crate) fn land_to_remote(
     let landed = (|| {
         let own = OwnRepository::beside(target_dir, &url)
             .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
-        let commit_sha = own
+        let repo = own
             .open()
+            .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+        let source = source_of_push(&repo, branch, head)?;
+        let commit_sha = repo
+            .revparse_single(&source)
             .map_err(|e| GitRepoError::GitFailed(e.to_string()))?
-            .refname_to_id(&format!("refs/heads/{branch}"))
-            .map_err(|e| GitRepoError::GitFailed(e.to_string()))?
+            .id()
             .to_string();
         let keys = host_keys_for(&url, ssh_host_keys).map_err(GitRepoError::GitFailed)?;
         match blocking_push_refs(
             &own,
             &url,
             &[
-                (branch.to_string(), branch.to_string()),
-                (branch.to_string(), git_ref.to_string()),
+                (source.clone(), branch.to_string()),
+                (source, git_ref.to_string()),
             ],
             credential,
             keys,
@@ -4231,6 +4400,137 @@ fn blocking_head_and_status(target_dir: &std::path::Path) -> Result<(bool, Strin
         .id()
         .to_string();
     Ok((clean, head))
+}
+
+/// The commits a walk met, newest first, and the parents it did not find in
+/// the tree, each with the commit that names it.
+#[derive(Default)]
+struct Walked {
+    met: Vec<git2::Oid>,
+    missing: Vec<(git2::Oid, git2::Oid)>,
+    /// Whether it came to a commit without a parent.
+    to_the_first: bool,
+}
+
+/// Walk from `tips` to the commits they name as parents, not past `ends`.
+/// Each parent is read from the commit itself: libgit2's own walk believes
+/// the tree's commit graph.
+fn walk_commits(
+    repo: &git2::Repository,
+    tips: &[git2::Oid],
+    ends: &[git2::Oid],
+) -> Result<Walked, git2::Error> {
+    let mut walked = Walked::default();
+    let mut seen: std::collections::HashSet<_> = ends.iter().copied().collect();
+    let mut next = std::collections::BinaryHeap::new();
+    for tip in tips {
+        if seen.insert(*tip) {
+            next.push((repo.find_commit(*tip)?.time().seconds(), *tip));
+        }
+    }
+    while let Some((_, id)) = next.pop() {
+        walked.met.push(id);
+        let commit = repo.find_commit(id)?;
+        walked.to_the_first |= commit.parent_count() == 0;
+        for parent in commit.parent_ids() {
+            if !seen.insert(parent) {
+                continue;
+            }
+            match repo.find_commit(parent) {
+                Ok(found) => next.push((found.time().seconds(), parent)),
+                Err(e) if e.code() == git2::ErrorCode::NotFound => {
+                    walked.missing.push((id, parent));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(walked)
+}
+
+/// The commits `head` reaches and none of `known` does, newest first. A
+/// commit among them whose parent the tree does not hold is an error: what
+/// lies below it cannot be told.
+fn commits_beyond(
+    repo: &git2::Repository,
+    head: git2::Oid,
+    known: &[git2::Oid],
+) -> Result<Vec<git2::Oid>, git2::Error> {
+    let mut walked = walk_commits(repo, &[head], known)?;
+    // A walk whose every path ended at a known commit met nothing older.
+    if walked.to_the_first || !walked.missing.is_empty() {
+        let behind = walk_commits(repo, known, &[])?;
+        let mut old: std::collections::HashSet<_> = behind.met.into_iter().collect();
+        old.extend(behind.missing.into_iter().map(|(_, parent)| parent));
+        walked.met.retain(|id| !old.contains(id));
+        let cut = walked
+            .missing
+            .iter()
+            .find(|(child, parent)| !old.contains(child) && !old.contains(parent));
+        if let Some((child, _)) = cut {
+            return Err(git2::Error::from_str(&format!(
+                "the tree does not hold a parent of commit {child}"
+            )));
+        }
+    }
+    Ok(walked.met)
+}
+
+/// What a push of `ref_name` (or the branch HEAD is on) from the tree at
+/// `target_dir` would send: the commits after `since`, or with none given
+/// those on no branch the tree knows of `origin`. Read from a repository of
+/// its own ([`OwnRepository`]) with `url` as its `origin`, as a push is made,
+/// so nothing the tree sets hides a commit; no remote is reached. The parents
+/// are what the commits themselves say ([`commits_beyond`]).
+pub(crate) fn blocking_commits_to_push(
+    target_dir: &std::path::Path,
+    url: &str,
+    ref_name: Option<&str>,
+    since: Option<&str>,
+) -> Result<CommitsToPush, GitRepoError> {
+    let git = |e: git2::Error| GitRepoError::GitFailed(e.to_string());
+    let own = OwnRepository::beside(target_dir, url)
+        .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+    let repo = own.open_unshallowed().map_err(git)?;
+    let branch = match ref_name {
+        Some(name) => name.to_string(),
+        None => {
+            let head = repo.head().map_err(git)?;
+            head.shorthand().map_err(git)?.to_string()
+        }
+    };
+    let head = repo
+        .find_reference(&format!("refs/heads/{branch}"))
+        .and_then(|reference| reference.peel_to_commit())
+        .map_err(git)?
+        .id();
+    let mut known = Vec::new();
+    match since {
+        Some(sha) => known.push(git2::Oid::from_str(sha).map_err(git)?),
+        None => {
+            let origins = repo.references_glob("refs/remotes/origin/*");
+            for reference in origins.map_err(git)? {
+                let commit = reference.and_then(|r| r.peel_to_commit()).map_err(git)?;
+                known.push(commit.id());
+            }
+        }
+    }
+    let commits = commits_beyond(&repo, head, &known).map_err(git)?;
+    let mut newest = Vec::new();
+    for id in commits.iter().take(COMMITS_SHOWN) {
+        let commit = repo.find_commit(*id).map_err(git)?;
+        let message = String::from_utf8_lossy(commit.message_bytes()).into_owned();
+        let subject = message.trim_start().lines().next().unwrap_or_default();
+        let author = commit.author();
+        let author = String::from_utf8_lossy(author.name_bytes());
+        newest.push(commit_line(&id.to_string(), &author, subject));
+    }
+    Ok(CommitsToPush {
+        branch,
+        head: head.to_string(),
+        count: commits.len(),
+        newest,
+    })
 }
 
 /// Blocking libgit2 diff against `target_dir`.
@@ -4560,6 +4860,7 @@ mod tests {
             workdir,
             url,
             Some("main".to_string()),
+            None,
             Some(credential),
             None,
         );
@@ -4616,7 +4917,15 @@ mod tests {
         let url = SensitiveUrl::new("http://localhost:1/x@host.example/o/r.git");
         let main = GitRef::Branch("main".to_string());
         let tree = RunTreePreparation::default();
-        let pushed = push_to_remote(workdir, &url, "origin", Some("main".into()), None, &[]);
+        let pushed = push_to_remote(
+            workdir,
+            &url,
+            "origin",
+            Some("main".into()),
+            None,
+            None,
+            &[],
+        );
         let landed = land_to_remote(workdir, &url, "main", "other", None, &[]);
         let branched = work_branch_in_dir(workdir, &url, &main, "work", &tree, None, &[]);
         for (act, error) in [
@@ -4632,7 +4941,15 @@ mod tests {
         // Nor is an address's query in one.
         let url = format!("file://{}/none.git?any=mark-1", workdir.display());
         let url = SensitiveUrl::new(url);
-        let pushed = push_to_remote(workdir, &url, "origin", Some("main".into()), None, &[]);
+        let pushed = push_to_remote(
+            workdir,
+            &url,
+            "origin",
+            Some("main".into()),
+            None,
+            None,
+            &[],
+        );
         let landed = land_to_remote(workdir, &url, "main", "other", None, &[]);
         let branched = work_branch_in_dir(workdir, &url, &main, "work", &tree, None, &[]);
         for (act, error) in [

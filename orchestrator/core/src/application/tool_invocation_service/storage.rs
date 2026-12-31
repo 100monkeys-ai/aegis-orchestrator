@@ -5,6 +5,7 @@
 use serde_json::{json, Value};
 
 use crate::application::file_operations_service::FileOperationsError;
+use crate::application::git_clone_executor::PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN;
 use crate::application::git_repo_service::{
     repository_deletion_answer, GitRepoError, RepositoryActionAnswer, RepositoryActionError,
     RunRepositoryError, LAND_IS_THE_WORKFLOWS, RUN_HOLDS_NO_REPOSITORY,
@@ -14,6 +15,7 @@ use crate::application::tool_invocation_service::ToolInvocationResult;
 use crate::application::user_volume_service::UserVolumeError;
 use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use crate::domain::seal_session::{CallerAnswer, InternalFailure, SealSessionError};
+use crate::domain::tool_approval::SUMMARY_ARGUMENT_CHARS;
 
 use super::ToolInvocationService;
 
@@ -65,6 +67,45 @@ type ToolResult = Result<ToolInvocationResult, SealSessionError>;
 /// The refusal of a run whose record could not be read (aegis-architecture
 /// ITEM-316): never read as "no run".
 const RUN_RECORD_UNREADABLE: &str = "the run's record could not be read";
+
+/// The commits of a push or a landing as its card shows them: how many,
+/// counted since the run began or against the tree's record of its origin,
+/// then the newest, one a line, as many as the gate shows of one argument
+/// ([`SUMMARY_ARGUMENT_CHARS`]), and last how many are not named.
+fn commits_shown(
+    commits: &crate::application::git_clone_executor::CommitsToPush,
+    since_the_run: bool,
+) -> String {
+    let counted_from = if since_the_run {
+        "since the run began"
+    } else {
+        "not on origin"
+    };
+    let mut shown = format!("{} {counted_from}", commits.count);
+    // No last line is longer than one that names none.
+    let last = format!("\nand {} older", commits.count);
+    let mut room = SUMMARY_ARGUMENT_CHARS.saturating_sub(shown.len() + last.len());
+    let mut named = 0;
+    for commit in &commits.newest {
+        let line = commit.chars().count() + 1;
+        if line > room {
+            break;
+        }
+        room -= line;
+        named += 1;
+        shown.push('\n');
+        shown.push_str(commit);
+    }
+    let more = commits.count.saturating_sub(named);
+    if more > 0 {
+        shown.push_str(&format!("\nand {more} older"));
+    }
+    shown
+}
+
+/// The push of a repository's branch, whose card shows the commits it sends
+/// (AEGIS ADR-151).
+pub(super) const PUSH_TOOL: &str = "aegis.git.push";
 
 /// A git call made inside a run (AEGIS ADR-136 G7a).
 struct RunGitCall {
@@ -204,6 +245,8 @@ impl IntoRefusal for GitRepoError {
             GitRepoError::NothingToCommit | GitRepoError::RemoteAhead { .. } => {
                 CallerAnswer::Conflict(self.to_string())
             }
+            // AEGIS ADR-151: a push of commits its person was not shown.
+            GitRepoError::ChangedSinceShown => CallerAnswer::Conflict(self.to_string()),
             // AEGIS ADR-141 F8: a landing's ref moved on the remote, or is
             // a tag or a commit, each in its own sentence alone.
             GitRepoError::RefAhead { .. } | GitRepoError::NotABranch { .. } => {
@@ -816,6 +859,71 @@ impl ToolInvocationService {
         ok_direct(json!({"commit_sha": commit_sha}))
     }
 
+    /// Write what a push of `args`' repository would send into `args`, over
+    /// any the caller gave, before the gate stores the call: the
+    /// repository's label and URL, `origin`, the only remote a push goes to,
+    /// the branch, its commits and the last one,
+    /// which the approved push sends and no other (AEGIS ADR-151). Inside a
+    /// run the commits are those since the run began, counted from the
+    /// commit the run's own record names; outside one, those the tree's
+    /// record of its origin does not have.
+    pub(super) async fn show_commits_to_push(
+        &self,
+        args: &mut Value,
+        caller: Option<&UserIdentity>,
+        scope: &crate::domain::iam::TenantScope,
+        execution_id: crate::domain::execution::ExecutionId,
+    ) -> Result<(), SealSessionError> {
+        let Some(svc) = &self.git_repo_service else {
+            return Ok(());
+        };
+        // The tenant the push acts in, resolved as the push does.
+        let tenant_id = Self::enforce_tenant_arg(&mut args.clone(), scope)?;
+        let owner = user_sub(caller);
+        let (run, bid, branch, since) = match self.run_of_git_call(execution_id).await? {
+            Some(run) => {
+                let (_, bid, branch) = self.run_repository(&run, args, &tenant_id, &owner).await?;
+                let since = run
+                    .entries
+                    .iter()
+                    .find(|entry| entry.binding_id == bid)
+                    .and_then(|entry| entry.started_from.clone());
+                (Some(run.run), bid, Some(branch), since)
+            }
+            None => {
+                let remote = args.get("remote").and_then(Value::as_str);
+                if remote.is_some_and(|remote| remote != "origin") {
+                    let refusal = PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN.to_string();
+                    return Err(GitRepoError::GitFailed(refusal).into_refusal());
+                }
+                let bid = parse_binding_id(require_str(args, "binding_id")?)?;
+                let branch = args.get("ref").and_then(Value::as_str).map(str::to_string);
+                (None, bid, branch, None)
+            }
+        };
+        let push = svc
+            .commits_to_push(
+                run,
+                &bid,
+                &tenant_id,
+                &owner,
+                branch.as_deref(),
+                since.as_deref(),
+            )
+            .await
+            .map_err(IntoRefusal::into_refusal)?;
+        let commits = commits_shown(&push.commits, since.is_some());
+        if let Some(map) = args.as_object_mut() {
+            map.insert("repository".to_string(), json!(push.label));
+            map.insert("remote_url".to_string(), json!(push.remote_url));
+            map.insert("remote".to_string(), json!("origin"));
+            map.insert("branch".to_string(), json!(push.commits.branch));
+            map.insert("commits".to_string(), json!(commits));
+            map.insert("head".to_string(), json!(push.commits.head));
+        }
+        Ok(())
+    }
+
     pub(super) async fn invoke_aegis_git_push(
         &self,
         args: &mut Value,
@@ -829,14 +937,35 @@ impl ToolInvocationService {
         };
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
         let owner = user_sub(caller);
+        // The last commit a gated push's card showed: this one goes, or none
+        // (AEGIS ADR-151).
+        let shown = args.get("head").and_then(Value::as_str);
+        if shown.is_none() && self.tool_router.requires_approval(PUSH_TOOL) {
+            return Err(GitRepoError::ChangedSinceShown.into_refusal());
+        }
         if let Some(run) = self.run_of_git_call(execution_id).await? {
             // Only the work branch goes, to origin: no ref or remote is read
             // (AEGIS ADR-136 G8, G7a).
             let (label, bid, branch) = self.run_repository(&run, args, &tenant_id, &owner).await?;
-            let pushed = svc
-                .push_for_run(run.run, &bid, &tenant_id, &owner, &branch)
-                .await
-                .map_err(IntoRefusal::into_refusal)?;
+            let pushed = match shown {
+                Some(head) => {
+                    svc.push_shown(
+                        Some(run.run),
+                        &bid,
+                        &tenant_id,
+                        &owner,
+                        Some("origin"),
+                        &branch,
+                        head,
+                    )
+                    .await
+                }
+                None => {
+                    svc.push_for_run(run.run, &bid, &tenant_id, &owner, &branch)
+                        .await
+                }
+            }
+            .map_err(IntoRefusal::into_refusal)?;
             self.event_bus.publish_execution_event(
                 crate::domain::events::ExecutionEvent::RepositoryPushed {
                     execution_id,
@@ -859,9 +988,16 @@ impl ToolInvocationService {
         let remote = args.get("remote").and_then(|v| v.as_str());
         let ref_name = args.get("ref").and_then(|v| v.as_str());
 
-        svc.push(&bid, &tenant_id, &owner, remote, ref_name)
-            .await
-            .map_err(IntoRefusal::into_refusal)?;
+        let pushed = match shown {
+            Some(head) => {
+                let branch = require_str(args, "branch")?;
+                svc.push_shown(None, &bid, &tenant_id, &owner, remote, branch, head)
+                    .await
+                    .map(|_| ())
+            }
+            None => svc.push(&bid, &tenant_id, &owner, remote, ref_name).await,
+        };
+        pushed.map_err(IntoRefusal::into_refusal)?;
 
         ok_direct(json!({"success": true}))
     }
@@ -1294,6 +1430,8 @@ struct WorkflowRunRepository {
     /// The binding's ref as it was bound: a landing goes only to a branch.
     binding_ref: crate::domain::git_repo::GitRef,
     author: Option<crate::domain::git_repo::RunAuthor>,
+    /// The commit the run's preparation left the work branch at.
+    started_from: Option<String>,
 }
 
 /// The sentence a repository step answers for a refusal of the git path,
@@ -1302,6 +1440,7 @@ fn step_sentence(e: &GitRepoError) -> Option<String> {
     match e {
         GitRepoError::NothingToCommit
         | GitRepoError::RemoteAhead { .. }
+        | GitRepoError::ChangedSinceShown
         | GitRepoError::RefAhead { .. }
         | GitRepoError::NotABranch { .. }
         | GitRepoError::HeldByRun { .. }
@@ -1392,6 +1531,7 @@ impl ToolInvocationService {
             git_ref,
             binding_ref: binding.git_ref.clone(),
             author: entry.author,
+            started_from: entry.started_from,
         }))
     }
 
@@ -1550,14 +1690,59 @@ impl ToolInvocationService {
             });
         }
         let execution_id = crate::domain::execution::ExecutionId(repository.run);
+        // ITEM-370: the commits that land and where, for the person to read;
+        // the landing lands these and no other.
+        let svc = self
+            .git_repo_service
+            .as_ref()
+            .ok_or(RepositoryActionError::NotConfigured(
+                "the git repository service",
+            ))?;
+        let lands = match svc
+            .commits_to_push(
+                Some(repository.run),
+                &repository.binding_id,
+                tenant_id,
+                &repository.person,
+                Some(&repository.branch),
+                repository.started_from.as_deref(),
+            )
+            .await
+        {
+            Ok(lands) => lands,
+            Err(e) => {
+                return match step_sentence(&e) {
+                    Some(sentence) => Ok(RepositoryActionAnswer {
+                        sentence: Some(sentence),
+                        ..answer
+                    }),
+                    None => Err(RepositoryActionError::Failed(e.to_string())),
+                }
+            }
+        };
+        let arguments = json!({
+            "repository": lands.label,
+            "remote_url": lands.remote_url,
+            "branch": lands.commits.branch,
+            "into": repository.git_ref,
+            "commits": commits_shown(&lands.commits, repository.started_from.is_some()),
+            "head": lands.commits.head,
+        });
         let landed = match self
             .land_at_gate(
                 tenant_id,
                 execution_id,
                 &repository.person,
                 crate::infrastructure::tool_router::LAND_TOOL,
-                json!({ "repository": repository.label }),
-                || self.land_for_interpreter(tenant_id, execution_id, &repository.person),
+                arguments.clone(),
+                || {
+                    self.land_for_interpreter(
+                        tenant_id,
+                        execution_id,
+                        &repository.person,
+                        &arguments,
+                    )
+                },
             )
             .await?
         {
@@ -2098,12 +2283,15 @@ impl ToolInvocationService {
     /// step and its person `person` only (AEGIS ADR-141 F8): what
     /// `aegis.git.land` runs once the person approved. Answers the landed
     /// commit, the branch, the ref and the ref's page; a refusal of the git
-    /// path answers its sentence under `sentence`, nothing landed.
+    /// path answers its sentence under `sentence`, nothing landed. `shown` is
+    /// the call as its card showed it (ITEM-370): its `head` lands on its
+    /// `into`, or nothing does, and a call that names no `head` is refused.
     pub async fn land_for_interpreter(
         &self,
         tenant_id: &crate::domain::tenant::TenantId,
         execution_id: crate::domain::execution::ExecutionId,
         person: &str,
+        shown: &Value,
     ) -> Result<Value, SealSessionError> {
         let not_the_workflows =
             || SealSessionError::InvalidArguments(LAND_IS_THE_WORKFLOWS.to_string());
@@ -2122,13 +2310,23 @@ impl ToolInvocationService {
         let svc = self.git_repo_service.as_ref().ok_or_else(|| {
             SealSessionError::InternalError("git repo service not configured".to_string())
         })?;
+        let named = |key: &str| shown.get(key).and_then(Value::as_str);
+        let head = named("head");
+        if head.is_none() || named("into") != Some(repository.git_ref.as_str()) {
+            return Ok(json!({
+                "sentence": GitRepoError::ChangedSinceShown.to_string(),
+                "branch": repository.branch,
+                "ref": repository.git_ref,
+            }));
+        }
         match svc
-            .land_for_run(
+            .land_shown(
                 repository.run,
                 &repository.binding_id,
                 tenant_id,
                 &repository.person,
                 &repository.branch,
+                head,
             )
             .await
         {
@@ -2174,7 +2372,7 @@ impl ToolInvocationService {
     ) -> ToolResult {
         let tenant_id = Self::enforce_tenant_arg(args, scope)?;
         let person = caller.map(|c| c.sub.as_str()).unwrap_or_default();
-        self.land_for_interpreter(&tenant_id, execution_id, person)
+        self.land_for_interpreter(&tenant_id, execution_id, person, args)
             .await
             .map(ToolInvocationResult::Direct)
     }
@@ -2191,6 +2389,30 @@ mod tests {
     use super::*;
     use crate::domain::git_repo::{CloneStrategy, GitRef, GitRepoBinding};
     use crate::domain::shared_kernel::{TenantId, VolumeId};
+
+    /// The gate cuts an argument at its limit without a word, so the list
+    /// ends before it and says how many it does not name.
+    #[test]
+    fn a_long_list_of_commits_ends_with_how_many_it_does_not_name() {
+        use crate::application::git_clone_executor::{commit_line, CommitsToPush};
+        use crate::domain::tool_approval::SUMMARY_ARGUMENT_CHARS;
+        let line = commit_line(&"a".repeat(40), &"b".repeat(200), &"c".repeat(200));
+        for (count, lines) in [(3, 3), (50, 50), (1_234, 50)] {
+            let commits = CommitsToPush {
+                branch: "work".to_string(),
+                head: "a".repeat(40),
+                count,
+                newest: vec![line.clone(); lines],
+            };
+            let shown = commits_shown(&commits, true);
+            assert!(shown.chars().count() <= SUMMARY_ARGUMENT_CHARS, "{count}");
+            assert!(shown.starts_with(&format!("{count} since the run began\n")));
+            let named = shown.matches(&line).count();
+            assert!(named >= 3, "{count}: {named} named");
+            let end = format!("\nand {} older", count - named);
+            assert_eq!(shown.ends_with(&end), named < count, "{count}: {shown}");
+        }
+    }
 
     /// `aegis.git.clone`, `aegis.git.list` and `aegis.git.status` answer an
     /// agent with this view of a binding, and the agent's model provider

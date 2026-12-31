@@ -19,7 +19,7 @@
 //! | Land after approval, and the row | `a_landing_waits_for_the_persons_approval_then_lands_and_publishes_its_row` |
 //! | A declined landing | `a_declined_landing_pushes_nothing` |
 //! | Only the workflow's own step | `the_landing_is_answered_only_for_a_workflow_execution_of_its_person` |
-//! | The catalogue's mark | `aegis_git_land_is_gated_with_no_summary_and_listed_to_no_agent` |
+//! | The catalogue's mark | `aegis_git_land_is_gated_shows_its_commits_and_is_listed_to_no_agent` |
 //! | An unknown action | `an_unknown_action_is_refused` |
 
 use std::collections::HashMap;
@@ -47,6 +47,7 @@ use aegis_orchestrator_core::application::tool_approval_service::{
     ApprovedCallRunner, ToolApprovalService,
 };
 use aegis_orchestrator_core::application::tool_invocation_service::ToolInvocationService;
+use aegis_orchestrator_core::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED;
 use aegis_orchestrator_core::application::user_volume_service::UserVolumeService;
 use aegis_orchestrator_core::application::volume_manager::VolumeService;
 use aegis_orchestrator_core::domain::agent::{Agent, AgentId, AgentManifest};
@@ -494,7 +495,12 @@ impl ApprovedCallRunner for Lands {
     async fn run_approved_call(&self, request: &ToolApprovalRequest) -> Result<Value, String> {
         assert_eq!(request.tool_name, "aegis.git.land");
         self.0
-            .land_for_interpreter(&request.tenant_id, request.execution_id, &request.user_sub)
+            .land_for_interpreter(
+                &request.tenant_id,
+                request.execution_id,
+                &request.user_sub,
+                &request.arguments,
+            )
             .await
             .map_err(|e| e.to_string())
     }
@@ -1098,7 +1104,7 @@ async fn the_landing_is_answered_only_for_a_workflow_execution_of_its_person() {
     ] {
         match fx
             .service
-            .land_for_interpreter(&fx.tenant, execution, person)
+            .land_for_interpreter(&fx.tenant, execution, person, &json!({}))
             .await
         {
             Err(SealSessionError::InvalidArguments(sentence)) => {
@@ -1107,11 +1113,27 @@ async fn the_landing_is_answered_only_for_a_workflow_execution_of_its_person() {
             other => panic!("a landing outside its workflow answered {other:?}"),
         }
     }
+    // A call that names no commit, or another branch, was not shown so.
+    let head = "a".repeat(40);
+    for shown in [
+        json!({}),
+        json!({ "into": "main" }),
+        json!({ "head": head }),
+        json!({ "head": head, "into": "other" }),
+    ] {
+        let answered = fx
+            .service
+            .land_for_interpreter(&fx.tenant, ExecutionId(run.id), PERSON, &shown)
+            .await
+            .expect("an answer");
+        assert_eq!(answered["sentence"], CHANGED_SINCE_APPROVED, "{shown}");
+        assert!(answered.get("commit_sha").is_none(), "{shown}");
+    }
     assert_eq!(heads(&fx.bare), before, "something was pushed");
 }
 
 #[tokio::test]
-async fn aegis_git_land_is_gated_with_no_summary_and_listed_to_no_agent() {
+async fn aegis_git_land_is_gated_shows_its_commits_and_is_listed_to_no_agent() {
     let router = ToolRouter::new(ToolRouter::builtin_dispatchers());
     assert!(
         router.requires_approval("aegis.git.land"),
@@ -1119,8 +1141,12 @@ async fn aegis_git_land_is_gated_with_no_summary_and_listed_to_no_agent() {
     );
     let contract = router.approval_contract("aegis.git.land");
     assert!(
-        contract.approval_summary.is_none(),
-        "aegis.git.land declares a summary: {contract:?}"
+        contract
+            .approval_summary
+            .iter()
+            .flatten()
+            .any(|shown| shown == "commits"),
+        "aegis.git.land's card does not show its commits: {contract:?}"
     );
     let listed = router.list_tools().await.unwrap();
     assert!(
