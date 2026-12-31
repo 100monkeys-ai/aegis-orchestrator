@@ -729,6 +729,15 @@ pub fn machine_subject(tenant: &TenantId, issuer_id: Uuid) -> String {
     format!("wi:{}:{issuer_id}", tenant.as_str())
 }
 
+/// Whether `sub` is the subject of a workload of `tenant`
+/// ([`machine_subject`]), which is no person and no member of a team.
+pub fn is_machine_subject(tenant: &TenantId, sub: &str) -> bool {
+    sub.strip_prefix("wi:")
+        .and_then(|rest| rest.strip_prefix(tenant.as_str()))
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|issuer| Uuid::parse_str(issuer).is_ok())
+}
+
 /// The realm a workload's identity names: none of Keycloak's.
 pub const WORKLOAD_REALM: &str = "workload";
 

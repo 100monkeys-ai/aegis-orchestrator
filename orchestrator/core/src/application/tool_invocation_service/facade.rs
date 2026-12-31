@@ -1821,6 +1821,22 @@ impl ToolInvocationService {
         }
     }
 
+    /// Whether the person `sub` acts in `tenant_id` now
+    /// ([`acts_in_workspace_now`](crate::application::active_member::acts_in_workspace_now)).
+    pub(super) async fn person_acts_now(
+        &self,
+        tenant_id: &TenantId,
+        sub: &str,
+    ) -> Result<(), crate::application::active_member::NotActive> {
+        crate::application::active_member::acts_in_workspace_now(
+            self.team_repo.as_deref(),
+            self.membership_repo.as_deref(),
+            tenant_id,
+            sub,
+        )
+        .await
+    }
+
     /// Audit a call made under an operator escalation (AEGIS ADR-129 D18):
     /// the tool and the tenant it acts on, `*` when an escalated read can
     /// reach every tenant (D17). A call naming another tenant also emits

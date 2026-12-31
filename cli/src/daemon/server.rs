@@ -2778,7 +2778,17 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     event_bus.clone(),
                     oauth_providers,
                 )
-                .with_membership_repo(memberships)
+                .with_membership_repo(memberships.clone())
+                // A call in a team's workspace carries a connection only
+                // while its person is an active member of the active team.
+                .with_team_members(
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                            pool.clone(),
+                        ),
+                    ),
+                    memberships,
+                )
                 // ADR-078 SD5: each new credential and OAuth connection is
                 // held to its person's tier, read from the database.
                 .with_person_tiers(daemon_person_tiers(pool))
@@ -7350,6 +7360,35 @@ models:
                 "the git repository service is not given its teams and members once: {wiring}"
             );
         }
+    }
+
+    /// The daemon gives the credential service the stores of teams and of
+    /// their members, without which no call in a team's workspace carries a
+    /// connection. Read from its own source, as the listener's wiring below
+    /// is; what the service does with them is proved in core by
+    /// `connections_of_a_call_tests`.
+    #[test]
+    fn the_daemon_gives_the_credential_service_the_teams_and_their_members() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        let built = &body[body
+            .find("StandardCredentialManagementService::new(")
+            .expect("the daemon builds the credential service")..];
+        let built = &built[..built
+            .find("tool_credentials = Some(")
+            .expect("the daemon hands the credential service on")];
+        // Without white space, so a reformatting does not change it.
+        let built: String = built.split_whitespace().collect();
+        let wiring = ".with_team_members(Arc::new(aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(pool.clone()";
+        assert_eq!(
+            built.matches(wiring).count(),
+            1,
+            "the credential service is not given its teams and members once"
+        );
     }
 
     /// AEGIS ADR-147 Update execution-token-2026-10-17 X4: the daemon gives

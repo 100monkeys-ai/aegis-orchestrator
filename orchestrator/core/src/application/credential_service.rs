@@ -1533,6 +1533,9 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         chosen: Option<CredentialBindingId>,
     ) -> anyhow::Result<Option<crate::domain::own_mcp::OwnMcpHandover>> {
         use crate::domain::own_mcp::{substitute, OwnMcpHandover};
+        if !self.carries_connections_in(tenant_id, user_id).await {
+            return Ok(None);
+        }
         let mut bindings = self.own_bindings_in(tenant_id, user_id).await?;
         for extra in self.repo.find_by_tenant(tenant_id).await? {
             if !bindings.iter().any(|have| have.id == extra.id) {
@@ -1630,6 +1633,9 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         user_id: &str,
         server: &str,
     ) -> anyhow::Result<Option<SensitiveString>> {
+        if !self.carries_connections_in(tenant_id, user_id).await {
+            return Ok(None);
+        }
         let provider = CredentialProvider::new(server);
         let mut own: Vec<UserCredentialBinding> = self
             .own_bindings_in(tenant_id, user_id)
@@ -1742,6 +1748,12 @@ impl ToolMailboxSource for StandardCredentialManagementService {
         actor: &ToolCallActor<'_>,
         binding_id: &CredentialBindingId,
     ) -> anyhow::Result<Option<ToolMailbox>> {
+        if !self
+            .carries_connections_in(actor.tenant_id, actor.user_id)
+            .await
+        {
+            return Ok(None);
+        }
         let Some(binding) = self.repo.find_by_id(binding_id).await? else {
             return Ok(None);
         };
@@ -1805,6 +1817,12 @@ impl ToolCalendarSource for StandardCredentialManagementService {
         actor: &ToolCallActor<'_>,
         binding_id: &CredentialBindingId,
     ) -> anyhow::Result<Option<ToolCalendar>> {
+        if !self
+            .carries_connections_in(actor.tenant_id, actor.user_id)
+            .await
+        {
+            return Ok(None);
+        }
         let Some(binding) = self.repo.find_by_id(binding_id).await? else {
             return Ok(None);
         };
@@ -1867,6 +1885,37 @@ impl ToolCalendarSource for StandardCredentialManagementService {
 }
 
 impl StandardCredentialManagementService {
+    /// Whether a call of `user_id` acting in `tenant_id` may carry a
+    /// connection at all: in a team's workspace, while the team is active and
+    /// they are an active member of it. Asked before any binding of the call
+    /// is read, whatever the connection's kind, and read for each call, so a
+    /// run under way is held to it too. A workload is no person: its
+    /// standing is its binding's (AEGIS ADR-164 W5, W6).
+    async fn carries_connections_in(&self, tenant_id: &TenantId, user_id: &str) -> bool {
+        if crate::domain::workload_identity_exchange::is_machine_subject(tenant_id, user_id) {
+            return true;
+        }
+        let stores = self.team_members.as_ref();
+        let acts = crate::application::active_member::acts_in_workspace_now(
+            stores.map(|(teams, _)| &**teams),
+            stores.map(|(_, memberships)| &**memberships),
+            tenant_id,
+            user_id,
+        )
+        .await;
+        match acts {
+            Ok(()) => true,
+            Err(reason) => {
+                tracing::warn!(
+                    tenant_id = %tenant_id.as_str(),
+                    %reason,
+                    "a call in a team's workspace carries no connection"
+                );
+                false
+            }
+        }
+    }
+
     /// Whether `binding` is `user_id`'s own for a call acting in
     /// `tenant_id`: theirs in that tenant, or their personal binding in their
     /// personal tenant (ADR-097), which is theirs whatever tenant the call
@@ -2109,6 +2158,12 @@ impl StandardCredentialManagementService {
             // person's own active binding for this server in this tenant;
             // nothing otherwise, another person's binding included.
             crate::domain::execution::ContextChoice::Binding(id) => {
+                if !self
+                    .carries_connections_in(actor.tenant_id, actor.user_id)
+                    .await
+                {
+                    return Ok(None);
+                }
                 match self.repo.find_by_id(&id).await? {
                     Some(binding)
                         if Self::is_own_in(&binding, actor.tenant_id, actor.user_id)
@@ -2502,6 +2557,13 @@ pub struct StandardCredentialManagementService {
     /// administrator of the team anchored at the caller's tenant. There is
     /// no tenant-administrator role distinct from that membership.
     team_repo: Option<Arc<dyn crate::domain::team::TeamRepository>>,
+    /// The stores of teams and their members, read for each call made in a
+    /// team's workspace; set by [`Self::with_team_members`]. Unset, such a
+    /// call carries no connection.
+    team_members: Option<(
+        Arc<dyn crate::domain::team::TeamRepository>,
+        Arc<dyn MembershipRepository>,
+    )>,
     /// Lists an own MCP server's tools through the gateway before the
     /// binding is stored (AEGIS ADR-137 R7). Unset: the store is refused
     /// and nothing is written.
@@ -2551,6 +2613,7 @@ impl StandardCredentialManagementService {
             remote_grounding: std::sync::OnceLock::new(),
             vault_audit: None,
             team_repo: None,
+            team_members: None,
             own_mcp_listing: std::sync::OnceLock::new(),
             approval_policies: std::sync::OnceLock::new(),
             person_tiers: None,
@@ -2580,6 +2643,7 @@ impl StandardCredentialManagementService {
             remote_grounding: std::sync::OnceLock::new(),
             vault_audit: None,
             team_repo: None,
+            team_members: None,
             own_mcp_listing: std::sync::OnceLock::new(),
             approval_policies: std::sync::OnceLock::new(),
             person_tiers: None,
@@ -2626,6 +2690,20 @@ impl StandardCredentialManagementService {
     /// administrator: owner and admin both manage that team.
     pub fn with_team_repo(mut self, repo: Arc<dyn crate::domain::team::TeamRepository>) -> Self {
         self.team_repo = Some(repo);
+        self
+    }
+
+    /// The teams and their members, by which a call in a team's workspace
+    /// carries a connection only while its person is an active member of that
+    /// active team. It gives nobody the right to store or manage a
+    /// credential: that is [`Self::with_team_repo`]'s and
+    /// [`Self::with_membership_repo`]'s.
+    pub fn with_team_members(
+        mut self,
+        teams: Arc<dyn crate::domain::team::TeamRepository>,
+        memberships: Arc<dyn MembershipRepository>,
+    ) -> Self {
+        self.team_members = Some((teams, memberships));
         self
     }
 

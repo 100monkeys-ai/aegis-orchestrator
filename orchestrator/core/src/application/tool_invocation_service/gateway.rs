@@ -2238,6 +2238,22 @@ impl ToolInvocationService {
             .answered(CallerAnswer::Internal(InternalFailure::Unavailable))
         })?;
         if carries == CallCredential::ExecutionToken && self.run_tree_server() == Some(server) {
+            // The token was given for the run's person, so it is carried as
+            // long as their connection is. A run a workload started has none.
+            if !crate::domain::workload_identity_exchange::is_machine_subject(tenant_id, user_id) {
+                if let Err(reason) = self.person_acts_now(tenant_id, user_id).await {
+                    tracing::warn!(
+                        execution_id = %execution_id,
+                        %reason,
+                        "a run in a team's workspace does not carry its token"
+                    );
+                    return Err(binding_required(
+                        "This run cannot use its person's connections in this workspace now."
+                            .to_string(),
+                        None,
+                    ));
+                }
+            }
             return match source
                 .execution_token(tenant_id, user_id, execution_id.0)
                 .await

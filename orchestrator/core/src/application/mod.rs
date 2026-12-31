@@ -37,12 +37,15 @@
 //! replaced the in-process FSM executor. The TypeScript `aegis_workflow` worker function
 //! drives all FSM execution; Rust interacts with it exclusively via gRPC (`TemporalClient`).
 
+pub mod active_member;
 pub mod agent;
 pub mod agent_scope;
 pub mod attestation_service;
 pub mod billing_service;
 pub mod canvas_service;
 pub mod cluster;
+#[cfg(test)]
+pub(crate) mod connections_of_a_call_tests;
 pub mod correlated_activity_stream;
 pub mod credential_service;
 pub mod deploy_environment_service;

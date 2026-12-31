@@ -4,6 +4,7 @@
 //! every request it receives and answers as it is told.
 
 use super::*;
+use crate::application::connections_of_a_call_tests::{Change, TeamNow};
 use crate::application::credential_service::{
     OAuthProviderConfig, OAuthProviderRegistry, StandardCredentialManagementService,
 };
@@ -732,6 +733,8 @@ struct Setup {
     /// The tenant the sessions and executions act in; `USER`'s personal
     /// tenant when none.
     tenant: Option<TenantId>,
+    /// The team of every team's workspace; `USER` is its member.
+    team: Arc<TeamNow>,
 }
 
 impl Setup {
@@ -751,6 +754,7 @@ impl Setup {
             contexts: None,
             replay_protection: false,
             tenant: None,
+            team: TeamNow::of(&[USER]),
         }
     }
 }
@@ -871,6 +875,7 @@ async fn harness(setup: Setup) -> Harness {
     );
     let service = service
         .with_workflow_execution_repo(workflow_executions)
+        .with_teams(setup.team.clone(), setup.team)
         .with_remote_tool_servers(setup.remote_servers);
     let service = match setup.credentials {
         Some(credentials) => service.with_tool_credentials(credentials),
@@ -1318,6 +1323,8 @@ struct Vault {
     service: Arc<StandardCredentialManagementService>,
     bindings: Arc<Bindings>,
     secrets: Arc<SecretsManager>,
+    /// The team of every team's workspace; `USER` is its member.
+    team: Arc<TeamNow>,
 }
 
 impl Vault {
@@ -1342,17 +1349,22 @@ impl Vault {
                 display_name: None,
             },
         );
-        let service = Arc::new(StandardCredentialManagementService::with_http_client(
-            bindings.clone(),
-            secrets.clone(),
-            event_bus,
-            Arc::new(registry),
-            reqwest::Client::new(),
-        ));
+        let team = TeamNow::of(&[USER]);
+        let service = Arc::new(
+            StandardCredentialManagementService::with_http_client(
+                bindings.clone(),
+                secrets.clone(),
+                event_bus,
+                Arc::new(registry),
+                reqwest::Client::new(),
+            )
+            .with_team_members(team.clone(), team.clone()),
+        );
         Self {
             service,
             bindings,
             secrets,
+            team,
         }
     }
 
@@ -3892,6 +3904,118 @@ async fn a_team_conversation_lists_and_calls_the_persons_own_registered_server_b
         !sent.contains(&THEIRS),
         "another member's credential was sent: {sent:?}"
     );
+}
+
+/// A harness in a team's workspace whose gateway knows `SERVER`, with
+/// `vault`'s team as the team of the workspace.
+async fn team_harness(url: &str, tls: &Tls, vault: &Vault) -> Harness {
+    harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        remote_servers: vec![SERVER.to_string()],
+        tenant: Some(
+            crate::domain::team::TeamSlug::new(crate::domain::team::TeamId::new())
+                .to_tenant_id()
+                .unwrap(),
+        ),
+        team: vault.team.clone(),
+        ..Setup::gateway(url)
+    })
+    .await
+}
+
+/// A run already going in a team's workspace carries its person's connection
+/// while they are a member of the team; its next call after that is refused,
+/// and nothing reaches the gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_in_a_team_carries_a_connection_only_while_its_person_is_a_member() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let h = team_harness(&url, &tls, &vault).await;
+    let own = vault
+        .bind(
+            &h.tenant,
+            USER,
+            SERVER,
+            CredentialType::Secret,
+            &[("value", MARKER)],
+            &[],
+        )
+        .await;
+    h.choose(SERVER, own);
+    let tool = format!("{SERVER}.pages.read");
+    h.call(h.execution, &tool)
+        .await
+        .expect("a member's run calls with their connection");
+
+    vault.team.apply(Change::PersonNotAMember, USER);
+    let refused = h.call(h.execution, &tool).await;
+
+    assert_eq!(
+        stub.received.lock().unwrap().tools.len(),
+        1,
+        "the call after the membership ended reached the gateway"
+    );
+    let refusal = refused.expect_err("the call is refused").refusal();
+    assert_eq!(refusal.code, "CREDENTIAL_BINDING_REQUIRED");
+}
+
+/// The token a run holds for its own Carbon Forge calls was given for its
+/// person, and ends with their membership as their connection does. A run a
+/// workload started has no person, and keeps its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runs_own_token_is_carried_in_a_team_only_while_its_person_is_a_member() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let mut h = team_harness(&url, &tls, &vault).await;
+    h.service = h.service.with_run_tree_server(SERVER);
+    let workload =
+        crate::domain::workload_identity_exchange::machine_subject(&h.tenant, uuid::Uuid::new_v4());
+    let run = uuid::Uuid::new_v4();
+    for sub in [USER, workload.as_str()] {
+        vault
+            .service
+            .store_execution_token(
+                &h.tenant,
+                sub,
+                run,
+                &crate::domain::execution_token::ExecutionToken {
+                    token_id: "token-id".to_string(),
+                    secret: SensitiveString::new(MARKER),
+                    user_id: "their-user".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let call = |sub: String| {
+        let acting = ToolInvocationService::run_acting(Some(&sub), None, Default::default());
+        let (service, tenant) = (&h.service, &h.tenant);
+        async move {
+            service
+                .invoke_remote_tool_for_run(run, tenant, &acting, SERVER, "lanes.get", json!({}))
+                .await
+        }
+    };
+    call(USER.to_string())
+        .await
+        .expect("a member's run calls with its token");
+
+    vault.team.apply(Change::PersonNotAMember, USER);
+    let refused = call(USER.to_string()).await;
+    assert_eq!(
+        stub.received.lock().unwrap().tools.len(),
+        1,
+        "the call after the membership ended reached the gateway"
+    );
+    let refusal = refused.expect_err("the call is refused").refusal();
+    assert_eq!(refusal.code, "CREDENTIAL_BINDING_REQUIRED");
+
+    call(workload)
+        .await
+        .expect("a workload's run calls with its token");
 }
 
 /// S7: `_meta` never reaches the remote server: the call's arguments go to
