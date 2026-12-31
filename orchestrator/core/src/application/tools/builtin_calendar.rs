@@ -101,7 +101,7 @@ use crate::infrastructure::calendar::{shown_reply, CalDavTransport, ReqwestTrans
 use crate::infrastructure::mail::message::is_address;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
@@ -940,6 +940,44 @@ impl Request {
     }
 }
 
+/// The `limit` earliest of what it is given, and one more, by which it is
+/// known that there are more.
+struct Earliest<T> {
+    limit: usize,
+    given: usize,
+    /// Each by its time and, at the same time, by when it was given.
+    held: BTreeMap<(DateTime<Utc>, usize), T>,
+}
+
+impl<T> Earliest<T> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            given: 0,
+            held: BTreeMap::new(),
+        }
+    }
+
+    /// Take what `make` makes at `time`; it is not made when it is not kept.
+    fn give(&mut self, time: DateTime<Utc>, make: impl FnOnce() -> T) {
+        let key = (time, self.given);
+        self.given += 1;
+        if self.held.len() > self.limit {
+            if self.held.last_key_value().is_some_and(|(last, _)| key > *last) {
+                return;
+            }
+            self.held.pop_last();
+        }
+        self.held.insert(key, make());
+    }
+
+    /// The earliest in order, and whether there were more than `limit`.
+    fn taken(self) -> (Vec<T>, bool) {
+        let more = self.held.len() > self.limit;
+        (self.held.into_values().take(self.limit).collect(), more)
+    }
+}
+
 async fn run(
     transport: &dyn CalDavTransport,
     account: &ToolCalendar,
@@ -983,7 +1021,7 @@ async fn run(
                 .await
                 .map_err(|e| caldav_error(e, account))?;
             let needle = query.as_ref().map(|q| q.to_lowercase());
-            let mut events: Vec<(DateTime<Utc>, Value)> = Vec::new();
+            let mut events = Earliest::new(*limit);
             let mut unreadable = 0usize;
             for resource in &resources {
                 let Ok(calendar) = parse_calendar(&resource.data) else {
@@ -1005,16 +1043,10 @@ async fn run(
                         .as_ref()
                         .and_then(sort_key)
                         .unwrap_or(DateTime::<Utc>::MAX_UTC);
-                    events.push((order, event_fields(&resource.event_id, &event)));
+                    events.give(order, || event_fields(&resource.event_id, &event));
                 }
             }
-            events.sort_by_key(|(order, _)| *order);
-            let truncated = events.len() > *limit;
-            let events: Vec<Value> = events
-                .into_iter()
-                .take(*limit)
-                .map(|(_, value)| value)
-                .collect();
+            let (events, truncated) = events.taken();
             let mut answer = json!({
                 "account": account_id,
                 "calendar_id": calendar_id,
@@ -1666,6 +1698,36 @@ mod tests {
             Err(SealSessionError::InvalidArguments(m)) => m,
             other => format!("not refused: {other:?}"),
         }
+    }
+
+    /// The earliest events are kept as they come, one more than asked for, in
+    /// the order of their times and, at the same time, of their coming. The
+    /// answer of no other is made.
+    #[test]
+    fn a_list_keeps_only_the_earliest_events() {
+        let mut earliest = Earliest::new(2);
+        let mut made = Vec::new();
+        let coming = [
+            ("e", 5),
+            ("a", 1),
+            ("d", 4),
+            ("a2", 1),
+            ("z", 9),
+            ("b", 2),
+        ];
+        for (name, hour) in coming {
+            earliest.give(now() + ChronoDuration::hours(hour), || {
+                made.push(name);
+                name
+            });
+            assert!(earliest.held.len() <= 3);
+        }
+        assert_eq!(made, ["e", "a", "d", "a2", "b"]);
+        assert_eq!(earliest.taken(), (vec!["a", "a2"], true));
+
+        let mut few = Earliest::new(2);
+        few.give(now(), || "only");
+        assert_eq!(few.taken(), (vec!["only"], false));
     }
 
     #[test]
