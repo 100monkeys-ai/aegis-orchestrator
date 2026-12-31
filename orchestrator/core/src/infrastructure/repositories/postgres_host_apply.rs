@@ -277,9 +277,17 @@ impl HostApplyStore for PgHostApplyStore {
         version: i32,
     ) -> anyhow::Result<Vec<(String, DateTime<Utc>)>> {
         Ok(sqlx::query_as(
-            "SELECT host, max(created_at) FROM host_state_host_applies \
-             WHERE tenant_id = $1 AND state_name = $2 AND version = $3 \
-             GROUP BY host ORDER BY host",
+            "SELECT host, max(since) FROM ( \
+               SELECT host, created_at AS since FROM host_state_host_applies \
+               WHERE tenant_id = $1 AND state_name = $2 AND version = $3 \
+               UNION ALL \
+               SELECT named.host, opened.began AS since FROM ( \
+                 SELECT planned, min(created_at) OVER (PARTITION BY apply_id) AS began \
+                 FROM host_state_host_applies \
+                 WHERE tenant_id = $1 AND state_name = $2 AND version = $3 \
+               ) AS opened \
+               CROSS JOIN LATERAL unnest(opened.planned) AS named(host) \
+             ) AS approved GROUP BY host ORDER BY host",
         )
         .bind(tenant.as_str())
         .bind(name)

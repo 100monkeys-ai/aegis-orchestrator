@@ -381,3 +381,49 @@ async fn a_host_of_an_approved_apply_is_opened_once_and_its_rows_are_read_togeth
     assert!(store.rows_of(Uuid::new_v4()).await.unwrap().is_empty());
     db.remove().await;
 }
+
+/// A plan reads this too: every host an approved apply began with, as of the
+/// apply's first row, whenever its later rows were opened. A host with a row
+/// of its own counts from that row.
+#[tokio::test]
+async fn the_hosts_an_approved_apply_began_with_are_approved_as_of_its_first_row() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let store = PgHostApplyStore::new(db.pool.clone());
+    let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let apply = Uuid::new_v4();
+    let hour_ago = Utc::now() - chrono::Duration::hours(1);
+    let began_with = |host: &str| {
+        let mut row = row(apply, n(5));
+        row.host = host.into();
+        row.planned = vec!["host-a".into(), "host-b".into(), "host-c".into()];
+        row
+    };
+
+    // It began a day ago, at host-a.
+    store.open_once(&began_with("host-a")).await.unwrap();
+    sqlx::query(
+        "UPDATE host_state_host_applies SET created_at = now() - interval '1 day' \
+         WHERE apply_id = $1",
+    )
+    .bind(apply)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let approved = store.approvals(&tenant, "motd", 3).await.unwrap();
+    let hosts: Vec<&str> = approved.iter().map(|(host, _)| host.as_str()).collect();
+    assert_eq!(hosts, ["host-a", "host-b", "host-c"]);
+    assert!(approved.iter().all(|(_, at)| *at < hour_ago), "{approved:?}");
+
+    // Taken up now, it opens host-b.
+    store.open_once(&began_with("host-b")).await.unwrap();
+    let approved = store.approvals(&tenant, "motd", 3).await.unwrap();
+    assert_eq!(approved.len(), 3, "{approved:?}");
+    for (host, at) in &approved {
+        let own_row_now = host == "host-b";
+        assert_eq!(*at > hour_ago, own_row_now, "{approved:?}");
+    }
+    assert!(store.approvals(&tenant, "motd", 4).await.unwrap().is_empty());
+    db.remove().await;
+}

@@ -221,7 +221,10 @@ pub trait HostApplyStore: Send + Sync {
     ) -> anyhow::Result<()>;
     async fn get(&self, apply_id: Uuid, host: &str) -> anyhow::Result<Option<HostApply>>;
     /// The hosts an apply of exactly `version` of `name` was opened for, and
-    /// when. An apply opens a host's row only after its approval.
+    /// when. An apply opens a host's row only after its approval. With them,
+    /// every host an approved apply began with (`planned`), as of the apply's
+    /// first row: one yes was for all of them, also for those the apply never
+    /// came to. A host may be named more than once.
     async fn approvals(
         &self,
         tenant: &TenantId,
@@ -443,13 +446,19 @@ impl HostApplyStore for InMemoryHostApplyStore {
     ) -> anyhow::Result<Vec<(String, DateTime<Utc>)>> {
         let s = self.inner.lock();
         let rows = s.rows.iter().map(|(r, _)| r);
-        Ok(rows
+        let of_version: Vec<&HostApply> = rows
             .filter(|r| &r.tenant_id == tenant && r.state_name == name && r.version == version)
-            .filter_map(|r| {
-                let opened = s.opened.get(&(r.apply_id, r.host.clone()))?;
-                Some((r.host.clone(), *opened))
-            })
-            .collect())
+            .collect();
+        let opened = |r: &HostApply| s.opened.get(&(r.apply_id, r.host.clone())).copied();
+        let mut approved = Vec::new();
+        for &row in &of_version {
+            approved.extend(opened(row).map(|at| (row.host.clone(), at)));
+            let same = of_version.iter().filter(|r| r.apply_id == row.apply_id);
+            if let Some(began) = same.filter_map(|r| opened(*r)).min() {
+                approved.extend(row.planned.iter().map(|host| (host.clone(), began)));
+            }
+        }
+        Ok(approved)
     }
 }
 

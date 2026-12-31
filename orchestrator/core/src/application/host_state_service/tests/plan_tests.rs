@@ -5,7 +5,9 @@
 //! names, and its answer names each of them; after it, a plan checks them.
 
 use super::*;
+use crate::application::host_apply_handoff::approved_apply_id;
 
+const APPROVAL: uuid::Uuid = uuid::Uuid::from_u128(654);
 const TENANT: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
 const NOT_CHECKED: &str = "not checked: this version is not approved yet";
 
@@ -356,4 +358,103 @@ async fn a_name_a_program_would_read_as_an_option_is_not_planned_before_approval
     drop(guard);
     assert_eq!(sent_ids(&sent.await.unwrap()[0]), ["motd"]);
     assert_eq!(not_checked(&run.hosts[0]).len(), 9, "{run:?}");
+}
+
+/// One yes is for every host its apply began with, those it never came to
+/// too: after it stopped at the second host, a plan checks the third and the
+/// fourth.
+#[tokio::test]
+async fn a_plan_checks_the_hosts_an_approved_apply_stopped_before() {
+    let w = world();
+    let mut hosts = Vec::new();
+    for _ in 0..4 {
+        hosts.push(host(&w).await);
+    }
+    let (a, b, rest) = (hosts[0], hosts[1], [hosts[2], hosts[3]]);
+    save(&w, "All", COMMANDS).await;
+    let store = Arc::new(InMemoryHostApplyStore::default());
+    let me = off_host(&w, 9, &store);
+    let (guard_a, _) = fake_hub(&w, a, in_place);
+    // B fails the apply, and answers the plan after it.
+    let (guard_b, _) = edge_answering(&w.registry, b, 1);
+    let (guard_c, sent_c) = fake_hub(&w, rest[0], in_place);
+    let (guard_d, sent_d) = fake_hub(&w, rest[1], in_place);
+
+    let applied = me
+        .run_approved(&tenant(), "motd", &principal(), None, None, APPROVAL)
+        .await
+        .unwrap();
+    assert_eq!(applied.failed_hosts, 1, "it stops at B: {applied:?}");
+    let plan = me.run(&tenant(), "motd", true, &principal()).await.unwrap();
+
+    drop((guard_a, guard_b, guard_c, guard_d));
+    for sent in [sent_c.await.unwrap(), sent_d.await.unwrap()] {
+        assert_eq!(sent.len(), 1, "the apply never came to it: {sent:?}");
+        assert_eq!(sent[0].1["check"], true);
+        assert_eq!(sent_ids(&sent[0]), ALL_IDS);
+    }
+    let rest = rest.map(|h| h.to_string());
+    let told: Vec<&HostRun> = plan
+        .hosts
+        .iter()
+        .filter(|h| rest.contains(&h.node_id))
+        .collect();
+    assert_eq!(told.len(), 2, "{plan:?}");
+    for h in told {
+        assert!(not_checked(h).is_empty(), "{h:?}");
+    }
+}
+
+/// Whoever registers a spoke names its daemon, so the name proves nothing. A
+/// spoke registered since the approval has an id the apply did not begin
+/// with, and is sent no command, though its daemon's id is one it began with.
+#[tokio::test]
+async fn a_spoke_registered_since_that_names_a_covered_daemon_is_sent_no_command() {
+    let w = world();
+    let hub = host(&w).await;
+    // Its own edge is away, now and at the plan.
+    let away = host(&w).await;
+    let (guard, sent) = fake_hub(&w, hub, in_place);
+    save(&w, "All", COMMANDS).await;
+    let store = Arc::new(InMemoryHostApplyStore::default());
+    let me = off_host(&w, 9, &store);
+    // The approved apply began with both hosts and stopped at the hub.
+    let mut row = HostApply::new(
+        approved_apply_id(APPROVAL),
+        hub.to_string(),
+        tenant(),
+        "motd".into(),
+        1,
+        node(9),
+        "user-1".into(),
+    );
+    row.planned = vec![hub.to_string(), away.to_string()];
+    store.open_once(&row).await.unwrap();
+
+    let spoke = register_spoke(&w, &tenant(), hub).await;
+    w.spokes
+        .set_daemon(&tenant(), &spoke.id, &away)
+        .await
+        .unwrap();
+    let key = [("private_key".to_string(), KEY_MARKER.to_string())].into();
+    w.service
+        .put_secret(&tenant(), "ssh/appliance-1", key)
+        .await
+        .unwrap();
+    let plan = me.run(&tenant(), "motd", true, &principal()).await.unwrap();
+
+    drop(guard);
+    let sent = sent.await.unwrap();
+    let through: Vec<&(String, Value)> = sent
+        .iter()
+        .filter(|(tool, _)| tool == SSH_HOST_APPLY)
+        .collect();
+    assert_eq!(through.len(), 1, "{sent:?}");
+    assert_eq!(sent_ids(through[0]), ["motd", "last"]);
+    let reached = plan
+        .hosts
+        .iter()
+        .find(|h| h.node_id == spoke.id.to_string())
+        .expect("the host is reached through the spoke");
+    assert_eq!(not_checked(reached).len(), 3, "{reached:?}");
 }

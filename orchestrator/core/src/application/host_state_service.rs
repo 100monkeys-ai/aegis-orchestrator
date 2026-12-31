@@ -1186,7 +1186,11 @@ impl HostStateService {
     /// The hosts of `targets` an apply of this name and version was approved
     /// for since the edge that reaches each was enrolled. An edge enrolled
     /// again may be another machine, and what was approved before is not
-    /// approved for it.
+    /// approved for it. An approved apply was approved for every host it
+    /// began with, also for those it never came to. A target counts by its
+    /// own id in a run, exactly: a spoke names its daemon itself, so one
+    /// registered since is not the host that was approved under that
+    /// daemon's id.
     async fn approved_as_enrolled(
         &self,
         h: &Handoff,
