@@ -51,6 +51,7 @@
 pub mod agent_network_migration;
 pub mod former_names_migration;
 pub mod network_mode_migration;
+pub mod postgres_admin_audit_log;
 pub mod postgres_agent;
 pub mod postgres_api_key;
 pub mod postgres_billing;

@@ -105,6 +105,10 @@ pub(crate) struct AppState {
     /// The plans operators give teams by hand (AEGIS ADR-111, Update
     /// `plan-by-hand-2026-12-23`); `None` on a node with no database.
     pub(crate) team_plan_grants: Option<crate::daemon::handlers::team_plans::TeamPlanGrants>,
+    /// The audit log's reader (AEGIS ADR-073, clause 13); `None` on a node
+    /// with no database.
+    pub(crate) audit_log:
+        Option<Arc<dyn aegis_orchestrator_core::domain::admin_audit_log::AuditLogReader>>,
     pub(crate) rate_limit_override_repo: Option<
         Arc<aegis_orchestrator_core::infrastructure::rate_limit::RateLimitOverrideRepository>,
     >,

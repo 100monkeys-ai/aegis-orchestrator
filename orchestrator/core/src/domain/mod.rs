@@ -46,6 +46,7 @@
 //! | [`script_tier_limits`] | BC-7 Storage Gateway | `ScriptTierLimits` per-`ZaruTier` gating (ADR-110 §D7) |
 //! | [`iam`] | BC-13 IAM & Identity Federation | `IdentityRealm`, `UserIdentity`, `IdentityProvider` trait (ADR-041) |
 
+pub mod admin_audit_log;
 pub mod aegis_presets;
 pub mod agent;
 pub mod agent_output;

@@ -395,6 +395,13 @@ pub(crate) fn create_router(
     // team its plan by hand.
     let router = router.merge(crate::daemon::handlers::team_plans::routes(&app_state));
 
+    // The audit log, for operators to read (AEGIS ADR-073, clauses 10, 13).
+    let router = router.merge(crate::daemon::handlers::audit_log::admin_audit_log_router(
+        crate::daemon::handlers::audit_log::AdminAuditLogState {
+            log: app_state.audit_log.clone(),
+        },
+    ));
+
     // Admin rate-limit override management (ADR-072, ADR-073 §9). Mounted as
     // its own sub-router over the narrow `RateLimitOverrideStore` port so the
     // operator-only gate in `handlers::admin` is exercised through the real
@@ -953,6 +960,18 @@ mod tests {
         assert!(
             src.contains("network_grants::admin_network_grants_router("),
             "the any-public-host grants are not routed"
+        );
+    }
+
+    /// AEGIS ADR-073, clauses 10 and 13: the audit log's read is mounted on
+    /// the daemon.
+    #[test]
+    fn operators_read_the_audit_log() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            src.contains("audit_log::admin_audit_log_router("),
+            "the audit log is not routed"
         );
     }
 
