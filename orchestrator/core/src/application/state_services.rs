@@ -213,7 +213,8 @@ impl StateServicesUseCase {
 
     /// Start `services` of `state` in run `run` and answer once every
     /// declared port of every one accepts a TCP connection from the network
-    /// layer. Asked again while they run, answers the same and starts nothing.
+    /// layer. Asked again while they run, answers the same and starts nothing;
+    /// asked for a tenant other than the one they run in, it refuses.
     /// A service that does not start, exits or does not open its ports in
     /// time fails the state with `service <name> of state <STATE> did not
     /// start: <reason>`, and every service of the state is removed.
@@ -237,6 +238,11 @@ impl StateServicesUseCase {
             .clone();
         let mut held = slot.lock().await;
         if let Some(started) = held.as_ref() {
+            if started.iter().any(|s| s.tenant_id != *tenant_id) {
+                return Err(format!(
+                    "state {state} of run {run} has no services in this tenant"
+                ));
+            }
             return Ok(started
                 .iter()
                 .map(|s| StartedService {
@@ -1047,6 +1053,37 @@ mod tests {
 
         assert_eq!(services.stop(run, &owner, &test_state()).await, 2);
         assert!(services.peers().of(run, &test_state()).is_empty());
+    }
+
+    /// A start names the tenant it acts in: a state that runs in another
+    /// answers it no address, nothing is started or removed, and its own
+    /// tenant is still answered its services.
+    #[tokio::test]
+    async fn a_start_in_another_tenant_is_refused_and_told_no_address() {
+        let containers = Arc::new(FakeContainers::default());
+        let networks = Arc::new(FakeNetworks::new(vec![], vec![]));
+        let services = use_case(containers.clone(), networks.clone());
+        let run = uuid::Uuid::new_v4();
+        let owner = TenantId::from_realm_slug("tenant-b").expect("tenant slug");
+        let started = services
+            .start(run, &owner, &test_state(), &[postgres(), redis()])
+            .await
+            .expect("the services start");
+
+        let other = TenantId::from_realm_slug("tenant-a").expect("tenant slug");
+        let error = services
+            .start(run, &other, &test_state(), &[postgres(), redis()])
+            .await
+            .expect_err("another tenant's start is refused");
+        assert!(!error.contains("10.1.0."), "it names no address: {error}");
+        assert_eq!(containers.started.lock().len(), 2);
+        assert!(containers.removed.lock().is_empty());
+
+        let again = services
+            .start(run, &owner, &test_state(), &[postgres(), redis()])
+            .await
+            .expect("its own tenant is answered");
+        assert_eq!(again, started);
     }
 
     #[tokio::test]

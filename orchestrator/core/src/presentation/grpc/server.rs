@@ -1122,6 +1122,7 @@ impl AegisRuntime for AegisRuntimeService {
         request: Request<StartStateServicesRequest>,
     ) -> Result<Response<StartStateServicesResponse>, Status> {
         let auth = self.authorize(&request, "StartStateServices").await?;
+        Self::service_account_only(&auth, "StartStateServices")?;
         let tenant_id = Self::step_tenant(auth, &request, &request.get_ref().tenant_id);
         let req = request.into_inner();
         let use_case = self
@@ -5852,6 +5853,19 @@ mod tests {
             for (call, answer) in step_calls(worker_service_account).await {
                 assert_ne!(answer, Some(tonic::Code::PermissionDenied), "{call}");
             }
+        }
+
+        #[tokio::test]
+        async fn a_user_starting_state_services_is_refused() {
+            let service = service(consumer_user(), None);
+            let result = service
+                .start_state_services(with_token(StartStateServicesRequest {
+                    execution_id: uuid::Uuid::new_v4().to_string(),
+                    state_name: "TEST".to_string(),
+                    ..Default::default()
+                }))
+                .await;
+            assert_eq!(code(&result), Some(tonic::Code::PermissionDenied));
         }
 
         #[tokio::test]
