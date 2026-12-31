@@ -19,6 +19,7 @@ use crate::domain::repository::RepositoryError;
 use crate::domain::run_tree::TREES_INPUT_KEY;
 use crate::domain::seal_session::SealSessionError;
 use crate::domain::tenant::TenantId;
+use crate::domain::volume::VolumeId;
 use crate::domain::workflow::WorkflowExecution;
 use crate::domain::workload_identity_exchange::WorkloadInitiator;
 use serde_json::{json, Value};
@@ -28,6 +29,20 @@ const FAMILIES: [&str; 3] = ["aegis.host_state.", "aegis.provider_state.", "aegi
 
 /// The endings of those that only read what AEGIS keeps.
 const READS: [&str; 3] = [".get", ".list", ".validate"];
+
+/// The tools that open the volumes a person keeps, and no other volume.
+const KEPT_VOLUMES: [&str; 3] = ["aegis.file.", "aegis.volume.", "aegis.attachment.read"];
+
+/// The tool that reads a file of a run, or of the volume its call names.
+const EXECUTION_FILE: &str = "aegis.execution.file";
+
+const PROPOSED_RUN_OPENS_ITS_OWN: &str =
+    "this run is a proposed change, and such a run opens no volume that a person keeps. It works \
+     on its own files";
+
+const SHADOW_RUN_OPENS_ITS_OWN: &str =
+    "this run shadows its tree's old CI, and such a run opens no volume that a person keeps. It \
+     works on its own files";
 
 const RUN_UNREADABLE: &str =
     "which run this call comes from could not be read, so whether its files have landed is not \
@@ -154,6 +169,21 @@ fn is_held(tool_name: &str) -> bool {
         && !READS.iter().any(|read| tool_name.ends_with(*read))
 }
 
+/// The volume that a call of [`EXECUTION_FILE`] names, if it names one.
+fn volume_named<'a>(tool_name: &str, args: &'a Value) -> Option<&'a Value> {
+    if tool_name != EXECUTION_FILE {
+        return None;
+    }
+    args.get("volume_id").filter(|volume| !volume.is_null())
+}
+
+/// Whether a call of `tool_name` with `args` may open a volume that a person
+/// keeps.
+fn may_open_a_kept_volume(tool_name: &str, args: &Value) -> bool {
+    KEPT_VOLUMES.iter().any(|tool| tool_name.starts_with(*tool))
+        || volume_named(tool_name, args).is_some()
+}
+
 impl ToolInvocationService {
     /// Why a call of `tool_name` made as `execution_id` is refused because of
     /// where its run's files come from, or `None` when it may go on. A run
@@ -165,11 +195,19 @@ impl ToolInvocationService {
         tool_name: &str,
         args: &Value,
     ) -> Option<String> {
-        if !is_held(tool_name) {
+        let opens_a_volume = may_open_a_kept_volume(tool_name, args);
+        if !opens_a_volume && !is_held(tool_name) {
             return None;
         }
         let why = match self.origin_of_call(scope, execution_id).await {
             Ok(origin) => match origin.unlanded()? {
+                Unlanded::Proposed | Unlanded::Shadow
+                    if opens_a_volume && self.names_a_runs_volume(scope, tool_name, args).await =>
+                {
+                    return None;
+                }
+                Unlanded::Proposed if opens_a_volume => PROPOSED_RUN_OPENS_ITS_OWN,
+                Unlanded::Shadow if opens_a_volume => SHADOW_RUN_OPENS_ITS_OWN,
                 Unlanded::Proposed => PROPOSED_RUN,
                 Unlanded::Shadow => SHADOW_RUN,
                 Unlanded::Lane => self.lane_run_refusal(scope, tool_name, args).await?,
@@ -311,6 +349,34 @@ impl ToolInvocationService {
         match runs.find_by_id_for_tenant(&tenant, id).await? {
             Some(found) => Ok(Some(found)),
             None => anyhow::bail!("workflow run {run} has no record"),
+        }
+    }
+
+    /// Whether a call of [`EXECUTION_FILE`] names a volume that a run owns. One
+    /// that cannot be read, or is not on record, could be a person's.
+    async fn names_a_runs_volume(
+        &self,
+        scope: &TenantScope,
+        tool_name: &str,
+        args: &Value,
+    ) -> bool {
+        let (Some(volume), Some(files)) = (
+            volume_named(tool_name, args)
+                .and_then(Value::as_str)
+                .and_then(|volume| uuid::Uuid::parse_str(volume).ok()),
+            &self.file_operations_service,
+        ) else {
+            return false;
+        };
+        let Ok(tenant) = Self::enforce_tenant_arg(&mut args.clone(), scope) else {
+            return false;
+        };
+        match files.is_a_runs_volume(&VolumeId(volume), &tenant).await {
+            Ok(a_runs) => a_runs,
+            Err(e) => {
+                tracing::error!(tool = tool_name, error = %e, "whose volume a call names could not be read");
+                false
+            }
         }
     }
 

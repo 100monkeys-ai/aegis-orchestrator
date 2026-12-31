@@ -484,6 +484,45 @@ async fn status_answers_the_work_branch_clean_or_changed_and_its_head() {
     );
 }
 
+/// AEGIS ADR-136 G4a, G7: a child of the run's agent, and a child of that
+/// child, work on the repository that their run holds. The records are as the
+/// database answers them, each naming only its parent.
+#[tokio::test]
+async fn an_execution_below_the_runs_agent_works_on_the_runs_repository() {
+    let mut harness = Harness::new(None).await;
+    let first = harness
+        .service
+        .execution_service
+        .get_execution_unscoped(harness.execution)
+        .await
+        .unwrap();
+    let below = |above: &Execution| {
+        let mut child =
+            Execution::new_child(harness.agent_id, above.input.clone(), 1, above).unwrap();
+        child.hierarchy.path = vec![child.id];
+        child.hierarchy.depth = 1;
+        child
+    };
+    let second = below(&first);
+    let third = below(&second);
+    let calling = [("a child", second.id), ("a child's child", third.id)];
+    harness.service.execution_service = Arc::new(Executions(HashMap::from([
+        (first.id, first),
+        (second.id, second),
+        (third.id, third),
+    ])));
+    for (who, id) in calling {
+        harness.execution = id;
+        let status = harness
+            .call("aegis.git.status", json!({"repository": LABEL}))
+            .await;
+        match &status {
+            Ok(ToolInvocationResult::Direct(v)) if v["repository"] == json!(LABEL) => {}
+            other => panic!("{who} of the run's agent was answered: {}", told(other)),
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_run_pushes_only_its_work_branch_and_no_part_of_the_token_is_anywhere() {
     let secret = token();

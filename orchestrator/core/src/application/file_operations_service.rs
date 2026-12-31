@@ -676,6 +676,28 @@ impl FileOperationsService {
         self.read_file(volume_id, tenant_id, &owner, path).await
     }
 
+    /// Whether `volume_id` is a volume of `tenant_id` that an execution or a
+    /// workflow execution owns, and not one that a person keeps. One that is
+    /// not on record is neither.
+    pub async fn is_a_runs_volume(
+        &self,
+        volume_id: &VolumeId,
+        tenant_id: &TenantId,
+    ) -> Result<bool, FileOperationsError> {
+        use crate::domain::volume::VolumeOwnership;
+
+        let volume = self
+            .fsal
+            .volume_repository()
+            .find_by_id(*volume_id)
+            .await
+            .map_err(|e| FileOperationsError::Repository(e.to_string()))?;
+        Ok(volume.is_some_and(|volume| {
+            &volume.tenant_id == tenant_id
+                && !matches!(volume.ownership, VolumeOwnership::Persistent { .. })
+        }))
+    }
+
     /// Read `path` from the volume `volume_id` of the caller's tenant: the
     /// route `GET /v1/executions/:id/files/*path?volume_id=<id>` and
     /// `aegis.execution.file` with `volume_id`. It is how a caller fetches a
@@ -999,9 +1021,9 @@ impl FileOperationsService {
 // Helpers
 // ============================================================================
 
-/// Whether `person`, somebody of the volume's tenant, may read `volume`: a
+/// Whether `volume` is open to `person`, somebody of the volume's tenant: a
 /// person's persistent volume is open to that person alone.
-fn open_to(volume: &crate::domain::volume::Volume, person: Option<&str>) -> bool {
+pub(crate) fn open_to(volume: &crate::domain::volume::Volume, person: Option<&str>) -> bool {
     match &volume.ownership {
         crate::domain::volume::VolumeOwnership::Persistent { owner } => {
             person == Some(owner.as_str())

@@ -73,6 +73,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+/// The most executions that are read on the way up from one. A start allows
+/// [`crate::domain::execution::MAX_RECURSIVE_DEPTH`]; records from before that
+/// was counted over the whole way may have more.
+const MAX_EXECUTIONS_ABOVE: usize = 32;
+
 /// `input` in the tenant `scope` admits it in, written over any it names, or
 /// the refusal of a tenant the scope never proved (ITEM-174).
 fn input_in_scope(
@@ -170,6 +175,7 @@ pub trait ExecutionService: Send + Sync {
     ///
     /// - Agent not found
     /// - Parent execution not found
+    /// - The input names a workflow execution that is not the parent's
     /// - Maximum recursive depth exceeded (ADR-039)
     async fn start_child_execution(
         &self,
@@ -219,6 +225,33 @@ pub trait ExecutionService: Send + Sync {
     /// apart overrides it.
     async fn find_execution_unscoped(&self, id: ExecutionId) -> Result<Option<Execution>> {
         Ok(self.get_execution_unscoped(id).await.ok())
+    }
+
+    /// Every execution above `execution`, its parent first and the topmost
+    /// last; none for a topmost one. Each is read by its parent's id, because
+    /// a stored record's `hierarchy` names only its parent. One that has no
+    /// record is an error, never the end of the way up. The trust rules of
+    /// [`Self::get_execution_unscoped`] apply.
+    async fn executions_above(&self, execution: &Execution) -> Result<Vec<Execution>> {
+        let mut above: Vec<Execution> = Vec::new();
+        let mut next = execution.hierarchy.parent_execution_id;
+        while let Some(id) = next {
+            if above.len() == MAX_EXECUTIONS_ABOVE {
+                return Err(anyhow!(
+                    "execution {} has more than {MAX_EXECUTIONS_ABOVE} executions above it",
+                    execution.id
+                ));
+            }
+            let parent = self.find_execution_unscoped(id).await?.ok_or_else(|| {
+                anyhow!(
+                    "execution {id} has no record, so the run of execution {} below it is not known",
+                    execution.id
+                )
+            })?;
+            next = parent.hierarchy.parent_execution_id;
+            above.push(parent);
+        }
+        Ok(above)
     }
 
     /// Return all [`Iteration`]s for a given tenant + execution in order.
@@ -3775,6 +3808,224 @@ mod tests {
         assert_workspace_refused(HashMap::new(), VolumeId::new(), uuid::Uuid::new_v4()).await;
     }
 
+    /// A persistent volume of the consumer tenant's, owned by `owner`, as a
+    /// workflow declares one for its workspace (ADR-087).
+    fn persistent_workspace(owner: &str) -> Volume {
+        Volume::new(
+            "workspace".to_string(),
+            CoreTenantId::consumer(),
+            StorageClass::persistent(),
+            VolumeBackend::SeaweedFS {
+                filer_endpoint: FilerEndpoint::new("http://localhost:8888").unwrap(),
+                remote_path: format!("/aegis/volumes/zaru-consumer/of-{owner}"),
+            },
+            1024 * 1024,
+            VolumeOwnership::persistent(owner),
+        )
+        .unwrap()
+    }
+
+    /// Start, as `identity`, an Agent state on the workspace `workspace` in
+    /// a workflow execution `starter` started, with `volumes` on record.
+    async fn start_on_workspace(
+        volumes: &[&Volume],
+        workspace: VolumeId,
+        starter: Option<&str>,
+        identity: &UserIdentity,
+    ) -> (
+        Result<ExecutionId>,
+        Arc<TestRuntime>,
+        Arc<NfsGatewayService>,
+    ) {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("executor", None, None);
+        let (workflows, workflow_execution_id) = workflow_started_by(&tenant_id, starter).await;
+        let volumes = volumes
+            .iter()
+            .map(|volume| (volume.id, (*volume).clone()))
+            .collect();
+        let (service, runtime, gw) =
+            workspace_mount_service(&tenant_id, &[&agent], volumes, &[]).await;
+        let service = service.with_workflow_executions(workflows);
+        let input = ExecutionInput {
+            intent: Some("write the code".to_string()),
+            input: serde_json::json!({
+                "tenant_id": "zaru-consumer",
+                "workflow_input": "Compute it",
+            }),
+            workspace_volume_id: Some(workspace),
+            workspace_volume_mount_path: Some(PathBuf::from("/workspace")),
+            workspace_remote_path: None,
+            workflow_execution_id: Some(workflow_execution_id),
+            attachments: Vec::new(),
+        };
+        let started = service
+            .start_execution(agent.id, input, "test-ctx".to_string(), Some(identity))
+            .await;
+        (started, runtime, gw)
+    }
+
+    /// An Agent state on `workspace`, in a workflow execution `starter`
+    /// started, is answered as one on a volume that is not on record, and
+    /// nothing is registered with the gateway or spawned.
+    async fn assert_answered_as_unrecorded(workspace: &Volume, starter: Option<&str>) {
+        let worker = temporal_worker();
+        let (unrecorded, _runtime, _gw) =
+            start_on_workspace(&[], workspace.id, starter, &worker).await;
+        let unrecorded = unrecorded.expect_err("an unrecorded volume is refused");
+
+        let (started, runtime, gw) =
+            start_on_workspace(&[workspace], workspace.id, starter, &worker).await;
+        let refused = started.expect_err("the workspace is refused");
+
+        assert_eq!(refused.to_string(), unrecorded.to_string());
+        assert!(
+            gw.volume_registry().lookup(workspace.id).is_none(),
+            "the volume was registered with the gateway"
+        );
+        assert!(
+            runtime.spawned.lock().unwrap().is_empty(),
+            "an agent container was spawned"
+        );
+    }
+
+    /// An Agent state on `workspace`, started as `identity` in a workflow
+    /// execution `starter` started, has it at `/workspace`, read-write.
+    async fn assert_workspace_mounted(
+        workspace: &Volume,
+        starter: Option<&str>,
+        identity: &UserIdentity,
+    ) {
+        let (started, runtime, gw) =
+            start_on_workspace(&[workspace], workspace.id, starter, identity).await;
+        started.expect("the person's own workspace is mounted");
+
+        let VolumeBackend::SeaweedFS { remote_path, .. } = &workspace.backend else {
+            panic!("the workspace is a SeaweedFS volume");
+        };
+        let spawned = wait_for_spawn(runtime.as_ref()).await;
+        assert_eq!(spawned.volumes.len(), 1, "volumes: {:?}", spawned.volumes);
+        assert_eq!(spawned.volumes[0].volume_id, workspace.id);
+        assert_eq!(spawned.volumes[0].mount_point, PathBuf::from("/workspace"));
+        assert_eq!(spawned.volumes[0].access_mode, AccessMode::ReadWrite);
+        assert_eq!(&spawned.volumes[0].remote_path, remote_path);
+        assert_eq!(
+            gw.volume_registry()
+                .lookup(workspace.id)
+                .map(|context| context.remote_path),
+            Some(remote_path.clone())
+        );
+    }
+
+    /// ADR-087: the persistent workspace of the person who started the
+    /// workflow is mounted in its Agent state, which the worker starts. A
+    /// schedule and a webhook start a workflow as their owner, so their runs
+    /// are recorded, and mount, the same way.
+    #[tokio::test]
+    async fn a_persistent_workspace_of_the_workflows_starter_is_mounted() {
+        assert_workspace_mounted(
+            &persistent_workspace("u-starter"),
+            Some("u-starter"),
+            &temporal_worker(),
+        )
+        .await;
+    }
+
+    /// A person who starts the Agent state themselves has their own
+    /// persistent workspace mounted.
+    #[tokio::test]
+    async fn a_persistent_workspace_of_the_calling_person_is_mounted() {
+        let person = caller(
+            "u-person",
+            crate::domain::iam::IdentityKind::TenantUser {
+                tenant_slug: "zaru-consumer".to_string(),
+            },
+        );
+        assert_workspace_mounted(&persistent_workspace("u-person"), Some("u-person"), &person)
+            .await;
+    }
+
+    /// ADR-079 SD2: a persistent workspace goes by its owner, in a tenant of
+    /// several people as in a person's own.
+    #[tokio::test]
+    async fn a_persistent_workspace_goes_by_its_owner() {
+        assert_answered_as_unrecorded(&persistent_workspace("u-member"), Some("u-starter")).await;
+    }
+
+    /// A workflow execution with no person on record has no persistent
+    /// workspace.
+    #[tokio::test]
+    async fn a_persistent_workspace_needs_a_person_on_record() {
+        assert_answered_as_unrecorded(&persistent_workspace("u-member"), None).await;
+    }
+
+    /// A volume a service keeps is no person's workspace.
+    #[tokio::test]
+    async fn a_services_volume_is_no_workspace() {
+        let kept = persistent_workspace(crate::infrastructure::step_file_store::STEP_FILES_OWNER);
+        assert_answered_as_unrecorded(&kept, Some("u-starter")).await;
+        assert_answered_as_unrecorded(&kept, None).await;
+    }
+
+    /// A workflow execution goes by its starter: a person's Agent state in
+    /// one they did not start is answered as in one that is not on record,
+    /// with a workspace and without, and nothing is registered with the
+    /// gateway or spawned.
+    #[tokio::test]
+    async fn a_workflow_execution_goes_by_its_starter() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("executor", None, None);
+        let person = caller(
+            "u-person",
+            crate::domain::iam::IdentityKind::TenantUser {
+                tenant_slug: "zaru-consumer".to_string(),
+            },
+        );
+        for starter in [Some("u-starter"), None] {
+            let (workflows, run) = workflow_started_by(&tenant_id, starter).await;
+            let workspace = foreign_workspace(&tenant_id, VolumeOwnership::workflow(run));
+            let mut answers = Vec::new();
+            for (read, named) in [(true, run), (true, uuid::Uuid::new_v4()), (false, run)] {
+                for workspace_volume_id in [Some(workspace.id), None] {
+                    let volumes = HashMap::from([(workspace.id, workspace.clone())]);
+                    let (service, runtime, gw) =
+                        workspace_mount_service(&tenant_id, &[&agent], volumes, &[]).await;
+                    let service = if read {
+                        service.with_workflow_executions(workflows.clone())
+                    } else {
+                        service
+                    };
+                    let input = ExecutionInput {
+                        intent: Some("write the code".to_string()),
+                        input: serde_json::json!({ "tenant_id": "zaru-consumer" }),
+                        workspace_volume_id,
+                        workspace_volume_mount_path: Some(PathBuf::from("/workspace")),
+                        workspace_remote_path: None,
+                        workflow_execution_id: Some(named),
+                        attachments: Vec::new(),
+                    };
+                    let refused = service
+                        .start_execution(agent.id, input, "test-ctx".to_string(), Some(&person))
+                        .await
+                        .expect_err("the workflow execution is not the person's");
+                    answers.push(refused.to_string());
+                    assert!(
+                        gw.volume_registry().lookup(workspace.id).is_none(),
+                        "the volume was registered with the gateway"
+                    );
+                    assert!(
+                        runtime.spawned.lock().unwrap().is_empty(),
+                        "an agent container was spawned"
+                    );
+                }
+            }
+            assert!(
+                answers.iter().all(|answer| answer == &answers[0]),
+                "answers: {answers:?}"
+            );
+        }
+    }
+
     fn caller(sub: &str, identity_kind: crate::domain::iam::IdentityKind) -> UserIdentity {
         UserIdentity {
             sub: sub.to_string(),
@@ -4238,8 +4489,11 @@ mod tests {
     async fn a_person_who_starts_an_agent_is_its_acting_user() {
         let tenant_id = CoreTenantId::consumer();
         let agent = make_agent("executor", None, None);
+        let (workflows, workflow_execution_id) =
+            workflow_started_by(&tenant_id, Some("u-person")).await;
         let (service, _runtime, _gw) =
             workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let service = service.with_workflow_executions(workflows);
         let person = caller(
             "u-person",
             crate::domain::iam::IdentityKind::ConsumerUser {
@@ -4250,7 +4504,7 @@ mod tests {
         let id = service
             .start_execution(
                 agent.id,
-                workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4()),
+                workflow_step_input(VolumeId::new(), workflow_execution_id),
                 "test-ctx".to_string(),
                 Some(&person),
             )
@@ -4514,7 +4768,7 @@ mod tests {
         let tenant_id = CoreTenantId::consumer();
         let agent = make_agent("executor", None, None);
         let (workflows, workflow_execution_id) =
-            workflow_started_by(&tenant_id, Some("u-starter")).await;
+            workflow_started_by(&tenant_id, Some("u-person")).await;
         let (service, _runtime, _gw) =
             workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
         let service = service.with_workflow_executions(workflows);
@@ -5423,6 +5677,80 @@ mod tests {
             err.to_string().contains("reserved for tenant users"),
             "expected the tenant-context refusal, got: {err}"
         );
+    }
+
+    /// A child runs in its parent's workflow execution: one that names it
+    /// starts, also below another child, and one that names any other is
+    /// answered as one that names a workflow execution not on record, and is
+    /// not recorded.
+    #[tokio::test]
+    async fn a_child_runs_in_its_parents_workflow_execution() {
+        use crate::domain::repository::WorkflowExecutionRepository;
+        let tenant = CoreTenantId::consumer();
+        let (workflows, own) = workflow_started_by(&tenant, Some("u-person")).await;
+        let (others, another) = workflow_started_by(&tenant, Some("u-member")).await;
+        let recorded = others
+            .find_by_id_for_tenant(&tenant, ExecutionId(another))
+            .await
+            .unwrap()
+            .expect("the other workflow execution");
+        workflows.save_for_tenant(&tenant, &recorded).await.unwrap();
+
+        let in_workflow = |run: uuid::Uuid| {
+            let mut input = child_input();
+            input.input["tenant_id"] = serde_json::json!("zaru-consumer");
+            input.workflow_execution_id = Some(run);
+            input
+        };
+        for parents_run in [Some(own), None] {
+            let parent_agent = make_agent("parent-worker", None, None);
+            let child_agent = make_agent("child-worker", None, None);
+            let mut parent = make_parent_execution(parent_agent.id);
+            parent.initiating_user_sub = Some("u-person".to_string());
+            parent.input.workflow_execution_id = parents_run;
+            // A child that names no workflow execution, as a judge's start
+            // does: its run is its root's.
+            let mut below_input = parent.input.clone();
+            below_input.workflow_execution_id = None;
+            let below = Execution::new_child(parent_agent.id, below_input, 1, &parent).unwrap();
+            let (service, executions) =
+                build_child_spawn_service(&tenant, &parent_agent, &child_agent, &parent).await;
+            executions.save_for_tenant(&tenant, &below).await.unwrap();
+            let service = service.with_workflow_executions(workflows.clone());
+
+            for starter in [parent.id, below.id] {
+                let mut answers = Vec::new();
+                for named in [another, uuid::Uuid::new_v4()] {
+                    let refused = service
+                        .start_child_execution(child_agent.id, in_workflow(named), starter)
+                        .await
+                        .expect_err("the workflow execution is not the parent's");
+                    answers.push(refused.to_string());
+                }
+                assert_eq!(answers[0], answers[1]);
+                let children = executions
+                    .find_by_agent_for_tenant(&tenant, child_agent.id, 10, 0)
+                    .await
+                    .unwrap();
+                assert!(children.is_empty(), "{} recorded", children.len());
+            }
+
+            let Some(run) = parents_run else {
+                continue;
+            };
+            for starter in [parent.id, below.id] {
+                let child_id = service
+                    .start_child_execution(child_agent.id, in_workflow(run), starter)
+                    .await
+                    .expect("a child in its parent's workflow execution starts");
+                let child = executions
+                    .find_by_id_for_tenant(&tenant, child_id)
+                    .await
+                    .unwrap()
+                    .expect("the child is recorded");
+                assert_eq!(child.input.workflow_execution_id, Some(run));
+            }
+        }
     }
 
     // ── Executions an earlier process left running ─────────────────────────
@@ -8822,6 +9150,391 @@ mod tests {
         }
     }
 
+    /// Start, as the worker does, an agent state on a persistent volume of
+    /// "u-starter", who started its workflow execution: a proposed run, or
+    /// one of the trunk. The volume is on record, or not.
+    async fn start_a_state_on_a_kept_volume(
+        proposed: bool,
+        on_record: bool,
+    ) -> (
+        Result<ExecutionId>,
+        VolumeId,
+        Arc<TestRuntime>,
+        Arc<NfsGatewayService>,
+    ) {
+        let tenant_id = CoreTenantId::consumer();
+        let (workflows, workflow_execution_id) = if proposed {
+            let id = uuid::Uuid::new_v4();
+            let workflows = Arc::new(
+                crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+            );
+            save_proposed_workflow_execution(workflows.as_ref(), &tenant_id, id).await;
+            (workflows, id)
+        } else {
+            workflow_started_by(&tenant_id, Some("u-starter")).await
+        };
+        start_a_state_of_a_run(workflows, workflow_execution_id, on_record).await
+    }
+
+    /// Start, as the worker does, an agent state of the workflow execution
+    /// `workflow_execution_id` on a persistent volume of "u-starter", which
+    /// is on record, or not.
+    async fn start_a_state_of_a_run(
+        workflows: Arc<crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository>,
+        workflow_execution_id: uuid::Uuid,
+        on_record: bool,
+    ) -> (
+        Result<ExecutionId>,
+        VolumeId,
+        Arc<TestRuntime>,
+        Arc<NfsGatewayService>,
+    ) {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("state-worker", None, None);
+        let mut kept = Volume::new(
+            "workspace".to_string(),
+            tenant_id.clone(),
+            StorageClass::persistent(),
+            VolumeBackend::SeaweedFS {
+                filer_endpoint: FilerEndpoint::new("http://localhost:8888").unwrap(),
+                remote_path: "/aegis/volumes/zaru-consumer/kept".to_string(),
+            },
+            1024 * 1024,
+            VolumeOwnership::persistent("u-starter"),
+        )
+        .unwrap();
+        // The same id each time, so that two refusals can be compared.
+        kept.id = VolumeId(uuid::Uuid::from_u128(0x2026_1230));
+        let volumes = if on_record {
+            HashMap::from([(kept.id, kept.clone())])
+        } else {
+            HashMap::new()
+        };
+        let (service, runtime, gw) =
+            workspace_mount_service(&tenant_id, &[&agent], volumes, &[]).await;
+        let service = service.with_workflow_executions(workflows);
+        let input = ExecutionInput {
+            intent: Some("write the code".to_string()),
+            input: serde_json::json!({ "tenant_id": "zaru-consumer" }),
+            workspace_volume_id: Some(kept.id),
+            workspace_volume_mount_path: Some(PathBuf::from("/workspace")),
+            workspace_remote_path: None,
+            workflow_execution_id: Some(workflow_execution_id),
+            attachments: Vec::new(),
+        };
+        let started = service
+            .start_execution(
+                agent.id,
+                input,
+                "test-ctx".to_string(),
+                Some(&temporal_worker()),
+            )
+            .await;
+        (started, kept.id, runtime, gw)
+    }
+
+    /// Carbon Forge ADR-0217 D2.4, Update of 2026-12-30: an agent state of a
+    /// proposed run mounts no persistent volume, whether it is on record or
+    /// not; nothing is registered with the gateway or spawned.
+    #[tokio::test]
+    async fn an_agent_state_of_a_proposed_run_mounts_no_persistent_volume() {
+        let mut answers = Vec::new();
+        for on_record in [true, false] {
+            let (started, volume, runtime, gw) =
+                start_a_state_on_a_kept_volume(true, on_record).await;
+            let refused = started
+                .expect_err("a proposed run's state started on a persistent volume")
+                .to_string();
+            assert!(refused.contains("no persistent volume"), "{refused}");
+            answers.push(refused);
+            assert!(
+                gw.volume_registry().lookup(volume).is_none(),
+                "the volume was registered with the gateway"
+            );
+            assert!(
+                runtime.spawned.lock().unwrap().is_empty(),
+                "an agent container was spawned"
+            );
+        }
+        assert_eq!(answers[0], answers[1]);
+    }
+
+    /// The same state in a run of the trunk has its starter's volume at
+    /// `/workspace`.
+    #[tokio::test]
+    async fn an_agent_state_of_a_trunks_run_mounts_its_starters_volume() {
+        let (started, volume, runtime, _gw) = start_a_state_on_a_kept_volume(false, true).await;
+        started.expect("a trunk's run starts on its starter's volume");
+        let spawned = wait_for_spawn(runtime.as_ref()).await;
+        assert_eq!(spawned.volumes.len(), 1, "volumes: {:?}", spawned.volumes);
+        assert_eq!(spawned.volumes[0].volume_id, volume);
+        assert_eq!(spawned.volumes[0].mount_point, PathBuf::from("/workspace"));
+    }
+
+    /// The same holds for a run that only its workload's token marks: a run
+    /// of a lane's own pipeline file, and a shadow run (ADR-0229 D1.3).
+    #[tokio::test]
+    async fn an_agent_state_of_a_run_its_token_marks_mounts_no_persistent_volume() {
+        let tenant_id = CoreTenantId::consumer();
+        for src in [
+            serde_json::json!({
+                "iss": crate::domain::workload_identity::CARBON_FORGE_ISSUER,
+                "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:ci",
+                "run_on": "lane",
+                "pipeline_from": "lane",
+            }),
+            serde_json::json!({ "deploy_environment": false }),
+        ] {
+            let (mut initiator, _) = a_workload(&tenant_id);
+            initiator.src = src.clone();
+            let (workflows, workflow_execution_id) =
+                workflow_started_by(&tenant_id, Some("u-starter")).await;
+            let mut run =
+                crate::domain::repository::WorkflowExecutionRepository::find_by_id_for_tenant(
+                    workflows.as_ref(),
+                    &tenant_id,
+                    crate::domain::execution::ExecutionId(workflow_execution_id),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            run.workload_initiator = Some(initiator);
+            crate::domain::repository::WorkflowExecutionRepository::save_for_tenant(
+                workflows.as_ref(),
+                &tenant_id,
+                &run,
+            )
+            .await
+            .unwrap();
+
+            let (started, volume, runtime, gw) =
+                start_a_state_of_a_run(workflows, workflow_execution_id, true).await;
+            let refused = match started {
+                Ok(_) => panic!("a state of the run {src} started on a persistent volume"),
+                Err(e) => e.to_string(),
+            };
+            assert!(refused.contains("no persistent volume"), "{src}: {refused}");
+            assert!(
+                gw.volume_registry().lookup(volume).is_none(),
+                "{src}: the volume was registered with the gateway"
+            );
+            assert!(
+                runtime.spawned.lock().unwrap().is_empty(),
+                "{src}: an agent container was spawned"
+            );
+        }
+    }
+
+    /// An agent that runs commands and declares a persistent volume under
+    /// `/workspace`.
+    fn agent_with_a_volume(name: &str) -> Agent {
+        let mut agent = make_agent(name, None, Some("/workspace/data"));
+        agent.manifest.spec.tools = vec!["cmd.run".to_string()];
+        agent
+    }
+
+    /// Update of 2026-12-30: an agent whose definition declares a persistent
+    /// volume is not started in a proposed run, as a state of it or as an
+    /// agent that one of its agents started.
+    #[tokio::test]
+    async fn an_agent_declaring_a_persistent_volume_is_refused_in_a_proposed_run() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = agent_with_a_volume("state-worker");
+        let workflow_execution_id = uuid::Uuid::new_v4();
+        let workflows = Arc::new(
+            crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+        );
+        save_proposed_workflow_execution(workflows.as_ref(), &tenant_id, workflow_execution_id)
+            .await;
+        let (service, runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let service = service.with_workflow_executions(workflows);
+
+        let state = workflow_step_input(VolumeId::new(), workflow_execution_id);
+        let mut started_by_its_agent = input_with(serde_json::json!({
+            "tenant_id": "zaru-consumer",
+            "task": "read",
+        }));
+        started_by_its_agent.input[crate::domain::execution::STARTED_FROM_INPUT_KEY] =
+            serde_json::json!({ "as": "proposed", "run": workflow_execution_id.to_string() });
+        for (what, input) in [("a state", state), ("an agent's agent", started_by_its_agent)] {
+            let refused = match service
+                .start_execution(
+                    agent.id,
+                    input,
+                    "test-ctx".to_string(),
+                    Some(&temporal_worker()),
+                )
+                .await
+            {
+                Ok(_) => panic!("{what} of a proposed run started with a persistent volume"),
+                Err(e) => e.to_string(),
+            };
+            assert!(refused.contains("no persistent volume"), "{what}: {refused}");
+            assert!(refused.contains("state-worker"), "{what}: {refused}");
+        }
+        assert!(
+            runtime.spawned.lock().unwrap().is_empty(),
+            "an agent container was spawned"
+        );
+    }
+
+    /// Update of 2026-12-30: nor is one started there as a child.
+    #[tokio::test]
+    async fn a_child_declaring_a_persistent_volume_is_refused_in_a_proposed_run() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let child_agent = agent_with_a_volume("child-worker");
+        let workflow_execution_id = uuid::Uuid::new_v4();
+        let workflows = Arc::new(
+            crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+        );
+        save_proposed_workflow_execution(workflows.as_ref(), &tenant, workflow_execution_id).await;
+        let mut parent_execution = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+        parent_execution.input.workflow_execution_id = Some(workflow_execution_id);
+        let (service, _execution_repo) =
+            build_child_spawn_service(&tenant, &parent_agent, &child_agent, &parent_execution)
+                .await;
+        let service = service.with_workflow_executions(workflows);
+
+        let refused = match service
+            .start_child_execution(
+                child_agent.id,
+                input_with(serde_json::json!({ "task": "read" })),
+                parent_execution.id,
+            )
+            .await
+        {
+            Ok(_) => panic!("the child in a proposed run started with a persistent volume"),
+            Err(e) => e.to_string(),
+        };
+        assert!(refused.contains("no persistent volume"), "{refused}");
+        assert!(refused.contains("child-worker"), "{refused}");
+    }
+
+    /// Update of 2026-12-30: nor below a child, however far up the run is
+    /// named: by the first agent's own input, or by the workflow execution it
+    /// is in. The records are as the database answers them, each naming only
+    /// its parent.
+    #[tokio::test]
+    async fn a_childs_child_declaring_a_persistent_volume_is_refused_in_a_proposed_run() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let run = uuid::Uuid::new_v4();
+        for by_its_input in [true, false] {
+            let first_agent = make_agent("first-worker", None, None);
+            let parent_agent = make_agent("parent-worker", None, None);
+            let child_agent = agent_with_a_volume("child-worker");
+            let workflows = Arc::new(
+                crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+            );
+            save_proposed_workflow_execution(workflows.as_ref(), &tenant, run).await;
+            let mut first = make_parent_execution_with_tenant(first_agent.id, "u-abc123");
+            if by_its_input {
+                first.input.input[crate::domain::execution::STARTED_FROM_INPUT_KEY] =
+                    serde_json::json!({ "as": "proposed", "run": run.to_string() });
+            } else {
+                first.input.workflow_execution_id = Some(run);
+            }
+            let mut parent = Execution::new_child(
+                parent_agent.id,
+                input_with(serde_json::json!({ "tenant_id": "u-abc123", "task": "read" })),
+                1,
+                &first,
+            )
+            .unwrap();
+            parent.hierarchy.path = vec![parent.id];
+            let (service, executions) =
+                build_child_spawn_service(&tenant, &parent_agent, &child_agent, &parent).await;
+            executions.save_for_tenant(&tenant, &first).await.unwrap();
+            let service = service.with_workflow_executions(workflows);
+
+            let refused = match service
+                .start_child_execution(
+                    child_agent.id,
+                    input_with(serde_json::json!({ "task": "read" })),
+                    parent.id,
+                )
+                .await
+            {
+                Ok(_) => panic!("by its input {by_its_input}: a child's child was started"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                refused.contains("no persistent volume"),
+                "by its input {by_its_input}: {refused}"
+            );
+            assert!(refused.contains("child-worker"), "{refused}");
+        }
+    }
+
+    /// Update of 2026-12-30: an agent that declares a persistent volume needs
+    /// its run on record: a state, a child, and a child whose parent's parent
+    /// has no record.
+    #[tokio::test]
+    async fn an_agent_declaring_a_persistent_volume_needs_its_run_on_record() {
+        let no_runs = || {
+            Arc::new(
+                crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+            )
+        };
+        let tenant_id = CoreTenantId::consumer();
+        let agent = agent_with_a_volume("state-worker");
+        let (service, runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let service = service.with_workflow_executions(no_runs());
+        let refused = match service
+            .start_execution(
+                agent.id,
+                workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4()),
+                "test-ctx".to_string(),
+                Some(&temporal_worker()),
+            )
+            .await
+        {
+            Ok(_) => panic!("a state of a run with no record was started"),
+            Err(e) => e.to_string(),
+        };
+        assert!(refused.contains("has no record"), "{refused}");
+        assert!(
+            runtime.spawned.lock().unwrap().is_empty(),
+            "an agent container was spawned"
+        );
+
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let child_agent = agent_with_a_volume("child-worker");
+        let mut in_a_run = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+        in_a_run.input.workflow_execution_id = Some(uuid::Uuid::new_v4());
+        let unrecorded = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+        let below_it = Execution::new_child(
+            parent_agent.id,
+            input_with(serde_json::json!({ "tenant_id": "u-abc123", "task": "read" })),
+            1,
+            &unrecorded,
+        )
+        .unwrap();
+        for (what, parent) in [
+            ("a parent in a run with no record", in_a_run),
+            ("a parent whose parent has no record", below_it),
+        ] {
+            let (service, _executions) =
+                build_child_spawn_service(&tenant, &parent_agent, &child_agent, &parent).await;
+            let service = service.with_workflow_executions(no_runs());
+            let refused = match service
+                .start_child_execution(
+                    child_agent.id,
+                    input_with(serde_json::json!({ "task": "read" })),
+                    parent.id,
+                )
+                .await
+            {
+                Ok(_) => panic!("the child of {what} was started"),
+                Err(e) => e.to_string(),
+            };
+            assert!(refused.contains("has no record"), "{what}: {refused}");
+        }
+    }
+
     /// Update of 2026-12-22: a child in a proposed run takes none of its
     /// parent's connections.
     #[tokio::test]
@@ -8897,6 +9610,361 @@ mod tests {
                 "refused for another reason: {e}"
             ),
         }
+    }
+
+    /// A child of `above` as the database answers it: its record names its
+    /// parent, and its path only itself.
+    fn stored_child(agent_id: AgentId, above: &Execution) -> Execution {
+        let mut child = Execution::new_child(
+            agent_id,
+            input_with(serde_json::json!({ "tenant_id": "u-abc123", "task": "read" })),
+            1,
+            above,
+        )
+        .unwrap();
+        child.hierarchy.path = vec![child.id];
+        child.hierarchy.depth = 1;
+        child
+    }
+
+    /// AEGIS ADR-136 G4a: an execution is in the run of the topmost execution
+    /// above it, however far up that is. One above it that has no record is an
+    /// error.
+    #[tokio::test]
+    async fn an_execution_is_in_the_run_of_the_topmost_one_above_it() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let agent = make_agent("worker", None, None);
+        let run = uuid::Uuid::new_v4();
+        for in_a_run in [true, false] {
+            let mut first = make_parent_execution_with_tenant(agent.id, "u-abc123");
+            first.input.workflow_execution_id = in_a_run.then_some(run);
+            let second = stored_child(agent.id, &first);
+            let third = stored_child(agent.id, &second);
+            let (service, executions) =
+                build_child_spawn_service(&tenant, &agent, &agent, &first).await;
+            executions.save_for_tenant(&tenant, &second).await.unwrap();
+            executions.save_for_tenant(&tenant, &third).await.unwrap();
+            let expected = if in_a_run { run } else { first.id.0 };
+            for (which, execution) in [("first", &first), ("second", &second), ("third", &third)] {
+                assert_eq!(
+                    service.run_of(execution).await.unwrap(),
+                    expected,
+                    "in a workflow's run {in_a_run}: the {which} execution"
+                );
+            }
+        }
+
+        let unrecorded = make_parent_execution_with_tenant(agent.id, "u-abc123");
+        let second = stored_child(agent.id, &unrecorded);
+        let third = stored_child(agent.id, &second);
+        let (service, executions) =
+            build_child_spawn_service(&tenant, &agent, &agent, &second).await;
+        executions.save_for_tenant(&tenant, &third).await.unwrap();
+        for (which, execution) in [("second", &second), ("third", &third)] {
+            let error = match service.run_of(execution).await {
+                Ok(run) => panic!("the {which} execution is said to be in the run {run}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(error.contains("has no record"), "the {which}: {error}");
+        }
+    }
+
+    /// Carbon Forge ADR-0217 D2.4, Update of 2026-12-22: an agent started
+    /// below a child in a proposed run is given no connections.
+    #[tokio::test]
+    async fn a_childs_child_in_a_proposed_run_is_given_no_connections() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let child_agent = make_agent("child-worker", None, None);
+        let run = uuid::Uuid::new_v4();
+        let workflows = Arc::new(
+            crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+        );
+        save_proposed_workflow_execution(workflows.as_ref(), &tenant, run).await;
+        let mut first = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+        first.input.workflow_execution_id = Some(run);
+        let parent = stored_child(parent_agent.id, &first);
+        let (service, executions) =
+            build_child_spawn_service(&tenant, &parent_agent, &child_agent, &parent).await;
+        executions.save_for_tenant(&tenant, &first).await.unwrap();
+        let service = service.with_workflow_executions(workflows);
+
+        let refused = match service
+            .start_child_execution(
+                child_agent.id,
+                input_with(serde_json::json!({
+                    "task": "read",
+                    "contexts": { "nuclear-notes": CONTEXT_BINDING },
+                })),
+                parent.id,
+            )
+            .await
+        {
+            Ok(_) => panic!("a child's child in a proposed run started with a connection"),
+            Err(e) => e.to_string(),
+        };
+        assert!(refused.contains("proposed run"), "{refused}");
+        assert!(refused.contains("child-worker"), "{refused}");
+    }
+
+    /// What an agent can be given of its person, each as an input that names
+    /// it, or as a profile in the agent's definition.
+    fn things_of_a_person(tenant: &str) -> Vec<(&'static str, Agent, ExecutionInput)> {
+        let agent = || make_agent("child-worker", None, None);
+        let plain = || input_with(serde_json::json!({ "tenant_id": tenant, "task": "read" }));
+        let mut on_a_profile = agent();
+        on_a_profile.manifest.spec.profile = Some(uuid::Uuid::new_v4());
+        let mut connected = plain();
+        connected.input["contexts"] = serde_json::json!({ "nuclear-notes": CONTEXT_BINDING });
+        let mut with_a_repository = plain();
+        with_a_repository.input["repositories"] =
+            serde_json::json!([{ "binding_id": REPOSITORY_BINDING, "branch": "fix/the-bug" }]);
+        let mut with_a_file = plain();
+        with_a_file.attachments = vec![crate::domain::execution::AttachmentRef {
+            volume_id: VolumeId::new(),
+            path: "/notes.txt".to_string(),
+            name: "notes.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            size: 5,
+            sha256: None,
+        }];
+        vec![
+            ("a profile", on_a_profile, plain()),
+            ("contexts", agent(), connected),
+            ("repositories", agent(), with_a_repository),
+            ("attachments", agent(), with_a_file),
+        ]
+    }
+
+    /// Carbon Forge ADR-0217 D2.4 and ADR-0229 D1.3: an agent that an agent of
+    /// a proposed or a shadow run started, which is in no workflow execution
+    /// itself, is given nothing of its person: no profile, no connections, no
+    /// repositories and no attachments. Nothing is prepared or spawned.
+    #[tokio::test]
+    async fn an_agent_started_from_a_proposed_or_a_shadow_run_is_given_nothing_of_its_person() {
+        let tenant_id = CoreTenantId::consumer();
+        let mut wrong = Vec::new();
+        for held_as in ["proposed", "shadow"] {
+            for (thing, agent, mut input) in things_of_a_person("zaru-consumer") {
+                input.input[crate::domain::execution::STARTED_FROM_INPUT_KEY] =
+                    serde_json::json!({ "as": held_as });
+                let (service, runtime, _gw) =
+                    workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+                let repositories = RecordingRunRepositories::new(None);
+                service.set_repositories(repositories.clone());
+                let said = match service
+                    .start_execution(
+                        agent.id,
+                        input,
+                        "test-ctx".to_string(),
+                        Some(&repository_person()),
+                    )
+                    .await
+                {
+                    Ok(_) => "started".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                let prepared = repositories.prepared.lock().unwrap().len();
+                let spawned = runtime.spawned.lock().unwrap().len();
+                if !said.contains(&format!("a {held_as} run's agent"))
+                    || !said.contains(thing)
+                    || (prepared, spawned) != (0, 0)
+                {
+                    wrong.push(format!(
+                        "{held_as}, {thing}: {said} ({prepared} prepared, {spawned} spawned)"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Nor is a child below it, or below an agent of the run itself, whatever
+    /// says how the run is held: the first agent's own input, the run's input
+    /// or only the run's token. The records are as the database answers them,
+    /// each naming only its parent.
+    #[tokio::test]
+    async fn a_childs_child_of_a_proposed_or_a_shadow_run_is_given_nothing_of_its_person() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let run = uuid::Uuid::new_v4();
+        let mut wrong = Vec::new();
+        for (by, held_as) in [
+            ("its first agent's input", "proposed"),
+            ("its input", "proposed"),
+            ("its token", "shadow"),
+        ] {
+            for (thing, child_agent, input) in things_of_a_person("u-abc123") {
+                let workflows = Arc::new(
+                    crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+                );
+                save_proposed_workflow_execution(workflows.as_ref(), &tenant, run).await;
+                if by == "its token" {
+                    mark_only_by_its_token(workflows.as_ref(), &tenant, run).await;
+                }
+                let parent_agent = make_agent("parent-worker", None, None);
+                let mut first = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+                if by == "its first agent's input" {
+                    first.input.input[crate::domain::execution::STARTED_FROM_INPUT_KEY] =
+                        serde_json::json!({ "as": held_as, "run": run.to_string() });
+                } else {
+                    first.input.workflow_execution_id = Some(run);
+                }
+                let parent = stored_child(parent_agent.id, &first);
+                let (service, executions) =
+                    build_child_spawn_service(&tenant, &parent_agent, &child_agent, &parent).await;
+                executions.save_for_tenant(&tenant, &first).await.unwrap();
+                let service = service.with_workflow_executions(workflows);
+                let repositories = RecordingRunRepositories::new(None);
+                service.set_repositories(repositories.clone());
+                let said = match service
+                    .start_child_execution(child_agent.id, input, parent.id)
+                    .await
+                {
+                    Ok(_) => "started".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                let mounted = repositories.mounted.lock().unwrap().len();
+                if !said.contains(&format!("a {held_as} run's agent"))
+                    || !said.contains(thing)
+                    || mounted != 0
+                {
+                    wrong.push(format!("by {by}, {thing}: {said} ({mounted} mounted)"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Make the workflow execution `run` one that its input does not mark and
+    /// its workload's token says is a shadow run.
+    async fn mark_only_by_its_token(
+        workflows: &crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository,
+        tenant_id: &CoreTenantId,
+        run: uuid::Uuid,
+    ) {
+        use crate::domain::repository::WorkflowExecutionRepository;
+        let mut record = workflows
+            .find_by_id_for_tenant(tenant_id, ExecutionId(run))
+            .await
+            .unwrap()
+            .unwrap();
+        record.input["carbon_pipeline"] = serde_json::json!({});
+        let (mut initiator, _) = a_workload(tenant_id);
+        initiator.src = serde_json::json!({ "deploy_environment": false });
+        record.workload_initiator = Some(initiator);
+        workflows.save_for_tenant(tenant_id, &record).await.unwrap();
+    }
+
+    /// An agent state of a shadow run that only its workload's token marks
+    /// takes none of its workflow execution's profile, connections,
+    /// repositories or conversation.
+    #[tokio::test]
+    async fn an_agent_state_of_a_run_its_token_marks_takes_nothing_of_its_person() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("state-worker", None, None);
+        let run = uuid::Uuid::new_v4();
+        let workflows = Arc::new(
+            crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+        );
+        save_proposed_workflow_execution(workflows.as_ref(), &tenant_id, run).await;
+        mark_only_by_its_token(workflows.as_ref(), &tenant_id, run).await;
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let service = service.with_workflow_executions(workflows);
+
+        let id = service
+            .start_execution(
+                agent.id,
+                workflow_step_input(VolumeId::new(), run),
+                "test-ctx".to_string(),
+                Some(&temporal_worker()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the state of a shadow run did not start: {e}"));
+        let execution = service.get_execution_unscoped(id).await.unwrap();
+        for key in crate::domain::proposed_run::PERSON_INPUT_KEYS {
+            assert!(
+                execution.input.input.get(*key).is_none(),
+                "the state of a shadow run took its workflow's {key}: {}",
+                execution.input.input
+            );
+        }
+    }
+
+    /// G3, G4a: a child's child mounts the repositories it takes under the
+    /// run of the topmost execution.
+    #[tokio::test]
+    async fn a_childs_child_mounts_the_repositories_of_its_run() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let child_agent = make_agent("fixer", None, None);
+        let repositories_value = serde_json::json!([{
+            "binding_id": REPOSITORY_BINDING,
+            "branch": "fix/the-bug",
+        }]);
+        let run = uuid::Uuid::new_v4();
+        let mut first = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+        first.input.workflow_execution_id = Some(run);
+        let mut parent = stored_child(parent_agent.id, &first);
+        parent.input.input["repositories"] = repositories_value.clone();
+        parent.initiating_user_sub = Some("u-abc123".to_string());
+        let (service, executions) =
+            build_child_spawn_service(&tenant, &parent_agent, &child_agent, &parent).await;
+        executions.save_for_tenant(&tenant, &first).await.unwrap();
+        let repositories = RecordingRunRepositories::new(None);
+        service.set_repositories(repositories.clone());
+
+        service
+            .start_child_execution(
+                child_agent.id,
+                input_with(serde_json::json!({ "task": "fix" })),
+                parent.id,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the child's child did not start: {e}"));
+        let mounted = repositories.mounted.lock().unwrap().clone();
+        assert_eq!(
+            mounted,
+            vec![(Some("u-abc123".to_string()), run, repositories_value)]
+        );
+    }
+
+    /// `MAX_RECURSIVE_DEPTH` counts every execution above a child, and not
+    /// only the one its parent's record names: the last start it allows is
+    /// made, and the next is refused.
+    #[tokio::test]
+    async fn the_depth_of_a_child_counts_every_execution_above_it() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let agent = make_agent("worker", None, None);
+        let mut line = vec![make_parent_execution_with_tenant(agent.id, "u-abc123")];
+        for _ in 0..crate::domain::execution::MAX_RECURSIVE_DEPTH {
+            let next = stored_child(agent.id, line.last().unwrap());
+            line.push(next);
+        }
+        let (service, executions) =
+            build_child_spawn_service(&tenant, &agent, &agent, &line[0]).await;
+        for execution in &line[1..] {
+            executions
+                .save_for_tenant(&tenant, execution)
+                .await
+                .unwrap();
+        }
+        let child = || input_with(serde_json::json!({ "task": "read" }));
+
+        let deepest = &line[line.len() - 1];
+        let above_it = &line[line.len() - 2];
+        service
+            .start_child_execution(agent.id, child(), above_it.id)
+            .await
+            .unwrap_or_else(|e| panic!("a child at the depth limit did not start: {e}"));
+        let refused = match service
+            .start_child_execution(agent.id, child(), deepest.id)
+            .await
+        {
+            Ok(_) => panic!("a child past the depth limit started"),
+            Err(e) => e.to_string(),
+        };
+        assert!(refused.contains("Maximum recursive depth"), "{refused}");
     }
 
     /// G3, G4a: an agent state with no repositories of its own takes its
@@ -10828,19 +11896,7 @@ impl StandardExecutionService {
     /// The run an execution belongs to (AEGIS ADR-136 G4a): its root's
     /// workflow execution, or its root agent execution.
     async fn run_of(&self, execution: &Execution) -> Result<uuid::Uuid> {
-        let root_id = execution
-            .hierarchy
-            .path
-            .first()
-            .copied()
-            .unwrap_or(execution.id);
-        let root = if root_id == execution.id {
-            None
-        } else {
-            self.repository.find_by_id_unscoped(root_id).await?
-        };
-        let root = root.as_ref().unwrap_or(execution);
-        Ok(root.input.workflow_execution_id.unwrap_or(root.id.0))
+        Ok(execution.run_below(&self.executions_above(execution).await?))
     }
 
     /// The mounts of a run's repositories in one of its agent executions
@@ -10959,37 +12015,162 @@ impl StandardExecutionService {
         }
     }
 
-    /// The input of the workflow execution an agent state runs in, read in
-    /// the state's tenant, when the state carries a `workflow_execution_id`.
-    async fn workflow_execution_input(
+    /// The workflow execution an agent runs in, read in the agent's tenant,
+    /// when it carries a `workflow_execution_id` that is on record.
+    async fn workflow_execution_of(
         &self,
         tenant_id: &TenantId,
         workflow_execution_id: Option<uuid::Uuid>,
-    ) -> Result<Option<JsonValue>> {
+    ) -> Result<Option<crate::domain::workflow::WorkflowExecution>> {
         let (Some(workflow_execution_id), Some(workflow_executions)) =
             (workflow_execution_id, &self.workflow_executions)
         else {
             return Ok(None);
         };
-        let workflow_execution = workflow_executions
+        workflow_executions
             .find_by_id_for_tenant(
                 tenant_id,
                 crate::domain::execution::ExecutionId(workflow_execution_id),
             )
             .await
-            .context("reading the workflow execution an agent state runs in")?;
+            .context("reading the workflow execution an agent runs in")
+    }
+
+    /// The input of [`Self::workflow_execution_of`].
+    async fn workflow_execution_input(
+        &self,
+        tenant_id: &TenantId,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> Result<Option<JsonValue>> {
+        let workflow_execution = self
+            .workflow_execution_of(tenant_id, workflow_execution_id)
+            .await?;
         Ok(workflow_execution.map(|w| w.input))
     }
 
-    /// Whether `execution` belongs to a proposed run (Carbon Forge ADR-0217
-    /// D2.4): the workflow execution its run is marks it so.
-    async fn run_is_proposed(&self, tenant_id: &TenantId, execution: &Execution) -> Result<bool> {
-        let run = self.run_of(execution).await?;
+    /// A workflow execution goes by its starter: a caller who is a person or
+    /// a workload ([`person_sub`]) starts an agent state only in one that
+    /// `tenant_id` records as started by them. One another started, one with
+    /// no starter on record and one that is not on record are answered in the
+    /// same words. A service account (the Temporal worker) starts the states
+    /// of every workflow, as its starter ([`Self::acting_user_sub`]).
+    async fn refuse_anothers_workflow(
+        &self,
+        identity: Option<&UserIdentity>,
+        tenant_id: &TenantId,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> Result<()> {
+        let (Some(caller), Some(run)) = (person_sub(identity), workflow_execution_id) else {
+            return Ok(());
+        };
+        let recorded = match &self.workflow_executions {
+            Some(workflow_executions) => workflow_executions
+                .find_by_id_for_tenant(tenant_id, ExecutionId(run))
+                .await
+                .context("reading the workflow execution an agent state runs in")?,
+            None => None,
+        };
+        if recorded.is_some_and(|w| w.initiating_user_sub.as_deref() == Some(caller.as_str())) {
+            return Ok(());
+        }
+        Err(ExecutionError::Refused(
+            "the workflow execution this agent state names is not one you started: a person \
+             starts an agent state only in their own"
+                .to_string(),
+        )
+        .into())
+    }
+
+    /// Whether an agent execution is in a run that mounts no persistent
+    /// volume, and which (Carbon Forge ADR-0217 D2.4, Update of 2026-12-30):
+    /// by `input` and `workload`, its own, or else by the record of the
+    /// workflow execution `run`. A run with no record is an error, never one
+    /// that may.
+    async fn held_run(
+        &self,
+        tenant_id: &TenantId,
+        input: &JsonValue,
+        workload: Option<&crate::domain::workload_identity_exchange::WorkloadInitiator>,
+        run: Option<uuid::Uuid>,
+    ) -> Result<Option<crate::domain::proposed_run::HeldRun>> {
+        use crate::domain::proposed_run::HeldRun;
+        if let Some(held) = HeldRun::of(input, workload) {
+            return Ok(Some(held));
+        }
+        match (self.workflow_execution_of(tenant_id, run).await?, run) {
+            (Some(record), _) => Ok(HeldRun::of(
+                &record.input,
+                record.workload_initiator.as_ref(),
+            )),
+            (None, Some(run)) if self.workflow_executions.is_some() => Err(anyhow!("workflow execution {run} has no record, so whether its agents may have a persistent volume is not known")),
+            (None, _) => Ok(None),
+        }
+    }
+
+    /// What an agent execution is held as by what is on record: its own
+    /// `input` and `workload`, or else the workflow execution `run`.
+    async fn held_if_on_record(
+        &self,
+        tenant_id: &TenantId,
+        input: &JsonValue,
+        workload: Option<&crate::domain::workload_identity_exchange::WorkloadInitiator>,
+        run: Option<uuid::Uuid>,
+    ) -> Result<Option<crate::domain::proposed_run::HeldRun>> {
+        use crate::domain::proposed_run::HeldRun;
+        if let Some(held) = HeldRun::of(input, workload) {
+            return Ok(Some(held));
+        }
         Ok(self
-            .workflow_execution_input(tenant_id, Some(run))
+            .workflow_execution_of(tenant_id, run)
             .await?
-            .as_ref()
-            .is_some_and(crate::domain::proposed_run::is_proposed))
+            .and_then(|run| HeldRun::of(&run.input, run.workload_initiator.as_ref())))
+    }
+
+    /// [`Self::held_run`] for what `execution` starts: by `execution` or any
+    /// of `above`, every execution above it ([`Self::executions_above`]).
+    async fn held_from(
+        &self,
+        tenant_id: &TenantId,
+        execution: &Execution,
+        above: &[Execution],
+    ) -> Result<Option<crate::domain::proposed_run::HeldRun>> {
+        for at in std::iter::once(execution).chain(above) {
+            let held = self
+                .held_run(
+                    tenant_id,
+                    &at.input.input,
+                    at.workload_initiator.as_ref(),
+                    at.input.workflow_execution_id,
+                )
+                .await?;
+            if held.is_some() {
+                return Ok(held);
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Self::held_from`] by [`Self::held_if_on_record`].
+    async fn held_from_if_on_record(
+        &self,
+        tenant_id: &TenantId,
+        execution: &Execution,
+        above: &[Execution],
+    ) -> Result<Option<crate::domain::proposed_run::HeldRun>> {
+        for at in std::iter::once(execution).chain(above) {
+            let held = self
+                .held_if_on_record(
+                    tenant_id,
+                    &at.input.input,
+                    at.workload_initiator.as_ref(),
+                    at.input.workflow_execution_id,
+                )
+                .await?;
+            if held.is_some() {
+                return Ok(held);
+            }
+        }
+        Ok(None)
     }
 
     /// ADR-072: dual-scope — charge one execution to the person it acts for:
@@ -11080,6 +12261,11 @@ impl StandardExecutionService {
             return Err(anyhow!(NodeDraining));
         }
         let tenant_id = Self::resolve_tenant_from_input(&input)?;
+
+        // Before anything is charged, read or taken from the workflow
+        // execution the request names.
+        self.refuse_anothers_workflow(identity, &tenant_id, input.workflow_execution_id)
+            .await?;
 
         // 0a. Quota check (ADR-056): enforce per-tenant concurrent execution limit.
         if let Some(quota_svc) = &self.quota_service {
@@ -11245,6 +12431,71 @@ impl StandardExecutionService {
             crate::domain::execution::check_profile_choice(&input.input)
                 .map_err(|sentence| ExecutionError::Refused(sentence.to_string()))?;
         }
+        // Carbon Forge ADR-0217 D2.4, Update of 2026-12-30: an agent of a
+        // proposed or a shadow run has no persistent volume: its definition
+        // declares none, and its workspace is the run's own. Which run it is in
+        // is asked only where one of the two is not so.
+        let declares_one = agent
+            .manifest
+            .spec
+            .volumes
+            .iter()
+            .any(crate::domain::proposed_run::outlasts_its_run);
+        let workspace_is_not_the_runs = match input.workspace_volume_id {
+            None => false,
+            Some(volume_id) => !self
+                .volume_service
+                .get_volume(volume_id)
+                .await
+                .is_ok_and(|volume| match volume.ownership {
+                    VolumeOwnership::WorkflowExecution {
+                        workflow_execution_id,
+                    } => Some(workflow_execution_id) == input.workflow_execution_id,
+                    _ => false,
+                }),
+        };
+        if declares_one || workspace_is_not_the_runs {
+            let held = self
+                .held_run(
+                    &tenant_id,
+                    &input.input,
+                    workload.as_ref(),
+                    input.workflow_execution_id,
+                )
+                .await?;
+            if let Some(held) = held {
+                if let Some(sentence) =
+                    held.agent_volume_refusal(&agent.name, &agent.manifest.spec.volumes)
+                {
+                    return Err(ExecutionError::Refused(sentence).into());
+                }
+                if workspace_is_not_the_runs {
+                    return Err(ExecutionError::Refused(held.workspace_refusal()).into());
+                }
+            }
+        }
+        // Carbon Forge ADR-0217 D2.4, Update of 2026-12-22: an agent state of
+        // a proposed or a shadow run, and an agent started from one, acts with
+        // no person's profile, connections or files, so it names none and
+        // takes none from its workflow execution.
+        let held = self
+            .held_if_on_record(
+                &tenant_id,
+                &input.input,
+                workload.as_ref(),
+                input.workflow_execution_id,
+            )
+            .await?;
+        if let Some(sentence) = held.and_then(|held| {
+            held.agent_person_refusal(
+                &agent.name,
+                agent.manifest.spec.profile,
+                &input.input,
+                &input.attachments,
+            )
+        }) {
+            return Err(ExecutionError::Refused(sentence).into());
+        }
         // Zaru ADR-0071 D3: an agent state's own choice is checked against
         // its workflow execution's whenever it has one.
         if input.workflow_execution_id.is_some()
@@ -11273,19 +12524,8 @@ impl StandardExecutionService {
                 .workflow_execution_input(&tenant_id, input.workflow_execution_id)
                 .await?
                 .map(|from| self.with_former_contexts(from));
-            // Carbon Forge ADR-0217 D2.4, Update of 2026-12-22: an agent
-            // state of a proposed run acts with no person's profile and no
-            // connections, so it names none and takes none from its
-            // workflow execution.
             let workflow_input = match workflow_input {
-                Some(from) if crate::domain::proposed_run::is_proposed(&from) => {
-                    if let Some(sentence) = crate::domain::proposed_run::agent_start_refusal(
-                        &agent.name,
-                        agent.manifest.spec.profile,
-                        &input.input,
-                    ) {
-                        return Err(ExecutionError::Refused(sentence).into());
-                    }
+                Some(from) if held.is_some() => {
                     Some(crate::domain::proposed_run::without_person(&from))
                 }
                 other => other,
@@ -11398,13 +12638,24 @@ impl StandardExecutionService {
 
         // AEGIS ITEM-176: a workflow workspace is the volume record the
         // request names, refused unless it is this tenant's and this run's,
-        // and mounted at the record's own storage path. A path the request
-        // carries is never taken: a run's blackboard reaches it.
+        // or its person's, and mounted at the record's own storage path. A
+        // path the request carries is never taken: a run's blackboard
+        // reaches it.
         input.workspace_remote_path = match input.workspace_volume_id {
-            Some(volume_id) => Some(
-                self.workspace_volume_path(&tenant_id, volume_id, input.workflow_execution_id)
+            Some(volume_id) => {
+                let person = self
+                    .acting_user_sub(identity, &tenant_id, input.workflow_execution_id)
+                    .await?;
+                Some(
+                    self.workspace_volume_path(
+                        &tenant_id,
+                        volume_id,
+                        input.workflow_execution_id,
+                        person.as_deref(),
+                    )
                     .await?,
-            ),
+                )
+            }
             None => None,
         };
 
@@ -11533,19 +12784,23 @@ impl StandardExecutionService {
     /// The storage path of the workflow workspace `volume_id` an agent state
     /// is started with (AEGIS ITEM-176): its volume record's own, and only
     /// when the record is `tenant_id`'s and is the run's, owned by its
-    /// workflow execution, or a persistent volume of the tenant (a
-    /// workflow's declared persistent workspace, ADR-087). Anything else is
-    /// refused before a volume is registered with the gateway or persisted.
+    /// workflow execution, or a persistent volume of `person` (a workflow's
+    /// declared persistent workspace, ADR-087), the one the execution acts
+    /// for ([`Self::acting_user_sub`]). Anything else is refused, in the
+    /// words of a volume that is not on record, before a volume is
+    /// registered with the gateway or persisted.
     async fn workspace_volume_path(
         &self,
         tenant_id: &TenantId,
         volume_id: VolumeId,
         workflow_execution_id: Option<uuid::Uuid>,
+        person: Option<&str>,
     ) -> Result<String> {
         let refused = || -> anyhow::Error {
             ExecutionError::Refused(format!(
                 "the workspace volume {volume_id} is not this run's: an agent state mounts \
-                 only its own workflow execution's workspace or a persistent volume of its tenant"
+                 only its own workflow execution's workspace or a persistent volume of the \
+                 person it acts for"
             ))
             .into()
         };
@@ -11556,7 +12811,9 @@ impl StandardExecutionService {
             VolumeOwnership::WorkflowExecution {
                 workflow_execution_id: owner,
             } => Some(*owner) == workflow_execution_id,
-            VolumeOwnership::Persistent { .. } => true,
+            VolumeOwnership::Persistent { .. } => {
+                crate::application::file_operations_service::open_to(&volume, person)
+            }
             VolumeOwnership::Execution { .. } => false,
         };
         if &volume.tenant_id != tenant_id || !the_runs {
@@ -12778,7 +14035,7 @@ impl ExecutionService for StandardExecutionService {
         // takes an id from a request). With none named, the id is an
         // orchestrator-provisioned one (a judge's or a swarm child's parent),
         // read unscoped; the returned execution carries its own tenant_id.
-        let parent = match &child_tenant_id {
+        let mut parent = match &child_tenant_id {
             Some(tenant) => {
                 self.repository
                     .find_by_id_for_tenant(tenant, parent_execution_id)
@@ -12804,6 +14061,19 @@ impl ExecutionService for StandardExecutionService {
             }
         }
 
+        // A child runs in its parent's workflow execution. Any other it names
+        // is answered in the same words, on record or not: none is looked up.
+        if let Some(named) = input.workflow_execution_id {
+            if self.run_of(&parent).await? != named {
+                return Err(ExecutionError::Refused(
+                    "the workflow execution this child execution names is not its parent's: a \
+                     child runs in its parent's"
+                        .to_string(),
+                )
+                .into());
+            }
+        }
+
         // Inherit parent's tenant by writing it onto the child input before
         // downstream runtime config building reads it.
         if let JsonValue::Object(map) = &mut input.input {
@@ -12815,6 +14085,8 @@ impl ExecutionService for StandardExecutionService {
 
         let tenant_id = parent_tenant_id;
 
+        let above = self.executions_above(&parent).await?;
+        parent.place_below(&above);
         if !parent.can_spawn_child() {
             return Err(anyhow!(
                 "Maximum recursive depth reached at depth {}; cannot spawn child from execution {}",
@@ -12844,21 +14116,43 @@ impl ExecutionService for StandardExecutionService {
             )
             .map_err(|refusal| anyhow!("Forbidden: {refusal}"))?;
         }
-        // Carbon Forge ADR-0217 D2.4, Update of 2026-12-22: a child in a
-        // proposed run acts, as the run's agent states do, with no person's
-        // profile and no connections, so it names none and takes none from
-        // its parent.
-        let parent_input = if self.run_is_proposed(&tenant_id, &parent).await? {
-            if let Some(sentence) = crate::domain::proposed_run::agent_start_refusal(
-                &agent.name,
-                agent.manifest.spec.profile,
-                &input.input,
-            ) {
+        // Carbon Forge ADR-0217 D2.4, Update of 2026-12-30: a child in a
+        // proposed or a shadow run declares no persistent volume. Which run it
+        // is in is asked only of one that does.
+        if agent
+            .manifest
+            .spec
+            .volumes
+            .iter()
+            .any(crate::domain::proposed_run::outlasts_its_run)
+        {
+            let held = self.held_from(&tenant_id, &parent, &above).await?;
+            if let Some(sentence) = held.and_then(|held| {
+                held.agent_volume_refusal(&agent.name, &agent.manifest.spec.volumes)
+            }) {
                 return Err(ExecutionError::Refused(sentence).into());
             }
-            crate::domain::proposed_run::without_person(&parent.input.input)
-        } else {
-            parent.input.input.clone()
+        }
+        // Carbon Forge ADR-0217 D2.4, Update of 2026-12-22: a child in a
+        // proposed or a shadow run, or below an agent started from one, acts,
+        // as the run's agent states do, with no person's profile, connections
+        // or files, so it names none and takes none from its parent.
+        let held = self
+            .held_from_if_on_record(&tenant_id, &parent, &above)
+            .await?;
+        let parent_input = match held {
+            Some(held) => {
+                if let Some(sentence) = held.agent_person_refusal(
+                    &agent.name,
+                    agent.manifest.spec.profile,
+                    &input.input,
+                    &input.attachments,
+                ) {
+                    return Err(ExecutionError::Refused(sentence).into());
+                }
+                crate::domain::proposed_run::without_person(&parent.input.input)
+            }
+            None => parent.input.input.clone(),
         };
         // Zaru ADR-0055 D14: a child with no binding choices of its own takes
         // its parent's; D16: a required context left unfilled refuses it.

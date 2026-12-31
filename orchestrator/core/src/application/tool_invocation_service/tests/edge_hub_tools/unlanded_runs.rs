@@ -6,9 +6,14 @@
 
 use super::super::super::approval_gate_tests::{harness_workload, security_context};
 use super::*;
+use crate::application::file_operations_service::FileOperationsService;
+use crate::application::nfs_gateway::VolumeRegistration;
 use crate::application::tool_approval_service::ToolApprovalService;
 use crate::domain::execution::STARTED_FROM_INPUT_KEY;
+use crate::domain::repository::VolumeRepository;
 use crate::domain::tool_approval::{RequestPage, ToolApprovalDecision, ToolApprovalRequest};
+use crate::domain::volume::{StorageClass, Volume, VolumeBackend, VolumeId, VolumeOwnership};
+use crate::infrastructure::repositories::{InMemoryAgentRepository, InMemoryExecutionRepository};
 
 const CONTEXT: &str = "gate-test-context";
 
@@ -163,6 +168,205 @@ impl AnAgent {
 
     async fn cards(&self) -> Vec<ToolApprovalRequest> {
         self.gate.list_all(None, RequestPage::ALL).await.unwrap()
+    }
+}
+
+/// The files an agent's tools open: a volume that ALICE keeps, and the
+/// agent's own at `/workspace`. Each holds `notes.txt`, which says `first`.
+struct Files {
+    dir: tempfile::TempDir,
+    kept: VolumeId,
+    own: VolumeId,
+}
+
+impl Files {
+    fn notes_in(&self, volume: VolumeId) -> String {
+        let path = self.dir.path().join(format!("hosts/{volume}/notes.txt"));
+        std::fs::read_to_string(path).unwrap()
+    }
+}
+
+impl AnAgent {
+    /// Give the agent's tools their files, and its context the tools of the
+    /// `fs` family.
+    async fn with_files(&mut self) -> Files {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes = Arc::new(InMemoryVolumeRepository::new());
+        let mut ids = Vec::new();
+        for (class, owner) in [
+            (
+                StorageClass::persistent(),
+                VolumeOwnership::persistent(ALICE),
+            ),
+            (
+                StorageClass::ephemeral_hours(1),
+                VolumeOwnership::execution(self.execution.id),
+            ),
+        ] {
+            let mut volume = Volume::new(
+                "files".to_string(),
+                tenant(ALICE),
+                class,
+                VolumeBackend::HostPath {
+                    path: std::path::PathBuf::from("/placeholder"),
+                },
+                1024 * 1024,
+                owner,
+            )
+            .unwrap();
+            volume.backend = VolumeBackend::HostPath {
+                path: std::path::PathBuf::from(format!("/hosts/{}", volume.id)),
+            };
+            volume.mark_available().unwrap();
+            volumes.save(&volume).await.unwrap();
+            let root = dir.path().join(format!("hosts/{}", volume.id));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("notes.txt"), "first").unwrap();
+            ids.push(volume.id);
+        }
+        let fsal = Arc::new(AegisFSAL::new(
+            Arc::new(LocalHostStorageProvider::new(dir.path()).unwrap()),
+            volumes as Arc<dyn VolumeRepository>,
+            Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            Arc::new(NoOpEventPublisher),
+        ));
+        let service = &mut self.w.service;
+        service.file_operations_service = Some(Arc::new(FileOperationsService::new(
+            fsal.clone(),
+            Arc::new(InMemoryExecutionRepository::new()),
+            Arc::new(InMemoryAgentRepository::new()),
+        )));
+        service.fsal = fsal;
+        service.volume_registry.register(VolumeRegistration {
+            volume_id: ids[1],
+            execution_id: self.execution.id,
+            workflow_execution_id: None,
+            run_repository: None,
+            container_uid: 1000,
+            container_gid: 1000,
+            policy: crate::domain::fsal::FsalAccessPolicy {
+                read: vec!["/**".to_string()],
+                write: vec!["/**".to_string()],
+            },
+            mount_point: std::path::PathBuf::from("/workspace"),
+            remote_path: String::new(),
+        });
+        let mut context = security_context("aegis.*");
+        context
+            .capabilities
+            .extend(security_context("fs.*").capabilities);
+        let contexts =
+            crate::infrastructure::security_context::InMemorySecurityContextRepository::new();
+        contexts.save(context).await.unwrap();
+        service.security_context_repo = Arc::new(contexts);
+        Files {
+            dir,
+            kept: ids[0],
+            own: ids[1],
+        }
+    }
+}
+
+/// An agent of a proposed run, or of a shadow run, opens no volume that its
+/// person keeps, and is told the same of one that does not exist. The files of
+/// its run stay its own to read and write.
+#[tokio::test]
+async fn an_agent_of_a_proposed_or_a_shadow_run_opens_only_its_runs_files() {
+    let proposed = json!({ "carbon_pipeline": { "proposed": true } });
+    let shadow = json!({
+        "run_event": "content.landed",
+        "run_on": "trunk",
+        "deploy_environment": false,
+    });
+    for (input, src) in [(proposed, pipeline_on("trunk")), (json!({}), shadow)] {
+        let case = format!("{input} {src}");
+        let mut agent = agent_of(input, src).await;
+        let files = agent.with_files().await;
+        let kept = files.kept.to_string();
+        let notes = json!({ "volume_id": kept, "path": "/notes.txt" });
+        for (tool, args) in [
+            (
+                "aegis.file.write",
+                json!({ "volume_id": kept, "path": "/notes.txt", "content": "second" }),
+            ),
+            ("aegis.file.read", notes.clone()),
+            (
+                "aegis.file.list",
+                json!({ "volume_id": kept, "path": "/" }),
+            ),
+            (
+                "aegis.file.mkdir",
+                json!({ "volume_id": kept, "path": "/new" }),
+            ),
+            ("aegis.file.delete", notes.clone()),
+            ("aegis.volume.list", json!({})),
+            ("aegis.volume.quota", json!({})),
+            (
+                "aegis.volume.create",
+                json!({ "label": "new", "size_limit_bytes": 1024 }),
+            ),
+            ("aegis.volume.delete", json!({ "volume_id": kept })),
+            ("aegis.attachment.read", notes.clone()),
+            ("aegis.execution.file", notes.clone()),
+        ] {
+            assert!(agent.is_refused(tool, args).await, "{case} {tool}");
+        }
+        assert_eq!(files.notes_in(files.kept), "first", "{case}");
+
+        let tool = "aegis.execution.file";
+        let unknown = json!({ "volume_id": VolumeId::new().to_string(), "path": "/notes.txt" });
+        assert_eq!(
+            agent.calls(tool, unknown).await.unwrap_err(),
+            agent.calls(tool, notes).await.unwrap_err(),
+            "{case}"
+        );
+
+        let own = json!({ "volume_id": files.own.to_string(), "path": "/notes.txt" });
+        let read = agent.calls(tool, own).await.unwrap();
+        assert_eq!(read["content"], "first", "{case}: {read}");
+        let args = json!({ "path": "/workspace/notes.txt", "content": "second" });
+        agent.calls("fs.write", args).await.unwrap();
+        assert_eq!(files.notes_in(files.own), "second", "{case}");
+    }
+}
+
+/// An agent of a run of the trunk's pipeline, on the trunk or on a lane,
+/// writes to a volume that its person keeps.
+#[tokio::test]
+async fn an_agent_of_a_run_of_the_trunks_pipeline_writes_its_persons_files() {
+    for input in [json!({}), on_a_lane()] {
+        let case = input.to_string();
+        let mut agent = agent_of(input, pipeline_on("trunk")).await;
+        let files = agent.with_files().await;
+        let args = json!({
+            "volume_id": files.kept.to_string(),
+            "path": "/notes.txt",
+            "content": "second",
+        });
+        let written = agent.calls("aegis.file.write", args).await.unwrap();
+        assert_eq!(written["success"], true, "{case}: {written}");
+        assert_eq!(files.notes_in(files.kept), "second", "{case}");
+    }
+}
+
+/// One that was started from a proposed or a shadow run opens none either.
+#[tokio::test]
+async fn an_agent_started_from_such_a_run_opens_no_volume_its_person_keeps() {
+    let person = json!({ "run_event": "manual", "run_on": "trunk" });
+    for held_as in ["proposed", "shadow"] {
+        let agent = agent_of(json!({}), person.clone()).await;
+        let mut agent = agent.started_from(json!({ "as": held_as }));
+        let files = agent.with_files().await;
+        let args = json!({
+            "volume_id": files.kept.to_string(),
+            "path": "/notes.txt",
+            "content": "second",
+        });
+        assert!(
+            agent.is_refused("aegis.file.write", args).await,
+            "{held_as}"
+        );
+        assert_eq!(files.notes_in(files.kept), "first", "{held_as}");
     }
 }
 

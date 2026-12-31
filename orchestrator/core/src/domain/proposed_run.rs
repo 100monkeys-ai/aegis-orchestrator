@@ -19,6 +19,18 @@
 //!   ([`PROPOSED_RUN_TOOLS`]). A workflow whose declared reach holds any
 //!   other Carbon Forge tool is refused at its start, so the token reads
 //!   the lane and writes nothing, and never holds `lanes.approve`.
+//! - **No persistent volume.** A workflow that declares a persistent
+//!   workspace or shared volume is refused at its start, an agent state of a
+//!   proposed run has the run's own workspace or none, and an agent whose
+//!   definition declares a volume that does not end with the run
+//!   ([`outlasts_its_run`]) is not started in one. A shadow run is held to the
+//!   same, and so is a run that only its workload's token marks ([`HeldRun`];
+//!   Update of 2026-12-30).
+//! - **Nothing of its starter.** Such a run is not started with a repository
+//!   or an attachment, and no agent in it, or started from it at any depth,
+//!   has a profile, a connection, a repository, a conversation or an
+//!   attachment of the person. Its agents' tools open no volume that a person
+//!   keeps.
 //!
 //! A run is proposed when its input says so in `carbon_pipeline.proposed`:
 //! Carbon Forge sets it when it dispatches a lane's proposed pipeline, and
@@ -41,20 +53,25 @@
 
 use serde_json::Value;
 
+use crate::domain::agent::VolumeSpec;
 use crate::domain::deploy_environment::RunOrigin;
 use crate::domain::execution::{
-    CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY, PROFILE_BOUNDS_INPUT_KEY, PROFILE_INPUT_KEY,
-    STARTED_FROM_INPUT_KEY,
+    AttachmentRef, CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY, PROFILE_BOUNDS_INPUT_KEY,
+    PROFILE_INPUT_KEY, STARTED_FROM_INPUT_KEY,
 };
 use crate::domain::execution_token::{declared_reach, CARBON_PIPELINE_INPUT_KEY};
 use crate::domain::git_repo::REPOSITORIES_INPUT_KEY;
 use crate::domain::run_tree::TREES_INPUT_KEY;
 use crate::domain::tenant::TenantId;
-use crate::domain::workflow::Workflow;
+use crate::domain::workflow::{Workflow, WorkflowStorageClass};
 use crate::domain::workload_identity_exchange::WorkloadInitiator;
 
 /// The key under `carbon_pipeline` that marks a run proposed.
 pub const PROPOSED_INPUT_KEY: &str = "proposed";
+
+/// The key of a workflow run's input that lists the files attached to it
+/// (AEGIS ADR-113, ADR-143 S4).
+const ATTACHMENTS_INPUT_KEY: &str = "attachments";
 
 /// The Carbon Forge tools a proposed run's execution token may hold: it
 /// reads its lane and writes nothing.
@@ -121,6 +138,175 @@ pub fn is_proposed(input: &Value) -> bool {
     marked || matches!(started_as, Some("proposed" | "shadow"))
 }
 
+/// A run that is given nothing its starter keeps (Carbon Forge ADR-0217 D2.4,
+/// Updates of 2026-12-22 and 2026-12-30): a proposed run, or a shadow run,
+/// which is held to a proposed run's rules (ADR-0229 D1.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldRun {
+    Proposed,
+    Shadow,
+}
+
+impl HeldRun {
+    /// What the run of `input` that `workload` started is held as, by its
+    /// input's marks or by its workload's token alone; `None` for any other
+    /// run.
+    pub fn of(input: &Value, workload: Option<&WorkloadInitiator>) -> Option<Self> {
+        let started_as = input
+            .get(STARTED_FROM_INPUT_KEY)
+            .and_then(|mark| mark.get("as"))
+            .and_then(Value::as_str);
+        // `is_proposed` counts the mark of a shadow run too, which is named
+        // as what it is.
+        if started_as == Some("shadow") {
+            Some(Self::Shadow)
+        } else if is_proposed(input)
+            || workload.is_some_and(WorkloadInitiator::runs_a_lanes_own_file)
+        {
+            Some(Self::Proposed)
+        } else if workload.is_some_and(WorkloadInitiator::shadows) {
+            Some(Self::Shadow)
+        } else {
+            None
+        }
+    }
+
+    /// Why such a run of `workflow` is not started, naming where the workflow
+    /// declares a persistent volume, or `None` when it declares none.
+    pub fn workflow_volume_refusal(self, workflow: &Workflow) -> Option<String> {
+        let kept = persistent_volumes(workflow);
+        if kept.is_empty() {
+            return None;
+        }
+        let instead = match self {
+            Self::Proposed => {
+                "Use an ephemeral volume, or land the change and run it from the trunk."
+            }
+            Self::Shadow => "Use an ephemeral volume.",
+        };
+        Some(format!(
+            "{}: its workflow '{}' declares one as {}, so it was not started. {instead}",
+            self.volume_rule(),
+            workflow.metadata.name,
+            kept.join(" and ")
+        ))
+    }
+
+    /// Why `agent`, whose definition declares `volumes`, is not started in
+    /// such a run, or `None` when each of them ends with the run.
+    pub fn agent_volume_refusal(self, agent: &str, volumes: &[VolumeSpec]) -> Option<String> {
+        let kept: Vec<String> = volumes
+            .iter()
+            .filter(|volume| outlasts_its_run(volume))
+            .map(|volume| format!("'{}'", volume.name))
+            .collect();
+        if kept.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}: agent '{agent}' declares {} in its definition, which does not end with the run, so it was not started.",
+            self.volume_rule(),
+            kept.join(" and ")
+        ))
+    }
+
+    /// The refusal of such a run's agent state whose workspace is not the
+    /// run's own, the same whether the volume named exists or not.
+    pub fn workspace_refusal(self) -> String {
+        format!(
+            "{}: its agent state names a workspace that is not the run's own, so it was not started.",
+            self.volume_rule()
+        )
+    }
+
+    /// Why such a run of `input` is not started, naming what it was given, or
+    /// `None` when it was given no repository and no attachment.
+    pub fn starter_files_refusal(self, input: &Value) -> Option<String> {
+        let given: Vec<&str> = [REPOSITORIES_INPUT_KEY, ATTACHMENTS_INPUT_KEY]
+            .into_iter()
+            .filter(|key| match input.get(key) {
+                None | Some(Value::Null) => false,
+                Some(Value::Array(entries)) => !entries.is_empty(),
+                Some(_) => true,
+            })
+            .collect();
+        if given.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}, and {} run works on no repository and no attachment of its starter: it was given {}, so it was not started.",
+            self.what_it_is(),
+            self.name(),
+            given.join(" and ")
+        ))
+    }
+
+    /// Why `agent`, an agent state of such a run, a child in it or an agent
+    /// started from it, is not started, or `None` when it is given nothing of
+    /// its person: `definition_profile` is the profile its definition names,
+    /// `input` its own input before anything is inherited, `attachments` the
+    /// files attached to it.
+    pub fn agent_person_refusal(
+        self,
+        agent: &str,
+        definition_profile: Option<uuid::Uuid>,
+        input: &Value,
+        attachments: &[AttachmentRef],
+    ) -> Option<String> {
+        let (this_run, name) = (self.what_it_is(), self.name());
+        if definition_profile.is_some() {
+            return Some(format!(
+                "{this_run}, and {name} run's agent acts with no person's profile: agent '{agent}' names a profile in its definition, so it was not started."
+            ));
+        }
+        let mut named: Vec<&str> = PERSON_INPUT_KEYS
+            .iter()
+            .copied()
+            .filter(|key| input.get(key).is_some())
+            .collect();
+        if !attachments.is_empty() {
+            named.push(ATTACHMENTS_INPUT_KEY);
+        }
+        if named.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{this_run}, and {name} run's agent acts with no person's profile, connections or files: agent '{agent}' was given {}, so it was not started.",
+            named.join(", ")
+        ))
+    }
+
+    fn what_it_is(self) -> &'static str {
+        match self {
+            Self::Proposed => "This run is a proposed change",
+            Self::Shadow => "This run shadows its tree's old CI",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Proposed => "a proposed",
+            Self::Shadow => "a shadow",
+        }
+    }
+
+    fn volume_rule(self) -> &'static str {
+        match self {
+            Self::Proposed => "This run is a proposed change, and a proposed run mounts no persistent volume, because nobody has reviewed what it would do to the files kept there",
+            Self::Shadow => "This run shadows its tree's old CI, and a shadow run mounts no persistent volume",
+        }
+    }
+}
+
+/// Whether `volume`, declared by an agent's definition, does not end with its
+/// run: it is not ephemeral, or it is a host's path, outside storage or another
+/// node's volume, whose files the platform does not remove, whatever storage
+/// class it declares.
+pub fn outlasts_its_run(volume: &VolumeSpec) -> bool {
+    volume.storage_class != "ephemeral"
+        || matches!(volume.volume_type.as_str(), "hostPath" | "opendal" | "seal")
+}
+
 /// Mark `input`, a run's input, proposed.
 pub fn mark_proposed(input: &mut Value) {
     if !input.is_object() {
@@ -153,34 +339,6 @@ pub const PERSON_INPUT_KEYS: &[&str] = &[
     REPOSITORIES_INPUT_KEY,
     CONVERSATION_INPUT_KEY,
 ];
-
-/// Why `agent`, an agent state or a child execution of a proposed run, is
-/// not started, or `None` when it names no person's profile and no
-/// connections: `definition_profile` is the profile its definition names,
-/// `input` its own input before anything is inherited.
-pub fn agent_start_refusal(
-    agent: &str,
-    definition_profile: Option<uuid::Uuid>,
-    input: &Value,
-) -> Option<String> {
-    if definition_profile.is_some() {
-        return Some(format!(
-            "This run is a proposed change, and a proposed run's agent acts with no person's profile: agent '{agent}' names a profile in its definition, so it was not started."
-        ));
-    }
-    let named: Vec<&str> = PERSON_INPUT_KEYS
-        .iter()
-        .copied()
-        .filter(|key| input.get(key).is_some())
-        .collect();
-    if named.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "This run is a proposed change, and a proposed run's agent acts with no person's profile and no connections: agent '{agent}' was given {}, so it was not started.",
-        named.join(", ")
-    ))
-}
 
 /// `input`, a run's or an agent's input, without its person (the keys of
 /// [`PERSON_INPUT_KEYS`]), for an agent of a proposed run to inherit from.
@@ -223,6 +381,9 @@ pub fn start_refusal(workflow: &Workflow, tree_server: Option<&str>) -> Option<S
             in_environments.join(", ")
         ));
     }
+    if let Some(refusal) = HeldRun::Proposed.workflow_volume_refusal(workflow) {
+        return Some(refusal);
+    }
     let manifest = match serde_json::to_value(&workflow.spec) {
         Ok(manifest) => manifest,
         Err(e) => {
@@ -236,6 +397,23 @@ pub fn start_refusal(workflow: &Workflow, tree_server: Option<&str>) -> Option<S
             "This run is a proposed change, and a proposed run reads no vault: its workflow '{name}' names a vault path at {at}, so it was not started."
         )
     })
+}
+
+/// Where `workflow` declares a persistent volume: its workspace and each
+/// shared volume that is one.
+fn persistent_volumes(workflow: &Workflow) -> Vec<String> {
+    let storage = &workflow.spec.storage;
+    let workspace = storage
+        .workspace
+        .iter()
+        .filter(|workspace| workspace.storage_class == WorkflowStorageClass::Persistent)
+        .map(|_| "its workspace".to_string());
+    let shared = storage
+        .shared_volumes
+        .iter()
+        .filter(|volume| volume.storage_class == WorkflowStorageClass::Persistent)
+        .map(|volume| format!("the shared volume '{}'", volume.name));
+    workspace.chain(shared).collect()
 }
 
 /// Where `value`, a manifest read as JSON at `at`, names a vault path: a
@@ -471,33 +649,212 @@ spec:
         assert!(refusal.contains("TEST"), "{refusal}");
     }
 
+    /// Update of 2026-12-30: a workflow that declares a persistent workspace
+    /// or shared volume is refused, naming which; ephemeral ones, the run's
+    /// own, are not.
+    #[test]
+    fn a_workflow_naming_a_persistent_volume_is_refused() {
+        let with_storage = |storage: &str| {
+            READS_ITS_LANE.replace(
+                "  initial_state: TEST\n",
+                &format!("  initial_state: TEST\n  storage:\n{storage}"),
+            )
+        };
+        for (storage, named) in [
+            (
+                "    workspace:\n      storage_class: persistent\n      volume_id: 6c1f0b52-8a3e-4d7b-9f21-0e5d4c3b2a19\n",
+                "its workspace",
+            ),
+            (
+                "    shared_volumes:\n      - name: deps\n        storage_class: persistent\n",
+                "the shared volume 'deps'",
+            ),
+        ] {
+            let refusal =
+                start_refusal(&workflow(&with_storage(storage)), Some("carbon-forge"))
+                    .unwrap_or_else(|| panic!("a proposed run was started on {named}"));
+            assert!(refusal.contains("no persistent volume"), "{refusal}");
+            assert!(refusal.contains(named), "{refusal}");
+        }
+
+        let ephemeral = with_storage(
+            "    workspace:\n      storage_class: ephemeral\n    shared_volumes:\n      - name: deps\n",
+        );
+        assert_eq!(
+            start_refusal(&workflow(&ephemeral), Some("carbon-forge")),
+            None
+        );
+    }
+
+    /// Update of 2026-12-30: a run is held by its input's marks or by its
+    /// workload's token alone; a run of the trunk's file is not, on the trunk
+    /// or on a lane.
+    #[test]
+    fn a_run_is_held_by_its_input_or_by_its_token() {
+        let workload = |src: Value| WorkloadInitiator {
+            binding: crate::domain::workload_identity_exchange::MachineTokenBinding {
+                id: uuid::Uuid::new_v4(),
+                revision: 1,
+            },
+            issuer: uuid::Uuid::new_v4(),
+            src,
+        };
+        let of_carbon = |run_on: &str, pipeline_from: &str| {
+            json!({
+                "iss": crate::domain::workload_identity::CARBON_FORGE_ISSUER,
+                "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:ci",
+                "run_on": run_on,
+                "pipeline_from": pipeline_from,
+            })
+        };
+        let started_as = |held: &str| json!({ STARTED_FROM_INPUT_KEY: { "as": held } });
+        for (input, held) in [
+            (
+                json!({ "carbon_pipeline": { "proposed": true } }),
+                Some(HeldRun::Proposed),
+            ),
+            (started_as("proposed"), Some(HeldRun::Proposed)),
+            (started_as("shadow"), Some(HeldRun::Shadow)),
+            (started_as("lane"), None),
+            (json!({}), None),
+        ] {
+            assert_eq!(HeldRun::of(&input, None), held, "{input}");
+        }
+        for (src, held) in [
+            (of_carbon("lane", "lane"), Some(HeldRun::Proposed)),
+            (
+                json!({ "deploy_environment": false }),
+                Some(HeldRun::Shadow),
+            ),
+            (of_carbon("lane", "trunk"), None),
+            (of_carbon("trunk", "trunk"), None),
+        ] {
+            assert_eq!(
+                HeldRun::of(&json!({}), Some(&workload(src.clone()))),
+                held,
+                "{src}"
+            );
+        }
+    }
+
+    /// Update of 2026-12-30: an agent whose definition declares only
+    /// ephemeral volumes, or none, is not refused for them.
+    #[test]
+    fn an_agent_is_refused_only_for_a_persistent_volume() {
+        let volume = |name: &str, storage_class: &str| VolumeSpec {
+            name: name.to_string(),
+            storage_class: storage_class.to_string(),
+            volume_type: "seaweedfs".to_string(),
+            provider: None,
+            config: None,
+            mount_path: format!("/{name}"),
+            access_mode: "read-write".to_string(),
+            size_limit: "1Gi".to_string(),
+            ttl_hours: None,
+        };
+        let scratch = volume("scratch", "ephemeral");
+        let kept = volume("kept", "persistent");
+        for held in [HeldRun::Proposed, HeldRun::Shadow] {
+            assert_eq!(held.agent_volume_refusal("reader", &[]), None);
+            assert_eq!(
+                held.agent_volume_refusal("reader", std::slice::from_ref(&scratch)),
+                None
+            );
+            let refusal = held
+                .agent_volume_refusal("reader", &[scratch.clone(), kept.clone()])
+                .expect("an agent declaring a persistent volume was started");
+            assert!(refusal.contains("'kept'"), "{refusal}");
+            assert!(!refusal.contains("scratch"), "{refusal}");
+        }
+    }
+
+    /// Update of 2026-12-30: a volume that is a host's path, outside storage or
+    /// another node's does not end with the run, whatever storage class it
+    /// declares; one the platform stores does.
+    #[test]
+    fn an_agent_is_refused_for_a_volume_that_does_not_end_with_the_run() {
+        let ephemeral = |volume_type: &str| VolumeSpec {
+            name: "files".to_string(),
+            storage_class: "ephemeral".to_string(),
+            volume_type: volume_type.to_string(),
+            provider: None,
+            config: None,
+            mount_path: "/workspace/files".to_string(),
+            access_mode: "read-write".to_string(),
+            size_limit: "1Gi".to_string(),
+            ttl_hours: None,
+        };
+        for held in [HeldRun::Proposed, HeldRun::Shadow] {
+            for volume_type in ["hostPath", "opendal", "seal"] {
+                let refusal = held
+                    .agent_volume_refusal("reader", &[ephemeral(volume_type)])
+                    .unwrap_or_else(|| panic!("a {volume_type} volume was allowed"));
+                assert!(refusal.contains("'files'"), "{volume_type}: {refusal}");
+            }
+            assert_eq!(
+                held.agent_volume_refusal("reader", &[ephemeral("seaweedfs")]),
+                None
+            );
+        }
+    }
+
     /// Update of 2026-12-22: an agent of a proposed run starts only when it
     /// names no person's profile and no connections, and its definition
     /// names no profile.
     #[test]
     fn an_agent_naming_a_profile_or_a_connection_is_refused() {
-        assert_eq!(
-            agent_start_refusal("reader", None, &json!({ "task": "read" })),
-            None
-        );
-        let refusal = agent_start_refusal("reader", Some(uuid::Uuid::new_v4()), &json!({}))
-            .expect("an agent whose definition names a profile was started");
-        assert!(refusal.contains("proposed run"), "{refusal}");
-        assert!(refusal.contains("profile"), "{refusal}");
-        assert!(refusal.contains("reader"), "{refusal}");
-        for key in [
-            "profile",
-            "profile_bounds",
-            "contexts",
-            "repositories",
-            "conversation_id",
+        for (held, named) in [
+            (HeldRun::Proposed, "a proposed run's agent"),
+            (HeldRun::Shadow, "a shadow run's agent"),
         ] {
-            let mut input = serde_json::Map::new();
-            input.insert(key.to_string(), json!("x"));
-            let refusal = agent_start_refusal("reader", None, &Value::Object(input))
-                .unwrap_or_else(|| panic!("an agent given {key} was started"));
-            assert!(refusal.contains("proposed run"), "{refusal}");
-            assert!(refusal.contains(key), "{key} not named: {refusal}");
+            assert_eq!(
+                held.agent_person_refusal("reader", None, &json!({ "task": "read" }), &[]),
+                None
+            );
+            let refusal = held
+                .agent_person_refusal("reader", Some(uuid::Uuid::new_v4()), &json!({}), &[])
+                .expect("an agent whose definition names a profile was started");
+            assert!(refusal.contains(named), "{refusal}");
+            assert!(refusal.contains("profile"), "{refusal}");
+            assert!(refusal.contains("reader"), "{refusal}");
+            for key in [
+                "profile",
+                "profile_bounds",
+                "contexts",
+                "repositories",
+                "conversation_id",
+            ] {
+                let mut input = serde_json::Map::new();
+                input.insert(key.to_string(), json!("x"));
+                let refusal = held
+                    .agent_person_refusal("reader", None, &Value::Object(input), &[])
+                    .unwrap_or_else(|| panic!("an agent given {key} was started"));
+                assert!(refusal.contains(named), "{refusal}");
+                assert!(refusal.contains(key), "{key} not named: {refusal}");
+            }
+        }
+    }
+
+    /// A run whose input lists no repository and no attachment, or empty
+    /// lists, is not refused for them.
+    #[test]
+    fn a_run_is_refused_only_for_files_it_was_given() {
+        for held in [HeldRun::Proposed, HeldRun::Shadow] {
+            for input in [
+                json!({}),
+                json!(null),
+                json!({ "repositories": [], "attachments": [] }),
+                json!({ "repositories": null, "attachments": null }),
+            ] {
+                assert_eq!(held.starter_files_refusal(&input), None, "{input}");
+            }
+            let refusal = held
+                .starter_files_refusal(&json!({ "repositories": [{}], "attachments": [{}] }))
+                .expect("a run given a repository and an attachment was started");
+            assert!(
+                refusal.contains("was given repositories and attachments"),
+                "{refusal}"
+            );
         }
     }
 

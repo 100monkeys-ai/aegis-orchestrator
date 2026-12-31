@@ -881,21 +881,14 @@ impl ToolInvocationService {
         let Some(execution) = self.execution_record(execution_id).await? else {
             return Ok(None);
         };
-        let root_id = execution
-            .hierarchy
-            .path
-            .first()
-            .copied()
-            .unwrap_or(execution.id);
-        let root = if root_id == execution.id {
-            None
-        } else {
-            self.execution_record(root_id).await?
-        };
-        let run = {
-            let root = root.as_ref().unwrap_or(&execution);
-            root.input.workflow_execution_id.unwrap_or(root.id.0)
-        };
+        let above = self
+            .execution_service
+            .executions_above(&execution)
+            .await
+            .map_err(|e| {
+                SealSessionError::InternalError(format!("{RUN_RECORD_UNREADABLE}: {e}"))
+            })?;
+        let run = execution.run_below(&above);
         let entries = execution
             .input
             .input

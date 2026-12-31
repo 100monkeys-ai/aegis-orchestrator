@@ -27,7 +27,7 @@ use crate::application::work_apart;
 use crate::domain::edge::Enrolment;
 use crate::domain::execution::ExecutionId;
 use crate::domain::iam::UserIdentity;
-use crate::domain::proposed_run::{carries_lane_code, is_proposed};
+use crate::domain::proposed_run::{carries_lane_code, is_proposed, HeldRun};
 use crate::domain::rate_limit::{
     RateLimitEnforcer, RateLimitExceeded, RateLimitPolicy, RateLimitResourceType, RateLimitScope,
 };
@@ -1409,6 +1409,20 @@ impl StandardStartWorkflowExecutionUseCase {
             {
                 return Err(crate::domain::execution::ExecutionError::Refused(sentence).into());
             }
+        } else if let Some(sentence) =
+            HeldRun::of(&request.input, request.workload_initiator.as_ref())
+                .and_then(|held| held.workflow_volume_refusal(&workflow))
+        {
+            // Its Update of 2026-12-30: a run that only its workload's token
+            // marks declares no persistent volume either.
+            return Err(crate::domain::execution::ExecutionError::Refused(sentence).into());
+        }
+        // Nor is either given a repository or an attachment of its starter,
+        // for its steps or its agents, so none is held or copied.
+        if let Some(sentence) = HeldRun::of(&request.input, request.workload_initiator.as_ref())
+            .and_then(|held| held.starter_files_refusal(&request.input))
+        {
+            return Err(crate::domain::execution::ExecutionError::Refused(sentence).into());
         }
 
         // AEGIS ADR-141 F2: a workflow that works on a fixed number of
@@ -2519,6 +2533,224 @@ mod tests {
             refused.to_string().contains("no longer exists"),
             "{refused}"
         );
+    }
+
+    /// Carbon Forge ADR-0217 D2.4, Update of 2026-12-30, and ADR-0229 D1.3:
+    /// a proposed run and a shadow run whose workflow declares a persistent
+    /// workspace are refused before anything is on record or sent to the
+    /// engine, whether their input or only their workload's token says what
+    /// they are. A run of the trunk starts.
+    #[tokio::test]
+    async fn a_proposed_or_shadow_run_starts_on_no_persistent_workspace() {
+        let trunk = json!({
+            "iss": crate::domain::workload_identity::CARBON_FORGE_ISSUER,
+            "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:ci",
+            "run_on": "trunk",
+            "run_event": "manual",
+            "pipeline_from": "trunk",
+            "deploy_environment": true,
+        });
+        let mut lanes_own_file = trunk.clone();
+        lanes_own_file["run_on"] = json!("lane");
+        lanes_own_file["pipeline_from"] = json!("lane");
+        let mut shadow = trunk.clone();
+        shadow["deploy_environment"] = json!(false);
+        let marked = json!({ "carbon_pipeline": { "proposed": true } });
+
+        let mut wrong = Vec::new();
+        for (what, input, src, starts) in [
+            ("proposed by its input", marked, trunk.clone(), false),
+            ("proposed by its token", json!({}), lanes_own_file, false),
+            ("a shadow by its token", json!({}), shadow, false),
+            ("of the trunk", json!({}), trunk, true),
+        ] {
+            let mut workflow = build_test_workflow("lane-ci");
+            workflow.spec.storage.workspace = Some(
+                serde_json::from_value(json!({
+                    "storage_class": "persistent",
+                    "volume_id": uuid::Uuid::new_v4().to_string(),
+                }))
+                .unwrap(),
+            );
+            let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+            workflow_repo
+                .save_for_tenant(&TenantId::consumer(), &workflow)
+                .await
+                .unwrap();
+            let execution_repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+            let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-volume"));
+            let service = StandardStartWorkflowExecutionUseCase::new(
+                workflow_repo,
+                execution_repo.clone(),
+                Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+                Arc::new(EventBus::new(32)),
+            );
+            service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+            let (mut initiator, _) = a_workload();
+            initiator.src = src;
+            let caller = initiator.identity(
+                &initiator.subject(&TenantId::consumer()),
+                &TenantId::consumer(),
+            );
+
+            let answer = service
+                .start_execution_for_tenant(
+                    &TenantId::consumer(),
+                    StartWorkflowExecutionRequest {
+                        workload_initiator: Some(initiator),
+                        seal_attestation: None,
+                        workflow_id: workflow.metadata.name.clone(),
+                        input,
+                        blackboard: None,
+                        version: None,
+                        tenant_id: Some(TenantId::consumer()),
+                        security_context_name: None,
+                        intent: None,
+                    },
+                    Some(&caller),
+                )
+                .await;
+            let on_record = execution_repo
+                .find_by_workflow_for_tenant(&TenantId::consumer(), workflow.id, 10, 0)
+                .await
+                .unwrap()
+                .len();
+            let sent = engine.calls().len();
+            let said = match answer {
+                Ok(_) => "started".to_string(),
+                Err(e) => e.to_string(),
+            };
+            let as_due = if starts {
+                said == "started" && (on_record, sent) == (1, 1)
+            } else {
+                said.contains("no persistent volume") && (on_record, sent) == (0, 0)
+            };
+            if !as_due {
+                wrong.push(format!(
+                    "a run {what}: {said} ({on_record} on record, {sent} sent)"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Carbon Forge ADR-0217 D2.4 and ADR-0229 D1.3: a proposed run and a
+    /// shadow run are given no repository and no attachment of their starter,
+    /// whether their input or only their workload's token says what they are.
+    /// Nothing is on record or sent to the engine. A run of the trunk keeps
+    /// its attachments.
+    #[tokio::test]
+    async fn a_proposed_or_shadow_run_is_given_no_files_of_its_starter() {
+        let trunk = json!({
+            "iss": crate::domain::workload_identity::CARBON_FORGE_ISSUER,
+            "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:ci",
+            "run_on": "trunk",
+            "run_event": "manual",
+            "pipeline_from": "trunk",
+            "deploy_environment": true,
+        });
+        let mut lanes_own_file = trunk.clone();
+        lanes_own_file["run_on"] = json!("lane");
+        lanes_own_file["pipeline_from"] = json!("lane");
+        let mut shadow = trunk.clone();
+        shadow["deploy_environment"] = json!(false);
+        let started_from = crate::domain::execution::STARTED_FROM_INPUT_KEY;
+        let repositories = json!([{ "binding_id": uuid::Uuid::new_v4().to_string() }]);
+        let attachments = json!([{
+            "volume_id": uuid::Uuid::new_v4().to_string(),
+            "path": "/notes.txt",
+            "name": "notes.txt",
+            "mime_type": "text/plain",
+            "size": 5,
+        }]);
+
+        let mut wrong = Vec::new();
+        for (what, input, src, held) in [
+            (
+                "proposed by its input",
+                json!({ "carbon_pipeline": { "proposed": true } }),
+                trunk.clone(),
+                true,
+            ),
+            (
+                "started from a proposed run",
+                json!({ started_from: { "as": "proposed" } }),
+                trunk.clone(),
+                true,
+            ),
+            ("proposed by its token", json!({}), lanes_own_file, true),
+            ("a shadow by its token", json!({}), shadow, true),
+            ("of the trunk", json!({}), trunk, false),
+        ] {
+            for (key, value) in [("repositories", &repositories), ("attachments", &attachments)] {
+                // A trunk's repositories need a repository service.
+                if !held && key == "repositories" {
+                    continue;
+                }
+                let workflow = build_test_workflow("lane-ci");
+                let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+                workflow_repo
+                    .save_for_tenant(&TenantId::consumer(), &workflow)
+                    .await
+                    .unwrap();
+                let execution_repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+                let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-files"));
+                let service = StandardStartWorkflowExecutionUseCase::new(
+                    workflow_repo,
+                    execution_repo.clone(),
+                    Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+                    Arc::new(EventBus::new(32)),
+                );
+                service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+                let (mut initiator, _) = a_workload();
+                initiator.src = src.clone();
+                let caller = initiator.identity(
+                    &initiator.subject(&TenantId::consumer()),
+                    &TenantId::consumer(),
+                );
+                let mut input = input.clone();
+                input[key] = value.clone();
+
+                let answer = service
+                    .start_execution_for_tenant(
+                        &TenantId::consumer(),
+                        StartWorkflowExecutionRequest {
+                            workload_initiator: Some(initiator),
+                            seal_attestation: None,
+                            workflow_id: workflow.metadata.name.clone(),
+                            input,
+                            blackboard: None,
+                            version: None,
+                            tenant_id: Some(TenantId::consumer()),
+                            security_context_name: None,
+                            intent: None,
+                        },
+                        Some(&caller),
+                    )
+                    .await;
+                let on_record = execution_repo
+                    .find_by_workflow_for_tenant(&TenantId::consumer(), workflow.id, 10, 0)
+                    .await
+                    .unwrap()
+                    .len();
+                let sent = engine.calls().len();
+                let said = match answer {
+                    Ok(_) => "started".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                let as_due = if held {
+                    said.contains(&format!("was given {key}")) && (on_record, sent) == (0, 0)
+                } else {
+                    said == "started" && (on_record, sent) == (1, 1)
+                };
+                if !as_due {
+                    wrong.push(format!(
+                        "a run {what} with {key}: {said} ({on_record} on record, {sent} sent)"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// An operator's run records the operator's kind, a person's run the

@@ -1325,6 +1325,27 @@ impl Execution {
         self.hierarchy.parent_id()
     }
 
+    /// The run this execution belongs to (AEGIS ADR-136 G4a): the workflow
+    /// execution of the topmost execution, or else that execution itself.
+    /// `above` is every execution above this one, its parent first.
+    pub fn run_below(&self, above: &[Execution]) -> uuid::Uuid {
+        let topmost = above.last().unwrap_or(self);
+        topmost.input.workflow_execution_id.unwrap_or(topmost.id.0)
+    }
+
+    /// Write the depth and the path that `above`, every execution above this
+    /// one, its parent first, gives it: a stored record names only its
+    /// parent.
+    pub fn place_below(&mut self, above: &[Execution]) {
+        self.hierarchy.depth = u8::try_from(above.len()).unwrap_or(u8::MAX);
+        self.hierarchy.path = above
+            .iter()
+            .rev()
+            .map(|execution| execution.id)
+            .chain([self.id])
+            .collect();
+    }
+
     pub fn start(&mut self) {
         self.status = ExecutionStatus::Running;
     }
