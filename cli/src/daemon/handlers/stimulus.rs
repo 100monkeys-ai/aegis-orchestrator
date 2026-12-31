@@ -367,11 +367,15 @@ pub(crate) async fn ingest_stimulus(
                 .into_response()
         }
         Ok(StimulusAnswer::Repeated(receipt)) => (StatusCode::OK, Json(receipt)).into_response(),
-        Err(refusal) => refuse(
-            StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::BAD_REQUEST),
-            refusal.error,
-            refusal.reason,
-        ),
+        Err(refusal) => {
+            let mut body = json!({ "error": refusal.error, "reason": refusal.reason });
+            if let Some(run) = refusal.run {
+                body["workflow_execution_id"] = json!(run.workflow_execution_id);
+                body["html_url"] = json!(run.html_url);
+            }
+            let status = StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::BAD_REQUEST);
+            (status, Json(body)).into_response()
+        }
     }
 }
 
@@ -1042,8 +1046,8 @@ mod request_auth_tests {
         StartWorkflowExecutionRequest, StartWorkflowExecutionUseCase, StartedWorkflowExecution,
     };
     use aegis_orchestrator_core::application::stimulus_router::{
-        EphemeralRefusal, EphemeralVersion, EphemeralWorkflowVersions, InMemoryStimulusReceipts,
-        StimulusRouter,
+        EphemeralRefusal, EphemeralVersion, EphemeralWorkflowVersions, Holder,
+        InMemoryStimulusReceipts, ReceiptKey, StimulusReceipts, StimulusRouter,
     };
     use aegis_orchestrator_core::domain::iam::UserIdentity;
     use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -1108,9 +1112,9 @@ mod request_auth_tests {
         super::ingest_stimulus(&router, scope_guard, identity, workspace, body).await
     }
 
-    async fn served(starts: Arc<Starts>) -> String {
+    async fn served(starts: Arc<Starts>, receipts: Arc<InMemoryStimulusReceipts>) -> String {
         let router = Arc::new(StimulusRouter::new(
-            Arc::new(InMemoryStimulusReceipts::default()),
+            receipts,
             starts,
             Arc::new(NoInlineSpecs),
             None,
@@ -1137,10 +1141,34 @@ mod request_auth_tests {
         }))
     }
 
+    /// zaru ITEM-1781: a key whose run is still starting is 409, and the
+    /// answer names that run.
+    #[tokio::test]
+    async fn post_stimuli_names_the_run_a_key_is_still_starting() {
+        let receipts = Arc::new(InMemoryStimulusReceipts::default());
+        let holder = Holder::new();
+        let key = ReceiptKey {
+            tenant_id: TenantId::for_consumer_user("alice").expect("per-user tenant id"),
+            source: "github".to_string(),
+            idempotency_key: "delivery-1".to_string(),
+        };
+        receipts.reserve(&key, holder).await.unwrap();
+        let base = served(Arc::new(Starts::default()), receipts).await;
+        let post = reqwest::Method::POST;
+        let (status, body) = send(&base, &post, "/v1/stimuli", &stimulus(), Some("sender")).await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "in_flight", "{body}");
+        assert_eq!(
+            body["workflow_execution_id"],
+            holder.execution_id.0.to_string(),
+            "{body}"
+        );
+    }
+
     #[tokio::test]
     async fn post_stimuli_needs_a_bearer_token_with_stimulus_ingest() {
         let starts = Arc::new(Starts::default());
-        let base = served(starts.clone()).await;
+        let base = served(starts.clone(), Arc::default()).await;
         let post = reqwest::Method::POST;
         let mut complaints = Vec::new();
 

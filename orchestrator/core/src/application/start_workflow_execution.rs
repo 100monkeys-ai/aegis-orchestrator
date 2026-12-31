@@ -24,6 +24,7 @@ use crate::application::edge::run_placement::{
 };
 use crate::application::ports::WorkflowEnginePort;
 use crate::application::run_start::Starting;
+use crate::application::stimulus_router::StartHold;
 use crate::application::work_apart;
 use crate::domain::edge::Enrolment;
 use crate::domain::execution::ExecutionId;
@@ -121,6 +122,27 @@ pub trait StartWorkflowExecutionUseCase: Send + Sync {
         request: StartWorkflowExecutionRequest,
         identity: Option<&UserIdentity>,
     ) -> Result<StartedWorkflowExecution>;
+
+    /// Starts a run under an idempotency key (AEGIS ADR-173, Update of
+    /// 2026-12-23): as the execution `claim` names, passing `claim.launch`
+    /// straight before the engine is asked to start it.
+    async fn start_held_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        request: StartWorkflowExecutionRequest,
+        identity: Option<&UserIdentity>,
+        _claim: &StartHold,
+    ) -> Result<StartedWorkflowExecution> {
+        self.start_execution_for_tenant(tenant_id, request, identity)
+            .await
+    }
+
+    /// Whether the engine holds the run of `execution_id`; an error when it
+    /// cannot say. A run it holds is linked to its execution, which a start
+    /// that died may have left undone.
+    async fn started_run(&self, _tenant_id: &TenantId, _execution_id: ExecutionId) -> Result<bool> {
+        anyhow::bail!("this service cannot say whether a run started")
+    }
 
     /// The refusal a new run or schedule naming `workflow_id` (and
     /// `version`) would be answered with when the row it resolves to is
@@ -554,6 +576,7 @@ impl StandardStartWorkflowExecutionUseCase {
                     &mut charge,
                     accepted,
                     Some(&mut starting),
+                    None,
                 )
                 .await
                 .map(|_| ())
@@ -1204,6 +1227,58 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         request: StartWorkflowExecutionRequest,
         identity: Option<&UserIdentity>,
     ) -> Result<StartedWorkflowExecution> {
+        self.start(tenant_id, request, identity, None).await
+    }
+
+    async fn start_held_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        request: StartWorkflowExecutionRequest,
+        identity: Option<&UserIdentity>,
+        claim: &StartHold,
+    ) -> Result<StartedWorkflowExecution> {
+        self.start(tenant_id, request, identity, Some(claim)).await
+    }
+
+    async fn started_run(&self, tenant_id: &TenantId, execution_id: ExecutionId) -> Result<bool> {
+        let engine = {
+            let lock = self.workflow_engine.read().await;
+            lock.clone()
+                .ok_or_else(|| anyhow::anyhow!("Workflow engine not connected yet"))?
+        };
+        let Some(temporal_run_id) = engine.run_of(execution_id).await? else {
+            return Ok(false);
+        };
+        if let Err(error) = self
+            .execution_repository
+            .update_temporal_linkage_for_tenant(
+                tenant_id,
+                execution_id,
+                &execution_id.0.to_string(),
+                &temporal_run_id,
+            )
+            .await
+        {
+            error!(
+                tenant_id = %tenant_id.as_str(),
+                execution_id = %execution_id.0,
+                error = %error,
+                "A run found started could not be linked to its execution"
+            );
+        }
+        Ok(true)
+    }
+}
+
+impl StandardStartWorkflowExecutionUseCase {
+    /// Starts a run, under `claim`'s key when it has one.
+    async fn start(
+        &self,
+        tenant_id: &TenantId,
+        request: StartWorkflowExecutionRequest,
+        identity: Option<&UserIdentity>,
+        claim: Option<&StartHold>,
+    ) -> Result<StartedWorkflowExecution> {
         let normalized_blackboard = Self::normalize_blackboard(request.blackboard.clone())?;
 
         // Step 0: Rate limit check (ADR-072): the run is charged before it
@@ -1219,6 +1294,7 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                 identity,
                 normalized_blackboard,
                 &mut charge,
+                claim,
             )
             .await;
         charge.settle().await;
@@ -1414,7 +1490,8 @@ impl StandardStartWorkflowExecutionUseCase {
     }
 
     /// Start the run `charge` was made for, keeping the charge once the
-    /// workflow engine has it.
+    /// workflow engine has it. A start under `claim`'s key that was taken
+    /// over starts nothing, so its charge is given back.
     async fn start_charged(
         &self,
         tenant_id: &TenantId,
@@ -1422,6 +1499,7 @@ impl StandardStartWorkflowExecutionUseCase {
         identity: Option<&UserIdentity>,
         normalized_blackboard: Option<HashMap<String, serde_json::Value>>,
         charge: &mut StartCharge,
+        claim: Option<&StartHold>,
     ) -> Result<StartedWorkflowExecution> {
         // Which server holds a run on an edge host, and that our servers took
         // a run over, is core's to write.
@@ -1552,8 +1630,9 @@ impl StandardStartWorkflowExecutionUseCase {
             }
         }
 
-        // Step 2: Create workflow execution aggregate
-        let execution_id = ExecutionId(uuid::Uuid::new_v4());
+        // Step 2: Create workflow execution aggregate. A start under a key
+        // runs as the execution its receipt names.
+        let execution_id = claim.map_or_else(ExecutionId::new, StartHold::execution_id);
         let mut persisted_input = request.input.clone();
         let connections_dropped = self
             .resolve_profiles(
@@ -1627,8 +1706,17 @@ impl StandardStartWorkflowExecutionUseCase {
                     None
                 });
             let waits = starting.take_if(|_| accepted.edge.is_none());
-            if let Some(waits) = waits {
+            if let Some(mut waits) = waits {
                 waits.enter(StartPhase::WaitingForRunner);
+                // This call ends before the run starts, and its lease with
+                // it, so the key answers the run before the run waits alone.
+                if let Some(claim) = claim {
+                    let version = started_version(&accepted.workflow);
+                    if let Err(error) = claim.answer(&version).await {
+                        waits.failed(&error.to_string()).await;
+                        return Err(error);
+                    }
+                }
                 let answer = StartedWorkflowExecution {
                     execution_id: execution_id.0.to_string(),
                     workflow_id: accepted.workflow.id.to_string(),
@@ -1659,6 +1747,7 @@ impl StandardStartWorkflowExecutionUseCase {
                 charge,
                 accepted,
                 starting.as_mut(),
+                claim,
             )
             .await;
         if let (Err(error), Some(starting)) = (&started, &mut starting) {
@@ -1669,7 +1758,8 @@ impl StandardStartWorkflowExecutionUseCase {
 
     /// Prepare what the run `accepted` needs and hand it to the workflow
     /// engine. `starting` is its record while it starts, where this node keeps
-    /// one.
+    /// one; `claim` the key it starts under, until that key answers it.
+    #[allow(clippy::too_many_arguments)]
     async fn start_accepted(
         &self,
         tenant_id: &TenantId,
@@ -1678,6 +1768,7 @@ impl StandardStartWorkflowExecutionUseCase {
         charge: &mut StartCharge,
         accepted: Accepted,
         mut starting: Option<&mut Starting>,
+        claim: Option<&StartHold>,
     ) -> Result<StartedWorkflowExecution> {
         let Accepted {
             workflow,
@@ -1839,13 +1930,19 @@ impl StandardStartWorkflowExecutionUseCase {
             }
         }
 
+        // The last step before the engine: a start whose key was taken over
+        // stops here, so one key never starts two runs.
+        let started_version = started_version(&workflow);
+        if let Some(claim) = claim {
+            claim.launch(&started_version).await?;
+        }
+
         // Known here before the engine sends the run's first step.
         if let Some((places, edge)) = placed {
             places.runs.place(execution_id.0, edge);
         }
 
         let workflow_id = workflow.id.to_string();
-        let started_version = started_version(&workflow);
         let temporal_workflow_id = execution_id.0.to_string();
 
         let engine_started = engine
@@ -2390,6 +2487,77 @@ mod tests {
             .await
             .unwrap()
             .expect("the workflow execution is stored")
+    }
+
+    /// AEGIS ADR-173, Update of 2026-12-23 (V1, V2): a start under a key
+    /// runs as the execution its receipt names, and a start whose key was
+    /// taken over hands nothing to the engine.
+    #[tokio::test]
+    async fn a_held_start_runs_as_its_receipts_execution_or_not_at_all() {
+        use crate::application::stimulus_router::{
+            claim, Claim, InMemoryStimulusReceipts, ReceiptKey, StimulusReceipts,
+        };
+        for taken_over in [false, true] {
+            let workflow = build_test_workflow("outreach");
+            let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+            workflow_repo
+                .save_for_tenant(&TenantId::consumer(), &workflow)
+                .await
+                .unwrap();
+            let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-1"));
+            let service = StandardStartWorkflowExecutionUseCase::new(
+                workflow_repo,
+                Arc::new(InMemoryWorkflowExecutionRepository::new()),
+                Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+                Arc::new(EventBus::new(32)),
+            );
+            service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+            let receipts = Arc::new(InMemoryStimulusReceipts::default());
+            let held: Arc<dyn StimulusReceipts> = receipts.clone();
+            let key = ReceiptKey {
+                tenant_id: TenantId::consumer(),
+                source: "carbon-forge".to_string(),
+                idempotency_key: "k1".to_string(),
+            };
+            let Claim::Held(first) = claim(&held, None, key.clone()).await.unwrap() else {
+                panic!("a new key is held");
+            };
+            if taken_over {
+                receipts.lapse(&key).await;
+                assert!(matches!(
+                    claim(&held, None, key.clone()).await.unwrap(),
+                    Claim::Held(_)
+                ));
+            }
+            let started = service
+                .start_held_for_tenant(
+                    &TenantId::consumer(),
+                    StartWorkflowExecutionRequest {
+                        workload_initiator: None,
+                        seal_attestation: None,
+                        workflow_id: workflow.metadata.name.clone(),
+                        input: json!({}),
+                        blackboard: None,
+                        version: None,
+                        tenant_id: Some(TenantId::consumer()),
+                        security_context_name: Some("aegis-system-agent-runtime".to_string()),
+                        intent: None,
+                    },
+                    None,
+                    &first,
+                )
+                .await;
+            if taken_over {
+                assert!(started.is_err(), "{started:?}");
+                assert!(engine.calls().is_empty(), "a second run was started");
+            } else {
+                assert_eq!(
+                    started.unwrap().execution_id,
+                    first.execution_id().0.to_string()
+                );
+                assert_eq!(engine.calls()[0].execution_id, first.execution_id());
+            }
+        }
     }
 
     /// Every tenant's own tier context, as a test reads it.

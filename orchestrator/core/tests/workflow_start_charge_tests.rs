@@ -18,6 +18,9 @@ use aegis_orchestrator_core::application::start_workflow_execution::{
     StandardStartWorkflowExecutionUseCase, StartWorkflowExecutionRequest,
     StartWorkflowExecutionUseCase,
 };
+use aegis_orchestrator_core::application::stimulus_router::{
+    claim, Claim, InMemoryStimulusReceipts, ReceiptKey, StartHold, StimulusReceipts,
+};
 use aegis_orchestrator_core::application::temporal_mapper::TemporalWorkflowDefinition;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::rate_limit::{
@@ -240,6 +243,11 @@ impl World {
 
     /// Start `workflow` as the person; whether a run started.
     async fn start(&self, workflow: &str) -> bool {
+        self.start_under(workflow, None).await
+    }
+
+    /// The same, under the key `hold` holds when there is one.
+    async fn start_under(&self, workflow: &str, hold: Option<&StartHold>) -> bool {
         let tenant = TenantId::consumer();
         let person = UserIdentity {
             sub: PERSON.to_string(),
@@ -263,10 +271,20 @@ impl World {
             security_context_name: None,
             intent: None,
         };
-        self.start
-            .start_execution_for_tenant(&tenant, request, Some(&person))
-            .await
-            .is_ok()
+        let start = &self.start;
+        let started = match hold {
+            Some(hold) => {
+                start
+                    .start_held_for_tenant(&tenant, request, Some(&person), hold)
+                    .await
+            }
+            None => {
+                start
+                    .start_execution_for_tenant(&tenant, request, Some(&person))
+                    .await
+            }
+        };
+        started.is_ok()
     }
 
     /// What the tenant and the person have been charged, in each window:
@@ -328,6 +346,35 @@ async fn a_start_that_starts_nothing_costs_nothing() {
     assert_eq!(world.charged().await, [0; 4], "the workflow does not exist");
     assert!(!world.start("charged").await);
     assert_eq!(world.charged().await, [0; 4], "the engine refused the run");
+    db.remove().await;
+}
+
+/// zaru ITEM-1781: a start whose key a later call took over starts nothing
+/// and costs nothing; the later call's run is the one that is charged.
+#[tokio::test]
+async fn a_start_whose_key_was_taken_over_costs_nothing() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let world = World::new(&db, Engine::Starts, TEN).await;
+    let receipts = Arc::new(InMemoryStimulusReceipts::default());
+    let held: Arc<dyn StimulusReceipts> = receipts.clone();
+    let key = ReceiptKey {
+        tenant_id: TenantId::consumer(),
+        source: "carbon-forge".to_string(),
+        idempotency_key: "k1".to_string(),
+    };
+    let Claim::Held(first) = claim(&held, None, key.clone()).await.unwrap() else {
+        panic!("a new key is held");
+    };
+    receipts.lapse(&key).await;
+    let Claim::Held(later) = claim(&held, None, key).await.unwrap() else {
+        panic!("a lapsed key is taken over");
+    };
+    assert!(!world.start_under("charged", Some(&first)).await);
+    assert_eq!(world.charged().await, [0; 4]);
+    assert!(world.start_under("charged", Some(&later)).await);
+    assert_eq!(world.charged().await, [1; 4]);
     db.remove().await;
 }
 

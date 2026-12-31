@@ -64,6 +64,16 @@ pub trait WorkflowEnginePort: Send + Sync {
     ) -> anyhow::Result<()>;
 
     async fn start_workflow(&self, params: StartWorkflowParams<'_>) -> anyhow::Result<String>;
+
+    /// The engine's run of `execution_id`, or `None` when the engine never
+    /// started one (AEGIS ADR-173, Update of 2026-12-23, V3). An engine that
+    /// cannot say answers an error, never `None`.
+    async fn run_of(
+        &self,
+        _execution_id: crate::domain::execution::ExecutionId,
+    ) -> anyhow::Result<Option<String>> {
+        anyhow::bail!("this workflow engine cannot say whether a run started")
+    }
 }
 
 /// What the orchestrator asks Temporal to hold for one schedule (AEGIS

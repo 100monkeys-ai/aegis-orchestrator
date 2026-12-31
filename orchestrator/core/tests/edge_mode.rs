@@ -1114,6 +1114,63 @@ spec:
         );
     }
 
+    /// The key of a run that waits for its runner answers the run as soon as
+    /// the start is answered, so a server that ends then starts no second one.
+    #[tokio::test]
+    async fn the_key_of_a_waiting_run_answers_it() {
+        use aegis_orchestrator_core::application::stimulus_router::{
+            claim, Claim, InMemoryStimulusReceipts, ReceiptKey, StimulusReceipts,
+        };
+        let server = Server::placing();
+        server.runner(&["linux"]).await;
+        let mut waits = workflow(&on(MANIFEST, "{ labels: [linux] }"));
+        waits.tenant_id = server.mine.clone();
+        let saved = server.workflows.save_for_tenant(&server.mine, &waits).await;
+        saved.unwrap();
+        let person = UserIdentity {
+            sub: PERSON.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Pro,
+                tenant_id: server.mine.clone(),
+            },
+        };
+        let request = StartWorkflowExecutionRequest {
+            workflow_id: waits.id.0.to_string(),
+            input: serde_json::json!({}),
+            blackboard: None,
+            version: None,
+            tenant_id: Some(server.mine.clone()),
+            security_context_name: None,
+            intent: None,
+            workload_initiator: None,
+            seal_attestation: None,
+        };
+        let receipts: Arc<dyn StimulusReceipts> = Arc::new(InMemoryStimulusReceipts::default());
+        let key = ReceiptKey {
+            tenant_id: server.mine.clone(),
+            source: "carbon-forge".to_string(),
+            idempotency_key: "k1".to_string(),
+        };
+        let Claim::Held(hold) = claim(&receipts, None, key.clone()).await.unwrap() else {
+            panic!("a new key is held");
+        };
+        let started = server
+            .starts
+            .start_held_for_tenant(&server.mine, request, Some(&person), &hold)
+            .await
+            .unwrap();
+        assert_eq!(started.status, "pending");
+        assert_eq!(run_of(&started), hold.execution_id());
+        let Claim::Answered { execution, .. } = claim(&receipts, None, key).await.unwrap() else {
+            panic!("the key does not answer its run");
+        };
+        assert_eq!(execution, started.execution_id);
+    }
+
     /// A run waits for a day, and then fails; it is never run hosted.
     #[tokio::test(start_paused = true)]
     async fn a_run_whose_runner_is_off_for_a_day_fails() {

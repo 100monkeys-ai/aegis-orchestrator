@@ -384,16 +384,14 @@ impl ToolInvocationService {
                 idempotency_key: key.clone(),
             }
         });
-        if let (Some(key), Some(inline)) = (&key, &self.inline_specs) {
-            use crate::application::stimulus_router::Reservation;
-            match inline
-                .receipts
-                .reserve(key, crate::domain::shared_kernel::StimulusId::new())
-                .await
-            {
-                Ok(Reservation::Fresh) => {}
-                Ok(Reservation::Held {
-                    workflow_execution_id: Some(execution),
+        let workflows = self.start_workflow_execution_use_case.as_deref();
+        let mut hold = None;
+        if let (Some(key), Some(inline)) = (key, &self.inline_specs) {
+            use crate::application::stimulus_router::{claim, Claim};
+            match claim(&inline.receipts, workflows, key).await {
+                Ok(Claim::Held(held)) => hold = Some(held),
+                Ok(Claim::Answered {
+                    execution,
                     workflow,
                     ..
                 }) => {
@@ -401,12 +399,16 @@ impl ToolInvocationService {
                         self.run_answer(&execution, workflow.as_deref()),
                     ));
                 }
-                Ok(Reservation::Held { .. }) => {
-                    return Ok(run_refusal(
-                        "in_flight",
-                        "A run with this idempotency key is still starting. Call again in a moment."
-                            .to_string(),
-                    ));
+                Ok(Claim::InFlight(run)) => {
+                    let mut answer = serde_json::json!({
+                        "tool": "aegis.workflow.run",
+                        "code": "in_flight",
+                        "error": "A run with this idempotency key is still starting. Call again in a moment.",
+                    });
+                    if let Some(run) = run {
+                        self.name_run(&mut answer, &run.0.to_string());
+                    }
+                    return Ok(ToolInvocationResult::Direct(answer));
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "the receipts of aegis.workflow.run's keys could not be read");
@@ -419,27 +421,32 @@ impl ToolInvocationService {
             }
         }
 
-        let run = self
-            .start_run(
-                args,
-                &tenant_id,
-                goal_id,
-                &dispatch,
-                caller_identity,
-                _scope,
-            )
-            .await;
-        if let (Some(key), Some(inline)) = (&key, &self.inline_specs) {
+        let starting = self.start_run(
+            args,
+            &tenant_id,
+            goal_id,
+            &dispatch,
+            caller_identity,
+            _scope,
+            hold.as_ref(),
+        );
+        let run = match &hold {
+            Some(hold) => hold.renewing(starting).await,
+            None => starting.await,
+        };
+        if let Some(hold) = &hold {
             // A started run completes its key; a call that started nothing
             // lets it go (U3).
-            let kept = match &run {
-                Ok((_, Some((execution, workflow)))) => {
-                    inline.receipts.complete(key, execution, workflow).await
+            match &run {
+                Ok((_, Some((execution, workflow)))) => hold.complete(execution, workflow).await,
+                _ => {
+                    if let Some((execution, workflow)) = hold.fail(workflows).await {
+                        tracing::warn!(execution, "a start failed after its run started");
+                        return Ok(ToolInvocationResult::Direct(
+                            self.run_answer(&execution, Some(&workflow)),
+                        ));
+                    }
                 }
-                _ => inline.receipts.release(key).await,
-            };
-            if let Err(e) = kept {
-                tracing::warn!(error = %e, "an aegis.workflow.run key's receipt was not kept");
             }
         }
         let (answer, _) = run?;
@@ -452,12 +459,19 @@ impl ToolInvocationService {
     fn run_answer(&self, execution_id: &str, workflow: Option<&str>) -> Value {
         let mut answer = serde_json::json!({
             "tool": "aegis.workflow.run",
-            "execution_id": execution_id,
             "status": "started",
         });
         if let Some(workflow) = workflow {
             answer["workflow"] = Value::from(workflow);
         }
+        self.name_run(&mut answer, execution_id);
+        answer
+    }
+
+    /// Name the run `execution_id` in `answer`, with its page where Zaru's
+    /// web origin is known.
+    fn name_run(&self, answer: &mut Value, execution_id: &str) {
+        answer["execution_id"] = Value::from(execution_id);
         if let Some(origin) = self
             .inline_specs
             .as_ref()
@@ -468,11 +482,12 @@ impl ToolInvocationService {
                 execution_id,
             ));
         }
-        answer
     }
 
     /// Registers the run's inline spec, if it carries one, and starts the
-    /// run: the answer, and the execution and version it started.
+    /// run, under `hold`'s key when it has one: the answer, and the
+    /// execution and version it started.
+    #[allow(clippy::too_many_arguments)]
     async fn start_run(
         &self,
         args: &mut Value,
@@ -481,6 +496,7 @@ impl ToolInvocationService {
         dispatch: &RunDispatch,
         caller_identity: Option<&crate::domain::iam::UserIdentity>,
         _scope: &crate::domain::iam::TenantScope,
+        hold: Option<&crate::application::stimulus_router::StartHold>,
     ) -> Result<(Value, Option<(String, String)>), SealSessionError> {
         let refused = |code: &str, sentence: String| {
             Ok((
@@ -506,6 +522,9 @@ impl ToolInvocationService {
                 {
                     Ok(registered) => {
                         let shown = format!("{}@{}", registered.name, registered.version);
+                        if let Some(hold) = hold {
+                            hold.call(&shown);
+                        }
                         (registered.workflow_id, None, Some(shown))
                     }
                     Err(refusal) => {
@@ -588,25 +607,31 @@ impl ToolInvocationService {
             }
         };
 
-        match start_use_case
-            .start_execution_for_tenant(
-                tenant_id,
-                crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
-                    // AEGIS ADR-164 W9: a run a workload starts records it.
-                    workload_initiator: _scope.workload.clone(),
-                    seal_attestation: _scope.seal_attestation.clone(),
-                    workflow_id: name.to_string(),
-                    input,
-                    blackboard,
-                    version,
-                    tenant_id: Some(tenant_id.clone()),
-                    security_context_name: Some("aegis-system-agent-runtime".to_string()),
-                    intent,
-                },
-                caller_identity,
-            )
-            .await
-        {
+        let request = crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
+            // AEGIS ADR-164 W9: a run a workload starts records it.
+            workload_initiator: _scope.workload.clone(),
+            seal_attestation: _scope.seal_attestation.clone(),
+            workflow_id: name.to_string(),
+            input,
+            blackboard,
+            version,
+            tenant_id: Some(tenant_id.clone()),
+            security_context_name: Some("aegis-system-agent-runtime".to_string()),
+            intent,
+        };
+        let started = match hold {
+            Some(hold) => {
+                start_use_case
+                    .start_held_for_tenant(tenant_id, request, caller_identity, hold)
+                    .await
+            }
+            None => {
+                start_use_case
+                    .start_execution_for_tenant(tenant_id, request, caller_identity)
+                    .await
+            }
+        };
+        match started {
             Ok(started) => {
                 // An ephemeral version is named by the dispatch's name; a
                 // registered one by the version the start resolved (U4).
@@ -4140,8 +4165,9 @@ mod workflow_run_tests {
         assert_eq!(started["status"], "started", "{started}");
     }
 
-    /// U3: a key still starting answers `in_flight`; a call that started
-    /// nothing lets its key go; a key needs its source.
+    /// U3: a key still starting answers `in_flight` with its run and the
+    /// run's page; a call that started nothing lets its key go; a key needs
+    /// its source.
     #[tokio::test]
     async fn a_key_in_flight_is_refused_and_a_refused_call_lets_its_key_go() {
         let h = harness();
@@ -4150,12 +4176,17 @@ mod workflow_run_tests {
             source: "carbon-forge".to_string(),
             idempotency_key: "starting".to_string(),
         };
-        h.receipts
-            .reserve(&held, crate::domain::shared_kernel::StimulusId::new())
-            .await
-            .unwrap();
+        let holder = crate::application::stimulus_router::Holder::new();
+        h.receipts.reserve(&held, holder).await.unwrap();
         let answer = h.workflow_run(inline("starting")).await;
         assert_eq!(answer["code"], "in_flight", "{answer}");
+        let run = holder.execution_id.0;
+        assert_eq!(answer["execution_id"], run.to_string(), "{answer}");
+        assert_eq!(
+            answer["html_url"],
+            format!("https://myzaru.com/dashboard/executions/{run}?type=workflow"),
+            "{answer}"
+        );
         assert_eq!(h.created(), 0);
 
         *h.ephemeral.refuse.lock().unwrap() =

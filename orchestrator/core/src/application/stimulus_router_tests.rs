@@ -12,10 +12,21 @@ use tokio::sync::Mutex;
 
 /// Starts nothing real: records each request and the person it acts for,
 /// and answers a fresh execution id, or the refusal it is told to give.
-#[derive(Default)]
 struct Workflows {
     started: Mutex<Vec<(TenantId, StartWorkflowExecutionRequest, Option<String>)>>,
     refuse: Mutex<Option<String>>,
+    /// The runs the engine holds, or why it cannot be asked.
+    runs: Mutex<Result<Vec<ExecutionId>, String>>,
+}
+
+impl Default for Workflows {
+    fn default() -> Self {
+        Self {
+            started: Mutex::default(),
+            refuse: Mutex::default(),
+            runs: Mutex::new(Ok(Vec::new())),
+        }
+    }
 }
 
 #[async_trait]
@@ -49,6 +60,13 @@ impl StartWorkflowExecutionUseCase for Workflows {
             status: "running".to_string(),
             started_at: chrono::Utc::now(),
         })
+    }
+
+    async fn started_run(&self, _: &TenantId, run: ExecutionId) -> anyhow::Result<bool> {
+        match &*self.runs.lock().await {
+            Ok(runs) => Ok(runs.contains(&run)),
+            Err(why) => anyhow::bail!(why.clone()),
+        }
     }
 }
 
@@ -278,15 +296,39 @@ struct NoReceipts;
 
 #[async_trait]
 impl StimulusReceipts for NoReceipts {
-    async fn reserve(&self, _: &ReceiptKey, _: StimulusId) -> anyhow::Result<Reservation> {
+    async fn reserve(&self, _: &ReceiptKey, _: Holder) -> anyhow::Result<Reservation> {
         anyhow::bail!("connection refused")
     }
 
-    async fn complete(&self, _: &ReceiptKey, _: &str, _: &str) -> anyhow::Result<()> {
+    async fn renew(&self, _: &ReceiptKey, _: StimulusId) -> anyhow::Result<bool> {
         anyhow::bail!("connection refused")
     }
 
-    async fn release(&self, _: &ReceiptKey) -> anyhow::Result<()> {
+    async fn launching(&self, _: &ReceiptKey, _: StimulusId, _: &str) -> anyhow::Result<bool> {
+        anyhow::bail!("connection refused")
+    }
+
+    async fn take_over(
+        &self,
+        _: &ReceiptKey,
+        _: Holder,
+        _: bool,
+        _: Holder,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("connection refused")
+    }
+
+    async fn complete(
+        &self,
+        _: &ReceiptKey,
+        _: StimulusId,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("connection refused")
+    }
+
+    async fn release(&self, _: &ReceiptKey, _: StimulusId) -> anyhow::Result<()> {
         anyhow::bail!("connection refused")
     }
 }
@@ -313,24 +355,211 @@ async fn a_stimulus_whose_key_cannot_be_checked_is_refused_and_starts_nothing() 
     assert!(workflows.started.lock().await.is_empty());
 }
 
-/// A key held by a stimulus that is still starting answers 409, and starts
-/// nothing.
+/// A key held by a stimulus that is still starting answers 409 with the run
+/// it starts and that run's page, and starts nothing.
 #[tokio::test]
-async fn a_key_still_starting_is_refused_in_flight() {
+async fn a_key_still_starting_is_refused_in_flight_and_names_its_run() {
     let f = fixture();
-    let key = ReceiptKey {
-        tenant_id: tenant("acme"),
-        source: "carbon-forge".to_string(),
-        idempotency_key: "k1".to_string(),
-    };
-    f.receipts.reserve(&key, StimulusId::new()).await.unwrap();
+    let holder = Holder::new();
+    f.receipts.reserve(&k1(), holder).await.unwrap();
     let refused = f
         .router
         .route(&tenant("acme"), &person(), stimulus("k1"))
         .await
         .unwrap_err();
     assert_eq!((refused.status, refused.error), (409, "in_flight"));
+    let run = holder.execution_id.0.to_string();
+    assert_eq!(
+        refused.run,
+        Some(StartingRun {
+            html_url: Some(run_page("https://myzaru.com", &run)),
+            workflow_execution_id: run,
+        })
+    );
     assert!(f.workflows.started.lock().await.is_empty());
+}
+
+fn k1() -> ReceiptKey {
+    ReceiptKey {
+        tenant_id: tenant("acme"),
+        source: "carbon-forge".to_string(),
+        idempotency_key: "k1".to_string(),
+    }
+}
+
+/// The key `k1` as a call that died left it: held, its lease lapsed, and,
+/// when `launched`, its run handed to the engine.
+async fn died_holding(f: &Fixture, launched: bool) -> Holder {
+    let dead = Holder::new();
+    f.receipts.reserve(&k1(), dead).await.unwrap();
+    if launched {
+        assert!(f
+            .receipts
+            .launching(&k1(), dead.stimulus_id, "deploy-site@1.0.0")
+            .await
+            .unwrap());
+    }
+    f.receipts.lapse(&k1()).await;
+    dead
+}
+
+/// ADR-173, Update of 2026-12-23 (V3): a key whose holder died before its
+/// run was handed to the engine is free once its lease lapses.
+#[tokio::test]
+async fn a_key_whose_holder_died_before_its_launch_starts_a_new_run() {
+    let f = fixture();
+    let dead = died_holding(&f, false).await;
+    let receipt = accepted(
+        f.router
+            .route(&tenant("acme"), &person(), stimulus("k1"))
+            .await,
+    );
+    assert_ne!(
+        receipt.workflow_execution_id,
+        dead.execution_id.0.to_string()
+    );
+    assert_eq!(f.workflows.started.lock().await.len(), 1);
+}
+
+/// V3: a key whose holder died after its run started answers that run and
+/// starts nothing.
+#[tokio::test]
+async fn a_key_whose_holder_died_after_its_run_started_answers_that_run() {
+    let f = fixture();
+    let dead = died_holding(&f, true).await;
+    *f.workflows.runs.lock().await = Ok(vec![dead.execution_id]);
+    for _ in 0..2 {
+        match f
+            .router
+            .route(&tenant("acme"), &person(), stimulus("k1"))
+            .await
+        {
+            Ok(StimulusAnswer::Repeated(receipt)) => {
+                assert_eq!(
+                    receipt.workflow_execution_id,
+                    dead.execution_id.0.to_string()
+                );
+                assert_eq!(receipt.workflow.as_deref(), Some("deploy-site@1.0.0"));
+            }
+            other => panic!("the key does not answer its run: {other:?}"),
+        }
+    }
+    assert!(f.workflows.started.lock().await.is_empty());
+}
+
+/// V3: a run handed to the engine that the engine does not hold never
+/// started, so its key is free.
+#[tokio::test]
+async fn a_key_whose_launched_run_the_engine_does_not_hold_is_free() {
+    let f = fixture();
+    died_holding(&f, true).await;
+    accepted(
+        f.router
+            .route(&tenant("acme"), &person(), stimulus("k1"))
+            .await,
+    );
+    assert_eq!(f.workflows.started.lock().await.len(), 1);
+}
+
+/// V3: while the engine cannot say whether the run started, the key stays
+/// held.
+#[tokio::test]
+async fn a_key_stays_held_while_the_engine_cannot_be_asked() {
+    let f = fixture();
+    let dead = died_holding(&f, true).await;
+    *f.workflows.runs.lock().await = Err("temporal is down".to_string());
+    let refused = f
+        .router
+        .route(&tenant("acme"), &person(), stimulus("k1"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.error, "in_flight");
+    assert_eq!(
+        refused.run.map(|run| run.workflow_execution_id),
+        Some(dead.execution_id.0.to_string())
+    );
+    assert!(f.workflows.started.lock().await.is_empty());
+}
+
+/// V1: a start that is alive keeps its key however long it takes.
+#[tokio::test(start_paused = true)]
+async fn a_slow_start_renews_its_lease() {
+    let receipts = Arc::new(InMemoryStimulusReceipts::default());
+    let held: Arc<dyn StimulusReceipts> = receipts.clone();
+    let Claim::Held(hold) = claim(&held, None, k1()).await.unwrap() else {
+        panic!("a new key is held");
+    };
+    receipts.lapse(&k1()).await;
+    hold.renewing(tokio::time::sleep(LEASE_RENEWAL * 3)).await;
+    assert!(matches!(
+        claim(&held, None, k1()).await.unwrap(),
+        Claim::InFlight(Some(run)) if run == hold.execution_id()
+    ));
+}
+
+/// Launches its run and then fails, as a start whose run is not recorded
+/// after the engine took it.
+struct LaunchesThenFails {
+    engine_has_it: bool,
+}
+
+#[async_trait]
+impl StartWorkflowExecutionUseCase for LaunchesThenFails {
+    async fn start_execution_for_tenant(
+        &self,
+        _: &TenantId,
+        _: StartWorkflowExecutionRequest,
+        _: Option<&UserIdentity>,
+    ) -> anyhow::Result<StartedWorkflowExecution> {
+        unreachable!("a start under a key goes through start_held_for_tenant")
+    }
+
+    async fn start_held_for_tenant(
+        &self,
+        _: &TenantId,
+        _: StartWorkflowExecutionRequest,
+        _: Option<&UserIdentity>,
+        hold: &StartHold,
+    ) -> anyhow::Result<StartedWorkflowExecution> {
+        hold.launch("deploy-site@1.0.0").await?;
+        anyhow::bail!("Failed to persist Temporal linkage for workflow execution")
+    }
+
+    async fn started_run(&self, _: &TenantId, _: ExecutionId) -> anyhow::Result<bool> {
+        Ok(self.engine_has_it)
+    }
+}
+
+/// V4: a start that fails after its run started answers the run, and one
+/// whose run never started lets its key go. An inline spec's run is answered
+/// under the name its route gave.
+#[tokio::test]
+async fn a_start_that_fails_after_its_launch_answers_a_run_that_started() {
+    for engine_has_it in [true, false] {
+        let receipts = Arc::new(InMemoryStimulusReceipts::default());
+        let router = StimulusRouter::new(
+            receipts.clone(),
+            Arc::new(LaunchesThenFails { engine_has_it }),
+            Arc::new(Ephemeral::default()),
+            None,
+        );
+        let answer = router
+            .route(&tenant("acme"), &person(), spec_stimulus("k1"))
+            .await;
+        let after = receipts.reserve(&k1(), Holder::new()).await.unwrap();
+        if engine_has_it {
+            let receipt = accepted(answer);
+            assert_eq!(receipt.workflow, Some(format!("repos/site/ci@{SHA}")));
+            let run = receipt.workflow_execution_id;
+            assert!(
+                matches!(&after, Reservation::Held { workflow_execution_id: Some(held), .. } if *held == run),
+                "{after:?}"
+            );
+        } else {
+            assert_eq!(answer.unwrap_err().error, "workflow_not_started");
+            assert_eq!(after, Reservation::Fresh);
+        }
+    }
 }
 
 /// Carbon Forge ADR-0217 D2.4: a proposed change starts its workflow with
@@ -617,6 +846,7 @@ async fn an_invalid_spec_is_refused_with_the_parsers_sentence_and_lets_its_key_g
             status: 422,
             error: "invalid_spec",
             reason: "missing field `spec` at line 1 column 41".to_string(),
+            run: None,
         }
     );
     assert!(f.workflows.started.lock().await.is_empty());
@@ -667,6 +897,7 @@ async fn a_changed_version_and_a_taken_name_are_refused() {
                 status: 409,
                 error,
                 reason,
+                run: None,
             },
             "case {i}"
         );

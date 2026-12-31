@@ -491,6 +491,43 @@ impl WorkflowEnginePort for TemporalClient {
     ) -> Result<String> {
         TemporalClient::start_workflow(self, params).await
     }
+
+    /// `DescribeWorkflowExecution`: an execution's id is its Temporal
+    /// workflow's id.
+    async fn run_of(
+        &self,
+        execution_id: crate::domain::execution::ExecutionId,
+    ) -> Result<Option<String>> {
+        use crate::infrastructure::temporal_proto::temporal::api::common::v1::WorkflowExecution;
+        use crate::infrastructure::temporal_proto::temporal::api::workflowservice::v1::DescribeWorkflowExecutionRequest;
+
+        let request = DescribeWorkflowExecutionRequest {
+            namespace: self.namespace.clone(),
+            execution: Some(WorkflowExecution {
+                workflow_id: execution_id.0.to_string(),
+                run_id: String::new(),
+            }),
+        };
+        match self
+            .client
+            .clone()
+            .describe_workflow_execution(request)
+            .await
+        {
+            Ok(response) => Ok(Some(
+                response
+                    .into_inner()
+                    .workflow_execution_info
+                    .and_then(|info| info.execution)
+                    .map(|execution| execution.run_id)
+                    .unwrap_or_default(),
+            )),
+            Err(status) if status.code() == tonic::Code::NotFound => Ok(None),
+            Err(status) => Err(anyhow::anyhow!(
+                "Temporal DescribeWorkflowExecution failed: {status}"
+            )),
+        }
+    }
 }
 
 // ── Temporal Schedules (AEGIS ADR-139 N5) ───────────────────────────────────

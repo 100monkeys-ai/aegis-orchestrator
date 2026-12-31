@@ -13,7 +13,9 @@
 //! - A key is accepted once per (tenant, source, key) for 24 hours. A repeat
 //!   answers 200 with the first answer and starts nothing.
 //! - An accepted stimulus answers 202 `{stimulus_id, workflow_execution_id,
-//!   html_url}`. A refused one answers 4xx `{error, reason}`.
+//!   html_url}`. A refused one answers 4xx `{error, reason}`; the 409
+//!   `in_flight` of a key whose run is still starting names that run too,
+//!   `{workflow_execution_id, html_url}`.
 //! - `proposed: true` starts the run marked proposed (Carbon Forge ADR-0217
 //!   D2.4): core holds it to a proposal's restrictions, no vault, no
 //!   environment and a read-only token (`domain::proposed_run`).
@@ -38,10 +40,15 @@ use crate::application::start_workflow_execution::{
     StartWorkflowExecutionRequest, StartWorkflowExecutionUseCase,
 };
 use crate::domain::iam::UserIdentity;
-use crate::domain::shared_kernel::{StimulusId, TenantId};
+use crate::domain::shared_kernel::{ExecutionId, StimulusId, TenantId};
 
 /// How long a key holds its first answer.
 pub const RECEIPT_TTL_HOURS: i64 = 24;
+
+/// How long a starting call's hold on its key lasts without a renewal, and
+/// how often the call renews it (ADR-173, Update of 2026-12-23, V1).
+pub const LEASE_SECONDS: i64 = 60;
+const LEASE_RENEWAL: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// The longest idempotency key accepted.
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
@@ -220,12 +227,22 @@ pub enum StimulusAnswer {
     Repeated(StimulusReceipt),
 }
 
-/// A refused stimulus: its status and `{error, reason}`.
+/// A run that is still starting, and its page where Zaru's web origin is
+/// known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StartingRun {
+    pub workflow_execution_id: String,
+    pub html_url: Option<String>,
+}
+
+/// A refused stimulus: its status and `{error, reason}`, and with
+/// `in_flight` the run its key is starting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StimulusRefusal {
     pub status: u16,
     pub error: &'static str,
     pub reason: String,
+    pub run: Option<StartingRun>,
 }
 
 impl StimulusRefusal {
@@ -234,6 +251,7 @@ impl StimulusRefusal {
             status,
             error,
             reason: reason.into(),
+            run: None,
         }
     }
 }
@@ -244,6 +262,24 @@ pub struct ReceiptKey {
     pub tenant_id: TenantId,
     pub source: String,
     pub idempotency_key: String,
+}
+
+/// Who holds a key while its run starts: the call, and the execution its
+/// run will be, saved with the key before anything starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holder {
+    pub stimulus_id: StimulusId,
+    pub execution_id: ExecutionId,
+}
+
+impl Holder {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self {
+            stimulus_id: StimulusId::new(),
+            execution_id: ExecutionId::new(),
+        }
+    }
 }
 
 /// What reserving a key found.
@@ -258,38 +294,310 @@ pub enum Reservation {
         stimulus_id: StimulusId,
         workflow_execution_id: Option<String>,
         workflow: Option<String>,
+        /// The execution its run will be, while it is still starting. `None`
+        /// too for a receipt that has no lease.
+        starting: Option<ExecutionId>,
+    },
+    /// The key's holder stopped renewing its lease before it named a run.
+    /// `launched` is the version it had handed to the engine, if it had.
+    Lapsed {
+        holder: Holder,
+        launched: Option<String>,
     },
 }
 
 /// The receipts the router keeps, one per (tenant, source, key), each held
-/// for [`RECEIPT_TTL_HOURS`].
+/// for [`RECEIPT_TTL_HOURS`]. Every write names the stimulus it is made for
+/// and changes nothing once another stimulus holds the key.
 #[async_trait]
 pub trait StimulusReceipts: Send + Sync {
-    /// Holds `key` for `stimulus_id`, unless an unexpired receipt holds it.
-    async fn reserve(
+    /// Holds `key` for `holder`, unless an unexpired receipt holds it.
+    async fn reserve(&self, key: &ReceiptKey, holder: Holder) -> anyhow::Result<Reservation>;
+    /// Extends the lease on `key`; false when `stimulus_id` no longer holds
+    /// it.
+    async fn renew(&self, key: &ReceiptKey, stimulus_id: StimulusId) -> anyhow::Result<bool>;
+    /// Marks `key`'s run, a version `<name>@<version>`, as about to be
+    /// handed to the engine; false when `stimulus_id` no longer holds it.
+    async fn launching(
         &self,
         key: &ReceiptKey,
         stimulus_id: StimulusId,
-    ) -> anyhow::Result<Reservation>;
+        workflow: &str,
+    ) -> anyhow::Result<bool>;
+    /// Gives `key` to `holder` if `lapsed` still holds it with a lapsed
+    /// lease, launched or not as it was read; false when it does not.
+    async fn take_over(
+        &self,
+        key: &ReceiptKey,
+        lapsed: Holder,
+        launched: bool,
+        holder: Holder,
+    ) -> anyhow::Result<bool>;
     /// Records the execution the stimulus holding `key` started, and the
-    /// workflow version it started, `<name>@<version>`.
+    /// workflow version it started, `<name>@<version>`; false when
+    /// `stimulus_id` no longer holds it unanswered.
     async fn complete(
         &self,
         key: &ReceiptKey,
+        stimulus_id: StimulusId,
         workflow_execution_id: &str,
         workflow: &str,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<bool>;
     /// Lets `key` go: the stimulus holding it started nothing.
-    async fn release(&self, key: &ReceiptKey) -> anyhow::Result<()>;
+    async fn release(&self, key: &ReceiptKey, stimulus_id: StimulusId) -> anyhow::Result<()>;
 }
+
+/// What claiming a key answers.
+pub enum Claim {
+    /// The key is this call's: it starts the run.
+    Held(StartHold),
+    /// The key's run, already started.
+    Answered {
+        stimulus_id: StimulusId,
+        execution: String,
+        workflow: Option<String>,
+    },
+    /// Another call is still starting the key's run, this one where it is
+    /// known.
+    InFlight(Option<ExecutionId>),
+}
+
+/// Claims `key` for a new start (ADR-173, Update of 2026-12-23, V3). A key
+/// whose holder's lease lapsed is not free by that alone: when its run had
+/// been handed to the engine, the engine is asked whether it holds the run.
+/// If it does, the key answers that run; if it cannot say, the key stays
+/// held; only a run that never started frees its key.
+pub async fn claim(
+    receipts: &Arc<dyn StimulusReceipts>,
+    workflows: Option<&dyn StartWorkflowExecutionUseCase>,
+    key: ReceiptKey,
+) -> anyhow::Result<Claim> {
+    let holder = Holder::new();
+    let held = |key: ReceiptKey| {
+        Claim::Held(StartHold {
+            receipts: receipts.clone(),
+            key,
+            holder,
+            called: std::sync::OnceLock::new(),
+            launched: std::sync::OnceLock::new(),
+        })
+    };
+    let (lapsed, launched) = match receipts.reserve(&key, holder).await? {
+        Reservation::Fresh => return Ok(held(key)),
+        Reservation::Held {
+            stimulus_id,
+            workflow_execution_id: Some(execution),
+            workflow,
+            ..
+        } => {
+            return Ok(Claim::Answered {
+                stimulus_id,
+                execution,
+                workflow,
+            })
+        }
+        Reservation::Held { starting, .. } => return Ok(Claim::InFlight(starting)),
+        Reservation::Lapsed { holder, launched } => (holder, launched),
+    };
+    if let Some(workflow) = &launched {
+        match has_started(workflows, &key.tenant_id, lapsed.execution_id).await {
+            Ok(true) => {
+                let execution = lapsed.execution_id.0.to_string();
+                receipts
+                    .complete(&key, lapsed.stimulus_id, &execution, workflow)
+                    .await?;
+                return Ok(Claim::Answered {
+                    stimulus_id: lapsed.stimulus_id,
+                    execution,
+                    workflow: launched,
+                });
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, execution = %lapsed.execution_id.0,
+                    "a lapsed key stays held: the engine could not say whether its run started");
+                return Ok(Claim::InFlight(Some(lapsed.execution_id)));
+            }
+        }
+    }
+    if receipts
+        .take_over(&key, lapsed, launched.is_some(), holder)
+        .await?
+    {
+        tracing::info!(execution = %lapsed.execution_id.0,
+            "took over a key whose holder died before its run started");
+        Ok(held(key))
+    } else {
+        // Another call took it over first; the next call is told its run.
+        Ok(Claim::InFlight(None))
+    }
+}
+
+async fn has_started(
+    workflows: Option<&dyn StartWorkflowExecutionUseCase>,
+    tenant: &TenantId,
+    execution: ExecutionId,
+) -> anyhow::Result<bool> {
+    match workflows {
+        Some(workflows) => workflows.started_run(tenant, execution).await,
+        None => anyhow::bail!("this node starts no workflow"),
+    }
+}
+
+/// A key held for one start: its lease, renewed while the start works, and
+/// the fence its run passes on its way to the engine.
+pub struct StartHold {
+    receipts: Arc<dyn StimulusReceipts>,
+    key: ReceiptKey,
+    holder: Holder,
+    /// The version the key answers, where the call names it itself.
+    called: std::sync::OnceLock<String>,
+    /// The version handed to the engine, once it is.
+    launched: std::sync::OnceLock<String>,
+}
+
+impl StartHold {
+    /// The stimulus holding the key.
+    pub fn stimulus_id(&self) -> StimulusId {
+        self.holder.stimulus_id
+    }
+
+    /// The execution the run is started as.
+    pub fn execution_id(&self) -> ExecutionId {
+        self.holder.execution_id
+    }
+
+    /// The key answers its run as `workflow`, whatever version the start
+    /// resolves: an ephemeral version is named by its route.
+    pub fn call(&self, workflow: &str) {
+        // Set once: a start runs one version.
+        let _ = self.called.set(workflow.to_string());
+    }
+
+    fn named<'a>(&'a self, workflow: &'a str) -> &'a str {
+        self.called.get().map_or(workflow, String::as_str)
+    }
+
+    /// Passes the run to the engine: called once, straight before the call
+    /// that starts it. An error means the key is another call's now, or
+    /// could not be checked, and nothing may be started.
+    pub async fn launch(&self, workflow: &str) -> anyhow::Result<()> {
+        let workflow = self.named(workflow);
+        if !self
+            .receipts
+            .launching(&self.key, self.holder.stimulus_id, workflow)
+            .await?
+        {
+            anyhow::bail!(TAKEN_OVER);
+        }
+        // Set once: a start launches one run.
+        let _ = self.launched.set(workflow.to_string());
+        Ok(())
+    }
+
+    /// The run is on record and will start on its own, after this call has
+    /// ended: its key answers it from now on. An error means the key is
+    /// another call's now, or could not be written, and nothing may be
+    /// started.
+    pub async fn answer(&self, workflow: &str) -> anyhow::Result<()> {
+        let execution = self.holder.execution_id.0.to_string();
+        let answered = self
+            .receipts
+            .complete(
+                &self.key,
+                self.holder.stimulus_id,
+                &execution,
+                self.named(workflow),
+            )
+            .await?;
+        anyhow::ensure!(answered, TAKEN_OVER);
+        Ok(())
+    }
+
+    /// Runs `work`, renewing the key's lease until it ends.
+    pub async fn renewing<F: std::future::Future>(&self, work: F) -> F::Output {
+        tokio::select! {
+            output = work => output,
+            never = self.renew_until_dropped() => match never {},
+        }
+    }
+
+    async fn renew_until_dropped(&self) -> std::convert::Infallible {
+        loop {
+            tokio::time::sleep(LEASE_RENEWAL).await;
+            match self
+                .receipts
+                .renew(&self.key, self.holder.stimulus_id)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => tracing::debug!(execution = %self.holder.execution_id.0,
+                    "a start's key is answered already, or another call's; its lease is not renewed"),
+                Err(e) => tracing::warn!(error = %e, execution = %self.holder.execution_id.0,
+                    "a start's lease on its key was not renewed"),
+            }
+        }
+    }
+
+    /// The start ended having started `execution`, a run of `workflow`: its
+    /// key answers it from now on.
+    pub async fn complete(&self, execution: &str, workflow: &str) {
+        // False when the key answers the run already.
+        if let Err(e) = self
+            .receipts
+            .complete(&self.key, self.holder.stimulus_id, execution, workflow)
+            .await
+        {
+            tracing::warn!(error = %e, execution,
+                "a run started but its key's receipt was not completed");
+        }
+    }
+
+    /// The start failed. Lets the key go if nothing started, and answers
+    /// the run if it had reached the engine and is there (V4). While the
+    /// engine cannot say, the key stays held until its lease lapses and a
+    /// later call asks again.
+    pub async fn fail(
+        &self,
+        workflows: Option<&dyn StartWorkflowExecutionUseCase>,
+    ) -> Option<(String, String)> {
+        if let Some(workflow) = self.launched.get() {
+            let execution = self.holder.execution_id;
+            match has_started(workflows, &self.key.tenant_id, execution).await {
+                Ok(true) => {
+                    let execution = execution.0.to_string();
+                    self.complete(&execution, workflow).await;
+                    return Some((execution, workflow.clone()));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, execution = %execution.0,
+                        "a failed start keeps its key: the engine could not say whether its run started");
+                    return None;
+                }
+            }
+        }
+        if let Err(e) = self
+            .receipts
+            .release(&self.key, self.holder.stimulus_id)
+            .await
+        {
+            tracing::warn!(error = %e, "could not let a stimulus key go");
+        }
+        None
+    }
+}
+
+const TAKEN_OVER: &str =
+    "its idempotency key was taken over by a later call while it was starting";
 
 /// Runs `work` to its end though its caller stops waiting for it.
 ///
 /// A server drops a request's future when its client disconnects. A run's
 /// start dropped that way neither completes nor releases its idempotency
-/// key, so every retry is answered `in_flight` until the receipt's
-/// [`RECEIPT_TTL_HOURS`] pass (zaru ITEM-1781). On a task of its own the
-/// start finishes, and its key answers the run or is let go (ADR-173 U3).
+/// key, so every retry is answered `in_flight` until its lease lapses, and
+/// then starts all over (zaru ITEM-1781). On a task of its own the start
+/// finishes, and its key answers the run or is let go (ADR-173 U3).
 pub async fn to_its_end<F>(work: F) -> F::Output
 where
     F: std::future::Future + Send + 'static,
@@ -357,16 +665,15 @@ impl StimulusRouter {
             source: request.source.clone(),
             idempotency_key: request.idempotency_key.clone(),
         };
-        let stimulus_id = StimulusId::new();
-        match self
-            .receipts
-            .reserve(&key, stimulus_id)
+        let workflows = Some(self.workflows.as_ref());
+        let hold = match claim(&self.receipts, workflows, key)
             .await
             .map_err(unavailable)?
         {
-            Reservation::Held {
+            Claim::Held(hold) => hold,
+            Claim::Answered {
                 stimulus_id,
-                workflow_execution_id: Some(execution),
+                execution,
                 workflow,
             } => {
                 return Ok(StimulusAnswer::Repeated(self.receipt(
@@ -375,15 +682,22 @@ impl StimulusRouter {
                     workflow,
                 )));
             }
-            Reservation::Held { .. } => {
-                return Err(StimulusRefusal::new(
+            Claim::InFlight(run) => {
+                let mut refusal = StimulusRefusal::new(
                     409,
                     "in_flight",
                     "A stimulus with this idempotency key is still starting its run. Send it again in a moment.",
-                ));
+                );
+                refusal.run = run.map(|run| {
+                    let run = run.0.to_string();
+                    StartingRun {
+                        html_url: self.page_of(&run),
+                        workflow_execution_id: run,
+                    }
+                });
+                return Err(refusal);
             }
-            Reservation::Fresh => {}
-        }
+        };
         let mut input = serde_json::json!({
             "event": request.content.event,
             "input": request.content.input,
@@ -405,18 +719,18 @@ impl StimulusRouter {
                 name,
                 version,
             } => {
-                let registered = match self
+                let registering = self
                     .ephemeral
-                    .register_ephemeral(tenant, person, spec, name, version)
-                    .await
-                {
+                    .register_ephemeral(tenant, person, spec, name, version);
+                let registered = match hold.renewing(registering).await {
                     Ok(registered) => registered,
                     Err(refusal) => {
-                        self.release(&key).await;
+                        hold.fail(workflows).await;
                         return Err(refusal.into_refusal());
                     }
                 };
                 let shown = format!("{}@{}", registered.name, registered.version);
+                hold.call(&shown);
                 (
                     start_request(&registered.workflow_id, None, tenant, input),
                     shown.clone(),
@@ -424,14 +738,20 @@ impl StimulusRouter {
                 )
             }
         };
-        let started = match self
+        let starting = self
             .workflows
-            .start_execution_for_tenant(tenant, start, Some(person))
-            .await
-        {
+            .start_held_for_tenant(tenant, start, Some(person), &hold);
+        let started = match hold.renewing(starting).await {
             Ok(started) => started,
             Err(e) => {
-                self.release(&key).await;
+                if let Some((execution, workflow)) = hold.fail(workflows).await {
+                    tracing::warn!(error = %e, execution, "a stimulus's start failed after its run started");
+                    return Ok(StimulusAnswer::Accepted(self.receipt(
+                        hold.stimulus_id(),
+                        execution,
+                        Some(workflow),
+                    )));
+                }
                 return Err(StimulusRefusal::new(
                     422,
                     "workflow_not_started",
@@ -442,26 +762,18 @@ impl StimulusRouter {
         // An ephemeral version is named by the route's name; a registered
         // one by the version the start resolved.
         let workflow = inline.unwrap_or(started.workflow);
-        if let Err(e) = self
-            .receipts
-            .complete(&key, &started.execution_id, &workflow)
-            .await
-        {
-            tracing::warn!(error = %e, execution = %started.execution_id,
-                "a stimulus started its run but its receipt was not completed");
-        }
+        hold.complete(&started.execution_id, &workflow).await;
         Ok(StimulusAnswer::Accepted(self.receipt(
-            stimulus_id,
+            hold.stimulus_id(),
             started.execution_id,
             Some(workflow),
         )))
     }
 
-    /// Lets `key` go: its stimulus started nothing.
-    async fn release(&self, key: &ReceiptKey) {
-        if let Err(released) = self.receipts.release(key).await {
-            tracing::warn!(error = %released, "could not let a stimulus key go");
-        }
+    /// The page of `run`, where Zaru's web origin is known.
+    fn page_of(&self, run: &str) -> Option<String> {
+        let origin = self.web_origin.as_deref()?;
+        Some(run_page(origin, run))
     }
 
     fn receipt(
@@ -470,10 +782,7 @@ impl StimulusRouter {
         workflow_execution_id: String,
         workflow: Option<String>,
     ) -> StimulusReceipt {
-        let html_url = self
-            .web_origin
-            .as_deref()
-            .map(|origin| run_page(origin, &workflow_execution_id));
+        let html_url = self.page_of(&workflow_execution_id);
         StimulusReceipt {
             stimulus_id,
             workflow_execution_id,
@@ -566,14 +875,36 @@ fn unavailable(e: anyhow::Error) -> StimulusRefusal {
     )
 }
 
-/// A receipt held in memory: its stimulus, its run and the version it
-/// started once started, and when it was received.
-type HeldReceipt = (
-    StimulusId,
-    Option<String>,
-    Option<String>,
-    chrono::DateTime<chrono::Utc>,
-);
+/// A receipt held in memory: its holder, its run once started, the version
+/// handed to the engine, when it was received and when its lease lapses.
+struct HeldReceipt {
+    holder: Holder,
+    execution: Option<String>,
+    workflow: Option<String>,
+    received_at: chrono::DateTime<chrono::Utc>,
+    lease_until: chrono::DateTime<chrono::Utc>,
+}
+
+impl HeldReceipt {
+    fn new(holder: Holder) -> Self {
+        let now = chrono::Utc::now();
+        Self {
+            holder,
+            execution: None,
+            workflow: None,
+            received_at: now,
+            lease_until: now + chrono::Duration::seconds(LEASE_SECONDS),
+        }
+    }
+
+    fn renew(&mut self) {
+        self.lease_until = chrono::Utc::now() + chrono::Duration::seconds(LEASE_SECONDS);
+    }
+
+    fn lapsed(&self) -> bool {
+        self.execution.is_none() && self.lease_until <= chrono::Utc::now()
+    }
+}
 
 /// Receipts held in memory, for a node with no database and for tests.
 #[derive(Default)]
@@ -585,48 +916,125 @@ impl InMemoryStimulusReceipts {
     /// Ages `key`'s receipt by `hours`, as if it were held that much earlier.
     pub async fn age(&self, key: &ReceiptKey, hours: i64) {
         if let Some(entry) = self.held.lock().await.get_mut(key) {
-            entry.3 -= chrono::Duration::hours(hours);
+            entry.received_at -= chrono::Duration::hours(hours);
+        }
+    }
+
+    /// Lapses `key`'s lease, as if its holder had died.
+    pub async fn lapse(&self, key: &ReceiptKey) {
+        if let Some(entry) = self.held.lock().await.get_mut(key) {
+            entry.lease_until = chrono::Utc::now();
+        }
+    }
+
+    /// Changes `key`'s receipt while `stimulus_id` holds it unanswered;
+    /// false when it does not.
+    async fn while_starting(
+        &self,
+        key: &ReceiptKey,
+        stimulus_id: StimulusId,
+        change: impl FnOnce(&mut HeldReceipt) + Send,
+    ) -> bool {
+        match self.held.lock().await.get_mut(key) {
+            Some(entry)
+                if entry.holder.stimulus_id == stimulus_id && entry.execution.is_none() =>
+            {
+                change(entry);
+                true
+            }
+            _ => false,
         }
     }
 }
 
 #[async_trait]
 impl StimulusReceipts for InMemoryStimulusReceipts {
-    async fn reserve(
-        &self,
-        key: &ReceiptKey,
-        stimulus_id: StimulusId,
-    ) -> anyhow::Result<Reservation> {
+    async fn reserve(&self, key: &ReceiptKey, holder: Holder) -> anyhow::Result<Reservation> {
         let mut held = self.held.lock().await;
-        let now = chrono::Utc::now();
-        if let Some((id, execution, workflow, at)) = held.get(key) {
-            if now - *at < chrono::Duration::hours(RECEIPT_TTL_HOURS) {
+        if let Some(entry) = held.get(key) {
+            let age = chrono::Utc::now() - entry.received_at;
+            if age < chrono::Duration::hours(RECEIPT_TTL_HOURS) {
+                if entry.lapsed() {
+                    return Ok(Reservation::Lapsed {
+                        holder: entry.holder,
+                        launched: entry.workflow.clone(),
+                    });
+                }
+                let starts = entry.execution.is_none();
                 return Ok(Reservation::Held {
-                    stimulus_id: *id,
-                    workflow_execution_id: execution.clone(),
-                    workflow: workflow.clone(),
+                    stimulus_id: entry.holder.stimulus_id,
+                    workflow_execution_id: entry.execution.clone(),
+                    workflow: entry.workflow.clone(),
+                    starting: starts.then_some(entry.holder.execution_id),
                 });
             }
         }
-        held.insert(key.clone(), (stimulus_id, None, None, now));
+        held.insert(key.clone(), HeldReceipt::new(holder));
         Ok(Reservation::Fresh)
+    }
+
+    async fn renew(&self, key: &ReceiptKey, stimulus_id: StimulusId) -> anyhow::Result<bool> {
+        Ok(self
+            .while_starting(key, stimulus_id, HeldReceipt::renew)
+            .await)
+    }
+
+    async fn launching(
+        &self,
+        key: &ReceiptKey,
+        stimulus_id: StimulusId,
+        workflow: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(self
+            .while_starting(key, stimulus_id, |entry| {
+                entry.workflow = Some(workflow.to_string());
+                entry.renew();
+            })
+            .await)
+    }
+
+    async fn take_over(
+        &self,
+        key: &ReceiptKey,
+        lapsed: Holder,
+        launched: bool,
+        holder: Holder,
+    ) -> anyhow::Result<bool> {
+        match self.held.lock().await.get_mut(key) {
+            Some(entry)
+                if entry.holder == lapsed
+                    && entry.lapsed()
+                    && entry.workflow.is_some() == launched =>
+            {
+                *entry = HeldReceipt::new(holder);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     async fn complete(
         &self,
         key: &ReceiptKey,
+        stimulus_id: StimulusId,
         workflow_execution_id: &str,
         workflow: &str,
-    ) -> anyhow::Result<()> {
-        if let Some(entry) = self.held.lock().await.get_mut(key) {
-            entry.1 = Some(workflow_execution_id.to_string());
-            entry.2 = Some(workflow.to_string());
-        }
-        Ok(())
+    ) -> anyhow::Result<bool> {
+        Ok(self
+            .while_starting(key, stimulus_id, |entry| {
+                entry.execution = Some(workflow_execution_id.to_string());
+                entry.workflow = Some(workflow.to_string());
+            })
+            .await)
     }
 
-    async fn release(&self, key: &ReceiptKey) -> anyhow::Result<()> {
-        self.held.lock().await.remove(key);
+    async fn release(&self, key: &ReceiptKey, stimulus_id: StimulusId) -> anyhow::Result<()> {
+        let mut held = self.held.lock().await;
+        if held.get(key).is_some_and(|entry| {
+            entry.holder.stimulus_id == stimulus_id && entry.execution.is_none()
+        }) {
+            held.remove(key);
+        }
         Ok(())
     }
 }
