@@ -194,6 +194,25 @@ impl ExecutionService for JudgeOutputExecutionService {
 
 struct StubAgentLifecycleService {
     judge_id: AgentId,
+    /// The judge's declared `spec.input_schema`.
+    input_schema: Option<serde_json::Value>,
+}
+
+impl StubAgentLifecycleService {
+    /// A judge that declares no `input_schema`.
+    fn new(judge_id: AgentId) -> Self {
+        Self {
+            judge_id,
+            input_schema: None,
+        }
+    }
+
+    fn declaring(judge_id: AgentId, input_schema: serde_json::Value) -> Self {
+        Self {
+            judge_id,
+            input_schema: Some(input_schema),
+        }
+    }
 }
 
 #[async_trait]
@@ -236,11 +255,11 @@ impl AgentLifecycleService for StubAgentLifecycleService {
         _tenant_id: &TenantId,
         id: AgentId,
     ) -> anyhow::Result<Agent> {
-        Ok(stub_agent(id))
+        Ok(stub_agent(id, self.input_schema.clone()))
     }
 
     async fn get_agent_visible(&self, _tenant_id: &TenantId, id: AgentId) -> anyhow::Result<Agent> {
-        Ok(stub_agent(id))
+        Ok(stub_agent(id, self.input_schema.clone()))
     }
 
     async fn update_agent_for_tenant(
@@ -297,7 +316,7 @@ impl AgentLifecycleService for StubAgentLifecycleService {
     }
 }
 
-fn stub_agent(id: AgentId) -> Agent {
+fn stub_agent(id: AgentId, input_schema: Option<serde_json::Value>) -> Agent {
     let manifest = AgentManifest {
         api_version: "100monkeys.ai/v1".to_string(),
         kind: "Agent".to_string(),
@@ -328,7 +347,7 @@ fn stub_agent(id: AgentId) -> Agent {
             env: std::collections::HashMap::new(),
             volumes: vec![],
             advanced: None,
-            input_schema: None,
+            input_schema,
             output_handler: None,
             security_context: None,
             program: None,
@@ -374,7 +393,7 @@ fn semantic_validator(judge_output: &str) -> SemanticAgentValidator {
         judge_execution_id: ExecutionId::new(),
         judge_output: judge_output.to_string(),
     });
-    let lifecycle = Arc::new(StubAgentLifecycleService { judge_id });
+    let lifecycle = Arc::new(StubAgentLifecycleService::new(judge_id));
     SemanticAgentValidator::new(
         SemanticAgentValidatorConfig {
             judge_agent_name: "haiku-judge-agent".to_string(),
@@ -396,7 +415,7 @@ fn multi_judge_validator(judge_output: &str) -> MultiJudgeAgentValidator {
         judge_execution_id: ExecutionId::new(),
         judge_output: judge_output.to_string(),
     });
-    let lifecycle = Arc::new(StubAgentLifecycleService { judge_id });
+    let lifecycle = Arc::new(StubAgentLifecycleService::new(judge_id));
     MultiJudgeAgentValidator::new(
         MultiJudgeAgentValidatorConfig {
             judges: vec!["haiku-judge-agent".to_string()],
@@ -511,6 +530,8 @@ async fn multi_judge_reads_the_iteration_2_verdict() {
 struct SequencedJudgeExecutionService {
     outputs: Vec<String>,
     started: std::sync::Mutex<Vec<(ExecutionId, ExecutionInput)>>,
+    /// The execution being judged, when it is on record.
+    judged: Option<Execution>,
 }
 
 impl SequencedJudgeExecutionService {
@@ -518,7 +539,13 @@ impl SequencedJudgeExecutionService {
         Self {
             outputs: outputs.iter().map(|o| o.to_string()).collect(),
             started: std::sync::Mutex::new(Vec::new()),
+            judged: None,
         }
+    }
+
+    fn judging(mut self, execution: Execution) -> Self {
+        self.judged = Some(execution);
+        self
     }
 
     fn started_inputs(&self) -> Vec<serde_json::Value> {
@@ -578,6 +605,9 @@ impl ExecutionService for SequencedJudgeExecutionService {
         _tenant_id: &TenantId,
         id: ExecutionId,
     ) -> anyhow::Result<Execution> {
+        if let Some(judged) = self.judged.as_ref().filter(|judged| judged.id == id) {
+            return Ok(judged.clone());
+        }
         let index = self
             .started
             .lock()
@@ -726,9 +756,7 @@ async fn a_judge_unreadable_once_is_run_again_and_its_second_verdict_is_read() {
             parent_execution_id: parent,
             tenant_id: tenant(),
         },
-        Arc::new(StubAgentLifecycleService {
-            judge_id: AgentId::new(),
-        }),
+        Arc::new(StubAgentLifecycleService::new(AgentId::new())),
         exec_service.clone(),
     )
     .with_event_bus(event_bus.clone());
@@ -787,9 +815,7 @@ async fn a_judge_unreadable_twice_is_a_judge_fault_saying_it_faulted_twice() {
             parent_execution_id: parent,
             tenant_id: tenant(),
         },
-        Arc::new(StubAgentLifecycleService {
-            judge_id: AgentId::new(),
-        }),
+        Arc::new(StubAgentLifecycleService::new(AgentId::new())),
         exec_service.clone(),
     )
     .with_event_bus(event_bus.clone());
@@ -850,9 +876,7 @@ async fn multi_judge_with_its_judge_unreadable_twice_carries_the_judge_fault() {
             parent_execution_id: ExecutionId::new(),
             tenant_id: tenant(),
         },
-        Arc::new(StubAgentLifecycleService {
-            judge_id: AgentId::new(),
-        }),
+        Arc::new(StubAgentLifecycleService::new(AgentId::new())),
         exec_service.clone(),
         event_bus.clone(),
     );
@@ -915,9 +939,7 @@ fn semantic_with(
             parent_execution_id: ExecutionId::new(),
             tenant_id: tenant(),
         },
-        Arc::new(StubAgentLifecycleService {
-            judge_id: AgentId::new(),
-        }),
+        Arc::new(StubAgentLifecycleService::new(AgentId::new())),
         exec_service,
     )
     .with_event_bus(event_bus)
@@ -1033,9 +1055,7 @@ async fn a_multi_judge_input_above_its_alias_limit_runs_no_judge() {
             parent_execution_id: ExecutionId::new(),
             tenant_id: tenant(),
         },
-        Arc::new(StubAgentLifecycleService {
-            judge_id: AgentId::new(),
-        }),
+        Arc::new(StubAgentLifecycleService::new(AgentId::new())),
         exec_service.clone(),
         Arc::new(EventBus::new(16)),
     )
@@ -1053,6 +1073,165 @@ async fn a_multi_judge_input_above_its_alias_limit_runs_no_judge() {
     assert!(exec_service.started_inputs().is_empty());
 }
 
+// ── What the judged try left: its exit code, stderr and refused tools (ADR-049 D1) ──
+
+/// An execution whose current try called `cmd.run`, which its
+/// `SecurityContext` refuses, recorded as the tool dispatch records it.
+fn execution_with_a_refused_tool() -> Execution {
+    use aegis_orchestrator_core::domain::security_context::{
+        security_context::SecurityContextMetadata, PolicyViolation, SecurityContext,
+    };
+    let context = SecurityContext {
+        name: "allows-nothing".to_string(),
+        description: String::new(),
+        capabilities: Vec::new(),
+        deny_list: Vec::new(),
+        metadata: SecurityContextMetadata {
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            version: 1,
+        },
+    };
+    let mut execution = Execution::new(
+        AgentId::new(),
+        ExecutionInput {
+            intent: None,
+            input: serde_json::Value::Null,
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        },
+        3,
+        "allows-nothing".to_string(),
+    );
+    execution.start();
+    execution.start_iteration("work".to_string()).unwrap();
+    match context.evaluate("cmd.run", &serde_json::json!({ "command": "make" })) {
+        Err(PolicyViolation::ToolNotAllowed { tool_name, .. }) => {
+            execution.add_policy_violation(tool_name)
+        }
+        other => panic!("a context with no capability refuses every tool, got: {other:?}"),
+    }
+    execution
+}
+
+/// The input each form of the outer-loop judge is started with, semantic then
+/// multi-judge, for a try that exited 3 with a line on stderr and had a tool
+/// refused, when the judge declares `input_schema`.
+async fn inputs_of_a_failed_try(input_schema: serde_json::Value) -> [serde_json::Value; 2] {
+    let ctx = ValidationContext {
+        exit_code: 3,
+        stderr: "make: not permitted".to_string(),
+        ..validation_ctx()
+    };
+    let judged = execution_with_a_refused_tool();
+    let lifecycle = Arc::new(StubAgentLifecycleService::declaring(
+        AgentId::new(),
+        input_schema,
+    ));
+
+    let semantic_runs = Arc::new(
+        SequencedJudgeExecutionService::new(&[ITERATION_2_VERDICT]).judging(judged.clone()),
+    );
+    SemanticAgentValidator::new(
+        SemanticAgentValidatorConfig {
+            judge_agent_name: "haiku-judge-agent".to_string(),
+            criteria: "evaluate the output".to_string(),
+            timeout_seconds: 5,
+            poll_interval_ms: 20,
+            parent_execution_id: judged.id,
+            tenant_id: tenant(),
+        },
+        lifecycle.clone(),
+        semantic_runs.clone(),
+    )
+    .validate(&ctx)
+    .await
+    .unwrap_or_else(|e| panic!("the semantic judge gives its verdict: {e:#}"));
+
+    let multi_runs = Arc::new(
+        SequencedJudgeExecutionService::new(&[ITERATION_2_VERDICT]).judging(judged.clone()),
+    );
+    MultiJudgeAgentValidator::new(
+        MultiJudgeAgentValidatorConfig {
+            judges: vec!["haiku-judge-agent".to_string()],
+            consensus_config: ConsensusConfig {
+                strategy: ConsensusStrategy::WeightedAverage,
+                threshold: None,
+                min_agreement_confidence: None,
+                n: None,
+                min_judges_required: 1,
+                confidence_weighting: None,
+            },
+            min_judges_required: 1,
+            criteria: "evaluate the output".to_string(),
+            timeout_seconds: 5,
+            poll_interval_ms: 20,
+            parent_execution_id: judged.id,
+            tenant_id: tenant(),
+        },
+        lifecycle,
+        multi_runs.clone(),
+        Arc::new(EventBus::new(16)),
+    )
+    .validate(&ctx)
+    .await
+    .unwrap_or_else(|e| panic!("the multi-judge's judge gives its verdict: {e:#}"));
+
+    [
+        semantic_runs.started_inputs().remove(0),
+        multi_runs.started_inputs().remove(0),
+    ]
+}
+
+/// A judge whose `input_schema` names them is given the try's exit code, its
+/// stderr and the tools its `SecurityContext` refused, beside the task and the
+/// output, in the semantic and in the multi-judge form.
+#[tokio::test]
+async fn a_judge_that_names_them_is_given_the_exit_code_stderr_and_refused_tools() {
+    let inputs = inputs_of_a_failed_try(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "task": { "type": "string" },
+            "output": {},
+            "exit_code": { "type": "integer" },
+            "stderr": { "type": "string" },
+            "policy_violations": { "type": "array", "items": { "type": "string" } }
+        }
+    }))
+    .await;
+    for (form, input) in ["semantic", "multi-judge"].into_iter().zip(inputs) {
+        for (field, expected) in [
+            ("task", serde_json::json!("triangulate the answer")),
+            ("output", serde_json::json!("the answer")),
+            ("exit_code", serde_json::json!(3)),
+            ("stderr", serde_json::json!("make: not permitted")),
+            ("policy_violations", serde_json::json!(["cmd.run"])),
+        ] {
+            assert_eq!(input[field], expected, "{form}: {field} in {input}");
+        }
+    }
+}
+
+/// A judge whose `input_schema` does not name them is not sent them: a schema
+/// that allows no other property would refuse its start.
+#[tokio::test]
+async fn a_judge_that_does_not_name_them_is_not_sent_the_exit_code_or_stderr() {
+    let [semantic, multi] = inputs_of_a_failed_try(serde_json::json!({
+        "type": "object",
+        "properties": { "task": { "type": "string" }, "output": {} }
+    }))
+    .await;
+    for (form, input) in [("semantic", &semantic), ("multi-judge", &multi)] {
+        for field in ["exit_code", "stderr"] {
+            assert!(input.get(field).is_none(), "{form}: {field} in {input}");
+        }
+    }
+    assert!(multi.get("policy_violations").is_none(), "{multi}");
+}
+
 /// `ValidationService::validate_with_judges` is measured the same way, and
 /// passes a content its alias holds whole.
 #[tokio::test]
@@ -1062,7 +1241,7 @@ async fn validate_with_judges_is_bounded_by_the_alias_table_it_is_given() {
     let service = ValidationService::new(
         Arc::new(EventBus::new(16)),
         within.clone(),
-        Arc::new(StubAgentLifecycleService { judge_id: judge }),
+        Arc::new(StubAgentLifecycleService::new(judge)),
     )
     .with_judge_context(production_alias_table());
     let mut request = ValidationRequest {
@@ -1091,7 +1270,7 @@ async fn validate_with_judges_is_bounded_by_the_alias_table_it_is_given() {
     let service = ValidationService::new(
         Arc::new(EventBus::new(16)),
         above.clone(),
-        Arc::new(StubAgentLifecycleService { judge_id: judge }),
+        Arc::new(StubAgentLifecycleService::new(judge)),
     )
     .with_judge_context(production_alias_table());
     request.content = "a".repeat(300_000);

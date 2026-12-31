@@ -42,6 +42,10 @@ spec:
         - "output": the code that agent produced
         - "worker_mounts": list of inherited mounted paths (for example `/workspace/datasets`)
         - "criteria": the evaluation criteria the code must satisfy
+        - "exit_code": the exit code of the agent's run, when given; 0 means it ended without an error
+        - "stderr": what the agent's run wrote to stderr, when given
+        - "policy_violations": the names of the tools the platform refused to the agent, when given;
+          a tool listed here was tried and blocked, not forgotten
         - "validation_context": always "semantic_judge" (for context only)
 
       If artifacts are present under paths listed in `worker_mounts`, inspect them as the source of truth
@@ -180,6 +184,17 @@ spec:
       criteria:
         type: string
         description: Specific quality criteria to evaluate against
+      exit_code:
+        type: integer
+        description: The exit code of the worker's run
+      stderr:
+        type: string
+        description: What the worker's run wrote to stderr
+      policy_violations:
+        type: array
+        items:
+          type: string
+        description: The names of the tools the platform refused to the worker
       validation_context:
         type: string
         description: Additional context for the validation evaluation

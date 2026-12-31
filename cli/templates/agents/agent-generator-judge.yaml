@@ -27,6 +27,9 @@ spec:
       - deployment result summary
       - tool call history from the worker's execution
       - worker_mounts: list of inherited mounted paths when the worker actually had mounted volumes
+      - exit_code and stderr of the worker's run, when given
+      - policy_violations: names of the tools the platform refused to the worker, when given; a tool
+        listed here was tried and blocked, not forgotten
       - optional criteria and validation context
 
       Evaluate bundled evidence first. Treat the structured input payload as the source of truth for
@@ -290,6 +293,17 @@ spec:
       criteria:
         type: string
         description: Specific criteria to evaluate against
+      exit_code:
+        type: integer
+        description: The exit code of the worker's run
+      stderr:
+        type: string
+        description: What the worker's run wrote to stderr
+      policy_violations:
+        type: array
+        items:
+          type: string
+        description: The names of the tools the platform refused to the worker
       validation_context:
         type: string
         description: Additional context for the validation evaluation

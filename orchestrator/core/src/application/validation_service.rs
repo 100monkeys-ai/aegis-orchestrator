@@ -520,13 +520,60 @@ pub(crate) fn judges_own_verdicts(consensus: &MultiJudgeConsensus) -> serde_json
         .collect()
 }
 
-/// The input [`SemanticAgentValidator`] starts its judge with.
+/// `input` with each of `fields` that the judge's `input_schema` names among
+/// its properties. A field it does not name is left out: a schema that allows
+/// no other property would refuse the judge's start.
+fn with_fields_the_judge_names<const N: usize>(
+    mut input: serde_json::Value,
+    input_schema: Option<&serde_json::Value>,
+    fields: [(&str, serde_json::Value); N],
+) -> serde_json::Value {
+    let named = input_schema
+        .and_then(|schema| schema.get("properties"))
+        .and_then(|properties| properties.as_object());
+    if let Some(named) = named {
+        for (field, value) in fields {
+            if named.contains_key(field) {
+                input[field] = value;
+            }
+        }
+    }
+    input
+}
+
+/// The tools refused to the judged try: those `ctx` carries, then those on
+/// record on the current try of `execution_id`, each once.
+async fn policy_violations_of(
+    ctx: &ValidationContext,
+    service: &dyn ExecutionService,
+    tenant_id: &TenantId,
+    execution_id: ExecutionId,
+) -> Vec<String> {
+    let mut violations = ctx.policy_violations.clone();
+    let judged = service
+        .get_execution_for_tenant(tenant_id, execution_id)
+        .await
+        .ok();
+    if let Some(current) = judged.as_ref().and_then(|e| e.current_iteration()) {
+        for tool in &current.policy_violations {
+            if !violations.contains(tool) {
+                violations.push(tool.clone());
+            }
+        }
+    }
+    violations
+}
+
+/// The input [`SemanticAgentValidator`] starts its judge with, a judge that
+/// declares `input_schema`. The try's `exit_code` and `stderr` are in it when
+/// that schema names them.
 pub(crate) fn semantic_judge_input(
     ctx: &ValidationContext,
     criteria: &str,
     generation_evidence: Option<serde_json::Value>,
     tool_audit_history: &[crate::domain::execution::TrajectoryStep],
     policy_violations: &[String],
+    input_schema: Option<&serde_json::Value>,
 ) -> serde_json::Value {
     // Parse ctx.output as JSON so the judge receives a proper JSON value
     // rather than a double-encoded string when the agent emits valid JSON.
@@ -546,18 +593,40 @@ pub(crate) fn semantic_judge_input(
     if let Some(evidence) = generation_evidence.filter(|v| !v.is_null()) {
         input["generation_evidence"] = evidence;
     }
-    input
+    with_fields_the_judge_names(
+        input,
+        input_schema,
+        [
+            ("exit_code", serde_json::json!(ctx.exit_code)),
+            ("stderr", serde_json::json!(ctx.stderr)),
+        ],
+    )
 }
 
-/// The input [`MultiJudgeAgentValidator`] starts each of its judges with.
-pub(crate) fn multi_judge_input(ctx: &ValidationContext, criteria: &str) -> serde_json::Value {
-    serde_json::json!({
-        "task": ctx.task,
-        "output": ctx.output,
-        "worker_mounts": ctx.worker_mounts.clone(),
-        "criteria": criteria,
-        "validation_context": "multi_judge"
-    })
+/// The input [`MultiJudgeAgentValidator`] starts one of its judges with, a
+/// judge that declares `input_schema`. The try's `exit_code`, `stderr` and
+/// `policy_violations` are in it when that schema names them.
+pub(crate) fn multi_judge_input(
+    ctx: &ValidationContext,
+    criteria: &str,
+    policy_violations: &[String],
+    input_schema: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    with_fields_the_judge_names(
+        serde_json::json!({
+            "task": ctx.task,
+            "output": ctx.output,
+            "worker_mounts": ctx.worker_mounts.clone(),
+            "criteria": criteria,
+            "validation_context": "multi_judge"
+        }),
+        input_schema,
+        [
+            ("exit_code", serde_json::json!(ctx.exit_code)),
+            ("stderr", serde_json::json!(ctx.stderr)),
+            ("policy_violations", serde_json::json!(policy_violations)),
+        ],
+    )
 }
 
 /// The counter of judge starts refused, by judge.
@@ -688,17 +757,6 @@ impl JudgeBound {
         }
         OverLimit::check(&text, self.reserve_bytes, self.context)
     }
-}
-
-/// Resolve a judge's manifest and its [`JudgeBound`].
-async fn judge_bound(
-    lifecycle: &dyn AgentLifecycleService,
-    tenant_id: &TenantId,
-    judge_id: AgentId,
-    source: Option<&dyn JudgeContextSource>,
-) -> Result<JudgeBound> {
-    let judge = lifecycle.get_agent_visible(tenant_id, judge_id).await?;
-    Ok(JudgeBound::of(source, &judge.manifest))
 }
 
 /// The security context a judge started as a top-level execution runs under:
@@ -1275,22 +1333,19 @@ impl GradientValidator for SemanticAgentValidator {
         // DB fetch race where store_iteration_trajectory may not yet be visible
         // when this validator runs.
         let tool_audit_history = ctx.tool_trajectory.clone();
-        let current_iter = self
-            .execution_service
-            .get_execution_for_tenant(&self.tenant_id, self.parent_execution_id)
-            .await
-            .ok()
-            .and_then(|execution| execution.current_iteration().cloned());
-        let mut policy_violations: Vec<String> = ctx.policy_violations.clone();
-        if let Some(iter) = &current_iter {
-            for v in &iter.policy_violations {
-                if !policy_violations.contains(v) {
-                    policy_violations.push(v.clone());
-                }
-            }
-        }
+        let policy_violations = policy_violations_of(
+            ctx,
+            self.execution_service.as_ref(),
+            &self.tenant_id,
+            self.parent_execution_id,
+        )
+        .await;
 
-        // 2. Build input for judge.
+        // 2. Build input for judge, by the schema it declares.
+        let judge = self
+            .agent_lifecycle_service
+            .get_agent_visible(&self.tenant_id, judge_id)
+            .await?;
         let input = ExecutionInput {
             intent: None,
             input: semantic_judge_input(
@@ -1299,6 +1354,7 @@ impl GradientValidator for SemanticAgentValidator {
                 generation_evidence,
                 &tool_audit_history,
                 &policy_violations,
+                judge.manifest.spec.input_schema.as_ref(),
             ),
             workspace_volume_id: None,
             workspace_volume_mount_path: None,
@@ -1309,13 +1365,7 @@ impl GradientValidator for SemanticAgentValidator {
 
         // 3. Run the judge as a child execution, once more on an unreadable
         //    verdict, when its model holds the whole input (U19).
-        let bound = judge_bound(
-            self.agent_lifecycle_service.as_ref(),
-            &self.tenant_id,
-            judge_id,
-            self.judge_context.as_deref(),
-        )
-        .await?;
+        let bound = JudgeBound::of(self.judge_context.as_deref(), &judge.manifest);
         run_judge_with_one_rerun(JudgeRun {
             service: self.execution_service.as_ref(),
             tenant_id: &self.tenant_id,
@@ -1414,33 +1464,42 @@ impl GradientValidator for MultiJudgeAgentValidator {
 
         // 1. Resolve all judge agent ids — use visible (cross-tenant) lookup so
         //    aegis-system scoped judges are found even when the caller's tenant
-        //    is not aegis-system.
-        let mut judge_ids: Vec<(AgentId, String, f64, JudgeBound)> = Vec::new();
+        //    is not aegis-system. Each judge's input is built by the schema it
+        //    declares.
+        let policy_violations = policy_violations_of(
+            ctx,
+            self.execution_service.as_ref(),
+            &self.tenant_id,
+            self.parent_execution_id,
+        )
+        .await;
+        let mut judge_ids: Vec<(AgentId, String, f64, JudgeBound, serde_json::Value)> = Vec::new();
         for name in &self.judges {
             let id = self
                 .agent_lifecycle_service
                 .lookup_agent_visible_for_tenant(&self.tenant_id, name)
                 .await?
                 .ok_or_else(|| ValidationStopped(format!("Judge agent '{name}' not found")))?;
-            let bound = judge_bound(
-                self.agent_lifecycle_service.as_ref(),
-                &self.tenant_id,
-                id,
-                self.judge_context.as_deref(),
-            )
-            .await?;
-            judge_ids.push((id, name.clone(), 1.0, bound)); // Equal weight by default.
+            let judge = self
+                .agent_lifecycle_service
+                .get_agent_visible(&self.tenant_id, id)
+                .await?;
+            let bound = JudgeBound::of(self.judge_context.as_deref(), &judge.manifest);
+            let input = multi_judge_input(
+                ctx,
+                &self.criteria,
+                &policy_violations,
+                judge.manifest.spec.input_schema.as_ref(),
+            );
+            judge_ids.push((id, name.clone(), 1.0, bound, input)); // Equal weight by default.
         }
 
-        // 2. Build shared input.
-        let input_payload = multi_judge_input(ctx, &self.criteria);
-
-        // 3. Spawn all judges as parallel child executions.
+        // 2. Spawn all judges as parallel child executions.
         let mut futures = Vec::new();
-        for (judge_id, judge_name, weight, bound) in &judge_ids {
+        for (judge_id, judge_name, weight, bound, input) in &judge_ids {
             let svc = self.execution_service.clone();
             let bound = *bound;
-            let payload = input_payload.clone();
+            let payload = input.clone();
             let jid = *judge_id;
             let judge_name = judge_name.clone();
             let w = *weight;
@@ -1480,7 +1539,7 @@ impl GradientValidator for MultiJudgeAgentValidator {
             }));
         }
 
-        // 4. Collect results.
+        // 3. Collect results.
         let mut results: Vec<(AgentId, GradientResult, f64)> = Vec::new();
         let mut first_fault: Option<JudgeFault> = None;
         let mut failures: Vec<String> = Vec::new();
@@ -1509,10 +1568,10 @@ impl GradientValidator for MultiJudgeAgentValidator {
             ));
         }
 
-        // 5. Compute consensus.
+        // 4. Compute consensus.
         let consensus = compute_consensus_for_strategy(results.clone(), &self.consensus_config)?;
 
-        // 6. Publish consensus event.
+        // 5. Publish consensus event.
         self.event_bus
             .publish_execution_event(crate::domain::events::ExecutionEvent::Validation(
                 crate::domain::events::ValidationEvent::MultiJudgeConsensus {
@@ -2769,9 +2828,12 @@ mod judge_input_contract_tests {
                 for (which, input) in [
                     (
                         "semantic",
-                        semantic_judge_input(&ctx, "Is it correct?", None, &[], &[]),
+                        semantic_judge_input(&ctx, "Is it correct?", None, &[], &[], Some(schema)),
                     ),
-                    ("multi", multi_judge_input(&ctx, "Is it correct?")),
+                    (
+                        "multi",
+                        multi_judge_input(&ctx, "Is it correct?", &[], Some(schema)),
+                    ),
                 ] {
                     let object = input.as_object().cloned().unwrap_or_default();
                     let nulls = nulls(&object);
@@ -2791,6 +2853,32 @@ mod judge_input_contract_tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The built-in judges of the outer loop name what the judged try left:
+    /// its exit code, its stderr and the tools refused to it (ADR-049 D1). A
+    /// judge is sent only those its schema names.
+    #[test]
+    fn the_built_in_outer_judges_name_the_exit_code_stderr_and_refused_tools() {
+        let judges = built_in_judges();
+        let mut missing = Vec::new();
+        for judge in [
+            "agent-generator-judge",
+            "code-quality-judge",
+            "workflow-generator-judge",
+        ] {
+            let (_, schema) = judges.iter().find(|(n, _)| n == judge).expect(judge);
+            for (field, kind) in [
+                ("exit_code", "integer"),
+                ("stderr", "string"),
+                ("policy_violations", "array"),
+            ] {
+                if schema["properties"][field]["type"] != kind {
+                    missing.push(format!("{judge}: {field} as {kind}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not declared: {}", missing.join(", "));
     }
 
     /// A judge that cannot start is named with the start's own sentence.
