@@ -1023,7 +1023,23 @@ impl ContainerRuntime {
         }
     }
 
+    /// The INFO line for an agent's final output: its length and SHA-256
+    /// only. The output is the model's answer and whatever the agent echoed,
+    /// the tenant's content, which goes to DEBUG alone.
     fn format_bootstrap_stdout_for_log(content: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let trimmed = content.trim();
+        format!(
+            "Bootstrap final response (model-authored analysis): {} bytes, sha256 {}",
+            trimmed.len(),
+            hex::encode(Sha256::digest(trimmed.as_bytes()))
+        )
+    }
+
+    /// The agent's final output as the DEBUG line shows it: the model's
+    /// reasoning, validation and errors drawn out of a JSON answer, then the
+    /// whole answer.
+    fn format_bootstrap_stdout_for_debug(content: &str) -> String {
         fn indent_block(block: &str, indent: &str) -> String {
             block
                 .lines()
@@ -1769,8 +1785,9 @@ impl AgentRuntime for ContainerRuntime {
         // Add orchestrator URL for agent bootstrap script to call LLM proxy
         env_vars.push(format!("AEGIS_ORCHESTRATOR_URL={}", self.orchestrator_url));
 
-        // Enable bootstrap.py verbose mode if log level is debug or trace
-        if tracing::level_enabled!(tracing::Level::DEBUG) {
+        // Enable bootstrap.py verbose mode only on the operator's explicit
+        // word, never from the log level.
+        if bootstrap_debug_requested(|name| std::env::var(name).ok()) {
             env_vars.push("AEGIS_BOOTSTRAP_DEBUG=true".to_string());
             debug!("Enabled bootstrap.py verbose mode (AEGIS_BOOTSTRAP_DEBUG=true)");
         }
@@ -1968,16 +1985,7 @@ impl AgentRuntime for ContainerRuntime {
                 match msg {
                     Ok(LogOutput::StdOut { message }) => {
                         let content = String::from_utf8_lossy(&message);
-                        for line in content.lines() {
-                            if !line.trim().is_empty() {
-                                tracing::info!(
-                                    target: "child_runtime",
-                                    container_id = container_id,
-                                    stream = "stdout",
-                                    "{line}"
-                                );
-                            }
-                        }
+                        log_bootstrap_output_lines(container_id, "stdout", &content);
                         if let Err(too_much) = printed.take_stdout(&message) {
                             stdin_writer.abort();
                             self.kill_at_once(container_id).await;
@@ -1986,16 +1994,7 @@ impl AgentRuntime for ContainerRuntime {
                     }
                     Ok(LogOutput::StdErr { message }) => {
                         let content = String::from_utf8_lossy(&message);
-                        for line in content.lines() {
-                            if !line.trim().is_empty() {
-                                tracing::warn!(
-                                    target: "child_runtime",
-                                    container_id = container_id,
-                                    stream = "stderr",
-                                    "{line}"
-                                );
-                            }
-                        }
+                        log_bootstrap_output_lines(container_id, "stderr", &content);
                         if let Err(too_much) = printed.take_stderr(&message) {
                             stdin_writer.abort();
                             self.kill_at_once(container_id).await;
@@ -2039,6 +2038,7 @@ impl AgentRuntime for ContainerRuntime {
             stderr_lines = stderr_logs.len(),
             "Bootstrap execution completed"
         );
+        log_bootstrap_stderr_summary(container_id, exit_code, &stderr_logs);
 
         if exit_code == 0 && !stdout_logs.is_empty() {
             let combined = stdout_logs.join("");
@@ -2046,6 +2046,11 @@ impl AgentRuntime for ContainerRuntime {
                 container_id = container_id,
                 "{}",
                 Self::format_bootstrap_stdout_for_log(&combined)
+            );
+            debug!(
+                container_id = container_id,
+                "{}",
+                Self::format_bootstrap_stdout_for_debug(&combined)
             );
         }
 
@@ -2273,6 +2278,55 @@ impl AgentRuntime for ContainerRuntime {
     }
 }
 
+/// Whether agent containers get `AEGIS_BOOTSTRAP_DEBUG=true`, which makes
+/// the bootstrap write its debug lines to stderr: only when the operator sets
+/// `AEGIS_BOOTSTRAP_DEBUG=true` in the orchestrator's own environment.
+fn bootstrap_debug_requested(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    lookup("AEGIS_BOOTSTRAP_DEBUG").is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+}
+
+/// Logs one chunk of the bootstrap's output to this orchestrator's log, a
+/// line at a time, under the `child_runtime` target. Both streams are the
+/// agent's output, the tenant's content, so every line is at DEBUG;
+/// `log_bootstrap_stderr_summary` writes the WARN line for stderr.
+fn log_bootstrap_output_lines(container_id: &str, stream: &str, content: &str) {
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        tracing::debug!(
+            target: "child_runtime",
+            container_id = container_id,
+            stream = stream,
+            "{line}"
+        );
+    }
+}
+
+/// The WARN line for a bootstrap that wrote to stderr: the exit code and
+/// the byte and line counts of what it wrote, never the text. Chunks are
+/// joined first: a stream chunk may end mid-line. Nothing is logged when
+/// stderr held no non-blank line.
+fn log_bootstrap_stderr_summary(container_id: &str, exit_code: i64, stderr_logs: &[String]) {
+    let stderr = stderr_logs.concat();
+    let stderr_lines = stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    if stderr_lines == 0 {
+        return;
+    }
+    tracing::warn!(
+        target: "child_runtime",
+        container_id = container_id,
+        stream = "stderr",
+        exit_code = exit_code,
+        stderr_bytes = stderr.len(),
+        stderr_lines = stderr_lines,
+        "Bootstrap wrote to stderr; its lines are logged at DEBUG"
+    );
+}
+
 /// The state a container's inspect reports, as `InstanceStatus` names it;
 /// a container that reports none is `DEAD`.
 fn container_state_name(inspect: &bollard::models::ContainerInspectResponse) -> String {
@@ -2329,20 +2383,28 @@ mod tests {
 
     #[test]
     fn bootstrap_stdout_is_labeled_as_model_authored_analysis() {
-        let formatted = ContainerRuntime::format_bootstrap_stdout_for_log(
-            "The workflow is fine, but I think it should be rewritten.",
-        );
+        let output = "The workflow is fine, but I think it should be rewritten.";
+        let formatted = ContainerRuntime::format_bootstrap_stdout_for_log(output);
 
         assert!(
             formatted.starts_with("Bootstrap final response (model-authored analysis):"),
             "{formatted}"
         );
-        assert!(formatted.contains("I think it should be rewritten."));
+        // The INFO line names the output by its length and hash; the output
+        // itself is not in it.
+        assert!(
+            !formatted.contains("I think it should be rewritten."),
+            "the agent's output reached the INFO line: {formatted}"
+        );
+        assert!(
+            formatted.contains(&format!("{} bytes", output.len())),
+            "{formatted}"
+        );
     }
 
     #[test]
     fn bootstrap_stdout_preserves_exact_deterministic_error_from_model_json() {
-        let formatted = ContainerRuntime::format_bootstrap_stdout_for_log(
+        let formatted = ContainerRuntime::format_bootstrap_stdout_for_debug(
             r#"{
   "errors": [
     "Workflow cycle validation failed: Workflow execution error: Circular reference detected in workflow"
@@ -3121,6 +3183,98 @@ mod tests {
         );
         const { assert!(super::AGENT_PIDS_LIMIT > 0) };
         assert_ne!(host_config.privileged, Some(true));
+    }
+
+    /// A line the agent writes to either stream is logged at DEBUG: no line
+    /// at INFO or above carries it.
+    #[test]
+    fn bootstrap_output_lines_are_logged_at_debug_only() {
+        use crate::infrastructure::llm::test_logs::Captured;
+        let chunk = "Traceback: AGENT-OUTPUT-4d1b in tool output\n";
+
+        for stream in ["stdout", "stderr"] {
+            let at_info = Captured::default();
+            {
+                let _guard = at_info.install(tracing::Level::INFO);
+                super::log_bootstrap_output_lines("0b5c", stream, chunk);
+            }
+            let text = at_info.text();
+            assert!(
+                !text.contains("AGENT-OUTPUT-4d1b"),
+                "a {stream} line was logged above DEBUG:\n{text}"
+            );
+
+            let at_debug = Captured::default();
+            {
+                let _guard = at_debug.install(tracing::Level::DEBUG);
+                super::log_bootstrap_output_lines("0b5c", stream, chunk);
+            }
+            let text = at_debug.text();
+            assert!(
+                text.contains("AGENT-OUTPUT-4d1b"),
+                "the {stream} line is no longer logged at DEBUG:\n{text}"
+            );
+        }
+    }
+
+    /// The WARN line for a bootstrap's stderr carries the exit code and the
+    /// counts, and none of the text; a bootstrap that wrote nothing gets no
+    /// line.
+    #[test]
+    fn bootstrap_stderr_is_summarized_at_warn_by_its_counts() {
+        use crate::infrastructure::llm::test_logs::Captured;
+        // Two lines over two chunks, the first chunk ending mid-line.
+        let chunks = [
+            "Traceback: AGENT-STDERR-4d1b\nValue".to_string(),
+            "Error: boom\n\n".to_string(),
+        ];
+        let bytes: usize = chunks.iter().map(String::len).sum();
+
+        let logs = Captured::default();
+        {
+            let _guard = logs.install(tracing::Level::INFO);
+            super::log_bootstrap_stderr_summary("0b5c", 1, &chunks);
+            super::log_bootstrap_stderr_summary("0b5c", 0, &[]);
+            super::log_bootstrap_stderr_summary("0b5c", 0, &["\n".to_string()]);
+        }
+        let text = logs.text();
+        assert_eq!(
+            text.lines().count(),
+            1,
+            "one line, for the run that wrote:\n{text}"
+        );
+        assert!(text.contains("WARN"), "{text}");
+        assert!(text.contains("exit_code=1"), "{text}");
+        assert!(text.contains("stderr_lines=2"), "{text}");
+        assert!(text.contains(&format!("stderr_bytes={bytes}")), "{text}");
+        assert!(
+            !text.contains("AGENT-STDERR-4d1b") && !text.contains("boom"),
+            "the stderr text reached the WARN line:\n{text}"
+        );
+    }
+
+    #[test]
+    fn bootstrap_debug_is_passed_only_on_the_operators_word() {
+        assert!(!super::bootstrap_debug_requested(lookup_from(&[])));
+        assert!(!super::bootstrap_debug_requested(lookup_from(&[(
+            "AEGIS_BOOTSTRAP_DEBUG",
+            "false"
+        )])));
+        assert!(super::bootstrap_debug_requested(lookup_from(&[(
+            "AEGIS_BOOTSTRAP_DEBUG",
+            "true"
+        )])));
+    }
+
+    #[test]
+    fn the_debug_line_still_carries_the_agents_output() {
+        let formatted = ContainerRuntime::format_bootstrap_stdout_for_debug(
+            "The workflow is fine, but I think it should be rewritten.",
+        );
+        assert!(
+            formatted.contains("I think it should be rewritten."),
+            "{formatted}"
+        );
     }
 
     fn lookup_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {

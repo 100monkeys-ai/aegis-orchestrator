@@ -323,19 +323,16 @@ impl LLMProvider for AnthropicAdapter {
             .map_err(|e| LLMError::Network(format!("Failed to read response body: {e}")))?;
 
         let ar: AnthropicResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
-            let excerpt: String = String::from_utf8_lossy(&body_bytes)
-                .chars()
-                .take(512)
-                .collect();
+            let parse_error = super::parse_failure_summary(&e);
             tracing::error!(
                 provider = "anthropic",
                 model = %self.model,
                 status = status_code,
-                body_excerpt = %excerpt,
-                parse_error = %e,
+                body_bytes = body_bytes.len(),
+                parse_error = %parse_error,
                 "LLM response parse failure"
             );
-            LLMError::Provider(format!("Failed to parse response: {e}"))
+            LLMError::Provider(format!("Failed to parse response: {parse_error}"))
         })?;
 
         let tool_calls: Vec<ChatToolCall> = ar
@@ -576,5 +573,43 @@ mod tests {
             LLMError::ModelNotFound(model) => assert_eq!(model, "claude-sonnet-4-5"),
             other => panic!("expected ModelNotFound error, got {other:?}"),
         }
+    }
+
+    /// An answer that does not parse is logged with its parse error and
+    /// length only: no part of the body, not even the value serde_json's
+    /// message would quote.
+    #[tokio::test]
+    async fn a_response_that_does_not_parse_logs_no_part_of_its_body() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/messages")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"content":"TENANT-CONTENT-7f3a"}"#)
+            .create_async()
+            .await;
+        let logs = crate::infrastructure::llm::test_logs::Captured::default();
+        let _guard = logs.install(tracing::Level::DEBUG);
+        let options = GenerationOptions {
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            structured_output: None,
+        };
+
+        let adapter =
+            AnthropicAdapter::new(server.url(), "k".to_string(), "test-model".to_string());
+        let result = adapter.generate("hi", &options).await;
+
+        assert!(result.is_err(), "an answer that does not parse is an error");
+        let text = logs.text();
+        assert!(
+            text.contains("LLM response parse failure"),
+            "the failure is no longer logged:\n{text}"
+        );
+        assert!(
+            !text.contains("TENANT-CONTENT-7f3a"),
+            "the anthropic response body reached the log:\n{text}"
+        );
     }
 }

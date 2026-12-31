@@ -32,3 +32,54 @@ pub mod registry;
 pub mod workers_ai_image;
 
 pub use registry::ProviderRegistry;
+
+/// A provider answer that did not parse, described without any part of it:
+/// serde_json's own message can quote the offending value, which is the
+/// model's completion.
+pub(crate) fn parse_failure_summary(error: &serde_json::Error) -> String {
+    format!(
+        "{:?} error at line {} column {}",
+        error.classify(),
+        error.line(),
+        error.column()
+    )
+}
+
+/// Every log line the code under test writes, for tests of what is logged.
+#[cfg(test)]
+pub(crate) mod test_logs {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        /// Capture every event at `level` and above on this thread for as
+        /// long as the guard lives.
+        pub(crate) fn install(&self, level: tracing::Level) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .with_max_level(level)
+                    .finish(),
+            )
+        }
+
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+}
