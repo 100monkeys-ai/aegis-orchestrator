@@ -1249,11 +1249,14 @@ async fn stream_workflow_logs(
             .get_workflow_logs(execution_id, options)
             .await
             .context("Failed to get logs")?;
-        for event in logs {
+        for event in logs.events {
             print!(
                 "{}",
                 crate::daemon::client::format_workflow_log_event(&event, verbose)
             );
+        }
+        if let Some(left_out) = logs.left_out {
+            println!("{}", left_out.to_string().yellow());
         }
     }
 
@@ -1297,6 +1300,9 @@ async fn get_workflow_execution(
     }
     if let Some(updated_at) = execution.last_transition_at.as_deref() {
         println!("  Updated: {updated_at}");
+    }
+    if let Some(left_out) = &execution.left_out {
+        println!("  {left_out}");
     }
 
     Ok(())

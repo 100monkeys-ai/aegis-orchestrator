@@ -719,6 +719,9 @@ pub struct WorkflowExecutionInfo {
     pub blackboard: Option<Value>,
     #[serde(default)]
     pub state_outputs: Option<Value>,
+    /// What the daemon answered the run without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<LeftOut>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -750,9 +753,37 @@ pub struct WorkflowLogOptions {
     pub verbose: bool,
 }
 
+/// What the daemon left out of an answer: `fields`, for which a caller needs
+/// the scope `needs`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct LeftOut {
+    pub fields: Vec<String>,
+    pub needs: String,
+}
+
+impl std::fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Left out: {} (needs the scope {})",
+            self.fields.join(", "),
+            self.needs
+        )
+    }
+}
+
+/// The events of a run that were asked for, and what they were read without.
+#[derive(Debug, Clone)]
+pub struct WorkflowLogs {
+    pub events: Vec<WorkflowLogEvent>,
+    pub left_out: Option<LeftOut>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct WorkflowLogsResponse {
     events: Vec<WorkflowLogEvent>,
+    #[serde(default)]
+    left_out: Option<LeftOut>,
 }
 
 async fn stream_correlated_events(
@@ -1556,7 +1587,7 @@ impl DaemonClient {
         &self,
         execution_id: Uuid,
         options: WorkflowLogOptions,
-    ) -> Result<Vec<WorkflowLogEvent>> {
+    ) -> Result<WorkflowLogs> {
         let response = self
             .request(
                 reqwest::Method::GET,
@@ -1579,13 +1610,20 @@ impl DaemonClient {
             .await
             .context("Failed to parse workflow logs response")?;
 
-        Ok(payload
-            .events
-            .into_iter()
-            .filter(|event| !should_skip_workflow_event(event, options))
-            .collect())
+        Ok(WorkflowLogs {
+            events: payload
+                .events
+                .into_iter()
+                .filter(|event| !should_skip_workflow_event(event, options))
+                .collect(),
+            left_out: payload.left_out,
+        })
     }
 }
+
+#[cfg(test)]
+#[path = "client_left_out_tests.rs"]
+mod client_left_out_tests;
 
 #[cfg(test)]
 mod debug_tests {

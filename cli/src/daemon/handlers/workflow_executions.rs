@@ -17,6 +17,7 @@ use aegis_orchestrator_core::application::correlated_activity_stream::stored_rep
 use aegis_orchestrator_core::application::goal_service::{
     cancel_ending_its_goal, CancelPathError, GoalService,
 };
+use aegis_orchestrator_core::application::run_steps::{is_told, Rendered};
 use aegis_orchestrator_core::domain::events::WorkflowEvent;
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
@@ -610,9 +611,51 @@ fn run_row(
     })
 }
 
+/// What a run waits for, as its status answers it.
+#[async_trait::async_trait]
+pub(crate) trait RunWaits: Send + Sync {
+    /// The run's states that have no room on a server yet.
+    async fn for_room(&self, tenant: &TenantId, run: Uuid) -> Vec<serde_json::Value>;
+    /// Since when and for which runner the whole run waits.
+    async fn for_runner(&self, tenant: &TenantId, run: Uuid) -> Option<serde_json::Value>;
+}
+
+#[async_trait::async_trait]
+impl RunWaits
+    for aegis_orchestrator_core::application::tool_invocation_service::ToolInvocationService
+{
+    async fn for_room(&self, tenant: &TenantId, run: Uuid) -> Vec<serde_json::Value> {
+        self.waiting_for_room(tenant, run).await
+    }
+
+    async fn for_runner(&self, tenant: &TenantId, run: Uuid) -> Option<serde_json::Value> {
+        self.waiting_for_runner(tenant, run).await
+    }
+}
+
+/// The part of the daemon's state that a run and its logs are read from.
+#[derive(Clone)]
+pub(crate) struct RunReadsState {
+    workflow_execution_repo: Arc<dyn WorkflowExecutionRepository>,
+    workflow_repo: Arc<dyn aegis_orchestrator_core::domain::repository::WorkflowRepository>,
+    db_pool: Option<sqlx::PgPool>,
+    waits: Arc<dyn RunWaits>,
+}
+
+impl axum::extract::FromRef<Arc<AppState>> for RunReadsState {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        Self {
+            workflow_execution_repo: state.workflow_execution_repo.clone(),
+            workflow_repo: state.workflow_repo.clone(),
+            db_pool: state.db_pool.clone(),
+            waits: state.tool_invocation_service.clone(),
+        }
+    }
+}
+
 /// GET /v1/workflows/executions/:execution_id - Get execution details
 pub(crate) async fn get_workflow_execution_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RunReadsState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
     workspace: Option<Extension<TenantId>>,
@@ -667,23 +710,20 @@ pub(crate) async fn get_workflow_execution_handler(
             }
         };
 
-    let waiting_for_room = state
-        .tool_invocation_service
-        .waiting_for_room(&tenant_id, execution_id)
-        .await;
-    let waiting_for_runner = state
-        .tool_invocation_service
-        .waiting_for_runner(&tenant_id, execution_id)
-        .await;
+    let waiting_for_room = state.waits.for_room(&tenant_id, execution_id).await;
+    let waiting_for_runner = state.waits.for_runner(&tenant_id, execution_id).await;
 
     Ok((
         StatusCode::OK,
-        Json(run_answer(
-            &execution,
-            workflow_name,
-            temporal_linkage.as_ref(),
-            waiting_for_room,
-            waiting_for_runner,
+        Json(run_for(
+            &scope_guard,
+            run_answer(
+                &execution,
+                workflow_name,
+                temporal_linkage.as_ref(),
+                waiting_for_room,
+                waiting_for_runner,
+            ),
         )),
     )
         .into_response())
@@ -718,6 +758,153 @@ fn run_answer(
         "temporal_workflow_id": temporal_linkage.map(|linkage| &linkage.temporal_workflow_id),
         "temporal_run_id": temporal_linkage.map(|linkage| &linkage.temporal_run_id),
     })
+}
+
+/// The scope a caller of a run, its events or its steps needs for what the
+/// steps put out.
+const OUTPUT_SCOPE: &str = "workflow:logs";
+/// The fields of a [`run_answer`] that hold what the run's steps put out.
+const RUN_OUTPUT: [&str; 2] = ["blackboard", "state_outputs"];
+/// The fields of a stored event that hold it. `error` is one of them: the
+/// reason of a failed run quotes the end of what the failed step printed. So
+/// are a gate's `prompt`, which is rendered against the blackboard, and its
+/// `default_response`. So is `agent_id`: a run may fill in which agent it
+/// asks, and the workflow names an agent where the event holds its id.
+const EVENT_OUTPUT: [&str; 9] = [
+    "output",
+    "error",
+    "stderr",
+    "final_blackboard",
+    "final_output",
+    "code_diff",
+    "prompt",
+    "default_response",
+    "agent_id",
+];
+/// The field that holds it in a run's steps: of the run, of each visit of a
+/// step and of each of its tries.
+const STEPS_OUTPUT: [&str; 1] = ["error"];
+/// The fields of a stored event that hold a text of the workflow as the run
+/// filled it in: output too, unless [`is_told`] says otherwise.
+const EVENT_RENDERED: [(&str, Rendered); 3] = [
+    ("name", Rendered::StepName),
+    ("image", Rendered::StepImage),
+    ("group", Rendered::Group),
+];
+/// The same of an event that names its state as `parent_state_name`.
+const EVENT_RENDERED_BY_PARENT: [(&str, Rendered); 1] =
+    [("child_workflow_id", Rendered::ChildWorkflow)];
+/// The same of a try of a step.
+const TRY_RENDERED: [(&str, Rendered); 2] = [
+    ("step", Rendered::StepName),
+    ("image", Rendered::StepImage),
+];
+
+/// Take `fields` out of the object `of`.
+fn take_out(of: &mut serde_json::Value, fields: &[&str]) {
+    if let Some(of) = of.as_object_mut() {
+        for field in fields {
+            of.remove(*field);
+        }
+    }
+}
+
+/// Take those of the `rendered` fields out of the object `of`, which is of
+/// the state `state_name` of a run of `workflow`, that not every reader is
+/// told, and add them to `fields`.
+fn take_out_rendered(
+    of: &mut serde_json::Value,
+    rendered: &[(&'static str, Rendered)],
+    workflow: Option<&aegis_orchestrator_core::domain::workflow::Workflow>,
+    state_name: Option<&str>,
+    fields: &mut Vec<&'static str>,
+) {
+    for (field, what) in rendered {
+        let told = match of.get(*field) {
+            None | Some(serde_json::Value::Null) => true,
+            Some(value) => value
+                .as_str()
+                .is_some_and(|value| is_told(workflow, state_name, *what, value)),
+        };
+        if !told {
+            take_out(of, &[*field]);
+            if !fields.contains(field) {
+                fields.push(*field);
+            }
+        }
+    }
+}
+
+/// Take the names of the paths a repository's reset removed out of `event`, if
+/// it is the row of one, and add their field to `fields`: a step may have made
+/// and named them. The row keeps how many there were.
+fn take_out_removed(event: &mut serde_json::Value, fields: &mut Vec<&'static str>) {
+    let Some(row) = event.get_mut("RepositoryPrepared") else {
+        return;
+    };
+    let names = row.get("removed").and_then(serde_json::Value::as_array);
+    let count = names.map_or(0, Vec::len);
+    if count == 0 {
+        return;
+    }
+    if row.get("removed_count").is_none_or(|kept| kept.is_null()) {
+        row["removed_count"] = serde_json::json!(count);
+    }
+    take_out(row, &["removed"]);
+    if !fields.contains(&"removed") {
+        fields.push("removed");
+    }
+}
+
+/// What an answer says of the `fields` it was given without.
+fn left_out(fields: &[&str]) -> serde_json::Value {
+    serde_json::json!({ "fields": fields, "needs": OUTPUT_SCOPE })
+}
+
+/// `answer`, a [`run_answer`], as a caller with `scopes` reads it: without
+/// [`OUTPUT_SCOPE`] the output is left out, and `left_out` says so.
+fn run_for(scopes: &ScopeGuard, mut answer: serde_json::Value) -> serde_json::Value {
+    if scopes.require(OUTPUT_SCOPE).is_err() {
+        take_out(&mut answer, &RUN_OUTPUT);
+        answer["left_out"] = left_out(&RUN_OUTPUT);
+    }
+    answer
+}
+
+/// The members of the list `of` holds as `field`.
+fn each<'a>(
+    of: &'a mut serde_json::Value,
+    field: &str,
+) -> impl Iterator<Item = &'a mut serde_json::Value> {
+    let list = of.get_mut(field).and_then(serde_json::Value::as_array_mut);
+    list.into_iter().flatten()
+}
+
+/// `answer`, the steps of a run of `workflow`, as a caller with `scopes`
+/// reads it: without [`OUTPUT_SCOPE`] the output is left out, and `left_out`
+/// says so.
+fn steps_for(
+    scopes: &ScopeGuard,
+    mut answer: serde_json::Value,
+    workflow: Option<&aegis_orchestrator_core::domain::workflow::Workflow>,
+) -> serde_json::Value {
+    if scopes.require(OUTPUT_SCOPE).is_err() {
+        let mut fields = STEPS_OUTPUT.to_vec();
+        take_out(&mut answer, &STEPS_OUTPUT);
+        for step in each(&mut answer, "steps") {
+            let state = step["name"].as_str().unwrap_or_default().to_string();
+            for visit in each(step, "visits") {
+                take_out(visit, &STEPS_OUTPUT);
+                for attempt in each(visit, "attempts") {
+                    take_out(attempt, &STEPS_OUTPUT);
+                    let state = Some(state.as_str());
+                    take_out_rendered(attempt, &TRY_RENDERED, workflow, state, &mut fields);
+                }
+            }
+        }
+        answer["left_out"] = left_out(&fields);
+    }
+    answer
 }
 
 /// What was read of a run of the caller's tenant; a run or a log it cannot
@@ -780,12 +967,14 @@ async fn get_run_steps_handler(
         identity.as_ref().map(|identity| &identity.0),
         workspace.as_ref().map(|w| &w.0),
     );
-    Ok(run_read(
-        state
-            .reader
-            .steps(&tenant_id, ExecutionId(execution_id))
-            .await,
-    ))
+    let read = state
+        .reader
+        .steps_and_workflow(&tenant_id, ExecutionId(execution_id))
+        .await;
+    let answer = |(steps, workflow): (_, Option<_>)| {
+        steps_for(&scope_guard, steps, workflow.as_ref())
+    };
+    Ok(run_read(read.map(|found| found.map(answer))))
 }
 
 /// GET /v1/workflows/executions/:execution_id/steps/logs/:log - What one try
@@ -1375,9 +1564,72 @@ pub(crate) async fn read_workflow_log_page(
     })
 }
 
+/// What `GET /v1/workflows/executions/{id}/logs` answers a caller with
+/// `scopes` of one page of the events of a run of `workflow`. Without
+/// [`OUTPUT_SCOPE`] each event is read without its output, so its message
+/// holds none either, and `left_out` says so.
+fn logs_answer(
+    scopes: &ScopeGuard,
+    execution_id: ExecutionId,
+    workflow_id: WorkflowId,
+    workflow: Option<&aegis_orchestrator_core::domain::workflow::Workflow>,
+    temporal_linkage: Option<&WorkflowExecutionTemporalLinkage>,
+    page: WorkflowLogPage,
+) -> serde_json::Value {
+    let holds_output = scopes.require(OUTPUT_SCOPE).is_ok();
+    let mut fields = EVENT_OUTPUT.to_vec();
+    let events: Vec<WorkflowLogEventView> = page
+        .records
+        .into_iter()
+        .map(|mut record| {
+            if !holds_output {
+                let event = &mut record.payload;
+                take_out(event, &EVENT_OUTPUT);
+                let state = event["state_name"].as_str().map(str::to_string);
+                let state = state.as_deref();
+                take_out_rendered(event, &EVENT_RENDERED, workflow, state, &mut fields);
+                let parent = event["parent_state_name"].as_str().map(str::to_string);
+                let parent = parent.as_deref();
+                let rendered = &EVENT_RENDERED_BY_PARENT;
+                take_out_rendered(event, rendered, workflow, parent, &mut fields);
+                take_out_removed(event, &mut fields);
+            }
+            let mut view = workflow_log_event_from_record(
+                record,
+                execution_id,
+                workflow_id,
+                workflow.map(|workflow| workflow.metadata.name.clone()),
+                temporal_linkage,
+            );
+            if !holds_output {
+                // A repository row holds its fields one level down, and is
+                // read with its agent's id, so that is taken out after.
+                let rows = view.details.as_object_mut().into_iter();
+                for row in rows.flat_map(|details| details.values_mut()) {
+                    take_out(row, &EVENT_OUTPUT);
+                }
+            }
+            view
+        })
+        .collect();
+    let mut answer = serde_json::json!({
+        "execution_id": execution_id.0,
+        "count": events.len(),
+        "events": events,
+        "total": page.total,
+        "limit": page.limit,
+        "offset": page.offset,
+        "has_more": page.has_more,
+    });
+    if !holds_output {
+        answer["left_out"] = left_out(&fields);
+    }
+    answer
+}
+
 /// GET /v1/workflows/executions/:execution_id/logs - List workflow log events
 pub(crate) async fn get_workflow_logs_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RunReadsState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
     workspace: Option<Extension<TenantId>>,
@@ -1412,14 +1664,12 @@ pub(crate) async fn get_workflow_logs_handler(
         }
     };
 
-    let workflow_name = match state
+    let workflow = state
         .workflow_repo
         .find_by_id_visible(&tenant_id, execution.workflow_id)
         .await
-    {
-        Ok(Some(workflow)) => Some(workflow.metadata.name),
-        _ => None,
-    };
+        .ok()
+        .flatten();
     let temporal_linkage =
         workflow_execution_temporal_linkage(state.db_pool.as_ref(), execution.id.0)
             .await
@@ -1432,42 +1682,18 @@ pub(crate) async fn get_workflow_logs_handler(
     )
     .await
     {
-        Ok(page) => {
-            let WorkflowLogPage {
-                records,
-                total,
-                limit,
-                offset,
-                has_more,
-            } = page;
-            let transformed: Vec<WorkflowLogEventView> = records
-                .into_iter()
-                .map(|record| {
-                    workflow_log_event_from_record(
-                        record,
-                        execution.id,
-                        execution.workflow_id,
-                        workflow_name.clone(),
-                        temporal_linkage.as_ref(),
-                    )
-                })
-                .collect();
-
-            let count = transformed.len();
-            Ok((
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "execution_id": execution.id.0,
-                    "events": transformed,
-                    "count": count,
-                    "total": total,
-                    "limit": limit,
-                    "offset": offset,
-                    "has_more": has_more,
-                })),
-            )
-                .into_response())
-        }
+        Ok(page) => Ok((
+            StatusCode::OK,
+            Json(logs_answer(
+                &scope_guard,
+                execution.id,
+                execution.workflow_id,
+                workflow.as_ref(),
+                temporal_linkage.as_ref(),
+                page,
+            )),
+        )
+            .into_response()),
         Err(error) => Ok((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": error.to_string()})),
@@ -2233,6 +2459,14 @@ spec:
 #[cfg(test)]
 #[path = "run_steps_routes_tests.rs"]
 mod run_steps_routes_tests;
+
+#[cfg(test)]
+#[path = "run_output_scope_tests.rs"]
+mod run_output_scope_tests;
+
+#[cfg(test)]
+#[path = "run_reads_routes_tests.rs"]
+mod run_reads_routes_tests;
 
 /// zaru ITEM-1461 follow-up: the workflow execution handlers query on the
 /// daemon's core pool (`AppState::db_pool`) and never open a pool of their

@@ -11,6 +11,7 @@
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
 use crate::domain::execution_token::CARBON_PIPELINE_INPUT_KEY;
 use crate::domain::repository::{RepositoryError, WorkflowExecutionRepository, WorkflowRepository};
+use crate::domain::step_image::ImageName;
 use crate::domain::step_log::{page, LogRead, StepLogs, StepPhase, TryRecord};
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{
@@ -83,6 +84,16 @@ impl RunStepsReader {
         tenant: &TenantId,
         run: ExecutionId,
     ) -> Result<Option<Value>, RepositoryError> {
+        let read = self.steps_and_workflow(tenant, run).await?;
+        Ok(read.map(|(steps, _)| steps))
+    }
+
+    /// The steps of `run`, and its workflow as it is stored now.
+    pub async fn steps_and_workflow(
+        &self,
+        tenant: &TenantId,
+        run: ExecutionId,
+    ) -> Result<Option<(Value, Option<Workflow>)>, RepositoryError> {
         let Some(execution) = self.runs.find_by_id_for_tenant(tenant, run).await? else {
             return Ok(None);
         };
@@ -92,12 +103,8 @@ impl RunStepsReader {
             .await?;
         let events = self.runs.find_step_events(run).await?;
         let tries = self.logs.tries_of(tenant, run.0).await?;
-        Ok(Some(steps_view(
-            &execution,
-            workflow.as_ref(),
-            &events,
-            &tries,
-        )))
+        let steps = steps_view(&execution, workflow.as_ref(), &events, &tries);
+        Ok(Some((steps, workflow)))
     }
 
     pub async fn output(
@@ -431,9 +438,77 @@ pub fn origin_view(execution: &WorkflowExecution) -> Value {
     Value::Object(origin)
 }
 
+/// A text of a workflow that a run fills in when it comes to the state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rendered {
+    /// The name of a container step.
+    StepName,
+    /// The image of a container step.
+    StepImage,
+    /// The concurrency group of a state, or of the whole run.
+    Group,
+    /// The workflow that a `Subworkflow` state starts.
+    ChildWorkflow,
+}
+
+/// Whether `value`, what a run holds as `what` of its state `state_name`, is
+/// told to every reader of the run: `workflow` writes it out itself, with
+/// nothing to fill in. Any other value may hold what an earlier step put out.
+///
+/// The value is compared with the text too, because a version can be
+/// registered again over the one the run ran. Of a state with several steps,
+/// all must write it out. No `state_name` is the whole run, whose group is
+/// filled in from its input, before any step.
+pub fn is_told(
+    workflow: Option<&Workflow>,
+    state_name: Option<&str>,
+    what: Rendered,
+    value: &str,
+) -> bool {
+    let Some(state_name) = state_name else {
+        return what == Rendered::Group;
+    };
+    let state = workflow.and_then(|workflow| {
+        let mut states = workflow.spec.states.iter();
+        states.find(|(name, _)| name.as_str() == state_name)
+    });
+    let Some((_, state)) = state else {
+        return false;
+    };
+    let steps: Vec<(&str, &str)> = match &state.kind {
+        StateKind::ContainerRun { name, image, .. } => vec![(name.as_str(), image.as_str())],
+        StateKind::ParallelContainerRun { steps, .. } => steps
+            .iter()
+            .map(|step| (step.name.as_str(), step.image.as_str()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let texts: Vec<&str> = match what {
+        Rendered::StepName => steps.iter().map(|(name, _)| *name).collect(),
+        Rendered::StepImage => steps.iter().map(|(_, image)| *image).collect(),
+        Rendered::Group => state
+            .concurrency
+            .iter()
+            .map(|concurrency| concurrency.group.as_str())
+            .collect(),
+        Rendered::ChildWorkflow => match &state.kind {
+            StateKind::Subworkflow { workflow_id, .. } => vec![workflow_id.as_str()],
+            _ => Vec::new(),
+        },
+    };
+    // A try holds its image named in full.
+    let in_full = |text: &str| {
+        what == Rendered::StepImage
+            && ImageName::parse(text).is_ok_and(|image| image.to_string() == value)
+    };
+    texts.iter().all(|text| !text.contains("{{"))
+        && texts.iter().any(|text| *text == value || in_full(text))
+}
+
 /// The run `execution` with every step of `workflow`, what its `events` say
 /// of each, and the `tries` of its containers. It holds none of the run's
-/// input, blackboard or outputs.
+/// input or blackboard as such. An `error`, and the `step` and `image` of a
+/// try, may hold what a step put out; [`is_told`] says when a try's do not.
 pub fn steps_view(
     execution: &WorkflowExecution,
     workflow: Option<&Workflow>,

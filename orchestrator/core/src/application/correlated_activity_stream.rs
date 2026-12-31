@@ -822,8 +822,12 @@ fn event_message(event: &DomainEvent) -> String {
                 )
             };
             // AEGIS ADR-141's Update of 2026-10-14, R1: what the reset
-            // removed, the first five named.
-            if *tree_reset == crate::domain::git_repo::TreeReset::None && removed.is_empty() {
+            // removed, the first five named. A row that holds the count and
+            // no names tells the count.
+            if *tree_reset == crate::domain::git_repo::TreeReset::None
+                && removed.is_empty()
+                && removed_count.is_none()
+            {
                 line
             } else {
                 let count = removed_count.unwrap_or(removed.len());
@@ -833,8 +837,8 @@ fn event_message(event: &DomainEvent) -> String {
                 } else {
                     String::new()
                 };
-                if count == 0 {
-                    format!("{line}; removed 0 paths")
+                if removed.is_empty() {
+                    format!("{line}; removed {count} paths")
                 } else {
                     format!("{line}; removed {count} paths ({named}{more})")
                 }
@@ -1887,6 +1891,14 @@ mod tests {
                     "repository_prepared".to_string(),
                     repository.clone(),
                     format!("Prepared repository app at /workspace/app: branch aegis/1234abcd created from {sha}; removed 0 paths"),
+                ),
+            ),
+            (
+                row(reset(Vec::new(), Some(2))),
+                (
+                    "repository_prepared".to_string(),
+                    repository.clone(),
+                    format!("Prepared repository app at /workspace/app: branch aegis/1234abcd created from {sha}; removed 2 paths"),
                 ),
             ),
             (
