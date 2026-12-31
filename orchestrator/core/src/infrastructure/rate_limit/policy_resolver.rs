@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! # Hierarchical Policy Resolver (ADR-072)
 //!
-//! Resolves the effective [`RateLimitPolicy`] for a request by walking the
-//! three-level override hierarchy:
+//! Resolves the effective [`RateLimitPolicy`] for a request, window by
+//! window (ADR-072 §4), from the three-level override hierarchy:
 //!
 //! 1. **User override** — `rate_limit_overrides WHERE user_id = ?`
 //! 2. **Tenant override** — `rate_limit_overrides WHERE tenant_id = ?`
 //! 3. **Tier default** — [`tier_defaults`] for the resolved [`ZaruTier`]
 //!
-//! The first level that produces at least one row wins for that resource type.
+//! The first level that names a window wins for that window. An override of
+//! one window leaves every other window at the level below, so a window is
+//! without a limit only when no level names it.
 //!
 //! A consumer user's tier is read from the store the `zaru_tier` claim is
 //! written from ([`EffectiveTierService::compute_effective_tier`]), through
@@ -49,6 +51,15 @@ use crate::domain::tenant::TenantId;
 use crate::infrastructure::repositories::{
     BillingRepository, PgMembershipRepository, PgTeamRepository, PostgresBillingRepository,
 };
+
+/// Every window a policy can name.
+const ALL_BUCKETS: [RateLimitBucket; 5] = [
+    RateLimitBucket::PerMinute,
+    RateLimitBucket::Hourly,
+    RateLimitBucket::Daily,
+    RateLimitBucket::Weekly,
+    RateLimitBucket::Monthly,
+];
 
 /// A consumer's tier from the orchestrator's database: the effective tier
 /// [`EffectiveTierService::compute_effective_tier`] computes, the value the
@@ -277,12 +288,12 @@ impl HierarchicalPolicyResolver {
         }
     }
 
-    /// Load override rows for a given user, returning `None` if no rows match.
+    /// The windows a user's override rows name for a resource.
     async fn load_user_overrides(
         &self,
         user_id: &str,
         resource_type_str: &str,
-    ) -> Result<Option<HashMap<RateLimitBucket, RateLimitWindow>>, RateLimitError> {
+    ) -> Result<HashMap<RateLimitBucket, RateLimitWindow>, RateLimitError> {
         let rows = sqlx::query(
             r#"
             SELECT bucket, limit_value, burst_value
@@ -296,15 +307,15 @@ impl HierarchicalPolicyResolver {
         .await
         .map_err(|e| RateLimitError::PolicyResolutionFailed(e.to_string()))?;
 
-        Self::rows_to_windows(&rows)
+        Ok(Self::rows_to_windows(&rows))
     }
 
-    /// Load override rows for a given tenant, returning `None` if no rows match.
+    /// The windows a tenant's override rows name for a resource.
     async fn load_tenant_overrides(
         &self,
         tenant_id: &str,
         resource_type_str: &str,
-    ) -> Result<Option<HashMap<RateLimitBucket, RateLimitWindow>>, RateLimitError> {
+    ) -> Result<HashMap<RateLimitBucket, RateLimitWindow>, RateLimitError> {
         let rows = sqlx::query(
             r#"
             SELECT bucket, limit_value, burst_value
@@ -318,18 +329,14 @@ impl HierarchicalPolicyResolver {
         .await
         .map_err(|e| RateLimitError::PolicyResolutionFailed(e.to_string()))?;
 
-        Self::rows_to_windows(&rows)
+        Ok(Self::rows_to_windows(&rows))
     }
 
-    /// Convert database rows into a bucket→window map.
-    /// Returns `None` when the row set is empty or contains no valid buckets.
+    /// Convert database rows into a bucket→window map. A row whose bucket is
+    /// not one of ours names no window.
     fn rows_to_windows(
         rows: &[sqlx::postgres::PgRow],
-    ) -> Result<Option<HashMap<RateLimitBucket, RateLimitWindow>>, RateLimitError> {
-        if rows.is_empty() {
-            return Ok(None);
-        }
-
+    ) -> HashMap<RateLimitBucket, RateLimitWindow> {
         let mut windows = HashMap::new();
         for row in rows {
             let bucket_str: String = row.get("bucket");
@@ -348,11 +355,7 @@ impl HierarchicalPolicyResolver {
             }
         }
 
-        if windows.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(windows))
-        }
+        windows
     }
 }
 
@@ -366,46 +369,41 @@ impl RateLimitPolicyResolver for HierarchicalPolicyResolver {
     ) -> Result<RateLimitPolicy, RateLimitError> {
         let resource_str = Self::resource_type_to_db(resource_type);
 
-        // 1. User-level override (highest priority)
-        if let Some(windows) = self
-            .load_user_overrides(&identity.sub, &resource_str)
-            .await?
-        {
-            return Ok(RateLimitPolicy {
-                resource_type: resource_type.clone(),
-                windows,
-            });
-        }
-
-        // 2. Tenant-level override
-        if let Some(windows) = self
+        // The tenant's windows, with the user's laid over them.
+        let mut windows = self
             .load_tenant_overrides(tenant_id.as_str(), &resource_str)
-            .await?
-        {
-            return Ok(RateLimitPolicy {
-                resource_type: resource_type.clone(),
-                windows,
-            });
+            .await?;
+        windows.extend(
+            self.load_user_overrides(&identity.sub, &resource_str)
+                .await?,
+        );
+
+        // A window neither names is the tier's. Overrides that name every
+        // window need no tier read.
+        if !ALL_BUCKETS.iter().all(|b| windows.contains_key(b)) {
+            let tier = self.tier_for(identity, tenant_id).await?;
+            let defaults = tier_defaults(&tier)
+                .into_iter()
+                .find(|p| p.resource_type == *resource_type);
+            for (bucket, window) in defaults.into_iter().flat_map(|p| p.windows) {
+                windows.entry(bucket).or_insert(window);
+            }
         }
 
-        // 3. Tier defaults (lowest priority)
-        let tier = self.tier_for(identity, tenant_id).await?;
-        let defaults = tier_defaults(&tier);
-        let policy = defaults
-            .into_iter()
-            .find(|p| p.resource_type == *resource_type)
-            .unwrap_or_else(|| RateLimitPolicy {
-                resource_type: resource_type.clone(),
-                windows: HashMap::new(),
-            });
-
-        Ok(policy)
+        Ok(RateLimitPolicy {
+            resource_type: resource_type.clone(),
+            windows,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::rate_limit::override_repository::{
+        CreateOverrideRequest, RateLimitOverrideRepository,
+    };
+    use crate::infrastructure::repositories::test_db::TestDb;
 
     #[test]
     fn claimed_tier_consumer_free() {
@@ -658,6 +656,107 @@ mod tests {
                 .unwrap(),
             ZaruTier::Enterprise
         );
+    }
+
+    async fn save(db: &TestDb, tenant: Option<&str>, user: Option<&str>, limits: &[(&str, i64)]) {
+        let repo = RateLimitOverrideRepository::new(db.pool.clone());
+        for (bucket, limit) in limits {
+            repo.upsert(&CreateOverrideRequest {
+                tenant_id: tenant.map(str::to_owned),
+                user_id: user.map(str::to_owned),
+                resource_type: "agent_execution".into(),
+                bucket: (*bucket).into(),
+                limit_value: *limit,
+                burst_value: None,
+            })
+            .await
+            .expect("save the override");
+        }
+    }
+
+    /// The limits of an agent execution, minute to month, in a tenant of
+    /// `tier` (an unreadable one for `Err`).
+    async fn limits(
+        db: &TestDb,
+        identity: &UserIdentity,
+        tier: Result<ZaruTier, ()>,
+    ) -> Vec<Option<u64>> {
+        let policy = HierarchicalPolicyResolver::new(db.pool.clone())
+            .with_tenant_tiers(Arc::new(FixedTenantTiers(tier)))
+            .resolve_policy(
+                identity,
+                &TenantId::consumer(),
+                &RateLimitResourceType::AgentExecution,
+            )
+            .await
+            .expect("resolve the policy");
+        [
+            RateLimitBucket::PerMinute,
+            RateLimitBucket::Hourly,
+            RateLimitBucket::Daily,
+            RateLimitBucket::Weekly,
+            RateLimitBucket::Monthly,
+        ]
+        .iter()
+        .map(|bucket| policy.windows.get(bucket).map(|w| w.limit))
+        .collect()
+    }
+
+    /// Each window is the user's override, else the tenant's, else the
+    /// tier's (ADR-072 §4, DEC-72 clause 2; aegis-architecture ITEM-320).
+    #[tokio::test]
+    async fn an_override_changes_only_the_window_it_names() {
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let [identity, _] = tenant_scoped_identities();
+        assert_eq!(
+            limits(&db, &identity, Ok(ZaruTier::Free)).await,
+            [Some(3), Some(5), Some(20), Some(80), Some(100)],
+            "no override: the tier's windows"
+        );
+
+        save(&db, Some("zaru-consumer"), None, &[("monthly", 9_000)]).await;
+        assert_eq!(
+            limits(&db, &identity, Ok(ZaruTier::Free)).await,
+            [Some(3), Some(5), Some(20), Some(80), Some(9_000)],
+            "a tenant's monthly override keeps the tier's other windows"
+        );
+
+        save(&db, None, Some(&identity.sub), &[("daily", 700)]).await;
+        assert_eq!(
+            limits(&db, &identity, Ok(ZaruTier::Free)).await,
+            [Some(3), Some(5), Some(700), Some(80), Some(9_000)],
+            "a user's daily override keeps the tenant's month and the tier's rest"
+        );
+        db.drop().await;
+    }
+
+    /// Overrides that name every window resolve with no tier to read.
+    #[tokio::test]
+    async fn overrides_of_every_window_need_no_tier() {
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let [identity, _] = tenant_scoped_identities();
+        save(
+            &db,
+            Some("zaru-consumer"),
+            None,
+            &[
+                ("per_minute", 1),
+                ("hourly", 2),
+                ("daily", 3),
+                ("weekly", 4),
+                ("monthly", 5),
+            ],
+        )
+        .await;
+        assert_eq!(
+            limits(&db, &identity, Err(())).await,
+            [Some(1), Some(2), Some(3), Some(4), Some(5)]
+        );
+        db.drop().await;
     }
 
     #[test]
