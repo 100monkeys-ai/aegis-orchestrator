@@ -316,6 +316,119 @@ fn agent_input_schema_does_not_validate_intent_field() {
     validate_agent_input(&schema, &input).unwrap();
 }
 
+// ---------------------------------------------------------------------------
+// input_schema in a manifest (ADR-092 D1 to D3)
+// ---------------------------------------------------------------------------
+
+/// The schema as the manifests below write it.
+fn declared_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "required": ["target"],
+        "properties": {
+            "target": { "type": "string", "description": "Where to deploy" },
+            "replicas": { "type": "integer" },
+            "ratio": { "type": "number" },
+            "dry_run": { "type": "boolean" },
+            "labels": { "type": "object" },
+            "hosts": { "type": "array", "items": { "type": "string" } }
+        }
+    })
+}
+
+fn agent_yaml(input_schema: &str) -> String {
+    format!(
+        r#"apiVersion: 100monkeys.ai/v1
+kind: Agent
+metadata:
+  name: schema-agent
+  version: "1.0.0"
+spec:
+  runtime:
+    language: python
+    version: "3.11"
+  task:
+    instruction: "Do something useful"
+{input_schema}"#
+    )
+}
+
+fn workflow_yaml(input_schema: &str) -> String {
+    format!(
+        r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: schema-workflow
+  version: "1.0.0"
+{input_schema}spec:
+  initial_state: START
+  states:
+    START:
+      kind: Agent
+      agent: coder-v1
+      input: "{{{{input}}}}"
+      transitions: []
+"#
+    )
+}
+
+/// An agent's `spec.input_schema` is the same after the manifest is written
+/// as YAML, and as the JSON the agent's row stores, and read back.
+#[test]
+fn an_agent_manifest_keeps_its_input_schema_through_a_round_trip() {
+    use aegis_orchestrator_core::domain::agent::AgentManifest;
+    use aegis_orchestrator_core::infrastructure::agent_manifest_parser::AgentManifestParser;
+
+    let yaml = agent_yaml(&format!("  input_schema: {}\n", declared_schema()));
+    let read = AgentManifestParser::parse_yaml(&yaml).expect("the manifest is valid");
+    assert_eq!(read.spec.input_schema, Some(declared_schema()));
+
+    let written = AgentManifestParser::to_yaml(&read).expect("the manifest is written");
+    let again = AgentManifestParser::parse_yaml(&written).expect("and read back");
+    assert_eq!(again.spec.input_schema, Some(declared_schema()));
+
+    let stored = serde_json::to_value(&read).expect("the manifest is stored as JSON");
+    let loaded: AgentManifest = serde_json::from_value(stored).expect("and loaded");
+    assert_eq!(loaded.spec.input_schema, Some(declared_schema()));
+}
+
+/// An agent manifest without the field is valid, and stays without it.
+#[test]
+fn an_agent_manifest_without_an_input_schema_stays_valid() {
+    use aegis_orchestrator_core::infrastructure::agent_manifest_parser::AgentManifestParser;
+
+    let read = AgentManifestParser::parse_yaml(&agent_yaml("")).expect("the manifest is valid");
+    assert_eq!(read.spec.input_schema, None);
+    let written = AgentManifestParser::to_yaml(&read).expect("the manifest is written");
+    assert!(!written.contains("input_schema"), "{written}");
+}
+
+/// A workflow's `metadata.input_schema` is the same after the manifest is
+/// written as YAML and read back.
+#[test]
+fn a_workflow_manifest_keeps_its_input_schema_through_a_round_trip() {
+    use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
+
+    let yaml = workflow_yaml(&format!("  input_schema: {}\n", declared_schema()));
+    let read = WorkflowParser::parse_yaml(&yaml).expect("the manifest is valid");
+    assert_eq!(read.metadata.input_schema, Some(declared_schema()));
+
+    let written = WorkflowParser::to_yaml(&read).expect("the manifest is written");
+    let again = WorkflowParser::parse_yaml(&written).expect("and read back");
+    assert_eq!(again.metadata.input_schema, Some(declared_schema()));
+}
+
+/// A workflow manifest without the field is valid, and stays without it.
+#[test]
+fn a_workflow_manifest_without_an_input_schema_stays_valid() {
+    use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
+
+    let read = WorkflowParser::parse_yaml(&workflow_yaml("")).expect("the manifest is valid");
+    assert_eq!(read.metadata.input_schema, None);
+    let written = WorkflowParser::to_yaml(&read).expect("the manifest is written");
+    assert!(!written.contains("input_schema"), "{written}");
+}
+
 /// Every tenant's own tier context, for a run no person started (AEGIS
 /// ADR-169 D2), as these tests read it.
 struct TenantTier;

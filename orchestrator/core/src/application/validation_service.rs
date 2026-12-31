@@ -333,35 +333,19 @@ impl ValidationService {
         // declared spec.input_schema properties.  The mapping is canonical across all
         // four built-in judge agents; any property not covered falls back to
         // request.context[property_name] if present.
-        let input = if let Some(schema) = &judge_agent.manifest.spec.input_schema {
-            let properties = schema
-                .get("properties")
-                .and_then(|p| p.as_object())
-                .cloned()
-                .unwrap_or_default();
-
-            let payload = judge_input_payload(&properties, &request, &judge_name);
-
-            ExecutionInput {
-                intent: None,
-                input: serde_json::Value::Object(payload),
-                workspace_volume_id: None,
-                workspace_volume_mount_path: None,
-                workspace_remote_path: None,
-                workflow_execution_id: attribution.workflow_execution_id,
-                attachments: Vec::new(),
-            }
-        } else {
-            // No input_schema declared — pass content directly as a plain string.
-            ExecutionInput {
-                intent: Some(request.criteria.clone()),
-                input: serde_json::Value::String(request.content.clone()),
-                workspace_volume_id: None,
-                workspace_volume_mount_path: None,
-                workspace_remote_path: None,
-                workflow_execution_id: attribution.workflow_execution_id,
-                attachments: Vec::new(),
-            }
+        let (intent, input) = judge_start_input(
+            judge_agent.manifest.spec.input_schema.as_ref(),
+            &request,
+            &judge_name,
+        );
+        let input = ExecutionInput {
+            intent,
+            input,
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: attribution.workflow_execution_id,
+            attachments: Vec::new(),
         };
 
         // Spawn as a child execution (ADR-016: judges are isolated peer agents),
@@ -390,6 +374,30 @@ impl ValidationService {
     ) -> Result<MultiJudgeConsensus> {
         compute_consensus_for_strategy(results, config)
     }
+}
+
+/// The intent and the input a judge is started with. A judge that declares a
+/// `spec.input_schema` gets one entry for each of its properties
+/// ([`judge_input_payload`]) and no intent; one that declares none gets the
+/// criteria as its intent and the content as plain text (ADR-092 D10).
+pub(crate) fn judge_start_input(
+    input_schema: Option<&serde_json::Value>,
+    request: &ValidationRequest,
+    judge_name: &str,
+) -> (Option<String>, serde_json::Value) {
+    let Some(schema) = input_schema else {
+        return (
+            Some(request.criteria.clone()),
+            serde_json::Value::String(request.content.clone()),
+        );
+    };
+    let properties = schema
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let payload = judge_input_payload(&properties, request, judge_name);
+    (None, serde_json::Value::Object(payload))
 }
 
 /// The input a judge run by [`ValidationService::validate_with_judges`] is
@@ -2378,8 +2386,8 @@ mod exit_code_pipeline_tests {
 #[cfg(test)]
 mod judge_input_contract_tests {
     use super::{
-        judge_could_not_start, judge_input_payload, judges_shortfall, multi_judge_input,
-        semantic_judge_input,
+        judge_could_not_start, judge_input_payload, judge_start_input, judges_shortfall,
+        multi_judge_input, semantic_judge_input,
     };
     use crate::domain::validation::{ValidationContext, ValidationRequest};
     use serde_json::{json, Value};
@@ -2487,6 +2495,45 @@ mod judge_input_contract_tests {
             .filter(|(_, v)| v.is_null())
             .map(|(k, _)| k.clone())
             .collect()
+    }
+
+    /// Each declared property is filled by its canonical name: the content,
+    /// the criteria, the judge's own name, and any other from the request's
+    /// context by its name (ADR-092 D10). One the context has not is left out.
+    #[test]
+    fn a_judges_declared_properties_are_filled_by_their_canonical_names() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "output": { "type": "string" },
+                "criteria": { "type": "string" },
+                "validation_context": { "type": "string" },
+                "exit_code": { "type": "integer" },
+                "stderr": { "type": "string" }
+            }
+        });
+        let request = request(Some(json!({ "exit_code": 3, "not_declared": true })));
+        let (intent, input) = judge_start_input(Some(&schema), &request, "my-judge");
+        assert_eq!(intent, None);
+        assert_eq!(
+            input,
+            json!({
+                "output": request.content,
+                "criteria": request.criteria,
+                "validation_context": "my-judge",
+                "exit_code": 3
+            })
+        );
+    }
+
+    /// A judge with no `input_schema` gets the criteria as its intent and the
+    /// content as it is (ADR-092 D10).
+    #[test]
+    fn a_judge_without_an_input_schema_gets_the_criteria_and_the_plain_content() {
+        let request = request(Some(json!({ "exit_code": 3 })));
+        let (intent, input) = judge_start_input(None, &request, "my-judge");
+        assert_eq!(intent.as_deref(), Some(request.criteria.as_str()));
+        assert_eq!(input, Value::String(request.content.clone()));
     }
 
     #[test]
