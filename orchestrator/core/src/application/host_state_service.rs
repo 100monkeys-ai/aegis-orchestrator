@@ -283,6 +283,14 @@ pub fn host_state_secret_path(tenant: &TenantId, path: &str) -> SecretPath {
 /// How long one edge may take to apply a state (packages, image pulls).
 const APPLY_DEADLINE: Duration = Duration::from_secs(600);
 
+/// How long a release waits for a hub whose daemon it has just replaced to
+/// take commands again. A daemon that starts with no record of the commands
+/// it took refuses them for about a minute.
+const REPLACED_HUB_LIMIT: Duration = Duration::from_secs(180);
+/// How often the hub is asked meanwhile, and how long it may take to answer.
+const REPLACED_HUB_POLL: Duration = Duration::from_secs(5);
+const REPLACED_HUB_ANSWER: Duration = Duration::from_secs(10);
+
 impl HostStateService {
     pub fn new(
         repo: Arc<dyn HostStateRepository>,
@@ -1345,8 +1353,10 @@ impl HostStateService {
     /// is reached as a spoke of a hub that is not itself: a daemon host
     /// through the spoke entry of the hub that reaches it now (for a hub
     /// ring member, the ring's effective hub, Update R3), and a daemon is
-    /// never the executor of its own replacement. Over a target, only live
-    /// daemons are replaced; a named host is released even while down. The
+    /// never the executor of its own replacement. A hub whose daemon this
+    /// release has replaced is used once it takes commands again. Over a
+    /// target, only live daemons are replaced; a named host is released even
+    /// while down. The
     /// run record names each host's executor in its `ssh_session`.
     pub async fn release_daemons(
         &self,
@@ -1437,8 +1447,22 @@ impl HostStateService {
                     continue;
                 }
             };
+            let through_replaced = released.contains(&spoke.hub);
             if !seen.insert(spoke.id) || spoke.daemon.is_some_and(|d| !released.insert(d)) {
                 continue;
+            }
+            if through_replaced {
+                if let Err(why) = self
+                    .replaced_hub_answers(tenant, spoke.hub, principal)
+                    .await
+                {
+                    run.hosts.push(HostRun {
+                        node_id: spoke.id.to_string(),
+                        error: Some(why),
+                        ..HostRun::default()
+                    });
+                    continue;
+                }
             }
             let host = self
                 .on_hub(
@@ -1453,6 +1477,49 @@ impl HostStateService {
         }
         run.failed_hosts = run.hosts.iter().filter(|h| !h.ok).count();
         Ok(run)
+    }
+
+    /// Wait until `hub`, whose daemon was just replaced, takes a command that
+    /// only reads. When it takes none within the limit, the sentence that
+    /// says so.
+    async fn replaced_hub_answers(
+        &self,
+        tenant: &TenantId,
+        hub: NodeId,
+        principal: &HostStatePrincipal,
+    ) -> Result<(), String> {
+        let limit = tokio::time::Instant::now() + REPLACED_HUB_LIMIT;
+        loop {
+            let asked = self
+                .dispatch_fleet_within(
+                    tenant,
+                    vec![hub],
+                    "host.facts",
+                    serde_json::json!({}),
+                    crate::domain::host_state::DEFAULT_HOST_CONTEXT,
+                    FleetMode::Sequential,
+                    FailurePolicy::FailFast,
+                    REPLACED_HUB_ANSWER,
+                    principal,
+                )
+                .await;
+            let why = match asked.map(|run| run.hosts.into_iter().next()) {
+                Ok(Some(host)) if host.ok => return Ok(()),
+                Ok(host) => host
+                    .and_then(|h| h.error)
+                    .unwrap_or_else(|| "it was not reached".into()),
+                Err(e) => e.to_string(),
+            };
+            if tokio::time::Instant::now() + REPLACED_HUB_POLL >= limit {
+                return Err(format!(
+                    "nothing was sent for this host: the daemon of its hub {hub} was replaced and \
+                     took no command within {} seconds ({why}); release this host by its name \
+                     once {hub} answers, or once another hub reaches it",
+                    REPLACED_HUB_LIMIT.as_secs()
+                ));
+            }
+            tokio::time::sleep(REPLACED_HUB_POLL).await;
+        }
     }
 
     /// The spoke a bootstrap may install on: a spoke of `tenant` that runs
@@ -1940,10 +2007,7 @@ impl HostStateService {
     }
 
     /// Run `tool` with `args` on the `resolved` edges of `tenant` under
-    /// `failure`. A daemon's refusal of an attested call is reported as
-    /// [`OLD_DAEMON`]. What a host says of its failure comes back as it was
-    /// sent: the caller, who knows the call's values, takes them out and cuts
-    /// it ([`errors_told`]).
+    /// `failure`.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_fleet_with(
         &self,
@@ -1954,6 +2018,38 @@ impl HostStateService {
         context: &str,
         mode: FleetMode,
         failure: FailurePolicy,
+        principal: &HostStatePrincipal,
+    ) -> Result<FleetRun, HostStateError> {
+        self.dispatch_fleet_within(
+            tenant,
+            resolved,
+            tool,
+            args,
+            context,
+            mode,
+            failure,
+            APPLY_DEADLINE,
+            principal,
+        )
+        .await
+    }
+
+    /// Run `tool` with `args` on the `resolved` edges of `tenant` under
+    /// `failure`, each edge within `deadline`. A daemon's refusal of an
+    /// attested call is reported as [`OLD_DAEMON`]. What a host says of its
+    /// failure comes back as it was sent: the caller, who knows the call's
+    /// values, takes them out and cuts it ([`errors_told`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_fleet_within(
+        &self,
+        tenant: &TenantId,
+        resolved: Vec<NodeId>,
+        tool: &str,
+        args: Value,
+        context: &str,
+        mode: FleetMode,
+        failure: FailurePolicy,
+        deadline: Duration,
         principal: &HostStatePrincipal,
     ) -> Result<FleetRun, HostStateError> {
         let args = crate::application::edge::json_value_to_prost_struct(args)
@@ -1969,7 +2065,7 @@ impl HostStateService {
             policy: FleetDispatchPolicy {
                 mode,
                 failure_policy: failure,
-                per_target_deadline: APPLY_DEADLINE,
+                per_target_deadline: deadline,
                 ..FleetDispatchPolicy::default()
             },
         };
@@ -3201,8 +3297,14 @@ mod tests {
             "the stopped hub's daemon is not live"
         );
         drop((gb, gc));
-        let by_b = seen_b.await.unwrap();
-        let by_c = seen_c.await.unwrap();
+        // A replaced hub is asked whether it answers before it is used.
+        let installs = |seen: Vec<(String, Value)>| -> Vec<(String, Value)> {
+            seen.into_iter()
+                .filter(|(tool, _)| tool == SSH_EDGE_INSTALL)
+                .collect()
+        };
+        let by_b = installs(seen_b.await.unwrap());
+        let by_c = installs(seen_c.await.unwrap());
         assert_eq!(by_c.len(), 1, "{by_c:?}");
         assert_eq!(by_c[0].1["spoke"]["daemon"], b.to_string(), "c replaces b");
         assert_eq!(by_b.len(), 1, "{by_b:?}");
@@ -3214,6 +3316,152 @@ mod tests {
                 "no daemon replaces itself"
             );
         }
+    }
+
+    /// What each hub of a test ring was sent: the hub, the tool, and whether
+    /// it took the command.
+    type Sent = Arc<parking_lot::Mutex<Vec<(NodeId, String, bool)>>>;
+
+    /// A ring of three connected hubs. A daemon that is replaced refuses
+    /// every command for `silence` from then on, as one does that starts with
+    /// no record of the commands it took.
+    async fn ring_whose_replaced_daemons_refuse(
+        w: &World,
+        tenant: &TenantId,
+        silence: Duration,
+    ) -> (Sent, Vec<crate::infrastructure::edge::EdgeConnectionGuard>) {
+        use crate::domain::edge_ring::{HubRingDeclaration, HubRingRepository};
+        let mut members = Vec::new();
+        for _ in 0..3 {
+            let e = hub_edge(tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
+            members.push(e.node_id);
+            w.edges.upsert(&e).await.unwrap();
+        }
+        for m in &members {
+            for h in members.iter().filter(|h| *h != m) {
+                let s = register_spoke_named(w, tenant, *h, &format!("{m}-via-{h}")).await;
+                w.spokes.set_daemon(tenant, &s.id, m).await.unwrap();
+            }
+        }
+        w.service
+            .put_secret(
+                tenant,
+                "ssh/appliance-1",
+                [("private_key".to_string(), KEY_MARKER.to_string())].into(),
+            )
+            .await
+            .unwrap();
+        let ring = HubRingDeclaration {
+            name: "platform".into(),
+            members: members.iter().map(|m| m.to_string()).collect(),
+            ..Default::default()
+        }
+        .validate(tenant, "user-1")
+        .unwrap();
+        w.rings
+            .create(&ring, &ring.initial_health(chrono::Utc::now()))
+            .await
+            .unwrap();
+
+        let sent = Sent::default();
+        let replaced: Arc<parking_lot::Mutex<HashMap<String, tokio::time::Instant>>> =
+            Arc::default();
+        let mut guards = Vec::new();
+        for hub in members {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(8);
+            guards.push(w.registry.register(hub, tx));
+            let pending = w.registry.pending().clone();
+            let (sent, replaced) = (sent.clone(), replaced.clone());
+            tokio::spawn(async move {
+                while let Some(EdgeCommand {
+                    command: Some(edge_command::Command::InvokeTool(inv)),
+                }) = rx.recv().await
+                {
+                    let args =
+                        crate::application::edge::prost_struct_to_json(inv.args.as_ref().unwrap());
+                    let ok = replaced
+                        .lock()
+                        .get(&hub.to_string())
+                        .is_none_or(|at| at.elapsed() >= silence);
+                    if let (true, Some(daemon)) = (ok, args["spoke"]["daemon"].as_str()) {
+                        replaced
+                            .lock()
+                            .insert(daemon.to_string(), tokio::time::Instant::now());
+                    }
+                    sent.lock().push((hub, inv.tool_name.clone(), ok));
+                    let refusal = |words: &str| if ok { String::new() } else { words.to_string() };
+                    pending.complete(
+                        &uuid::Uuid::parse_str(&inv.command_id).unwrap(),
+                        EdgeResult {
+                            ok,
+                            exit_code: 0,
+                            stdout: vec![],
+                            stderr: vec![],
+                            structured_result: None,
+                            error_kind: refusal("envelope_invalid"),
+                            error_message: refusal("the command may have run before"),
+                        },
+                    );
+                }
+            });
+        }
+        (sent, guards)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_waits_for_a_replaced_hub_before_it_goes_through_it() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let (sent, _guards) =
+            ring_whose_replaced_daemons_refuse(&w, &tenant, Duration::from_secs(60)).await;
+
+        let run = w
+            .service
+            .release_daemons(&tenant, &EdgeTarget::All, &release(), &principal())
+            .await
+            .unwrap();
+
+        assert_eq!(run.failed_hosts, 0, "{run:?}");
+        assert_eq!(run.hosts.len(), 3, "every member is replaced: {run:?}");
+        let installs: Vec<bool> = sent
+            .lock()
+            .iter()
+            .filter(|(_, tool, _)| tool == SSH_EDGE_INSTALL)
+            .map(|(_, _, taken)| *taken)
+            .collect();
+        assert_eq!(installs, [true, true, true], "each is sent once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_stops_with_the_hub_named_when_a_replaced_hub_does_not_come_back() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let (sent, _guards) =
+            ring_whose_replaced_daemons_refuse(&w, &tenant, Duration::from_secs(86_400)).await;
+        let began = tokio::time::Instant::now();
+
+        let run = w
+            .service
+            .release_daemons(&tenant, &EdgeTarget::All, &release(), &principal())
+            .await
+            .unwrap();
+
+        assert_eq!(run.failed_hosts, 1, "{run:?}");
+        assert!(
+            began.elapsed() < Duration::from_secs(300),
+            "the wait has a limit: {:?}",
+            began.elapsed()
+        );
+        let told = run.hosts.last().unwrap().error.clone().unwrap();
+        let sent = sent.lock();
+        let (hub, _, _) = sent.iter().find(|(_, _, taken)| !taken).unwrap();
+        assert!(told.contains(&hub.to_string()), "{told}");
+        assert!(told.contains("nothing was sent"), "{told}");
+        assert!(
+            sent.iter()
+                .all(|(_, tool, taken)| *taken || tool != SSH_EDGE_INSTALL),
+            "no release is sent through a hub that does not answer: {sent:?}"
+        );
     }
 
     #[tokio::test]
