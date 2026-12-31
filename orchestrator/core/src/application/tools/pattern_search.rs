@@ -25,6 +25,9 @@ const MOST_MATCHES: usize = 1_000;
 /// The most text the matches of one answer hold, in bytes.
 const MOST_BYTES: usize = 1024 * 1024;
 
+/// The most folders an answer names that could not be listed; it counts all.
+const MOST_PASSED_OVER_NAMED: usize = 20;
+
 /// How many characters of a line are shown.
 const LONGEST_SHOWN: usize = 2_000;
 
@@ -63,6 +66,9 @@ pub(super) struct Search {
     matching: Duration,
     matches: Vec<Value>,
     bytes: usize,
+    /// How many folders could not be listed, and the first of them.
+    passed_over: usize,
+    passed_over_named: Vec<String>,
     stopped: Option<&'static str>,
 }
 
@@ -89,6 +95,8 @@ impl Search {
             matching: Duration::ZERO,
             matches: Vec::new(),
             bytes: 0,
+            passed_over: 0,
+            passed_over_named: Vec::new(),
             stopped: None,
         })
     }
@@ -161,6 +169,14 @@ impl Search {
         }
     }
 
+    /// Note a `folder` that could not be listed: nothing in it was searched.
+    pub(super) fn pass_over(&mut self, folder: String) {
+        self.passed_over += 1;
+        if self.passed_over_named.len() < MOST_PASSED_OVER_NAMED {
+            self.passed_over_named.push(folder);
+        }
+    }
+
     /// Stop for a look that was not done, and keep what was found before it.
     fn cut_short(&mut self, why: NotDone) {
         self.stopped = Some(match why {
@@ -189,6 +205,8 @@ impl Search {
             "status": "success",
             "count": self.matches.len(),
             "matches": self.matches,
+            "skipped_folder_count": self.passed_over,
+            "skipped_folders": self.passed_over_named,
         });
         if let Some(why) = self.stopped {
             answer["stopped"] = Value::String(why.to_string());

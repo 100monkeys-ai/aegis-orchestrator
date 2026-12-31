@@ -996,7 +996,10 @@ async fn invoke_grep(
             .await
         {
             Ok(e) => e,
-            Err(_) => continue, // skip unreadable dirs
+            Err(_) => {
+                search.pass_over(current_dir);
+                continue;
+            }
         };
 
         for entry in entries {
@@ -1078,7 +1081,10 @@ async fn invoke_glob(
             .await
         {
             Ok(e) => e,
-            Err(_) => continue,
+            Err(_) => {
+                search.pass_over(current_dir);
+                continue;
+            }
         };
 
         let mut named = Vec::with_capacity(entries.len());
@@ -2094,6 +2100,38 @@ mod tests {
         assert!(found.to_string().len() < 1_200_000);
         let stopped = found["stopped"].as_str().expect("it says that it stopped");
         assert!(stopped.contains("more matches"), "{stopped}");
+    }
+
+    /// A search that could not list a folder says so and names it: without
+    /// that, "0 matches" reads as "it is not there".
+    #[tokio::test]
+    async fn a_search_names_the_folders_it_could_not_list() {
+        let mut fixture = edit_fixture("open/a.txt", b"needle\n").await;
+        let closed = fixture.on_disk("closed/b.txt");
+        std::fs::create_dir_all(closed.parent().expect("a parent")).expect("dirs");
+        std::fs::write(closed, b"needle\n").expect("written");
+
+        for (read, skipped) in [
+            (vec!["/**"], json!([])),
+            (vec!["/", "/open/**"], json!(["/closed"])),
+        ] {
+            fixture.context.policy.read = read.into_iter().map(String::from).collect();
+            let execution = fixture.context.execution_id;
+            let grep = json!({"path": "/workspace", "pattern": "needle"});
+            let glob = json!({"path": "/workspace", "pattern": "*.txt"});
+            for answer in [
+                invoke_grep(&grep, execution, &fixture.fsal, fixture.context.clone()).await,
+                invoke_glob(&glob, execution, &fixture.fsal, fixture.context.clone()).await,
+            ] {
+                let Ok(ToolInvocationResult::Direct(answer)) = answer else {
+                    panic!("a search answers directly");
+                };
+                let folders = skipped.as_array().expect("a list").len();
+                assert_eq!(answer["count"], 2 - folders, "{answer}");
+                assert_eq!(answer["skipped_folder_count"], folders, "{answer}");
+                assert_eq!(answer["skipped_folders"], skipped, "{answer}");
+            }
+        }
     }
 
     /// The refusal of a `fs.*` call naming a directory: the tool called and
