@@ -277,7 +277,15 @@ pub(crate) async fn webhook_handler(
     if let Some(sources) = state.webhook_sources.clone() {
         let tenants = sources.tenants_for(&source).await;
         if !tenants.is_empty() {
-            return registered_delivery(&state, sources, &source, &tenants, &headers, req).await;
+            return registered_delivery(
+                &DeliveryState::of(&state),
+                sources,
+                &source,
+                &tenants,
+                &headers,
+                req,
+            )
+            .await;
         }
     }
 
@@ -396,6 +404,31 @@ fn unregistered_source(source: &str) -> axum::response::Response {
 // ──────────────────────────────────────────────────────────────────────────────
 // Regression tests — Findings 4.12 / 4.32 (security-audits/002 §4.12, §4.32)
 // ──────────────────────────────────────────────────────────────────────────────
+/// What a delivery to a registered source is decided with, apart from the
+/// source itself: the daemon's own state, borrowed, so a test drives the
+/// whole path without an `AppState`.
+struct DeliveryState<'a> {
+    webhook_digests:
+        &'a Arc<dyn aegis_orchestrator_core::infrastructure::seal::nonce_store::NonceStore>,
+    webhook_deliveries:
+        &'a Arc<dyn aegis_orchestrator_core::infrastructure::seal::nonce_store::NonceStore>,
+    person_tiers:
+        &'a Option<Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>>,
+    start_workflow_execution_use_case:
+        &'a dyn aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionUseCase,
+}
+
+impl<'a> DeliveryState<'a> {
+    fn of(state: &'a AppState) -> Self {
+        Self {
+            webhook_digests: &state.webhook_digests,
+            webhook_deliveries: &state.webhook_deliveries,
+            person_tiers: &state.person_tiers,
+            start_workflow_execution_use_case: &*state.start_workflow_execution_use_case,
+        }
+    }
+}
+
 /// AEGIS ADR-157 D4: a delivery is accepted once. GitHub names each one in
 /// X-GitHub-Delivery; a source that names none is not checked. `Ok` carries
 /// the key a named delivery was recorded by, so a delivery that is then not
@@ -403,7 +436,7 @@ fn unregistered_source(source: &str) -> axum::response::Response {
 /// refusal to answer.
 #[allow(clippy::result_large_err)]
 async fn accept_once(
-    state: &AppState,
+    state: &DeliveryState<'_>,
     source: &str,
     tenant: &aegis_orchestrator_core::domain::shared_kernel::TenantId,
     headers: &HeaderMap,
@@ -445,7 +478,7 @@ async fn accept_once(
 /// run acts as the source's owner in the source's tenant, as a schedule's
 /// does, so a gated step waits for that person's approval.
 async fn registered_delivery(
-    state: &AppState,
+    state: &DeliveryState<'_>,
     sources: Arc<
         aegis_orchestrator_core::application::webhook_source_service::WebhookSourceService,
     >,
@@ -516,14 +549,13 @@ async fn settle_delivery(
 /// verified with: a source that has another secret by now starts nothing
 /// (aegis-architecture ITEM-506).
 async fn start_registered_delivery(
-    state: &AppState,
+    state: &DeliveryState<'_>,
     sources: &aegis_orchestrator_core::application::webhook_source_service::WebhookSourceService,
     read: &aegis_orchestrator_core::application::webhook_source_service::DeliverySources<'_>,
     source: &str,
     guard: &WebhookHmacGuard,
     headers: &HeaderMap,
 ) -> axum::response::Response {
-    use aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionUseCase as _;
     use aegis_orchestrator_core::application::webhook_source_service::WebhookSourceError;
     use aegis_orchestrator_core::domain::webhook_source::Delivery;
     let verified = read.verified(&guard.tenant_id, source, guard.key_version);
@@ -956,7 +988,7 @@ mod unregistered_source_tests {
         let start = src.find("async fn start_registered_delivery(").unwrap();
         let body = &src[start..];
         let read = body
-            .find("read.verified(&guard.tenant_id, source)")
+            .find("read.verified(&guard.tenant_id, source, ")
             .expect("the source is read");
         let left = body
             .find("sources.owner_left(&registered)")
@@ -1074,7 +1106,7 @@ mod request_auth_tests {
 
     /// Starts every run it is asked to, recording the tenant and workflow.
     #[derive(Default)]
-    struct Starts(std::sync::Mutex<Vec<(TenantId, String)>>);
+    pub(super) struct Starts(pub(super) std::sync::Mutex<Vec<(TenantId, String)>>);
 
     #[async_trait::async_trait]
     impl StartWorkflowExecutionUseCase for Starts {
@@ -1223,5 +1255,222 @@ mod request_auth_tests {
             ));
         }
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+}
+
+/// AEGIS ADR-157 clause 13: what a delivery to a registered source starts.
+/// The source, its stored secret, the signature check and the two records of
+/// accepted deliveries are the daemon's own; only the workflow start is
+/// recorded in place of a run.
+#[cfg(test)]
+mod registered_delivery_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use aegis_orchestrator_core::application::person_tier::PersonTiers;
+    use aegis_orchestrator_core::application::webhook_source_service::WebhookSourceService;
+    use aegis_orchestrator_core::domain::repository::RepositoryError;
+    use aegis_orchestrator_core::domain::tenant::TenantId;
+    use aegis_orchestrator_core::domain::webhook_source::{
+        WebhookSource, WebhookSourceRepository, WebhookSourceSpec,
+    };
+    use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+    use aegis_orchestrator_core::infrastructure::seal::nonce_store::{
+        InMemoryNonceStore, NonceStore,
+    };
+    use aegis_orchestrator_core::infrastructure::secrets_manager::{
+        SecretsManager, TestSecretStore,
+    };
+    use hmac::{Hmac, Mac};
+    use serde_json::{json, Value};
+    use sha2::Sha256;
+
+    use super::request_auth_tests::Starts;
+    use super::{registered_delivery, DeliveryState};
+    use crate::daemon::handlers::test_support::consumer;
+
+    const SOURCE: &str = "ci";
+    const BODY: &str = r#"{"ref":"refs/heads/main"}"#;
+
+    /// The registry, holding at most one source.
+    #[derive(Default)]
+    struct OneSource(Mutex<Option<WebhookSource>>);
+
+    impl OneSource {
+        fn held(&self, name: &str) -> Option<WebhookSource> {
+            let source = self.0.lock().unwrap().clone();
+            source.filter(|source| source.name == name)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WebhookSourceRepository for OneSource {
+        async fn prepare_secret(
+            &self,
+            _: &TenantId,
+            _: &str,
+            _: uuid::Uuid,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+        async fn save(
+            &self,
+            source: &WebhookSource,
+            _: Option<&WebhookSource>,
+        ) -> Result<bool, RepositoryError> {
+            *self.0.lock().unwrap() = Some(source.clone());
+            Ok(true)
+        }
+        async fn get(
+            &self,
+            tenant: &TenantId,
+            name: &str,
+        ) -> Result<Option<WebhookSource>, RepositoryError> {
+            Ok(self.held(name).filter(|source| source.tenant_id == *tenant))
+        }
+        async fn list(&self, _: &TenantId) -> Result<Vec<WebhookSource>, RepositoryError> {
+            unreachable!("a delivery lists no sources")
+        }
+        async fn delete(&self, _: &WebhookSource) -> Result<bool, RepositoryError> {
+            unreachable!("a delivery deletes no source")
+        }
+        async fn tenants_for(&self, name: &str) -> Result<Vec<TenantId>, RepositoryError> {
+            Ok(self.held(name).map(|s| s.tenant_id).into_iter().collect())
+        }
+    }
+
+    /// A node on which alice registered [`SOURCE`] for the workflow `triage`.
+    struct Node {
+        sources: Arc<WebhookSourceService>,
+        secret: String,
+        digests: Arc<dyn NonceStore>,
+        deliveries: Arc<dyn NonceStore>,
+        person_tiers: Option<Arc<dyn PersonTiers>>,
+        starts: Starts,
+    }
+
+    impl Node {
+        async fn with_a_source() -> Self {
+            let sources = Arc::new(WebhookSourceService::new(
+                Arc::new(OneSource::default()),
+                Arc::new(SecretsManager::from_store(
+                    Arc::new(TestSecretStore::new()),
+                    Arc::new(EventBus::new(16)),
+                )),
+            ));
+            let alice = TenantId::for_consumer_user("alice").expect("per-user tenant id");
+            let spec: WebhookSourceSpec =
+                serde_json::from_value(json!({ "workflow": "triage" })).unwrap();
+            let (_, secret) = sources
+                .register(&alice, SOURCE, spec, &consumer("alice"))
+                .await
+                .expect("alice registers the source");
+            let day = Duration::from_secs(24 * 3600);
+            Self {
+                sources,
+                secret: secret.expect("a new source's secret is answered once"),
+                digests: Arc::new(InMemoryNonceStore::with_ttl(day)),
+                deliveries: Arc::new(InMemoryNonceStore::with_ttl(day)),
+                person_tiers: None,
+                starts: Starts::default(),
+            }
+        }
+
+        /// Sends `body` signed with `secret`, named `id` in
+        /// X-GitHub-Delivery when there is one; the answer's status and its
+        /// JSON.
+        async fn deliver(&self, secret: &str, body: &str, id: Option<&str>) -> (u16, Value) {
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(body.as_bytes());
+            let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+            let mut request = axum::extract::Request::builder()
+                .method("POST")
+                .uri(format!("/v1/webhooks/{SOURCE}"))
+                .header("X-Hub-Signature-256", signature);
+            if let Some(id) = id {
+                request = request.header("X-GitHub-Delivery", id);
+            }
+            let request = request
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let headers = request.headers().clone();
+            let state = DeliveryState {
+                webhook_digests: &self.digests,
+                webhook_deliveries: &self.deliveries,
+                person_tiers: &self.person_tiers,
+                start_workflow_execution_use_case: &self.starts,
+            };
+            let tenants = self.sources.tenants_for(SOURCE).await;
+            let answer = registered_delivery(
+                &state,
+                self.sources.clone(),
+                SOURCE,
+                &tenants,
+                &headers,
+                request,
+            )
+            .await;
+            let status = answer.status().as_u16();
+            let bytes = axum::body::to_bytes(answer.into_body(), 65_536)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        }
+
+        fn started(&self) -> Vec<(TenantId, String)> {
+            self.starts.0.lock().unwrap().clone()
+        }
+    }
+
+    /// A signed delivery starts its source's workflow in the source's
+    /// workspace. Sent again it answers 409 and starts nothing: under the
+    /// same delivery id, under another, under none, and when the id comes
+    /// back on another signed body.
+    #[tokio::test]
+    async fn a_delivery_sent_again_starts_no_second_run() {
+        let node = Node::with_a_source().await;
+        let alice = TenantId::for_consumer_user("alice").expect("per-user tenant id");
+        let first = vec![(alice, "triage".to_string())];
+
+        let (status, answer) = node.deliver(&node.secret, BODY, Some("d-1")).await;
+        assert_eq!(status, 202, "{answer}");
+        assert_eq!(answer["workflow"], "triage");
+        assert_eq!(node.started(), first);
+
+        let another = r#"{"ref":"refs/heads/other"}"#;
+        for (case, body, id) in [
+            ("the same delivery", BODY, Some("d-1")),
+            ("the same body under another id", BODY, Some("d-2")),
+            ("the same body under no id", BODY, None),
+            ("the same id on another body", another, Some("d-1")),
+        ] {
+            let (status, answer) = node.deliver(&node.secret, body, id).await;
+            assert_eq!(status, 409, "{case}: {answer}");
+            assert_eq!(answer["error"], "replayed_delivery", "{case}");
+            assert_eq!(node.started(), first, "{case} started a run");
+        }
+
+        // What is new still starts: the records hold deliveries, not sources.
+        let (status, answer) = node.deliver(&node.secret, another, Some("d-3")).await;
+        assert_eq!(status, 202, "{answer}");
+        assert_eq!(node.started().len(), 2);
+    }
+
+    /// A delivery signed with another secret answers 401 and starts nothing.
+    /// It is not recorded either, so the sender's own delivery of the same
+    /// body and id is taken as new.
+    #[tokio::test]
+    async fn a_delivery_signed_with_another_secret_starts_no_run() {
+        let node = Node::with_a_source().await;
+
+        let (status, answer) = node.deliver("another-secret", BODY, Some("d-1")).await;
+        assert_eq!(status, 401, "{answer}");
+        assert_eq!(answer["error"], "invalid_signature");
+        assert!(node.started().is_empty(), "a refused delivery started a run");
+
+        let (status, answer) = node.deliver(&node.secret, BODY, Some("d-1")).await;
+        assert_eq!(status, 202, "{answer}");
+        assert_eq!(node.started().len(), 1);
     }
 }
