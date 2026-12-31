@@ -103,7 +103,9 @@ pub async fn keyed_by_files(
         .file_digests(tenant, run, &files)
         .await
         .map_err(|e| match e {
-            RunTreeError::Refused(sentence) | RunTreeError::Failed(sentence) => sentence,
+            RunTreeError::Refused(sentence)
+            | RunTreeError::Unavailable(sentence)
+            | RunTreeError::Failed(sentence) => sentence,
         })?;
     Ok(StepCache {
         key: with_hashes(&cache.key, &digests)?,

@@ -339,6 +339,24 @@ async fn a_token_exchanged_on_one_member_is_refused_as_replayed_on_another() {
     db.remove().await;
 }
 
+/// A pair let go can be claimed again; the issuer's others stay claimed.
+#[tokio::test]
+async fn a_released_guard_row_can_be_claimed_again() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let issuer = register(&db).await;
+    let store = PostgresSubjectJtiStore::new(db.pool.clone());
+    let until = chrono::Utc::now() + chrono::Duration::seconds(300);
+    for jti in ["let-go", "spent"] {
+        assert!(store.claim(issuer, jti, until).await.unwrap());
+    }
+    store.release(issuer, "let-go").await.unwrap();
+    assert!(store.claim(issuer, "let-go", until).await.unwrap());
+    assert!(!store.claim(issuer, "spent", until).await.unwrap());
+    db.remove().await;
+}
+
 #[tokio::test]
 async fn the_sweep_deletes_only_expired_guard_rows() {
     let Some(db) = TestDb::create().await else {

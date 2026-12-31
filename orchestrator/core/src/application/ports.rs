@@ -56,6 +56,19 @@ pub enum WorkflowWorkerUnavailable {
     NotReady,
 }
 
+/// The workflow engine could not be reached, or did not answer in time, for
+/// a start (AEGIS ADR-173, Update `retryable-2026-12-23`, X2). It says
+/// nothing about the run or its workflow, so the same start can succeed
+/// later.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct WorkflowEngineUnavailable {
+    pub reason: String,
+    /// Whether the start was sent, so that the engine may have the run
+    /// although its answer was lost.
+    pub may_have_started: bool,
+}
+
 #[async_trait]
 pub trait WorkflowEnginePort: Send + Sync {
     async fn register_workflow(

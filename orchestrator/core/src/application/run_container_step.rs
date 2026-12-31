@@ -2352,7 +2352,7 @@ impl RunContainerStepUseCase {
                 .await
                 .map_err(|e| match e {
                     RunTreeError::Refused(sentence) => RunContainerStepError::Refused(sentence),
-                    RunTreeError::Failed(e) => {
+                    RunTreeError::Unavailable(e) | RunTreeError::Failed(e) => {
                         RunContainerStepError::Step(ContainerStepError::VolumeMountFailed {
                             volume: RUN_TREE_VOLUME.to_string(),
                             error: e,

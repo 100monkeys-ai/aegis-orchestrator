@@ -768,10 +768,20 @@ pub enum RunTreeError {
     /// A refusal in its own sentence.
     #[error("{0}")]
     Refused(String),
+    /// The tree's host did not answer, answered 5xx or is limiting calls:
+    /// the same call can succeed later.
+    #[error("{0}")]
+    Unavailable(String),
     /// A failure of the node.
     #[error("{0}")]
     Failed(String),
 }
+
+/// A start whose tree was not copied for [`RunTreeError::Unavailable`], in
+/// its sentence (AEGIS ADR-173, Update `retryable-2026-12-23`, X2).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct TreeHostUnavailable(pub String);
 
 /// Where the files of a run's tree are read for an edge host that runs its
 /// containers (AEGIS ADR-117, Update of 2026-12-23, item 5): the host is

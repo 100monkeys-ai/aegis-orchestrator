@@ -348,7 +348,7 @@ impl ToolInvocationService {
             .await?
         {
             Ok(goal_id) => goal_id,
-            Err(refused) => return Ok(refused),
+            Err(refused) => return Ok(goal_refusal(refused)),
         };
         let name = args
             .get("name")
@@ -401,16 +401,7 @@ impl ToolInvocationService {
                     ));
                 }
                 Ok(Claim::InFlight(run)) => {
-                    let mut answer = serde_json::json!({
-                        "tool": "aegis.workflow.run",
-                        "code": "in_flight",
-                        "error": "A run with this idempotency key is still starting. Call again in a moment.",
-                        "retryable": true,
-                    });
-                    if let Some(run) = run {
-                        self.name_run(&mut answer, &run.0.to_string());
-                    }
-                    return Ok(ToolInvocationResult::Direct(answer));
+                    return Ok(ToolInvocationResult::Direct(self.in_flight_answer(run)));
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "the receipts of aegis.workflow.run's keys could not be read");
@@ -437,18 +428,29 @@ impl ToolInvocationService {
             None => starting.await,
         };
         if let Some(hold) = &hold {
+            use crate::application::stimulus_router::FailedStart;
             // A started run completes its key; a call that started nothing
             // lets it go (U3).
             match &run {
                 Ok((_, Some((execution, workflow)))) => hold.complete(execution, workflow).await,
-                _ => {
-                    if let Some((execution, workflow)) = hold.fail(workflows).await {
+                _ => match hold.fail(workflows).await {
+                    FailedStart::Started {
+                        execution,
+                        workflow,
+                    } => {
                         tracing::warn!(execution, "a start failed after its run started");
                         return Ok(ToolInvocationResult::Direct(
                             self.run_answer(&execution, Some(&workflow)),
                         ));
                     }
-                }
+                    FailedStart::NotStarted => {}
+                    FailedStart::Unknown(execution) => {
+                        tracing::warn!(execution = %execution.0, "a start failed and its run may be there");
+                        return Ok(ToolInvocationResult::Direct(
+                            self.in_flight_answer(Some(execution)),
+                        ));
+                    }
+                },
             }
         }
         let (answer, _) = run?;
@@ -467,6 +469,20 @@ impl ToolInvocationService {
             answer["workflow"] = Value::from(workflow);
         }
         self.name_run(&mut answer, execution_id);
+        answer
+    }
+
+    /// `aegis.workflow.run`'s answer while its key is still starting `run`,
+    /// or the engine cannot yet speak for it.
+    fn in_flight_answer(&self, run: Option<crate::domain::execution::ExecutionId>) -> Value {
+        let mut answer = refusal_answer(
+            "in_flight",
+            "A run with this idempotency key is still starting. Call again in a moment."
+                .to_string(),
+        );
+        if let Some(run) = run {
+            self.name_run(&mut answer, &run.0.to_string());
+        }
         answer
     }
 
@@ -669,7 +685,15 @@ impl ToolInvocationService {
                         answer["retryable"] = Value::from(passes);
                         Ok((answer, None))
                     }
-                    None => refused("workflow_not_started", sentence),
+                    None => refused(
+                        crate::application::stimulus_router::start_failure_code(
+                            &e,
+                            // A key's run was asked for before this is
+                            // answered: one that may be there is in flight.
+                            hold.is_some(),
+                        ),
+                        sentence,
+                    ),
                 }
             }
         }
@@ -2883,6 +2907,22 @@ fn refusal_answer(code: &str, sentence: String) -> Value {
     })
 }
 
+/// A goal's refusal of `aegis.workflow.run`, with the word it answers as
+/// `error` as its code too (ADR-173, Update of 2026-12-23, X1).
+fn goal_refusal(refused: ToolInvocationResult) -> ToolInvocationResult {
+    match refused {
+        ToolInvocationResult::Direct(mut answer) => {
+            if let Some(code) = answer["error"].as_str().map(str::to_string) {
+                answer["retryable"] =
+                    Value::from(crate::application::stimulus_router::retryable(&code));
+                answer["code"] = Value::from(code);
+            }
+            ToolInvocationResult::Direct(answer)
+        }
+        other => other,
+    }
+}
+
 /// What an `aegis.workflow.run` call asks for: a workflow by name and
 /// version, or an inline spec under `<name>@<sha256>` (AEGIS ADR-173 U1),
 /// and the (source, idempotency key) it holds one run under (U3).
@@ -3407,6 +3447,8 @@ mod workflow_run_tests {
         fail: StdMutex<Option<String>>,
         /// The rate limit every start is refused by, when set.
         limited: StdMutex<Option<crate::domain::rate_limit::RateLimitExceeded>>,
+        /// The typed failure of every start, when set.
+        broken: StdMutex<Option<fn() -> anyhow::Error>>,
     }
 
     #[async_trait::async_trait]
@@ -3422,6 +3464,9 @@ mod workflow_run_tests {
             }
             if let Some(reason) = self.fail.lock().unwrap().clone() {
                 anyhow::bail!(reason);
+            }
+            if let Some(error) = *self.broken.lock().unwrap() {
+                return Err(error());
             }
             let workflow_id = request.workflow_id.clone();
             let workflow = format!(
@@ -4186,6 +4231,58 @@ mod workflow_run_tests {
             }))
             .await;
         assert_eq!(answer["code"], "invalid_run", "{answer}");
+    }
+
+    /// X2: a start whose tree's host or whose engine did not answer has its
+    /// own code, can be called again, and lets its key go.
+    #[tokio::test]
+    async fn a_start_stopped_by_a_part_that_did_not_answer_can_be_called_again() {
+        let causes: [(fn() -> anyhow::Error, &str); 2] = [
+            (
+                || crate::domain::run_tree::TreeHostUnavailable("no answer".to_string()).into(),
+                "repository_unavailable",
+            ),
+            (
+                || {
+                    crate::application::ports::WorkflowEngineUnavailable {
+                        reason: "no answer".to_string(),
+                        may_have_started: false,
+                    }
+                    .into()
+                },
+                "engine_unavailable",
+            ),
+        ];
+        for (cause, code) in causes {
+            let h = harness();
+            *h.starts.broken.lock().unwrap() = Some(cause);
+            let answer = h.workflow_run(inline("k1")).await;
+            assert_eq!(answer["code"], code, "{answer}");
+            assert_eq!(answer["retryable"], true, "{answer}");
+            assert_eq!(
+                answer["error"], "Failed to start workflow: no answer",
+                "{answer}"
+            );
+            *h.starts.broken.lock().unwrap() = None;
+            let started = h.workflow_run(inline("k1")).await;
+            assert_eq!(started["status"], "started", "{started}");
+        }
+    }
+
+    /// X1: a run refused for its goal carries the goal's word as its code.
+    #[tokio::test]
+    async fn a_run_refused_for_its_goal_answers_a_code() {
+        let h = harness();
+        let closed = h.goal_create().await;
+        h.goal_cancel(closed).await;
+        let answer = h
+            .workflow_run(json!({ "name": "email-outreach", "goal_id": closed.to_string() }))
+            .await;
+        assert_eq!(answer["error"], "goal_not_open", "{answer}");
+        assert_eq!(answer["code"], "goal_not_open", "{answer}");
+        assert_eq!(answer["retryable"], false, "{answer}");
+        assert!(answer["message"].is_string(), "{answer}");
+        assert_eq!(h.created(), 0);
     }
 
     /// ADR-072 section 9: a start a rate limit refuses answers the limit and

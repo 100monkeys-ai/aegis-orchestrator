@@ -52,6 +52,17 @@ impl SubjectJtiStore for PostgresSubjectJtiStore {
         Ok(inserted == 1)
     }
 
+    async fn release(&self, issuer_id: Uuid, jti: &str) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "DELETE FROM workload_identity_subject_jtis WHERE issuer_id = $1 AND jti = $2",
+        )
+        .bind(issuer_id)
+        .bind(jti)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn delete_expired(&self, now: DateTime<Utc>) -> Result<u64, RepositoryError> {
         Ok(
             sqlx::query("DELETE FROM workload_identity_subject_jtis WHERE expires_at <= $1")

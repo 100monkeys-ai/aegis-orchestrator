@@ -769,9 +769,7 @@ impl StandardStartWorkflowExecutionUseCase {
         input: &serde_json::Value,
     ) -> Result<Vec<crate::domain::run_tree::RunTree>> {
         use crate::domain::execution::ExecutionError;
-        use crate::domain::run_tree::{
-            parse_requested_trees, RunTreeError, NO_TREE_SERVICE, TREES_INPUT_KEY,
-        };
+        use crate::domain::run_tree::{parse_requested_trees, NO_TREE_SERVICE, TREES_INPUT_KEY};
         let refused = |sentence: String| anyhow::Error::new(ExecutionError::Refused(sentence));
         let requested = match input.get(TREES_INPUT_KEY) {
             None => return Ok(Vec::new()),
@@ -806,10 +804,7 @@ impl StandardStartWorkflowExecutionUseCase {
                 trees
                     .pin_lane(tenant_id, person.as_deref(), run.0, &contexts, tree)
                     .await
-                    .map_err(|e| match e {
-                        RunTreeError::Refused(sentence) => refused(sentence),
-                        RunTreeError::Failed(e) => anyhow::anyhow!("{e}"),
-                    })?,
+                    .map_err(tree_error)?,
             );
         }
         Ok(pinned)
@@ -834,7 +829,7 @@ impl StandardStartWorkflowExecutionUseCase {
     ) -> Result<ExecutionTokenGuard> {
         use crate::domain::execution::ExecutionError;
         use crate::domain::execution_token::declared_reach;
-        use crate::domain::run_tree::{RunTreeError, NO_TREE_SERVICE};
+        use crate::domain::run_tree::NO_TREE_SERVICE;
         let unarmed = ExecutionTokenGuard { armed: None };
         let Some(tree) = requested.first() else {
             return Ok(unarmed);
@@ -896,12 +891,7 @@ impl StandardStartWorkflowExecutionUseCase {
                     .await
             }
         };
-        minted.map_err(|e| match e {
-            RunTreeError::Refused(sentence) => {
-                anyhow::Error::new(ExecutionError::Refused(sentence))
-            }
-            RunTreeError::Failed(e) => anyhow::anyhow!("{e}"),
-        })?;
+        minted.map_err(tree_error)?;
         Ok(ExecutionTokenGuard {
             armed: Some(ArmedExecutionToken {
                 tokens: tokens.clone(),
@@ -933,7 +923,7 @@ impl StandardStartWorkflowExecutionUseCase {
         requested: Vec<crate::domain::run_tree::RunTree>,
     ) -> Result<()> {
         use crate::domain::execution::ExecutionError;
-        use crate::domain::run_tree::{RunTreeError, NO_TREE_SERVICE, TREES_INPUT_KEY};
+        use crate::domain::run_tree::{NO_TREE_SERVICE, TREES_INPUT_KEY};
         use crate::domain::workflow::StateKind;
         if requested.is_empty() {
             return Ok(());
@@ -976,12 +966,7 @@ impl StandardStartWorkflowExecutionUseCase {
                     .await
             }
         };
-        let filled = filled.map_err(|e| match e {
-            RunTreeError::Refused(sentence) => {
-                anyhow::Error::new(ExecutionError::Refused(sentence))
-            }
-            RunTreeError::Failed(e) => anyhow::anyhow!("{e}"),
-        })?;
+        let filled = filled.map_err(tree_error)?;
         if let serde_json::Value::Object(map) = input {
             map.insert(TREES_INPUT_KEY.to_string(), serde_json::to_value(&filled)?);
         }
@@ -1953,7 +1938,10 @@ impl StandardStartWorkflowExecutionUseCase {
         let engine = {
             let lock = self.workflow_engine.read().await;
             lock.clone()
-                .ok_or_else(|| anyhow::anyhow!("Workflow engine not connected yet"))?
+                .ok_or_else(|| crate::application::ports::WorkflowEngineUnavailable {
+                    reason: "Workflow engine not connected yet".to_string(),
+                    may_have_started: false,
+                })?
         };
 
         // What was prepared above can have taken minutes. A machine that was
@@ -2078,6 +2066,19 @@ impl StandardStartWorkflowExecutionUseCase {
             status: "running".to_string(),
             started_at: Utc::now(),
         })
+    }
+}
+
+/// The error of a start whose tree was not read, or whose token was not
+/// given: a refusal, a host that may answer later, or any other failure.
+fn tree_error(e: crate::domain::run_tree::RunTreeError) -> anyhow::Error {
+    use crate::domain::run_tree::{RunTreeError, TreeHostUnavailable};
+    match e {
+        RunTreeError::Refused(sentence) => {
+            crate::domain::execution::ExecutionError::Refused(sentence).into()
+        }
+        RunTreeError::Unavailable(sentence) => TreeHostUnavailable(sentence).into(),
+        RunTreeError::Failed(sentence) => anyhow::Error::msg(sentence),
     }
 }
 
@@ -3592,6 +3593,10 @@ mod tests {
         assert!(err
             .to_string()
             .contains("Workflow engine not connected yet"));
+        let engine = err
+            .downcast_ref::<crate::application::ports::WorkflowEngineUnavailable>()
+            .expect("an engine that is not there is told from any other failure");
+        assert!(!engine.may_have_started, "nothing was sent");
 
         let active = execution_repo
             .find_active_for_tenant(&TenantId::consumer())

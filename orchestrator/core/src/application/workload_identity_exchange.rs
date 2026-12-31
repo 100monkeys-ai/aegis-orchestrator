@@ -23,7 +23,10 @@
 //!
 //! A refusal once the issuer is known is audited to the tenant; one before
 //! it (bad parameters, an unknown tenant or issuer) is logged at `info`.
-//! Every 400 counts against the client address's refusal budget.
+//! Every 400 counts against the client address's refusal budget. A refusal
+//! that can pass ([`RefusalReason::retryable`]) lets the token's `(issuer,
+//! jti)` go, so the same call sent again is not refused as a replay (AEGIS
+//! ADR-173, Update `retryable-2026-12-23`).
 //!
 //! [`MachineTokenVerifier`] is how the routes that accept a machine token
 //! check one: its signature through Transit, `typ`, `aud`, `iss`, `exp`,
@@ -91,6 +94,9 @@ struct Trail {
     unmatched_claim: Option<String>,
     binding: Option<Binding>,
     issued_jti: Option<String>,
+    /// The issuer and `jti` this exchange itself recorded in the replay
+    /// guard.
+    claimed: Option<(Uuid, String)>,
 }
 
 /// The exchange.
@@ -147,6 +153,29 @@ impl TokenExchangeService {
         body: &[u8],
         client: IpAddr,
     ) -> Result<ExchangeGrant, ExchangeRefusal> {
+        let mut trail = Trail::default();
+        let answer = self
+            .exchange_once(content_type, body, client, &mut trail)
+            .await;
+        if let (Err(refusal), Some((issuer_id, jti))) = (&answer, &trail.claimed) {
+            if refusal.reason.retryable() {
+                if let Err(e) = self.jtis.release(*issuer_id, jti).await {
+                    tracing::warn!(error = %e, "a token that was not exchanged stays spent");
+                }
+            }
+        }
+        answer
+    }
+
+    /// One exchange, its audit row written; `trail` gathers what is known of
+    /// it.
+    async fn exchange_once(
+        &self,
+        content_type: Option<&str>,
+        body: &[u8],
+        client: IpAddr,
+        trail: &mut Trail,
+    ) -> Result<ExchangeGrant, ExchangeRefusal> {
         if self.limits.client_held(client) {
             tracing::info!(
                 client = %client,
@@ -154,8 +183,7 @@ impl TokenExchangeService {
             );
             return Err(ExchangeRefusal::new(RefusalReason::RateLimited));
         }
-        let mut trail = Trail::default();
-        match self.decide(content_type, body, &mut trail).await {
+        match self.decide(content_type, body, trail).await {
             Ok(grant) => {
                 let Some(issuer) = trail.issuer.as_ref() else {
                     return Err(ExchangeRefusal::new(RefusalReason::ExchangeUnavailable));
@@ -163,7 +191,7 @@ impl TokenExchangeService {
                 let row = audit_row(
                     WorkloadAuditAction::TokenExchanged,
                     issuer,
-                    &trail,
+                    trail,
                     "issued",
                 );
                 if let Err(e) = self.audit.append(&row).await {
@@ -181,7 +209,7 @@ impl TokenExchangeService {
                         let row = audit_row(
                             WorkloadAuditAction::ExchangeRefused,
                             issuer,
-                            &trail,
+                            trail,
                             refusal.reason.code(),
                         );
                         if let Err(e) = self.audit.append(&row).await {
@@ -309,7 +337,7 @@ impl TokenExchangeService {
         let guard_until =
             chrono::DateTime::from_timestamp(exp + REPLAY_MARGIN_SECONDS, 0).ok_or(TokenExpired)?;
         match self.jtis.claim(issuer.id, jti, guard_until).await {
-            Ok(true) => {}
+            Ok(true) => trail.claimed = Some((issuer.id, jti.to_string())),
             Ok(false) => return Err(TokenReplayed.into()),
             Err(e) => return Err(unavailable("the replay guard", &e)),
         }

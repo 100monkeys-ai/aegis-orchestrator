@@ -811,6 +811,61 @@ async fn a_tree_copy_waits_out_carbon_forges_call_limit() {
     assert_eq!(started.temporal.len(), 1, "the run started once");
 }
 
+/// Whether `started` failed because its tree's host did not answer.
+fn host_did_not_answer(started: &Started) -> bool {
+    let Err(e) = &started.answer else {
+        panic!("a start whose tree was not copied started");
+    };
+    assert!(started.temporal.is_empty(), "a failed start ran");
+    e.downcast_ref::<aegis_orchestrator_core::domain::run_tree::TreeHostUnavailable>()
+        .is_some()
+}
+
+/// AEGIS ADR-173, Update `retryable-2026-12-23`, X2: a start whose tree was
+/// not copied because Carbon Forge did not answer, answered 5xx or limited
+/// its calls past every wait is told from one Carbon Forge refused.
+#[tokio::test]
+async fn a_tree_whose_host_does_not_answer_is_told_from_a_refused_one() {
+    for tool in ["trees.materialize", "blobs.get"] {
+        for (answer, passes) in [
+            (Answer::RateLimited(600), true),
+            (Answer::Unavailable("SERVICE_UNAVAILABLE"), true),
+            (Answer::Unavailable("UPSTREAM_UNAVAILABLE"), true),
+            (Answer::RemoteError("no such tree".to_string()), false),
+        ] {
+            let started = start_answering(README_BEFORE, |answers| {
+                answers.insert(tool.to_string(), answer);
+            })
+            .await;
+            assert_eq!(
+                host_did_not_answer(&started),
+                passes,
+                "{tool}: {:?}",
+                started.answer
+            );
+        }
+    }
+}
+
+/// The same of the token a workload's run is granted at Carbon Forge.
+#[tokio::test]
+async fn a_grant_carbon_forge_cannot_answer_now_is_told_from_a_refused_one() {
+    for (status, passes) in [(503, true), (429, true), (400, false)] {
+        let forge = TokenEndpoint::answering(
+            status,
+            json!({ "error": "refused", "error_description": "Not now." }),
+        )
+        .await;
+        let started = start_workload_run(&forge, dispatched_lane_run()).await;
+        assert_eq!(
+            host_did_not_answer(&started),
+            passes,
+            "{status}: {:?}",
+            started.answer
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_blob_that_does_not_hash_to_its_entry_refuses_the_start() {
     let started = start("not the README\n").await;

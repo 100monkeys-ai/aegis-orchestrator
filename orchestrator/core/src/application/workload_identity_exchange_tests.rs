@@ -617,6 +617,9 @@ fn assert_refused(
     let body = refusal.body();
     assert_eq!(body["reason"], reason);
     assert_eq!(body["error"], error);
+    // AEGIS ADR-173, X2: a limit and an unavailable part can pass; no other
+    // refusal does while the caller changes nothing.
+    assert_eq!(body["retryable"], status != 400, "{body}");
     assert!(!body["error_description"].as_str().unwrap().is_empty());
 }
 
@@ -1114,6 +1117,23 @@ async fn a_failed_audit_write_answers_503_and_issues_no_token() {
     )
     .await;
     assert_refused(&r, 503, "temporarily_unavailable", "exchange_unavailable");
+}
+
+/// AEGIS ADR-173, X1 and X3: a refusal that says the same call can succeed
+/// later leaves the token unspent, so that call is not refused as a replay.
+/// Once a token was exchanged it stays spent.
+#[tokio::test]
+async fn a_token_whose_exchange_was_unavailable_can_be_sent_again() {
+    let f = fixture().await;
+    let token = rs256(Some("gh-1"), &github_claims());
+    f.audit.fail_writes(true);
+    let r = exchange(&f, &token).await;
+    assert_refused(&r, 503, "temporarily_unavailable", "exchange_unavailable");
+    f.audit.fail_writes(false);
+    let r = exchange(&f, &token).await;
+    assert!(r.is_ok(), "{}", code(&r));
+    let r = exchange(&f, &token).await;
+    assert_refused(&r, 400, "invalid_grant", "token_replayed");
 }
 
 #[tokio::test]

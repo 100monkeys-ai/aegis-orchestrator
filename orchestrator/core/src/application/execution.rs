@@ -14810,7 +14810,8 @@ impl StandardExecutionService {
                         crate::domain::run_tree::RunTreeError::Refused(sentence) => {
                             ExecutionError::Refused(sentence).into()
                         }
-                        crate::domain::run_tree::RunTreeError::Failed(e) => {
+                        crate::domain::run_tree::RunTreeError::Unavailable(e)
+                        | crate::domain::run_tree::RunTreeError::Failed(e) => {
                             anyhow!("mounting the run's tree failed: {e}")
                         }
                     }

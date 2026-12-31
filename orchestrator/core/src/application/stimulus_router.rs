@@ -16,7 +16,8 @@
 //!   html_url}`. A refused one answers 4xx or 5xx `{error, reason,
 //!   retryable}`, [`retryable`] saying whether the same call can succeed
 //!   later; the 409 `in_flight` of a key whose run is still starting names
-//!   that run too, `{workflow_execution_id, html_url}`.
+//!   that run too, `{workflow_execution_id, html_url}`. A start that failed
+//!   answers a code by its cause ([`start_failure_code`]).
 //! - `proposed: true` starts the run marked proposed (Carbon Forge ADR-0217
 //!   D2.4): core holds it to a proposal's restrictions, no vault, no
 //!   environment and a read-only token (`domain::proposed_run`).
@@ -271,8 +272,33 @@ impl StimulusRefusal {
 pub fn retryable(code: &str) -> bool {
     matches!(
         code,
-        "in_flight" | "receipts_unavailable" | "registry_unavailable" | "rate_limited"
+        "in_flight"
+            | "receipts_unavailable"
+            | "registry_unavailable"
+            | "rate_limited"
+            | "engine_unavailable"
+            | "repository_unavailable"
     )
+}
+
+/// The code of a start that failed with `e` (X2). `known_not_started` says
+/// that the engine was asked and does not hold the run: an engine that did
+/// not answer a start may have taken it, so without that the start is not
+/// said to be one that can be sent again.
+pub fn start_failure_code(e: &anyhow::Error, known_not_started: bool) -> &'static str {
+    use crate::application::ports::WorkflowEngineUnavailable;
+    use crate::domain::rate_limit::RateLimitExceeded;
+    use crate::domain::run_tree::TreeHostUnavailable;
+    if e.downcast_ref::<RateLimitExceeded>().is_some() {
+        return "rate_limited";
+    }
+    if e.downcast_ref::<TreeHostUnavailable>().is_some() {
+        return "repository_unavailable";
+    }
+    match e.downcast_ref::<WorkflowEngineUnavailable>() {
+        Some(engine) if known_not_started || !engine.may_have_started => "engine_unavailable",
+        _ => "workflow_not_started",
+    }
 }
 
 /// The key a receipt is held under.
@@ -463,6 +489,17 @@ async fn has_started(
     }
 }
 
+/// What became of a start that failed under a key (V4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailedStart {
+    /// Its run is there all the same, and its key answers it.
+    Started { execution: String, workflow: String },
+    /// Nothing started, and its key is let go.
+    NotStarted,
+    /// The engine cannot say whether it holds this run: its key stays held.
+    Unknown(ExecutionId),
+}
+
 /// A key held for one start: its lease, renewed while the start works, and
 /// the fence its run passes on its way to the engine.
 pub struct StartHold {
@@ -579,20 +616,23 @@ impl StartHold {
     pub async fn fail(
         &self,
         workflows: Option<&dyn StartWorkflowExecutionUseCase>,
-    ) -> Option<(String, String)> {
+    ) -> FailedStart {
         if let Some(workflow) = self.launched.get() {
             let execution = self.holder.execution_id;
             match has_started(workflows, &self.key.tenant_id, execution).await {
                 Ok(true) => {
                     let execution = execution.0.to_string();
                     self.complete(&execution, workflow).await;
-                    return Some((execution, workflow.clone()));
+                    return FailedStart::Started {
+                        execution,
+                        workflow: workflow.clone(),
+                    };
                 }
                 Ok(false) => {}
                 Err(e) => {
                     tracing::warn!(error = %e, execution = %execution.0,
                         "a failed start keeps its key: the engine could not say whether its run started");
-                    return None;
+                    return FailedStart::Unknown(execution);
                 }
             }
         }
@@ -603,7 +643,7 @@ impl StartHold {
         {
             tracing::warn!(error = %e, "could not let a stimulus key go");
         }
-        None
+        FailedStart::NotStarted
     }
 }
 
@@ -700,21 +740,7 @@ impl StimulusRouter {
                     workflow,
                 )));
             }
-            Claim::InFlight(run) => {
-                let mut refusal = StimulusRefusal::new(
-                    409,
-                    "in_flight",
-                    "A stimulus with this idempotency key is still starting its run. Send it again in a moment.",
-                );
-                refusal.run = run.map(|run| {
-                    let run = run.0.to_string();
-                    StartingRun {
-                        html_url: self.page_of(&run),
-                        workflow_execution_id: run,
-                    }
-                });
-                return Err(refusal);
-            }
+            Claim::InFlight(run) => return Err(self.in_flight(run)),
         };
         let mut input = serde_json::json!({
             "event": request.content.event,
@@ -762,19 +788,28 @@ impl StimulusRouter {
         let started = match hold.renewing(starting).await {
             Ok(started) => started,
             Err(e) => {
-                if let Some((execution, workflow)) = hold.fail(workflows).await {
-                    tracing::warn!(error = %e, execution, "a stimulus's start failed after its run started");
-                    return Ok(StimulusAnswer::Accepted(self.receipt(
-                        hold.stimulus_id(),
+                return match hold.fail(workflows).await {
+                    FailedStart::Started {
                         execution,
-                        Some(workflow),
-                    )));
-                }
-                return Err(StimulusRefusal::new(
-                    422,
-                    "workflow_not_started",
-                    format!("The workflow '{shown}' was not started: {e}"),
-                ));
+                        workflow,
+                    } => {
+                        tracing::warn!(error = %e, execution, "a stimulus's start failed after its run started");
+                        Ok(StimulusAnswer::Accepted(self.receipt(
+                            hold.stimulus_id(),
+                            execution,
+                            Some(workflow),
+                        )))
+                    }
+                    FailedStart::NotStarted => Err(StimulusRefusal::new(
+                        422,
+                        start_failure_code(&e, true),
+                        format!("The workflow '{shown}' was not started: {e}"),
+                    )),
+                    FailedStart::Unknown(run) => {
+                        tracing::warn!(error = %e, execution = %run.0, "a stimulus's start failed and its run may be there");
+                        Err(self.in_flight(Some(run)))
+                    }
+                };
             }
         };
         // An ephemeral version is named by the route's name; a registered
@@ -786,6 +821,24 @@ impl StimulusRouter {
             started.execution_id,
             Some(workflow),
         )))
+    }
+
+    /// The refusal of a call whose key is still starting `run`, or whose run
+    /// the engine cannot yet speak for.
+    fn in_flight(&self, run: Option<ExecutionId>) -> StimulusRefusal {
+        let mut refusal = StimulusRefusal::new(
+            409,
+            "in_flight",
+            "A stimulus with this idempotency key is still starting its run. Send it again in a moment.",
+        );
+        refusal.run = run.map(|run| {
+            let run = run.0.to_string();
+            StartingRun {
+                html_url: self.page_of(&run),
+                workflow_execution_id: run,
+            }
+        });
+        refusal
     }
 
     /// The page of `run`, where Zaru's web origin is known.

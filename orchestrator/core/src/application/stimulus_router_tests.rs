@@ -366,6 +366,8 @@ fn only_a_cause_that_can_pass_is_retryable() {
         "receipts_unavailable",
         "registry_unavailable",
         "rate_limited",
+        "engine_unavailable",
+        "repository_unavailable",
     ] {
         assert!(retryable(code), "{code}");
     }
@@ -590,6 +592,176 @@ async fn a_start_that_fails_after_its_launch_answers_a_run_that_started() {
             assert_eq!(after, Reservation::Fresh);
         }
     }
+}
+
+/// Fails every start with `error`, once its run was handed to the engine
+/// when it `launches`. `engine` is what the engine then says of the run.
+struct FailsWith {
+    error: fn() -> anyhow::Error,
+    launches: bool,
+    engine: Result<bool, &'static str>,
+}
+
+#[async_trait]
+impl StartWorkflowExecutionUseCase for FailsWith {
+    async fn start_execution_for_tenant(
+        &self,
+        _: &TenantId,
+        _: StartWorkflowExecutionRequest,
+        _: Option<&UserIdentity>,
+    ) -> anyhow::Result<StartedWorkflowExecution> {
+        unreachable!("a start under a key goes through start_held_for_tenant")
+    }
+
+    async fn start_held_for_tenant(
+        &self,
+        _: &TenantId,
+        _: StartWorkflowExecutionRequest,
+        _: Option<&UserIdentity>,
+        hold: &StartHold,
+    ) -> anyhow::Result<StartedWorkflowExecution> {
+        if self.launches {
+            hold.launch("deploy-site@1.0.0").await?;
+        }
+        Err((self.error)())
+    }
+
+    async fn started_run(&self, _: &TenantId, _: ExecutionId) -> anyhow::Result<bool> {
+        self.engine.map_err(|why| anyhow::anyhow!(why))
+    }
+}
+
+/// The refusal of a start failing as `workflows` does, and what its key
+/// holds afterwards.
+async fn refused_by(workflows: FailsWith) -> (StimulusRefusal, Reservation) {
+    let receipts = Arc::new(InMemoryStimulusReceipts::default());
+    let router = StimulusRouter::new(
+        receipts.clone(),
+        Arc::new(workflows),
+        Arc::new(Ephemeral::default()),
+        None,
+    );
+    let refused = router
+        .route(&tenant("acme"), &person(), stimulus("k1"))
+        .await
+        .unwrap_err();
+    let after = receipts.reserve(&k1(), Holder::new()).await.unwrap();
+    (refused, after)
+}
+
+fn a_used_up_limit() -> anyhow::Error {
+    use crate::domain::rate_limit::{
+        RateLimitBucket, RateLimitExceeded, RateLimitResourceType, RateLimitScope,
+    };
+    RateLimitExceeded {
+        resource_type: RateLimitResourceType::WorkflowExecution,
+        scope: RateLimitScope::Tenant {
+            tenant_id: tenant("acme"),
+        },
+        bucket: Some(RateLimitBucket::Daily),
+        limit: 10,
+        remaining: 0,
+        retry_after_seconds: 60,
+    }
+    .into()
+}
+
+fn a_silent_tree_host() -> anyhow::Error {
+    crate::domain::run_tree::TreeHostUnavailable("the tree could not be read".to_string()).into()
+}
+
+fn an_engine_that_did_not_answer() -> anyhow::Error {
+    anyhow::Error::new(crate::application::ports::WorkflowEngineUnavailable {
+        reason: "connection refused".to_string(),
+        may_have_started: true,
+    })
+    .context("Failed to start workflow execution in Temporal")
+}
+
+fn no_engine_yet() -> anyhow::Error {
+    crate::application::ports::WorkflowEngineUnavailable {
+        reason: "Workflow engine not connected yet".to_string(),
+        may_have_started: false,
+    }
+    .into()
+}
+
+fn anything_else() -> anyhow::Error {
+    anyhow::anyhow!("Workflow not found: deploy-site")
+}
+
+/// X2: a failed start answers a code by its cause. Each started nothing and
+/// let its key go, so the ones that can pass can be sent again.
+#[tokio::test]
+async fn a_failed_start_answers_a_code_by_its_cause_and_lets_its_key_go() {
+    type Case = (fn() -> anyhow::Error, bool, &'static str, bool);
+    let cases: [Case; 5] = [
+        (a_used_up_limit, false, "rate_limited", true),
+        (a_silent_tree_host, false, "repository_unavailable", true),
+        (
+            an_engine_that_did_not_answer,
+            true,
+            "engine_unavailable",
+            true,
+        ),
+        (no_engine_yet, false, "engine_unavailable", true),
+        (anything_else, false, "workflow_not_started", false),
+    ];
+    for (error, launches, code, passes) in cases {
+        let (refused, after) = refused_by(FailsWith {
+            error,
+            launches,
+            engine: Ok(false),
+        })
+        .await;
+        assert_eq!((refused.status, refused.error), (422, code));
+        assert_eq!(refused.retryable(), passes, "{code}");
+        assert_eq!(
+            refused.reason,
+            format!("The workflow 'deploy-site' was not started: {}", error())
+        );
+        assert_eq!(after, Reservation::Fresh, "{code} kept its key");
+    }
+}
+
+/// V4: while the engine cannot say whether a failed start's run is there,
+/// its key stays held, so the call is answered as every other call on that
+/// key is: `in_flight`, naming the run. It never says that nothing started.
+#[tokio::test]
+async fn a_failed_start_whose_run_may_be_there_is_in_flight() {
+    let (refused, after) = refused_by(FailsWith {
+        error: an_engine_that_did_not_answer,
+        launches: true,
+        engine: Err("temporal is down"),
+    })
+    .await;
+    assert_eq!((refused.status, refused.error), (409, "in_flight"));
+    assert!(refused.retryable());
+    let run = refused.run.expect("the run is named").workflow_execution_id;
+    match after {
+        Reservation::Held {
+            workflow_execution_id: None,
+            starting: Some(starting),
+            ..
+        } => assert_eq!(starting.0.to_string(), run),
+        other => panic!("the key was let go: {other:?}"),
+    }
+}
+
+/// A start without a key has nobody to ask the engine for it. An engine that
+/// did not answer it may have its run, so sending it again could start two.
+#[test]
+fn a_start_that_may_have_reached_the_engine_is_not_sent_again_without_a_key() {
+    let code = |error: anyhow::Error, asked| start_failure_code(&error, asked);
+    assert_eq!(
+        code(an_engine_that_did_not_answer(), false),
+        "workflow_not_started"
+    );
+    assert_eq!(
+        code(an_engine_that_did_not_answer(), true),
+        "engine_unavailable"
+    );
+    assert_eq!(code(no_engine_yet(), false), "engine_unavailable");
 }
 
 /// Carbon Forge ADR-0217 D2.4: a proposed change starts its workflow with

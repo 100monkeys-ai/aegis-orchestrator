@@ -1035,12 +1035,36 @@ fn step_refusal(e: &SealSessionError) -> Option<String> {
     }
 }
 
+/// Whether Carbon Forge was asked and did not answer, answered 5xx or is
+/// limiting calls, so that the same call can succeed later. A gateway that
+/// was not reached, or that gave no code, says nothing of Carbon Forge.
+fn host_unavailable(e: &SealSessionError) -> bool {
+    match e {
+        SealSessionError::UpstreamUnavailable(_) => true,
+        SealSessionError::Answered { answer, .. } => matches!(
+            answer,
+            CallerAnswer::RemoteRateLimited { .. } | CallerAnswer::RemoteUnreachable(_)
+        ),
+        _ => false,
+    }
+}
+
+/// Why `what`, a call to Carbon Forge for a run's tree or token, failed.
+fn tree_call_failed(what: &str, e: &SealSessionError) -> RunTreeError {
+    if let Some(sentence) = step_refusal(e) {
+        return RunTreeError::Refused(sentence);
+    }
+    let sentence = format!("{what} failed: {e}");
+    if host_unavailable(e) {
+        RunTreeError::Unavailable(sentence)
+    } else {
+        RunTreeError::Failed(sentence)
+    }
+}
+
 /// Why a run's tree was not read, from the call that failed.
 fn refused_or_failed(e: SealSessionError) -> RunTreeError {
-    match step_refusal(&e) {
-        Some(sentence) => RunTreeError::Refused(sentence),
-        None => RunTreeError::Failed(format!("materializing the run's tree failed: {e}")),
-    }
+    tree_call_failed("materializing the run's tree", &e)
 }
 
 /// A file of a run's tree to copy: the blob `sha256`, read in `workspace`
@@ -1756,10 +1780,7 @@ impl ToolInvocationService {
             elapsed_ms,
             "A run's lane was read"
         );
-        let got = got.map_err(|e| match step_refusal(&e) {
-            Some(sentence) => RunTreeError::Refused(sentence),
-            None => RunTreeError::Failed(format!("reading the run's lane failed: {e}")),
-        })?;
+        let got = got.map_err(|e| tree_call_failed("reading the run's lane", &e))?;
         let status = got
             .get("status")
             .and_then(Value::as_str)
@@ -2114,10 +2135,7 @@ impl ToolInvocationService {
         let bytes = self
             .blob_bytes(run, tenant_id, acting, workspace, expected, turn)
             .await
-            .map_err(|e| match step_refusal(&e) {
-                Some(sentence) => RunTreeError::Refused(sentence),
-                None => RunTreeError::Failed(format!("materializing the run's tree failed: {e}")),
-            })?;
+            .map_err(refused_or_failed)?;
         let actual = sha256_hex(&bytes);
         if actual != expected {
             return Err(RunTreeError::Refused(blob_mismatch(
@@ -3504,7 +3522,8 @@ impl ToolInvocationService {
     /// Ask Carbon Forge's token endpoint for a workload-started run's token
     /// (Carbon Forge ADR-0222 Update `issuer-mint-2026-12-22`): RFC 7523's
     /// JWT bearer grant, `assertion` its only credential, for `workspace`,
-    /// `scope` and a day. A refusal is Carbon Forge's own sentence.
+    /// `scope` and a day. A refusal is Carbon Forge's own sentence; no
+    /// answer, a 5xx and a 429 can pass.
     async fn issuer_grant(
         &self,
         workspace: &str,
@@ -3521,10 +3540,18 @@ impl ToolInvocationService {
             ("scope", scope.as_str()),
             ("lifetime_seconds", lifetime.as_str()),
         ];
-        let failed = |e: reqwest::Error| {
-            RunTreeError::Failed(format!(
-                "asking Carbon Forge for the run's token failed: {e}"
-            ))
+        let error = |passes: bool, sentence: String| {
+            if passes {
+                RunTreeError::Unavailable(sentence)
+            } else {
+                RunTreeError::Failed(sentence)
+            }
+        };
+        let failed = |passes: bool, e: reqwest::Error| {
+            error(
+                passes,
+                format!("asking Carbon Forge for the run's token failed: {e}"),
+            )
         };
         let response = reqwest::Client::new()
             .post(&endpoint)
@@ -3532,9 +3559,14 @@ impl ToolInvocationService {
             .form(&form)
             .send()
             .await
-            .map_err(failed)?;
+            .map_err(|e| failed(!e.is_builder(), e))?;
         let status = response.status();
-        let answer: Value = response.json().await.map_err(failed)?;
+        let limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let passes = limited || status.is_server_error();
+        let answer: Value = response
+            .json()
+            .await
+            .map_err(|e| failed(passes || !e.is_decode(), e))?;
         if status.is_success() {
             return Ok(answer);
         }
@@ -3543,12 +3575,14 @@ impl ToolInvocationService {
             .and_then(Value::as_str)
             .filter(|sentence| !sentence.is_empty());
         match sentence {
+            Some(sentence) if limited => Err(RunTreeError::Unavailable(sentence.to_string())),
             Some(sentence) if status.is_client_error() => {
                 Err(RunTreeError::Refused(sentence.to_string()))
             }
-            _ => Err(RunTreeError::Failed(format!(
-                "Carbon Forge answered the run's token grant with {status}"
-            ))),
+            _ => Err(error(
+                passes,
+                format!("Carbon Forge answered the run's token grant with {status}"),
+            )),
         }
     }
 
@@ -3654,11 +3688,11 @@ impl ToolInvocationService {
                 carries,
             )
             .await
-            .map_err(|e| match step_refusal(&e) {
-                Some(sentence) => RunTreeError::Refused(sentence),
-                None => RunTreeError::Failed(format!(
-                    "reading the revision candidate {candidate} holds failed: {e}"
-                )),
+            .map_err(|e| {
+                tree_call_failed(
+                    &format!("reading the revision candidate {candidate} holds"),
+                    &e,
+                )
             })?;
         let Some(held) = read.get("revision_id").and_then(Value::as_i64) else {
             return Err(RunTreeError::Failed(format!(
@@ -3714,12 +3748,8 @@ impl ExecutionTokens for ToolInvocationService {
                 "this node has no credential source to keep a run's execution token".to_string(),
             )
         })?;
-        let refused_or_failed = |what: &'static str| {
-            move |e: SealSessionError| match step_refusal(&e) {
-                Some(sentence) => RunTreeError::Refused(sentence),
-                None => RunTreeError::Failed(format!("{what} failed: {e}")),
-            }
-        };
+        let refused_or_failed =
+            |what: &'static str| move |e: SealSessionError| tree_call_failed(what, &e);
         let acting = Self::run_acting(
             Some(person),
             None,

@@ -60,7 +60,7 @@
 
 use crate::application::ports::{
     ScheduleEnginePort, TemporalScheduleDescription, TemporalScheduleSpec, WorkflowEnginePort,
-    WorkflowWorkerUnavailable,
+    WorkflowEngineUnavailable, WorkflowWorkerUnavailable,
 };
 use crate::domain::schedule::{Timing, CATCHUP_WINDOW_SECONDS, FIRE_WORKFLOW_TYPE};
 use crate::domain::secrets::SensitiveUrl;
@@ -214,10 +214,7 @@ impl TemporalClient {
         let response = client
             .start_workflow_execution(request)
             .await
-            .context(format!(
-                "Failed to start workflow execution via gRPC (Temporal: {})",
-                SensitiveUrl::new(self.temporal_endpoint.as_str())
-            ))?;
+            .map_err(|status| start_failure(status, &self.temporal_endpoint))?;
 
         Ok(response.into_inner().run_id)
     }
@@ -413,6 +410,29 @@ pub async fn give_worker_definition(
         );
         tokio::time::sleep(*pause).await;
     }
+}
+
+/// The error of a start that Temporal at `endpoint` answered with `status`:
+/// one it did not answer, which it may have taken all the same, or one it
+/// refused. A message that is too large is `ResourceExhausted` too, so that
+/// code is no proof that the start can pass.
+fn start_failure(status: tonic::Status, endpoint: &str) -> anyhow::Error {
+    let unanswered = matches!(
+        status.code(),
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+    );
+    let failure = if unanswered {
+        anyhow::Error::new(WorkflowEngineUnavailable {
+            reason: status.to_string(),
+            may_have_started: true,
+        })
+    } else {
+        anyhow::Error::new(status)
+    };
+    failure.context(format!(
+        "Failed to start workflow execution via gRPC (Temporal: {})",
+        SensitiveUrl::new(endpoint)
+    ))
 }
 
 /// The error of a registration the worker answered without success: a call
@@ -796,6 +816,36 @@ mod registration_tests {
             let status = reqwest::StatusCode::from_u16(status).unwrap();
             let failure = registration_failure(status, "why".to_string());
             assert!(!failure.is::<WorkflowDefinitionRefused>(), "{status}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    /// AEGIS ADR-173, X2: a start Temporal did not answer is told from one
+    /// it refused, and may have reached it.
+    #[test]
+    fn only_an_engine_that_did_not_answer_is_unavailable() {
+        for (code, unavailable) in [
+            (tonic::Code::Unavailable, true),
+            (tonic::Code::DeadlineExceeded, true),
+            (tonic::Code::Cancelled, true),
+            (tonic::Code::InvalidArgument, false),
+            (tonic::Code::ResourceExhausted, false),
+            (tonic::Code::NotFound, false),
+        ] {
+            let failure = start_failure(tonic::Status::new(code, "why"), "temporal:7233");
+            let told = failure.downcast_ref::<WorkflowEngineUnavailable>();
+            assert_eq!(told.is_some(), unavailable, "{code:?}");
+            assert!(told.is_none_or(|e| e.may_have_started), "{code:?}");
+            assert!(
+                failure
+                    .to_string()
+                    .starts_with("Failed to start workflow execution via gRPC"),
+                "{failure}"
+            );
         }
     }
 }

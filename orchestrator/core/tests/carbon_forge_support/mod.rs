@@ -170,6 +170,9 @@ pub enum Answer {
     /// The server's call limit, relayed as the gateway relays an HTTP 429:
     /// `RATE_LIMIT_EXCEEDED` with the seconds the server asked to wait.
     RateLimited(u64),
+    /// The server did not answer the gateway, or answered 5xx: the
+    /// gateway's refusal code for it.
+    Unavailable(&'static str),
     /// Nothing until another call is waiting too, then the answer; an error
     /// when none comes in time.
     Together(Arc<tokio::sync::Barrier>, Box<Answer>),
@@ -292,6 +295,14 @@ impl GatewayInvocationService for StubGateway {
                 let metadata = status.metadata_mut();
                 metadata.insert("seal-refusal-code", "RATE_LIMIT_EXCEEDED".parse().unwrap());
                 metadata.insert("seal-retry-after", seconds.to_string().parse().unwrap());
+                Err(status)
+            }
+            Some(Answer::Unavailable(code)) => {
+                let mut status =
+                    tonic::Status::unavailable(format!("The '{SERVER}' server did not answer."));
+                status
+                    .metadata_mut()
+                    .insert("seal-refusal-code", code.parse().unwrap());
                 Err(status)
             }
             Some(Answer::Sequence(_)) => unreachable!("a sequence answers its values"),

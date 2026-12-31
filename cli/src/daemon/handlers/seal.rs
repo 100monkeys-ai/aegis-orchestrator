@@ -112,6 +112,83 @@ impl AttestTenantError {
     }
 }
 
+impl AttestTenantError {
+    /// The refusal's stable code.
+    fn code(&self) -> &'static str {
+        match self {
+            AttestTenantError::Unauthenticated => "unauthenticated",
+            AttestTenantError::TenantMismatch { .. } => "tenant_mismatch",
+            AttestTenantError::ExecutionNotFound => "execution_not_found",
+            AttestTenantError::InvalidExecutionId => "invalid_execution_id",
+            AttestTenantError::OperatorMissingTarget => "attest_target_missing",
+        }
+    }
+}
+
+impl IntoResponse for AttestTenantError {
+    fn into_response(self) -> axum::response::Response {
+        attest_refusal(self.http_status(), self.code(), &self.message())
+    }
+}
+
+/// A refusal of `/v1/seal/attest`: its status, its sentence and its code.
+/// [`refusal_completed`] adds whether the same call can succeed later.
+pub(crate) fn attest_refusal(
+    status: StatusCode,
+    code: &str,
+    sentence: &str,
+) -> axum::response::Response {
+    (
+        status,
+        Json(serde_json::json!({ "error": sentence, "code": code })),
+    )
+        .into_response()
+}
+
+/// Whether an attestation refused with `code` can succeed when the same call
+/// is sent again with nothing changed (AEGIS ADR-173, Update
+/// `retryable-2026-12-23`, X1 and X2). Any other code answers false.
+fn attest_retryable(code: &str) -> bool {
+    matches!(
+        code,
+        "connection_unconfirmed" | "binding_unavailable" | "session_not_recorded"
+    )
+}
+
+/// `/v1/seal/attest`'s answer `response`, a refusal completed with its
+/// `code` and `retryable` (AEGIS ADR-173, Update `retryable-2026-12-23`,
+/// X1). The refusals of the parts this route shares with others name
+/// themselves as `error`, or as `error.code` in ADR-035's shape; that word
+/// is their code. Status, headers and every other field stay as they were.
+async fn refusal_completed(response: axum::response::Response) -> axum::response::Response {
+    use serde_json::Value;
+    if response.status().is_success() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!(target: "aegis::seal::attest", error = %e, "a refusal's body could not be read");
+            return parts.status.into_response();
+        }
+    };
+    let Ok(mut answer) = serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes) else {
+        return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    let named = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
+    let error = answer.get("error");
+    let code = named(answer.get("code"))
+        .or_else(|| named(error))
+        .or_else(|| named(error.and_then(|error| error.get("code"))))
+        .unwrap_or_else(|| "attestation_failed".to_string());
+    answer.insert("retryable".to_string(), attest_retryable(&code).into());
+    answer.insert("code".to_string(), code.into());
+    parts.headers.remove(header::CONTENT_LENGTH);
+    let body = axum::body::Body::from(Value::Object(answer).to_string());
+    axum::response::Response::from_parts(parts, body)
+}
+
 /// True if the identity is allowed to delegate to an arbitrary tenant
 /// (system operators and service accounts per ADR-100).
 fn may_delegate(identity: &UserIdentity) -> bool {
@@ -935,6 +1012,15 @@ pub(crate) async fn attest_seal_handler(
     headers: HeaderMap,
     Json(request): Json<HttpAttestationRequest>,
 ) -> impl IntoResponse {
+    refusal_completed(attest_session(state, headers, request).await).await
+}
+
+/// [`attest_seal_handler`]'s answer, before a refusal is completed.
+async fn attest_session(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    request: HttpAttestationRequest,
+) -> axum::response::Response {
     tracing::info!(
         target: "aegis::seal::attest",
         has_explicit_tenant_id = request.tenant_id.is_some(),
@@ -994,13 +1080,7 @@ pub(crate) async fn attest_seal_handler(
     };
     let binding = match attest_binding(lookup, caller.as_ref(), acting.as_ref(), &request).await {
         Ok(b) => b,
-        Err(err) => {
-            return (
-                err.http_status(),
-                Json(serde_json::json!({"error": err.message()})),
-            )
-                .into_response();
-        }
+        Err(refusal) => return refusal.into_response(),
     };
 
     // The realm is derived from the authenticated identity rather than
@@ -1067,55 +1147,49 @@ async fn attest_workload(
     request: &HttpAttestationRequest,
 ) -> axum::response::Response {
     use aegis_orchestrator_core::application::workload_attest::WorkloadAttestRefusal;
-    let unauthenticated = |message: &str| {
-        (
+    let unauthenticated = || {
+        attest_refusal(
             StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": message })),
+            "unauthenticated",
+            "The credential presented could not be authenticated.",
         )
-            .into_response()
     };
     let Some(attestor) = state.workload_attestor.as_ref() else {
-        return unauthenticated("The credential presented could not be authenticated.");
+        return unauthenticated();
     };
     let admitted = match attestor.admit(token).await {
         Ok(admitted) => admitted,
         Err(WorkloadAttestRefusal::Invalid(why)) => {
             tracing::info!(target: "aegis::seal::attest", why, "machine token refused");
-            return unauthenticated("The credential presented could not be authenticated.");
+            return unauthenticated();
         }
         Err(WorkloadAttestRefusal::Withdrawn) => {
-            return unauthenticated(
+            return attest_refusal(
+                StatusCode::UNAUTHORIZED,
+                "binding_withdrawn",
                 aegis_orchestrator_core::application::workload_session::BINDING_WITHDRAWN,
             );
         }
         Err(WorkloadAttestRefusal::TierExceeded(sentence)) => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": sentence })),
-            )
-                .into_response();
+            return attest_refusal(StatusCode::FORBIDDEN, "tier_exceeded", &sentence);
         }
         Err(WorkloadAttestRefusal::Unavailable(e)) => {
             tracing::warn!(target: "aegis::seal::attest", error = %e, "a machine token could not be checked");
-            return (
+            return attest_refusal(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "error": "The workload's binding could not be read; try again.",
-                })),
-            )
-                .into_response();
+                "binding_unavailable",
+                "The workload's binding could not be read; try again.",
+            );
         }
     };
     let tenant_for_log = admitted.tenant.as_str().to_string();
     if let Some(named) = request.tenant_id.as_deref() {
         if named != admitted.tenant.as_str() {
-            return (
+            return attest_refusal(
                 StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "error": "A workload attests only in its binding's workspace.",
-                })),
-            )
-                .into_response();
+                "workspace_mismatch",
+                "A workload attests only in its binding's workspace.",
+            );
         }
     }
     if let Some(named) = request.security_context.as_deref() {
@@ -1150,13 +1224,11 @@ async fn attest_workload(
             error = %e,
             "a workload's session could not be recorded; its token is withheld"
         );
-        return (
+        return attest_refusal(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": "The workload's session could not be recorded; try again.",
-            })),
-        )
-            .into_response();
+            "session_not_recorded",
+            "The workload's session could not be recorded; try again.",
+        );
     }
     (
         StatusCode::OK,
@@ -1220,13 +1292,11 @@ pub(crate) fn attest_failure_response(
         error = %e,
         "attestation_service.attest failed"
     );
-    (
+    attest_refusal(
         StatusCode::UNAUTHORIZED,
-        Json(serde_json::json!({
-            "error": e.to_string()
-        })),
+        "attestation_failed",
+        &e.to_string(),
     )
-        .into_response()
 }
 
 /// The answer to an attestation whose container is not the claimed
@@ -2305,6 +2375,10 @@ mod attest_invoke_tests;
 #[cfg(test)]
 #[path = "seal_attest_execution_binding_tests.rs"]
 mod attest_execution_binding_tests;
+
+#[cfg(test)]
+#[path = "seal_attest_refusal_tests.rs"]
+mod seal_attest_refusal_tests;
 
 #[cfg(test)]
 #[path = "seal_attest_team_tests.rs"]

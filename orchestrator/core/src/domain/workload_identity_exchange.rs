@@ -168,6 +168,16 @@ impl RefusalReason {
     pub fn counts_against_client(&self) -> bool {
         self.status() == 400 && *self != Self::BindingDisabled
     }
+
+    /// Whether the same exchange, sent again with nothing changed, can
+    /// succeed (AEGIS ADR-173, Update `retryable-2026-12-23`, X2): a rate
+    /// limit, or a part of the exchange that did not answer.
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited | Self::IssuerKeysUnavailable | Self::ExchangeUnavailable
+        )
+    }
 }
 
 /// A refusal and the sentence it answers with.
@@ -207,12 +217,14 @@ impl ExchangeRefusal {
         }
     }
 
-    /// RFC 6749's error body plus the stable `reason`.
+    /// RFC 6749's error body plus the stable `reason`, and whether the same
+    /// call can succeed later.
     pub fn body(&self) -> Value {
         json!({
             "error": self.reason.error(),
             "error_description": self.description,
             "reason": self.reason.code(),
+            "retryable": self.reason.retryable(),
         })
     }
 }
@@ -1053,6 +1065,10 @@ pub trait SubjectJtiStore: Send + Sync {
 
     /// Delete every pair whose `expires_at` has passed; how many went.
     async fn delete_expired(&self, now: DateTime<Utc>) -> Result<u64, RepositoryError>;
+
+    /// Forget `(issuer_id, jti)`, for the call that recorded it and answered
+    /// no token for it.
+    async fn release(&self, issuer_id: Uuid, jti: &str) -> Result<(), RepositoryError>;
 }
 
 /// The replay guard in process: for tests and a node with no database.
@@ -1082,6 +1098,11 @@ impl SubjectJtiStore for InMemorySubjectJtiStore {
         }
         seen.insert(key, expires_at);
         Ok(true)
+    }
+
+    async fn release(&self, issuer_id: Uuid, jti: &str) -> Result<(), RepositoryError> {
+        self.seen.lock().remove(&(issuer_id, jti.to_string()));
+        Ok(())
     }
 
     async fn delete_expired(&self, now: DateTime<Utc>) -> Result<u64, RepositoryError> {
