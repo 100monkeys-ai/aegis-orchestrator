@@ -391,7 +391,7 @@ impl ToolInvocationService {
             .security_context_repo
             .find_by_name(security_context_name)
             .await
-            .map_err(|e| SealSessionError::ConfigurationError(e.to_string()))?
+            .map_err(SealSessionError::context_unread)?
             .ok_or_else(|| {
                 SealSessionError::ConfigurationError(format!(
                     "Security context '{security_context_name}' not found"
@@ -489,7 +489,7 @@ impl ToolInvocationService {
             .security_context_repo
             .find_by_name(security_context_name)
             .await
-            .map_err(|e| SealSessionError::ConfigurationError(e.to_string()))?
+            .map_err(SealSessionError::context_unread)?
             .ok_or_else(|| {
                 SealSessionError::ConfigurationError(format!(
                     "Security context '{security_context_name}' not found"
@@ -1020,7 +1020,7 @@ impl ToolInvocationService {
             .security_context_repo
             .find_by_name(security_context_name)
             .await
-            .map_err(|e| SealSessionError::ConfigurationError(e.to_string()))?
+            .map_err(SealSessionError::context_unread)?
             .ok_or_else(|| {
                 SealSessionError::ConfigurationError(format!(
                     "Security context '{security_context_name}' not found"
@@ -1231,13 +1231,13 @@ impl ToolInvocationService {
                 .security_context_repo
                 .find_by_name(security_context_name)
                 .await
-                .map_err(|e| SealSessionError::ConfigurationError(e.to_string()))?];
+                .map_err(SealSessionError::context_unread)?];
             if escalated && plan_name != security_context_name {
                 contexts.push(
                     self.security_context_repo
                         .find_by_name(&plan_name)
                         .await
-                        .map_err(|e| SealSessionError::ConfigurationError(e.to_string()))?,
+                        .map_err(SealSessionError::context_unread)?,
                 );
             }
             for context in contexts.into_iter().flatten() {
@@ -1321,7 +1321,7 @@ impl ToolInvocationService {
                     .security_context_repo
                     .find_by_name(&name)
                     .await
-                    .map_err(|e| SealSessionError::ConfigurationError(e.to_string()))?
+                    .map_err(SealSessionError::context_unread)?
                 else {
                     continue;
                 };

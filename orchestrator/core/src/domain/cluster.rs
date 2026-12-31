@@ -953,7 +953,7 @@ impl EffectiveConfigValidator {
     /// Validate that the merged config has all required top-level sections.
     /// Returns the list of missing required fields, or Ok(()) if valid.
     pub fn validate(merged: &MergedConfig) -> Result<(), Vec<String>> {
-        let required_fields = ["runtime", "storage", "llm"];
+        let required_fields = ["runtime", "storage", "llm_providers"];
         let mut missing = Vec::new();
         if let Some(obj) = merged.payload.as_object() {
             for field in &required_fields {
@@ -1001,7 +1001,7 @@ mod tests {
         assert!(result.is_err());
         let missing = result.unwrap_err();
         assert!(missing.contains(&"runtime".to_string()));
-        assert!(missing.contains(&"llm".to_string()));
+        assert!(missing.contains(&"llm_providers".to_string()));
         assert!(!missing.contains(&"storage".to_string()));
     }
 
@@ -1011,11 +1011,24 @@ mod tests {
             payload: serde_json::json!({
                 "runtime": { "default_isolation": "docker" },
                 "storage": { "backend": "seaweedfs" },
-                "llm": { "provider": "openai" }
+                "llm_providers": []
             }),
             version: "v1".to_string(),
         };
         assert!(EffectiveConfigValidator::validate(&merged).is_ok());
+    }
+
+    /// The fields asked for are fields a node's configuration has: of the
+    /// defaults, only the storage is left to its operator.
+    #[test]
+    fn the_required_fields_are_named_as_the_configuration_names_them() {
+        let spec = crate::domain::node_config::NodeConfigSpec::default();
+        let missing = EffectiveConfigValidator::validate(&MergedConfig {
+            payload: serde_json::to_value(&spec).unwrap(),
+            version: "v1".to_string(),
+        })
+        .expect_err("the defaults name no storage");
+        assert_eq!(missing, vec!["storage".to_string()]);
     }
 
     #[test]
@@ -1033,7 +1046,7 @@ mod tests {
     /// Regression test: an empty `{}` DB payload (no layers stored yet) must be
     /// detected as "no overlay" so the validator is never called on it.  Before
     /// the fix, `EffectiveConfigValidator::validate` was invoked on the raw DB
-    /// result BEFORE `apply_merged_overlay`, causing fresh deployments to fail
+    /// result BEFORE the layers were applied, causing fresh deployments to fail
     /// with "missing required fields: [runtime, storage, llm]".
     ///
     /// This test confirms:

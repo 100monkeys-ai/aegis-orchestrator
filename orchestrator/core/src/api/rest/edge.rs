@@ -332,6 +332,9 @@ struct EdgeHostView {
     /// staleness derivation.
     connected: bool,
     tags: Vec<String>,
+    /// The labels the host advertises, its closed security contexts among
+    /// them (`CLOSED_CONTEXTS_LABEL` of the edge daemon).
+    labels: std::collections::HashMap<String, String>,
     os: String,
     arch: String,
     enrolled_at: String,
@@ -356,6 +359,7 @@ fn host_view(
         status: format!("{:?}", edge.status).to_lowercase(),
         connected: registry.is_connected(&edge.node_id),
         tags: edge.capabilities.tags.clone(),
+        labels: edge.capabilities.custom_labels.clone(),
         os: edge.capabilities.os.clone(),
         arch: edge.capabilities.arch.clone(),
         enrolled_at: edge.enrolled_at.to_rfc3339(),
@@ -1143,6 +1147,34 @@ mod tests {
             Some("home-laptop"),
             "list_hosts must emit operator-supplied display name"
         );
+    }
+
+    /// The labels a host advertises reach its owner: Zaru's host page shows
+    /// them, and an edge names its closed security contexts in one
+    /// (zaru ITEM-2125).
+    #[tokio::test]
+    async fn list_hosts_emits_the_labels_a_host_advertises() {
+        let tenant = TenantId::new("t-consumer").unwrap();
+        let repo = Arc::new(InMemoryEdgeRepo::new());
+        let mut edge = seed_edge(NodeId::new(), &tenant, "home-laptop");
+        edge.capabilities
+            .custom_labels
+            .insert("region".to_string(), "home".to_string());
+        repo.seed(edge).await;
+
+        let req = HttpRequest::builder()
+            .method("GET")
+            .uri("/v1/edge/hosts")
+            .header("X-Tenant-Id", "t-consumer")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router_with_repo(repo).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(v[0]["labels"], serde_json::json!({ "region": "home" }));
     }
 
     /// Regression: blank `display_name` must surface a stable

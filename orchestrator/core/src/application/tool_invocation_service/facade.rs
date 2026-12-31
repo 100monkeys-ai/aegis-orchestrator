@@ -1772,7 +1772,7 @@ impl ToolInvocationService {
         self.security_context_repo
             .find_by_name(&Self::person_plan_context(tier))
             .await
-            .map_err(|e| SealSessionError::ConfigurationError(e.to_string()))
+            .map_err(SealSessionError::context_unread)
     }
 
     /// The active operator escalation `session` was attested under, if any
@@ -2084,6 +2084,9 @@ impl ToolInvocationService {
             .find_by_name(&execution.security_context_name)
             .await
             .map_err(|e| {
+                if e.is::<crate::domain::node_config::ClosedContext>() {
+                    return SealSessionError::context_unread(e);
+                }
                 SealSessionError::MalformedPayload(format!(
                     "Failed to load security context '{}': {e}",
                     execution.security_context_name

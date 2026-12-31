@@ -179,11 +179,13 @@ use aegis_orchestrator_core::{
     },
     domain::{
         cluster::{
-            ConfigLayerRepository, ConfigType, EffectiveConfigValidator, MergedConfig,
-            NodeClusterRepository, NodeId, NodeRole,
+            ConfigLayerRepository, ConfigScope, ConfigSnapshot, ConfigType, NodeClusterRepository,
+            NodeId, NodeRole,
         },
         iam::IdentityProvider,
-        node_config::{resolve_env_value, IamConfig, IamRealmConfig, NodeConfigManifest},
+        node_config::{
+            resolve_env_value, ClosedContext, IamConfig, IamRealmConfig, NodeConfigManifest,
+        },
         repository::AgentRepository,
         runtime_registry::StandardRuntimeRegistry,
         supervisor::Supervisor,
@@ -593,6 +595,50 @@ mod platform_listener_metric_tests;
 #[cfg(test)]
 #[path = "pool_round_trips_tests.rs"]
 mod pool_round_trips_tests;
+
+/// Applies the configuration layers stored in the database over the file's,
+/// in order (ADR-060). Only the node's own file may stop the start: what a
+/// stored layer holds that cannot be read is said in the log, and the
+/// security contexts it closes are answered, so that the calls they govern
+/// are refused and every other runs (zaru ITEM-2125).
+fn apply_stored_layers(
+    config: &mut NodeConfigManifest,
+    layers: &[ConfigSnapshot],
+) -> Vec<ClosedContext> {
+    let mut closed = Vec::new();
+    for stored in layers {
+        let layer = if stored.scope_key.is_empty() {
+            format!(
+                "the configuration layer `{}` stored in the database",
+                stored.scope
+            )
+        } else {
+            format!(
+                "the configuration layer `{} {}` stored in the database",
+                stored.scope, stored.scope_key
+            )
+        };
+        for reason in config.apply_stored_layer(&layer, &stored.payload, &mut closed) {
+            tracing::error!(
+                %layer,
+                %reason,
+                "a stored setting cannot be read and is left out; the value under it stands until the layer is corrected and the node restarted"
+            );
+        }
+        info!(%layer, version = %stored.version, "Applied a stored configuration layer");
+    }
+    for context in &closed {
+        tracing::error!(
+            security_context = %context.name,
+            reason = %context.reason,
+            "a security context cannot be read and is closed; every call under it is refused until the layer is corrected and the node restarted"
+        );
+    }
+    if !layers.is_empty() {
+        config.warn_of_limits_not_enforced();
+    }
+    closed
+}
 
 pub(crate) async fn connect_postgres(config: &NodeConfigManifest) -> Result<Option<PgPool>> {
     // Initialize repositories — resolve database URL from config (spec.database)
@@ -1137,6 +1183,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         crate::daemon::cluster_helpers::cluster_repository(&config, db_pool.as_ref());
 
     // ── ADR-060: Load effective config by merging database layers over bootstrap YAML ──
+    let mut closed_contexts = Vec::new();
     if let Some(ref pool) = db_pool {
         use aegis_orchestrator_core::infrastructure::cluster::PgConfigLayerRepository;
 
@@ -1146,56 +1193,27 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             uuid::Uuid::parse_str(&config.spec.node.id).unwrap_or_else(|_| uuid::Uuid::new_v4()),
         );
 
-        match config_repo
-            .get_merged_config(&node_id, None, &ConfigType::AegisConfig)
-            .await
-        {
-            Ok(merged) => {
-                // An empty payload means no DB layers exist yet; the bootstrap YAML
-                // is the sole source of truth and requires no validation here.
-                let has_db_overlay = merged
-                    .payload
-                    .as_object()
-                    .map(|o| !o.is_empty())
-                    .unwrap_or(false);
-
-                if has_db_overlay {
-                    if let Err(e) = config.apply_merged_overlay(&merged) {
-                        warn!(
-                            error = %e,
-                            "Failed to apply merged database config overlay, continuing with YAML-only config"
-                        );
-                    } else {
-                        // Validate the final effective config (bootstrap YAML + DB overlay)
-                        // after the overlay has been applied (ADR-060 §4, Gap 059-7).
-                        let effective_payload = serde_json::to_value(&config.spec)
-                            .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-                        let effective = MergedConfig {
-                            payload: effective_payload,
-                            version: merged.version.clone(),
-                        };
-                        if let Err(missing) = EffectiveConfigValidator::validate(&effective) {
-                            return Err(anyhow::anyhow!(
-                                "Effective configuration missing required fields: {:?}",
-                                missing
-                            ));
-                        }
-                        info!(
-                            version = %merged.version,
-                            "Applied merged database config overlay"
-                        );
-                    }
-                } else {
-                    debug!("No database config layers found, using YAML-only config");
-                }
-            }
-            Err(e) => {
-                debug!(
+        let mut layers = Vec::new();
+        for (scope, key) in [
+            (ConfigScope::Global, String::new()),
+            (ConfigScope::Node, node_id.to_string()),
+        ] {
+            match config_repo
+                .get_layer(&scope, &key, &ConfigType::AegisConfig)
+                .await
+            {
+                Ok(layer) => layers.extend(layer),
+                Err(e) => tracing::error!(
                     error = %e,
-                    "No database config layers found, using YAML-only config"
-                );
+                    %scope,
+                    "The database could not be asked for a stored configuration layer; the node starts without it"
+                ),
             }
         }
+        if layers.is_empty() {
+            debug!("No stored configuration layer found, using the file alone");
+        }
+        closed_contexts = apply_stored_layers(&mut config, &layers);
     }
 
     // Checked again: a database overlay may have been merged since.
@@ -1929,40 +1947,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         // Seed security contexts from aegis-config.yaml (ADR-071 §ZaruTier SecurityContext Definitions)
         if let Some(definitions) = &config.spec.security_contexts {
             for def in definitions {
-                let capabilities = def
-                    .capabilities
-                    .iter()
-                    .map(|cap| aegis_orchestrator_core::domain::security_context::Capability {
-                        tool_pattern: cap.tool_pattern.clone(),
-                        path_allowlist: cap.path_allowlist.as_ref().map(|paths| {
-                            paths.iter().map(std::path::PathBuf::from).collect()
-                        }),
-                        command_allowlist: cap.command_allowlist.clone(),
-                        subcommand_allowlist: None,
-                        domain_allowlist: cap.domain_allowlist.clone(),
-                        max_response_size: None,
-                        rate_limit: None,
-                        max_concurrent: None,
-                        env_var_denylist: cap.env_var_denylist.clone(),
-                    })
-                    .collect();
-
-                let context = aegis_orchestrator_core::domain::security_context::SecurityContext {
-                    name: def.name.clone(),
-                    description: def.description.clone(),
-                    capabilities,
-                    deny_list: def.deny_list.clone(),
-                    metadata: aegis_orchestrator_core::domain::security_context::SecurityContextMetadata {
-                        created_at: chrono::Utc::now(),
-                        updated_at: chrono::Utc::now(),
-                        version: 1,
-                    },
-                };
-
-                repo.save(context).await?;
+                repo.save(def.to_security_context()).await?;
                 info!("Loaded security context: {}", def.name);
             }
             info!("Loaded {} security contexts from config", definitions.len());
+        }
+        for context in closed_contexts {
+            repo.close(context).await;
         }
 
         Arc::new(repo)
@@ -7030,6 +7021,56 @@ fn share_llm_registry<L>(
 
 #[cfg(test)]
 mod tests {
+    /// A stored layer that cannot be read closes the contexts it governs and
+    /// stops nothing: the next layer is applied, and the start goes on
+    /// (zaru ITEM-2125).
+    #[test]
+    fn a_stored_layer_that_cannot_be_read_closes_what_it_governs() {
+        use super::{
+            apply_stored_layers, ConfigScope, ConfigSnapshot, ConfigType, NodeConfigManifest,
+        };
+        let layer = |scope: ConfigScope, key: &str, payload: serde_json::Value| ConfigSnapshot {
+            scope,
+            scope_key: key.to_string(),
+            config_type: ConfigType::AegisConfig,
+            payload,
+            version: "v1".to_string(),
+            updated_at: chrono::Utc::now(),
+        };
+        let mut config = NodeConfigManifest::default();
+        let closed = apply_stored_layers(
+            &mut config,
+            &[
+                layer(
+                    ConfigScope::Global,
+                    "",
+                    serde_json::json!({
+                        "runtime": "docker",
+                        "security_contexts": [
+                            { "name": "npm-only", "denylist": ["cmd.run"] },
+                            { "name": "good" }
+                        ]
+                    }),
+                ),
+                layer(
+                    ConfigScope::Node,
+                    "n-1",
+                    serde_json::json!({ "deploy_builtins": true }),
+                ),
+            ],
+        );
+        assert!(config.spec.deploy_builtins);
+        assert_eq!(
+            config.spec.security_contexts.as_ref().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        let refused = closed[0].to_string();
+        for part in ["npm-only", "`global`", "denylist"] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+    }
+
     /// The JWKS roll, step 2: a node with a public API origin names it as
     /// the issuer of its SEAL security tokens, resolving `env:`; a node
     /// with none names `aegis-orchestrator`.

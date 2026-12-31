@@ -190,6 +190,10 @@ pub enum CallerAnswer {
     /// AEGIS ADR-035 — Updates, the attest-authority clauses). The message is
     /// fixed: it names no context, so it tells nothing of which exist.
     ContextNotAllowed,
+    /// The caller's security context cannot be read on this node, so nothing
+    /// runs under it (403 `CONTEXT_CLOSED`). The message names the context,
+    /// where it is configured and what could not be read.
+    ContextClosed(String),
     /// The operation the caller asked for is not built yet (501 `NOT_IMPLEMENTED`).
     NotImplemented(String),
     /// The caller's own edge did not answer (503 `EDGE_UNAVAILABLE`).
@@ -538,6 +542,17 @@ impl SealSessionError {
         }
     }
 
+    /// The refusal of a call whose security context could not be looked up. A
+    /// closed context is answered with its reason; of any other failure the
+    /// caller is told only the class.
+    pub fn context_unread(error: anyhow::Error) -> Self {
+        let shown = Self::ConfigurationError(error.to_string());
+        match error.downcast_ref::<crate::domain::node_config::ClosedContext>() {
+            Some(closed) => shown.answered(CallerAnswer::ContextClosed(closed.to_string())),
+            None => shown,
+        }
+    }
+
     /// The answer of `POST /v1/seal/invoke` to this refusal (AEGIS ADR-035,
     /// Update of 2026-10-04, R4). One exhaustive match: a new variant does
     /// not compile until it is classified. Never reads an error's text to
@@ -651,6 +666,7 @@ impl CallerAnswer {
                 "CONTEXT_NOT_ALLOWED",
                 CONTEXT_NOT_ALLOWED_MESSAGE.to_string(),
             ),
+            Self::ContextClosed(m) => SealRefusal::policy(403, "CONTEXT_CLOSED", m.clone()),
             Self::NotImplemented(m) => SealRefusal::caller(501, "NOT_IMPLEMENTED", m.clone()),
             Self::EdgeUnavailable(m) => SealRefusal::caller(503, "EDGE_UNAVAILABLE", m.clone()),
             Self::Internal(class) => SealRefusal::internal(*class),
@@ -1453,6 +1469,12 @@ mod tests {
                 "policy_violation",
             ),
             (
+                answered(CallerAnswer::ContextClosed("x".into())),
+                403,
+                "CONTEXT_CLOSED",
+                "policy_violation",
+            ),
+            (
                 answered(CallerAnswer::NotImplemented("x".into())),
                 501,
                 "NOT_IMPLEMENTED",
@@ -1499,6 +1521,26 @@ mod tests {
                 refusal.message
             );
         }
+    }
+
+    /// A call under a closed context reads which layer and why; any other
+    /// failed lookup stays in the log (zaru ITEM-2125).
+    #[test]
+    fn a_call_under_a_closed_context_is_told_the_reason() {
+        let closed = crate::domain::node_config::ClosedContext {
+            name: "npm-only".to_string(),
+            reason: "the layer `global` cannot be read: unknown field".to_string(),
+        };
+        let refusal = SealSessionError::context_unread(closed.into()).refusal();
+        assert_eq!((refusal.http_status, refusal.code), (403, "CONTEXT_CLOSED"));
+        for part in ["npm-only", "the layer `global`", "unknown field"] {
+            assert!(refusal.message.contains(part), "{}", refusal.message);
+        }
+
+        let refusal =
+            SealSessionError::context_unread(anyhow::anyhow!("Mk7-shown-detail")).refusal();
+        assert_eq!(refusal.code, "SERVICE_UNAVAILABLE");
+        assert!(!refusal.message.contains("Mk7-"), "{}", refusal.message);
     }
 
     /// ADR-111 (aegis-architecture ITEM-346): a person's session in a team

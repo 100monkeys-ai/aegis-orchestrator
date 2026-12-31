@@ -23,6 +23,7 @@
 //!
 //! Reconnect uses the configured `stream_reconnect_backoff_secs` schedule.
 
+use aegis_orchestrator_core::domain::node_config::ClosedContext;
 use aegis_orchestrator_core::domain::secrets::SensitiveString;
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -153,6 +154,9 @@ pub struct EdgeLifecycleConfig {
     /// Resolved security contexts from the merged hierarchical config
     /// (`spec.security_contexts`). Empty means default-deny for every tool.
     pub security_contexts: Vec<SecurityContext>,
+    /// The contexts of the file that could not be read. A call under one is
+    /// refused with the reason.
+    pub closed_contexts: Vec<ClosedContext>,
     /// ADR-157 D10: the configuration declares `ssh-hub`, so this daemon
     /// may reach spokes over SSH. Without it every `ssh.*` tool is refused.
     pub ssh_hub: bool,
@@ -889,7 +893,21 @@ async fn handle_invoke_tool(
         };
     }
 
-    // 2. Resolve SecurityContext from merged config.
+    // 2. Resolve SecurityContext from merged config. Nothing runs under one
+    //    that could not be read.
+    if let Some(closed) = cfg
+        .closed_contexts
+        .iter()
+        .find(|closed| closed.name == inv.security_context_name)
+    {
+        return error_result(
+            "security_context_closed",
+            format!(
+                "security context '{}' is closed on this machine because its aegis-config.yaml cannot be read there: {}. Correct the file and restart the edge daemon",
+                closed.name, closed.reason
+            ),
+        );
+    }
     let context = match resolve_security_context(&cfg.security_contexts, &inv.security_context_name)
     {
         Ok(c) => c,
@@ -1639,6 +1657,14 @@ mod tests {
     /// Hand `inv` to a daemon that starts now on the state directory `dir`,
     /// which holds a record of the commands it admitted.
     async fn admit(dir: &Path, inv: &InvokeToolCommand) -> EdgeResult {
+        admit_with_closed(dir, inv, Vec::new()).await
+    }
+
+    async fn admit_with_closed(
+        dir: &Path,
+        inv: &InvokeToolCommand,
+        closed_contexts: Vec<ClosedContext>,
+    ) -> EdgeResult {
         let record = dir.join(USED_COMMANDS_FILE);
         if !record.exists() {
             std::fs::write(&record, r#"{"ended":0,"ids":{}}"#).unwrap();
@@ -1660,6 +1686,7 @@ mod tests {
             reconnect_backoff: vec![Duration::from_secs(1)],
             capabilities: EdgeCapabilities::default(),
             security_contexts: vec![probe],
+            closed_contexts,
             ssh_hub: false,
             runner: None,
         };
@@ -1709,6 +1736,7 @@ mod tests {
             reconnect_backoff: vec![Duration::from_secs(1)],
             capabilities: EdgeCapabilities::default(),
             security_contexts: vec![context],
+            closed_contexts: Vec::new(),
             ssh_hub: false,
             runner: None,
         };
@@ -1766,6 +1794,7 @@ mod tests {
             reconnect_backoff: vec![Duration::from_secs(1)],
             capabilities: EdgeCapabilities::default(),
             security_contexts: vec![],
+            closed_contexts: Vec::new(),
             ssh_hub: false,
             runner: None,
         };
@@ -1926,6 +1955,41 @@ mod tests {
             "a sealed command must pass the seal and reach the policy check: {}",
             r.error_message
         );
+    }
+
+    /// zaru ITEM-2125: a call under a context the edge could not read is
+    /// refused with the reason; the other contexts still work.
+    #[tokio::test]
+    async fn a_call_under_a_closed_context_is_refused_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = seal_issuer(&seal_pems().0);
+        pin_controller_keys(dir.path(), &controller);
+        let closed = |name: &str| {
+            vec![ClosedContext {
+                name: name.to_string(),
+                reason: "write it by command".to_string(),
+            }]
+        };
+
+        let mut inv = probe_command("21250000-0000-0000-0000-000000000001", None);
+        controller_seal(&mut inv, &controller, SEAL_NODE);
+        let r = admit_with_closed(dir.path(), &inv, closed("probe")).await;
+        assert!(!r.ok);
+        assert_eq!(
+            r.error_kind, "security_context_closed",
+            "{}",
+            r.error_message
+        );
+        assert!(
+            r.error_message.contains("write it by command"),
+            "{}",
+            r.error_message
+        );
+
+        let mut inv = probe_command("21250000-0000-0000-0000-000000000002", None);
+        controller_seal(&mut inv, &controller, SEAL_NODE);
+        let r = admit_with_closed(dir.path(), &inv, closed("another")).await;
+        assert_eq!(r.error_kind, "policy_violation", "{}", r.error_message);
     }
 
     #[tokio::test]
@@ -2687,6 +2751,7 @@ mod tests {
             reconnect_backoff: vec![Duration::from_secs(1)],
             capabilities: EdgeCapabilities::default(),
             security_contexts: vec![],
+            closed_contexts: Vec::new(),
             ssh_hub: false,
             runner: None,
         };
@@ -2816,6 +2881,7 @@ mod tests {
             reconnect_backoff: vec![Duration::from_secs(1)],
             capabilities: EdgeCapabilities::default(),
             security_contexts: vec![context],
+            closed_contexts: Vec::new(),
             ssh_hub: false,
             runner: None,
         };

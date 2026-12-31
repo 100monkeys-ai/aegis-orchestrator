@@ -5,6 +5,7 @@
 //! Controller pushes config update to a specific node.
 
 use crate::domain::cluster::{ConfigLayerRepository, ConfigScope, ConfigType, NodeId};
+use crate::domain::node_config::check_stored_security_contexts;
 use std::sync::Arc;
 
 pub struct PushConfigUseCase {
@@ -23,6 +24,8 @@ impl PushConfigUseCase {
         config_payload: &str,
     ) -> anyhow::Result<bool> {
         let payload: serde_json::Value = serde_json::from_str(config_payload)?;
+        // The node would refuse every call under a context it cannot read.
+        check_stored_security_contexts(&payload)?;
 
         // Store as node-scoped override
         self.config_repo
@@ -35,5 +38,106 @@ impl PushConfigUseCase {
             .await?;
 
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::cluster::{ConfigSnapshot, MergedConfig};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Notes that a layer reached the store.
+    #[derive(Default)]
+    struct Store {
+        reached: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ConfigLayerRepository for Store {
+        async fn get_layer(
+            &self,
+            _scope: &ConfigScope,
+            _scope_key: &str,
+            _config_type: &ConfigType,
+        ) -> anyhow::Result<Option<ConfigSnapshot>> {
+            Ok(None)
+        }
+
+        async fn upsert_layer(
+            &self,
+            _scope: &ConfigScope,
+            _scope_key: &str,
+            _config_type: &ConfigType,
+            _payload: serde_json::Value,
+        ) -> anyhow::Result<ConfigSnapshot> {
+            self.reached.store(true, Ordering::SeqCst);
+            anyhow::bail!("this store keeps nothing")
+        }
+
+        async fn get_merged_config(
+            &self,
+            _node_id: &NodeId,
+            _tenant_id: Option<&str>,
+            _config_type: &ConfigType,
+        ) -> anyhow::Result<MergedConfig> {
+            unimplemented!()
+        }
+
+        async fn list_layers(
+            &self,
+            _config_type: &ConfigType,
+        ) -> anyhow::Result<Vec<ConfigSnapshot>> {
+            Ok(vec![])
+        }
+
+        async fn delete_layer(
+            &self,
+            _scope: &ConfigScope,
+            _scope_key: &str,
+            _config_type: &ConfigType,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    /// Pushes `payload`; whether it reached the store, and the error.
+    async fn push(payload: serde_json::Value) -> (bool, String) {
+        let store = Arc::new(Store::default());
+        let error = PushConfigUseCase::new(store.clone())
+            .execute(&NodeId(uuid::Uuid::new_v4()), "v1", &payload.to_string())
+            .await
+            .expect_err("the store keeps nothing")
+            .to_string();
+        (store.reached.load(Ordering::SeqCst), error)
+    }
+
+    /// A layer with a security context that cannot be read is refused where
+    /// it is written (zaru ITEM-2125).
+    #[tokio::test]
+    async fn a_layer_with_an_unreadable_security_context_is_not_stored() {
+        let (stored, error) = push(serde_json::json!({
+            "security_contexts": [{ "name": "npm-only", "denylist": ["cmd.run"] }]
+        }))
+        .await;
+        assert!(!stored, "the layer was stored: {error}");
+        assert!(error.contains("npm-only"), "{error}");
+        assert!(error.contains("denylist"), "{error}");
+
+        let (stored, _) = push(serde_json::json!({ "security_contexts": "none" })).await;
+        assert!(!stored, "contexts that are no list were stored");
+    }
+
+    #[tokio::test]
+    async fn a_layer_that_reads_is_stored() {
+        for payload in [
+            serde_json::json!({ "deploy_builtins": true }),
+            serde_json::json!({
+                "security_contexts": [{ "name": "npm-only", "deny_list": ["cmd.run"] }]
+            }),
+        ] {
+            let (stored, error) = push(payload).await;
+            assert!(stored, "{error}");
+        }
     }
 }

@@ -28,9 +28,7 @@ use tracing::{info, warn};
 use aegis_orchestrator_core::domain::edge::{EDGE_RUNNER_TOOL, EDGE_SERVICES_TOOL};
 use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
 use aegis_orchestrator_core::domain::secrets::SensitiveUrl;
-use aegis_orchestrator_core::domain::security_context::{
-    Capability, SecurityContext, SecurityContextMetadata,
-};
+use aegis_orchestrator_core::domain::security_context::SecurityContext;
 use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::EdgeCapabilities;
 use aegis_orchestrator_core::infrastructure::edge::run_host::engine_refusal;
 use aegis_orchestrator_core::infrastructure::runtime::connect_container_runtime;
@@ -100,8 +98,16 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
     //    `controller.endpoint`, `cluster.edge.*`, and `security_contexts`.
     //    We pass the explicit path so a missing file is a hard error rather
     //    than silently falling back to a default manifest.
-    let config = NodeConfigManifest::load_or_default(Some(config_path.clone()))
+    //    A security context it cannot read is closed and the daemon runs on.
+    let (config, closed_contexts) = NodeConfigManifest::load_for_edge(&config_path)
         .with_context(|| format!("load node config from {}", config_path.display()))?;
+    for closed in &closed_contexts {
+        tracing::error!(
+            security_context = %closed.name,
+            reason = %closed.reason,
+            "edge daemon: this security context cannot be read and is closed; every call under it is refused until aegis-config.yaml is corrected and the daemon restarted"
+        );
+    }
     config.validate().context("node config validation failed")?;
 
     // 2. Resolve controller endpoint from config first; fall back to the `cep`
@@ -164,6 +170,12 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
     } else {
         None
     };
+    //    A closed context is named in a label, where the machine's owner
+    //    sees it in Zaru.
+    let mut custom_labels = edge_cfg.capabilities.custom_labels.clone();
+    if let Some(closed) = closed_contexts_label(&closed_contexts) {
+        custom_labels.insert(CLOSED_CONTEXTS_LABEL.to_string(), closed);
+    }
     let capabilities = EdgeCapabilities {
         os: edge_cfg.capabilities.os.clone(),
         arch: edge_cfg.capabilities.arch.clone(),
@@ -173,54 +185,22 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
             engine.as_deref(),
         ),
         mount_points: edge_cfg.capabilities.mount_points.clone(),
-        custom_labels: edge_cfg.capabilities.custom_labels.clone(),
+        custom_labels,
         ..Default::default()
     };
 
-    // 6. Convert the YAML-side SecurityContextDefinition list into the domain
-    //    SecurityContext shape that `run_edge_daemon` evaluates against. This
-    //    mirrors the seeding loop in `daemon::server::start_daemon` so an edge
-    //    daemon enforces the same SecurityContext semantics as a worker.
-    let now = chrono::Utc::now();
+    // 6. The contexts `run_edge_daemon` evaluates against, built as the
+    //    worker's daemon builds them, so an edge holds a call to the same
+    //    limits.
     let security_contexts: Vec<SecurityContext> = config
         .spec
         .security_contexts
-        .as_ref()
-        .map(|defs| {
-            defs.iter()
-                .map(|def| SecurityContext {
-                    name: def.name.clone(),
-                    description: def.description.clone(),
-                    capabilities: def
-                        .capabilities
-                        .iter()
-                        .map(|cap| Capability {
-                            tool_pattern: cap.tool_pattern.clone(),
-                            path_allowlist: cap
-                                .path_allowlist
-                                .as_ref()
-                                .map(|paths| paths.iter().map(PathBuf::from).collect()),
-                            command_allowlist: cap.command_allowlist.clone(),
-                            subcommand_allowlist: None,
-                            domain_allowlist: cap.domain_allowlist.clone(),
-                            max_response_size: None,
-                            rate_limit: None,
-                            max_concurrent: None,
-                            env_var_denylist: cap.env_var_denylist.clone(),
-                        })
-                        .collect(),
-                    deny_list: def.deny_list.clone(),
-                    metadata: SecurityContextMetadata {
-                        created_at: now,
-                        updated_at: now,
-                        version: 1,
-                    },
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+        .iter()
+        .flatten()
+        .map(|definition| definition.to_security_context())
+        .collect();
 
-    if security_contexts.is_empty() {
+    if security_contexts.is_empty() && closed_contexts.is_empty() {
         warn!(
             "edge daemon: aegis-config.yaml declares no security_contexts — \
              every InvokeTool will be rejected with `security_context_not_found`"
@@ -248,6 +228,7 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
         reconnect_backoff,
         capabilities,
         security_contexts,
+        closed_contexts,
         ssh_hub: edge_cfg.capabilities.ssh_hub,
         runner,
     };
@@ -348,6 +329,22 @@ const MAX_HEARTBEAT_INTERVAL_SECS: u64 = 3600;
 /// Inclusive range for each `spec.cluster.edge.stream_reconnect_backoff_secs[i]`.
 const RECONNECT_BACKOFF_MIN_SECS: u64 = 1;
 const RECONNECT_BACKOFF_MAX_SECS: u64 = 3600;
+
+/// The label that names the security contexts an edge has closed.
+const CLOSED_CONTEXTS_LABEL: &str = "closed-security-contexts";
+
+/// Each closed context with its reason, or `None` when all were read.
+fn closed_contexts_label(
+    closed: &[aegis_orchestrator_core::domain::node_config::ClosedContext],
+) -> Option<String> {
+    (!closed.is_empty()).then(|| {
+        closed
+            .iter()
+            .map(|context| format!("{}: {}", context.name, context.reason))
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
 
 /// The local tools a daemon advertises: its configured ones, and `ssh-hub`
 /// when its configuration declares it a hub (ADR-157 D10).
@@ -529,6 +526,20 @@ mod tests {
             Some(std::path::Path::new("/tmp/edge/aegis-config.yaml"))
         );
         assert!(parsed.once);
+    }
+
+    #[test]
+    fn a_closed_context_is_named_with_its_reason_in_the_label() {
+        use aegis_orchestrator_core::domain::node_config::ClosedContext;
+        assert_eq!(closed_contexts_label(&[]), None);
+        let closed = |name: &str, reason: &str| ClosedContext {
+            name: name.to_string(),
+            reason: reason.to_string(),
+        };
+        assert_eq!(
+            closed_contexts_label(&[closed("a", "one"), closed("b", "two")]).as_deref(),
+            Some("a: one; b: two")
+        );
     }
 
     #[test]

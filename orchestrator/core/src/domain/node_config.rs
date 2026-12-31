@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
-use crate::domain::cluster::MergedConfig;
+use crate::domain::cluster::{EffectiveConfigValidator, MergedConfig};
 use crate::domain::secrets::{SensitiveString, SensitiveUrl};
 
 /// Top-level Kubernetes-style node configuration manifest
@@ -2128,7 +2128,10 @@ pub struct ClusterTlsConfig {
 /// Allows security contexts to be defined in `aegis-config.yaml` and loaded
 /// into the `InMemorySecurityContextRepository` at startup. Each definition
 /// specifies a named permission boundary with capabilities and deny lists.
+/// An unknown key is refused: ignored, a misspelt limit would leave the
+/// context wider than its operator wrote it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityContextDefinition {
     /// Unique context name (e.g. `"research-safe"`, `"coder-unrestricted"`).
     pub name: String,
@@ -2152,8 +2155,69 @@ pub struct SecurityContextDefinition {
     pub network: Option<crate::domain::network_decision::NetworkCeiling>,
 }
 
+impl SecurityContextDefinition {
+    /// The context the daemon and the edge daemon evaluate calls against,
+    /// with every limit the file holds.
+    pub fn to_security_context(&self) -> crate::domain::security_context::SecurityContext {
+        use crate::domain::security_context::{
+            capability::RateLimit, Capability, SecurityContext, SecurityContextMetadata,
+        };
+        let now = chrono::Utc::now();
+        SecurityContext {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            capabilities: self
+                .capabilities
+                .iter()
+                .map(|cap| Capability {
+                    tool_pattern: cap.tool_pattern.clone(),
+                    path_allowlist: cap
+                        .path_allowlist
+                        .as_ref()
+                        .map(|paths| paths.iter().map(PathBuf::from).collect()),
+                    command_allowlist: cap.command_allowlist.clone(),
+                    subcommand_allowlist: cap.subcommand_allowlist.clone(),
+                    domain_allowlist: cap.domain_allowlist.clone(),
+                    max_response_size: cap.max_response_size,
+                    rate_limit: cap.rate_limit.as_ref().map(|limit| RateLimit {
+                        calls: limit.calls,
+                        per_seconds: limit.per_seconds,
+                    }),
+                    max_concurrent: cap.max_concurrent,
+                    env_var_denylist: cap.env_var_denylist.clone(),
+                })
+                .collect(),
+            deny_list: self.deny_list.clone(),
+            metadata: SecurityContextMetadata {
+                created_at: now,
+                updated_at: now,
+                version: 1,
+            },
+        }
+    }
+
+    /// The limits this context sets that no call is held to yet, each as
+    /// its tool pattern and key.
+    fn limits_not_enforced(&self) -> Vec<String> {
+        self.capabilities
+            .iter()
+            .flat_map(|cap| {
+                [
+                    cap.rate_limit.as_ref().map(|_| "rate_limit"),
+                    cap.max_response_size.map(|_| "max_response_size"),
+                ]
+                .into_iter()
+                .flatten()
+                .map(move |key| format!("{}: {key}", cap.tool_pattern))
+            })
+            .collect()
+    }
+}
+
 /// YAML-serializable capability definition within a `SecurityContextDefinition`.
+/// An unknown key is refused, as in the context itself.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilityDefinition {
     /// Tool name pattern (e.g. `"fs.*"`, `"web-search.search"`, `"*"`).
     pub tool_pattern: String,
@@ -2163,19 +2227,34 @@ pub struct CapabilityDefinition {
     /// Allowed shell commands for `cmd.run`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_allowlist: Option<Vec<String>>,
+    /// Allowed first arguments for `cmd.run`, by command; a command it does
+    /// not name is refused, and an empty list allows any argument.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "subcommands_by_command"
+    )]
+    pub subcommand_allowlist: Option<HashMap<String, Vec<String>>>,
     /// Allowed network domain suffixes for `web.*` tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_allowlist: Option<Vec<String>>,
-    /// Per-capability rate limit.
+    /// Per-capability rate limit. Carried, not enforced yet; the loader
+    /// warns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitDefinition>,
-    /// Max response size in bytes.
+    /// Max response size in bytes. Carried, not enforced yet; the loader
+    /// warns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_response_size: Option<u64>,
     /// Environment variables a `cmd.run` env addition never sets, on top of
     /// the default denylist (ADR-040; zaru ITEM-1482).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_var_denylist: Option<Vec<String>>,
+    /// How many `cmd.run` calls one run may have open at once. A run sends
+    /// them one at a time, so 1 or more changes nothing, and 0 ends the run
+    /// at its first command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
 }
 
 /// YAML-serializable rate limit for a capability definition.
@@ -3571,6 +3650,104 @@ impl Default for NodeConfigManifest {
     }
 }
 
+/// A security context that is configured and could not be read. Nothing runs
+/// under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedContext {
+    /// Its name, or its place in the list (`#2`) when it has none.
+    pub name: String,
+    /// What could not be read, and what to write instead where that is known.
+    pub reason: String,
+}
+
+impl std::fmt::Display for ClosedContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "security context '{}' is closed on this node: {}",
+            self.name, self.reason
+        )
+    }
+}
+
+impl std::error::Error for ClosedContext {}
+
+/// Reads the security contexts of a configuration stored as JSON one by one:
+/// those that read, and those that do not with the reason.
+fn read_stored_contexts(
+    contexts: &[serde_json::Value],
+) -> (Vec<SecurityContextDefinition>, Vec<ClosedContext>) {
+    let mut read = Vec::new();
+    let mut unread = Vec::new();
+    for (at, context) in contexts.iter().enumerate() {
+        match SecurityContextDefinition::deserialize(context) {
+            Ok(context) => read.push(context),
+            Err(error) => unread.push(ClosedContext {
+                name: context
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map_or_else(|| format!("#{}", at + 1), str::to_string),
+                reason: error.to_string(),
+            }),
+        }
+    }
+    (read, unread)
+}
+
+/// Refuses a configuration about to be stored whose security contexts cannot
+/// be read, naming the first of them.
+pub fn check_stored_security_contexts(spec: &serde_json::Value) -> anyhow::Result<()> {
+    let contexts = match spec.get("security_contexts") {
+        None | Some(serde_json::Value::Null) => return Ok(()),
+        Some(serde_json::Value::Array(contexts)) => contexts,
+        Some(_) => anyhow::bail!("security_contexts is not a list of security contexts"),
+    };
+    let (_, unread) = read_stored_contexts(contexts);
+    if let Some(context) = unread.first() {
+        anyhow::bail!(
+            "security context '{}' cannot be read: {}",
+            context.name,
+            context.reason
+        );
+    }
+    Ok(())
+}
+
+/// Reads `subcommand_allowlist`, and refuses the list it was once documented
+/// as with the form to write.
+fn subcommands_by_command<'de, D>(
+    deserializer: D,
+) -> Result<Option<HashMap<String, Vec<String>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ByCommand;
+
+    impl<'de> serde::de::Visitor<'de> for ByCommand {
+        type Value = Option<HashMap<String, Vec<String>>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("the allowed first arguments of each command")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+            Err(serde::de::Error::custom(
+                "`subcommand_allowlist` is a list and names no command; write it by command: subcommand_allowlist: { npm: [install, run] }",
+            ))
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            HashMap::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+
+    deserializer.deserialize_any(ByCommand)
+}
+
 /// The keys of `file`'s `spec.runtime` that `runtime`, read from it, does not
 /// hold: settings this version has none of, a removed one included.
 fn unread_runtime_settings(file: &serde_json::Value, runtime: &RuntimeConfig) -> Vec<String> {
@@ -3592,15 +3769,93 @@ impl NodeConfigManifest {
     pub fn from_yaml_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
         let config: Self = serde_yaml::from_str(&content)?;
+        config.warn_of_settings_without_effect(&content);
+        Ok(config)
+    }
+
+    /// Load an edge's configuration file. A security context that cannot be
+    /// read is closed instead of stopping the daemon, whose owner would only
+    /// see the machine offline: it is left out, and returned with the reason
+    /// so that every call under it is refused with it. Anything else that
+    /// cannot be read is an error, as for any node (zaru ITEM-2125).
+    pub fn load_for_edge(path: impl AsRef<Path>) -> anyhow::Result<(Self, Vec<ClosedContext>)> {
+        let content = std::fs::read_to_string(path)?;
+        let (mut config, closed) = Self::from_yaml_closing_unread_contexts(&content)?;
+        config.warn_of_settings_without_effect(&content);
+        config.apply_env_overrides();
+        Ok((config, closed))
+    }
+
+    fn from_yaml_closing_unread_contexts(yaml: &str) -> anyhow::Result<(Self, Vec<ClosedContext>)> {
+        let unread = match serde_yaml::from_str::<Self>(yaml) {
+            Ok(config) => return Ok((config, Vec::new())),
+            Err(unread) => unread,
+        };
+        let mut file: serde_yaml::Value = serde_yaml::from_str(yaml)?;
+        let mut closed: Vec<ClosedContext> = Vec::new();
+        if let Some(contexts) = file
+            .get_mut("spec")
+            .and_then(|spec| spec.get_mut("security_contexts"))
+            .and_then(serde_yaml::Value::as_sequence_mut)
+        {
+            let mut position = 0;
+            contexts.retain(|context| {
+                position += 1;
+                // Read from text, as the file is: a plain `1.0` is a string
+                // there where a string is asked for.
+                let read = serde_yaml::to_string(context)
+                    .and_then(|text| serde_yaml::from_str::<SecurityContextDefinition>(&text));
+                let Err(error) = read else { return true };
+                let error = error.to_string();
+                closed.push(ClosedContext {
+                    name: context
+                        .get("name")
+                        .and_then(serde_yaml::Value::as_str)
+                        .map_or_else(|| format!("#{position}"), str::to_string),
+                    // The line is one of this context's own text, not of the file.
+                    reason: error
+                        .rsplit_once(" at line ")
+                        .map_or(error.as_str(), |(reason, _)| reason)
+                        .to_string(),
+                });
+                false
+            });
+            // Another context of the same name does not stand in for it.
+            contexts.retain(|context| {
+                let name = context.get("name").and_then(serde_yaml::Value::as_str);
+                !closed.iter().any(|c| name == Some(c.name.as_str()))
+            });
+        }
+        if closed.is_empty() {
+            return Err(unread.into());
+        }
+        let config = serde_yaml::from_str(&serde_yaml::to_string(&file)?)?;
+        Ok((config, closed))
+    }
+
+    /// Warn of each setting of the file `content` that changes nothing.
+    fn warn_of_settings_without_effect(&self, content: &str) {
+        self.warn_of_limits_not_enforced();
         // A file JSON cannot hold is only not looked through for them.
-        if let Ok(file) = serde_yaml::from_str(&content) {
-            for key in unread_runtime_settings(&file, &config.spec.runtime) {
+        if let Ok(file) = serde_yaml::from_str(content) {
+            for key in unread_runtime_settings(&file, &self.spec.runtime) {
                 tracing::warn!(
                     "spec.runtime.{key} is not a setting of this version and changes nothing; remove it. What agents and steps may reach is their manifests' `network`, through spec.network_layer"
                 );
             }
         }
-        Ok(config)
+    }
+
+    /// Warn of each limit of a security context that no call is held to yet.
+    pub fn warn_of_limits_not_enforced(&self) {
+        for context in self.spec.security_contexts.iter().flatten() {
+            for limit in context.limits_not_enforced() {
+                tracing::warn!(
+                    "security context '{}' sets a limit no call is held to yet: {limit}",
+                    context.name
+                );
+            }
+        }
     }
 
     /// Save configuration to YAML file
@@ -3636,18 +3891,97 @@ impl NodeConfigManifest {
         }
     }
 
-    /// Deep-merge a database-backed [`MergedConfig`] overlay over the current
-    /// YAML-derived spec (ADR-060 Gap 059-2).
+    /// Apply one configuration layer stored in the database, `layer` in a
+    /// refusal's words, over the current spec (ADR-060 Gap 059-2). A setting
+    /// the layer holds wins; every other stays as it is.
     ///
-    /// The merge serialises the current [`NodeConfigSpec`] to JSON, performs a
-    /// recursive merge with `merged.payload` (overlay wins), and deserialises
-    /// back. Fields present only in the YAML seed are preserved; fields present
-    /// in the database overlay take precedence.
-    pub fn apply_merged_overlay(&mut self, merged: &MergedConfig) -> anyhow::Result<()> {
-        let base = serde_json::to_value(&self.spec)?;
-        let overlay = &merged.payload;
-        let merged_value = deep_merge_json(base, overlay.clone());
-        self.spec = serde_json::from_value(merged_value)?;
+    /// What cannot be read never stops the node (zaru ITEM-2125):
+    /// - a security context is closed, so that the calls it governs are
+    ///   refused, and is added to `closed`. A layer's list replaces the one
+    ///   under it, its closed contexts included; contexts that are no list
+    ///   close all of those under it.
+    /// - any other setting is left out, and the value under it stands. Each is
+    ///   answered with its reason, for the log.
+    pub fn apply_stored_layer(
+        &mut self,
+        layer: &str,
+        stored: &serde_json::Value,
+        closed: &mut Vec<ClosedContext>,
+    ) -> Vec<String> {
+        let Some(settings) = stored.as_object() else {
+            return vec!["the layer is not a set of settings".to_string()];
+        };
+        let mut settings = settings.clone();
+        match settings.remove("security_contexts") {
+            None => {}
+            Some(serde_json::Value::Null) => {
+                self.spec.security_contexts = None;
+                closed.clear();
+            }
+            Some(serde_json::Value::Array(contexts)) => {
+                let (mut read, unread) = read_stored_contexts(&contexts);
+                // Another context of the same name does not stand in for it.
+                read.retain(|context| !unread.iter().any(|c| c.name == context.name));
+                self.spec.security_contexts = Some(read);
+                *closed = unread
+                    .into_iter()
+                    .map(|context| ClosedContext {
+                        reason: format!("{layer} cannot be read: {}", context.reason),
+                        name: context.name,
+                    })
+                    .collect();
+            }
+            Some(_) => {
+                let under = self.spec.security_contexts.take().unwrap_or_default();
+                closed.extend(under.into_iter().map(|context| ClosedContext {
+                    name: context.name,
+                    reason: format!(
+                        "{layer} cannot be read: security_contexts is not a list of security contexts"
+                    ),
+                }));
+            }
+        }
+
+        // As a whole first: one setting may lean on another of the layer.
+        if settings.is_empty() || self.apply_stored_settings(settings.clone()).is_ok() {
+            return Vec::new();
+        }
+        settings
+            .into_iter()
+            .filter_map(|(key, value)| {
+                self.apply_stored_settings(serde_json::Map::from_iter([(key.clone(), value)]))
+                    .err()
+                    .map(|error| format!("{key}: {error}"))
+            })
+            .collect()
+    }
+
+    /// Merge `settings` over the spec, or change nothing: when they cannot be
+    /// read, do not validate, or take away a field a node needs (ADR-060 §4).
+    fn apply_stored_settings(
+        &mut self,
+        settings: serde_json::Map<String, serde_json::Value>,
+    ) -> anyhow::Result<()> {
+        let keys: Vec<String> = settings.keys().cloned().collect();
+        let merged = deep_merge_json(
+            serde_json::to_value(&self.spec)?,
+            serde_json::Value::Object(settings),
+        );
+        let spec: NodeConfigSpec = serde_json::from_value(merged)?;
+        let effective = MergedConfig {
+            payload: serde_json::to_value(&spec)?,
+            version: String::new(),
+        };
+        if let Err(missing) = EffectiveConfigValidator::validate(&effective) {
+            if let Some(field) = missing.iter().find(|field| keys.contains(field)) {
+                anyhow::bail!("a node needs {field}");
+            }
+        }
+        let before = std::mem::replace(&mut self.spec, spec);
+        if let Err(error) = self.validate() {
+            self.spec = before;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -4280,6 +4614,226 @@ mod tests {
         assert!(serde_yaml::from_str::<TreesConfig>("files_at_once: 0").is_err());
     }
 
+    /// Every limit a security context's capability can hold is read from
+    /// the file, none dropped (zaru ITEM-2125).
+    #[test]
+    fn every_limit_of_a_capability_is_read_from_the_file() {
+        let written: serde_json::Value = serde_json::json!({
+            "tool_pattern": "cmd.run",
+            "command_allowlist": ["cargo"],
+            "subcommand_allowlist": { "cargo": ["build", "test"] },
+            "rate_limit": { "calls": 30, "per_seconds": 60 },
+            "max_response_size": 4096,
+            "env_var_denylist": ["ACME_TOKEN"],
+            "max_concurrent": 2
+        });
+        let read: CapabilityDefinition =
+            serde_json::from_value(written.clone()).expect("the capability reads");
+        assert_eq!(serde_json::to_value(&read).unwrap(), written);
+    }
+
+    /// The context the daemons evaluate against holds each limit of the
+    /// file, and a subcommand outside its list is refused (zaru ITEM-2125).
+    #[test]
+    fn the_limits_of_the_file_reach_the_security_context() {
+        let definition: SecurityContextDefinition = serde_json::from_value(serde_json::json!({
+            "name": "a",
+            "deny_list": ["fs.delete"],
+            "capabilities": [{
+                "tool_pattern": "cmd.run",
+                "subcommand_allowlist": { "cargo": ["build"] },
+                "rate_limit": { "calls": 30, "per_seconds": 60 },
+                "max_response_size": 4096,
+                "max_concurrent": 2,
+                "env_var_denylist": ["ACME_TOKEN"]
+            }]
+        }))
+        .expect("the context reads");
+        let context = definition.to_security_context();
+        assert_eq!(context.deny_list, vec!["fs.delete".to_string()]);
+        let cap = &context.capabilities[0];
+        let limit = cap.rate_limit.as_ref().expect("the rate limit is carried");
+        assert_eq!((limit.calls, limit.per_seconds), (30, 60));
+        assert_eq!(cap.max_response_size, Some(4096));
+        assert_eq!(cap.max_concurrent, Some(2));
+        assert_eq!(cap.env_var_denylist, Some(vec!["ACME_TOKEN".to_string()]));
+        let run = |subcommand: &str| {
+            cap.allows(
+                "cmd.run",
+                &serde_json::json!({ "command": "cargo", "args": [subcommand] }),
+            )
+        };
+        assert!(run("build").is_ok());
+        assert!(run("publish").is_err());
+        assert_eq!(
+            definition.limits_not_enforced(),
+            vec!["cmd.run: rate_limit", "cmd.run: max_response_size"]
+        );
+    }
+
+    /// `subcommand_allowlist` was documented as a list; the refusal says
+    /// what to write instead (zaru ITEM-2125).
+    #[test]
+    fn a_list_of_subcommands_is_refused_with_the_form_to_write() {
+        let refused = serde_yaml::from_str::<SecurityContextDefinition>(
+            "name: a\ncapabilities:\n  - tool_pattern: cmd.run\n    subcommand_allowlist: [install, run]\n",
+        )
+        .expect_err("a list names no command")
+        .to_string();
+        assert!(
+            refused.contains("subcommand_allowlist: { npm: [install, run] }"),
+            "{refused}"
+        );
+    }
+
+    /// An edge closes the context it cannot read, a readable one of the same
+    /// name with it, and keeps the others (zaru ITEM-2125).
+    #[test]
+    fn an_edge_closes_only_the_context_it_cannot_read() {
+        let mut manifest = NodeConfigManifest::default();
+        manifest.spec.security_contexts = Some(Vec::new());
+        let mut file = serde_yaml::to_value(&manifest).unwrap();
+        file["spec"]["security_contexts"] = serde_yaml::from_str(
+            "- name: npm-only\n  capabilities:\n    - tool_pattern: cmd.run\n      subcommand_allowlist: [install, run]\n- name: readable\n  deny_list: [fs.delete]\n- name: npm-only\n",
+        )
+        .unwrap();
+        let yaml = serde_yaml::to_string(&file).unwrap();
+        assert!(
+            NodeConfigManifest::from_yaml_str(&yaml).is_err(),
+            "the main daemon does not start on such a file of its own"
+        );
+
+        let (config, closed) =
+            NodeConfigManifest::from_yaml_closing_unread_contexts(&yaml).expect("the edge starts");
+        assert_eq!(context_names(&config), vec!["readable"]);
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert_eq!(closed[0].name, "npm-only");
+        assert!(
+            closed[0]
+                .reason
+                .contains("subcommand_allowlist: { npm: [install, run] }"),
+            "{closed:?}"
+        );
+        assert!(!closed[0].reason.contains(" at line "), "{closed:?}");
+    }
+
+    /// What is no security context still stops an edge (zaru ITEM-2125).
+    #[test]
+    fn an_edge_does_not_start_on_a_file_unreadable_elsewhere() {
+        let mut file = serde_yaml::to_value(NodeConfigManifest::default()).unwrap();
+        file["spec"]["node"] = serde_yaml::Value::Bool(true);
+        let yaml = serde_yaml::to_string(&file).unwrap();
+        assert!(NodeConfigManifest::from_yaml_closing_unread_contexts(&yaml).is_err());
+    }
+
+    fn context_names(manifest: &NodeConfigManifest) -> Vec<&str> {
+        manifest
+            .spec
+            .security_contexts
+            .iter()
+            .flatten()
+            .map(|context| context.name.as_str())
+            .collect()
+    }
+
+    /// A stored context that cannot be read is closed with the layer and the
+    /// reason, a readable one of the same name with it; the others and the
+    /// layer's other settings take effect (zaru ITEM-2125).
+    #[test]
+    fn a_stored_context_that_cannot_be_read_closes_only_itself() {
+        let mut manifest = NodeConfigManifest::default();
+        let mut closed = Vec::new();
+        let left_out = manifest.apply_stored_layer(
+            "the layer `global`",
+            &serde_json::json!({
+                "deploy_builtins": true,
+                "security_contexts": [
+                    { "name": "good" },
+                    { "name": "npm-only", "denylist": ["cmd.run"] },
+                    { "name": "npm-only" }
+                ]
+            }),
+            &mut closed,
+        );
+        assert_eq!(left_out, Vec::<String>::new());
+        assert!(manifest.spec.deploy_builtins);
+        assert_eq!(context_names(&manifest), vec!["good"]);
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert_eq!(closed[0].name, "npm-only");
+        let refused = closed[0].to_string();
+        for part in ["npm-only", "the layer `global`", "denylist"] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+    }
+
+    /// A layer's list of contexts replaces the one under it, closed contexts
+    /// included; what is no list closes those under it.
+    #[test]
+    fn a_later_layer_decides_which_contexts_are_closed() {
+        let mut manifest = NodeConfigManifest::default();
+        let mut closed = Vec::new();
+        let unread = serde_json::json!({ "security_contexts": [{ "name": "a", "x": 1 }] });
+        manifest.apply_stored_layer("global", &unread, &mut closed);
+        assert_eq!(closed.len(), 1, "{closed:?}");
+
+        let read = serde_json::json!({ "security_contexts": [{ "name": "a" }] });
+        manifest.apply_stored_layer("node", &read, &mut closed);
+        assert_eq!(closed, Vec::new());
+        assert_eq!(context_names(&manifest), vec!["a"]);
+
+        let no_list = serde_json::json!({ "security_contexts": "none" });
+        manifest.apply_stored_layer("node", &no_list, &mut closed);
+        assert_eq!(context_names(&manifest), Vec::<&str>::new());
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert_eq!(closed[0].name, "a");
+    }
+
+    /// A stored setting that cannot be read, does not validate or takes a
+    /// needed field away is left out by itself, and named.
+    #[test]
+    fn a_stored_setting_that_cannot_be_read_is_left_out_alone() {
+        let mut manifest = NodeConfigManifest::default();
+        let capacity = manifest.spec.event_bus.capacity;
+        let left_out = manifest.apply_stored_layer(
+            "the layer",
+            &serde_json::json!({
+                "deploy_builtins": true,
+                "event_bus": { "capacity": 1 },
+                "runtime": "docker",
+                "storage": null
+            }),
+            &mut Vec::new(),
+        );
+        assert!(manifest.spec.deploy_builtins);
+        assert_eq!(manifest.spec.event_bus.capacity, capacity);
+        assert_eq!(left_out.len(), 3, "{left_out:?}");
+        for key in ["event_bus: ", "runtime: ", "storage: "] {
+            assert!(
+                left_out.iter().any(|reason| reason.starts_with(key)),
+                "{key}: {left_out:?}"
+            );
+        }
+    }
+
+    /// A key no security context or capability has is refused: ignored, a
+    /// misspelt limit would leave the tool without one (zaru ITEM-2125).
+    #[test]
+    fn an_unknown_key_in_a_security_context_is_refused() {
+        let context = |yaml: &str| serde_yaml::from_str::<SecurityContextDefinition>(yaml);
+        context("name: a\ncapabilities:\n  - tool_pattern: cmd.run\n    command_allowlist: [ls]\n")
+            .expect("the known keys read");
+        let refused = context(
+            "name: a\ncapabilities:\n  - tool_pattern: cmd.run\n    comand_allowlist: [ls]\n",
+        )
+        .expect_err("an unknown key of a capability")
+        .to_string();
+        assert!(refused.contains("comand_allowlist"), "{refused}");
+        let refused = context("name: a\ndenylist: [cmd.run]\n")
+            .expect_err("an unknown key of a context")
+            .to_string();
+        assert!(refused.contains("denylist"), "{refused}");
+    }
+
     /// The deploy stops a node with 30 s to end in, then kills it.
     #[test]
     fn a_stop_by_the_defaults_ends_before_the_deploy_kills_it() {
@@ -4552,22 +5106,19 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_merged_overlay_overrides_values() {
+    fn a_stored_layer_overrides_values() {
         let mut manifest = NodeConfigManifest::default();
         manifest.spec.node.id = "test-node-id".to_string();
         manifest.spec.runtime.bootstrap_script = "original.py".to_string();
         manifest.spec.runtime.orchestrator_url = "http://original:8088".into();
 
-        let merged = MergedConfig {
-            payload: serde_json::json!({
-                "runtime": {
-                    "bootstrap_script": "overridden.py"
-                }
-            }),
-            version: "v1-merged".to_string(),
-        };
-
-        manifest.apply_merged_overlay(&merged).unwrap();
+        let stored = serde_json::json!({
+            "runtime": {
+                "bootstrap_script": "overridden.py"
+            }
+        });
+        let left_out = manifest.apply_stored_layer("the layer", &stored, &mut Vec::new());
+        assert_eq!(left_out, Vec::<String>::new());
         assert_eq!(manifest.spec.runtime.bootstrap_script, "overridden.py");
         // Fields not in overlay are preserved
         assert_eq!(
@@ -4577,19 +5128,14 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_merged_overlay_preserves_unset_fields() {
+    fn a_stored_layer_preserves_unset_fields() {
         let mut manifest = NodeConfigManifest::default();
         manifest.spec.node.id = "test-id".to_string();
         let original_id = manifest.spec.node.id.clone();
 
-        let merged = MergedConfig {
-            payload: serde_json::json!({
-                "deploy_builtins": true
-            }),
-            version: "v2".to_string(),
-        };
-
-        manifest.apply_merged_overlay(&merged).unwrap();
+        let stored = serde_json::json!({ "deploy_builtins": true });
+        let left_out = manifest.apply_stored_layer("the layer", &stored, &mut Vec::new());
+        assert_eq!(left_out, Vec::<String>::new());
         assert!(manifest.spec.deploy_builtins);
         assert_eq!(manifest.spec.node.id, original_id);
     }
