@@ -302,8 +302,9 @@ pub struct ValidationResults {
     #[serde(default, alias = "gradient", deserialize_with = "one_or_every_gradient")]
     pub gradients: Vec<GradientResult>,
     pub consensus: Option<MultiJudgeConsensus>,
-    /// Whether a validator stopped the validation with an error. The results
-    /// are then those of the validators before it, and no verdict on the
+    /// Whether a validator stopped the validation with an error, or the
+    /// execution's time limit passed while one was at work. The results are
+    /// then those of the validators before it, and no verdict on the
     /// iteration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
@@ -311,7 +312,7 @@ pub struct ValidationResults {
 
 impl ValidationResults {
     /// The result of the last validator that ran, which speaks for the whole
-    /// validation; none when an error stopped it.
+    /// validation; none when it was stopped.
     pub fn last_gradient(&self) -> Option<&GradientResult> {
         if self.stopped {
             return None;
@@ -757,15 +758,25 @@ impl ValidationPipeline {
         &self,
         ctx: &ValidationContext,
     ) -> Result<ValidationPipelineResult, PipelineStopped> {
-        let mut results = ValidationResults::default();
+        self.validate_collecting(ctx, &mut ValidationResults::default())
+            .await
+    }
 
+    /// [`Self::validate`], collecting into the caller's empty `results`. The
+    /// answer takes them out again; when this future is dropped before it
+    /// answers, they hold what the validators that finished had found.
+    pub async fn validate_collecting(
+        &self,
+        ctx: &ValidationContext,
+        results: &mut ValidationResults,
+    ) -> Result<ValidationPipelineResult, PipelineStopped> {
         for entry in &self.entries {
             let result = match entry.validator.validate(ctx).await {
                 Ok(result) => result,
                 Err(error) => {
                     results.stopped = true;
                     return Err(PipelineStopped {
-                        results: Box::new(results),
+                        results: Box::new(std::mem::take(results)),
                         error,
                     });
                 }
@@ -831,7 +842,7 @@ impl ValidationPipeline {
 
             if !passed {
                 return Ok(ValidationPipelineResult {
-                    results,
+                    results: std::mem::take(results),
                     passed: false,
                     blocking_reason,
                 });
@@ -839,7 +850,7 @@ impl ValidationPipeline {
         }
 
         Ok(ValidationPipelineResult {
-            results,
+            results: std::mem::take(results),
             passed: true,
             blocking_reason: None,
         })

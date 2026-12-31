@@ -552,8 +552,9 @@ pub trait SupervisorObserver: Send + Sync {
     );
 
     /// Called instead of [`Self::on_validation_complete`] when a validator
-    /// stopped the validation with an error after others had scored the
-    /// iteration: an observer that keeps a record stores `results`, theirs.
+    /// stopped the validation with an error, or was at work when the
+    /// execution's time limit passed, after others had scored the iteration:
+    /// an observer that keeps a record stores `results`, theirs.
     /// It announces nothing, because no validation was finished.
     async fn on_validation_stopped(&self, _iteration: u8, _results: &ValidationResults) {}
 
@@ -862,6 +863,9 @@ impl Supervisor {
         );
 
         let current_instance = Arc::new(Mutex::new(None));
+        // The iteration under validation and what its validators have found so
+        // far; empty while none is at work.
+        let current_validation = Arc::new(Mutex::new((0, ValidationResults::default())));
         let bound = TryBound {
             deadline: tokio::time::Instant::now() + overall_timeout,
             seconds: overall_timeout_secs,
@@ -876,11 +880,12 @@ impl Supervisor {
                 runtime_config,
                 input,
                 max_retries,
-                observer,
+                observer.clone(),
                 cancellation_token,
                 per_iteration_timeout,
                 validation_pipeline,
                 current_instance.clone(),
+                current_validation.clone(),
                 self.execution_repository.clone(),
                 bound,
             ),
@@ -902,6 +907,14 @@ impl Supervisor {
                         );
                     }
                 }
+                // The loop was dropped with the validator at work; what those
+                // before it had found is kept.
+                let mut validation = current_validation.lock().await;
+                let (iteration, results) = &mut *validation;
+                if !results.gradients.is_empty() {
+                    results.stopped = true;
+                    observer.on_validation_stopped(*iteration, results).await;
+                }
                 Err(RuntimeError::TimedOut(overall_timeout_secs))
             }
         }
@@ -920,6 +933,7 @@ impl Supervisor {
         per_iteration_timeout: Duration,
         validation_pipeline: Option<Arc<ValidationPipeline>>,
         current_instance: Arc<Mutex<Option<InstanceId>>>,
+        current_validation: Arc<Mutex<(u8, ValidationResults)>>,
         execution_repository: Option<Arc<dyn ExecutionRepository>>,
         bound: TryBound,
     ) -> Result<String, RuntimeError> {
@@ -1330,7 +1344,11 @@ impl Supervisor {
                     policy_violations: vec![],
                     tool_trajectory,
                 };
-                let validated = match pipeline.validate(&ctx).await {
+                let mut validation = current_validation.lock().await;
+                validation.0 = attempts as u8;
+                let answered = pipeline.validate_collecting(&ctx, &mut validation.1).await;
+                drop(validation);
+                let validated = match answered {
                     Ok(pipeline_result) => Ok(pipeline_result),
                     Err(stopped) => {
                         if !stopped.results.gradients.is_empty() {

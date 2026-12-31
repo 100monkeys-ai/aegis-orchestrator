@@ -2855,8 +2855,13 @@ mod tests {
         assert!(!line.contains(" bytes="), "{line}");
     }
 
-    /// Answers the score it holds, or stops with the error it makes.
-    struct ScoreOrStop(std::result::Result<f64, fn() -> anyhow::Error>);
+    /// A validator that answers a score, stops with the error it makes, or
+    /// is still at work when the execution's time limit passes.
+    enum ScoreOrStop {
+        Score(f64),
+        Stop(fn() -> anyhow::Error),
+        Outlast,
+    }
 
     #[async_trait]
     impl crate::domain::validation::GradientValidator for ScoreOrStop {
@@ -2864,15 +2869,16 @@ mod tests {
             &self,
             _ctx: &crate::domain::validation::ValidationContext,
         ) -> Result<crate::domain::validation::GradientResult> {
-            match &self.0 {
-                Ok(score) => Ok(crate::domain::validation::GradientResult {
+            match self {
+                Self::Score(score) => Ok(crate::domain::validation::GradientResult {
                     score: *score,
                     confidence: 0.9,
                     reasoning: "scored".to_string(),
                     signals: vec![],
                     metadata: HashMap::new(),
                 }),
-                Err(stop) => Err(stop()),
+                Self::Stop(stop) => Err(stop()),
+                Self::Outlast => std::future::pending().await,
             }
         }
     }
@@ -2996,7 +3002,7 @@ mod tests {
         ];
         for (stop, ending) in stops {
             let (ended, stored, validation_event) =
-                one_try_validated_by(vec![ScoreOrStop(Ok(0.85)), ScoreOrStop(Err(stop))]).await;
+                one_try_validated_by(vec![ScoreOrStop::Score(0.85), ScoreOrStop::Stop(stop)]).await;
 
             assert!(ended.contains(ending), "the run ended with: {ended}");
             assert!(!validation_event, "a stopped validation is not announced");
@@ -3017,7 +3023,42 @@ mod tests {
     #[tokio::test]
     async fn a_first_validator_that_errors_stores_no_results() {
         let (_, stored, validation_event) =
-            one_try_validated_by(vec![ScoreOrStop(Err(a_judge_fault))]).await;
+            one_try_validated_by(vec![ScoreOrStop::Stop(a_judge_fault)]).await;
+        assert!(stored.iterations[0].validation_results.is_none());
+        assert!(!validation_event);
+    }
+
+    /// aegis-architecture ITEM-678 (DEC-17 clause 3): the execution's own time
+    /// limit, passing while a validator is at work, takes nothing from the
+    /// validators before it. The execution still ends as timed out, and no
+    /// validation is announced.
+    #[tokio::test(start_paused = true)]
+    async fn the_scores_before_the_executions_time_limit_are_stored() {
+        let (ended, stored, validation_event) =
+            one_try_validated_by(vec![ScoreOrStop::Score(0.85), ScoreOrStop::Outlast]).await;
+
+        assert!(
+            ended.starts_with("Execution timed out after "),
+            "the run ended with: {ended}"
+        );
+        assert!(!validation_event, "a stopped validation is not announced");
+        let results = stored.iterations[0]
+            .validation_results
+            .as_ref()
+            .expect("the first validator's result is stored");
+        assert!(results.stopped, "no verdict on the iteration was reached");
+        let scores: Vec<(f64, f64)> = results
+            .gradients
+            .iter()
+            .map(|g| (g.score, g.confidence))
+            .collect();
+        assert_eq!(scores, vec![(0.85, 0.9)]);
+    }
+
+    /// A first validator the time limit cuts off leaves nothing to store.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_validator_the_time_limit_cuts_off_stores_no_results() {
+        let (_, stored, validation_event) = one_try_validated_by(vec![ScoreOrStop::Outlast]).await;
         assert!(stored.iterations[0].validation_results.is_none());
         assert!(!validation_event);
     }
