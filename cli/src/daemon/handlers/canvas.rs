@@ -38,6 +38,7 @@ use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus, EventBusError};
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
+use crate::daemon::handlers::volumes::user_volume_error_response;
 use crate::daemon::handlers::{owner_of, require_identity, tenant_for_request, zaru_tier_of};
 
 /// What the canvas routes need of the daemon. Without a service they answer
@@ -161,16 +162,19 @@ impl From<CanvasSession> for CanvasSessionResponse {
 
 /// Map a [`CanvasError`] to an HTTP response. Ownership and tenant-boundary
 /// violations are deliberately collapsed to `404 NotFound` so the endpoint
-/// does not leak the existence of other tenants' sessions.
+/// does not leak the existence of other tenants' sessions. A persistent
+/// volume that is refused is answered as `POST /v1/volumes` answers it.
 fn canvas_error_response(e: CanvasError) -> (StatusCode, Json<serde_json::Value>) {
-    let (status, message) = match &e {
-        CanvasError::NotFound(_) | CanvasError::NotOwned => (StatusCode::NOT_FOUND, e.to_string()),
-        CanvasError::NotAllowedByTier => (StatusCode::FORBIDDEN, e.to_string()),
-        CanvasError::GitBindingNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
-        CanvasError::GitBindingNotReady => (StatusCode::CONFLICT, e.to_string()),
-        CanvasError::InvalidCommand(_) => (StatusCode::BAD_REQUEST, e.to_string()),
+    let message = e.to_string();
+    let status = match e {
+        CanvasError::NotFound(_) | CanvasError::NotOwned => StatusCode::NOT_FOUND,
+        CanvasError::NotAllowedByTier => StatusCode::FORBIDDEN,
+        CanvasError::GitBindingNotFound(_) => StatusCode::NOT_FOUND,
+        CanvasError::GitBindingNotReady => StatusCode::CONFLICT,
+        CanvasError::InvalidCommand(_) => StatusCode::BAD_REQUEST,
+        CanvasError::UserVolume(refused) => return user_volume_error_response(refused),
         CanvasError::VolumeProvisioningFailed(_) | CanvasError::RepositoryError(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            StatusCode::INTERNAL_SERVER_ERROR
         }
     };
     (status, Json(serde_json::json!({ "error": message })))

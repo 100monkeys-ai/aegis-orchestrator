@@ -2058,7 +2058,8 @@ pub trait VolumeRepository: Send + Sync {
         owner_user_id: &str,
     ) -> Result<Vec<Volume>, RepositoryError>;
 
-    /// Count volumes owned by a specific user within a tenant.
+    /// Count the volumes of a specific user within a tenant that count against
+    /// their quota ([`Volume::counts_against_quota`]).
     ///
     /// Excludes the volumes `find_by_owner` excludes.
     async fn count_by_owner(
@@ -2067,8 +2068,8 @@ pub trait VolumeRepository: Send + Sync {
         owner_user_id: &str,
     ) -> Result<u32, RepositoryError>;
 
-    /// Sum allocated `size_limit_bytes` for all non-deleted volumes owned by a
-    /// specific user within a tenant.
+    /// Sum allocated `size_limit_bytes` of the volumes
+    /// [`Self::count_by_owner`] counts.
     ///
     /// This is the *allocation* sum (used for pre-create quota checks against
     /// the tier ceiling), NOT actual SeaweedFS consumption. For actual usage

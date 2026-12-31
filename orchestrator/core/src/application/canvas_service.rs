@@ -7,7 +7,9 @@
 //! ([`crate::domain::canvas`]) to:
 //!
 //! - [`CanvasSessionRepository`] — aggregate persistence
-//! - [`VolumeService`] — workspace volume provisioning (ephemeral / persistent)
+//! - [`VolumeService`] — provisioning of ephemeral workspace volumes
+//! - [`UserVolumeService`] — provisioning of persistent workspace volumes, held
+//!   to the person's quota (ADR-079)
 //! - [`GitRepoBindingRepository`] — resolves a caller's git binding for
 //!   [`WorkspaceMode::GitLinked`] sessions
 //! - [`EventBus`] — publishes [`CanvasEvent`]s
@@ -20,7 +22,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::application::volume_manager::VolumeService;
+use crate::application::user_volume_service::{UserVolumeError, UserVolumeService};
+use crate::application::volume_manager::{CreateUserVolumeCommand, VolumeService};
 use crate::domain::canvas::{
     CanvasEvent, CanvasSession, CanvasSessionId, CanvasSessionRepository, CanvasTierLimits,
     ConversationId, WorkspaceMode,
@@ -65,6 +68,11 @@ pub enum CanvasError {
     /// Volume provisioning failed at the infrastructure layer.
     #[error("volume provisioning failed: {0}")]
     VolumeProvisioningFailed(String),
+    /// The persistent workspace volume was not created: the person's quota
+    /// has no room for it, they have a volume of that name, or the service
+    /// failed.
+    #[error("{0}")]
+    UserVolume(#[from] UserVolumeError),
     /// Persistence-layer error surfaced from the repository.
     #[error("repository error: {0}")]
     RepositoryError(#[from] RepositoryError),
@@ -187,12 +195,13 @@ pub trait CanvasService: Send + Sync {
 /// Service).
 ///
 /// Wires the [`CanvasSessionRepository`], the [`VolumeService`] used for
-/// ephemeral/persistent workspace provisioning, the
-/// [`GitRepoBindingRepository`] used to validate git-linked bindings, and
+/// ephemeral workspace provisioning, the [`UserVolumeService`] used for
+/// persistent workspace provisioning, the [`GitRepoBindingRepository`] used to validate git-linked bindings, and
 /// the [`EventBus`] used to publish domain events.
 pub struct StandardCanvasService {
     session_repo: Arc<dyn CanvasSessionRepository>,
     volume_service: Arc<dyn VolumeService>,
+    user_volumes: Arc<UserVolumeService>,
     git_repo_repo: Arc<dyn GitRepoBindingRepository>,
     event_bus: Arc<EventBus>,
 }
@@ -201,12 +210,14 @@ impl StandardCanvasService {
     pub fn new(
         session_repo: Arc<dyn CanvasSessionRepository>,
         volume_service: Arc<dyn VolumeService>,
+        user_volumes: Arc<UserVolumeService>,
         git_repo_repo: Arc<dyn GitRepoBindingRepository>,
         event_bus: Arc<EventBus>,
     ) -> Self {
         Self {
             session_repo,
             volume_service,
+            user_volumes,
             git_repo_repo,
             event_bus,
         }
@@ -230,9 +241,9 @@ impl StandardCanvasService {
     /// its id. Dispatches on [`WorkspaceMode`]:
     ///
     /// - [`WorkspaceMode::Ephemeral`] → new ephemeral SeaweedFS volume owned
-    ///   by the caller.
+    ///   by the caller, outside their quota.
     /// - [`WorkspaceMode::Persistent`] → new persistent volume labeled from
-    ///   the variant payload.
+    ///   the variant payload, held to the quota of the caller's `tier`.
     /// - [`WorkspaceMode::GitLinked`] → reuses the existing `GitRepoBinding`
     ///   volume; verifies the binding belongs to the caller's tenant, its
     ///   volume to the caller, and that it is in [`GitRepoStatus::Ready`].
@@ -240,6 +251,7 @@ impl StandardCanvasService {
         &self,
         tenant_id: &TenantId,
         owner: &str,
+        tier: &ZaruTier,
         workspace_mode: &WorkspaceMode,
     ) -> Result<VolumeId, CanvasError> {
         match workspace_mode {
@@ -256,17 +268,19 @@ impl StandardCanvasService {
                     .await
                     .map_err(|e| CanvasError::VolumeProvisioningFailed(e.to_string()))
             }
-            WorkspaceMode::Persistent { volume_label } => self
-                .volume_service
-                .create_volume(
-                    volume_label.clone(),
-                    tenant_id.clone(),
-                    StorageClass::persistent(),
-                    Self::PERSISTENT_SIZE_MB,
-                    VolumeOwnership::persistent(owner.to_string()),
-                )
-                .await
-                .map_err(|e| CanvasError::VolumeProvisioningFailed(e.to_string())),
+            WorkspaceMode::Persistent { volume_label } => {
+                let volume = self
+                    .user_volumes
+                    .create_volume(CreateUserVolumeCommand {
+                        tenant_id: tenant_id.clone(),
+                        owner_user_id: owner.to_string(),
+                        label: volume_label.clone(),
+                        size_limit_bytes: Self::PERSISTENT_SIZE_MB * 1024 * 1024,
+                        zaru_tier: tier.clone(),
+                    })
+                    .await?;
+                Ok(volume.id)
+            }
             WorkspaceMode::GitLinked { binding_id } => {
                 let binding = self
                     .git_repo_repo
@@ -329,14 +343,14 @@ impl CanvasService for StandardCanvasService {
         // Tier gating (ADR-106 §Sub-Decision 5). The aggregate constructor
         // handles structural invariants; the tier check gates *allowed
         // combinations*.
-        let limits = CanvasTierLimits::for_tier(cmd.tier);
+        let limits = CanvasTierLimits::for_tier(cmd.tier.clone());
         if !limits.is_allowed(&cmd.workspace_mode) {
             return Err(CanvasError::NotAllowedByTier);
         }
 
         // Workspace volume provisioning.
         let workspace_volume_id = self
-            .provision_workspace_volume(&cmd.tenant_id, &cmd.owner, &cmd.workspace_mode)
+            .provision_workspace_volume(&cmd.tenant_id, &cmd.owner, &cmd.tier, &cmd.workspace_mode)
             .await?;
 
         // The GitLinked workspace mode carries its binding_id inside the

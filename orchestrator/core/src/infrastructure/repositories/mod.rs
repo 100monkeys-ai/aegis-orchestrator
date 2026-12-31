@@ -1965,6 +1965,7 @@ impl crate::domain::repository::VolumeRepository for InMemoryVolumeRepository {
         let volumes = self.volumes.read().unwrap();
         let count = volumes
             .values()
+            .filter(|v| v.counts_against_quota())
             .filter(|v| {
                 v.tenant_id == *tenant_id
                     && !matches!(
@@ -1986,6 +1987,7 @@ impl crate::domain::repository::VolumeRepository for InMemoryVolumeRepository {
         let volumes = self.volumes.read().unwrap();
         let total = volumes
             .values()
+            .filter(|v| v.counts_against_quota())
             .filter(|v| {
                 v.tenant_id == *tenant_id
                     && !matches!(

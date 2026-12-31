@@ -369,6 +369,8 @@ impl VolumeRepository for PostgresVolumeRepository {
             FROM volumes
             WHERE tenant_id = $1
               AND owner_user_id = $2
+              -- `Volume::counts_against_quota`
+              AND storage_class ->> 'type' IS DISTINCT FROM 'ephemeral'
               AND status #>> '{}' NOT IN ('deleted', 'deleting')
             "#,
         )
@@ -393,6 +395,8 @@ impl VolumeRepository for PostgresVolumeRepository {
             FROM volumes
             WHERE tenant_id = $1
               AND owner_user_id = $2
+              -- `Volume::counts_against_quota`
+              AND storage_class ->> 'type' IS DISTINCT FROM 'ephemeral'
               AND status #>> '{}' NOT IN ('deleted', 'deleting')
             "#,
         )
@@ -962,6 +966,35 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status, "deleting");
+        db.drop().await;
+    }
+
+    /// Of a person's kept volume and one that is removed after a time, both
+    /// are listed, and the kept one alone is counted and summed.
+    #[tokio::test]
+    async fn an_ephemeral_volume_of_a_person_is_listed_and_not_counted() {
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let repository = PostgresVolumeRepository::new(db.pool.clone());
+        let tenant = TenantId::default();
+        repository.save(&persons_volume("kept")).await.unwrap();
+        let storage_class = StorageClass::ephemeral_hours(24);
+        let ephemeral = Volume {
+            expires_at: storage_class.calculate_expiry(Utc::now()),
+            storage_class,
+            ..persons_volume("canvas-ephemeral")
+        };
+        repository.save(&ephemeral).await.unwrap();
+
+        let listed = repository.find_by_owner(&tenant, "user-372").await.unwrap();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        let count = repository.count_by_owner(&tenant, "user-372").await;
+        assert_eq!(count.unwrap(), 1);
+        let sum = repository
+            .sum_allocated_size_by_owner(&tenant, "user-372")
+            .await;
+        assert_eq!(sum.unwrap(), 1024 * 1024);
         db.drop().await;
     }
 

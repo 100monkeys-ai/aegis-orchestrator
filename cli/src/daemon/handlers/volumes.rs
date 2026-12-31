@@ -118,7 +118,9 @@ pub(crate) struct MovePathRequest {
 // Error mapping helpers
 // ============================================================================
 
-fn user_volume_error_response(e: UserVolumeError) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) fn user_volume_error_response(
+    e: UserVolumeError,
+) -> (StatusCode, Json<serde_json::Value>) {
     let (status, message) = match &e {
         UserVolumeError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
         UserVolumeError::Unauthorized => (StatusCode::FORBIDDEN, e.to_string()),

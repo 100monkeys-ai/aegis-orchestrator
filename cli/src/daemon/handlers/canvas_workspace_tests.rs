@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use aegis_orchestrator_core::application::canvas_service::{
     CanvasService, CreateCanvasSessionCommand, StandardCanvasService,
 };
+use aegis_orchestrator_core::application::user_volume_service::UserVolumeService;
 use aegis_orchestrator_core::application::volume_manager::VolumeService;
 use aegis_orchestrator_core::domain::canvas::{
     CanvasSession, CanvasSessionId, CanvasSessionRepository, CanvasSessionStatus, ConversationId,
@@ -29,7 +30,9 @@ use aegis_orchestrator_core::domain::iam::ZaruTier;
 use aegis_orchestrator_core::domain::repository::{RepositoryError, VolumeRepository};
 use aegis_orchestrator_core::domain::team::Team;
 use aegis_orchestrator_core::domain::tenant::TenantId;
-use aegis_orchestrator_core::domain::volume::{StorageClass, VolumeId, VolumeOwnership};
+use aegis_orchestrator_core::domain::volume::{
+    StorageClass, StorageTierLimits, VolumeId, VolumeOwnership,
+};
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::infrastructure::repositories::InMemoryVolumeRepository;
 
@@ -195,6 +198,12 @@ async fn serve_canvas() -> Served {
     let service: Arc<dyn CanvasService> = Arc::new(StandardCanvasService::new(
         sessions.clone() as Arc<dyn CanvasSessionRepository>,
         directories.clone() as Arc<dyn VolumeService>,
+        Arc::new(UserVolumeService::new(
+            directories.volumes.clone(),
+            directories.clone(),
+            event_bus.clone(),
+            StorageTierLimits::default(),
+        )),
         bindings.clone() as Arc<dyn GitRepoBindingRepository>,
         event_bus.clone(),
     ));
@@ -495,6 +504,68 @@ async fn a_session_opens_on_the_persons_own_repository_in_the_workspace_named() 
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Opens a session of `MEMBER`'s, who is on Pro, in their own workspace.
+async fn open(served: &Served, mode: Value) -> (u16, Value) {
+    call(
+        &served.base,
+        "member",
+        None,
+        Method::POST,
+        "/v1/canvas/sessions",
+        Some(json!({ "workspace_mode": mode })),
+    )
+    .await
+}
+
+/// How many volumes `MEMBER` has in their own workspace by the quota's count.
+async fn counted(served: &Served) -> u32 {
+    let volumes = &served.directories.volumes;
+    volumes
+        .count_by_owner(&own_workspace(), MEMBER)
+        .await
+        .unwrap()
+}
+
+/// A session whose volume goes with it takes nothing of the person's quota.
+#[tokio::test]
+async fn an_ephemeral_session_leaves_the_quota_as_it_was() {
+    let served = serve_canvas().await;
+    let (status, answer) = open(&served, json!("Ephemeral")).await;
+    assert_eq!(status, 201, "{answer}");
+    assert_eq!(counted(&served).await, 0);
+}
+
+/// A session on a kept volume is counted, and is refused, with nothing made,
+/// under a name the person has already and past the volumes of their plan.
+#[tokio::test]
+async fn a_persistent_session_is_held_to_the_quota() {
+    let served = serve_canvas().await;
+    let kept = |n: u32| json!({ "Persistent": { "volume_label": format!("project-{n}") } });
+    let (status, answer) = open(&served, kept(1)).await;
+    assert_eq!(status, 201, "{answer}");
+    assert_eq!(counted(&served).await, 1);
+
+    let (status, answer) = open(&served, kept(1)).await;
+    assert_eq!(status, 409, "a name used twice: {answer}");
+    assert_eq!(
+        answer["error"],
+        json!("volume with name 'project-1' already exists")
+    );
+
+    for n in 2..=10 {
+        let (status, answer) = open(&served, kept(n)).await;
+        assert_eq!(status, 201, "volume {n} of 10: {answer}");
+    }
+    let (status, answer) = open(&served, kept(11)).await;
+    assert_eq!(status, 422, "one more than Pro has: {answer}");
+    assert_eq!(
+        answer["error"],
+        json!("volume count quota exceeded for tier")
+    );
+    assert_eq!(counted(&served).await, 10);
+    assert_eq!(served.sessions.sessions.read().unwrap().len(), 10);
 }
 
 /// A person who is no member of the team is refused 403 on every route that

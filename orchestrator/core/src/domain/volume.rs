@@ -686,6 +686,12 @@ impl Volume {
         }
     }
 
+    /// Whether a person's volume counts against their storage quota
+    /// (ADR-079): one that is removed after a time does not (ADR-106).
+    pub fn counts_against_quota(&self) -> bool {
+        !self.storage_class.is_ephemeral()
+    }
+
     /// Get age of volume
     pub fn age(&self) -> Duration {
         Utc::now() - self.created_at

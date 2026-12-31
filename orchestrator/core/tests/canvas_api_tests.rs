@@ -21,6 +21,7 @@ use aegis_orchestrator_core::application::canvas_service::{
     CanvasError, CanvasService, CreateCanvasSessionCommand, StandardCanvasService,
     UpdateCanvasSessionCommand,
 };
+use aegis_orchestrator_core::application::user_volume_service::UserVolumeService;
 use aegis_orchestrator_core::application::volume_manager::VolumeService;
 use aegis_orchestrator_core::domain::canvas::{
     CanvasEvent, CanvasSession, CanvasSessionId, CanvasSessionRepository, CanvasSessionStatus,
@@ -34,10 +35,11 @@ use aegis_orchestrator_core::domain::repository::RepositoryError;
 use aegis_orchestrator_core::domain::runtime::InstanceId;
 use aegis_orchestrator_core::domain::shared_kernel::{TenantId, VolumeId};
 use aegis_orchestrator_core::domain::volume::{
-    AccessMode, FilerEndpoint, StorageClass, Volume, VolumeBackend, VolumeMount, VolumeOwnership,
-    VolumeStatus,
+    AccessMode, FilerEndpoint, StorageClass, StorageTierLimits, Volume, VolumeBackend, VolumeMount,
+    VolumeOwnership, VolumeStatus,
 };
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
+use aegis_orchestrator_core::infrastructure::repositories::InMemoryVolumeRepository;
 use async_trait::async_trait;
 use chrono::Utc;
 
@@ -435,6 +437,20 @@ impl Harness {
     }
 }
 
+/// The service that makes persistent volumes. No test here opens a session on
+/// one, so its repository stays empty.
+fn user_volumes_over(
+    volumes: Arc<dyn VolumeService>,
+    event_bus: &Arc<EventBus>,
+) -> Arc<UserVolumeService> {
+    Arc::new(UserVolumeService::new(
+        Arc::new(InMemoryVolumeRepository::new()),
+        volumes,
+        event_bus.clone(),
+        StorageTierLimits::default(),
+    ))
+}
+
 fn build_harness() -> Harness {
     let volumes = Arc::new(RecordingVolumeService::default());
     let sessions = InMemoryCanvasRepo::over(&volumes);
@@ -443,6 +459,7 @@ fn build_harness() -> Harness {
     let service = StandardCanvasService::new(
         Arc::new(sessions.clone()),
         volumes.clone() as Arc<dyn VolumeService>,
+        user_volumes_over(volumes.clone(), &event_bus),
         Arc::new(git_repos.clone()),
         event_bus.clone(),
     );
@@ -1118,7 +1135,8 @@ async fn terminate_persists_state_when_volume_delete_fails() {
 
     let service = StandardCanvasService::new(
         Arc::new(sessions.clone()),
-        failing as Arc<dyn VolumeService>,
+        failing.clone() as Arc<dyn VolumeService>,
+        user_volumes_over(failing, &event_bus),
         Arc::new(git_repos),
         event_bus.clone(),
     );
@@ -1201,12 +1219,14 @@ async fn terminate_is_no_error_while_the_volume_is_being_deleted() {
     let volumes = Arc::new(RecordingVolumeService::default());
     let sessions = InMemoryCanvasRepo::over(&volumes);
     let event_bus = Arc::new(EventBus::new(128));
+    let failing = Arc::new(FailingDeleteVolumeService {
+        inner: volumes,
+        leaves_deleting: true,
+    });
     let service = StandardCanvasService::new(
         Arc::new(sessions.clone()),
-        Arc::new(FailingDeleteVolumeService {
-            inner: volumes,
-            leaves_deleting: true,
-        }) as Arc<dyn VolumeService>,
+        failing.clone() as Arc<dyn VolumeService>,
+        user_volumes_over(failing, &event_bus),
         Arc::new(InMemoryGitRepoRepo::default()),
         event_bus.clone(),
     );

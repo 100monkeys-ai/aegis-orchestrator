@@ -251,7 +251,9 @@ impl UserVolumeService {
                     .find_by_owner(&cmd.tenant_id, &cmd.owner_user_id)
                     .await?
                     .iter()
-                    .filter(|v| v.name.starts_with(CLONE_VOLUME_NAME_PREFIX))
+                    .filter(|v| {
+                        v.counts_against_quota() && v.name.starts_with(CLONE_VOLUME_NAME_PREFIX)
+                    })
                     .fold(0u64, |sum, v| sum.saturating_add(v.size_limit_bytes));
                 if clone_bytes.saturating_add(cmd.size_limit_bytes) > allowance {
                     return Err(UserVolumeError::StorageQuotaExceeded);
@@ -318,6 +320,7 @@ impl UserVolumeService {
             .list_volumes(tenant_id, owner)
             .await?
             .into_iter()
+            .filter(Volume::counts_against_quota)
             .partition(|v| v.name == CHAT_ATTACHMENTS_VOLUME_NAME);
         let room = self.chat_attachments_room(&others, tier)?;
         if let Some(existing) = chat.into_iter().next() {
@@ -697,9 +700,11 @@ impl UserVolumeService {
         }
     }
 
-    /// The quota usage and whether any volume's usage could not be read: a
-    /// volume whose probe fails adds nothing to `total_bytes_used` and marks
-    /// the reading incomplete, never zero bytes read as exact.
+    /// The quota usage of the volumes that count against it
+    /// ([`Volume::counts_against_quota`]), and whether any volume's usage
+    /// could not be read: a volume whose probe fails adds nothing to
+    /// `total_bytes_used` and marks the reading incomplete, never zero bytes
+    /// read as exact.
     pub async fn get_quota_reading(
         &self,
         tenant_id: &TenantId,
@@ -723,7 +728,7 @@ impl UserVolumeService {
         let volumes = self.volume_repo.find_by_owner(tenant_id, owner).await?;
         let mut total_bytes_used: u64 = 0;
         let mut usage_incomplete = false;
-        for v in &volumes {
+        for v in volumes.iter().filter(|v| v.counts_against_quota()) {
             match self.volume_service.get_volume_usage(v.id).await {
                 Ok(used) => total_bytes_used = total_bytes_used.saturating_add(used),
                 Err(e) => {
@@ -1560,5 +1565,61 @@ mod tests {
         assert!(reading.usage_incomplete);
         assert_eq!(reading.usage.total_bytes_used, 2_525_169);
         assert_eq!(reading.usage.volume_count, 2);
+    }
+
+    /// A volume that is removed after a time, such as a canvas session's, is
+    /// outside its person's quota: neither the count nor the bytes nor the
+    /// room for further volumes changes by it (AEGIS ADR-106).
+    #[tokio::test]
+    async fn an_ephemeral_volume_is_outside_the_quota() {
+        let (svc, repo, mock) = make_svc_with_mock();
+        let tenant = TenantId::consumer();
+        let ephemeral = |owner: &'static str, n: u8| {
+            mock.create_volume(
+                format!("canvas-ephemeral-{n}"),
+                TenantId::consumer(),
+                StorageClass::ephemeral_hours(24),
+                512,
+                VolumeOwnership::persistent(owner),
+            )
+        };
+        let owner = "user-canvas";
+        stored_volume(&repo, owner, "documents", 100 * MIB).await;
+        for n in 0..3 {
+            let id = ephemeral(owner, n).await.unwrap();
+            mock.set_usage(id, 7 * MIB);
+        }
+
+        let reading = svc
+            .get_quota_reading(&tenant, owner, &ZaruTier::Free)
+            .await
+            .unwrap();
+        assert_eq!(reading.usage.volume_count, 1);
+        assert_eq!(reading.usage.total_bytes_used, 0);
+
+        let create = |label: &str| {
+            svc.create_volume(CreateUserVolumeCommand {
+                tenant_id: TenantId::consumer(),
+                owner_user_id: owner.to_string(),
+                label: label.to_string(),
+                size_limit_bytes: 500 * MIB,
+                zaru_tier: ZaruTier::Free,
+            })
+        };
+        let second = create("second").await;
+        assert!(second.is_ok(), "there is room for it: {second:?}");
+        let third = create("third").await;
+        assert!(
+            matches!(third, Err(UserVolumeError::VolumeCountQuotaExceeded)),
+            "{third:?}"
+        );
+
+        let owner = "user-canvas-first";
+        ephemeral(owner, 0).await.unwrap();
+        assert_eq!(
+            chat_size_after_use(&svc, &repo, owner, ZaruTier::Free).await,
+            GIB - 500 * MIB,
+            "the chat volume has the whole size its plan gives"
+        );
     }
 }

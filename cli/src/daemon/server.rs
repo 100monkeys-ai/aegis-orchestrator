@@ -5019,6 +5019,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             aegis_orchestrator_core::application::canvas_service::StandardCanvasService::new(
                 session_repo,
                 volume_service.clone(),
+                user_volume_service.clone(),
                 git_repo_repo,
                 event_bus.clone(),
             ),
