@@ -133,6 +133,21 @@ spec:
 
 See the [Node Config Reference](https://docs.100monkeys.ai/docs/reference/node-config) for all fields.
 
+## A detailed plan or apply
+
+`plan` and `apply` of `aegis host-state` and `aegis provider-state` take
+`--verbose`, which asks the server for its detailed report
+(`verbosity: detailed`):
+
+```bash
+aegis --output json host-state plan core --verbose
+```
+
+The command first asks the server whether the tool takes `verbosity`. If it
+does not yet, nothing is planned or applied, no approval is requested, and the
+command says to run it again without `--verbose`. Use `--output json` to see
+the whole report: the text output keeps to its short lines.
+
 ## Managed hosts: hubs and spokes
 
 A hub is an edge daemon whose configuration declares the `ssh-hub`

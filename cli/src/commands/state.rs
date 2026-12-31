@@ -46,6 +46,10 @@ pub enum StateCommand {
         /// How long to wait for your answer and the run, in seconds.
         #[arg(long, default_value_t = 3600)]
         wait_seconds: u64,
+        /// Ask for the detailed report. A server that cannot give one yet is
+        /// sent nothing, and the command says so.
+        #[arg(long)]
+        verbose: bool,
     },
     /// Converge to the state. Exits non-zero if any host or resource failed.
     Apply {
@@ -56,6 +60,10 @@ pub enum StateCommand {
         /// How long to wait for your answer and the run, in seconds.
         #[arg(long, default_value_t = 3600)]
         wait_seconds: u64,
+        /// Ask for the detailed report. A server that cannot give one yet is
+        /// sent nothing, and the command says so.
+        #[arg(long)]
+        verbose: bool,
     },
     /// Archive the state: it leaves the workspace's active states. Nothing
     /// on a host or at a provider is changed, and its versions are kept.
@@ -151,6 +159,10 @@ pub(crate) async fn act(
     cmd: StateCommand,
     every: Duration,
 ) -> Result<Value> {
+    let verbose = matches!(
+        cmd,
+        StateCommand::Plan { verbose: true, .. } | StateCommand::Apply { verbose: true, .. }
+    );
     let (verb, name, connection, wait) = match cmd {
         StateCommand::List => ("list", None, None, None),
         StateCommand::Get { name } => ("get", Some(name), None, None),
@@ -158,11 +170,13 @@ pub(crate) async fn act(
             name,
             connection,
             wait_seconds,
+            ..
         } => ("plan", Some(name), connection, Some(wait_seconds)),
         StateCommand::Apply {
             name,
             connection,
             wait_seconds,
+            ..
         } => ("apply", Some(name), connection, Some(wait_seconds)),
         StateCommand::Archive { name, wait_seconds } => {
             ("archive", Some(name), None, Some(wait_seconds))
@@ -185,6 +199,11 @@ pub(crate) async fn act(
         }
         arguments["connection"] = json!(connection);
     }
+    let arguments = if verbose {
+        detailed(session, &tool, arguments).await?
+    } else {
+        arguments
+    };
     let Some(wait) = wait else {
         let answer = session.call_tool(&tool, arguments).await?;
         refused(&tool, &answer)?;
@@ -250,6 +269,37 @@ pub(crate) fn lines(family: Family, answer: &Value) -> Vec<String> {
         Family::Host => host_lines(answer),
         Family::Provider => resource_lines(answer),
     }
+}
+
+/// `arguments`, asking `tool` for its detailed report. The server's own
+/// listing says first whether the tool takes `verbosity`: one that does not
+/// would ignore it, and a short report would pass for a full one.
+async fn detailed(session: &SealSession, tool: &str, mut arguments: Value) -> Result<Value> {
+    const SEARCH: &str = "aegis.tools.search";
+    let asked = session
+        .call_tool(SEARCH, json!({ "name_pattern": tool }))
+        .await
+        .and_then(|found| refused(SEARCH, &found).map(|()| found));
+    let found = match asked {
+        Ok(found) => found,
+        Err(error) => bail!(
+            "Nothing was sent: --verbose first asks the server whether {tool} can give a detailed report, and that failed: {error:#}"
+        ),
+    };
+    let mut listed = found["tools"].as_array().into_iter().flatten();
+    let Some(entry) = listed.find(|t| t["name"] == tool) else {
+        bail!(
+            "Nothing was sent: the server does not list {tool} for you, so --verbose cannot tell whether it can give a detailed report."
+        );
+    };
+    let fields = &entry["inputSchema"]["properties"];
+    if fields.get("verbosity").is_none() {
+        bail!(
+            "Nothing was sent: this server's {tool} cannot give a detailed report yet. Run it again without --verbose."
+        );
+    }
+    arguments["verbosity"] = json!("detailed");
+    Ok(arguments)
 }
 
 fn state_line(family: Family, s: &Value) -> String {
@@ -438,6 +488,8 @@ mod tests {
         /// Each tool call's `params`, and whether its envelope verified.
         calls: Vec<(Value, bool)>,
         paths: Vec<String>,
+        /// What `aegis.tools.search` answers.
+        tools: Value,
     }
     type Shared = Arc<Mutex<Fake>>;
 
@@ -573,6 +625,9 @@ mod tests {
                                 json!({"status": "approval_pending", "approval_id": "ap-7"}),
                             );
                         }
+                        if name == "aegis.tools.search" {
+                            return axum::Json(f.tools.clone());
+                        }
                         axum::Json(answer(name, &params["arguments"]))
                     },
                 ),
@@ -601,20 +656,19 @@ mod tests {
         (fake, session)
     }
 
+    /// The command the person types.
+    fn typed(args: &[&str]) -> StateCommand {
+        Cli::try_parse_from(std::iter::once("state").chain(args.iter().copied()))
+            .unwrap_or_else(|e| panic!("{e}"))
+            .command
+    }
+
     fn plan(name: &str) -> StateCommand {
-        StateCommand::Plan {
-            name: name.into(),
-            connection: None,
-            wait_seconds: 5,
-        }
+        typed(&["plan", name, "--wait-seconds", "5"])
     }
 
     fn apply(name: &str) -> StateCommand {
-        StateCommand::Apply {
-            name: name.into(),
-            connection: None,
-            wait_seconds: 5,
-        }
+        typed(&["apply", name, "--wait-seconds", "5"])
     }
 
     fn archive(name: &str) -> StateCommand {
@@ -1010,6 +1064,73 @@ mod tests {
         let failed = json!({"resources": [{"id": "www", "status": "failed", "diff": "403"}],
                             "failed": 1});
         assert!(outcome(Family::Provider, &failed).is_err());
+    }
+
+    /// Each family, and the word its tools carry.
+    const FAMILIES: [(Family, &str); 2] = [
+        (Family::Host, "host_state"),
+        (Family::Provider, "provider_state"),
+    ];
+
+    /// The listing of `tool` by a server whose tool takes `fields`.
+    fn listing(tool: &str, fields: Value) -> Value {
+        let schema = json!({"type": "object", "properties": fields});
+        json!({"tools": [{"name": tool, "inputSchema": schema}], "totalMatches": 1})
+    }
+
+    #[tokio::test]
+    async fn state_verbose_asks_for_the_detailed_report() {
+        for (family, of) in FAMILIES {
+            for verb in ["plan", "apply"] {
+                for gate in [Gate::Open, Gate::Approved] {
+                    let tool = format!("aegis.{of}.{verb}");
+                    let (fake, session) = serve(gate).await;
+                    fake.lock().unwrap().tools =
+                        listing(&tool, json!({"name": {}, "verbosity": {}}));
+                    let cmd = typed(&[verb, "web", "--verbose"]);
+                    act(&session, family, cmd, EVERY).await.unwrap();
+                    let f = fake.lock().unwrap();
+                    sealed_only(&f);
+                    assert_eq!(names(&f), vec!["aegis.tools.search", tool.as_str()]);
+                    assert_eq!(f.calls[0].0["arguments"], json!({ "name_pattern": tool }));
+                    assert_eq!(
+                        f.calls[1].0["arguments"],
+                        json!({"name": "web", "verbosity": "detailed"})
+                    );
+                }
+            }
+        }
+    }
+
+    /// A server that does not know the field would ignore it, and one that
+    /// does not answer the question leaves it open: either way the plan or
+    /// apply is not sent, and no card is raised.
+    #[tokio::test]
+    async fn state_verbose_sends_nothing_unless_the_server_knows_the_level() {
+        for (family, of) in FAMILIES {
+            for verb in ["plan", "apply"] {
+                let tool = format!("aegis.{of}.{verb}");
+                for (tools, why) in [
+                    (listing(&tool, json!({"name": {}})), "Run it again without"),
+                    (json!({"tools": [], "totalMatches": 0}), "does not list"),
+                    (json!({"error": "no such tool"}), "no such tool"),
+                ] {
+                    let (fake, session) = serve(Gate::Approved).await;
+                    fake.lock().unwrap().tools = tools;
+                    let cmd = typed(&[verb, "web", "--verbose"]);
+                    let said = act(&session, family, cmd, EVERY)
+                        .await
+                        .unwrap_err()
+                        .to_string();
+                    assert!(said.starts_with("Nothing was sent: "), "{said}");
+                    assert!(said.contains(&tool), "{said}");
+                    assert!(said.contains(why), "{said}");
+                    let f = fake.lock().unwrap();
+                    assert_eq!(names(&f), vec!["aegis.tools.search"]);
+                    assert!(!f.paths.iter().any(|p| p == "approvals"));
+                }
+            }
+        }
     }
 
     #[test]
