@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use aegis_orchestrator_core::application::billing_service::{BillingService, BillingServiceError};
 use aegis_orchestrator_core::application::team_service::{
-    AcceptInvitationCommand, InviteMemberCommand, ProvisionTeamCommand, StandardTeamService,
-    TeamService, TeamServiceError,
+    AcceptInvitationCommand, InvitationMail, InvitationMailer, InviteMemberCommand,
+    ProvisionTeamCommand, StandardTeamService, TeamService, TeamServiceError,
 };
 use aegis_orchestrator_core::domain::secrets::{SensitiveBytes, SensitiveString};
 use aegis_orchestrator_core::domain::team::{
@@ -179,6 +179,16 @@ impl BillingService for NoBilling {
     }
 }
 
+/// Mail is not under test: an invitation is handed over and nothing is sent.
+struct NoMail;
+
+#[async_trait]
+impl InvitationMailer for NoMail {
+    async fn send(&self, _mail: &InvitationMail) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 fn service(pool: &PgPool) -> StandardTeamService {
     StandardTeamService::new(
         Arc::new(PgTeamRepository::new(pool.clone())),
@@ -191,6 +201,7 @@ fn service(pool: &PgPool) -> StandardTeamService {
         None,
         None,
     )
+    .with_invitation_mailer(Some(Arc::new(NoMail)))
 }
 
 async fn provision(svc: &StandardTeamService) -> Team {
@@ -306,22 +317,15 @@ async fn the_stored_invitation_is_a_digest_of_the_token() {
     migrate_fully(&db.pool).await;
     let svc = service(&db.pool);
     let team = provision(&svc).await;
-    let issued = svc
-        .invite_member(InviteMemberCommand {
-            team_id: team.id,
-            invitee_email: "invitee@example.com".to_string(),
-            invited_by_user_id: OWNER.to_string(),
-        })
-        .await
-        .expect("invite");
+    let (_, token) = invite(&svc, &team, "invitee@example.com").await;
 
     let stored = stored_value(&db.pool, "invitee@example.com").await;
     assert_ne!(
         stored,
-        issued.raw_token.expose(),
+        token,
         "team_invitations.token_hash holds the invitation token itself"
     );
-    assert_eq!(stored, digest_of(issued.raw_token.expose()));
+    assert_eq!(stored, digest_of(&token));
     db.remove().await;
 }
 
@@ -335,14 +339,7 @@ async fn the_stored_value_cannot_accept_the_invitation() {
     migrate_fully(&db.pool).await;
     let svc = service(&db.pool);
     let team = provision(&svc).await;
-    let issued = svc
-        .invite_member(InviteMemberCommand {
-            team_id: team.id,
-            invitee_email: "invitee@example.com".to_string(),
-            invited_by_user_id: OWNER.to_string(),
-        })
-        .await
-        .expect("invite");
+    let (_, token) = invite(&svc, &team, "invitee@example.com").await;
     let stored = stored_value(&db.pool, "invitee@example.com").await;
 
     let with_stored = accept(&svc, &stored, "invitee@example.com", "invitee-sub").await;
@@ -352,14 +349,9 @@ async fn the_stored_value_cannot_accept_the_invitation() {
     );
     assert!(!is_active_member(&db.pool, &team, "invitee-sub").await);
 
-    accept(
-        &svc,
-        issued.raw_token.expose(),
-        "invitee@example.com",
-        "invitee-sub",
-    )
-    .await
-    .expect("the token in the link accepts the invitation");
+    accept(&svc, &token, "invitee@example.com", "invitee-sub")
+        .await
+        .expect("the token in the link accepts the invitation");
     assert!(is_active_member(&db.pool, &team, "invitee-sub").await);
     db.remove().await;
 }
@@ -532,7 +524,9 @@ async fn invite(svc: &StandardTeamService, team: &Team, email: &str) -> (TeamInv
         })
         .await
         .expect("invite");
-    (issued.invitation_id, issued.raw_token.expose().to_string())
+    // The token goes to the invitee's mail alone, so it is computed here as
+    // the service computes it.
+    (issued.invitation_id, token_for(team, email))
 }
 
 fn member(team_id: TeamId, user: &str) -> Membership {

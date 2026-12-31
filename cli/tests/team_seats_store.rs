@@ -13,12 +13,12 @@ use std::sync::{Arc, Mutex};
 use aegis_orchestrator_core::application::billing_service::{BillingService, BillingServiceError};
 use aegis_orchestrator_core::application::team_bill_outbox::{TeamBillDrain, TeamBillQueue};
 use aegis_orchestrator_core::application::team_service::{
-    AcceptInvitationCommand, InviteMemberCommand, ProvisionTeamCommand, StandardTeamService,
-    TeamService, TeamServiceError,
+    AcceptInvitationCommand, InvitationMail, InvitationMailer, InviteMemberCommand,
+    ProvisionTeamCommand, StandardTeamService, TeamService, TeamServiceError,
 };
 use aegis_orchestrator_core::application::vault_delete_outbox::{CLAIM_LEASE, FIRST_BACKOFF};
-use aegis_orchestrator_core::domain::secrets::SensitiveBytes;
-use aegis_orchestrator_core::domain::team::{Team, TeamId, TeamRepository};
+use aegis_orchestrator_core::domain::secrets::{SensitiveBytes, SensitiveString};
+use aegis_orchestrator_core::domain::team::{Team, TeamId, TeamInvitationId, TeamRepository};
 use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
@@ -177,6 +177,29 @@ impl BillingService for Stripe {
     }
 }
 
+/// What the invitees were mailed: each invitation's token, kept here. Nothing
+/// is sent.
+static MAILED: Mutex<Vec<(TeamInvitationId, SensitiveString)>> = Mutex::new(Vec::new());
+
+struct KeptMail;
+
+#[async_trait]
+impl InvitationMailer for KeptMail {
+    async fn send(&self, mail: &InvitationMail) -> Result<(), String> {
+        let kept = (mail.invitation_id, mail.token.clone());
+        MAILED.lock().unwrap().push(kept);
+        Ok(())
+    }
+}
+
+/// The token the invitee of `invitation` was mailed.
+fn mailed_token(invitation: TeamInvitationId) -> SensitiveString {
+    let mailed = MAILED.lock().unwrap();
+    let kept = mailed.iter().find(|(id, _)| *id == invitation);
+    kept.map(|(_, token)| token.clone())
+        .expect("the invitation was mailed")
+}
+
 fn service(pool: &PgPool) -> StandardTeamService {
     StandardTeamService::new(
         Arc::new(PgTeamRepository::new(pool.clone())),
@@ -189,6 +212,7 @@ fn service(pool: &PgPool) -> StandardTeamService {
         None,
         None,
     )
+    .with_invitation_mailer(Some(Arc::new(KeptMail)))
 }
 
 fn drain(pool: &PgPool, stripe: &Arc<Stripe>) -> TeamBillDrain {
@@ -258,7 +282,7 @@ async fn join(svc: &StandardTeamService, team: &Team, user: &str) -> Result<(), 
         .await
         .expect("invite");
     svc.accept_invitation(AcceptInvitationCommand {
-        token: issued.raw_token,
+        token: mailed_token(issued.invitation_id),
         authenticated_email: email,
         authenticated_email_verified: true,
         authenticated_user_id: user.to_string(),

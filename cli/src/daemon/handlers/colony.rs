@@ -21,6 +21,7 @@
 //! | `POST` | `/v1/colony/invitations` | Bearer JWT (Owner/Admin) |
 //! | `GET` | `/v1/colony/invitations` | Bearer JWT (team member) |
 //! | `DELETE` | `/v1/colony/invitations/:id` | Bearer JWT (Owner/Admin) |
+//! | `POST` | `/v1/colony/invitations/:id/resend` | Bearer JWT (Owner/Admin) |
 //! | `POST` | `/v1/colony/invitations/:token/accept` | Bearer JWT |
 //! | `DELETE` | `/v1/colony/members/:user_id` | Bearer JWT (Owner/Admin) |
 //! | `PUT` | `/v1/colony/roles` | Bearer JWT (Owner/Admin) |
@@ -132,13 +133,13 @@ pub(crate) struct InvitationView {
     pub invited_by: String,
 }
 
+/// What an inviter is answered. It holds no token: the token goes to the
+/// invitee's mail alone (ADR-111 §Invitation Flow).
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct InvitationIssuedView {
     pub id: String,
     pub team_id: String,
     pub invitee_email: String,
-    /// The invitation token. Prints redacted; serialises as the bare string.
-    pub token: aegis_orchestrator_core::domain::secrets::SensitiveString,
     pub expires_at: String,
 }
 
@@ -227,6 +228,9 @@ fn map_service_error(err: TeamServiceError) -> axum::response::Response {
             StatusCode::SERVICE_UNAVAILABLE,
             "invitations_not_configured",
         ),
+        TeamServiceError::InvitationNotSent { .. } => {
+            (StatusCode::BAD_GATEWAY, "invitation_not_sent")
+        }
         TeamServiceError::Repository(_) | TeamServiceError::Billing(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal")
         }
@@ -818,18 +822,21 @@ pub(crate) async fn create_invitation(
         }
     }
 
-    let view = InvitationIssuedView {
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({"invitation": view_of_issued(issued)})),
+    )
+        .into_response()
+}
+
+/// What the inviter is answered: the invitation, without its token.
+fn view_of_issued(issued: InvitationIssued) -> InvitationIssuedView {
+    InvitationIssuedView {
         id: issued.invitation_id.to_string(),
         team_id: issued.team_id.to_string(),
         invitee_email: issued.invitee_email,
-        token: issued.raw_token,
         expires_at: issued.expires_at.to_rfc3339(),
-    };
-    (
-        StatusCode::CREATED,
-        Json(serde_json::json!({"invitation": view})),
-    )
-        .into_response()
+    }
 }
 
 /// `GET /v1/colony/invitations` — list pending invitations for the active team.
@@ -922,6 +929,64 @@ pub(crate) async fn cancel_invitation(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => map_service_error(e),
     }
+}
+
+/// `POST /v1/colony/invitations/:id/resend` — mail a pending invitation
+/// again. The answer holds the invitation and no token.
+pub(crate) async fn resend_invitation(
+    State(state): State<Arc<AppState>>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(invitation_id_str): Path<String>,
+) -> axum::response::Response {
+    let Some(Extension(identity)) = identity else {
+        return unauthenticated();
+    };
+    let invitation_id = match parse_invitation_id(&invitation_id_str) {
+        Ok(i) => i,
+        Err(r) => return *r,
+    };
+    let svc = match team_service(&state) {
+        Ok(s) => s,
+        Err(r) => return *r,
+    };
+    let issued = match svc
+        .resend_invitation(invitation_id, identity.sub.clone())
+        .await
+    {
+        Ok(i) => i,
+        Err(e) => return map_service_error(e),
+    };
+
+    // As on the first send: the invitee's Keycloak user, should the first
+    // attempt not have made it.
+    if let (Some(kc), Some(teams)) = (state.keycloak_admin.clone(), state.team_repo.clone()) {
+        match teams.find_by_id(&issued.team_id).await {
+            Ok(Some(team)) => {
+                let made = materialize_invitee(&kc, team.tier, team.slug.as_str(), &issued).await;
+                if let Err(e) = made {
+                    tracing::warn!(
+                        error = %e,
+                        team_id = %team.id,
+                        "Failed to materialize Keycloak user for a resent invite; invitation stands",
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    team_id = %issued.team_id,
+                    "The team of a resent invitation could not be read; invitation stands",
+                );
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"invitation": view_of_issued(issued)})),
+    )
+        .into_response()
 }
 
 /// Make sure the invitee has a Keycloak user, and for a Business team put
@@ -1600,7 +1665,6 @@ mod tests {
             id: "inv-1".to_string(),
             team_id: "team-1".to_string(),
             invitee_email: "invitee@example.com".to_string(),
-            token: "Mk7-invitation-view-token-marker".into(),
             expires_at: "2026-09-28T00:00:00+00:00".to_string(),
         }
     }
@@ -1649,7 +1713,6 @@ mod tests {
     /// it received as (method, URI, body).
     async fn materialize_against_fake_keycloak(
         existing_user: bool,
-        token_marker: &str,
     ) -> Vec<(String, String, String)> {
         use aegis_orchestrator_core::domain::secrets::SensitiveString;
         use aegis_orchestrator_core::infrastructure::iam::keycloak_admin_client::KeycloakAdminConfig;
@@ -1671,7 +1734,6 @@ mod tests {
             invitation_id: aegis_orchestrator_core::domain::team::TeamInvitationId::new(),
             team_id: aegis_orchestrator_core::domain::team::TeamId::new(),
             invitee_email: "invitee@example.com".to_string(),
-            raw_token: SensitiveString::new(token_marker),
             expires_at: chrono::Utc::now(),
         };
 
@@ -1683,20 +1745,14 @@ mod tests {
         seen
     }
 
-    /// Keycloak is sent what it needs for the invitee (its email) and never
-    /// the invitation token or any attribute, whether the invitee's user is
-    /// created or already exists. An existing user is not rewritten.
+    /// Keycloak is sent what it needs for the invitee (its email) and no
+    /// attribute, whether the invitee's user is created or already exists. An
+    /// existing user is not rewritten. The invitation token is not there to
+    /// send: what a handler holds of an invitation has none.
     #[tokio::test]
-    async fn invitee_keycloak_record_carries_no_invitation_token() {
-        const MARKER: &str = "Mk7-colony-invitation-token-marker";
+    async fn an_invitees_keycloak_user_gets_its_email_and_no_attribute() {
         for existing_user in [false, true] {
-            let seen = materialize_against_fake_keycloak(existing_user, MARKER).await;
-            for (method, uri, body) in &seen {
-                assert!(
-                    !uri.contains(MARKER) && !body.contains(MARKER),
-                    "the invitation token reached Keycloak in {method} {uri}: {body}"
-                );
-            }
+            let seen = materialize_against_fake_keycloak(existing_user).await;
             let writes: Vec<_> = seen
                 .iter()
                 .filter(|(m, u, _)| {
@@ -1722,23 +1778,34 @@ mod tests {
         }
     }
 
+    /// What an inviter is answered by `POST /v1/colony/invitations` and by a
+    /// resend: the invitation, and no token. The token goes to the invitee's
+    /// mail alone (ADR-111 §Invitation Flow).
     #[test]
-    fn invitation_issued_view_debug_does_not_print_the_token() {
-        let printed = format!("{:?}", issued_view());
-        assert!(
-            !printed.contains("Mk7-invitation-view-token-marker"),
-            "InvitationIssuedView's Debug printed the token: {printed}"
-        );
-        assert!(printed.contains("inv-1"), "Debug lost the id: {printed}");
-    }
-
-    /// The response body of `POST /v1/colony/teams/:id/invitations`.
-    /// Captured from the derived serde form while `token` was a `String`.
-    #[test]
-    fn invitation_issued_view_wire_form_is_unchanged() {
+    fn the_answer_to_an_inviter_holds_no_token() {
         assert_eq!(
             serde_json::to_string(&issued_view()).unwrap(),
-            r#"{"id":"inv-1","team_id":"team-1","invitee_email":"invitee@example.com","token":"Mk7-invitation-view-token-marker","expires_at":"2026-09-28T00:00:00+00:00"}"#
+            r#"{"id":"inv-1","team_id":"team-1","invitee_email":"invitee@example.com","expires_at":"2026-09-28T00:00:00+00:00"}"#
+        );
+    }
+
+    /// An invitation whose mail was not sent is a 502 that says to send it
+    /// again, and not why the web client refused.
+    #[tokio::test]
+    async fn an_unsent_invitation_is_a_502_that_says_to_send_it_again() {
+        let resp = map_service_error(TeamServiceError::InvitationNotSent {
+            reason: "the web client answered 503".to_string(),
+        });
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "invitation_not_sent");
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("send it again") && !message.contains("503"),
+            "{body}"
         );
     }
 

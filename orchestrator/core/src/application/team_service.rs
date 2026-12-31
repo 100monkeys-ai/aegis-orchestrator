@@ -103,9 +103,14 @@ pub enum TeamServiceError {
     /// Billing service error.
     #[error("billing error: {0}")]
     Billing(#[from] BillingServiceError),
-    /// Team invitations are disabled because no HMAC key is configured.
+    /// Team invitations are disabled: no HMAC key is configured, or the node
+    /// knows no web client to mail an invitation through.
     #[error("team invitations are not configured")]
     InvitationsNotConfigured,
+    /// The invitation is stored and pending, but its mail was not handed
+    /// over. `reason` is for this node's log, never for the caller.
+    #[error("the invitation is kept, but its mail could not be sent; send it again")]
+    InvitationNotSent { reason: String },
 }
 
 // ============================================================================
@@ -144,17 +149,42 @@ pub struct AcceptInvitationCommand {
     pub authenticated_user_id: String,
 }
 
-/// Outcome of a successful invitation send. Exposes the raw token so a Phase
-/// 2 email pipeline can deliver it; the orchestrator never re-reads it after
-/// this point.
+/// What the inviter is answered once an invitation's mail is handed over.
+/// The token is not in it: it goes to the invitee's mail alone (ADR-111
+/// §Invitation Flow).
 #[derive(Debug, Clone)]
 pub struct InvitationIssued {
     pub invitation_id: TeamInvitationId,
     pub team_id: TeamId,
     pub invitee_email: String,
-    /// The invitation token. Prints redacted.
-    pub raw_token: SensitiveString,
     pub expires_at: chrono::DateTime<Utc>,
+}
+
+/// What an invitee is mailed (ADR-111 §Invitation Flow). The token is in
+/// this mail and nowhere else: in no answer to the inviter and in no log.
+#[derive(Debug, Clone)]
+pub struct InvitationMail {
+    pub invitation_id: TeamInvitationId,
+    pub team_id: TeamId,
+    /// The team's name as its members read it.
+    pub team_name: String,
+    /// Normalized lowercase; the only address the mail goes to.
+    pub invitee_email: String,
+    /// The invitation token. Prints redacted.
+    pub token: SensitiveString,
+    pub expires_at: chrono::DateTime<Utc>,
+    /// Keycloak `sub` of the Owner or Admin who sent it, or sent it again.
+    pub sent_by_user_id: String,
+}
+
+/// Port that delivers an invitation to its invitee's address. Production
+/// wiring hands it to the web client, which mails it through its mail
+/// provider (ADR-074); tests keep the mails and send none.
+#[async_trait]
+pub trait InvitationMailer: Send + Sync {
+    /// `Ok` only once the mail is handed over for delivery. The error says
+    /// why it was not, for this node's log, and never holds the token.
+    async fn send(&self, mail: &InvitationMail) -> Result<(), String>;
 }
 
 // ============================================================================
@@ -169,13 +199,24 @@ pub trait TeamService: Send + Sync {
     /// Publishes [`TeamEvent::TeamProvisioned`].
     async fn provision_team(&self, cmd: ProvisionTeamCommand) -> Result<Team, TeamServiceError>;
 
-    /// Issue a new invitation. Caller must be an Owner or Admin of the team
-    /// and the team must be below its per-tier seat cap. Publishes
-    /// [`TeamEvent::InvitationSent`] and returns the raw token for out-of-band
-    /// email delivery.
+    /// Issue a new invitation and mail it to the invitee. Caller must be an
+    /// Owner or Admin of the team and the team must be below its per-tier
+    /// seat cap. The token is in the mail and not in the answer. Publishes
+    /// [`TeamEvent::InvitationSent`] once the mail is handed over; when it is
+    /// not, the invitation stays pending and the answer is
+    /// [`TeamServiceError::InvitationNotSent`].
     async fn invite_member(
         &self,
         cmd: InviteMemberCommand,
+    ) -> Result<InvitationIssued, TeamServiceError>;
+
+    /// Mail a pending invitation again, with the token it had. Caller must be
+    /// an Owner or Admin of the team. One that is no longer pending, or has
+    /// expired, is not sent again.
+    async fn resend_invitation(
+        &self,
+        invitation_id: TeamInvitationId,
+        actor_user_id: String,
     ) -> Result<InvitationIssued, TeamServiceError>;
 
     /// Accept a pending invitation. Verifies the token and creates an Active
@@ -353,6 +394,11 @@ pub struct StandardTeamService {
     /// stamps it on their Keycloak user record. Optional so the service
     /// works in environments without Keycloak wired (e.g. tests).
     team_memberships_sync: Option<Arc<dyn TeamMembershipsSyncPort>>,
+    /// Delivers an invitation's token to its invitee. `None` when the node
+    /// knows nobody to mail through; inviting and resending then return
+    /// [`TeamServiceError::InvitationsNotConfigured`], so that no invitation
+    /// is stored whose invitee cannot be told of it.
+    invitation_mailer: Option<Arc<dyn InvitationMailer>>,
 }
 
 impl StandardTeamService {
@@ -378,7 +424,15 @@ impl StandardTeamService {
             invitation_hmac_key,
             effective_tier_service,
             team_memberships_sync,
+            invitation_mailer: None,
         }
+    }
+
+    /// Mail invitations through `mailer`; with `None` the service invites
+    /// nobody.
+    pub fn with_invitation_mailer(mut self, mailer: Option<Arc<dyn InvitationMailer>>) -> Self {
+        self.invitation_mailer = mailer;
+        self
     }
 
     /// Recompute the user's active team-tenant list from the membership
@@ -505,6 +559,36 @@ impl StandardTeamService {
         }
     }
 
+    /// Hand `invitation` and its token to `mailer`. A refusal is logged with
+    /// its reason and told to the caller without it.
+    async fn mail_invitation(
+        &self,
+        mailer: &dyn InvitationMailer,
+        team: &Team,
+        invitation: &TeamInvitation,
+        token: SensitiveString,
+        sent_by_user_id: &str,
+    ) -> Result<(), TeamServiceError> {
+        let mail = InvitationMail {
+            invitation_id: invitation.id,
+            team_id: team.id,
+            team_name: team.display_name.clone(),
+            invitee_email: invitation.invitee_email.clone(),
+            token,
+            expires_at: invitation.expires_at,
+            sent_by_user_id: sent_by_user_id.to_string(),
+        };
+        mailer.send(&mail).await.map_err(|reason| {
+            tracing::warn!(
+                reason = %reason,
+                invitation_id = %invitation.id,
+                team_id = %team.id,
+                "a team invitation's mail was not sent; the invitation stays pending"
+            );
+            TeamServiceError::InvitationNotSent { reason }
+        })
+    }
+
     fn publish_team_events(&self, events: Vec<TeamEvent>) {
         for event in events {
             self.event_bus.publish_team_event(event);
@@ -605,6 +689,12 @@ impl TeamService for StandardTeamService {
         let _actor = self
             .ensure_manager(cmd.team_id, &cmd.invited_by_user_id)
             .await?;
+        // Nothing is stored that cannot be mailed: the mail is the only way
+        // the token reaches the invitee.
+        let mailer = self
+            .invitation_mailer
+            .clone()
+            .ok_or(TeamServiceError::InvitationsNotConfigured)?;
 
         let team = self
             .team_repo
@@ -645,15 +735,75 @@ impl TeamService for StandardTeamService {
         );
         self.invitation_repo.save(&invitation).await?;
         let events = invitation.take_events();
+
+        // The mail is the only place the token goes. The invitation is told
+        // as sent only once the mail is handed over.
+        self.mail_invitation(
+            mailer.as_ref(),
+            &team,
+            &invitation,
+            token,
+            &cmd.invited_by_user_id,
+        )
+        .await?;
         self.publish_team_events(events);
 
-        // TODO Phase 2: wire email pipeline to deliver `token` to `email_lower`.
         Ok(InvitationIssued {
             invitation_id: invitation.id,
             team_id: cmd.team_id,
             invitee_email: email_lower,
-            raw_token: token,
             expires_at,
+        })
+    }
+
+    async fn resend_invitation(
+        &self,
+        invitation_id: TeamInvitationId,
+        actor_user_id: String,
+    ) -> Result<InvitationIssued, TeamServiceError> {
+        let invitation = self
+            .invitation_repo
+            .find_by_id(&invitation_id)
+            .await?
+            .ok_or_else(|| TeamServiceError::NotFound(format!("invitation {invitation_id}")))?;
+        let _actor = self
+            .ensure_manager(invitation.team_id, &actor_user_id)
+            .await?;
+        let mailer = self
+            .invitation_mailer
+            .clone()
+            .ok_or(TeamServiceError::InvitationsNotConfigured)?;
+
+        if invitation.status != InvitationStatus::Pending {
+            return Err(TeamServiceError::InvitationNotPending);
+        }
+        // The token is derived from the team and the address, so an expired
+        // invitation has no other one to send.
+        if Utc::now() >= invitation.expires_at {
+            return Err(TeamServiceError::InvitationExpired);
+        }
+
+        let team = self
+            .team_repo
+            .find_by_id(&invitation.team_id)
+            .await?
+            .ok_or_else(|| TeamServiceError::NotFound(format!("team {}", invitation.team_id)))?;
+        let token = SensitiveString::new(self.token_for(team.id, &invitation.invitee_email)?);
+        self.mail_invitation(mailer.as_ref(), &team, &invitation, token, &actor_user_id)
+            .await?;
+        self.publish_team_events(vec![TeamEvent::InvitationSent {
+            invitation_id: invitation.id,
+            team_id: invitation.team_id,
+            invitee_email: invitation.invitee_email.clone(),
+            invited_by: actor_user_id,
+            sent_at: Utc::now(),
+        }]);
+
+        Ok(InvitationIssued {
+            invitation_id: invitation.id,
+            team_id: invitation.team_id,
+            invitee_email: invitation.invitee_email,
+            expires_at: invitation.expires_at,
         })
     }
 
@@ -919,17 +1069,19 @@ mod tests {
             authenticated_email_verified: true,
             authenticated_user_id: "user-2".to_string(),
         };
-        let issued = super::InvitationIssued {
+        let mail = super::InvitationMail {
             invitation_id: crate::domain::team::TeamInvitationId::new(),
             team_id: crate::domain::team::TeamId::new(),
+            team_name: "Acme".to_string(),
             invitee_email: "invitee@example.com".to_string(),
-            raw_token: "Mk7-invitation-issued-token-marker".into(),
+            token: "Mk7-invitation-mail-token-marker".into(),
             expires_at: chrono::Utc::now(),
+            sent_by_user_id: "user-1".to_string(),
         };
-        let printed = format!("{accept:?} {issued:?}");
+        let printed = format!("{accept:?} {mail:?}");
         for marker in [
             "Mk7-accept-invitation-token-marker",
-            "Mk7-invitation-issued-token-marker",
+            "Mk7-invitation-mail-token-marker",
         ] {
             assert!(
                 !printed.contains(marker),
@@ -1016,7 +1168,14 @@ mod tests {
     #[async_trait]
     impl MembershipRepository for MemMembershipRepo {
         async fn save(&self, m: &Membership) -> Result<(), RepositoryError> {
-            self.items.lock().unwrap().push(m.clone());
+            let mut items = self.items.lock().unwrap();
+            match items
+                .iter_mut()
+                .find(|kept| kept.team_id == m.team_id && kept.user_id == m.user_id)
+            {
+                Some(kept) => *kept = m.clone(),
+                None => items.push(m.clone()),
+            }
             Ok(())
         }
         async fn find_by_team(&self, team_id: &TeamId) -> Result<Vec<Membership>, RepositoryError> {
@@ -1497,6 +1656,7 @@ mod tests {
             None,
             Some(sync),
         )
+        .with_invitation_mailer(Some(Arc::new(RecordingMailer::default())))
     }
 
     /// Regression: provisioning a team must stamp `team_memberships` on the
@@ -1548,7 +1708,7 @@ mod tests {
         sync.calls.lock().unwrap().clear();
 
         svc.accept_invitation(AcceptInvitationCommand {
-            token: issued.raw_token.clone(),
+            token: token_of(&svc, &issued),
             authenticated_email: "newbie@example.com".to_string(),
             authenticated_email_verified: true,
             authenticated_user_id: "user-2".to_string(),
@@ -1599,7 +1759,7 @@ mod tests {
 
         let refused = svc
             .accept_invitation(AcceptInvitationCommand {
-                token: issued.raw_token.clone(),
+                token: token_of(&svc, &issued),
                 authenticated_email: "newbie@example.com".to_string(),
                 authenticated_email_verified: false,
                 authenticated_user_id: "user-2".to_string(),
@@ -1616,7 +1776,7 @@ mod tests {
         );
 
         svc.accept_invitation(AcceptInvitationCommand {
-            token: issued.raw_token,
+            token: token_of(&svc, &issued),
             authenticated_email: "newbie@example.com".to_string(),
             authenticated_email_verified: true,
             authenticated_user_id: "user-2".to_string(),
@@ -1649,7 +1809,7 @@ mod tests {
             .expect("invite must succeed");
 
         svc.accept_invitation(AcceptInvitationCommand {
-            token: issued.raw_token,
+            token: token_of(&svc, &issued),
             authenticated_email: "victim@example.com".to_string(),
             authenticated_email_verified: true,
             authenticated_user_id: "user-2".to_string(),
@@ -1734,7 +1894,8 @@ mod tests {
             Some(b"test-key-32-bytes-long-xxxxxxxxxx".to_vec().into()),
             None,
             Some(sync),
-        );
+        )
+        .with_invitation_mailer(Some(Arc::new(RecordingMailer::default())));
         let team = svc
             .provision_team(cmd(TenantTier::Business))
             .await
@@ -1748,7 +1909,7 @@ mod tests {
             .await
             .expect("invite must succeed");
         svc.accept_invitation(AcceptInvitationCommand {
-            token: issued.raw_token,
+            token: token_of(&svc, &issued),
             authenticated_email: "member@example.com".to_string(),
             authenticated_email_verified: true,
             authenticated_user_id: "user-2".to_string(),
@@ -2016,9 +2177,46 @@ mod tests {
         }
     }
 
+    /// The invitation token of `issued`, as the invitee's mail carries it.
+    fn token_of(svc: &StandardTeamService, issued: &InvitationIssued) -> SensitiveString {
+        SensitiveString::new(
+            svc.token_for(issued.team_id, &issued.invitee_email)
+                .expect("the service has an invitation key"),
+        )
+    }
+
+    /// Keeps every invitation mail it is handed and sends none. While `fails`
+    /// is set it refuses, as a web client that cannot mail does.
+    #[derive(Default)]
+    struct RecordingMailer {
+        mails: Mutex<Vec<InvitationMail>>,
+        fails: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl InvitationMailer for RecordingMailer {
+        async fn send(&self, mail: &InvitationMail) -> Result<(), String> {
+            if self.fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the web client answered 502".to_string());
+            }
+            self.mails.lock().unwrap().push(mail.clone());
+            Ok(())
+        }
+    }
+
     fn build_service_with_invitations(
         invitations: Arc<StatefulInvitationRepo>,
     ) -> StandardTeamService {
+        build_service_with_mailer(invitations, Some(Arc::new(RecordingMailer::default())))
+    }
+
+    /// A service over `invitations` that hands its invitation mails to
+    /// `mailer`, or that knows nobody to mail through.
+    fn build_service_with_mailer(
+        invitations: Arc<StatefulInvitationRepo>,
+        mailer: Option<Arc<RecordingMailer>>,
+    ) -> StandardTeamService {
+        let mailer = mailer.map(|mailer| mailer as Arc<dyn InvitationMailer>);
         StandardTeamService::new(
             Arc::new(MemTeamRepo::default()),
             invitations.members.clone(),
@@ -2030,6 +2228,7 @@ mod tests {
             None,
             None,
         )
+        .with_invitation_mailer(mailer)
     }
 
     /// aa ITEM-182: a revoked Admin keeps no manager rights. The revoked
@@ -2051,7 +2250,7 @@ mod tests {
             .await
             .expect("invite must succeed");
         svc.accept_invitation(AcceptInvitationCommand {
-            token: issued.raw_token,
+            token: token_of(&svc, &issued),
             authenticated_email: "admin@example.com".to_string(),
             authenticated_email_verified: true,
             authenticated_user_id: "user-2".to_string(),
@@ -2144,7 +2343,7 @@ mod tests {
         *invitations.meanwhile.lock().unwrap() = Some(InvitationStatus::Cancelled);
         let accepted = svc
             .accept_invitation(AcceptInvitationCommand {
-                token: issued.raw_token,
+                token: token_of(&svc, &issued),
                 authenticated_email: "one@example.com".to_string(),
                 authenticated_email_verified: true,
                 authenticated_user_id: "user-2".to_string(),
@@ -2188,8 +2387,8 @@ mod tests {
             .expect("invite must succeed");
 
         let kept = invitations.items.lock().unwrap()[0].token_hash.clone();
-        assert_eq!(kept, InvitationTokenDigest::of(&issued.raw_token));
-        assert_ne!(kept.as_str(), issued.raw_token.expose());
+        assert_eq!(kept, InvitationTokenDigest::of(&token_of(&svc, &issued)));
+        assert_ne!(kept.as_str(), token_of(&svc, &issued).expose());
 
         let with_kept_value = svc
             .accept_invitation(AcceptInvitationCommand {
@@ -2205,12 +2404,339 @@ mod tests {
         );
 
         svc.accept_invitation(AcceptInvitationCommand {
-            token: issued.raw_token.clone(),
+            token: token_of(&svc, &issued),
             authenticated_email: "newbie@example.com".to_string(),
             authenticated_email_verified: true,
             authenticated_user_id: "user-2".to_string(),
         })
         .await
         .expect("the token in the link accepts the invitation");
+    }
+
+    /// A service, its team with user-1 as owner, the mails it handed over and
+    /// the invitations it stored.
+    type TeamThatMails = (
+        StandardTeamService,
+        Team,
+        Arc<RecordingMailer>,
+        Arc<StatefulInvitationRepo>,
+    );
+
+    async fn team_that_mails() -> TeamThatMails {
+        let invitations = Arc::new(StatefulInvitationRepo::default());
+        let mailer = Arc::new(RecordingMailer::default());
+        let svc = build_service_with_mailer(invitations.clone(), Some(mailer.clone()));
+        let team = svc
+            .provision_team(cmd(TenantTier::Business))
+            .await
+            .expect("provision must succeed");
+        (svc, team, mailer, invitations)
+    }
+
+    fn invite(team: &Team, email: &str, by: &str) -> InviteMemberCommand {
+        InviteMemberCommand {
+            team_id: team.id,
+            invitee_email: email.to_string(),
+            invited_by_user_id: by.to_string(),
+        }
+    }
+
+    fn accept_as(token: SensitiveString, email: &str, user: &str) -> AcceptInvitationCommand {
+        AcceptInvitationCommand {
+            token,
+            authenticated_email: email.to_string(),
+            authenticated_email_verified: true,
+            authenticated_user_id: user.to_string(),
+        }
+    }
+
+    /// ADR-111 §Invitation Flow: the token goes to the invitee's mail and to
+    /// nobody else. One mail goes to the invited address, with the token that
+    /// accepts the invitation, and the inviter's answer holds no token.
+    #[tokio::test]
+    async fn an_invitation_is_mailed_to_the_invitee_and_the_inviter_gets_no_token() {
+        let (svc, team, mailer, _invitations) = team_that_mails().await;
+        let issued = svc
+            .invite_member(invite(&team, "Newbie@Example.com", "user-1"))
+            .await
+            .expect("invite must succeed");
+
+        let mails = mailer.mails.lock().unwrap().clone();
+        assert_eq!(mails.len(), 1, "one mail for one invitation");
+        let mail = &mails[0];
+        assert_eq!(mail.invitee_email, "newbie@example.com");
+        assert_eq!(mail.team_name, "Acme");
+        assert_eq!(mail.invitation_id, issued.invitation_id);
+        assert_eq!(mail.expires_at, issued.expires_at);
+        assert_eq!(mail.sent_by_user_id, "user-1");
+        let answer = format!("{issued:?}");
+        assert!(
+            !answer.contains(mail.token.expose()),
+            "the inviter's answer holds the token: {answer}"
+        );
+
+        svc.accept_invitation(accept_as(mail.token.clone(), "newbie@example.com", "user-2"))
+            .await
+            .expect("the mailed token accepts the invitation");
+    }
+
+    /// A node that knows nobody to mail through invites nobody: the invitation
+    /// is refused before anything is stored.
+    #[tokio::test]
+    async fn an_invitation_nobody_can_mail_is_refused_and_not_stored() {
+        let invitations = Arc::new(StatefulInvitationRepo::default());
+        let svc = build_service_with_mailer(invitations.clone(), None);
+        let team = svc
+            .provision_team(cmd(TenantTier::Business))
+            .await
+            .expect("provision must succeed");
+
+        let refused = svc
+            .invite_member(invite(&team, "newbie@example.com", "user-1"))
+            .await;
+        assert!(
+            matches!(refused, Err(TeamServiceError::InvitationsNotConfigured)),
+            "{refused:?}"
+        );
+        assert!(invitations.items.lock().unwrap().is_empty());
+    }
+
+    /// A mail that could not be sent is told to the inviter. The invitation
+    /// stays pending, and sending it again delivers the token it had.
+    #[tokio::test]
+    async fn an_invitation_whose_mail_fails_stays_pending_and_is_sent_again() {
+        use std::sync::atomic::Ordering;
+        let (svc, team, mailer, invitations) = team_that_mails().await;
+        mailer.fails.store(true, Ordering::SeqCst);
+
+        let unsent = svc
+            .invite_member(invite(&team, "newbie@example.com", "user-1"))
+            .await;
+        assert!(
+            matches!(unsent, Err(TeamServiceError::InvitationNotSent { .. })),
+            "{unsent:?}"
+        );
+        let pending = invitations.items.lock().unwrap().clone();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].status == InvitationStatus::Pending);
+
+        mailer.fails.store(false, Ordering::SeqCst);
+        let resent = svc
+            .resend_invitation(pending[0].id, "user-1".to_string())
+            .await
+            .expect("a pending invitation is sent again");
+        assert_eq!(resent.invitation_id, pending[0].id);
+        let mails = mailer.mails.lock().unwrap().clone();
+        assert_eq!(mails.len(), 1);
+        svc.accept_invitation(accept_as(mails[0].token.clone(), "newbie@example.com", "user-2"))
+            .await
+            .expect("the token sent again accepts the invitation");
+    }
+
+    /// DEC-111 clause 7, owner actions: an Owner or Admin sends a pending
+    /// invitation again, with the token it had. A Member does not, and one
+    /// that is accepted, expired or unknown is not sent again.
+    #[tokio::test]
+    async fn only_a_manager_resends_and_only_a_pending_invitation() {
+        let (svc, team, mailer, invitations) = team_that_mails().await;
+        let issued = svc
+            .invite_member(invite(&team, "newbie@example.com", "user-1"))
+            .await
+            .expect("invite must succeed");
+        let other = svc
+            .invite_member(invite(&team, "member@example.com", "user-1"))
+            .await
+            .expect("invite must succeed");
+        svc.accept_invitation(accept_as(token_of(&svc, &other), "member@example.com", "user-2"))
+            .await
+            .expect("accept must succeed");
+        mailer.mails.lock().unwrap().clear();
+
+        let by_a_member = svc
+            .resend_invitation(issued.invitation_id, "user-2".to_string())
+            .await;
+        assert!(
+            matches!(by_a_member, Err(TeamServiceError::Unauthorized)),
+            "{by_a_member:?}"
+        );
+        let accepted = svc
+            .resend_invitation(other.invitation_id, "user-1".to_string())
+            .await;
+        assert!(
+            matches!(accepted, Err(TeamServiceError::InvitationNotPending)),
+            "{accepted:?}"
+        );
+        assert!(mailer.mails.lock().unwrap().is_empty());
+
+        svc.resend_invitation(issued.invitation_id, "user-1".to_string())
+            .await
+            .expect("the owner sends a pending invitation again");
+        let mails = mailer.mails.lock().unwrap().clone();
+        assert_eq!(mails.len(), 1);
+        assert_eq!(mails[0].invitee_email, "newbie@example.com");
+        assert_eq!(mails[0].token, token_of(&svc, &issued));
+
+        for invitation in invitations.items.lock().unwrap().iter_mut() {
+            invitation.expires_at = Utc::now() - Duration::hours(1);
+        }
+        let expired = svc
+            .resend_invitation(issued.invitation_id, "user-1".to_string())
+            .await;
+        assert!(
+            matches!(expired, Err(TeamServiceError::InvitationExpired)),
+            "{expired:?}"
+        );
+        let unknown = svc
+            .resend_invitation(TeamInvitationId::new(), "user-1".to_string())
+            .await;
+        assert!(
+            matches!(unknown, Err(TeamServiceError::NotFound(_))),
+            "{unknown:?}"
+        );
+        assert_eq!(mailer.mails.lock().unwrap().len(), 1);
+    }
+
+    /// DEC-111 clause 7: an invitation is accepted only by the person it was
+    /// mailed to. Somebody else who holds the token, signed in with a verified
+    /// address of their own, is refused, and the invitation stays pending for
+    /// its invitee.
+    #[tokio::test]
+    async fn an_acceptance_from_another_email_is_refused() {
+        let (svc, team, mailer, invitations) = team_that_mails().await;
+        svc.invite_member(invite(&team, "invitee@example.com", "user-1"))
+            .await
+            .expect("invite must succeed");
+        let token = mailer.mails.lock().unwrap()[0].token.clone();
+
+        let by_another = svc
+            .accept_invitation(accept_as(token.clone(), "other@example.com", "user-3"))
+            .await;
+        assert!(
+            matches!(by_another, Err(TeamServiceError::InvalidInvitation)),
+            "{by_another:?}"
+        );
+        let members = invitations.members.find_by_team(&team.id).await.unwrap();
+        assert!(members.iter().all(|member| member.user_id != "user-3"));
+
+        svc.accept_invitation(accept_as(token, "invitee@example.com", "user-2"))
+            .await
+            .expect("the invitee still accepts");
+    }
+
+    /// DEC-111 clause 7, owner actions: a cancelled invitation is over. Its
+    /// token accepts nothing afterwards.
+    #[tokio::test]
+    async fn a_cancelled_invitation_accepts_nothing() {
+        let (svc, team, mailer, invitations) = team_that_mails().await;
+        let issued = svc
+            .invite_member(invite(&team, "invitee@example.com", "user-1"))
+            .await
+            .expect("invite must succeed");
+        let token = mailer.mails.lock().unwrap()[0].token.clone();
+
+        svc.cancel_invitation(issued.invitation_id, "user-1".to_string())
+            .await
+            .expect("the owner cancels a pending invitation");
+        let cancelled = invitations
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|i| i.id == issued.invitation_id && i.status == InvitationStatus::Cancelled);
+        assert!(cancelled, "the invitation is not cancelled");
+
+        let late = svc
+            .accept_invitation(accept_as(token, "invitee@example.com", "user-2"))
+            .await;
+        assert!(
+            matches!(late, Err(TeamServiceError::InvitationNotPending)),
+            "{late:?}"
+        );
+    }
+
+    /// DEC-111 clause 7, owner actions: a kicked member is no longer active,
+    /// and the Owner is not kicked.
+    #[tokio::test]
+    async fn a_member_is_kicked_and_the_owner_is_not() {
+        let (svc, team, _mailer, invitations) = team_that_mails().await;
+        let issued = svc
+            .invite_member(invite(&team, "member@example.com", "user-1"))
+            .await
+            .expect("invite must succeed");
+        svc.accept_invitation(accept_as(token_of(&svc, &issued), "member@example.com", "user-2"))
+            .await
+            .expect("accept must succeed");
+        let members = &invitations.members;
+
+        svc.revoke_membership(team.id, "user-2".to_string(), "user-1".to_string())
+            .await
+            .expect("the owner kicks a member");
+        let active = members.is_active_member("user-2", &team.id).await;
+        assert!(!active.unwrap());
+
+        let owner_kicked = svc
+            .revoke_membership(team.id, "user-1".to_string(), "user-1".to_string())
+            .await;
+        assert!(
+            matches!(owner_kicked, Err(TeamServiceError::OwnerRoleImmutable)),
+            "{owner_kicked:?}"
+        );
+        let active = members.is_active_member("user-1", &team.id).await;
+        assert!(active.unwrap());
+    }
+
+    /// DEC-111 clause 7, owner actions: a member is switched between Admin
+    /// and Member. Nobody is made Owner that way, and the Owner is not
+    /// switched: ownership moves only by a transfer of its own.
+    #[tokio::test]
+    async fn a_member_is_switched_between_admin_and_member_and_never_to_owner() {
+        let (svc, team, _mailer, invitations) = team_that_mails().await;
+        let issued = svc
+            .invite_member(invite(&team, "member@example.com", "user-1"))
+            .await
+            .expect("invite must succeed");
+        svc.accept_invitation(accept_as(token_of(&svc, &issued), "member@example.com", "user-2"))
+            .await
+            .expect("accept must succeed");
+        let role_of = |user: &str| {
+            let members = invitations.members.items.lock().unwrap();
+            let member = members.iter().find(|m| m.user_id == user);
+            member.map(|m| m.role)
+        };
+        assert_eq!(role_of("user-2"), Some(MembershipRole::Member));
+
+        for role in [MembershipRole::Admin, MembershipRole::Member] {
+            svc.update_role(team.id, "user-2".to_string(), role, "user-1".to_string())
+                .await
+                .expect("the owner switches a member's role");
+            assert_eq!(role_of("user-2"), Some(role));
+        }
+
+        let made_owner = svc
+            .update_role(
+                team.id,
+                "user-2".to_string(),
+                MembershipRole::Owner,
+                "user-1".to_string(),
+            )
+            .await;
+        assert!(
+            matches!(made_owner, Err(TeamServiceError::OwnerRoleImmutable)),
+            "{made_owner:?}"
+        );
+        let owner_switched = svc
+            .update_role(
+                team.id,
+                "user-1".to_string(),
+                MembershipRole::Admin,
+                "user-1".to_string(),
+            )
+            .await;
+        assert!(
+            matches!(owner_switched, Err(TeamServiceError::OwnerRoleImmutable)),
+            "{owner_switched:?}"
+        );
+        assert_eq!(role_of("user-1"), Some(MembershipRole::Owner));
+        assert_eq!(role_of("user-2"), Some(MembershipRole::Member));
     }
 }

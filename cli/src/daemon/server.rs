@@ -5259,6 +5259,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         >
                 });
 
+            // The web client mails an invitation to its invitee (ADR-111). A
+            // node that knows none invites nobody.
+            let invitation_mailer = {
+                let zaru = config.spec.zaru.as_ref();
+                crate::daemon::handlers::team_invitation_mail::mailer(
+                    zaru.and_then(|cfg| resolve_env_value(cfg.public_url.expose()).ok()),
+                    zaru.and_then(|cfg| resolve_env_value(cfg.internal_secret.expose()).ok()),
+                )
+            };
+
             Some(Arc::new(
                 aegis_orchestrator_core::application::team_service::StandardTeamService::new(
                     team_repo.clone(),
@@ -5270,7 +5280,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     hmac_key,
                     effective_tier_service.clone(),
                     team_memberships_sync,
-                ),
+                )
+                .with_invitation_mailer(invitation_mailer),
             )
                 as Arc<
                     dyn aegis_orchestrator_core::application::team_service::TeamService,

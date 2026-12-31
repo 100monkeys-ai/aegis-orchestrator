@@ -40,7 +40,7 @@ use crate::daemon::handlers::cluster::{
 use crate::daemon::handlers::colony::{
     accept_invitation, cancel_invitation, create_invitation, create_team, delete_team,
     get_saml_config, get_subscription, list_invitations, list_members, list_teams, remove_member,
-    set_saml_config, update_role, workspace_access,
+    resend_invitation, set_saml_config, update_role, workspace_access,
 };
 use crate::daemon::handlers::consumer::ensure_provisioned_handler;
 use crate::daemon::handlers::cortex::{
@@ -340,6 +340,10 @@ pub(crate) fn create_router(
         .route(
             "/v1/colony/invitations/{invitation_id}",
             delete(cancel_invitation),
+        )
+        .route(
+            "/v1/colony/invitations/{invitation_id}/resend",
+            post(resend_invitation),
         )
         .route(
             "/v1/colony/invitations/{token}/accept",
