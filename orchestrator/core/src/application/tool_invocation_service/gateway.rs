@@ -2924,9 +2924,10 @@ pub(super) fn listing_refusal(error: &SealSessionError) -> Option<ListingRefusal
 /// `shown` error of each: a refusal the agent cannot cure by retrying (no
 /// binding, a refused credential, a tool the server does not have) is shown
 /// as a not-found, which the loop feeds back as "not available, do not
-/// retry"; the server's own error, as invalid arguments with its text; an
-/// upstream or rate limit, as the upstream's failure. A failure with no code
-/// is internal: its detail goes to the operator's log only.
+/// retry"; the server's own error and a response over the capability's
+/// limit, which a narrower call may cure, as invalid arguments with the
+/// text; an upstream or rate limit, as the upstream's failure. A failure
+/// with no code is internal: its detail goes to the operator's log only.
 pub(super) fn gateway_refusal(
     rpc: &str,
     tool_name: &str,
@@ -2950,6 +2951,8 @@ pub(super) fn gateway_refusal(
             .answered(CallerAnswer::CredentialRejected { message }),
         Some("REMOTE_TOOL_ERROR") => SealSessionError::InvalidArguments(message.clone())
             .answered(CallerAnswer::RemoteToolError(message)),
+        Some("LIMIT_EXCEEDED") => SealSessionError::InvalidArguments(message.clone())
+            .answered(CallerAnswer::LimitExceeded(message)),
         Some("CREDENTIAL_CHANNEL_NOT_CONFIDENTIAL") => {
             tracing::error!(
                 rpc,

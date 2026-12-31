@@ -1158,6 +1158,12 @@ async fn a_gateway_refusal_reaches_the_caller_by_its_code() {
             "InvalidArguments",
         ),
         (
+            Code::PermissionDenied,
+            "LIMIT_EXCEEDED",
+            403,
+            "InvalidArguments",
+        ),
+        (
             Code::Unavailable,
             "CREDENTIAL_CHANNEL_NOT_CONFIDENTIAL",
             503,

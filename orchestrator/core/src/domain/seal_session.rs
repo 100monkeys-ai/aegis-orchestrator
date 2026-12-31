@@ -218,6 +218,10 @@ pub enum CallerAnswer {
     /// message is its text, any echo of the credential replaced (422
     /// `REMOTE_TOOL_ERROR`).
     RemoteToolError(String),
+    /// The tool's response is larger than the capability its call runs under
+    /// allows (403 `LIMIT_EXCEEDED`): the gateway's sentence, which names the
+    /// limit and holds nothing of the response.
+    LimitExceeded(String),
     /// The remote server is limiting requests (429 `RATE_LIMIT_EXCEEDED`,
     /// AEGIS ADR-137 R6): the gateway's sentence, and the seconds the server
     /// asked the caller to wait when it said.
@@ -681,6 +685,7 @@ impl CallerAnswer {
                 SealRefusal::caller(403, "CREDENTIAL_REJECTED", message.clone())
             }
             Self::RemoteToolError(m) => SealRefusal::caller(422, "REMOTE_TOOL_ERROR", m.clone()),
+            Self::LimitExceeded(m) => SealRefusal::policy(403, "LIMIT_EXCEEDED", m.clone()),
             Self::RemoteRateLimited { message, .. } => {
                 SealRefusal::caller(429, "RATE_LIMIT_EXCEEDED", message.clone())
             }
@@ -1814,6 +1819,14 @@ mod tests {
                 "error",
                 false,
                 "page not found",
+            ),
+            (
+                answered(CallerAnswer::LimitExceeded("larger than 100 bytes".into())),
+                403,
+                "LIMIT_EXCEEDED",
+                "policy_violation",
+                false,
+                "larger than 100 bytes",
             ),
             (
                 answered(CallerAnswer::CredentialChannelNotConfidential),
