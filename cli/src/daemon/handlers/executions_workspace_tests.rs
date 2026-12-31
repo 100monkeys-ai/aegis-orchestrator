@@ -609,7 +609,8 @@ async fn a_members_list_is_filtered_by_agent_and_by_workflow() {
         [w.personal.id.0.to_string()]
     );
     let path = format!("/v1/executions{by_workflow}");
-    let (_, body) = w.ask(Method::GET, &path, STARTER, None).await;
+    let (status, body) = w.ask(Method::GET, &path, STARTER, None).await;
+    assert_eq!(status, 404, "the team's workflow: {body}");
     assert!(body.contains("not found"), "the team's workflow: {body}");
 }
 
