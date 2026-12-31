@@ -57,6 +57,8 @@ pub mod handlers;
 pub mod install;
 pub mod later_indexes;
 pub(crate) mod log_sanitize;
+#[cfg(test)]
+mod migration_start_tests;
 pub mod migrations;
 pub mod one_shot_tries_kept;
 pub mod operator_read_models;

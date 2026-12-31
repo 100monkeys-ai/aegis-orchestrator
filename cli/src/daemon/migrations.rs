@@ -31,10 +31,20 @@
 //! with the shipped one and refuses to start when they differ. Instead, a
 //! database with no record of migration 1 that holds a row in one of those
 //! tables is refused ([`MigrationError::WouldDropData`]).
+//!
+//! Every process compares what the database records with what it ships at its
+//! own start ([`bring_up_to_date`]), by version and checksum: how many are
+//! recorded says nothing about which. A shipped migration the database lacks
+//! is applied, also one numbered below an applied one. One applied with
+//! another text stops the start; the checksum is of the file's bytes, so a
+//! changed comment or line end counts. A recorded one this binary does not
+//! ship is a later release's: the start names it in a warning and goes on, so
+//! that servers can be updated one after another and a release taken back.
 
 use sqlx::error::BoxDynError;
 use sqlx::migrate::{MigrateError, Migration, MigrationSource, Migrator};
 use sqlx::{PgConnection, PgPool};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -73,6 +83,13 @@ pub enum MigrationError {
          _sqlx_migrations before starting again"
     )]
     WouldDropData { table: &'static str },
+    /// Migrations are recorded with another checksum than the shipped ones.
+    #[error(
+        "migrations {versions:?} were applied to this database with another text than this \
+         release ships; none was applied now. Ship the text that was applied, and make the \
+         change in a new migration"
+    )]
+    Changed { versions: Vec<i64> },
     #[error(transparent)]
     Migrate(#[from] MigrateError),
 }
@@ -204,6 +221,67 @@ fn without_comments_or_quotes(sql: &str) -> String {
     out
 }
 
+/// What a database records of the migrations, against the shipped ones.
+#[derive(Debug, Default)]
+pub struct MigrationStatus {
+    /// How many are recorded as this binary ships them.
+    pub applied: usize,
+    /// Shipped, and not recorded as finished.
+    pub pending: Vec<i64>,
+    /// Recorded with another text than the shipped one.
+    pub changed: Vec<i64>,
+    /// Recorded, and not shipped: a later release's.
+    pub unknown: Vec<i64>,
+}
+
+/// Read the [`MigrationStatus`] of the database. It changes nothing.
+pub async fn migration_status(pool: &PgPool) -> Result<MigrationStatus, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let mut recorded: BTreeMap<i64, (Vec<u8>, bool)> = BTreeMap::new();
+    if table_exists(&mut conn, "_sqlx_migrations").await? {
+        let rows: Vec<(i64, Vec<u8>, bool)> =
+            sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations")
+                .fetch_all(&mut *conn)
+                .await?;
+        for (version, checksum, success) in rows {
+            recorded.insert(version, (checksum, success));
+        }
+    }
+    let mut status = MigrationStatus::default();
+    for shipped in MIGRATOR.iter() {
+        match recorded.remove(&shipped.version) {
+            Some((checksum, true)) if checksum == *shipped.checksum => status.applied += 1,
+            Some((_, true)) => status.changed.push(shipped.version),
+            _ => status.pending.push(shipped.version),
+        }
+    }
+    status.unknown = recorded.into_keys().collect();
+    Ok(status)
+}
+
+/// Bring the database up to what this binary ships, or refuse. The answer is
+/// the status found before anything was applied.
+pub async fn bring_up_to_date(pool: &PgPool) -> Result<MigrationStatus, MigrationError> {
+    let status = migration_status(pool).await.map_err(MigrateError::from)?;
+    if !status.changed.is_empty() {
+        return Err(MigrationError::Changed {
+            versions: status.changed,
+        });
+    }
+    if !status.unknown.is_empty() {
+        tracing::warn!(
+            versions = ?status.unknown,
+            "The database holds migrations this release does not know: a later release has \
+             migrated it. Starting all the same"
+        );
+    }
+    if !status.pending.is_empty() {
+        tracing::info!(versions = ?status.pending, "Applying pending migrations");
+        apply_migrations(pool).await?;
+    }
+    Ok(status)
+}
+
 /// Apply every migration the database does not have yet, one process at a
 /// time, waiting at most `MIGRATION_WAIT` for another.
 pub async fn apply_migrations(pool: &PgPool) -> Result<(), MigrationError> {
@@ -261,6 +339,9 @@ pub async fn apply_migrations_waiting_at_most(
     // be a second, session-level one.
     let mut migrator = Migrator::new(Shipped).await?;
     migrator.set_locking(false);
+    // A later release's migrations are named by `bring_up_to_date`; they do
+    // not keep this one from applying its own.
+    migrator.set_ignore_missing(true);
     migrator.run_direct(&mut *tx).await?;
     tx.commit().await.map_err(MigrateError::from)?;
     Ok(())

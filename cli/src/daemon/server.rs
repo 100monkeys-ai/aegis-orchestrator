@@ -641,32 +641,14 @@ pub(crate) async fn connect_postgres(config: &NodeConfigManifest) -> Result<Opti
                     ));
                 }
 
-                // Check applied migrations
-                let applied_result = sqlx::query("SELECT version FROM _sqlx_migrations")
-                    .fetch_all(&db_pool)
-                    .await;
-
-                let applied_count = match applied_result {
-                    Ok(rows) => rows.len(),
-                    Err(_) => 0,
-                };
-
-                info!(
-                    applied = applied_count,
-                    total = total_known,
-                    "Database migration status"
-                );
-
-                if applied_count < total_known {
-                    info!("Applying pending migrations...");
-                    match crate::daemon::migrations::apply_migrations(&db_pool).await {
-                        Ok(_) => info!("Database migrations applied successfully"),
-                        Err(e) => {
-                            return Err(anyhow::anyhow!("Failed to apply migrations: {e}"));
-                        }
-                    }
-                } else {
-                    info!("Database is up to date");
+                match crate::daemon::migrations::bring_up_to_date(&db_pool).await {
+                    Ok(before) => info!(
+                        total = total_known,
+                        applied_before = before.applied,
+                        applied_now = before.pending.len(),
+                        "Database is up to date"
+                    ),
+                    Err(e) => return Err(anyhow::anyhow!("Failed to apply migrations: {e}")),
                 }
 
                 Some(db_pool)
