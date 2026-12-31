@@ -424,6 +424,14 @@ fn is_on_the_way(directory: &str, remote_path: &str) -> bool {
         .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
 }
 
+/// A directory as it was read, its entries in the order of their names.
+struct Listing {
+    dir: AegisFileHandle,
+    /// What stands before an entry's name in its path: `/`, or `/some/dir/`.
+    under: String,
+    entries: Vec<crate::domain::storage::DirEntry>,
+}
+
 /// NFS File System Adapter for AegisFSAL
 ///
 /// Maps NFSv3 protocol operations to AegisFSAL domain methods.
@@ -492,6 +500,86 @@ impl AegisFsalAdapter {
             return Err(nfsserve::nfs::nfsstat3::NFS3ERR_STALE);
         }
         Ok(fileid)
+    }
+
+    /// What the directory `dirid` holds, in the order of the names: storage
+    /// promises no order, and a listing in pieces needs the same one each time.
+    async fn listing(&self, dirid: fileid3) -> Result<Listing, nfsserve::nfs::nfsstat3> {
+        let start = std::time::Instant::now();
+        // Decode directory handle to get path and volume
+        let (dir, path) = self
+            .decode_handle(dirid)
+            .map_err(|_| nfsserve::nfs::nfsstat3::NFS3ERR_BADHANDLE)?;
+
+        // Get context for this volume
+        let context = self.get_context(dir.volume_id)?;
+
+        // Read directory via FSAL
+        let mut entries = self
+            .fsal
+            .readdir(
+                context.execution_id,
+                context.volume_id,
+                &path,
+                &context.policy,
+                None,
+                None,
+                context.workflow_execution_id,
+            )
+            .await
+            .map_err(|e| {
+                metrics::counter!("aegis_nfs_operations_total", "operation" => "readdir", "result" => "error").increment(1);
+                AegisFsalAdapter::record_fsal_security_metrics(&e);
+                error!("FSAL readdir failed: {}", e);
+                nfsserve::nfs::nfsstat3::NFS3ERR_IO
+            })?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+        metrics::counter!("aegis_nfs_operations_total", "operation" => "readdir", "result" => "success").increment(1);
+        metrics::histogram!("aegis_nfs_operation_duration_seconds", "operation" => "readdir")
+            .record(start.elapsed().as_secs_f64());
+
+        let under = if path == "/" {
+            path
+        } else {
+            format!("{path}/")
+        };
+        Ok(Listing {
+            dir,
+            under,
+            entries,
+        })
+    }
+
+    /// Where a listing goes on: after the entry whose fileid is `start_after`,
+    /// and at the beginning for 0. A mark that names no entry of the directory
+    /// any more is an error, as the rest would be a guess. The error is not
+    /// NFS3ERR_BAD_COOKIE, which a client may take for the directory's end.
+    fn position_after(
+        &self,
+        listing: &Listing,
+        start_after: fileid3,
+    ) -> Result<usize, nfsserve::nfs::nfsstat3> {
+        if start_after == 0 {
+            return Ok(0);
+        }
+        let entries = &listing.entries;
+        self.handle_table
+            .lookup(start_after)
+            .filter(|(handle, path)| *handle == handle_in(&listing.dir, path))
+            .and_then(|(_, path)| {
+                let name = path.strip_prefix(&listing.under)?;
+                let held = entries.binary_search_by(|e| e.name.as_str().cmp(name));
+                held.ok()
+            })
+            .map(|at| at + 1)
+            .ok_or_else(|| {
+                warn!(
+                    "NFS READDIR of {} goes on after an entry that is gone",
+                    listing.under
+                );
+                nfsserve::nfs::nfsstat3::NFS3ERR_IO
+            })
     }
 
     /// Remove what `path` names: a file as a file, a directory only when it is
@@ -1101,60 +1189,20 @@ impl NFSFileSystem for AegisFsalAdapter {
         start_after: fileid3,
         max_entries: usize,
     ) -> Result<vfs::ReadDirResult, nfsserve::nfs::nfsstat3> {
-        let start = std::time::Instant::now();
         debug!(
             "NFS READDIR: dirid={}, start_after={}, max={}",
             dirid, start_after, max_entries
         );
-        // Decode directory handle to get path and volume
-        let (dir_handle, dir_path) = self
-            .decode_handle(dirid)
-            .map_err(|_| nfsserve::nfs::nfsstat3::NFS3ERR_BADHANDLE)?;
-
-        // Get context for this volume
-        let context = self.get_context(dir_handle.volume_id)?;
-
-        // Read directory via FSAL
-        let entries = self
-            .fsal
-            .readdir(
-                context.execution_id,
-                context.volume_id,
-                &dir_path,
-                &context.policy,
-                None,
-                None,
-                context.workflow_execution_id,
-            )
-            .await
-            .map_err(|e| {
-                metrics::counter!("aegis_nfs_operations_total", "operation" => "readdir", "result" => "error").increment(1);
-                AegisFsalAdapter::record_fsal_security_metrics(&e);
-                error!("FSAL readdir failed: {}", e);
-                nfsserve::nfs::nfsstat3::NFS3ERR_IO
-            })?;
-
-        metrics::counter!("aegis_nfs_operations_total", "operation" => "readdir", "result" => "success").increment(1);
-        metrics::histogram!("aegis_nfs_operation_duration_seconds", "operation" => "readdir")
-            .record(start.elapsed().as_secs_f64());
+        let listing = self.listing(dirid).await?;
+        let from = self.position_after(&listing, start_after)?;
+        let rest = &listing.entries[from..];
 
         // Convert to NFS format
         let mut nfs_entries = Vec::new();
-        for (_idx, entry) in entries
-            .iter()
-            .enumerate()
-            .skip(start_after as usize)
-            .take(max_entries)
-        {
-            // Build full path for entry
-            let entry_path = if dir_path == "/" {
-                format!("/{}", entry.name)
-            } else {
-                format!("{}/{}", dir_path, entry.name)
-            };
-
+        for entry in rest.iter().take(max_entries) {
             // Generate stable fileid from path
-            let fileid = self.known(handle_in(&dir_handle, &entry_path), entry_path)?;
+            let entry_path = format!("{}{}", listing.under, entry.name);
+            let fileid = self.known(handle_in(&listing.dir, &entry_path), entry_path)?;
             let name: nfsstring = nfsstring::from(entry.name.as_bytes());
 
             // Get attributes for this entry (required, not optional)
@@ -1168,8 +1216,44 @@ impl NFSFileSystem for AegisFsalAdapter {
 
         Ok(vfs::ReadDirResult {
             entries: nfs_entries,
-            end: entries.len() <= start_after as usize + max_entries,
+            end: rest.len() <= max_entries,
         })
+    }
+
+    /// READDIR without attributes. nfsserve keeps the client's mark to itself
+    /// here, so a second answer would begin again at the first entry: the
+    /// directory is answered whole, or refused when it does not fit.
+    async fn readdir_simple(
+        &self,
+        dirid: fileid3,
+        count: usize,
+    ) -> Result<vfs::ReadDirSimpleResult, nfsserve::nfs::nfsstat3> {
+        debug!("NFS READDIR without attributes: dirid={}", dirid);
+        let listing = self.listing(dirid).await?;
+
+        // `count` is a sixteenth of the bytes the client takes. nfsserve keeps
+        // 128 of them free and writes 124 before the first entry; an entry is
+        // 24 bytes and its name, filled up to a multiple of 4.
+        let room = (count * 16).saturating_sub(256);
+        let names = listing.entries.iter().map(|entry| entry.name.len());
+        let needed: usize = names.map(|len| 24 + len.next_multiple_of(4)).sum();
+        if needed > room {
+            warn!(
+                "NFS READDIR without attributes of {}: {} entries do not fit one answer",
+                listing.under,
+                listing.entries.len()
+            );
+            return Err(nfsserve::nfs::nfsstat3::NFS3ERR_TOOSMALL);
+        }
+
+        let mut entries = Vec::with_capacity(listing.entries.len());
+        for entry in &listing.entries {
+            let entry_path = format!("{}{}", listing.under, entry.name);
+            let fileid = self.known(handle_in(&listing.dir, &entry_path), entry_path)?;
+            let name = nfsstring::from(entry.name.as_bytes());
+            entries.push(vfs::DirEntrySimple { fileid, name });
+        }
+        Ok(vfs::ReadDirSimpleResult { entries, end: true })
     }
 
     async fn create(
@@ -1903,10 +1987,12 @@ mod known_paths_tests {
 
     /// A scratch directory that notes each directory it is asked to delete,
     /// and deletes no file while `files_stay`. Making a directory that is
-    /// there already is no error, as with the filer.
+    /// there already is no error, as with the filer. Every second listing
+    /// comes in the opposite order, as storage promises none.
     struct Watched {
         inner: LocalHostStorageProvider,
         files_stay: std::sync::atomic::AtomicBool,
+        turned: std::sync::atomic::AtomicBool,
         directories_deleted: Mutex<Vec<String>>,
     }
 
@@ -1957,7 +2043,15 @@ mod known_paths_tests {
             self.inner.stat(path).await
         }
         async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
-            self.inner.readdir(path).await
+            let mut entries = self.inner.readdir(path).await?;
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            if self
+                .turned
+                .fetch_xor(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                entries.reverse();
+            }
+            Ok(entries)
         }
         async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
             self.inner.create_file(path, mode).await
@@ -2015,6 +2109,7 @@ mod known_paths_tests {
             let storage = Arc::new(Watched {
                 inner: LocalHostStorageProvider::new(root.path()).expect("storage"),
                 files_stay: false.into(),
+                turned: false.into(),
                 directories_deleted: Mutex::new(Vec::new()),
             });
             let fsal = Arc::new(AegisFSAL::new(
@@ -2163,6 +2258,82 @@ mod known_paths_tests {
         let fixture = Fixture::new(Limits::default()).await;
         let answer = fixture.adapter.remove(fixture.top, &name("no")).await;
         assert!(matches!(answer, Err(nfsstat3::NFS3ERR_NOENT)), "{answer:?}");
+    }
+
+    /// An entry's name; nfsserve's own `Display` puts it in quotes.
+    fn text(name: &filename3) -> String {
+        String::from_utf8(name.0.clone()).expect("UTF-8")
+    }
+
+    /// A folder `d` of `files` files, made after other files had taken the
+    /// first fileids.
+    async fn folder_of(fixture: &Fixture, files: usize) -> (fileid3, Vec<String>) {
+        for n in 0..20 {
+            fixture.made(fixture.top, &format!("before-{n}")).await;
+        }
+        let made = fixture.adapter.mkdir(fixture.top, &name("d")).await;
+        let (dir, _) = made.expect("mkdir");
+        let names: Vec<String> = (0..files).map(|n| format!("f-{n:03}")).collect();
+        for file in &names {
+            fixture.made(dir, file).await;
+        }
+        (dir, names)
+    }
+
+    /// A client goes on from the fileid of the last entry it was given.
+    #[tokio::test]
+    async fn a_folder_listed_in_pieces_comes_whole() {
+        let fixture = Fixture::new(Limits::default()).await;
+        let (dir, names) = folder_of(&fixture, 10).await;
+        let (mut listed, mut ends, mut after) = (Vec::new(), Vec::new(), 0);
+        for _ in 0..4 {
+            let piece = fixture.adapter.readdir(dir, after, 3).await;
+            let piece = piece.expect("a piece");
+            ends.push(piece.end);
+            after = piece.entries.last().map_or(after, |last| last.fileid);
+            listed.extend(piece.entries.iter().map(|e| text(&e.name)));
+        }
+        listed.sort();
+        assert_eq!(listed, names, "each name once");
+        assert_eq!(ends, [false, false, false, true]);
+    }
+
+    /// Without the entry to go on from, the rest of the folder is not known:
+    /// that is an error, never a shorter list.
+    #[tokio::test]
+    async fn a_listing_whose_mark_is_gone_is_an_error() {
+        let fixture = Fixture::new(Limits::default()).await;
+        let (dir, _) = folder_of(&fixture, 10).await;
+        let adapter = &fixture.adapter;
+        let piece = adapter.readdir(dir, 0, 3).await.expect("a piece");
+        let last = piece.entries.last().expect("three entries");
+        adapter.remove(dir, &last.name).await.expect("remove");
+        let answer = adapter.readdir(dir, last.fileid, 3).await;
+        assert!(matches!(answer, Err(nfsstat3::NFS3ERR_IO)), "{answer:?}");
+
+        let elsewhere = adapter.lookup(fixture.top, &name("before-1")).await;
+        let answer = adapter.readdir(dir, elsewhere.expect("a file"), 3).await;
+        assert!(matches!(answer, Err(nfsstat3::NFS3ERR_IO)), "{answer:?}");
+    }
+
+    /// READDIR without attributes brings no mark, so it is answered whole or
+    /// not at all. nfsserve asks for a sixteenth of the bytes there are.
+    #[tokio::test]
+    async fn a_listing_without_attributes_is_whole_or_an_error() {
+        let fixture = Fixture::new(Limits::default()).await;
+        let (dir, names) = folder_of(&fixture, 10).await;
+        let adapter = &fixture.adapter;
+        let whole = adapter.readdir_simple(dir, 4096 / 16).await;
+        let whole = whole.expect("whole");
+        let mut listed: Vec<String> = whole.entries.iter().map(|e| text(&e.name)).collect();
+        listed.sort();
+        assert_eq!(listed, names);
+        assert!(whole.end);
+
+        // Ten entries by count, and too few bytes for them.
+        let answer = adapter.readdir_simple(dir, 512 / 16).await;
+        let too_small = matches!(answer, Err(nfsstat3::NFS3ERR_TOOSMALL));
+        assert!(too_small, "{answer:?}");
     }
 
     /// A request that was under way when the registration ended adds nothing.
