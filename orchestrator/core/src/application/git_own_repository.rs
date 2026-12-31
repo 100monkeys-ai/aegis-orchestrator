@@ -8,16 +8,13 @@
 //! here, so the remote a call reaches is the one its caller names. The git
 //! steps do the same in their script (`git_clone_executor`).
 
-use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, DirBuilderExt};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
-use git2::build::RepoBuilder;
-use git2::{FetchOptions, Remote, Repository};
+use git2::{Remote, Repository};
 
 use crate::application::git_clone_executor::{address_for_log, server_of};
 use crate::infrastructure::storage::local_host_provider::holds_link;
@@ -194,49 +191,6 @@ fn holds_nothing(path: &Path) -> io::Result<bool> {
 /// was cut off leaves it.
 pub(crate) fn is_not_made_yet(tree: &Path) -> io::Result<bool> {
     Ok(tree.is_dir() && holds_nothing(tree)?)
-}
-
-/// Clone `url` into a new working tree at `tree`. Refused, with nothing
-/// fetched, when the repository libgit2 made there is not all the tree's own,
-/// as [`open_tree`] refuses one.
-pub(crate) fn clone_tree(
-    url: &str,
-    tree: &Path,
-    fetch: FetchOptions<'_>,
-) -> Result<Repository, git2::Error> {
-    clone_while(url, tree, fetch, || ())
-}
-
-/// [`clone_tree`], with `meanwhile` run once the tree's repository is made and
-/// nothing is fetched yet.
-fn clone_while<'a>(
-    url: &str,
-    tree: &Path,
-    fetch: FetchOptions<'a>,
-    meanwhile: impl Fn() + 'a,
-) -> Result<Repository, git2::Error> {
-    // Of an error answered in the callback git2 hands on the code alone.
-    let refused = Rc::new(RefCell::new(None));
-    let (at, refusal) = (tree.to_path_buf(), Rc::clone(&refused));
-    let mut builder = RepoBuilder::new();
-    builder.fetch_options(fetch);
-    // Called with the repository the clone goes on to use, open and with no
-    // object read yet.
-    builder.remote_create(move |repo, name, url| {
-        meanwhile();
-        let own = own_git(&at)
-            .map_err(|e| git2::Error::from_str(&e.to_string()))
-            .and_then(|git| check_own(repo, &git));
-        if let Err(e) = own {
-            let answer = git2::Error::from_str(e.message());
-            *refusal.borrow_mut() = Some(e);
-            return Err(answer);
-        }
-        repo.remote(name, url)
-    });
-    let cloned = builder.clone(url, tree);
-    let refusal = refused.borrow_mut().take();
-    cloned.map_err(|e| refusal.unwrap_or(e))
 }
 
 /// Open the repository of the working tree at `tree`, for a call that reads
@@ -487,48 +441,6 @@ mod tests {
 
         assert!(opened.find_blob(blob).is_err(), "the tree's");
         assert!(beside.find_blob(blob).is_err(), "the one beside it");
-    }
-
-    /// ITEM-680: either file written while a clone is under way.
-    #[test]
-    fn a_clone_whose_tree_names_another_repository_is_refused() {
-        let dirs = tempfile::tempdir().unwrap();
-        let (source, other, _) = a_tree_and_another(dirs.path());
-        let served = Repository::open(&source).unwrap();
-        let sig = git2::Signature::now("test", "test@example.invalid").unwrap();
-        let empty = served
-            .find_tree(served.treebuilder(None).unwrap().write().unwrap())
-            .unwrap();
-        let commit = served
-            .commit(Some("HEAD"), &sig, &sig, "one", &empty, &[])
-            .unwrap();
-        let url = source.to_str().unwrap();
-
-        let plain = clone_tree(url, &dirs.path().join("plain"), FetchOptions::new()).unwrap();
-        assert_eq!(plain.head().unwrap().target(), Some(commit));
-
-        for (file, named) in [
-            ("commondir", other.clone()),
-            ("objects/info/alternates", other.join("objects")),
-        ] {
-            let tree = dirs.path().join("clone");
-            let cloned = clone_while(url, &tree, FetchOptions::new(), || {
-                std::fs::write(tree.join(".git").join(file), named.to_str().unwrap()).unwrap();
-            });
-            let refusal = cloned.map(|_| ()).expect_err(file);
-            assert!(
-                refusal.message().starts_with("the tree "),
-                "{file}: the refusal does not say why: {refusal}"
-            );
-            assert!(
-                !tree.join(".git").exists(),
-                "{file}: the refused clone was left"
-            );
-        }
-        assert!(
-            Repository::open(&other).unwrap().is_empty().unwrap(),
-            "a clone wrote to the other repository"
-        );
     }
 
     /// ITEM-685: a tree made beside its folder takes the folder's place only

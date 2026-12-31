@@ -49,8 +49,7 @@ use thiserror::Error;
 use tracing::{debug, info, instrument, warn};
 
 use crate::application::git_own_repository::{
-    clear_cut_off_clones, clone_tree, is_not_made_yet, only_for, open_tree, CloneFolder,
-    OwnRepository,
+    clear_cut_off_clones, is_not_made_yet, only_for, open_tree, CloneFolder, OwnRepository,
 };
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key, SshKeyTempFile};
 use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
@@ -2331,15 +2330,16 @@ impl GitCloneExecutor {
         }
     }
 
-    /// Clone the `binding` into `target_dir` and return the HEAD commit
-    /// SHA on success. The tree is made beside `target_dir` and moved there
-    /// whole ([`CloneFolder`]); a `target_dir` that holds anything is refused
-    /// and left as it is.
+    /// Clone the `binding` into `target_dir` at its [`GitRef`] and return the
+    /// HEAD commit SHA on success. The tree is made beside `target_dir` and
+    /// moved there whole ([`CloneFolder`]); a `target_dir` that holds anything
+    /// is refused and left as it is.
     ///
     /// - `credential` is `None` for public repos. When `Some`, it is
     ///   passed into libgit2's credentials callback for the duration of
     ///   the clone and dropped immediately afterward.
-    /// - `shallow == true` sets `depth = 1` on the fetch.
+    /// - `shallow == true` sets `depth = 1` on the fetch of a branch or a tag;
+    ///   a commit can be behind every one, so for it all are fetched whole.
     #[instrument(skip(self, credential), fields(binding_id = %binding.id, repo_url = %binding.repo_url.redacted()))]
     pub async fn clone_libgit2(
         &self,
@@ -2353,6 +2353,7 @@ impl GitCloneExecutor {
         let host_keys = host_keys_for(&repo_url, &binding.ssh_host_keys)
             .map_err(|m| CloneError::Git(m).of_remote(&binding.repo_url))?;
         let target_dir: PathBuf = target_dir.to_path_buf();
+        let git_ref = binding.git_ref.clone();
         let sparse = SparseCone::of(binding.sparse_paths.as_deref());
 
         info!(
@@ -2365,10 +2366,11 @@ impl GitCloneExecutor {
             blocking_clone(
                 &repo_url,
                 &target_dir,
-                credential,
-                shallow,
+                &git_ref,
                 &sparse,
+                credential,
                 host_keys,
+                shallow,
             )
         })
         .await
@@ -2856,58 +2858,69 @@ fn is_scp_like(repo_url: &str) -> bool {
     }
 }
 
-/// Run the libgit2 clone on the calling (blocking) thread.
+/// Run the libgit2 clone on the calling (blocking) thread. The tree is left
+/// on the branch when `git_ref` is one, as the git step's clone leaves it.
 fn blocking_clone(
     repo_url: &str,
     target_dir: &Path,
-    credential: Option<ResolvedCredential>,
-    shallow: bool,
+    git_ref: &GitRef,
     sparse: &SparseCone,
+    credential: Option<ResolvedCredential>,
     host_keys: Option<Vec<SshHostKey>>,
+    shallow: bool,
 ) -> Result<Reached<String>, CloneError> {
     // Ensure parent exists.
     if let Some(parent) = target_dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
-
-    let mut callbacks = RemoteCallbacks::new();
-    if let Some(keys) = host_keys {
-        check_ssh_host_key(&mut callbacks, keys);
+    let (made, cloned) = make_tree(
+        repo_url,
+        target_dir,
+        git_ref,
+        sparse,
+        credential,
+        host_keys,
+        shallow,
+    )?;
+    if let GitRef::Branch(name) = git_ref {
+        put_on_branch(&open_tree(made.path())?, name)?;
     }
-    let _ssh_guard = configure_credentials(&mut callbacks, credential, repo_url)?;
-
-    let mut fetch_opts = FetchOptions::new();
-    fetch_opts.remote_callbacks(callbacks);
-    // libgit2's local transport (`file://` and bare filesystem paths)
-    // cannot honour a shallow fetch — it returns "shallow fetch is not
-    // supported by the local transport" and aborts the whole clone. We
-    // never issue shallow fetches over local transport in production
-    // (the service-layer URL validator rejects `file://`), but test
-    // fixtures bypass that validator to exercise the executor against a
-    // real bare repo on disk. Silently drop the depth hint for local
-    // transport so both paths behave consistently.
-    if shallow && !is_local_transport(repo_url) {
-        fetch_opts.depth(1);
-    }
-
-    let made = CloneFolder::beside(target_dir)?;
-    // The caller logs a failure, once its text is fit to show.
-    let repo = clone_tree(repo_url, made.path(), fetch_opts)?;
-    let remote_used = address_used(&repo.find_remote("origin")?);
-
-    sparse.record(&repo)?;
-    sparse.narrow(&repo)?;
-
-    let head = repo.head()?;
-    let commit_sha = head
-        .target()
-        .ok_or_else(|| CloneError::Git("HEAD has no direct target".to_string()))?
-        .to_string();
     made.become_tree(target_dir)?;
-    Ok(Reached {
-        answer: commit_sha,
-        remote_used,
-    })
+    Ok(cloned)
+}
+
+/// Make the tree of a `target_dir` that holds nothing, at `git_ref`, in a
+/// [`CloneFolder`] that the caller moves into place.
+fn make_tree(
+    repo_url: &str,
+    target_dir: &Path,
+    git_ref: &GitRef,
+    sparse: &SparseCone,
+    credential: Option<ResolvedCredential>,
+    host_keys: Option<Vec<SshHostKey>>,
+    shallow: bool,
+) -> Result<(CloneFolder, Reached<String>), CloneError> {
+    let made = CloneFolder::beside(target_dir)?;
+    sparse.record(&Repository::init(made.path())?)?;
+    let fetched = fetch_into_tree(
+        repo_url,
+        made.path(),
+        git_ref,
+        sparse,
+        credential,
+        host_keys,
+        shallow,
+    )?;
+    Ok((made, fetched))
+}
+
+/// Put `repo`, whose HEAD is detached at the remote's branch `name`, on a
+/// branch of that name that follows the remote's. No file changes.
+fn put_on_branch(repo: &Repository, name: &str) -> Result<(), git2::Error> {
+    let commit = repo.head()?.peel_to_commit()?;
+    let mut branch = repo.branch(name, &commit, true)?;
+    branch.set_upstream(Some(&format!("origin/{name}")))?;
+    repo.set_head(&format!("refs/heads/{name}"))
 }
 
 /// Point the tree's `origin` at `url`, the repository's URL without user
@@ -2959,23 +2972,31 @@ fn blocking_fetch_and_checkout(
     host_keys: Option<Vec<SshHostKey>>,
 ) -> Result<Reached<String>, CloneError> {
     if !is_not_made_yet(target_dir)? {
-        return fetch_into_tree(repo_url, target_dir, git_ref, sparse, credential, host_keys);
+        return fetch_into_tree(
+            repo_url,
+            target_dir,
+            git_ref,
+            sparse,
+            credential,
+            host_keys,
+            false,
+        );
     }
-    let made = CloneFolder::beside(target_dir)?;
-    sparse.record(&Repository::init(made.path())?)?;
-    let fetched = fetch_into_tree(
+    let (made, fetched) = make_tree(
         repo_url,
-        made.path(),
+        target_dir,
         git_ref,
         sparse,
         credential,
         host_keys,
+        false,
     )?;
     made.become_tree(target_dir)?;
     Ok(fetched)
 }
 
-/// Fetch `git_ref` into the tree at `target_dir` and check it out.
+/// Fetch `git_ref` into the tree at `target_dir` and check it out, HEAD
+/// detached at it.
 fn fetch_into_tree(
     repo_url: &str,
     target_dir: &Path,
@@ -2983,11 +3004,19 @@ fn fetch_into_tree(
     sparse: &SparseCone,
     credential: Option<ResolvedCredential>,
     host_keys: Option<Vec<SshHostKey>>,
+    shallow: bool,
 ) -> Result<Reached<String>, CloneError> {
     let Reached {
         answer: target_oid,
         remote_used,
-    } = fetch_from_own(repo_url, target_dir, git_ref, credential, host_keys)?;
+    } = fetch_from_own(
+        repo_url,
+        target_dir,
+        git_ref,
+        credential,
+        host_keys,
+        shallow,
+    )?;
 
     // The credential is gone: the tree and its settings from here on.
     let repo = open_tree(target_dir)?;
@@ -3004,13 +3033,14 @@ fn fetch_into_tree(
 
 /// Fetch `git_ref` from `repo_url` into the tree's objects and refs, from a
 /// repository of the call's own ([`OwnRepository`]), and answer the commit it
-/// names.
+/// names. With `shallow`, only the last commit of a branch or a tag.
 fn fetch_from_own(
     repo_url: &str,
     target_dir: &Path,
     git_ref: &GitRef,
     credential: Option<ResolvedCredential>,
     host_keys: Option<Vec<SshHostKey>>,
+    shallow: bool,
 ) -> Result<Reached<Oid>, CloneError> {
     let own = OwnRepository::beside(target_dir, repo_url)?;
     let repo = own.open()?;
@@ -3022,6 +3052,13 @@ fn fetch_from_own(
     let _ssh_guard = configure_credentials(&mut callbacks, credential, repo_url)?;
     let mut fetch_opts = FetchOptions::new();
     fetch_opts.remote_callbacks(callbacks);
+    // A commit can be behind every branch and tag, where a fetch of their
+    // last commits alone does not reach it. libgit2's local transport
+    // (`file://` and bare filesystem paths) refuses a shallow fetch; the
+    // service admits no such URL, but tests clone from one.
+    if shallow && !matches!(git_ref, GitRef::Commit(_)) && !is_local_transport(repo_url) {
+        fetch_opts.depth(1);
+    }
 
     let mut remote = own.remote(&repo)?;
 
@@ -3036,9 +3073,9 @@ fn fetch_from_own(
 
     // For commit pins, skip the fetch if the commit is already present.
     let skip_fetch = if let GitRef::Commit(sha) = git_ref {
-        let oid = Oid::from_str(sha)
+        Oid::from_str(sha)
             .map_err(|e| CloneError::Git(format!("invalid commit sha {sha}: {e}")))?;
-        repo.find_commit(oid).is_ok()
+        repo.find_commit_by_prefix(sha).is_ok()
     } else {
         false
     };
@@ -3051,29 +3088,28 @@ fn fetch_from_own(
         remote_used = address_used(&remote);
     }
 
-    // Resolve target OID based on ref kind.
-    let target_oid = match git_ref {
-        GitRef::Branch(name) => {
-            let refname = format!("refs/remotes/origin/{name}");
-            let r = repo.find_reference(&refname)?;
-            r.peel_to_commit()?.id()
-        }
-        GitRef::Tag(name) => {
-            let refname = format!("refs/tags/{name}");
-            let r = repo.find_reference(&refname)?;
-            r.peel_to_commit()?.id()
-        }
-        GitRef::Commit(sha) => Oid::from_str(sha)
-            .map_err(|e| CloneError::Git(format!("invalid commit sha {sha}: {e}")))?,
+    // The fetch itself says nothing of a ref the remote does not have.
+    let (found, wanted) = match git_ref {
+        GitRef::Branch(name) => (
+            repo.find_reference(&format!("refs/remotes/origin/{name}"))
+                .and_then(|r| r.peel_to_commit()),
+            format!("branch named {name}"),
+        ),
+        GitRef::Tag(name) => (
+            repo.find_reference(&format!("refs/tags/{name}"))
+                .and_then(|r| r.peel_to_commit()),
+            format!("tag named {name}"),
+        ),
+        // Named whole or by its first characters.
+        GitRef::Commit(sha) => (repo.find_commit_by_prefix(sha), format!("commit {sha}")),
     };
-
-    // Verify the commit exists (good error message for missing SHAs).
-    let _commit = repo
-        .find_commit(target_oid)
-        .map_err(|e| CloneError::Git(format!("commit {target_oid} not found after fetch: {e}")))?;
+    let commit = found.map_err(|e| match e.code() {
+        git2::ErrorCode::NotFound => CloneError::Git(format!("the repository has no {wanted}")),
+        _ => CloneError::from(e),
+    })?;
 
     Ok(Reached {
-        answer: target_oid,
+        answer: commit.id(),
         remote_used,
     })
 }
@@ -3277,7 +3313,7 @@ mod tests {
     // -----------------------------------------------------------------
     // Regression: libgit2's local transport rejects shallow fetches.
     //
-    // `blocking_clone` must NOT set `depth(1)` on a `file://` URL or a
+    // `fetch_from_own` must NOT set `depth(1)` on a `file://` URL or a
     // bare filesystem path, otherwise libgit2 aborts with
     // `"shallow fetch is not supported by the local transport"` and the
     // integration tests in `tests/git_clone_executor_tests.rs` fail.
@@ -4089,6 +4125,40 @@ mod credential_tests {
                 holding.is_empty(),
                 "{arm}: files of the tree hold the credential after the fetch: {holding:?}"
             );
+        }
+    }
+
+    /// ITEM-694: a shallow first clone holds the last commit of the branch
+    /// its binding names and no other; one of a commit behind every branch
+    /// and tag still reaches it.
+    #[tokio::test]
+    async fn a_shallow_in_process_clone_reaches_the_ref_its_binding_names() {
+        let secret = marker("Kq");
+        let server = GitTestServer::start(USER, &secret);
+        let first = server.head();
+        let last = server.add_commit("second.txt", "second\n");
+        let dirs = tempfile::tempdir().unwrap();
+        let executor = test_executor(dirs.path());
+
+        for (name, git_ref, commit, shallow) in [
+            ("branch", GitRef::Branch("main".to_string()), &last, true),
+            ("commit", GitRef::Commit(first.clone()), &first, false),
+        ] {
+            let mut b = binding(&server.url(), &seaweed_volume(), CloneStrategy::Libgit2);
+            b.git_ref = git_ref;
+            let target = dirs.path().join(name);
+            let cloned = executor
+                .clone_libgit2(&b, &target, pat(&secret), true)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: the clone failed: {e}"));
+            assert_eq!(&cloned.answer, commit, "{name}");
+            assert_eq!(
+                target.join("second.txt").exists(),
+                commit == &last,
+                "{name}: the files are not that commit's"
+            );
+            let repo = Repository::open(&target).unwrap();
+            assert_eq!(repo.is_shallow(), shallow, "{name}");
         }
     }
 

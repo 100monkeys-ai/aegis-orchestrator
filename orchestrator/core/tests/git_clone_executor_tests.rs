@@ -696,6 +696,134 @@ async fn a_clone_after_one_that_was_cut_off_succeeds() {
     assert_eq!(names_in(&left), ["v"], "what was cut off is still there");
 }
 
+/// Commit a new file `name` on `reference` of the bare repository `bare`, on
+/// top of `parent`.
+fn commit_on(bare: &git2::Repository, reference: &str, parent: git2::Oid, name: &str) -> git2::Oid {
+    let parent = bare.find_commit(parent).unwrap();
+    let mut files = bare.treebuilder(Some(&parent.tree().unwrap())).unwrap();
+    let blob = bare.blob(name.as_bytes()).unwrap();
+    files.insert(name, blob, 0o100644).unwrap();
+    let tree = bare.find_tree(files.write().unwrap()).unwrap();
+    let sig = git2::Signature::now("Upstream", "upstream@example.invalid").unwrap();
+    bare.commit(Some(reference), &sig, &sig, name, &tree, &[&parent])
+        .unwrap()
+}
+
+/// ITEM-694: the first clone stands at the branch, tag or commit the binding
+/// names, in its files and in the commit it answers, on the branch when it is
+/// one.
+#[tokio::test]
+async fn a_first_clone_stands_at_the_ref_its_binding_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = build_bare_fixture(tmp.path());
+    let bare = git2::Repository::open(tmp.path().join("fixture.git")).unwrap();
+    let first = bare.refname_to_id("refs/heads/main").unwrap();
+    let side = commit_on(&bare, "refs/heads/team/side", first, "side.txt");
+    let tagged = commit_on(&bare, "refs/heads/gone", first, "tagged.txt");
+    let sig = git2::Signature::now("Upstream", "upstream@example.invalid").unwrap();
+    bare.tag(
+        "v1",
+        &bare.find_object(tagged, None).unwrap(),
+        &sig,
+        "one",
+        false,
+    )
+    .unwrap();
+    bare.find_reference("refs/heads/gone")
+        .unwrap()
+        .delete()
+        .unwrap();
+    let pinned = commit_on(&bare, "refs/heads/main", first, "pinned.txt");
+    commit_on(&bare, "refs/heads/main", pinned, "tip.txt");
+    let short = pinned.to_string()[..10].to_string();
+
+    let executor = test_executor();
+    let cases = [
+        (
+            GitRef::Branch("team/side".to_string()),
+            side,
+            "side.txt",
+            Some("team/side"),
+        ),
+        (GitRef::Tag("v1".to_string()), tagged, "tagged.txt", None),
+        (
+            GitRef::Commit(pinned.to_string()),
+            pinned,
+            "pinned.txt",
+            None,
+        ),
+        (GitRef::Commit(short), pinned, "pinned.txt", None),
+    ];
+    for (at, (git_ref, commit, file, branch)) in cases.into_iter().enumerate() {
+        let target = tmp.path().join(format!("clone-{at}"));
+        let mut binding = test_binding(&url);
+        binding.git_ref = git_ref.clone();
+        let cloned = executor
+            .clone_libgit2(&binding, &target, None, true)
+            .await
+            .unwrap_or_else(|e| panic!("{git_ref:?}: {e}"));
+
+        assert_eq!(cloned.answer, commit.to_string(), "{git_ref:?}");
+        assert_eq!(
+            names_in(&target),
+            [".git", "README.md", file],
+            "{git_ref:?}"
+        );
+        let repo = git2::Repository::open(&target).unwrap();
+        let head = repo.head().unwrap();
+        assert_eq!(head.target(), Some(commit), "{git_ref:?}");
+        assert!(repo.statuses(None).unwrap().is_empty(), "{git_ref:?}");
+        assert_eq!(
+            repo.head_detached().unwrap(),
+            branch.is_none(),
+            "{git_ref:?}"
+        );
+        if let Some(branch) = branch {
+            assert_eq!(head.name().unwrap(), format!("refs/heads/{branch}"));
+            let local = repo.find_branch(branch, git2::BranchType::Local).unwrap();
+            let upstream = local.upstream().unwrap();
+            assert_eq!(upstream.get().target(), Some(commit));
+        }
+    }
+}
+
+/// ITEM-694: a ref the remote does not have fails the clone with a sentence
+/// that names it, and leaves the volume's folder empty.
+#[tokio::test]
+async fn a_clone_of_a_ref_that_is_not_there_names_it_and_leaves_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = build_bare_fixture(tmp.path());
+    let volumes = tmp.path().join("volumes");
+    let volume = volumes.join("v");
+    std::fs::create_dir_all(&volume).unwrap();
+    let executor = test_executor();
+
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    for (git_ref, named) in [
+        (
+            GitRef::Branch("absent".to_string()),
+            "no branch named absent",
+        ),
+        (GitRef::Tag("v9".to_string()), "no tag named v9"),
+        (
+            GitRef::Commit(commit.to_string()),
+            "no commit 0123456789abcdef0123456789abcdef01234567",
+        ),
+    ] {
+        let mut binding = test_binding(&url);
+        binding.git_ref = git_ref.clone();
+        let refused = executor
+            .clone_libgit2(&binding, &volume, None, false)
+            .await
+            .map(|_| ())
+            .expect_err(named)
+            .to_string();
+        assert!(refused.contains(named), "{git_ref:?}: {refused}");
+        assert_eq!(names_in(&volumes), ["v"], "{git_ref:?}");
+        assert!(names_in(&volume).is_empty(), "{git_ref:?}");
+    }
+}
+
 /// ITEM-685: a clone touches nothing in a folder that holds a file, and says
 /// what can be done; once that is done, a refresh makes the tree.
 #[tokio::test]
