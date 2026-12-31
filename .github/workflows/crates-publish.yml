@@ -48,6 +48,7 @@ jobs:
         with:
           path: aegis-orchestrator
           submodules: true
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
@@ -75,8 +76,11 @@ jobs:
         run: cargo test --workspace --locked --lib
 
   # Publish in dependency order: core → swarm → sdk → cli
-  publish-core:
-    name: Publish aegis-orchestrator-core
+  # Each package-* job builds one crate as it is packaged for crates.io, in a
+  # job that is given no secret. The publish-* job after it uploads that crate
+  # with --no-verify: it compiles nothing and restores no cache.
+  package-core:
+    name: Package aegis-orchestrator-core
     needs: verify
     runs-on: ubuntu-latest
     steps:
@@ -86,6 +90,7 @@ jobs:
         with:
           path: aegis-orchestrator
           submodules: true
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
@@ -121,22 +126,145 @@ jobs:
           echo "✅ Proto files prepared for packaging"
           find orchestrator/core/proto-vendor -name '*.proto' | wc -l
 
-      - name: Publish aegis-orchestrator-core
+      - name: Package aegis-orchestrator-core
         working-directory: aegis-orchestrator/orchestrator/core
+        run: cargo package -p aegis-orchestrator-core --locked --allow-dirty
+
+  publish-core:
+    name: Publish aegis-orchestrator-core
+    needs: package-core
+    runs-on: ubuntu-latest
+    steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: aegis-orchestrator
+          submodules: true
+          persist-credentials: false
+
+      - name: Install dependencies
         run: |
-          if [ "${{ github.event.inputs.dry_run }}" == "true" ]; then
-            echo "🔍 DRY RUN: Would publish aegis-orchestrator-core"
-            cargo publish -p aegis-orchestrator-core --locked --allow-dirty --dry-run --token ${{ secrets.CRATES_TOKEN }}
-          else
-            echo "📦 Publishing aegis-orchestrator-core to crates.io..."
-            cargo publish -p aegis-orchestrator-core --locked --allow-dirty --token ${{ secrets.CRATES_TOKEN }}
-          fi
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libfuse3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master @ 2026-09-03; this action publishes no version tag, and the SHA must be in master's history
+        with:
+          toolchain: "1.98.1"
+
+      - name: Prepare proto files for publishing
+        working-directory: aegis-orchestrator
+        run: |
+          mkdir -p orchestrator/core/proto-vendor/temporal/api
+          mkdir -p orchestrator/core/proto-vendor/google
+
+          # Copy Temporal API proto files
+          cp -r proto/temporal/api/* orchestrator/core/proto-vendor/temporal/api/
+
+          # Copy Google proto dependencies
+          cp -r proto/google/* orchestrator/core/proto-vendor/google/
+
+          # Copy the SeaweedFS filer proto (the storage adapter's gRPC client)
+          mkdir -p orchestrator/core/proto-vendor/seaweedfs
+          cp proto/seaweedfs/filer.proto orchestrator/core/proto-vendor/seaweedfs/
+
+          echo "✅ Proto files prepared for packaging"
+          find orchestrator/core/proto-vendor -name '*.proto' | wc -l
+
+      # This job compiles nothing and restores no cache: the package job
+      # before it has built the packaged crate, and the registry token is in
+      # the environment of the upload step alone.
+      - name: Publish aegis-orchestrator-core (dry run)
+        if: github.event.inputs.dry_run == 'true'
+        working-directory: aegis-orchestrator/orchestrator/core
+        run: cargo publish -p aegis-orchestrator-core --locked --allow-dirty --no-verify --dry-run
+
+      - name: Publish aegis-orchestrator-core
+        if: github.event.inputs.dry_run != 'true'
+        working-directory: aegis-orchestrator/orchestrator/core
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
+        run: cargo publish -p aegis-orchestrator-core --locked --allow-dirty --no-verify
 
       - name: Wait for crates.io index to update
         run: sleep 20
+
+  package-swarm:
+    name: Package aegis-orchestrator-swarm
+    needs: publish-core
+    runs-on: ubuntu-latest
+    steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: aegis-orchestrator
+          submodules: true
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libfuse3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master @ 2026-09-03; this action publishes no version tag, and the SHA must be in master's history
+        with:
+          toolchain: "1.98.1"
+
+      - name: Cache cargo registry & build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: aegis-orchestrator -> target
+
+      - name: Package aegis-orchestrator-swarm
+        working-directory: aegis-orchestrator
+        run: cargo package -p aegis-orchestrator-swarm --locked
 
   publish-swarm:
     name: Publish aegis-orchestrator-swarm
+    needs: package-swarm
+    runs-on: ubuntu-latest
+    steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: aegis-orchestrator
+          submodules: true
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libfuse3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master @ 2026-09-03; this action publishes no version tag, and the SHA must be in master's history
+        with:
+          toolchain: "1.98.1"
+
+      # This job compiles nothing and restores no cache: the package job
+      # before it has built the packaged crate, and the registry token is in
+      # the environment of the upload step alone.
+      - name: Publish aegis-orchestrator-swarm (dry run)
+        if: github.event.inputs.dry_run == 'true'
+        working-directory: aegis-orchestrator
+        run: cargo publish -p aegis-orchestrator-swarm --locked --no-verify --dry-run
+
+      - name: Publish aegis-orchestrator-swarm
+        if: github.event.inputs.dry_run != 'true'
+        working-directory: aegis-orchestrator
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
+        run: cargo publish -p aegis-orchestrator-swarm --locked --no-verify
+
+      - name: Wait for crates.io index to update
+        run: sleep 20
+
+  package-sdk:
+    name: Package aegis-orchestrator-sdk
     needs: publish-core
     runs-on: ubuntu-latest
     steps:
@@ -146,6 +274,7 @@ jobs:
         with:
           path: aegis-orchestrator
           submodules: true
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
@@ -162,23 +291,13 @@ jobs:
         with:
           workspaces: aegis-orchestrator -> target
 
-      - name: Publish aegis-orchestrator-swarm
+      - name: Package aegis-orchestrator-sdk
         working-directory: aegis-orchestrator
-        run: |
-          if [ "${{ github.event.inputs.dry_run }}" == "true" ]; then
-            echo "🔍 DRY RUN: Would publish aegis-orchestrator-swarm"
-            cargo publish -p aegis-orchestrator-swarm --locked --dry-run --token ${{ secrets.CRATES_TOKEN }}
-          else
-            echo "📦 Publishing aegis-orchestrator-swarm to crates.io..."
-            cargo publish -p aegis-orchestrator-swarm --locked --token ${{ secrets.CRATES_TOKEN }}
-          fi
-
-      - name: Wait for crates.io index to update
-        run: sleep 20
+        run: cargo package -p aegis-orchestrator-sdk --locked
 
   publish-sdk:
     name: Publish aegis-orchestrator-sdk
-    needs: publish-core
+    needs: package-sdk
     runs-on: ubuntu-latest
     steps:
       # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
@@ -187,6 +306,7 @@ jobs:
         with:
           path: aegis-orchestrator
           submodules: true
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
@@ -198,27 +318,26 @@ jobs:
         with:
           toolchain: "1.98.1"
 
-      - name: Cache cargo registry & build
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: aegis-orchestrator -> target
+      # This job compiles nothing and restores no cache: the package job
+      # before it has built the packaged crate, and the registry token is in
+      # the environment of the upload step alone.
+      - name: Publish aegis-orchestrator-sdk (dry run)
+        if: github.event.inputs.dry_run == 'true'
+        working-directory: aegis-orchestrator
+        run: cargo publish -p aegis-orchestrator-sdk --locked --no-verify --dry-run
 
       - name: Publish aegis-orchestrator-sdk
+        if: github.event.inputs.dry_run != 'true'
         working-directory: aegis-orchestrator
-        run: |
-          if [ "${{ github.event.inputs.dry_run }}" == "true" ]; then
-            echo "🔍 DRY RUN: Would publish aegis-orchestrator-sdk"
-            cargo publish -p aegis-orchestrator-sdk --locked --dry-run --token ${{ secrets.CRATES_TOKEN }}
-          else
-            echo "📦 Publishing aegis-orchestrator-sdk to crates.io..."
-            cargo publish -p aegis-orchestrator-sdk --locked --token ${{ secrets.CRATES_TOKEN }}
-          fi
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
+        run: cargo publish -p aegis-orchestrator-sdk --locked --no-verify
 
       - name: Wait for crates.io index to update
         run: sleep 20
 
-  publish-cli:
-    name: Publish aegis-orchestrator (CLI)
+  package-cli:
+    name: Package aegis-orchestrator (CLI)
     needs: [publish-sdk, publish-swarm]
     runs-on: ubuntu-latest
     steps:
@@ -228,6 +347,7 @@ jobs:
         with:
           path: aegis-orchestrator
           submodules: true
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
@@ -244,16 +364,47 @@ jobs:
         with:
           workspaces: aegis-orchestrator -> target
 
-      - name: Publish aegis-orchestrator (CLI)
+      - name: Package aegis-orchestrator (CLI)
         working-directory: aegis-orchestrator
+        run: cargo package -p aegis-orchestrator --locked
+
+  publish-cli:
+    name: Publish aegis-orchestrator (CLI)
+    needs: package-cli
+    runs-on: ubuntu-latest
+    steps:
+      # aegis-proto is a Carbon submodule tree at vendor/aegis-proto (ADR-0197 O3),
+      # rendered on the mirror as a gitlink: checking out the submodule brings the cut.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: aegis-orchestrator
+          submodules: true
+          persist-credentials: false
+
+      - name: Install dependencies
         run: |
-          if [ "${{ github.event.inputs.dry_run }}" == "true" ]; then
-            echo "🔍 DRY RUN: Would publish aegis-orchestrator"
-            cargo publish -p aegis-orchestrator --locked --dry-run --token ${{ secrets.CRATES_TOKEN }}
-          else
-            echo "📦 Publishing aegis-orchestrator to crates.io..."
-            cargo publish -p aegis-orchestrator --locked --token ${{ secrets.CRATES_TOKEN }}
-          fi
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libfuse3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master @ 2026-09-03; this action publishes no version tag, and the SHA must be in master's history
+        with:
+          toolchain: "1.98.1"
+
+      # This job compiles nothing and restores no cache: the package job
+      # before it has built the packaged crate, and the registry token is in
+      # the environment of the upload step alone.
+      - name: Publish aegis-orchestrator (CLI) (dry run)
+        if: github.event.inputs.dry_run == 'true'
+        working-directory: aegis-orchestrator
+        run: cargo publish -p aegis-orchestrator --locked --no-verify --dry-run
+
+      - name: Publish aegis-orchestrator (CLI)
+        if: github.event.inputs.dry_run != 'true'
+        working-directory: aegis-orchestrator
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
+        run: cargo publish -p aegis-orchestrator --locked --no-verify
 
   # Generate and publish documentation
   publish-docs:
@@ -268,6 +419,7 @@ jobs:
         with:
           path: aegis-orchestrator
           submodules: true
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
