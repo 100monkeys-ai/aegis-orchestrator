@@ -5499,6 +5499,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         team_plan_grants: db_pool
             .as_ref()
             .map(crate::daemon::handlers::team_plans::grants_in),
+        security_contexts: security_context_repo.clone(),
         audit_log: db_pool.as_ref().map(|pool| {
             Arc::new(aegis_orchestrator_core::infrastructure::repositories::postgres_admin_audit_log::PostgresAuditLogReader::new(pool.clone()))
                 as Arc<dyn aegis_orchestrator_core::domain::admin_audit_log::AuditLogReader>

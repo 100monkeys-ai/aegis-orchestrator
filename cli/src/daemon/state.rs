@@ -105,6 +105,10 @@ pub(crate) struct AppState {
     /// The plans operators give teams by hand (AEGIS ADR-111, Update
     /// `plan-by-hand-2026-12-23`); `None` on a node with no database.
     pub(crate) team_plan_grants: Option<crate::daemon::handlers::team_plans::TeamPlanGrants>,
+    /// The security contexts this node evaluates calls against (AEGIS
+    /// DEC-168 C2), for operators to read (ADR-073, clause 13).
+    pub(crate) security_contexts:
+        Arc<dyn aegis_orchestrator_core::domain::security_context::SecurityContextRepository>,
     /// The audit log's reader (AEGIS ADR-073, clause 13); `None` on a node
     /// with no database.
     pub(crate) audit_log:
