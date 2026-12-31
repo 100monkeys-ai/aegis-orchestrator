@@ -32,6 +32,7 @@
 //! - **Purpose:** FUSE transport frontend for the FSAL domain entity
 
 pub mod daemon;
+mod dir_listings;
 pub mod fsal_backend;
 pub mod grpc_backend;
 mod inode_table;

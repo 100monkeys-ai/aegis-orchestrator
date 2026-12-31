@@ -25,6 +25,7 @@ use crate::infrastructure::path_room::{Limits, NoRoom, SharedRoom};
 
 use super::fsal_backend::{DirectFsalBackend, FsalBackend};
 
+use super::dir_listings::{DirListings, Listed, LISTING_LIMITS};
 use super::inode_table::{InodeTable, ROOT_INODE};
 use super::write_buffer::{WriteBuffers, WRITE_BUFFER_FLUSH_AT};
 
@@ -319,6 +320,8 @@ pub struct FuseFsalDaemon {
     degraded_registry: DegradedMountRegistry,
     /// The room that the paths of all mounts share.
     path_room: Arc<SharedRoom>,
+    /// The room that the kept directory listings of all mounts share.
+    listing_room: Arc<SharedRoom>,
 }
 
 impl FuseFsalDaemon {
@@ -332,6 +335,7 @@ impl FuseFsalDaemon {
             ))),
             degraded_registry: new_degraded_mount_registry(),
             path_room: SharedRoom::new(Limits::default()),
+            listing_room: SharedRoom::new(LISTING_LIMITS),
         }
     }
 
@@ -344,6 +348,7 @@ impl FuseFsalDaemon {
             backend,
             degraded_registry: new_degraded_mount_registry(),
             path_room: SharedRoom::new(Limits::default()),
+            listing_room: SharedRoom::new(LISTING_LIMITS),
         }
     }
 
@@ -391,6 +396,7 @@ impl FuseFsalDaemon {
             in_flight_ops: in_flight_ops.clone(),
             degraded: degraded.clone(),
             buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
+            listings: DirListings::within(self.listing_room.clone()),
         };
 
         // Spawn per-mount supervisor task. Detects stuck ops and marks the
@@ -521,6 +527,8 @@ struct FuseFsal {
     /// Each file's written bytes not yet passed on to the backend
     /// (`write_buffer`).
     buffers: WriteBuffers,
+    /// The list each open directory is read from (`dir_listings`).
+    listings: DirListings,
 }
 
 /// RAII guard that increments `in_flight_ops` on construction and updates
@@ -858,6 +866,32 @@ impl FuseFsal {
         }
 
         Ok(full_entries)
+    }
+
+    /// OPENDIR: each open directory has a handle of its own, by which the
+    /// mount keeps the list its reader is given.
+    fn open_directory(&self) -> u64 {
+        self.listings.open()
+    }
+
+    /// The list that a READDIR at `offset` of the open directory `fh` is
+    /// answered from. A reader at the beginning is given the directory as it
+    /// is now, and that list is kept: further on, a place names the entry it
+    /// named when the pass began, whatever was made or removed since. A mount
+    /// with no room to keep the list answers ENOMEM.
+    fn directory_from(&self, ino: u64, fh: u64, offset: u64) -> Result<Arc<[Listed]>, Errno> {
+        match self.listings.kept(fh) {
+            Some(kept) if offset != 0 => Ok(kept),
+            _ => {
+                let listed = self.list_directory(ino)?;
+                self.listings.keep(fh, listed).map_err(no_room_to_list)
+            }
+        }
+    }
+
+    /// RELEASEDIR: the list kept for the open directory `fh` goes.
+    fn close_directory(&self, fh: u64) {
+        self.listings.close(fh);
     }
 
     /// GETATTR of the inode `ino`: the volume root's synthetic attributes, or
@@ -1362,7 +1396,7 @@ impl Filesystem for FuseFsal {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
@@ -1371,8 +1405,7 @@ impl Filesystem for FuseFsal {
             return;
         }
         let _guard = OpGuard::enter(self);
-        let ino: u64 = ino.into();
-        let full_entries = match self.list_directory(ino) {
+        let entries = match self.directory_from(ino.into(), fh.0, offset) {
             Ok(entries) => entries,
             Err(errno) => {
                 reply.error(errno);
@@ -1381,7 +1414,7 @@ impl Filesystem for FuseFsal {
         };
 
         // Skip entries before offset and add remaining
-        for (i, (child_ino, kind, name)) in full_entries.iter().enumerate().skip(offset as usize) {
+        for (i, (child_ino, kind, name)) in entries.iter().enumerate().skip(offset as usize) {
             // reply.add returns true when the buffer is full
             if reply.add(INodeNo(*child_ino), (i + 1) as u64, *kind, name) {
                 break;
@@ -1569,18 +1602,21 @@ impl Filesystem for FuseFsal {
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: fuser::ReplyOpen) {
         let ino: u64 = ino.into();
-        debug!(ino = ino, "FUSE OPENDIR (stateless)");
-        reply.opened(FileHandle(0), FopenFlags::empty());
+        let fh = self.open_directory();
+        debug!(ino = ino, fh = fh, "FUSE OPENDIR");
+        reply.opened(FileHandle(fh), FopenFlags::empty());
     }
 
+    /// Answered on a degraded mount as well: the kept list goes either way.
     fn releasedir(
         &self,
         _req: &Request,
         _ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         _flags: OpenFlags,
         reply: fuser::ReplyEmpty,
     ) {
+        self.close_directory(fh.0);
         reply.ok();
     }
 
@@ -1696,6 +1732,13 @@ fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
 fn no_room(e: NoRoom) -> Errno {
     debug!(error = %e, "FUSE mount at its limit");
     metrics::counter!("aegis_mount_paths_refused_total", "transport" => "fuse").increment(1);
+    Errno::ENOMEM
+}
+
+/// What a mount answers when it has no room to keep another listing.
+fn no_room_to_list(_: NoRoom) -> Errno {
+    debug!("FUSE mount at its limit for kept listings");
+    metrics::counter!("aegis_mount_listings_refused_total", "transport" => "fuse").increment(1);
     Errno::ENOMEM
 }
 
@@ -1916,6 +1959,7 @@ mod tests {
             in_flight_ops: Arc::new(AtomicU32::new(0)),
             degraded: Arc::new(AtomicBool::new(false)),
             buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
+            listings: DirListings::new(),
         }
     }
 
@@ -2223,6 +2267,7 @@ mod tests {
             in_flight_ops: Arc::new(AtomicU32::new(0)),
             degraded: Arc::new(AtomicBool::new(false)),
             buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
+            listings: DirListings::new(),
         };
 
         mount
@@ -2350,6 +2395,7 @@ mod tests {
             in_flight_ops: Arc::new(AtomicU32::new(0)),
             degraded: Arc::new(AtomicBool::new(false)),
             buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
+            listings: DirListings::new(),
         };
 
         let ino: u64 = mount
@@ -2489,6 +2535,7 @@ mod handle_tests {
                 in_flight_ops: Arc::new(AtomicU32::new(0)),
                 degraded: Arc::new(AtomicBool::new(false)),
                 buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
+                listings: DirListings::new(),
             };
 
             Self {
@@ -2652,6 +2699,8 @@ mod inode_tests {
         directories: parking_lot::Mutex<BTreeSet<String>>,
         /// Each file's mode, as the FSAL keeps it; 0644 when none was set.
         modes: parking_lot::Mutex<BTreeMap<String, u32>>,
+        /// How often a directory's listing was asked for.
+        listed: std::sync::atomic::AtomicUsize,
     }
 
     fn missing(path: &str) -> FsalError {
@@ -2731,6 +2780,7 @@ mod inode_tests {
             if !self.directories.lock().contains(path) {
                 return Err(missing(path));
             }
+            self.listed.fetch_add(1, Ordering::SeqCst);
             let child = |held: &str| -> Option<String> {
                 let rest = held.strip_prefix(path)?.strip_prefix('/')?;
                 (!rest.is_empty() && !rest.contains('/')).then(|| rest.to_string())
@@ -2925,6 +2975,7 @@ mod inode_tests {
     /// A mount of a [`MemoryVolume`].
     struct Fixture {
         _rt: tokio::runtime::Runtime,
+        volume: Arc<MemoryVolume>,
         mount: FuseFsal,
     }
 
@@ -2935,8 +2986,9 @@ mod inode_tests {
                 .enable_all()
                 .build()
                 .expect("runtime");
+            let volume = Arc::new(MemoryVolume::default());
             let mount = FuseFsal {
-                backend: Arc::new(MemoryVolume::default()),
+                backend: volume.clone(),
                 context: FuseVolumeContext {
                     execution_id: ExecutionId::new(),
                     volume_id: VolumeId::new(),
@@ -2951,8 +3003,13 @@ mod inode_tests {
                 in_flight_ops: Arc::new(AtomicU32::new(0)),
                 degraded: Arc::new(AtomicBool::new(false)),
                 buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
+                listings: DirListings::new(),
             };
-            Self { _rt: rt, mount }
+            Self {
+                _rt: rt,
+                volume,
+                mount,
+            }
         }
     }
 
@@ -3295,6 +3352,169 @@ mod inode_tests {
         );
     }
 
+    /// A directory `name` under the root that holds `files` files.
+    fn directory_of(mount: &FuseFsal, name: &str, files: usize) -> u64 {
+        let dir: u64 = mount
+            .make_directory(ROOT_INODE, name)
+            .expect("mkdir")
+            .ino
+            .into();
+        for n in 0..files {
+            mount
+                .create_entry(dir, &format!("file-{n:03}"), 0o644)
+                .expect("create");
+        }
+        dir
+    }
+
+    /// The names one READDIR of the open directory `fh` answers from `offset`
+    /// on, `most` of them, as the kernel's buffer holds only so many.
+    fn piece(mount: &FuseFsal, dir: u64, fh: u64, offset: usize, most: usize) -> Vec<String> {
+        mount
+            .directory_from(dir, fh, offset as u64)
+            .expect("readdir")
+            .iter()
+            .skip(offset)
+            .take(most)
+            .map(|(_, _, name)| name.clone())
+            .collect()
+    }
+
+    /// Read the open directory `fh` to its end in pieces of 85 names, and
+    /// hand each piece to `each` before the next is asked for. Answers how
+    /// many names were read, and in how many pieces.
+    fn read_in_pieces(
+        mount: &FuseFsal,
+        dir: u64,
+        fh: u64,
+        mut each: impl FnMut(&[String]),
+    ) -> (usize, usize) {
+        let (mut offset, mut pieces) = (0, 0);
+        loop {
+            let names = piece(mount, dir, fh, offset, 85);
+            if names.is_empty() {
+                return (offset, pieces);
+            }
+            offset += names.len();
+            pieces += 1;
+            each(&names);
+        }
+    }
+
+    /// ITEM-559: a program that removes each piece's files before it asks
+    /// for the next piece is still named every file, and can remove the
+    /// directory afterwards.
+    #[test]
+    fn a_directory_emptied_while_it_is_read_is_named_whole() {
+        let fixture = Fixture::new();
+        let mount = &fixture.mount;
+        let dir = directory_of(mount, "d", 300);
+
+        let fh = mount.open_directory();
+        let mut removed = BTreeSet::new();
+        read_in_pieces(mount, dir, fh, |names| {
+            for name in names {
+                if name != "." && name != ".." {
+                    mount.remove_file(dir, name).expect("unlink");
+                    removed.insert(name.clone());
+                }
+            }
+        });
+        mount.close_directory(fh);
+
+        assert_eq!(removed.len(), 300, "some files were never named");
+        assert_eq!(
+            mount
+                .remove_directory(ROOT_INODE, "d")
+                .map_err(|errno| format!("{errno:?}")),
+            Ok(())
+        );
+    }
+
+    /// One pass over a directory asks the backend for one listing, however
+    /// many pieces it is read in.
+    #[test]
+    fn a_directory_read_in_pieces_is_listed_once() {
+        let fixture = Fixture::new();
+        let mount = &fixture.mount;
+        let dir = directory_of(mount, "d", 300);
+        let before = fixture.volume.listed.load(Ordering::SeqCst);
+
+        let fh = mount.open_directory();
+        let read = read_in_pieces(mount, dir, fh, |_| {});
+        mount.close_directory(fh);
+
+        // ".", ".." and the 300 files, in pieces of 85.
+        assert_eq!(read, (302, 4));
+        assert_eq!(fixture.volume.listed.load(Ordering::SeqCst) - before, 1);
+    }
+
+    /// A reader that starts again from the beginning, as `rewinddir` asks,
+    /// is given the directory as it is then; further on in one pass it is
+    /// given the list that pass began with.
+    #[test]
+    fn a_reader_that_starts_again_is_named_a_new_file() {
+        let fixture = Fixture::new();
+        let mount = &fixture.mount;
+        let dir = directory_of(mount, "d", 2);
+
+        let fh = mount.open_directory();
+        assert_eq!(piece(mount, dir, fh, 0, 85).len(), 4);
+        mount.create_entry(dir, "new", 0o644).expect("create new");
+        assert_eq!(piece(mount, dir, fh, 4, 85), Vec::<String>::new());
+
+        let again = piece(mount, dir, fh, 0, 85);
+        assert!(again.contains(&"new".to_string()), "{again:?}");
+        mount.close_directory(fh);
+    }
+
+    /// A mount at its limit for kept listings answers an error to the next
+    /// reader, and its other readers and another mount go on. A directory
+    /// that is closed gives its room back.
+    #[test]
+    fn a_mount_at_its_limit_for_kept_listings_leaves_the_others_alone() {
+        use crate::infrastructure::fuse::dir_listings::weight;
+        use crate::infrastructure::path_room::{Limits, SharedRoom};
+        // Room in each mount for one listing of a directory with one file.
+        let one = weight(&[
+            (0, FuseFileType::Directory, ".".to_string()),
+            (0, FuseFileType::Directory, "..".to_string()),
+            (0, FuseFileType::RegularFile, "file-000".to_string()),
+        ]);
+        let shared = SharedRoom::new(Limits {
+            one,
+            sure: one,
+            shared: 0,
+        });
+        let mounted = || {
+            let mut fixture = Fixture::new();
+            fixture.mount.listings = DirListings::within(shared.clone());
+            fixture
+        };
+        let (full, other) = (mounted(), mounted());
+        let mount = &full.mount;
+        let dir = directory_of(mount, "d", 1);
+
+        let first = mount.open_directory();
+        assert_eq!(piece(mount, dir, first, 0, 85).len(), 3);
+        let second = mount.open_directory();
+        assert_eq!(
+            mount
+                .directory_from(dir, second, 0)
+                .map(|kept| kept.len())
+                .map_err(|errno| format!("{errno:?}")),
+            Err(format!("{:?}", Errno::ENOMEM))
+        );
+        assert_eq!(piece(mount, dir, first, 3, 85), Vec::<String>::new());
+
+        let theirs = directory_of(&other.mount, "d", 1);
+        let fh = other.mount.open_directory();
+        assert_eq!(piece(&other.mount, theirs, fh, 0, 85).len(), 3);
+
+        mount.close_directory(first);
+        assert_eq!(piece(mount, dir, second, 0, 85).len(), 3);
+    }
+
     /// Per-file write buffering (`storage-faults`, 2026-12-12): what a
     /// file's writes leave in storage, through a mount over a backend held
     /// in memory.
@@ -3569,6 +3789,7 @@ mod inode_tests {
                 in_flight_ops: Arc::new(AtomicU32::new(0)),
                 degraded: Arc::new(AtomicBool::new(false)),
                 buffers: WriteBuffers::new(flush_at),
+                listings: DirListings::new(),
             }
         }
 
@@ -4017,6 +4238,7 @@ mod lookup_error_tests {
             in_flight_ops: Arc::new(AtomicU32::new(0)),
             degraded: Arc::new(AtomicBool::new(false)),
             buffers: WriteBuffers::new(WRITE_BUFFER_FLUSH_AT),
+            listings: DirListings::new(),
         }
     }
 
