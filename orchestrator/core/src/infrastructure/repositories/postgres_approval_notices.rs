@@ -5,6 +5,15 @@
 //! Two things wait for a person: a gated tool call that is `pending` in
 //! `tool_approval_requests`, and a running workflow run whose newest event
 //! from the worker is a human gate's post.
+//!
+//! A workload's call is nobody's own. It waits for each person who may answer
+//! it, the people the request list shows it to
+//! (`workload_identity_service::authorize_person`): the person of a personal
+//! workspace, whose tenant is `u-` and their id without its hyphens
+//! (`TenantId::consumer_user_sub`), and a team's managers, its owner and its
+//! admins while their membership is active
+//! (`MembershipRole::can_manage_membership`). Left out, such a call was told
+//! to nobody and ran out unanswered.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -36,6 +45,24 @@ impl WaitingApprovals for PostgresWaitingApprovals {
                 SELECT user_sub, created_at AS asked_at
                 FROM tool_approval_requests
                 WHERE status = 'pending' AND workload_initiator IS NULL
+                UNION ALL
+                SELECT approver.user_sub, r.created_at
+                FROM tool_approval_requests r
+                CROSS JOIN LATERAL (
+                    SELECT m.user_id AS user_sub
+                    FROM teams t
+                    JOIN team_memberships m ON m.team_id = t.id
+                    WHERE t.tenant_id = r.tenant_id
+                      AND m.status = 'active'
+                      AND m.role IN ('owner', 'admin')
+                    UNION ALL
+                    SELECT concat_ws('-',
+                        substr(r.tenant_id, 3, 8), substr(r.tenant_id, 11, 4),
+                        substr(r.tenant_id, 15, 4), substr(r.tenant_id, 19, 4),
+                        substr(r.tenant_id, 23, 12))
+                    WHERE r.tenant_id ~ '^u-[0-9A-Fa-f]{32}$'
+                ) approver
+                WHERE r.status = 'pending' AND r.workload_initiator IS NOT NULL
                 UNION ALL
                 SELECT w.initiating_user_sub, latest.created_at
                 FROM workflow_executions w

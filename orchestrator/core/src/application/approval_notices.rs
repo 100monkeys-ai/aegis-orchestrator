@@ -3,7 +3,8 @@
 //! # Telling a person that requests wait for their answer
 //!
 //! A gated tool call or a workflow's human gate waits until its person
-//! answers. Each minute one node asks the store whom something has waited
+//! answers; a workload's call waits for the people who may answer it. Each
+//! minute one node asks the store whom something has waited
 //! [`WAIT_MINUTES`] for, and tells the [`ApprovalNotifier`] of each of them:
 //! who, how many, and when the newest were asked for, never what about.
 //!
@@ -42,7 +43,8 @@ pub struct PersonWaitedOn {
 #[async_trait]
 pub trait WaitingApprovals: Send + Sync {
     /// Everyone for whom something waits that was asked for at `asked_by` or
-    /// before. A workload's call is nobody's own, so it is not counted.
+    /// before. A workload's call is nobody's own: it counts for each person
+    /// who may answer it, a personal workspace's person or a team's managers.
     async fn waited_on(
         &self,
         asked_by: DateTime<Utc>,

@@ -55,6 +55,183 @@ async fn call(pool: &PgPool, sub: &str, status: &str, asked: DateTime<Utc>, work
     .unwrap();
 }
 
+/// A workload's gated call in `tenant`, under the workload's own subject.
+async fn workload_call(pool: &PgPool, tenant: &str, asked: DateTime<Utc>) {
+    sqlx::query(
+        "INSERT INTO tool_approval_requests (id, tenant_id, user_sub, execution_id, agent_id, \
+         tool_name, arguments, summary, security_context_name, status, created_at, \
+         workload_initiator) \
+         VALUES ($1, $2, $3, $4, $5, 'a.tool', '{}', 's', 'zaru-free', 'pending', $6, \
+         '{}'::jsonb)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(format!("wi:{tenant}:{}", Uuid::nil()))
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(asked)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A person's own gated call in `tenant`.
+async fn call_in(pool: &PgPool, tenant: &str, sub: &str, asked: DateTime<Utc>) {
+    sqlx::query(
+        "INSERT INTO tool_approval_requests (id, tenant_id, user_sub, execution_id, agent_id, \
+         tool_name, arguments, summary, security_context_name, status, created_at) \
+         VALUES ($1, $2, $3, $4, $5, 'a.tool', '{}', 's', 'zaru-free', 'pending', $6)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(sub)
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(asked)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A team anchored at `tenant` with these members: the person, the role and
+/// the membership's status.
+async fn team(pool: &PgPool, tenant: &str, members: &[(&str, &str, &str)]) {
+    let id = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    // No tenant row of its own.
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO teams (id, slug, display_name, owner_user_id, tier, tenant_id) \
+         VALUES ($1, $2, 'Team', 'nobody', 'business', $2)",
+    )
+    .bind(id)
+    .bind(tenant)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for (person, role, status) in members {
+        sqlx::query(
+            "INSERT INTO team_memberships (team_id, user_id, role, status) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(id)
+        .bind(*person)
+        .bind(*role)
+        .bind(*status)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+/// A database of its own with the migrations applied; `None` where the test
+/// is skipped. [`dropped`] ends it.
+async fn database() -> Option<(PgPool, String, PgPool)> {
+    let url = postgres_url()?;
+    let server = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .expect("connect to the test PostgreSQL");
+    let name = format!("aegis_waiting_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&server)
+        .await
+        .expect("create the test database");
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(url.parse::<PgConnectOptions>().unwrap().database(&name))
+        .await
+        .expect("connect to the test database");
+    MIGRATOR.run(&pool).await.expect("apply the migrations");
+    Some((server, name, pool))
+}
+
+async fn dropped(server: PgPool, name: String, pool: PgPool) {
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(&server)
+        .await
+        .expect("drop the test database");
+}
+
+/// A workload's call is nobody's own. It waits for each person who may
+/// answer it, as the request list shows it to them: the person of a personal
+/// workspace, and a team's owner and its admins while their membership is
+/// active (zaru ITEM-2577).
+#[tokio::test]
+async fn a_workloads_call_waits_for_each_person_who_may_answer_it() {
+    let Some((server, name, pool)) = database().await else {
+        return;
+    };
+
+    // A person's own workspace: its tenant is `u-` and the person's id
+    // without its hyphens.
+    const PERSON: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
+    const PERSONAL: &str = "u-0f0e0d0c0b0a49088706050403020100";
+    workload_call(&pool, PERSONAL, at(0)).await;
+    // Their own, asked too lately to be due: it counts beside the workload's.
+    call_in(&pool, PERSONAL, PERSON, at(12)).await;
+
+    // A team: its owner and its admin answer, a member and an admin who left
+    // do not.
+    const TEAM: &str = "t-acme";
+    team(
+        &pool,
+        TEAM,
+        &[
+            ("owner", "owner", "active"),
+            ("admin", "admin", "active"),
+            ("member", "member", "active"),
+            ("left", "admin", "revoked"),
+        ],
+    )
+    .await;
+    workload_call(&pool, TEAM, at(2)).await;
+    workload_call(&pool, TEAM, at(11)).await;
+
+    // Another team's managers are not waited on by this team's calls, and a
+    // call asked too lately waits for nobody yet.
+    team(&pool, "t-other", &[("elsewhere", "owner", "active")]).await;
+    workload_call(&pool, "t-other", at(11)).await;
+    // A tenant that is neither a person's nor a team's has nobody to tell.
+    workload_call(&pool, "zaru-consumer", at(0)).await;
+
+    let mut people = PostgresWaitingApprovals::new(pool.clone())
+        .waited_on(at(10))
+        .await
+        .unwrap();
+    people.sort_by(|a, b| a.user_sub.cmp(&b.user_sub));
+    assert_eq!(
+        people,
+        vec![
+            PersonWaitedOn {
+                user_sub: PERSON.to_string(),
+                waiting: 2,
+                newest_at: at(12),
+                newest_due_at: at(0),
+            },
+            PersonWaitedOn {
+                user_sub: "admin".to_string(),
+                waiting: 2,
+                newest_at: at(11),
+                newest_due_at: at(2),
+            },
+            PersonWaitedOn {
+                user_sub: "owner".to_string(),
+                waiting: 2,
+                newest_at: at(11),
+                newest_due_at: at(2),
+            },
+        ]
+    );
+
+    dropped(server, name, pool).await;
+}
+
 /// A workflow run of `sub` with these events, in order.
 async fn run(
     pool: &PgPool,
@@ -99,23 +276,9 @@ async fn run(
 
 #[tokio::test]
 async fn a_person_is_waited_on_once_something_of_theirs_has_waited_long_enough() {
-    let Some(url) = postgres_url() else { return };
-    let server = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("connect to the test PostgreSQL");
-    let name = format!("aegis_waiting_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&server)
-        .await
-        .expect("create the test database");
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(url.parse::<PgConnectOptions>().unwrap().database(&name))
-        .await
-        .expect("connect to the test database");
-    MIGRATOR.run(&pool).await.expect("apply the migrations");
+    let Some((server, name, pool)) = database().await else {
+        return;
+    };
 
     const GATE: &str = "HumanInputRequested";
 
@@ -139,7 +302,8 @@ async fn a_person_is_waited_on_once_something_of_theirs_has_waited_long_enough()
     call(&pool, "edge", "pending", at(10), false).await;
 
     // Nobody else is waited on: asked too lately, answered, a workload's
-    // call, a gate that was answered, a run that ended, a run of nobody.
+    // call in a tenant with nobody to answer it, a gate that was answered, a
+    // run that ended, a run of nobody.
     call(&pool, "late", "pending", at(11), false).await;
     call(&pool, "answered", "denied", at(0), false).await;
     call(&pool, "workload", "pending", at(0), true).await;
@@ -171,9 +335,5 @@ async fn a_person_is_waited_on_once_something_of_theirs_has_waited_long_enough()
         ]
     );
 
-    pool.close().await;
-    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
-        .execute(&server)
-        .await
-        .expect("drop the test database");
+    dropped(server, name, pool).await;
 }
