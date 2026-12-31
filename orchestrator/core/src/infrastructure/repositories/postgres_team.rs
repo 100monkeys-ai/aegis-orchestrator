@@ -501,34 +501,67 @@ impl TeamInvitationRepository for PgTeamInvitationRepository {
         rows.iter().map(row_to_invitation).collect()
     }
 
-    async fn mark_accepted(&self, id: &TeamInvitationId) -> Result<(), RepositoryError> {
+    async fn accept(
+        &self,
+        id: &TeamInvitationId,
+        membership: &Membership,
+    ) -> Result<Option<Membership>, RepositoryError> {
+        let failed = |e: sqlx::Error| RepositoryError::Database(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let accepted = sqlx::query(
+            "UPDATE team_invitations SET status = 'accepted', accepted_at = NOW() \
+             WHERE id = $1 AND status = 'pending' AND expires_at > NOW()",
+        )
+        .bind(id.0)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if accepted.rows_affected() == 0 {
+            return Ok(None);
+        }
         sqlx::query(
-            "UPDATE team_invitations SET status = 'accepted', accepted_at = NOW() WHERE id = $1",
+            r#"
+            INSERT INTO team_memberships (
+                team_id, user_id, role, status, joined_at, revoked_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (team_id, user_id) DO UPDATE SET
+                role = EXCLUDED.role,
+                status = EXCLUDED.status,
+                revoked_at = EXCLUDED.revoked_at
+            WHERE team_memberships.status <> 'active'
+            "#,
+        )
+        .bind(membership.team_id.0)
+        .bind(&membership.user_id)
+        .bind(membership.role.as_str())
+        .bind(membership.status.as_str())
+        .bind(membership.joined_at)
+        .bind(membership.revoked_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let stored =
+            sqlx::query("SELECT * FROM team_memberships WHERE team_id = $1 AND user_id = $2")
+                .bind(membership.team_id.0)
+                .bind(&membership.user_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(failed)?;
+        let stored = row_to_membership(&stored)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(Some(stored))
+    }
+
+    async fn cancel(&self, id: &TeamInvitationId) -> Result<bool, RepositoryError> {
+        let cancelled = sqlx::query(
+            "UPDATE team_invitations SET status = 'cancelled', cancelled_at = NOW() \
+             WHERE id = $1 AND status = 'pending'",
         )
         .bind(id.0)
         .execute(&self.pool)
         .await
         .map_err(|e| RepositoryError::Database(e.to_string()))?;
-        Ok(())
-    }
-
-    async fn mark_cancelled(&self, id: &TeamInvitationId) -> Result<(), RepositoryError> {
-        sqlx::query(
-            "UPDATE team_invitations SET status = 'cancelled', cancelled_at = NOW() WHERE id = $1",
-        )
-        .bind(id.0)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| RepositoryError::Database(e.to_string()))?;
-        Ok(())
-    }
-
-    async fn mark_expired(&self, id: &TeamInvitationId) -> Result<(), RepositoryError> {
-        sqlx::query("UPDATE team_invitations SET status = 'expired' WHERE id = $1")
-            .bind(id.0)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| RepositoryError::Database(e.to_string()))?;
-        Ok(())
+        Ok(cancelled.rows_affected() > 0)
     }
 }

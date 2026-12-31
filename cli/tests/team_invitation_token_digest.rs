@@ -14,6 +14,9 @@
 //! accepted after it with the token its link carries, once; an expired one
 //! is refused; migration 033 run again changes nothing; a row already in the
 //! digest form is not converted again; and the column refuses a token.
+//!
+//! And of the outcome of an invitation: it has one, it is stored with the
+//! membership it gives or not at all, and it takes no role from a member.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,7 +27,9 @@ use aegis_orchestrator_core::application::team_service::{
     TeamService, TeamServiceError,
 };
 use aegis_orchestrator_core::domain::secrets::{SensitiveBytes, SensitiveString};
-use aegis_orchestrator_core::domain::team::{Team, TeamId};
+use aegis_orchestrator_core::domain::team::{
+    Membership, MembershipRole, Team, TeamId, TeamInvitationId, TeamInvitationRepository,
+};
 use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
@@ -508,5 +513,103 @@ async fn the_column_refuses_a_token_after_the_migration() {
         refused.is_err(),
         "team_invitations.token_hash accepted a token in place of a digest"
     );
+    db.remove().await;
+}
+
+async fn invite(svc: &StandardTeamService, team: &Team, email: &str) -> (TeamInvitationId, String) {
+    let issued = svc
+        .invite_member(InviteMemberCommand {
+            team_id: team.id,
+            invitee_email: email.to_string(),
+            invited_by_user_id: OWNER.to_string(),
+        })
+        .await
+        .expect("invite");
+    (issued.invitation_id, issued.raw_token.expose().to_string())
+}
+
+fn member(team_id: TeamId, user: &str) -> Membership {
+    Membership::new_active(team_id, user.to_string(), MembershipRole::Member)
+}
+
+/// An invitation is accepted or cancelled, whichever is stored first. A
+/// cancelled one lets nobody in, and an accepted one is not cancelled.
+#[tokio::test]
+async fn an_invitation_has_one_outcome() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    migrate_fully(&db.pool).await;
+    let svc = service(&db.pool);
+    let team = provision(&svc).await;
+    let invitations = PgTeamInvitationRepository::new(db.pool.clone());
+
+    let (id, _) = invite(&svc, &team, "one@example.com").await;
+    assert!(invitations.cancel(&id).await.unwrap());
+    let late = invitations.accept(&id, &member(team.id, "one-sub")).await;
+    assert!(late.unwrap().is_none());
+    assert!(!is_active_member(&db.pool, &team, "one-sub").await);
+
+    let (id, _) = invite(&svc, &team, "two@example.com").await;
+    let first = invitations.accept(&id, &member(team.id, "two-sub")).await;
+    assert_eq!(first.unwrap().expect("accepted").user_id, "two-sub");
+    assert!(!invitations.cancel(&id).await.unwrap());
+    let again = invitations.accept(&id, &member(team.id, "other-sub")).await;
+    assert!(again.unwrap().is_none());
+    assert!(is_active_member(&db.pool, &team, "two-sub").await);
+    assert!(!is_active_member(&db.pool, &team, "other-sub").await);
+
+    let (id, _) = invite(&svc, &team, "three@example.com").await;
+    let joining = member(team.id, "three-sub");
+    let (accepted, cancelled) =
+        tokio::join!(invitations.accept(&id, &joining), invitations.cancel(&id));
+    let accepted = accepted.unwrap().is_some();
+    assert_ne!(accepted, cancelled.unwrap());
+    let is_in = is_active_member(&db.pool, &team, "three-sub").await;
+    assert_eq!(is_in, accepted);
+    db.remove().await;
+}
+
+/// The membership cannot be stored: the invitation is not used up, and the
+/// person accepts it when the fault is gone.
+#[tokio::test]
+async fn an_invitation_is_not_used_up_without_a_membership() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    migrate_fully(&db.pool).await;
+    let svc = service(&db.pool);
+    let team = provision(&svc).await;
+    let (id, token) = invite(&svc, &team, "one@example.com").await;
+
+    // No such team: the database refuses the membership.
+    let invitations = PgTeamInvitationRepository::new(db.pool.clone());
+    let nowhere = member(TeamId::new(), "one-sub");
+    assert!(invitations.accept(&id, &nowhere).await.is_err());
+
+    accept(&svc, &token, "one@example.com", "one-sub")
+        .await
+        .expect("the invitation is still pending");
+    assert!(is_active_member(&db.pool, &team, "one-sub").await);
+    db.remove().await;
+}
+
+/// The owner accepts an invitation to their own team, sent to an address of
+/// theirs. They stay its owner.
+#[tokio::test]
+async fn accepting_an_invitation_takes_no_role_from_a_member() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    migrate_fully(&db.pool).await;
+    let svc = service(&db.pool);
+    let team = provision(&svc).await;
+    let (id, _) = invite(&svc, &team, "owner@example.com").await;
+
+    let invitations = PgTeamInvitationRepository::new(db.pool.clone());
+    let now = invitations.accept(&id, &member(team.id, OWNER)).await;
+
+    let role = now.unwrap().expect("accepted").role;
+    assert_eq!(role, MembershipRole::Owner);
     db.remove().await;
 }

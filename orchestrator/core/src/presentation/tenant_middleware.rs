@@ -1148,14 +1148,15 @@ pub(crate) mod tests {
         ) -> Result<Vec<TeamInvitation>, RepositoryError> {
             Ok(Vec::new())
         }
-        async fn mark_accepted(&self, _id: &TeamInvitationId) -> Result<(), RepositoryError> {
-            Ok(())
+        async fn accept(
+            &self,
+            _id: &TeamInvitationId,
+            _membership: &Membership,
+        ) -> Result<Option<Membership>, RepositoryError> {
+            Ok(None)
         }
-        async fn mark_cancelled(&self, _id: &TeamInvitationId) -> Result<(), RepositoryError> {
-            Ok(())
-        }
-        async fn mark_expired(&self, _id: &TeamInvitationId) -> Result<(), RepositoryError> {
-            Ok(())
+        async fn cancel(&self, _id: &TeamInvitationId) -> Result<bool, RepositoryError> {
+            Ok(false)
         }
     }
 

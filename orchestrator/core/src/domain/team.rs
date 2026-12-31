@@ -806,9 +806,17 @@ pub trait TeamInvitationRepository: Send + Sync {
         &self,
         team_id: &TeamId,
     ) -> Result<Vec<TeamInvitation>, RepositoryError>;
-    async fn mark_accepted(&self, id: &TeamInvitationId) -> Result<(), RepositoryError>;
-    async fn mark_cancelled(&self, id: &TeamInvitationId) -> Result<(), RepositoryError>;
-    async fn mark_expired(&self, id: &TeamInvitationId) -> Result<(), RepositoryError>;
+    /// Accept a pending invitation and store `membership`, both or neither.
+    /// Someone who is an active member already keeps the role they have.
+    /// Answers the membership as it is stored; `None`, with nothing stored,
+    /// when the invitation is no longer pending or has expired.
+    async fn accept(
+        &self,
+        id: &TeamInvitationId,
+        membership: &Membership,
+    ) -> Result<Option<Membership>, RepositoryError>;
+    /// Cancel a pending invitation; `false` when it is no longer pending.
+    async fn cancel(&self, id: &TeamInvitationId) -> Result<bool, RepositoryError>;
 }
 
 // ============================================================================

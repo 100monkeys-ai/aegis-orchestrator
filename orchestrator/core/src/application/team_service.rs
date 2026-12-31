@@ -655,20 +655,22 @@ impl TeamService for StandardTeamService {
             return Err(TeamServiceError::InvalidInvitation);
         }
 
-        // Mutate & persist invitation.
+        // The invitation and the new Active membership are stored together,
+        // and only while the invitation is still pending.
         let mut invitation = invitation;
         invitation
             .accept(cmd.authenticated_user_id.clone())
             .map_err(TeamServiceError::Domain)?;
-        self.invitation_repo.mark_accepted(&invitation.id).await?;
-
-        // Insert the new Active membership.
         let membership = Membership::new_active(
             invitation.team_id,
             cmd.authenticated_user_id.clone(),
             MembershipRole::Member,
         );
-        self.membership_repo.save(&membership).await?;
+        let membership = self
+            .invitation_repo
+            .accept(&invitation.id, &membership)
+            .await?
+            .ok_or(TeamServiceError::InvitationNotPending)?;
 
         // Stamp the `team_memberships` JWT claim — the new tenant must be
         // present before the invitee makes their first tenant-scoped MCP
@@ -743,7 +745,9 @@ impl TeamService for StandardTeamService {
         invitation
             .cancel(actor_user_id)
             .map_err(TeamServiceError::Domain)?;
-        self.invitation_repo.mark_cancelled(&invitation.id).await?;
+        if !self.invitation_repo.cancel(&invitation.id).await? {
+            return Err(TeamServiceError::InvitationNotPending);
+        }
         let events = invitation.take_events();
         self.publish_team_events(events);
         Ok(())
@@ -1102,14 +1106,15 @@ mod tests {
         ) -> Result<Vec<TeamInvitation>, RepositoryError> {
             Ok(Vec::new())
         }
-        async fn mark_accepted(&self, _: &TeamInvitationId) -> Result<(), RepositoryError> {
-            Ok(())
+        async fn accept(
+            &self,
+            _: &TeamInvitationId,
+            _: &Membership,
+        ) -> Result<Option<Membership>, RepositoryError> {
+            Ok(None)
         }
-        async fn mark_cancelled(&self, _: &TeamInvitationId) -> Result<(), RepositoryError> {
-            Ok(())
-        }
-        async fn mark_expired(&self, _: &TeamInvitationId) -> Result<(), RepositoryError> {
-            Ok(())
+        async fn cancel(&self, _: &TeamInvitationId) -> Result<bool, RepositoryError> {
+            Ok(false)
         }
     }
 
@@ -1355,10 +1360,34 @@ mod tests {
     }
 
     /// Stateful in-memory invitation repo so accept_invitation can round-trip
-    /// a token through `find_by_token_hash` → `mark_accepted`.
+    /// a token through `find_by_token_hash` → `accept`.
     #[derive(Default)]
     struct StatefulInvitationRepo {
         items: Mutex<Vec<TeamInvitation>>,
+        /// Where an accepted invitation's membership is stored.
+        members: Arc<MemMembershipRepo>,
+        /// What another request makes of the invitation just before the next
+        /// change of it is stored.
+        meanwhile: Mutex<Option<InvitationStatus>>,
+    }
+
+    impl StatefulInvitationRepo {
+        /// Gives a pending invitation its outcome; `false` when it is no
+        /// longer pending.
+        fn settle(&self, id: &TeamInvitationId, outcome: InvitationStatus) -> bool {
+            let mut items = self.items.lock().unwrap();
+            let Some(invitation) = items.iter_mut().find(|i| i.id == *id) else {
+                return false;
+            };
+            if let Some(status) = self.meanwhile.lock().unwrap().take() {
+                invitation.status = status;
+            }
+            let pending = invitation.status == InvitationStatus::Pending;
+            if pending {
+                invitation.status = outcome;
+            }
+            pending
+        }
     }
 
     #[async_trait]
@@ -1409,29 +1438,30 @@ mod tests {
                 .cloned()
                 .collect())
         }
-        async fn mark_accepted(&self, id: &TeamInvitationId) -> Result<(), RepositoryError> {
-            for i in self.items.lock().unwrap().iter_mut() {
-                if i.id == *id {
-                    i.status = InvitationStatus::Accepted;
-                }
+        async fn accept(
+            &self,
+            id: &TeamInvitationId,
+            membership: &Membership,
+        ) -> Result<Option<Membership>, RepositoryError> {
+            if !self.settle(id, InvitationStatus::Accepted) {
+                return Ok(None);
             }
-            Ok(())
+            self.members.save(membership).await?;
+            Ok(Some(membership.clone()))
         }
-        async fn mark_cancelled(&self, _id: &TeamInvitationId) -> Result<(), RepositoryError> {
-            Ok(())
-        }
-        async fn mark_expired(&self, _id: &TeamInvitationId) -> Result<(), RepositoryError> {
-            Ok(())
+        async fn cancel(&self, id: &TeamInvitationId) -> Result<bool, RepositoryError> {
+            Ok(self.settle(id, InvitationStatus::Cancelled))
         }
     }
 
     fn build_service_with_memberships_sync(
         sync: Arc<RecordingMembershipsSync>,
     ) -> StandardTeamService {
+        let invitations = Arc::new(StatefulInvitationRepo::default());
         StandardTeamService::new(
             Arc::new(MemTeamRepo::default()),
-            Arc::new(MemMembershipRepo::default()),
-            Arc::new(StatefulInvitationRepo::default()),
+            invitations.members.clone(),
+            invitations,
             Arc::new(MemTenantRepo::default()),
             Arc::new(NoopBilling),
             Arc::new(EventBus::with_default_capacity()),
@@ -1665,10 +1695,11 @@ mod tests {
         sync: Arc<FlakyMembershipsSync>,
         bus: Arc<EventBus>,
     ) -> (StandardTeamService, Team) {
+        let invitations = Arc::new(StatefulInvitationRepo::default());
         let svc = StandardTeamService::new(
             Arc::new(MemTeamRepo::default()),
-            Arc::new(MemMembershipRepo::default()),
-            Arc::new(StatefulInvitationRepo::default()),
+            invitations.members.clone(),
+            invitations,
             Arc::new(MemTenantRepo::default()),
             Arc::new(NoopBilling),
             bus,
@@ -1821,7 +1852,7 @@ mod tests {
     ) -> StandardTeamService {
         StandardTeamService::new(
             Arc::new(MemTeamRepo::default()),
-            Arc::new(MemMembershipRepo::default()),
+            invitations.members.clone(),
             invitations,
             Arc::new(MemTenantRepo::default()),
             Arc::new(NoopBilling),
@@ -1922,6 +1953,50 @@ mod tests {
             .iter()
             .any(|i| i.id == pending.invitation_id && i.status == InvitationStatus::Pending);
         assert!(still_pending, "the invitation is no longer pending");
+    }
+
+    /// An invitation has one outcome. Whoever comes second, after both have
+    /// read it as pending, is refused, and nothing follows from it.
+    #[tokio::test]
+    async fn of_an_invitation_accepted_and_cancelled_at_once_only_the_first_counts() {
+        let invitations = Arc::new(StatefulInvitationRepo::default());
+        let svc = build_service_with_invitations(invitations.clone());
+        let team = svc
+            .provision_team(cmd(TenantTier::Business))
+            .await
+            .expect("provision must succeed");
+        let invite = |email: &str| InviteMemberCommand {
+            team_id: team.id,
+            invitee_email: email.to_string(),
+            invited_by_user_id: "user-1".to_string(),
+        };
+
+        let issued = svc.invite_member(invite("one@example.com")).await.unwrap();
+        *invitations.meanwhile.lock().unwrap() = Some(InvitationStatus::Cancelled);
+        let accepted = svc
+            .accept_invitation(AcceptInvitationCommand {
+                token: issued.raw_token,
+                authenticated_email: "one@example.com".to_string(),
+                authenticated_email_verified: true,
+                authenticated_user_id: "user-2".to_string(),
+            })
+            .await;
+        assert!(
+            matches!(accepted, Err(TeamServiceError::InvitationNotPending)),
+            "{accepted:?}"
+        );
+        let members = invitations.members.find_by_team(&team.id).await.unwrap();
+        assert!(members.iter().all(|member| member.user_id != "user-2"));
+
+        let issued = svc.invite_member(invite("two@example.com")).await.unwrap();
+        *invitations.meanwhile.lock().unwrap() = Some(InvitationStatus::Accepted);
+        let cancelled = svc
+            .cancel_invitation(issued.invitation_id, "user-1".to_string())
+            .await;
+        assert!(
+            matches!(cancelled, Err(TeamServiceError::InvitationNotPending)),
+            "{cancelled:?}"
+        );
     }
 
     /// The invitation keeps the digest of the token it issued, never the
