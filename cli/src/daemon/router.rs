@@ -416,6 +416,21 @@ pub(crate) fn create_router(
         },
     ));
 
+    // The node registry, for operators to read (AEGIS ADR-073, clause 13),
+    // over its own narrow state.
+    let router = router.merge(crate::daemon::handlers::admin_nodes::admin_nodes_router(
+        crate::daemon::handlers::admin_nodes::AdminNodesState {
+            registry: app_state.db_pool.clone().map(|pool| {
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::cluster::PgNodeRegistryRepository::new(
+                        pool,
+                    ),
+                )
+                    as Arc<dyn aegis_orchestrator_core::domain::cluster::NodeRegistryRepository>
+            }),
+        },
+    ));
+
     // Admin rate-limit override management (ADR-072, ADR-073 §9). Mounted as
     // its own sub-router over the narrow `RateLimitOverrideStore` port so the
     // operator-only gate in `handlers::admin` is exercised through the real
@@ -998,6 +1013,18 @@ mod tests {
         assert!(
             src.contains("config_layers::admin_config_router("),
             "the configuration layers are not routed"
+        );
+    }
+
+    /// AEGIS ADR-073, clause 13: the node registry's reads are mounted on
+    /// the daemon.
+    #[test]
+    fn operators_read_the_node_registry() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            src.contains("admin_nodes::admin_nodes_router("),
+            "the node registry is not routed"
         );
     }
 

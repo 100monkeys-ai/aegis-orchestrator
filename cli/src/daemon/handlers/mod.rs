@@ -9,6 +9,9 @@ use aegis_orchestrator_core::domain::{
 use axum::{http::StatusCode, Json};
 
 pub(crate) mod admin;
+pub(crate) mod admin_nodes;
+#[cfg(test)]
+mod admin_nodes_tests;
 pub(crate) mod agents;
 pub(crate) mod api_keys;
 pub(crate) mod approval_notices;

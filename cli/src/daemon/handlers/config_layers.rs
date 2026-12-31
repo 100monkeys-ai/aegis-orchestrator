@@ -292,7 +292,7 @@ fn names_a_secret(field: &str) -> bool {
 ///
 /// A layer has no schema here, so a literal secret in a field of any other
 /// name is shown as it is stored.
-fn without_secrets(value: Value, beneath_a_secret: bool) -> Value {
+pub(crate) fn without_secrets(value: Value, beneath_a_secret: bool) -> Value {
     match value {
         Value::Object(fields) => Value::Object(
             fields
