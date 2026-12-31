@@ -1,8 +1,8 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! `GET /v1/admin/nodes` and `GET /v1/admin/nodes/{node_id}` (AEGIS ADR-073,
-//! clause 13; ADR-061): who reads the node registry, what a role that only
-//! reads is shown, and what the routes refuse.
+//! `/v1/admin/nodes` and `/v1/admin/nodes/{node_id}` (AEGIS ADR-073, clause
+//! 13; ADR-061): who reads the node registry, what a role that only reads is
+//! shown, who decommissions a node, and what the routes refuse.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -58,10 +58,12 @@ fn answered(id: &str, hostname: &str, role: &str, join_token: &str) -> Value {
     })
 }
 
-/// A registry of two nodes that counts its reads.
+/// A registry of two nodes that counts its reads and notes each node taken
+/// out, with who did it.
 struct Registry {
     nodes: Vec<RegisteredNode>,
     reads: Mutex<usize>,
+    decommissioned: Mutex<Vec<(NodeId, String)>>,
 }
 
 impl Registry {
@@ -72,6 +74,7 @@ impl Registry {
                 node(EDGE, "laptop", NodeRole::Edge),
             ],
             reads: Mutex::new(0),
+            decommissioned: Mutex::new(Vec::new()),
         })
     }
 }
@@ -94,11 +97,19 @@ impl NodeRegistryRepository for Registry {
     }
     async fn set_decommissioned(
         &self,
-        _: &NodeId,
-        _: bool,
-        _: &str,
+        node_id: &NodeId,
+        decommissioned: bool,
+        operator: &str,
     ) -> anyhow::Result<Option<RegisteredNode>> {
-        unreachable!("not written by these routes")
+        assert!(decommissioned, "these routes bring no node back");
+        let Some(mut node) = self.nodes.iter().find(|n| n.node_id == *node_id).cloned() else {
+            return Ok(None);
+        };
+        self.decommissioned
+            .lock()
+            .push((*node_id, operator.to_string()));
+        node.decommission()?;
+        Ok(Some(node))
     }
     async fn assign_config(&self, _: &NodeConfigAssignment) -> anyhow::Result<()> {
         unreachable!("not written by these routes")
@@ -240,15 +251,55 @@ async fn the_list_is_paged_and_a_request_the_routes_cannot_serve_is_refused() {
 }
 
 #[tokio::test]
-async fn the_registry_is_only_read_here_and_a_node_without_a_database_says_so() {
+async fn an_operator_who_may_write_decommissions_a_node() {
+    let registry = Registry::of_two();
+    let base = served(Some(registry.clone())).await;
+    let one = format!("{NODES}/{WORKER}");
+    for caller in ["readonly", "consumer", "tenant", "service"] {
+        let (status, body) = send(&base, &Method::DELETE, &one, &None, Some(caller)).await;
+        assert_eq!(status, 403, "{caller}: {body}");
+    }
+    let (status, _) = send(&base, &Method::DELETE, &one, &None, None).await;
+    assert_eq!(status, 401);
+    assert!(
+        registry.decommissioned.lock().is_empty(),
+        "a refused caller took a node out"
+    );
+
+    for role in ["admin", "operator"] {
+        let (status, body) = send(&base, &Method::DELETE, &one, &None, Some(role)).await;
+        assert_eq!(status, 200, "{role}: {body}");
+        assert_eq!(body["node_id"], WORKER, "{role}: {body}");
+        assert_eq!(body["registry_status"], "decommissioned", "{role}: {body}");
+        assert!(body["decommissioned_at"].is_string(), "{role}: {body}");
+    }
+    let worker = NodeId::from_string(WORKER).unwrap();
+    assert_eq!(
+        *registry.decommissioned.lock(),
+        [AegisRole::Admin, AegisRole::Operator].map(|role| (worker, operator(role).sub)),
+        "the registry is told who did it"
+    );
+
+    let unknown = format!("{NODES}/{}", uuid::Uuid::new_v4());
+    let (status, body) = send(&base, &Method::DELETE, &unknown, &None, Some("admin")).await;
+    assert_eq!(status, 404, "{body}");
+    let bad = format!("{NODES}/worker-7");
+    let (status, body) = send(&base, &Method::DELETE, &bad, &None, Some("admin")).await;
+    assert_eq!(status, 400, "{body}");
+}
+
+#[tokio::test]
+async fn no_other_method_is_served_and_a_node_without_a_database_says_so() {
     let base = served(Some(Registry::of_two())).await;
     let one = format!("{NODES}/{WORKER}");
     for path in [NODES, one.as_str()] {
-        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+        for method in [Method::POST, Method::PUT, Method::PATCH] {
             let (status, _) = send(&base, &method, path, &None, Some("admin")).await;
             assert_eq!(status, 405, "{method} {path}");
         }
     }
+    let (status, _) = send(&base, &Method::DELETE, NODES, &None, Some("admin")).await;
+    assert_eq!(status, 405, "DELETE {NODES}");
 
     let base = served(None).await;
     for path in [NODES, one.as_str()] {
@@ -257,4 +308,6 @@ async fn the_registry_is_only_read_here_and_a_node_without_a_database_says_so() 
         let (status, _) = send(&base, &Method::GET, path, &None, Some("consumer")).await;
         assert_eq!(status, 403, "{path}: the role is checked first");
     }
+    let (status, _) = send(&base, &Method::DELETE, &one, &None, Some("admin")).await;
+    assert_eq!(status, 503, "DELETE {one}");
 }

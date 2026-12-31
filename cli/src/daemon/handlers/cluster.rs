@@ -167,7 +167,7 @@ pub(crate) fn node_registry_router(state: NodeRegistryState) -> Router {
         .with_state(state)
 }
 
-type NodeAnswer =
+pub(super) type NodeAnswer =
     Result<Json<serde_json::Value>, (axum::http::StatusCode, Json<serde_json::Value>)>;
 
 async fn decommission_node_handler(
@@ -188,7 +188,7 @@ async fn recommission_node_handler(
 
 /// Only an operator whose role may write does either (never
 /// `aegis:readonly`), and the audit row names them.
-async fn set_decommissioned(
+pub(super) async fn set_decommissioned(
     state: &NodeRegistryState,
     identity: Option<&UserIdentity>,
     node_id: &str,

@@ -1,7 +1,8 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! `GET /v1/admin/nodes` and `GET /v1/admin/nodes/{node_id}` (AEGIS ADR-073
-//! §14, clause 13; ADR-061): the node registry, for operators to read.
+//! `/v1/admin/nodes` and `/v1/admin/nodes/{node_id}` (AEGIS ADR-073 §14,
+//! clause 13; ADR-061): the node registry, for operators to read and to take
+//! a node out of.
 //!
 //! - `GET /v1/admin/nodes?limit=&offset=` answers a JSON array of the
 //!   registered nodes, the first registered first: `node_id`, `hostname`,
@@ -15,8 +16,11 @@
 //! - `metadata` is what a node reports of itself. `aegis:readonly` is shown
 //!   it without secrets, as a configuration layer is
 //!   ([`without_secrets`]).
-//! - Both routes only read. A node is decommissioned and recommissioned at
-//!   `/v1/cluster/nodes/{node_id}/...` (`handlers::cluster`).
+//! - `DELETE /v1/admin/nodes/{node_id}` decommissions the node: the same act
+//!   as `POST /v1/cluster/nodes/{node_id}/decommission`, with its audit row
+//!   ([`set_decommissioned`]). `aegis:admin` and `aegis:operator` may. The
+//!   registry keeps the node, which joins again only once an operator has
+//!   recommissioned it (`handlers::cluster`).
 
 use std::sync::Arc;
 
@@ -31,6 +35,7 @@ use serde_json::{json, Value};
 use aegis_orchestrator_core::domain::cluster::{NodeId, NodeRegistryRepository, RegisteredNode};
 use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
 
+use super::cluster::{set_decommissioned, NodeRegistryState};
 use super::config_layers::without_secrets;
 
 const DEFAULT_LIMIT: usize = 200;
@@ -39,7 +44,7 @@ const MAX_LIMIT: usize = 1_000;
 
 #[derive(Clone)]
 pub(crate) struct AdminNodesState {
-    /// `None` when the node has no Postgres pool; both routes then answer
+    /// `None` when the node has no Postgres pool; every route then answers
     /// 503 to an authorised caller.
     pub(crate) registry: Option<Arc<dyn NodeRegistryRepository>>,
 }
@@ -47,7 +52,10 @@ pub(crate) struct AdminNodesState {
 pub(crate) fn admin_nodes_router(state: AdminNodesState) -> Router {
     Router::new()
         .route("/v1/admin/nodes", get(list_nodes_handler))
-        .route("/v1/admin/nodes/{node_id}", get(read_node_handler))
+        .route(
+            "/v1/admin/nodes/{node_id}",
+            get(read_node_handler).delete(decommission_node_handler),
+        )
         .with_state(state)
 }
 
@@ -159,6 +167,19 @@ pub(crate) async fn list_nodes_handler(
         )),
         Err(e) => registry_failed(e),
     }
+}
+
+pub(crate) async fn decommission_node_handler(
+    State(state): State<AdminNodesState>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(node_id): Path<String>,
+) -> Response {
+    let registry = NodeRegistryState {
+        registry: state.registry,
+    };
+    set_decommissioned(&registry, identity.as_deref(), &node_id, true)
+        .await
+        .into_response()
 }
 
 pub(crate) async fn read_node_handler(
