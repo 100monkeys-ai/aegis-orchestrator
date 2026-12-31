@@ -1166,6 +1166,11 @@ fn point_origin_script(url: &str) -> String {
 /// it and does not reach the remote.
 const OWN: &str = " --git-dir=\"$own\"";
 
+/// The option that fetches every commit, also into a tree whose history an
+/// earlier fetch cut: git reads this depth as no limit, and unlike
+/// `--unshallow` takes it for a tree that holds its whole history.
+const WHOLE_HISTORY: &str = "--depth=2147483647";
+
 /// The start of the line a step prints on standard error with the address
 /// git resolved `origin` to.
 const REMOTE_LINE: &str = "git step remote: ";
@@ -1359,7 +1364,9 @@ pub const CHECKOUT_BATCH: usize = 100;
 ///   (its timeout, a storage fault); one that is not is made anew;
 /// - the ref is fetched from `url`, and `origin` pointed at it, at depth 1 when
 ///   `shallow` and nothing is checked out yet, blobs over 10 MiB left on
-///   the remote as `git clone --filter=blob:limit=10M` leaves them;
+///   the remote as `git clone --filter=blob:limit=10M` leaves them; a
+///   commit the tree does not hold is fetched with the whole history of
+///   every branch and tag, since it can be behind all of them;
 /// - the binding's sparse paths, when it has any, are set before anything
 ///   is written, so nothing outside them ever is;
 /// - every path whose index entry differs from the ref's is checked out,
@@ -1399,14 +1406,16 @@ fn sync_step(
     s.push_str("find .git -name '*.lock' -type f -delete 2>/dev/null || true\n");
     s.push_str(&own_repository_script(url));
     s.push_str(&bring_script(&git_options));
-    if shallow {
-        // Refs with nothing checked out and no list of shallow commits are
-        // a first fetch stopped before it kept that list: they are fetched
-        // again.
+    // Refs with nothing checked out and no list of shallow commits are a
+    // first fetch stopped before it kept that list: they are fetched again.
+    let forget_refs = format!(
+        "g{OWN} for-each-ref --format='delete %(refname)' refs/remotes/origin refs/tags | g{OWN} update-ref --stdin\n"
+    );
+    if shallow && !matches!(git_ref, GitRef::Commit(_)) {
         s.push_str(&format!(
             "if g{OWN} rev-parse -q --verify HEAD >/dev/null; then depth=; else depth=--depth=1; fi\n\
              if [ -n \"$depth\" ] && ! [ -f .git/shallow ]; then\n\
-             g{OWN} for-each-ref --format='delete %(refname)' refs/remotes/origin refs/tags | g{OWN} update-ref --stdin\n\
+             {forget_refs}\
              fi\n"
         ));
     } else {
@@ -1437,8 +1446,12 @@ fn sync_step(
         GitRef::Commit(sha) => {
             let commit = shell_escape(&format!("{sha}^{{commit}}"));
             s.push_str(&format!(
-                "if ! g{OWN} cat-file -e {commit} 2>/dev/null; then \
-                 {fetch} '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'; fi\n"
+                "if ! g{OWN} cat-file -e {commit} 2>/dev/null; then\n\
+                 if ! g{OWN} rev-parse -q --verify HEAD >/dev/null && ! [ -f .git/shallow ]; then\n\
+                 {forget_refs}\
+                 fi\n\
+                 g{git_options} fetch --quiet {WHOLE_HISTORY} --filter=blob:limit=10M origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'\n\
+                 fi\n"
             ));
             s.push_str(&format!("target=$(g{OWN} rev-parse --verify {commit})\n"));
         }
@@ -3056,8 +3069,19 @@ fn fetch_from_own(
     // last commits alone does not reach it. libgit2's local transport
     // (`file://` and bare filesystem paths) refuses a shallow fetch; the
     // service admits no such URL, but tests clone from one.
-    if shallow && !matches!(git_ref, GitRef::Commit(_)) && !is_local_transport(repo_url) {
-        fetch_opts.depth(1);
+    if !is_local_transport(repo_url) {
+        match git_ref {
+            // The rest of a history an earlier fetch cut: libgit2 reads this
+            // depth as no limit.
+            GitRef::Commit(_) if repo.is_shallow() => {
+                fetch_opts.depth(i32::MAX);
+            }
+            GitRef::Commit(_) => {}
+            GitRef::Branch(_) | GitRef::Tag(_) if shallow => {
+                fetch_opts.depth(1);
+            }
+            GitRef::Branch(_) | GitRef::Tag(_) => {}
+        }
     }
 
     let mut remote = own.remote(&repo)?;
@@ -4159,6 +4183,131 @@ mod credential_tests {
             );
             let repo = Repository::open(&target).unwrap();
             assert_eq!(repo.is_shallow(), shallow, "{name}");
+        }
+    }
+
+    /// ITEM-696: the git step's shallow first clone reaches a commit that is
+    /// behind every branch and tag, named whole or by its first characters.
+    #[tokio::test]
+    async fn a_shallow_clone_step_reaches_a_commit_behind_every_branch_and_tag() {
+        let secret = marker("Kq");
+        let server = GitTestServer::start(USER, &secret);
+        let first = server.head();
+        server.add_commit("second.txt", "second\n");
+        server.add_commit("third.txt", "third\n");
+
+        for named in [first.as_str(), &first[..12]] {
+            let dirs = tempfile::tempdir().unwrap();
+            let volume = seaweed_volume();
+            let mut b = binding(&server.url(), &volume, ephemeral());
+            b.git_ref = GitRef::Commit(named.to_string());
+            let cloned = engine_in(dirs.path(), HostShellRunner::new())
+                .clone_into_volume(&b, &volume, pat(&secret), true)
+                .await
+                .unwrap_or_else(|e| panic!("{named}: the clone failed: {e}"));
+
+            assert_eq!(cloned.answer, first, "{named}");
+            let tree = dirs.path().join("ws/repo");
+            assert!(tree.join("README.md").exists(), "{named}");
+            assert!(
+                !tree.join("second.txt").exists(),
+                "{named}: the files are not that commit's"
+            );
+        }
+    }
+
+    /// ITEM-696: a refresh of a tree whose history was cut by a shallow
+    /// clone reaches a commit behind the cut, by a git step and in process.
+    #[tokio::test]
+    async fn a_refresh_reaches_a_commit_behind_the_cut_of_a_shallow_tree() {
+        let secret = marker("Kq");
+        let server = GitTestServer::start(USER, &secret);
+        let first = server.head();
+        server.add_commit("second.txt", "second\n");
+        let dirs = tempfile::tempdir().unwrap();
+        let volume = seaweed_volume();
+
+        let engine = engine_in(dirs.path(), HostShellRunner::new());
+        let step_tree = dirs.path().join("ws/repo");
+        let mut by_step = binding(&server.url(), &volume, ephemeral());
+        engine
+            .clone_into_volume(&by_step, &volume, pat(&secret), true)
+            .await
+            .expect("the git step's clone of the branch");
+        assert!(step_tree.join(".git/shallow").exists());
+        by_step.git_ref = GitRef::Commit(first.clone());
+        let fetched = engine
+            .fetch_and_checkout_in_volume(&by_step, &volume, pat(&secret))
+            .await;
+        assert_eq!(
+            fetched.map(|f| f.answer).map_err(|e| e.to_string()),
+            Ok(first.clone()),
+            "by a git step"
+        );
+        assert!(!step_tree.join(".git/shallow").exists(), "by a git step");
+
+        let executor = test_executor(dirs.path());
+        let process_tree = dirs.path().join("in-process");
+        let mut in_process = binding(&server.url(), &volume, CloneStrategy::Libgit2);
+        executor
+            .clone_libgit2(&in_process, &process_tree, pat(&secret), true)
+            .await
+            .expect("the in-process clone of the branch");
+        assert!(process_tree.join(".git/shallow").exists());
+        in_process.git_ref = GitRef::Commit(first.clone());
+        let fetched = executor
+            .fetch_and_checkout(&in_process, &process_tree, pat(&secret))
+            .await;
+        assert_eq!(
+            fetched.map(|f| f.answer).map_err(|e| e.to_string()),
+            Ok(first),
+            "in process"
+        );
+        assert!(!process_tree.join(".git/shallow").exists(), "in process");
+    }
+
+    /// ITEM-696: a first clone that fetched only the last commits and then
+    /// failed left their refs and no list of where the history is cut. The
+    /// next try, a clone or a refresh, reaches the commit all the same.
+    #[tokio::test]
+    async fn a_step_after_a_cut_off_clone_reaches_a_commit_behind_every_branch() {
+        let secret = marker("Kq");
+        let server = GitTestServer::start(USER, &secret);
+        let first = server.head();
+        server.add_commit("second.txt", "second\n");
+
+        for retry in ["clone", "refresh"] {
+            let dirs = tempfile::tempdir().unwrap();
+            let volume = seaweed_volume();
+            let engine = engine_in(dirs.path(), HostShellRunner::new());
+            let mut b = binding(&server.url(), &volume, ephemeral());
+            engine
+                .clone_into_volume(&b, &volume, pat(&secret), true)
+                .await
+                .expect("the clone of the branch");
+            let git_dir = dirs.path().join("ws/repo/.git");
+            std::fs::remove_file(git_dir.join("shallow")).unwrap();
+            std::fs::remove_file(git_dir.join("index")).unwrap();
+            std::fs::remove_file(git_dir.join("refs/heads/main")).unwrap();
+
+            b.git_ref = GitRef::Commit(first.clone());
+            let retried = match retry {
+                "clone" => {
+                    engine
+                        .clone_into_volume(&b, &volume, pat(&secret), true)
+                        .await
+                }
+                _ => {
+                    engine
+                        .fetch_and_checkout_in_volume(&b, &volume, pat(&secret))
+                        .await
+                }
+            };
+            assert_eq!(
+                retried.map(|r| r.answer).map_err(|e| e.to_string()),
+                Ok(first.clone()),
+                "{retry}"
+            );
         }
     }
 
