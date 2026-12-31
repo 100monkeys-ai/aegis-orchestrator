@@ -24,6 +24,7 @@
 //! membership changes.
 
 use async_trait::async_trait;
+use uuid::Uuid;
 
 use crate::domain::team::TeamId;
 use crate::domain::tenancy::TenantTier;
@@ -41,10 +42,6 @@ pub enum BillingServiceError {
     /// `cli/src/daemon/handlers/billing.rs` contract.
     #[error("billing is not configured")]
     NotConfigured,
-    /// The subscription for this tenant does not exist. Team seat sync requires
-    /// a prior call to [`BillingService::provision_team_customer`].
-    #[error("no subscription for tenant: {0}")]
-    NoSubscription(String),
     /// Stripe SDK returned an error.
     #[error("stripe error: {0}")]
     Stripe(String),
@@ -66,19 +63,17 @@ pub enum BillingServiceError {
 #[async_trait]
 pub trait BillingService: Send + Sync {
     /// Bill the members beyond the plan's included seats on the seat line of
-    /// a team's Stripe subscription, and persist `active_member_count` as the
-    /// `seat_count` of its
-    /// [`TenantSubscription`](crate::domain::billing::TenantSubscription) row.
-    /// A team with no running Stripe subscription is billed nothing.
+    /// a team's Stripe subscription. A team with no running Stripe
+    /// subscription is billed nothing.
     ///
-    /// Returns the previous `seat_count` so the caller can publish a
-    /// `SeatCountChanged` event when the value actually changed.
-    async fn sync_seats(
+    /// `owed` names the bill: asked again with the same one, Stripe adds no
+    /// second seat line.
+    async fn bill_seats(
         &self,
-        team_id: TeamId,
         tenant_id: &TenantId,
-        active_member_count: u32,
-    ) -> Result<u32, BillingServiceError>;
+        members: u32,
+        owed: Uuid,
+    ) -> Result<(), BillingServiceError>;
 
     /// Create a Stripe Customer for a new team tenant and insert a fresh
     /// [`TenantSubscription`](crate::domain::billing::TenantSubscription) row

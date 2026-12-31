@@ -6643,12 +6643,11 @@ mod tests {
             }
         }
 
-        /// A team that has not paid at Stripe has nothing to bill: a join or
-        /// a removal stores the count and succeeds. The member was saved
-        /// already, so an error here told them that joining had failed (aa
-        /// ITEM-32).
+        /// A team that has not paid at Stripe has nothing to bill, however
+        /// many members it has: that is done, not a failure, and Stripe is
+        /// not asked (aa ITEM-32).
         #[tokio::test]
-        async fn a_team_with_no_stripe_subscription_stores_its_members_and_bills_nobody() {
+        async fn a_team_with_no_stripe_subscription_is_billed_nothing() {
             let repo = std::sync::Arc::new(InMemoryBillingRepo::default());
             let team =
                 Team::provision("Acme".into(), "owner-1".into(), TenantTier::Business).unwrap();
@@ -6659,14 +6658,10 @@ mod tests {
             .expect("billing config");
             let service = StripeBillingService::new(config, repo.clone());
 
-            let previous = service
-                .sync_seats(team.id, &team.tenant_id, 3)
+            service
+                .bill_seats(&team.tenant_id, 9, uuid::Uuid::new_v4())
                 .await
                 .expect("nothing to bill is not a failure");
-
-            assert_eq!(previous, 1);
-            let stored = repo.get_subscription(&team.tenant_id).await.unwrap();
-            assert_eq!(stored.expect("the row").seat_count, 3);
         }
 
         /// A seat quantity edited in Stripe's dashboard does not change how

@@ -27,8 +27,9 @@ pub struct TenantSubscription {
     ///
     /// For consumer (per-user) subscriptions this is always `1`. For
     /// [`TenantKind::Team`](crate::domain::tenancy::TenantKind::Team)
-    /// subscriptions, this tracks the active membership count and is kept in
-    /// sync with Stripe via `BillingService::sync_seats`.
+    /// subscriptions, this is the active membership count, stored with each
+    /// join and removal; Stripe is billed for it afterwards
+    /// (`BillingService::bill_seats`).
     #[serde(default = "default_seat_count")]
     pub seat_count: u32,
     /// Immutable Keycloak `sub` UUID that anchors consumer billing identity.

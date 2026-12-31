@@ -785,7 +785,9 @@ pub trait MembershipRepository: Send + Sync {
     /// drives Stripe seat synchronization).
     async fn count_active(&self, team_id: &TeamId) -> Result<u32, RepositoryError>;
 
-    /// Transition a membership to [`MembershipStatus::Revoked`].
+    /// Transition a membership to [`MembershipStatus::Revoked`]. The seat
+    /// count it leaves and the bill it owes at Stripe are stored with it, or
+    /// nothing is (DEC-111 clause 4).
     async fn revoke(&self, team_id: &TeamId, user_id: &str) -> Result<(), RepositoryError>;
 }
 
@@ -806,7 +808,9 @@ pub trait TeamInvitationRepository: Send + Sync {
         &self,
         team_id: &TeamId,
     ) -> Result<Vec<TeamInvitation>, RepositoryError>;
-    /// Accept a pending invitation and store `membership`, both or neither.
+    /// Accept a pending invitation and store `membership`, the seat count it
+    /// leaves and the bill it owes at Stripe: all of it or nothing (DEC-111
+    /// clause 4).
     /// Someone who is an active member already keeps the role they have.
     /// Answers the membership as it is stored; `None`, with nothing stored,
     /// when the invitation is no longer pending or has expired.

@@ -8,7 +8,9 @@
 //!
 //! - [`TeamRepository`] / [`MembershipRepository`] / [`TeamInvitationRepository`]
 //! - [`TenantRepository`] — inserts the backing `tenants` row (ADR-056)
-//! - [`BillingService`] — Stripe customer provisioning + seat synchronization
+//! - [`BillingService`] — Stripe customer provisioning; seats are billed
+//!   after the change of members is stored, by
+//!   [`team_bill_outbox`](super::team_bill_outbox)
 //! - [`EventBus`] — publishes [`TeamEvent`]s
 //!
 //! ## Bounded Context
@@ -176,8 +178,8 @@ pub trait TeamService: Send + Sync {
         cmd: InviteMemberCommand,
     ) -> Result<InvitationIssued, TeamServiceError>;
 
-    /// Accept a pending invitation. Verifies the token, creates an Active
-    /// membership, and synchronizes Stripe seats. Publishes
+    /// Accept a pending invitation. Verifies the token and creates an Active
+    /// membership, for which the bill at Stripe is then owed. Publishes
     /// [`TeamEvent::InvitationAccepted`] and [`TeamEvent::SeatCountChanged`]
     /// if the seat count actually changed.
     async fn accept_invitation(
@@ -484,6 +486,25 @@ impl StandardTeamService {
             .ok_or(TeamServiceError::Unauthorized)
     }
 
+    /// [`TeamEvent::SeatCountChanged`] when the team no longer has `previous`
+    /// active members. The change of members is stored already, so a count
+    /// that cannot be read is logged and fails nothing.
+    async fn seat_count_changed(&self, team_id: TeamId, previous: u32) -> Option<TeamEvent> {
+        match self.membership_repo.count_active(&team_id).await {
+            Ok(new_count) if new_count != previous => Some(TeamEvent::SeatCountChanged {
+                team_id,
+                previous_count: previous,
+                new_count,
+                changed_at: Utc::now(),
+            }),
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!(error = %e, team_id = %team_id, "a team's members could not be counted for its event");
+                None
+            }
+        }
+    }
+
     fn publish_team_events(&self, events: Vec<TeamEvent>) {
         for event in events {
             self.event_bus.publish_team_event(event);
@@ -686,8 +707,14 @@ impl TeamService for StandardTeamService {
             return Err(TeamServiceError::InvalidInvitation);
         }
 
-        // The invitation and the new Active membership are stored together,
-        // and only while the invitation is still pending.
+        let previous = self
+            .membership_repo
+            .count_active(&invitation.team_id)
+            .await?;
+
+        // The invitation, the new Active membership, the seat count and the
+        // bill it owes are stored together, and only while the invitation is
+        // still pending. Stripe is told afterwards, so it cannot fail a join.
         let mut invitation = invitation;
         invitation
             .accept(cmd.authenticated_user_id.clone())
@@ -710,8 +737,8 @@ impl TeamService for StandardTeamService {
 
         // ADR-111 Phase 3: lift the joining member's effective personal tier
         // to match this colony's tier. Failures here are logged but do not
-        // abort the invitation flow — the membership is saved and seats are
-        // resynced regardless; a subsequent recompute will heal the tier.
+        // abort the invitation flow — the membership is saved regardless; a
+        // subsequent recompute will heal the tier.
         if let Some(service) = &self.effective_tier_service {
             if let Err(e) = service.recompute_for_user(&cmd.authenticated_user_id).await {
                 tracing::warn!(
@@ -728,31 +755,9 @@ impl TeamService for StandardTeamService {
             }
         }
 
-        // Resync Stripe seats.
-        let team = self
-            .team_repo
-            .find_by_id(&invitation.team_id)
-            .await?
-            .ok_or_else(|| TeamServiceError::NotFound(format!("team {}", invitation.team_id)))?;
-        let new_count = self
-            .membership_repo
-            .count_active(&invitation.team_id)
-            .await?;
-        let previous = self
-            .billing_service
-            .sync_seats(team.id, &team.tenant_id, new_count)
-            .await?;
-
         // Drain invitation events + emit SeatCountChanged if the count moved.
         let mut events = invitation.take_events();
-        if previous != new_count {
-            events.push(TeamEvent::SeatCountChanged {
-                team_id: team.id,
-                previous_count: previous,
-                new_count,
-                changed_at: Utc::now(),
-            });
-        }
+        events.extend(self.seat_count_changed(invitation.team_id, previous).await);
         self.publish_team_events(events);
 
         Ok(membership)
@@ -801,6 +806,7 @@ impl TeamService for StandardTeamService {
             return Err(TeamServiceError::OwnerRoleImmutable);
         }
 
+        let previous = self.membership_repo.count_active(&team_id).await?;
         self.membership_repo.revoke(&team_id, &user_id).await?;
 
         // Drop the revoked tenant from the user's `team_memberships` JWT
@@ -827,32 +833,13 @@ impl TeamService for StandardTeamService {
             }
         }
 
-        let team = self
-            .team_repo
-            .find_by_id(&team_id)
-            .await?
-            .ok_or_else(|| TeamServiceError::NotFound(format!("team {team_id}")))?;
-        let new_count = self.membership_repo.count_active(&team_id).await?;
-        let previous = self
-            .billing_service
-            .sync_seats(team.id, &team.tenant_id, new_count)
-            .await?;
-
-        let now = Utc::now();
         let mut events = vec![TeamEvent::MembershipRevoked {
             team_id,
             user_id: user_id.clone(),
             revoked_by: actor_user_id,
-            revoked_at: now,
+            revoked_at: Utc::now(),
         }];
-        if previous != new_count {
-            events.push(TeamEvent::SeatCountChanged {
-                team_id,
-                previous_count: previous,
-                new_count,
-                changed_at: now,
-            });
-        }
+        events.extend(self.seat_count_changed(team_id, previous).await);
         self.publish_team_events(events);
         Ok(())
     }
@@ -1195,13 +1182,13 @@ mod tests {
 
     #[async_trait]
     impl BillingService for NoopBilling {
-        async fn sync_seats(
+        async fn bill_seats(
             &self,
-            _: TeamId,
             _: &crate::domain::tenant::TenantId,
             _: u32,
-        ) -> Result<u32, BillingServiceError> {
-            Ok(0)
+            _: uuid::Uuid,
+        ) -> Result<(), BillingServiceError> {
+            Ok(())
         }
         async fn provision_team_customer(
             &self,

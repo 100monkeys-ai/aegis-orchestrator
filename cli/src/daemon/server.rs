@@ -5029,6 +5029,41 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 billing_cfg.clone(),
                 billing_repo_for_service,
             ));
+            // What teams owe at Stripe after a join or a removal is sent by
+            // every node, each claiming its own teams.
+            let team_bills = Arc::new(
+                aegis_orchestrator_core::application::team_bill_outbox::TeamBillDrain::new(
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::repositories::postgres_team_bill_queue::PgTeamBillQueue::new(
+                            pool.clone(),
+                        ),
+                    ),
+                    team_repo.clone(),
+                    membership_repo.clone(),
+                    billing_service.clone(),
+                    config.spec.node.id.clone(),
+                ),
+            );
+            duty_runner.register_node_duty(
+                "team-bill-drain",
+                aegis_orchestrator_core::application::cluster::DutySchedule::every(
+                    aegis_orchestrator_core::application::vault_delete_outbox::DRAIN_INTERVAL,
+                ),
+                move || {
+                    let team_bills = team_bills.clone();
+                    async move {
+                        match team_bills.drain_once(chrono::Utc::now()).await {
+                            Ok(report) if report.retried > 0 => warn!(
+                                retried = report.retried,
+                                completed = report.completed,
+                                "what teams owe at Stripe could not all be billed; each is retried after its backoff"
+                            ),
+                            Ok(_) => {}
+                            Err(e) => warn!(error = %e, "the team bill drain could not run"),
+                        }
+                    }
+                },
+            );
             let hmac_key = billing_cfg
                 .invitation_hmac_key
                 .as_ref()

@@ -142,18 +142,18 @@ async fn migrate_fully(pool: &PgPool) {
 
 // ── The service under test ──────────────────────────────────────────────────
 
-/// Billing is not under test: seats are counted and nothing is sent.
+/// Billing is not under test: nothing is sent.
 struct NoBilling;
 
 #[async_trait]
 impl BillingService for NoBilling {
-    async fn sync_seats(
+    async fn bill_seats(
         &self,
-        _team_id: TeamId,
         _tenant_id: &TenantId,
-        _active_member_count: u32,
-    ) -> Result<u32, BillingServiceError> {
-        Ok(1)
+        _members: u32,
+        _owed: uuid::Uuid,
+    ) -> Result<(), BillingServiceError> {
+        Ok(())
     }
     async fn provision_team_customer(
         &self,

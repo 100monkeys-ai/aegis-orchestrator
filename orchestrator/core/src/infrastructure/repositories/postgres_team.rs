@@ -432,6 +432,9 @@ impl MembershipRepository for PgMembershipRepository {
     async fn revoke(&self, team_id: &TeamId, user_id: &str) -> Result<(), RepositoryError> {
         let db = |e: sqlx::Error| RepositoryError::Database(e.to_string());
         let mut tx = self.pool.begin().await.map_err(db)?;
+        super::postgres_team_bill_queue::lock_members(&mut tx, team_id)
+            .await
+            .map_err(db)?;
         sqlx::query(
             "UPDATE team_memberships SET status = 'revoked', revoked_at = NOW() \
              WHERE team_id = $1 AND user_id = $2",
@@ -444,6 +447,9 @@ impl MembershipRepository for PgMembershipRepository {
         // What the person confirmed here ends with their membership, and
         // coming back does not bring it back (aegis-architecture ITEM-522).
         super::postgres_provider_read_confirmation::end_for_member(&mut tx, team_id.0, user_id)
+            .await
+            .map_err(db)?;
+        super::postgres_team_bill_queue::store_seats(&mut tx, team_id)
             .await
             .map_err(db)?;
         tx.commit().await.map_err(db)
@@ -540,6 +546,9 @@ impl TeamInvitationRepository for PgTeamInvitationRepository {
     ) -> Result<Option<Membership>, RepositoryError> {
         let failed = |e: sqlx::Error| RepositoryError::Database(e.to_string());
         let mut tx = self.pool.begin().await.map_err(failed)?;
+        super::postgres_team_bill_queue::lock_members(&mut tx, &membership.team_id)
+            .await
+            .map_err(failed)?;
         let accepted = sqlx::query(
             "UPDATE team_invitations SET status = 'accepted', accepted_at = NOW() \
              WHERE id = $1 AND status = 'pending' AND expires_at > NOW()",
@@ -580,6 +589,9 @@ impl TeamInvitationRepository for PgTeamInvitationRepository {
             .await
             .map_err(failed)?;
         let stored = row_to_membership(&stored)?;
+        super::postgres_team_bill_queue::store_seats(&mut tx, &membership.team_id)
+            .await
+            .map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(Some(stored))
     }
