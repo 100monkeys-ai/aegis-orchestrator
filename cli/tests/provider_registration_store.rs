@@ -98,6 +98,54 @@ fn labels(server: &str) -> ProviderRegistrationSpec {
     .unwrap()
 }
 
+/// Two members share the database: one holds the server, the other is told
+/// who does; a hold that nobody renews ends by the database's clock.
+#[tokio::test]
+async fn one_apply_at_a_time_holds_a_providers_server() {
+    use aegis_orchestrator_core::application::provider_apply_holds::{
+        ApplyName, ProviderApplyHolds, Taken,
+    };
+    use aegis_orchestrator_core::infrastructure::repositories::postgres_provider_apply_holds::PgProviderApplyHolds;
+    use std::time::Duration;
+
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (one, two) = (
+        PgProviderApplyHolds::new(db.pool.clone()),
+        PgProviderApplyHolds::new(db.pool.clone()),
+    );
+    let name = |state: &str| ApplyName {
+        id: Uuid::new_v4(),
+        state: state.into(),
+        version: 3,
+    };
+    let (first, second) = (name("edge-lb"), name("dns"));
+    let long = Duration::from_secs(60);
+    let t = tenant("a");
+
+    let taken = one.take(&t, "cloudflare", &first, long).await.unwrap();
+    assert_eq!(taken, Taken::Yes);
+    let refused = two.take(&t, "cloudflare", &second, long).await.unwrap();
+    assert_eq!(refused, Taken::HeldBy(first.clone()));
+    let elsewhere = two.take(&tenant("b"), "cloudflare", &second, long).await;
+    assert_eq!(elsewhere.unwrap(), Taken::Yes);
+
+    assert!(one.renew(&t, "cloudflare", first.id, long).await.unwrap());
+    assert!(!two.renew(&t, "cloudflare", second.id, long).await.unwrap());
+    two.release(&t, "cloudflare", second.id).await.unwrap();
+    let still = two.take(&t, "cloudflare", &second, long).await.unwrap();
+    assert_eq!(still, Taken::HeldBy(first.clone()), "only its own hold");
+
+    let short = Duration::from_millis(200);
+    assert!(one.renew(&t, "cloudflare", first.id, short).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!one.renew(&t, "cloudflare", first.id, long).await.unwrap());
+    let after = two.take(&t, "cloudflare", &second, long).await.unwrap();
+    assert_eq!(after, Taken::Yes);
+    db.remove().await;
+}
+
 #[tokio::test]
 async fn the_platform_cloudflare_registration_maps_every_generated_kind() {
     let Some(db) = TestDb::create().await else {

@@ -3697,7 +3697,12 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     pool.clone(),
                 ),
             ))
-            .with_platform_values(platform_values(platform_ca.as_ref())),
+            .with_platform_values(platform_values(platform_ca.as_ref()))
+            .with_apply_holds(Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_provider_apply_holds::PgProviderApplyHolds::new(
+                    pool.clone(),
+                ),
+            )),
         )
     });
     let host_state_service: Option<

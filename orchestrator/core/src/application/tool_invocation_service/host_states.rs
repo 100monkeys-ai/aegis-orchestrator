@@ -2527,7 +2527,7 @@ impl ToolInvocationService {
         let app = this.acting.app.as_ref();
         let approved = approved_objects(args, &this.server, &this.calls, app)?;
         Ok(self
-            .provider_state_report(
+            .provider_state_in_turn(
                 run,
                 tenant,
                 &this.acting,
@@ -2600,7 +2600,7 @@ impl ToolInvocationService {
         let approved = card.get(APPROVED_OBJECTS).cloned();
         let go = || async {
             Ok(self
-                .provider_state_report(
+                .provider_state_in_turn(
                     run,
                     tenant,
                     &acting,

@@ -508,7 +508,7 @@ impl ToolInvocationService {
                     super::host_states::approved_objects(args, &server, &calls, app)?
                 };
                 let mut report = self
-                    .provider_state_report(
+                    .provider_state_in_turn(
                         execution_id.0,
                         tenant,
                         &acting,

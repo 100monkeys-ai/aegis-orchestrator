@@ -10,6 +10,9 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
+use crate::application::provider_apply_holds::{
+    one_at_a_time, ApplyName, InMemoryProviderApplyHolds, ProviderApplyHolds, Timing,
+};
 use crate::domain::platform_values::{self, PlatformValues};
 use crate::domain::provider_api::{ApiCatalogue, ApiDescription, ApiOwner};
 use crate::domain::provider_read_confirmation::{
@@ -67,6 +70,9 @@ pub struct ProviderStateService {
     /// Where a stored API is looked up before a registration that names it is
     /// kept. Without it no such registration is.
     apis: OnceLock<Weak<dyn ApiCatalogue>>,
+    /// Who applies to which provider now; this process's own unless the
+    /// members share a store.
+    holds: Arc<dyn ProviderApplyHolds>,
 }
 
 /// Who ends the confirmations of a registration that is removed.
@@ -83,7 +89,27 @@ impl ProviderStateService {
             platform: PlatformValues::default(),
             confirmations: None,
             apis: OnceLock::new(),
+            holds: Arc::new(InMemoryProviderApplyHolds::default()),
         }
+    }
+
+    /// Share the holds of running applies with the other members.
+    pub fn with_apply_holds(mut self, holds: Arc<dyn ProviderApplyHolds>) -> Self {
+        self.holds = holds;
+        self
+    }
+
+    /// `work`, the apply `name`, run while no other apply changes `server`
+    /// for `tenant` (ADR-157 E3).
+    pub async fn in_turn(
+        &self,
+        tenant: &TenantId,
+        server: &str,
+        name: &ApplyName,
+        work: impl std::future::Future<Output = serde_json::Value>,
+    ) -> serde_json::Value {
+        let holds = self.holds.as_ref();
+        one_at_a_time(holds, tenant, server, name, Timing::default(), work).await
     }
 
     /// Where stored APIs are looked up, given once: whoever answers for them

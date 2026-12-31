@@ -72,6 +72,7 @@ pub mod postgres_left_behind_repository;
 pub mod postgres_operator_escalation;
 pub mod postgres_profile;
 pub mod postgres_provider_read_confirmation;
+pub mod postgres_provider_apply_holds;
 pub mod postgres_provider_registration;
 pub mod postgres_provider_state;
 pub mod postgres_publish_binding;

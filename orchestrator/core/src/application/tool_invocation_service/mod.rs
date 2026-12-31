@@ -42,6 +42,7 @@ mod provider_api_objects;
 mod provider_apis;
 mod provider_reads;
 mod provider_states;
+mod provider_turns;
 mod pull_requests;
 mod repository_args;
 #[cfg(test)]
