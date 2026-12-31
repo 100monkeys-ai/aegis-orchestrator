@@ -335,9 +335,12 @@ impl RunNetworkLayer {
         self.left.lock().keys().copied().collect()
     }
 
-    /// The runs that have networks this process made or took up.
+    /// The runs that have networks here: those this process made or took up,
+    /// and those left.
     pub async fn held_runs(&self) -> Vec<uuid::Uuid> {
-        self.runs.lock().await.keys().copied().collect()
+        let mut runs: BTreeSet<uuid::Uuid> = self.runs.lock().await.keys().copied().collect();
+        runs.extend(self.left_runs());
+        runs.into_iter().collect()
     }
 
     fn is_left(&self, execution_id: uuid::Uuid) -> bool {

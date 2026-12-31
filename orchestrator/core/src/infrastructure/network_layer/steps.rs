@@ -1247,6 +1247,24 @@ mod tests {
         assert!(layer.held_runs().await.is_empty());
     }
 
+    /// zaru ITEM-1946: a run that ended while no core was up here is found by
+    /// its record, which is asked only for the runs named here. Before, what
+    /// it left stayed until its steps' own time limits.
+    #[tokio::test]
+    async fn a_run_the_last_process_left_is_named_until_its_networks_are_gone() {
+        let engine = Arc::new(JoinedNetworks::default());
+        let run_root = tempfile::tempdir().unwrap();
+        let run = uuid::Uuid::new_v4();
+        place_a_service(&layer_on(&engine, &run_root), run).await;
+
+        let restarted = layer_on(&engine, &run_root);
+        restarted.claim_left().await.unwrap();
+        assert_eq!(restarted.held_runs().await, vec![run]);
+        restarted.end_run(run).await;
+        assert!(restarted.held_runs().await.is_empty());
+        assert!(engine.kept.0.lock().is_empty(), "a network was left");
+    }
+
     /// A service the last process started may still run on its network. This
     /// process did not place it, so it puts no other there, and the run's end
     /// removes every network of both.
