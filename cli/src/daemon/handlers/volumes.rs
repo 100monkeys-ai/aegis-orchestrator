@@ -17,7 +17,7 @@ use sha2::Digest;
 use uuid::Uuid;
 
 use aegis_orchestrator_core::application::file_operations_service::{
-    FileOperationsError, FileOperationsService, UploadPiece, UploadPieceError,
+    FileOperationsError, FileOperationsService, FolderZipError, UploadPiece, UploadPieceError,
     UPLOAD_PIECE_MAX_BYTES,
 };
 use aegis_orchestrator_core::application::user_volume_service::{
@@ -525,11 +525,60 @@ pub(crate) async fn download_file(
     Ok((headers, body).into_response())
 }
 
+/// How long a folder's ZIP waits for a download that takes nothing of it.
+const ZIP_STALLED_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The most bytes of a ZIP handed to its download at once: small, so that a
+/// slow download still takes one well within [`ZIP_STALLED_AFTER`].
+const ZIP_PIECE_BYTES: usize = 64 * 1024;
+
+/// The body that sends `parts`. A download that takes nothing for
+/// `stalled_after` is broken off: `parts` is dropped, and with it the place of
+/// its ZIP (ITEM-469). A body broken off, for that or for an error in `parts`,
+/// ends as an error, never as if it were whole.
+fn body_that_must_move<S>(parts: S, stalled_after: std::time::Duration) -> axum::body::Body
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, FileOperationsError>> + Send + 'static,
+{
+    // `None` says that the ZIP is whole; a sender gone without it, that it is
+    // not.
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Option<axum::body::Bytes>>(1);
+    tokio::spawn(async move {
+        let mut parts = std::pin::pin!(parts);
+        while let Some(part) = parts.next().await {
+            let Ok(mut part) = part else { return };
+            while !part.is_empty() {
+                let piece = part.split_to(part.len().min(ZIP_PIECE_BYTES));
+                match tokio::time::timeout(stalled_after, sender.send(Some(piece))).await {
+                    Ok(Ok(())) => {}
+                    // The person closed the page.
+                    Ok(Err(_)) => return,
+                    Err(_) => {
+                        tracing::warn!("a folder's ZIP was broken off: its download stalled");
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = tokio::time::timeout(stalled_after, sender.send(None)).await;
+    });
+    let pieces = futures::stream::try_unfold(receiver, |mut receiver| async move {
+        match receiver.recv().await {
+            Some(Some(piece)) => Ok(Some((piece, receiver))),
+            Some(None) => Ok(None),
+            None => Err(std::io::Error::other("the folder's ZIP was broken off")),
+        }
+    });
+    axum::body::Body::from_stream(pieces)
+}
+
 /// GET /v1/volumes/:id/files/zip (ADR-079 SD3, ITEM-97)
 ///
 /// The folder at `path` as a ZIP, made while it is sent, so its length is not
 /// announced. What cannot be read breaks the answer off, so the client sees a
-/// failure and not a ZIP that lacks a file.
+/// failure and not a ZIP that lacks a file. How many a person gets at once and
+/// how much one holds is limited (ITEM-469); a refusal comes before the first
+/// byte and says the limit.
 pub(crate) async fn download_folder(
     State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
@@ -548,7 +597,7 @@ pub(crate) async fn download_folder(
     let zip = service
         .open_folder(&vol_id, &tenant_id, &owner, &params.path)
         .await
-        .map_err(|e| file_ops_error_response("GET /v1/volumes/{id}/files/zip", &vol_id, e))?;
+        .map_err(|e| folder_zip_error_response(&vol_id, e))?;
 
     let parts = futures::stream::try_unfold((service, zip), move |(service, mut zip)| async move {
         match service.next_of_zip(&mut zip).await {
@@ -560,7 +609,7 @@ pub(crate) async fn download_folder(
             }
         }
     });
-    let body = axum::body::Body::from_stream(parts);
+    let body = body_that_must_move(parts, ZIP_STALLED_AFTER);
     let headers = [(header::CONTENT_TYPE, "application/zip")];
     Ok((headers, body).into_response())
 }
@@ -1147,6 +1196,25 @@ pub(crate) async fn mkdir(
         .await
         .map(|_| Json(serde_json::json!({"success": true})))
         .map_err(|e| file_ops_error_response("POST /v1/volumes/{id}/files/mkdir", &vol_id, e))
+}
+
+/// The answer to a folder ZIP that was not begun: 429 when the person has as
+/// many running as one person may, 503 when this core has, 422 when the folder
+/// is past the limits of one ZIP, and otherwise the file API's own.
+fn folder_zip_error_response(
+    volume_id: &VolumeId,
+    e: FolderZipError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let message = e.to_string();
+    let status = match e {
+        FolderZipError::Running(_) => StatusCode::TOO_MANY_REQUESTS,
+        FolderZipError::Full => StatusCode::SERVICE_UNAVAILABLE,
+        FolderZipError::TooLarge { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        FolderZipError::File(e) => {
+            return file_ops_error_response("GET /v1/volumes/{id}/files/zip", volume_id, e)
+        }
+    };
+    (status, Json(serde_json::json!({"error": message})))
 }
 
 /// The answer to a move that moved nothing: 409 when something is at its
@@ -1818,6 +1886,98 @@ mod tests {
             for leak in ["http://", "/aegis/", "aegis-storage"] {
                 assert!(!text.contains(leak), "the 500 body names {leak}: {text}");
             }
+        }
+    }
+
+    /// ITEM-469: a download that takes nothing lets its ZIP go, and does not
+    /// end as a whole one when it is read again.
+    #[tokio::test]
+    async fn a_stalled_zip_download_is_broken_off() {
+        let place = Arc::new(());
+        let taken = place.clone();
+        let parts = futures::stream::repeat_with(move || {
+            let _taken = &taken;
+            Ok(axum::body::Bytes::from(vec![7u8; ZIP_PIECE_BYTES]))
+        });
+        let body = body_that_must_move(parts, std::time::Duration::from_millis(50));
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while Arc::strong_count(&place) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the stalled download keeps its place");
+
+        let mut pieces = body.into_data_stream();
+        let mut broken_off = false;
+        while let Some(piece) = pieces.next().await {
+            broken_off = piece.is_err();
+            if broken_off {
+                break;
+            }
+        }
+        assert!(broken_off, "the ZIP broken off ended as a whole one");
+    }
+
+    /// ITEM-469: a slow download goes on, though it takes longer as a whole
+    /// than a stalled one may.
+    #[tokio::test]
+    async fn a_slow_zip_download_that_moves_comes_whole() {
+        let sent: Vec<u8> = (0..6 * ZIP_PIECE_BYTES + 5)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let part = axum::body::Bytes::from(sent.clone());
+        let body = body_that_must_move(
+            futures::stream::iter([Ok(part)]),
+            std::time::Duration::from_secs(1),
+        );
+
+        let mut pieces = body.into_data_stream();
+        let mut received = Vec::new();
+        while let Some(piece) = pieces.next().await {
+            received.extend(piece.expect("the slow download was broken off"));
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(received == sent, "the ZIP came out changed");
+    }
+
+    /// ITEM-469: each refusal of a folder ZIP has its own status and says what
+    /// the person can do.
+    #[test]
+    fn a_refused_folder_zip_answers_with_its_sentence() {
+        let id = VolumeId(Uuid::nil());
+        let missing = FileOperationsError::NotFound("/papers".to_string());
+        let too_large = FolderZipError::TooLarge {
+            entries: 50_000,
+            path_bytes: 16_777_216,
+        };
+        for (refusal, status, says) in [
+            (
+                FolderZipError::Running(2),
+                StatusCode::TOO_MANY_REQUESTS,
+                "wait until one of them is finished",
+            ),
+            (
+                FolderZipError::Full,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "try again in a few minutes",
+            ),
+            (
+                too_large,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "at most 50000 files and folders",
+            ),
+            (
+                FolderZipError::File(missing),
+                StatusCode::NOT_FOUND,
+                "not found: /papers",
+            ),
+        ] {
+            let (answered, Json(body)) = folder_zip_error_response(&id, refusal);
+            let said = body["error"].as_str().unwrap_or_default();
+            assert_eq!(answered, status, "{said}");
+            assert!(said.contains(says), "{said}");
         }
     }
 

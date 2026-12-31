@@ -3,16 +3,22 @@
 //! A folder of a person's volume as one ZIP file (AEGIS ADR-079 SD3;
 //! aegis-architecture ITEM-97).
 //!
-//! The ZIP is made while it is sent: a folder is listed when its turn comes
-//! and a file is read a part at a time, so neither the folder nor any file of
-//! it is ever whole in memory. All that is kept is one line per entry, which
-//! the format wants again at its end. The files are stored as they are, not
+//! The folder is listed first, with all that is below it, so that one past
+//! the limits is refused before anything is sent. Then the ZIP is made while
+//! it is sent: a file is read a part at a time, so neither the folder nor any
+//! file of it is ever whole in memory. All that is kept is one line per entry,
+//! which the format wants again at its end; [`ZipLimits`] bounds how many
+//! lines, and how many ZIPs are made at once (ITEM-469). The files are stored as they are, not
 //! compressed: that keeps the work small, and most large files are compressed
 //! already. A file's checksum is only known once it was read, so it follows
 //! the file (the format's data descriptor), and what passes 4 GB is written in
 //! the format's 64-bit fields (Zip64).
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
 use chrono::{DateTime, Datelike, Timelike, Utc};
+use parking_lot::Mutex;
 
 use super::{Expected, FileOperationsError, FileOperationsService};
 use crate::domain::fsal::FsalError;
@@ -23,20 +29,140 @@ use crate::domain::volume::{Volume, VolumeId};
 /// The most bytes read from storage at once.
 const PART_BYTES: u64 = 2 * 1024 * 1024;
 
+/// How many ZIPs are made at once, and how much one may hold.
+#[derive(Debug, Clone, Copy)]
+struct ZipLimits {
+    /// ZIPs at once for one person, whichever workspace they act in.
+    per_person: usize,
+    /// ZIPs at once on this core, whoever they are for.
+    per_core: usize,
+    /// The files and folders in one ZIP. It stays clearly below the 100,000
+    /// entries SeaweedFS lists of one folder, so that a listing of that
+    /// length is past the limit.
+    entries: usize,
+    /// The length of all their paths together, which the ZIP keeps until its
+    /// end.
+    path_bytes: usize,
+}
+
+impl Default for ZipLimits {
+    fn default() -> Self {
+        Self {
+            per_person: 2,
+            per_core: 32,
+            entries: 50_000,
+            path_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+/// Why [`FileOperationsService::open_folder`] began no ZIP.
+#[derive(Debug, thiserror::Error)]
+pub enum FolderZipError {
+    /// The person has as many ZIPs running as one person may.
+    #[error(
+        "{0} folders are being downloaded for you already: wait until one of them is finished, then try again"
+    )]
+    Running(usize),
+    /// This core makes as many ZIPs as it may.
+    #[error("too many folders are being downloaded at the moment: try again in a few minutes")]
+    Full,
+    /// The folder holds more than one ZIP may.
+    #[error(
+        "the folder is too large for one download: at most {entries} files and folders, their paths together no longer than {path_bytes} bytes; download a smaller folder"
+    )]
+    TooLarge { entries: usize, path_bytes: usize },
+    #[error(transparent)]
+    File(#[from] FileOperationsError),
+}
+
+/// The ZIPs being made, counted for each person by their subject.
+#[derive(Default)]
+pub(super) struct FolderZips {
+    limits: ZipLimits,
+    running: Mutex<HashMap<String, usize>>,
+}
+
+impl FolderZips {
+    /// A place for one more ZIP of `person`, held until it is dropped.
+    fn place(self: &Arc<Self>, person: &str) -> Result<ZipPlace, FolderZipError> {
+        let mut running = self.running.lock();
+        let own = running.get(person).copied().unwrap_or(0);
+        if own >= self.limits.per_person {
+            return Err(FolderZipError::Running(own));
+        }
+        if running.values().sum::<usize>() >= self.limits.per_core {
+            return Err(FolderZipError::Full);
+        }
+        running.insert(person.to_string(), own + 1);
+        Ok(ZipPlace {
+            zips: self.clone(),
+            person: person.to_string(),
+        })
+    }
+}
+
+/// One of a person's places. The ZIP owns it, so it is given back however the
+/// download ends: at its end, at an error, or when the person closes the page.
+struct ZipPlace {
+    zips: Arc<FolderZips>,
+    person: String,
+}
+
+impl Drop for ZipPlace {
+    fn drop(&mut self) {
+        let mut running = self.zips.running.lock();
+        let left = running.get(&self.person).copied().unwrap_or(0);
+        if left > 1 {
+            running.insert(self.person.clone(), left - 1);
+        } else {
+            running.remove(&self.person);
+        }
+    }
+}
+
+/// What one ZIP holds so far, against its limits.
+struct Held {
+    limits: ZipLimits,
+    entries: usize,
+    path_bytes: usize,
+}
+
+impl Held {
+    fn add(&mut self, path: &str) -> Result<(), FolderZipError> {
+        self.entries += 1;
+        self.path_bytes += path.len();
+        if self.entries > self.limits.entries || self.path_bytes > self.limits.path_bytes {
+            return Err(FolderZipError::TooLarge {
+                entries: self.limits.entries,
+                path_bytes: self.limits.path_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// An entry found below the ZIP's folder.
+struct Found {
+    /// Its path below the ZIP's folder; starts with `/`.
+    below: String,
+    /// It was listed as a folder, so what it holds was found with it.
+    is_folder: bool,
+}
+
 /// A folder being sent as a ZIP ([`FileOperationsService::next_of_zip`]).
 pub struct FolderZip {
     volume: Volume,
     owner: String,
     /// The folder's path, "" for the volume's root.
     root: String,
-    /// The folders still to list, as paths below `root` that start with `/`.
-    folders: Vec<String>,
-    /// The folder listed last, and what of it is still to send.
-    folder: String,
-    entries: Vec<DirEntry>,
+    /// What is still to send, each folder before what it holds.
+    found: VecDeque<Found>,
+    held: Held,
     file: Option<FileInZip>,
     zip: ZipFormat,
     ended: bool,
+    _place: ZipPlace,
 }
 
 /// The file being sent.
@@ -48,41 +174,105 @@ struct FileInZip {
 }
 
 impl FileOperationsService {
-    /// The folder at `path`, to be sent as a ZIP.
+    /// The folder at `path`, to be sent as a ZIP. It is listed whole here, so
+    /// a folder past the limits is refused before the first byte.
     pub async fn open_folder(
         &self,
         volume_id: &VolumeId,
         tenant_id: &TenantId,
         owner: &str,
         path: &str,
-    ) -> Result<FolderZip, FileOperationsError> {
+    ) -> Result<FolderZip, FolderZipError> {
         let volume = self
             .fsal
             .authorize_for_user(tenant_id, owner, volume_id)
-            .await?;
+            .await
+            .map_err(FileOperationsError::from)?;
         self.sanitize_and_resolve(path, &volume)?;
         match self.fsal.getattr_for_user(&volume, path).await {
             Ok(attrs) if attrs.file_type != FileType::Directory => {
-                return Err(FileOperationsError::NotADirectory(path.to_string()));
+                return Err(FileOperationsError::NotADirectory(path.to_string()).into());
             }
             Ok(_) => {}
             Err(e) => {
                 return Err(self
                     .fsal_failure(path, &volume, Expected::Directory, e)
-                    .await)
+                    .await
+                    .into())
             }
         }
+        let place = self.zips.place(owner)?;
+        let root = self.sanitize(path)?.trim_end_matches('/').to_string();
+        let mut held = Held {
+            limits: self.zips.limits,
+            entries: 0,
+            path_bytes: 0,
+        };
+        let found = self
+            .find_below(&volume, owner, &root, String::new(), &mut held)
+            .await?;
         Ok(FolderZip {
             volume,
             owner: owner.to_string(),
-            root: self.sanitize(path)?.trim_end_matches('/').to_string(),
-            folders: vec![String::new()],
-            folder: String::new(),
-            entries: Vec::new(),
+            root,
+            found,
+            held,
             file: None,
             zip: ZipFormat::default(),
             ended: false,
+            _place: place,
         })
+    }
+
+    /// All that is below `folder`, itself a path below `root`: each folder
+    /// before what it holds. An error once `held` is past its limits. One
+    /// folder is listed at a time: a listing is whole in memory before it can
+    /// be counted.
+    async fn find_below(
+        &self,
+        volume: &Volume,
+        owner: &str,
+        root: &str,
+        folder: String,
+        held: &mut Held,
+    ) -> Result<VecDeque<Found>, FolderZipError> {
+        let mut found = VecDeque::new();
+        let mut folders = vec![folder];
+        while let Some(folder) = folders.pop() {
+            let entries = self.listing_for_zip(volume, owner, root, &folder).await?;
+            for entry in entries {
+                let below = format!("{folder}/{}", entry.name);
+                held.add(&below)?;
+                let is_folder = entry.file_type == FileType::Directory;
+                if is_folder {
+                    folders.push(below.clone());
+                }
+                found.push_back(Found { below, is_folder });
+            }
+        }
+        Ok(found)
+    }
+
+    /// What `folder`, a path below `root`, holds: nothing when it was deleted
+    /// since it was found.
+    async fn listing_for_zip(
+        &self,
+        volume: &Volume,
+        owner: &str,
+        root: &str,
+        folder: &str,
+    ) -> Result<Vec<DirEntry>, FileOperationsError> {
+        let path = match format!("{root}{folder}") {
+            path if path.is_empty() => "/".to_string(),
+            path => path,
+        };
+        match self.fsal.readdir_for_user(volume, owner, &path).await {
+            Ok(entries) => Ok(entries),
+            Err(e) if is_missing(&e) => Ok(Vec::new()),
+            Err(e) => Err(self
+                .fsal_failure(&path, volume, Expected::Directory, e)
+                .await),
+        }
     }
 
     /// The next bytes of `zip`, `None` after its last. What was deleted since
@@ -106,8 +296,7 @@ impl FileOperationsService {
                 return Ok(Some(part));
             }
 
-            if let Some(entry) = zip.entries.pop() {
-                let below = format!("{}/{}", zip.folder, entry.name);
+            if let Some(Found { below, is_folder }) = zip.found.pop_front() {
                 let path = format!("{}{below}", zip.root);
                 let attrs = match self.fsal.getattr_for_user(&zip.volume, &path).await {
                     Ok(attrs) => attrs,
@@ -120,7 +309,19 @@ impl FileOperationsService {
                 let name = &below[1..];
                 if attrs.file_type == FileType::Directory {
                     let bytes = zip.zip.folder(name, modified);
-                    zip.folders.push(below);
+                    if !is_folder {
+                        // A link to a folder is listed as a file, and a file
+                        // may have become a folder: what it holds is found
+                        // now, and counts as the rest does.
+                        let more = self
+                            .find_below(&zip.volume, &zip.owner, &zip.root, below, &mut zip.held)
+                            .await
+                            .map_err(|e| match e {
+                                FolderZipError::File(e) => e,
+                                e => FileOperationsError::Fsal(e.to_string()),
+                            })?;
+                        zip.found.extend(more);
+                    }
                     return Ok(Some(bytes));
                 }
                 let bytes = zip.zip.start_file(name, modified, attrs.size);
@@ -131,26 +332,6 @@ impl FileOperationsService {
                     crc: 0,
                 });
                 return Ok(Some(bytes));
-            }
-
-            if let Some(folder) = zip.folders.pop() {
-                let path = match format!("{}{folder}", zip.root) {
-                    path if path.is_empty() => "/".to_string(),
-                    path => path,
-                };
-                let listed = self
-                    .fsal
-                    .readdir_for_user(&zip.volume, &zip.owner, &path)
-                    .await;
-                match listed {
-                    Ok(entries) => zip.entries = entries,
-                    Err(e) if is_missing(&e) => {}
-                    Err(e) => {
-                        return Err(self.zip_failure(zip, &path, Expected::Directory, e).await)
-                    }
-                }
-                zip.folder = folder;
-                continue;
             }
 
             if zip.ended {
@@ -315,7 +496,10 @@ impl ZipFormat {
 
     /// The end of the ZIP: a line for each entry, and where they start.
     fn end(&mut self) -> Vec<u8> {
-        let mut bytes = Vec::new();
+        // A line's fixed fields and its 64-bit ones, then what ends the ZIP:
+        // reserved at once, so a long list is not copied while it grows.
+        let lines = self.entries.iter().map(|entry| entry.name.len() + 46 + 28);
+        let mut bytes = Vec::with_capacity(lines.sum::<usize>() + 98);
         for entry in &self.entries {
             let mut wide = Vec::new();
             let mut narrow = |value: u64| {
@@ -431,9 +615,8 @@ fn crc32(crc: u32, data: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::Arc;
 
     use async_trait::async_trait;
 
@@ -448,6 +631,7 @@ mod tests {
     use crate::infrastructure::storage::LocalHostStorageProvider;
 
     const OWNER: &str = "u-item-97-zip";
+    const ANOTHER: &str = "u-item-469-another";
 
     struct NoEvents;
 
@@ -456,10 +640,30 @@ mod tests {
         async fn publish_storage_event(&self, _: StorageEvent) {}
     }
 
+    /// A volume of `owner` in `tenant`, in this machine's `/hosts/<id>`.
+    fn a_volume(tenant: &TenantId, owner: &str) -> Volume {
+        let id = VolumeId::new();
+        let mut volume = Volume::new(
+            "papers".to_string(),
+            tenant.clone(),
+            StorageClass::persistent(),
+            VolumeBackend::HostPath {
+                path: PathBuf::from(format!("/hosts/{id}")),
+            },
+            1024,
+            VolumeOwnership::persistent(owner),
+        )
+        .unwrap();
+        volume.id = id;
+        volume.mark_available().unwrap();
+        volume
+    }
+
     /// A person's volume in a directory of this machine.
     struct Person {
         _dir: tempfile::TempDir,
         root: PathBuf,
+        volumes: Arc<InMemoryVolumeRepository>,
         volume: VolumeId,
         tenant: TenantId,
         service: FileOperationsService,
@@ -469,27 +673,15 @@ mod tests {
         async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let tenant = TenantId::for_consumer_user(OWNER).unwrap();
-            let id = VolumeId::new();
-            let mut volume = Volume::new(
-                "papers".to_string(),
-                tenant.clone(),
-                StorageClass::persistent(),
-                VolumeBackend::HostPath {
-                    path: PathBuf::from(format!("/hosts/{id}")),
-                },
-                1024,
-                VolumeOwnership::persistent(OWNER),
-            )
-            .unwrap();
-            volume.id = id;
-            volume.mark_available().unwrap();
+            let volume = a_volume(&tenant, OWNER);
+            let id = volume.id;
             let volumes = Arc::new(InMemoryVolumeRepository::new());
             volumes.save(&volume).await.unwrap();
             let root = dir.path().join(format!("hosts/{id}"));
             std::fs::create_dir_all(root.join("Müller 1/leer")).unwrap();
             let fsal = Arc::new(AegisFSAL::new(
                 Arc::new(LocalHostStorageProvider::new(dir.path()).unwrap()),
-                volumes as Arc<dyn VolumeRepository>,
+                volumes.clone() as Arc<dyn VolumeRepository>,
                 Arc::new(parking_lot::RwLock::new(HashMap::new())),
                 Arc::new(NoEvents),
             ));
@@ -501,16 +693,34 @@ mod tests {
             Self {
                 _dir: dir,
                 root,
+                volumes,
                 volume: id,
                 tenant,
                 service,
             }
         }
 
-        async fn open(&self, path: &str) -> Result<FolderZip, FileOperationsError> {
+        /// The same person, with other limits.
+        fn with_limits(mut self, limits: ZipLimits) -> Self {
+            self.service.zips = Arc::new(FolderZips {
+                limits,
+                ..FolderZips::default()
+            });
+            self
+        }
+
+        async fn open(&self, path: &str) -> Result<FolderZip, FolderZipError> {
             self.service
                 .open_folder(&self.volume, &self.tenant, OWNER, path)
                 .await
+        }
+
+        /// Another, empty volume beside this one, of `owner` in `tenant`.
+        async fn further_volume(&self, tenant: &TenantId, owner: &str) -> VolumeId {
+            let volume = a_volume(tenant, owner);
+            std::fs::create_dir_all(self.root.with_file_name(volume.id.to_string())).unwrap();
+            self.volumes.save(&volume).await.unwrap();
+            volume.id
         }
 
         /// The ZIP of the folder at `path`, and its longest single part.
@@ -622,18 +832,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_person_makes_two_zips_at_once_and_another_person_still_gets_one() {
+        let person = Person::new().await;
+        let tenant = TenantId::for_consumer_user(ANOTHER).unwrap();
+        let volume = person.further_volume(&tenant, ANOTHER).await;
+        let _first = person.open("/").await.unwrap();
+        let _second = person.open("/").await.unwrap();
+
+        let third = person.open("/").await.err().expect("a third ZIP was begun");
+
+        let said = third.to_string();
+        assert!(
+            said.contains("wait until one of them is finished"),
+            "{said}"
+        );
+        let service = &person.service;
+        let others = service.open_folder(&volume, &tenant, ANOTHER, "/").await;
+        assert!(others.is_ok(), "another person waits: {:?}", others.err());
+    }
+
+    #[tokio::test]
+    async fn a_download_dropped_half_way_gives_its_place_back() {
+        let person = Person::new().await;
+        let mut first = person.open("/").await.unwrap();
+        let _second = person.open("/").await.unwrap();
+        let part = person.service.next_of_zip(&mut first).await.unwrap();
+        assert!(part.is_some());
+        assert!(person.open("/").await.is_err(), "a third ZIP was begun");
+
+        drop(first);
+
+        let next = person.open("/").await;
+        assert!(next.is_ok(), "the place is still taken: {:?}", next.err());
+    }
+
+    #[tokio::test]
+    async fn two_workspaces_of_one_person_share_the_places() {
+        let person = Person::new().await;
+        let workspace = TenantId::for_consumer_user("u-item-469-workspace").unwrap();
+        let volume = person.further_volume(&workspace, OWNER).await;
+        let service = &person.service;
+        let there = || service.open_folder(&volume, &workspace, OWNER, "/");
+        let _here = person.open("/").await.unwrap();
+        let _there = there().await.unwrap();
+
+        assert!(person.open("/").await.is_err(), "a third ZIP was begun");
+        assert!(there().await.is_err(), "a third ZIP was begun there");
+    }
+
+    #[tokio::test]
+    async fn the_core_makes_only_so_many_zips_at_once() {
+        let person = Person::new().await.with_limits(ZipLimits {
+            per_core: 1,
+            ..ZipLimits::default()
+        });
+        let tenant = TenantId::for_consumer_user(ANOTHER).unwrap();
+        let volume = person.further_volume(&tenant, ANOTHER).await;
+        let service = &person.service;
+        let another = || service.open_folder(&volume, &tenant, ANOTHER, "/");
+        let running = person.open("/").await.unwrap();
+
+        let refused = another().await.err();
+
+        assert!(matches!(refused, Some(FolderZipError::Full)), "{refused:?}");
+        drop(running);
+        assert!(another().await.is_ok(), "the core's place is still taken");
+    }
+
+    /// SeaweedFS lists at most 100,000 entries of a folder: a listing of that
+    /// length must be past the limit.
+    #[test]
+    fn a_listing_as_long_as_the_storage_gives_is_past_the_limit() {
+        let mut held = Held {
+            limits: ZipLimits::default(),
+            entries: 0,
+            path_bytes: 0,
+        };
+        let refused = (0..100_000).any(|n| held.add(&format!("/{n}")).is_err());
+
+        assert!(refused, "the longest listing is within the limit");
+    }
+
+    #[tokio::test]
+    async fn a_folder_past_a_limit_is_refused_before_its_first_byte() {
+        // Below "/Müller 1": "/leer", "/leer/a.txt" and "/b.txt", 22 bytes.
+        for (limits, fits) in [((3, 22), true), ((2, 22), false), ((3, 21), false)] {
+            let (entries, path_bytes) = limits;
+            let person = Person::new().await.with_limits(ZipLimits {
+                entries,
+                path_bytes,
+                ..ZipLimits::default()
+            });
+            std::fs::write(person.root.join("Müller 1/leer/a.txt"), b"a").unwrap();
+            std::fs::write(person.root.join("Müller 1/b.txt"), b"b").unwrap();
+
+            // More often than a person has places: a refusal keeps none.
+            for _ in 0..3 {
+                let refused = person.open("/Müller 1").await.err();
+                assert_eq!(refused.is_none(), fits, "{limits:?}: {refused:?}");
+                if let Some(refused) = refused {
+                    let said = refused.to_string();
+                    let limit = format!("at most {entries} files and folders");
+                    assert!(said.contains(&limit), "{said}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_became_a_folder_comes_whole_or_breaks_the_zip_off() {
+        for (entries, fits) in [(2, true), (1, false)] {
+            let person = Person::new().await.with_limits(ZipLimits {
+                entries,
+                ..ZipLimits::default()
+            });
+            let path = person.root.join("Müller 1/leer/a");
+            std::fs::write(&path, b"a file").unwrap();
+            let mut zip = person.open("/Müller 1/leer").await.unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("b.txt"), b"b").unwrap();
+
+            let mut bytes = Vec::new();
+            let ended = loop {
+                match person.service.next_of_zip(&mut zip).await {
+                    Ok(Some(part)) => bytes.extend(part),
+                    Ok(None) => break true,
+                    Err(_) => break false,
+                }
+            };
+
+            assert_eq!(ended, fits, "with at most {entries} entries");
+            if fits {
+                let held = unpacked(&bytes);
+                assert_eq!(held.keys().collect::<Vec<_>>(), ["a/", "a/b.txt"]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn only_a_folder_that_is_there_comes_as_a_zip() {
         let person = Person::new().await;
         std::fs::write(person.root.join("b.txt"), b"b").unwrap();
 
         let file = person.open("/b.txt").await.err();
         assert!(
-            matches!(file, Some(FileOperationsError::NotADirectory(_))),
+            matches!(
+                file,
+                Some(FolderZipError::File(FileOperationsError::NotADirectory(_)))
+            ),
             "{file:?}"
         );
         let missing = person.open("/c").await.err();
         assert!(
-            matches!(missing, Some(FileOperationsError::NotFound(_))),
+            matches!(
+                missing,
+                Some(FolderZipError::File(FileOperationsError::NotFound(_)))
+            ),
             "{missing:?}"
         );
     }

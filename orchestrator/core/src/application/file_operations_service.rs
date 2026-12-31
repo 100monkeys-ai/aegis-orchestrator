@@ -160,7 +160,8 @@ impl From<FsalError> for FileOperationsError {
 
 mod folder_zip;
 
-pub use folder_zip::FolderZip;
+use folder_zip::FolderZips;
+pub use folder_zip::{FolderZip, FolderZipError};
 
 /// What a call expected at the caller's path. It decides how a storage
 /// failure there is answered: from the kind of the entry storage holds, read
@@ -188,6 +189,8 @@ pub struct FileOperationsService {
     /// The agents whose manifest names the volume an execution mounted at
     /// `/workspace` (I8, P2).
     agents: Arc<dyn AgentRepository>,
+    /// The folder ZIPs being made on this core.
+    zips: Arc<FolderZips>,
 }
 
 impl FileOperationsService {
@@ -201,6 +204,7 @@ impl FileOperationsService {
             path_sanitizer: PathSanitizer::new(),
             executions,
             agents,
+            zips: Arc::default(),
         }
     }
 
