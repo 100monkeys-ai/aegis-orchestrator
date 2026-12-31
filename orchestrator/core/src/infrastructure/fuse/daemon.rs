@@ -2376,19 +2376,13 @@ mod handle_tests {
         async fn publish_storage_event(&self, _: StorageEvent) {}
     }
 
-    /// The orchestrator's volume registry as the FSAL reads it: the workflow
+    /// The orchestrator's volume registry as the FSAL reads it: the execution
     /// a volume was registered for.
-    struct Registered(Option<(VolumeId, uuid::Uuid)>);
+    struct Registered(Option<(VolumeId, ExecutionId)>);
 
     impl VolumeContextLookup for Registered {
-        fn lookup_workflow_execution_id(&self, volume_id: VolumeId) -> Option<uuid::Uuid> {
-            self.0
-                .filter(|(registered, _)| *registered == volume_id)
-                .map(|(_, workflow)| workflow)
-        }
-
-        fn holds_registration(&self, _volume_id: VolumeId, _execution_id: ExecutionId) -> bool {
-            false
+        fn holds_registration(&self, volume_id: VolumeId, execution_id: ExecutionId) -> bool {
+            self.0 == Some((volume_id, execution_id))
         }
     }
 
@@ -2414,7 +2408,7 @@ mod handle_tests {
         /// `workflow_execution_id`, as the runtime's mount request names them.
         fn new(
             ownership: VolumeOwnership,
-            registered: Option<uuid::Uuid>,
+            registered: Option<ExecutionId>,
             execution_id: ExecutionId,
             workflow_execution_id: Option<uuid::Uuid>,
         ) -> Self {
@@ -2456,7 +2450,7 @@ mod handle_tests {
                     Arc::new(NoEvents),
                 )
                 .with_volume_context_lookup(Arc::new(Registered(
-                    registered.map(|workflow| (volume_id, workflow)),
+                    registered.map(|execution| (volume_id, execution)),
                 ))),
             );
 
@@ -2557,15 +2551,15 @@ mod handle_tests {
         );
     }
 
-    /// The workflow's workspace, owned by the workflow and registered for it,
-    /// still reads through a step's mount.
+    /// The workflow's workspace, owned by the workflow and registered for the
+    /// step, still reads through the step's mount.
     #[test]
     fn a_workflow_steps_mount_reads_what_fs_write_wrote_to_the_workflows_workspace() {
         let step = ExecutionId::new();
         let workflow = uuid::Uuid::new_v4();
         let fixture = Fixture::new(
             VolumeOwnership::workflow(workflow),
-            Some(workflow),
+            Some(step),
             step,
             Some(workflow),
         );

@@ -2665,6 +2665,19 @@ impl FsalGrpcService {
     pub fn new(fsal: Arc<crate::domain::fsal::AegisFSAL>) -> Self {
         Self { fsal }
     }
+
+    /// The path rules a call is held to: its execution's registration of the
+    /// volume, where it holds one, and the request's own otherwise
+    /// ([`crate::domain::fsal::AegisFSAL::policy_for`]).
+    fn policy(
+        &self,
+        volume_id: crate::domain::volume::VolumeId,
+        execution_id: crate::domain::execution::ExecutionId,
+        asked: Option<crate::infrastructure::aegis_runtime_proto::FsalAccessPolicy>,
+    ) -> crate::domain::fsal::FsalAccessPolicy {
+        self.fsal
+            .policy_for(volume_id, execution_id, proto_to_fsal_policy(asked))
+    }
 }
 
 /// FsalService.Sync (fsync): the execution, volume and workflow execution
@@ -2874,7 +2887,7 @@ impl FsalServiceTrait for FsalGrpcService {
             resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
         let volume_id =
             crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
-        let policy = proto_to_fsal_policy(req.policy);
+        let policy = self.policy(volume_id, execution_id, req.policy);
 
         let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
 
@@ -2912,7 +2925,7 @@ impl FsalServiceTrait for FsalGrpcService {
             resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
         let volume_id =
             crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
-        let policy = proto_to_fsal_policy(req.policy);
+        let policy = self.policy(volume_id, execution_id, req.policy);
 
         let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
         let handle = if let Some(wf_uuid) = wf_id {
@@ -2939,7 +2952,7 @@ impl FsalServiceTrait for FsalGrpcService {
             resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
         let volume_id =
             crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
-        let policy = proto_to_fsal_policy(req.policy);
+        let policy = self.policy(volume_id, execution_id, req.policy);
 
         let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
         let handle = if let Some(wf_uuid) = wf_id {
@@ -2968,7 +2981,7 @@ impl FsalServiceTrait for FsalGrpcService {
             resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
         let volume_id =
             crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
-        let policy = proto_to_fsal_policy(req.policy);
+        let policy = self.policy(volume_id, execution_id, req.policy);
 
         let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
         let handle = if let Some(wf_uuid) = wf_id {
@@ -2994,7 +3007,7 @@ impl FsalServiceTrait for FsalGrpcService {
             resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
         let volume_id =
             crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
-        let policy = proto_to_fsal_policy(req.policy);
+        let policy = self.policy(volume_id, execution_id, req.policy);
 
         let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
         let handle = if let Some(wf_uuid) = wf_id {
@@ -3020,7 +3033,7 @@ impl FsalServiceTrait for FsalGrpcService {
             resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
         let volume_id =
             crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
-        let policy = proto_to_fsal_policy(req.policy);
+        let policy = self.policy(volume_id, execution_id, req.policy);
 
         let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
 
@@ -3056,7 +3069,7 @@ impl FsalServiceTrait for FsalGrpcService {
             resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
         let volume_id =
             crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
-        let policy = proto_to_fsal_policy(req.policy);
+        let policy = self.policy(volume_id, execution_id, req.policy);
 
         let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
 
@@ -3085,7 +3098,7 @@ impl FsalServiceTrait for FsalGrpcService {
             resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
         let volume_id =
             crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
-        let policy = proto_to_fsal_policy(req.policy);
+        let policy = self.policy(volume_id, execution_id, req.policy);
 
         let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
 
@@ -3114,7 +3127,7 @@ impl FsalServiceTrait for FsalGrpcService {
             resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
         let volume_id =
             crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
-        let policy = proto_to_fsal_policy(req.policy);
+        let policy = self.policy(volume_id, execution_id, req.policy);
 
         let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
 
@@ -3143,7 +3156,7 @@ impl FsalServiceTrait for FsalGrpcService {
             resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
         let volume_id =
             crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
-        let policy = proto_to_fsal_policy(req.policy);
+        let policy = self.policy(volume_id, execution_id, req.policy);
 
         let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
 

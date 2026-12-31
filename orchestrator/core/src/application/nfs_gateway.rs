@@ -67,9 +67,8 @@ pub enum NfsGatewayError {
 pub struct VolumeRegistration {
     pub volume_id: VolumeId,
     pub execution_id: ExecutionId,
-    /// Workflow execution ID when this volume is owned by a workflow execution.
-    /// Propagated to `NfsVolumeContext` so FSAL `authorize_inner` can match
-    /// `VolumeOwnership::WorkflowExecution` without mutating DB ownership.
+    /// The workflow run the registration was made in, if any: a step of the
+    /// run may mount the volume by it (`registration_for_step`).
     pub workflow_execution_id: Option<uuid::Uuid>,
     pub container_uid: u32,
     pub container_gid: u32,
@@ -494,13 +493,19 @@ impl Default for NfsVolumeRegistry {
 }
 
 impl VolumeContextLookup for NfsVolumeRegistry {
-    fn lookup_workflow_execution_id(&self, volume_id: VolumeId) -> Option<uuid::Uuid> {
-        self.lookup(volume_id)
-            .and_then(|ctx| ctx.workflow_execution_id)
-    }
-
     fn holds_registration(&self, volume_id: VolumeId, execution_id: ExecutionId) -> bool {
         self.holds(volume_id, execution_id)
+    }
+
+    fn registered_policy(
+        &self,
+        volume_id: VolumeId,
+        execution_id: ExecutionId,
+    ) -> Option<FsalAccessPolicy> {
+        self.registrations
+            .read()
+            .get(&(volume_id, execution_id))
+            .map(|held| held.context.policy.clone())
     }
 
     fn registration_sequence(&self, volume_id: VolumeId, execution_id: ExecutionId) -> Option<u64> {

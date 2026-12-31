@@ -49,10 +49,6 @@ impl EventPublisher for NoEvents {
 struct Registered;
 
 impl VolumeContextLookup for Registered {
-    fn lookup_workflow_execution_id(&self, _: VolumeId) -> Option<uuid::Uuid> {
-        None
-    }
-
     fn holds_registration(&self, _: VolumeId, _: ExecutionId) -> bool {
         true
     }

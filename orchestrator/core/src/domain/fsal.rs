@@ -417,10 +417,8 @@ pub struct AegisFSAL {
     path_sanitizer: PathSanitizer,
     /// Event publisher (injected, not owned)
     event_publisher: Arc<dyn EventPublisher>,
-    /// Optional volume context lookup for resolving `VolumeOwnership::WorkflowExecution`.
-    /// When set, `authorize_inner` can match a requesting execution against the
-    /// workflow_execution_id in the NFS volume registry, avoiding DB ownership
-    /// mutations on every ContainerRun step.
+    /// Optional volume registry: the executions that hold a registration of a
+    /// volume, which `grant` admits to a workflow run's or a person's volume.
     volume_context_lookup: Option<Arc<dyn VolumeContextLookup>>,
     /// How long a volume's row, read to authorize an operation of a held
     /// registration, answers later operations of that registration.
@@ -450,17 +448,24 @@ pub trait EventPublisher: Send + Sync {
 
 /// Domain-layer abstraction for querying the NFS volume registry.
 ///
-/// Used by `AegisFSAL::authorize_inner` to resolve `VolumeOwnership::WorkflowExecution`
+/// Used by `AegisFSAL::grant` to resolve `VolumeOwnership::WorkflowExecution`
 /// and `VolumeOwnership::Persistent` without the domain layer depending on the
 /// application layer (`NfsVolumeRegistry`). The application layer provides the
 /// concrete implementation.
 pub trait VolumeContextLookup: Send + Sync {
-    /// Returns the `workflow_execution_id` registered for the given volume, if any.
-    fn lookup_workflow_execution_id(&self, volume_id: VolumeId) -> Option<uuid::Uuid>;
-
     /// Whether the execution holds a registration of the given volume; several
     /// executions may hold one at once.
     fn holds_registration(&self, volume_id: VolumeId, execution_id: ExecutionId) -> bool;
+
+    /// The path rules the execution's registration of the volume was made
+    /// with. `None` when it holds none, or when the lookup keeps no rules.
+    fn registered_policy(
+        &self,
+        _volume_id: VolumeId,
+        _execution_id: ExecutionId,
+    ) -> Option<FsalAccessPolicy> {
+        None
+    }
 
     /// Returns the storage path registered for the given volume, if any: the
     /// root a mount of the volume shows, which for a repository volume is its
@@ -644,10 +649,37 @@ impl AegisFSAL {
         self
     }
 
-    /// Set the volume context lookup for `WorkflowExecution` ownership resolution.
+    /// Set the volume registry `grant` and `policy_for` ask.
     pub fn with_volume_context_lookup(mut self, lookup: Arc<dyn VolumeContextLookup>) -> Self {
         self.volume_context_lookup = Some(lookup);
         self
+    }
+
+    /// The path rules a request of `execution_id` on the volume is held to:
+    /// those of its registration, for a request that names its own. A mount
+    /// may leave out reading or writing altogether, as a read-only one does,
+    /// and names nothing wider. An execution that holds no registration (the
+    /// volume's owner) is held to the rules asked.
+    pub fn policy_for(
+        &self,
+        volume_id: VolumeId,
+        execution_id: ExecutionId,
+        asked: FsalAccessPolicy,
+    ) -> FsalAccessPolicy {
+        let registered = self
+            .volume_context_lookup
+            .as_ref()
+            .and_then(|lookup| lookup.registered_policy(volume_id, execution_id));
+        let Some(mut held) = registered else {
+            return asked;
+        };
+        if asked.read.is_empty() {
+            held.read.clear();
+        }
+        if asked.write.is_empty() {
+            held.write.clear();
+        }
+        held
     }
 
     /// Expose storage provider for direct use by application services (e.g. FileOperationsService)
@@ -857,6 +889,12 @@ impl AegisFSAL {
             return Err(FsalError::VolumeNotAttached(volume_id));
         }
 
+        let registered = || {
+            execution_id
+                .zip(self.volume_context_lookup.as_ref())
+                .is_some_and(|(eid, lookup)| lookup.holds_registration(volume_id, eid))
+        };
+
         // Check execution owns volume
         let is_owner = match &volume.ownership {
             crate::domain::volume::VolumeOwnership::Execution {
@@ -871,21 +909,15 @@ impl AegisFSAL {
                         return Ok(volume);
                     }
                 }
-                // Fallback: check if the requesting execution is registered for this
-                // volume in the NFS volume registry (legacy agent-execution path).
-                self.volume_context_lookup
-                    .as_ref()
-                    .and_then(|lookup| lookup.lookup_workflow_execution_id(volume_id))
-                    .map(|ctx_wf_id| ctx_wf_id == *wf_id)
-                    .unwrap_or(false)
+                // A step or an agent of the run is named by its execution:
+                // admitted while it holds its own registration.
+                registered()
             }
             // A person's persistent volume is open to every execution the
             // orchestrator registered for it (a git clone step, a run that
             // mounts the binding, a judge child beside the agent it judges),
             // each only while its own registration holds.
-            crate::domain::volume::VolumeOwnership::Persistent { .. } => execution_id
-                .zip(self.volume_context_lookup.as_ref())
-                .is_some_and(|(eid, lookup)| lookup.holds_registration(volume_id, eid)),
+            crate::domain::volume::VolumeOwnership::Persistent { .. } => registered(),
         };
 
         if !is_owner {
@@ -3014,19 +3046,15 @@ mod tests {
 
     // ── VolumeOwnership::WorkflowExecution authorize tests ────────────────
 
-    /// Stub implementation of VolumeContextLookup that returns a fixed
-    /// workflow_execution_id for any volume.
+    /// Stub implementation of VolumeContextLookup in which one execution
+    /// holds a registration of any volume.
     struct StubVolumeContextLookup {
-        wf_id: Option<uuid::Uuid>,
+        holder: ExecutionId,
     }
 
     impl VolumeContextLookup for StubVolumeContextLookup {
-        fn lookup_workflow_execution_id(&self, _volume_id: VolumeId) -> Option<uuid::Uuid> {
-            self.wf_id
-        }
-
-        fn holds_registration(&self, _volume_id: VolumeId, _execution_id: ExecutionId) -> bool {
-            false
+        fn holds_registration(&self, _volume_id: VolumeId, execution_id: ExecutionId) -> bool {
+            execution_id == self.holder
         }
     }
 
@@ -3056,8 +3084,7 @@ mod tests {
     }
 
     /// Regression: FSAL must authorize an execution accessing a volume with
-    /// WorkflowExecution ownership when the volume context lookup reports
-    /// a matching workflow_execution_id.
+    /// WorkflowExecution ownership while it holds a registration of it.
     #[tokio::test]
     async fn test_fsal_authorizes_workflow_execution_ownership() {
         use parking_lot::RwLock;
@@ -3070,7 +3097,8 @@ mod tests {
         let repo = Arc::new(InMemoryVolumeRepository::new());
         repo.save(&vol).await.unwrap();
 
-        let lookup = Arc::new(StubVolumeContextLookup { wf_id: Some(wf_id) });
+        let exec_id = ExecutionId::new();
+        let lookup = Arc::new(StubVolumeContextLookup { holder: exec_id });
         let fsal = AegisFSAL::new(
             Arc::new(NoopStorage),
             repo as Arc<dyn crate::domain::repository::VolumeRepository>,
@@ -3079,23 +3107,20 @@ mod tests {
         )
         .with_volume_context_lookup(lookup);
 
-        // Any execution_id should be authorized as long as the volume context
-        // lookup returns a matching workflow_execution_id.
-        let exec_id = ExecutionId::new();
         let result = fsal.authorize_inner(Some(exec_id), None, vol_id).await;
         assert!(
             result.is_ok(),
             "execution should be authorized for WorkflowExecution volume \
-             when volume context lookup matches: {:?}",
+             while it holds a registration: {:?}",
             result
         );
     }
 
     /// Regression: FSAL must deny an execution accessing a volume with
-    /// WorkflowExecution ownership when the volume context lookup reports
-    /// a different workflow_execution_id.
+    /// WorkflowExecution ownership when only another execution holds a
+    /// registration of it.
     #[tokio::test]
-    async fn test_fsal_denies_workflow_execution_ownership_mismatch() {
+    async fn test_fsal_denies_an_execution_not_registered_for_the_runs_volume() {
         use parking_lot::RwLock;
         use std::collections::HashMap;
 
@@ -3106,10 +3131,8 @@ mod tests {
         let repo = Arc::new(InMemoryVolumeRepository::new());
         repo.save(&vol).await.unwrap();
 
-        // Volume context reports a *different* workflow_execution_id
-        let wrong_wf_id = uuid::Uuid::new_v4();
         let lookup = Arc::new(StubVolumeContextLookup {
-            wf_id: Some(wrong_wf_id),
+            holder: ExecutionId::new(),
         });
         let fsal = AegisFSAL::new(
             Arc::new(NoopStorage),
@@ -3123,7 +3146,7 @@ mod tests {
         let result = fsal.authorize_inner(Some(exec_id), None, vol_id).await;
         assert!(
             matches!(result, Err(FsalError::UnauthorizedAccess { .. })),
-            "mismatched workflow_execution_id should deny access: {:?}",
+            "an execution without a registration should be denied: {:?}",
             result
         );
     }
@@ -3287,10 +3310,6 @@ mod tests {
     }
 
     impl VolumeContextLookup for Registered {
-        fn lookup_workflow_execution_id(&self, _volume_id: VolumeId) -> Option<uuid::Uuid> {
-            None
-        }
-
         fn holds_registration(&self, _volume_id: VolumeId, execution_id: ExecutionId) -> bool {
             execution_id == self.execution_id
         }
@@ -4495,9 +4514,6 @@ mod tests {
     }
 
     impl VolumeContextLookup for Registrations {
-        fn lookup_workflow_execution_id(&self, _volume_id: VolumeId) -> Option<uuid::Uuid> {
-            None
-        }
         fn holds_registration(&self, volume_id: VolumeId, execution_id: ExecutionId) -> bool {
             self.held.lock().contains_key(&(volume_id, execution_id))
         }

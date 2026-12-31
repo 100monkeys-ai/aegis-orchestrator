@@ -10,6 +10,11 @@
 //! persistent volume, and only while that registration holds; every other
 //! execution, and every unregistered persistent volume, is refused.
 //!
+//! A volume a workflow run owns is held to the same rule: the run itself, and
+//! each execution holding a registration of the volume. Through the file
+//! service the mounts call, a registered execution is held to the path rules
+//! it was registered with.
+//!
 //! The calls go through `AegisFSAL::create_directory`, the path a FUSE
 //! `mkdir` takes (the clone's `could not create work tree dir` was this call
 //! refused).
@@ -29,8 +34,13 @@ use aegis_orchestrator_core::domain::repository::VolumeRepository;
 use aegis_orchestrator_core::domain::volume::{
     FilerEndpoint, StorageClass, TenantId, Volume, VolumeBackend, VolumeId, VolumeOwnership,
 };
+use aegis_orchestrator_core::infrastructure::aegis_runtime_proto::fsal_service_server::FsalService;
+use aegis_orchestrator_core::infrastructure::aegis_runtime_proto::{
+    FsalAccessPolicy as ProtoPolicy, FsalMutateRequest, FsalReaddirRequest,
+};
 use aegis_orchestrator_core::infrastructure::repositories::InMemoryVolumeRepository;
 use aegis_orchestrator_core::infrastructure::storage::LocalHostStorageProvider;
+use aegis_orchestrator_core::presentation::grpc::server::FsalGrpcService;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -51,16 +61,21 @@ fn all_paths() -> FsalAccessPolicy {
     }
 }
 
-/// A person's persistent volume, the registry, and the FSAL reading it.
+/// One volume, the registry, and the FSAL reading it.
 struct Fixture {
     _root: tempfile::TempDir,
     volume_id: VolumeId,
     registry: NfsVolumeRegistry,
-    fsal: AegisFSAL,
+    fsal: Arc<AegisFSAL>,
 }
 
 impl Fixture {
+    /// Over a person's persistent volume.
     async fn new() -> Self {
+        Self::owned_by(VolumeOwnership::persistent("alice")).await
+    }
+
+    async fn owned_by(ownership: VolumeOwnership) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut volume = Volume::new(
             "git-repo-binding".to_string(),
@@ -71,7 +86,7 @@ impl Fixture {
                 remote_path: "/binding".to_string(),
             },
             500 * 1024 * 1024,
-            VolumeOwnership::persistent("alice"),
+            ownership,
         )
         .unwrap();
         volume.mark_available().unwrap();
@@ -93,20 +108,30 @@ impl Fixture {
             _root: root,
             volume_id,
             registry,
-            fsal,
+            fsal: Arc::new(fsal),
         }
     }
 
     /// Registers `execution_id` for the volume, as the clone step does.
     fn register(&self, execution_id: ExecutionId) {
+        self.register_in(execution_id, None, FsalAccessPolicy::default());
+    }
+
+    /// Registers `execution_id`, of the workflow run `run`, with `policy`.
+    fn register_in(
+        &self,
+        execution_id: ExecutionId,
+        run: Option<uuid::Uuid>,
+        policy: FsalAccessPolicy,
+    ) {
         self.registry.register(VolumeRegistration {
             volume_id: self.volume_id,
             execution_id,
-            workflow_execution_id: None,
+            workflow_execution_id: run,
             run_repository: None,
             container_uid: 0,
             container_gid: 0,
-            policy: FsalAccessPolicy::default(),
+            policy,
             mount_point: PathBuf::from("/workspace"),
             remote_path: "/binding".to_string(),
         });
@@ -180,4 +205,111 @@ async fn admission_ends_when_the_registration_is_removed() {
         matches!(result, Err(FsalError::UnauthorizedAccess { .. })),
         "a persistent volume was admitted after its registration was removed: {result:?}"
     );
+}
+
+/// A run's volume admits the execution registered for it, and no other,
+/// whoever else holds a registration of it.
+#[tokio::test]
+async fn a_runs_volume_admits_only_the_executions_registered_for_it() {
+    let run = uuid::Uuid::new_v4();
+    let fixture = Fixture::owned_by(VolumeOwnership::workflow(run)).await;
+    let step = ExecutionId::new();
+    fixture.register_in(step, Some(run), all_paths());
+
+    let other = fixture.mkdir(ExecutionId::new()).await;
+    assert!(
+        matches!(other, Err(FsalError::UnauthorizedAccess { .. })),
+        "an execution not registered for the run's volume was admitted: {other:?}"
+    );
+    let own = fixture.mkdir(step).await;
+    assert!(
+        own.is_ok(),
+        "the execution registered for the run's volume was refused: {own:?}"
+    );
+}
+
+/// The run itself is admitted to its volume, registered or not.
+#[tokio::test]
+async fn a_run_is_admitted_to_its_own_volume() {
+    let run = uuid::Uuid::new_v4();
+    let fixture = Fixture::owned_by(VolumeOwnership::workflow(run)).await;
+
+    let result = fixture
+        .fsal
+        .create_directory(
+            ExecutionId::new(),
+            fixture.volume_id,
+            "/repo",
+            &all_paths(),
+            None,
+            None,
+            Some(run),
+        )
+        .await;
+    assert!(result.is_ok(), "the run was refused its volume: {result:?}");
+}
+
+/// The file service holds a registered execution to the path rules of its
+/// registration, whatever rules the request names; a request that names no
+/// path to write (a read-only mount) writes none.
+#[tokio::test]
+async fn the_file_service_keeps_the_registered_path_rules() {
+    let run = uuid::Uuid::new_v4();
+    let fixture = Fixture::owned_by(VolumeOwnership::workflow(run)).await;
+    let step = ExecutionId::new();
+    fixture.register_in(
+        step,
+        Some(run),
+        FsalAccessPolicy {
+            read: vec!["/in/**".to_string()],
+            write: vec!["/in/**".to_string()],
+        },
+    );
+    let service = FsalGrpcService::new(fixture.fsal.clone());
+    let everything = |write: bool| {
+        Some(ProtoPolicy {
+            read_paths: vec!["/**".to_string()],
+            write_paths: if write {
+                vec!["/**".to_string()]
+            } else {
+                Vec::new()
+            },
+        })
+    };
+    let mkdir = |path: &str, write: bool| {
+        tonic::Request::new(FsalMutateRequest {
+            execution_id: step.0.to_string(),
+            volume_id: fixture.volume_id.0.to_string(),
+            path: path.to_string(),
+            policy: everything(write),
+            workflow_execution_id: run.to_string(),
+        })
+    };
+    let readdir = |path: &str| {
+        tonic::Request::new(FsalReaddirRequest {
+            execution_id: step.0.to_string(),
+            volume_id: fixture.volume_id.0.to_string(),
+            path: path.to_string(),
+            policy: everything(true),
+            workflow_execution_id: run.to_string(),
+        })
+    };
+
+    let inside = service.create_directory(mkdir("/in", true)).await;
+    assert!(inside.is_ok(), "a registered path was refused: {inside:?}");
+    let inside = service.readdir(readdir("/in")).await;
+    assert!(inside.is_ok(), "a registered path was refused: {inside:?}");
+
+    let outside = [
+        service.create_directory(mkdir("/out", true)).await.err(),
+        service.readdir(readdir("/")).await.err(),
+        service.create_directory(mkdir("/in/a", false)).await.err(),
+    ];
+    for (index, answer) in outside.into_iter().enumerate() {
+        assert_eq!(
+            answer.map(|status| status.code()),
+            Some(tonic::Code::PermissionDenied),
+            "call {index} went beyond the registered rules or the request's own"
+        );
+    }
 }

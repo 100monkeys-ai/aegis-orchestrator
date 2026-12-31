@@ -887,9 +887,8 @@ impl ContainerStepRunnerImpl {
             }
 
             // ─── Register volumes for this ContainerRun's execution context ──────────
-            // Register each volume with the step's mount id (`mounts`) AND the
-            // workflow_execution_id. FSAL authorize() matches WorkflowExecution
-            // ownership via the volume context lookup — no DB writes needed.
+            // Register each volume with the step's mount id (`mounts`): the
+            // FSAL admits the mount to its run's volume by this registration.
             // Only a registration of the step's own execution or of its own
             // run is taken: a volume another run registered on this node,
             // another tenant's among them, is never the step's (AEGIS
