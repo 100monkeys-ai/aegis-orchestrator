@@ -3,8 +3,8 @@
 //! What a template's parts and depth may be.
 
 use super::{
-    refusal, MAX_BLOCKS_WITHIN, MAX_CALLS_WITHIN, MAX_QUOTED_BYTES, MAX_TEMPLATE_BYTES,
-    MAX_WORDS_IN_A_TAG,
+    refusal, MAX_BACKSLASHES, MAX_BLOCKS_WITHIN, MAX_CALLS_WITHIN, MAX_QUOTED_BYTES,
+    MAX_TAGS_BY_BYTES, MAX_TEMPLATE_BYTES, MAX_WORDS_IN_A_TAG,
 };
 
 /// Words are counted however they are set apart.
@@ -38,6 +38,24 @@ fn a_template_is_only_so_long() {
     assert_eq!(refusal(&"x".repeat(MAX_TEMPLATE_BYTES)), None);
     let refused = refusal(&"x".repeat(MAX_TEMPLATE_BYTES + 1)).expect("one byte too long");
     assert!(refused.contains("256 KiB"), "{refused}");
+}
+
+#[test]
+fn a_long_template_has_fewer_tags_than_a_short_one() {
+    let longest = |tags: usize| "{{a}}".repeat(tags) + &"x".repeat(MAX_TEMPLATE_BYTES - 5 * tags);
+    let most = MAX_TAGS_BY_BYTES / MAX_TEMPLATE_BYTES;
+    assert_eq!(refusal(&longest(most)), None);
+    let refused = refusal(&longest(most + 1)).expect("one tag too many");
+    assert!(refused.contains(&format!("{most} tags")), "{refused}");
+    assert_eq!(refusal(&"{{a}}".repeat(4 * most)), None);
+}
+
+#[test]
+fn only_so_many_backslashes_stand_in_a_row() {
+    let row = |n: usize| "a ".to_string() + &"\\".repeat(n) + " b";
+    assert_eq!(refusal(&row(MAX_BACKSLASHES).repeat(3)), None);
+    let refused = refusal(&row(MAX_BACKSLASHES + 1)).expect("one backslash too many");
+    assert!(refused.contains("backslashes"), "{refused}");
 }
 
 #[test]

@@ -18,6 +18,13 @@
 /// How long a template may be, in bytes: 256 KiB.
 pub const MAX_TEMPLATE_BYTES: usize = 256 * 1024;
 
+/// The most that a template's tags times its bytes may be: the longest template
+/// may have 381 tags, and one of 16 KiB as many as fit in it.
+pub const MAX_TAGS_BY_BYTES: usize = 100_000_000;
+
+/// How many backslashes may stand in a row.
+pub const MAX_BACKSLASHES: usize = 256;
+
 /// How many blocks (`{{#if}}`, `{{#each}}`) may stand inside each other; each
 /// `{{else if}}` counts as one more.
 pub const MAX_BLOCKS_WITHIN: usize = 32;
@@ -41,6 +48,15 @@ pub fn refusal(template: &str) -> Option<String> {
             MAX_TEMPLATE_BYTES / 1024
         ));
     }
+    // One written out after a backslash or within a comment counts as well.
+    let most_tags = MAX_TAGS_BY_BYTES / template.len().max(1);
+    if template.matches("{{").count() > most_tags {
+        return Some(format!(
+            "the template has more than {most_tags} tags, the most for one of {} KiB; shorten it, \
+             or use fewer tags",
+            template.len().div_ceil(1024)
+        ));
+    }
     let text = template.as_bytes();
     // The levels each open block takes, and their sum.
     let mut open: Vec<usize> = Vec::new();
@@ -49,6 +65,11 @@ pub fn refusal(template: &str) -> Option<String> {
     while at < text.len() {
         if text[at] == b'\\' {
             let run = text[at..].iter().take_while(|b| **b == b'\\').count();
+            if run > MAX_BACKSLASHES {
+                return Some(format!(
+                    "the template has more than {MAX_BACKSLASHES} backslashes in a row"
+                ));
+            }
             at += run;
             // One backslash writes the tag after it out; more stand for
             // themselves.
