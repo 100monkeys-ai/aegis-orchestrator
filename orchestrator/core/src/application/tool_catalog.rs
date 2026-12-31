@@ -486,6 +486,26 @@ mod tests {
         assert!(entry.tags.contains(&"read-only".to_string()));
     }
 
+    /// `aegis.runtime.list` is the orchestrator's own, stands with the agent
+    /// tools, and its calls are not judged (AEGIS ADR-094).
+    #[tokio::test]
+    async fn runtime_list_is_a_builtin_agent_tool_that_skips_the_judge() {
+        use crate::infrastructure::tool_router::ToolRouter;
+
+        let router = ToolRouter::new(ToolRouter::builtin_dispatchers());
+        assert!(router.is_skip_judge("aegis.runtime.list").await);
+        let metadata = router
+            .list_tools()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.name == "aegis.runtime.list")
+            .expect("aegis.runtime.list is listed");
+        let entry = StandardToolCatalog::enrich(metadata);
+        assert_eq!(entry.source, ToolSource::Builtin);
+        assert_eq!(entry.category, ToolCategory::AgentManagement);
+    }
+
     /// The schedule tools are their own category (AEGIS ADR-139 N11).
     #[test]
     fn enrich_classifies_the_schedule_tools_as_schedule_management() {

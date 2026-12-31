@@ -9861,6 +9861,101 @@ async fn the_render_tool_answers_the_produced_files_path_size_format_and_executi
     );
 }
 
+fn runtime_list_registry() -> crate::domain::runtime_registry::StandardRuntimeRegistry {
+    crate::domain::runtime_registry::StandardRuntimeRegistry::from_yaml_str(
+        r#"
+apiVersion: aegis.ai/v1
+kind: RuntimeRegistry
+metadata:
+  name: runtime-list-tests
+spec:
+  registry_url: "docker.io"
+  runtimes:
+    python:
+      "3.10":
+        image: "registry.example/python:3.10"
+        description: "Python 3.10"
+      "3.9":
+        image: "registry.example/python:3.9"
+        description: "Python 3.9"
+        deprecated: true
+    bash:
+      "5":
+        image: "registry.example/bash:5"
+        description: "Bash 5"
+"#,
+    )
+    .expect("the test registry loads")
+}
+
+async fn call_runtime_list(args: Value) -> Value {
+    let answer = build_minimal_tool_invocation_service()
+        .with_runtime_registry(Arc::new(runtime_list_registry()))
+        .invoke_aegis_runtime_list_tool(&args)
+        .await;
+    match answer {
+        Ok(ToolInvocationResult::Direct(value)) => value,
+        other => panic!("aegis.runtime.list did not answer directly: {other:?}"),
+    }
+}
+
+/// AEGIS ADR-094: without a language the tool answers every pair the runtime
+/// registry holds, each with the image the registry resolves it to, languages
+/// by name and versions by number, and says that a custom runtime is allowed.
+#[tokio::test]
+async fn runtime_list_answers_every_pair_of_the_registry_with_its_image() {
+    let registry = runtime_list_registry();
+    let mut expected = Vec::new();
+    for language in registry.supported_languages() {
+        for version in registry.supported_versions(&language) {
+            let entry = registry
+                .resolve_entry(&language, &version)
+                .expect("the registry resolves its own pair");
+            expected.push(serde_json::json!({
+                "language": language,
+                "version": version,
+                "image": entry.image,
+                "description": entry.metadata.description,
+                "deprecated": entry.metadata.deprecated,
+            }));
+        }
+    }
+    assert_eq!(expected.len(), 3, "the test registry holds three pairs");
+
+    assert_eq!(
+        call_runtime_list(serde_json::json!({})).await,
+        serde_json::json!({
+            "tool": "aegis.runtime.list",
+            "runtimes": expected,
+            "custom_runtime_supported": true,
+        })
+    );
+}
+
+/// AEGIS ADR-094: with a language the tool answers that language's pairs
+/// only, and none for a language the registry does not hold.
+#[tokio::test]
+async fn runtime_list_answers_only_the_language_asked_for() {
+    let mut complaints = Vec::new();
+    for (language, versions) in [("python", vec!["3.9", "3.10"]), ("cobol", vec![])] {
+        let answer = call_runtime_list(serde_json::json!({ "language": language })).await;
+        let pairs: Vec<(&str, &str)> = answer["runtimes"]
+            .as_array()
+            .expect("runtimes is an array")
+            .iter()
+            .filter_map(|r| Some((r["language"].as_str()?, r["version"].as_str()?)))
+            .collect();
+        let expected: Vec<(&str, &str)> = versions.iter().map(|v| (language, *v)).collect();
+        if pairs != expected {
+            complaints.push(format!("{language} answers {pairs:?}"));
+        }
+        if answer["custom_runtime_supported"] != true {
+            complaints.push(format!("{language}: a custom runtime is not said to be allowed"));
+        }
+    }
+    assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+}
+
 /// AEGIS ADR-131 U39: the three cancel tools are served with the clause's
 /// descriptions, so the model reads that cancelling one execution keeps the
 /// person's goal open and that only `aegis.goal.cancel` ends the request.
