@@ -113,6 +113,25 @@ pub trait VolumeService: Send + Sync {
         ownership: VolumeOwnership,
     ) -> Result<VolumeId>;
 
+    /// The volume `id`, made as [`Self::create_volume`] makes one when there
+    /// is none. Callers that ask for one id at once, on one node or several,
+    /// have one volume.
+    ///
+    /// # Errors
+    ///
+    /// `create_volume`'s, and one from a service that lets nobody choose an id.
+    async fn volume_with_id(
+        &self,
+        id: VolumeId,
+        _name: String,
+        _tenant_id: TenantId,
+        _storage_class: StorageClass,
+        _size_limit_mb: u64,
+        _ownership: VolumeOwnership,
+    ) -> Result<Volume> {
+        anyhow::bail!("this volume service does not make volume {id} under a chosen id")
+    }
+
     /// Retrieve volume metadata by ID.
     ///
     /// # Errors
@@ -305,12 +324,12 @@ impl StandardVolumeService {
         self.tenant_host_paths = tenant_host_paths;
         self
     }
-}
 
-#[async_trait]
-impl VolumeService for StandardVolumeService {
-    async fn create_volume(
+    /// Make the volume `volume_id`: its directory, then its row. Made twice,
+    /// it is one directory and one row.
+    async fn make_volume(
         &self,
+        volume_id: VolumeId,
         name: String,
         tenant_id: TenantId,
         storage_class: StorageClass,
@@ -323,7 +342,6 @@ impl VolumeService for StandardVolumeService {
         );
 
         // Construct storage-relative path: /aegis/volumes/{tenant_id}/{volume_id}
-        let volume_id = VolumeId::new();
         let remote_path = format!("/aegis/volumes/{tenant_id}/{volume_id}");
         let backend = match self.storage_mode.as_str() {
             "seaweedfs" => VolumeBackend::SeaweedFS {
@@ -365,11 +383,15 @@ impl VolumeService for StandardVolumeService {
             host_node_id: None,
         };
 
-        // Provision directory on the selected storage backend.
-        self.storage_provider
-            .create_directory(&remote_path)
-            .await
-            .context("Failed to create volume directory on storage backend")?;
+        // Provision directory on the selected storage backend. The path holds
+        // the volume's id, so one that is there is this volume's.
+        match self.storage_provider.create_directory(&remote_path).await {
+            Ok(()) | Err(StorageError::AlreadyExists(_)) => {}
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context("Failed to create volume directory on storage backend"))
+            }
+        }
 
         // Set backend quota (no-op for providers that do not enforce quotas).
         self.storage_provider
@@ -418,6 +440,45 @@ impl VolumeService for StandardVolumeService {
         );
 
         Ok(volume_id)
+    }
+}
+
+#[async_trait]
+impl VolumeService for StandardVolumeService {
+    async fn create_volume(
+        &self,
+        name: String,
+        tenant_id: TenantId,
+        storage_class: StorageClass,
+        size_limit_mb: u64,
+        ownership: VolumeOwnership,
+    ) -> Result<VolumeId> {
+        self.make_volume(
+            VolumeId::new(),
+            name,
+            tenant_id,
+            storage_class,
+            size_limit_mb,
+            ownership,
+        )
+        .await
+    }
+
+    async fn volume_with_id(
+        &self,
+        id: VolumeId,
+        name: String,
+        tenant_id: TenantId,
+        storage_class: StorageClass,
+        size_limit_mb: u64,
+        ownership: VolumeOwnership,
+    ) -> Result<Volume> {
+        if let Some(volume) = self.repository.find_by_id(id).await? {
+            return Ok(volume);
+        }
+        self.make_volume(id, name, tenant_id, storage_class, size_limit_mb, ownership)
+            .await?;
+        self.get_volume(id).await
     }
 
     async fn get_volume(&self, id: VolumeId) -> Result<Volume> {

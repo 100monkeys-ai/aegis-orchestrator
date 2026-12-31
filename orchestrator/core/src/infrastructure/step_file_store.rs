@@ -42,8 +42,7 @@ pub struct VolumeStepFileStore {
     storage: Arc<dyn StorageProvider>,
     cache_limit_mb: u64,
     artifacts_limit_mb: u64,
-    /// Each tenant's volumes, found or made once, so two steps never make
-    /// two volumes of one name.
+    /// Each tenant's volumes, once found or made.
     known: tokio::sync::Mutex<HashMap<(String, &'static str), VolumeId>>,
 }
 
@@ -70,6 +69,16 @@ impl VolumeStepFileStore {
             ARTIFACTS_VOLUME => Ok(ARTIFACTS_VOLUME),
             other => Err(format!("'{other}' is not a step-file volume")),
         }
+    }
+
+    /// The id a tenant's volume `name` is made under. It follows from the two,
+    /// so nodes that make it at once make one.
+    fn volume_id(tenant: &TenantId, name: &str) -> VolumeId {
+        let named = format!("{STEP_FILES_OWNER}/{}/{name}", tenant.as_str());
+        VolumeId(uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            named.as_bytes(),
+        ))
     }
 
     async fn volume(&self, tenant: &TenantId, volume: &str) -> Result<Volume, String> {
@@ -101,9 +110,9 @@ impl VolumeStepFileStore {
                 } else {
                     self.artifacts_limit_mb
                 };
-                let id = self
-                    .volumes
-                    .create_volume(
+                self.volumes
+                    .volume_with_id(
+                        Self::volume_id(tenant, name),
                         name.to_string(),
                         tenant.clone(),
                         StorageClass::Persistent,
@@ -113,11 +122,7 @@ impl VolumeStepFileStore {
                         },
                     )
                     .await
-                    .map_err(|e| format!("the tenant's {name} volume could not be made: {e}"))?;
-                self.volumes
-                    .get_volume(id)
-                    .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| format!("the tenant's {name} volume could not be made: {e}"))?
             }
         };
         known.insert(slot, volume.id);
@@ -565,6 +570,62 @@ mod tests {
         let size = put_file(&storage, "/0.tar", local.path()).await;
         assert_eq!(size, Ok(bytes.len() as u64));
         assert!(std::fs::read(root.path().join("0.tar")).unwrap() == bytes);
+    }
+
+    /// Two nodes that serve a workspace for the first time at once: both have
+    /// looked for its volume and found none before either makes one.
+    #[tokio::test]
+    async fn two_nodes_that_need_a_volume_first_at_once_have_one() {
+        use crate::application::volume_manager::StandardVolumeService;
+        use crate::infrastructure::event_bus::EventBus;
+        use crate::infrastructure::repositories::InMemoryVolumeRepository;
+        use crate::infrastructure::storage::TestStorageProvider;
+
+        let rows = Arc::new(InMemoryVolumeRepository::new());
+        let storage = Arc::new(TestStorageProvider::new());
+        let node = || {
+            let volumes = StandardVolumeService::new(
+                rows.clone(),
+                storage.clone(),
+                Arc::new(EventBus::with_default_capacity()),
+                "http://localhost:8888".to_string(),
+                "seaweedfs",
+            )
+            .unwrap();
+            Arc::new(VolumeStepFileStore::new(
+                Arc::new(volumes),
+                storage.clone(),
+                1024 * 1024,
+            ))
+        };
+        let tenant = TenantId::new("u-alice").unwrap();
+        for name in [CACHE_VOLUME, ARTIFACTS_VOLUME] {
+            // Making a volume waits for this.
+            let held = storage.directories.lock().await;
+            let asked: Vec<_> = [node(), node()]
+                .into_iter()
+                .map(|node| {
+                    let tenant = tenant.clone();
+                    tokio::spawn(async move { node.volume(&tenant, name).await.map(|v| v.id) })
+                })
+                .collect();
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            drop(held);
+            let mut found = Vec::new();
+            for one in asked {
+                found.push(one.await.unwrap().expect("a volume"));
+            }
+            assert_eq!(found[0], found[1], "{name}");
+        }
+        let service = node();
+        let all = service
+            .volumes
+            .list_volumes_by_tenant(tenant)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2, "one of each name");
     }
 
     #[test]

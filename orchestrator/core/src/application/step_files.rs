@@ -126,7 +126,9 @@ pub trait StepFileIndex: Send + Sync {
         key: &str,
     ) -> Result<(), String>;
 
-    async fn add_artifact(&self, artifact: &RunArtifact) -> Result<(), String>;
+    /// Add `artifact` in place of its run's one of the same name, and answer
+    /// where that one's files are.
+    async fn add_artifact(&self, artifact: &RunArtifact) -> Result<Option<String>, String>;
     async fn artifacts(
         &self,
         tenant: &TenantId,
@@ -512,7 +514,15 @@ impl StepFilesUseCase {
         artifacts: &StepArtifacts,
         archives: &[CollectedArchive],
     ) -> Result<(), String> {
-        let location = format!("{}/{}", step.execution_id, artifacts.name);
+        let days = artifact_days(artifacts.expire_in.as_deref())?;
+        // Each try has its own directory, so one that fails takes nothing
+        // from the one before it.
+        let location = format!(
+            "{}/{}.{}",
+            step.execution_id,
+            artifacts.name,
+            uuid::Uuid::new_v4()
+        );
         let (paths, size_bytes) = match self
             .put_all(step.tenant, ARTIFACTS_VOLUME, &location, archives)
             .await
@@ -526,22 +536,37 @@ impl StepFilesUseCase {
                 return Err(e);
             }
         };
-        let days = artifact_days(artifacts.expire_in.as_deref())?;
         let now = Utc::now();
-        self.index
+        let added = self
+            .index
             .add_artifact(&RunArtifact {
                 tenant_id: step.tenant.clone(),
                 execution_id: step.execution_id,
                 state_name: step.state_name.to_string(),
                 step_name: step.step_name.to_string(),
                 name: artifacts.name.clone(),
-                location,
+                location: location.clone(),
                 paths,
                 size_bytes,
                 created_at: now,
                 expires_at: now + ChronoDuration::days(i64::from(days)),
             })
-            .await?;
+            .await;
+        // The sweep goes by rows: files that no row names would stay.
+        let without_a_row = match &added {
+            Ok(replaced) => replaced.as_ref(),
+            Err(_) => Some(&location),
+        };
+        if let Some(place) = without_a_row {
+            if let Err(e) = self
+                .store
+                .remove(step.tenant, ARTIFACTS_VOLUME, place)
+                .await
+            {
+                warn!(execution_id = %step.execution_id, artifact = %artifacts.name, place = %place, error = %e, "files of an artifact that no row names could not be removed");
+            }
+        }
+        added?;
         info!(execution_id = %step.execution_id, artifact = %artifacts.name, size_bytes, "a run artifact is kept");
         Ok(())
     }
@@ -567,21 +592,55 @@ impl StepFilesUseCase {
             if !stale && total <= self.limits.max_bytes_per_tenant {
                 continue;
             }
-            if self
-                .index
-                .remove_cache_entry(tenant, &entry.pool, &entry.key)
+            // Files first, then the row: an entry whose files stay is found
+            // again by the next pass.
+            let gone = match self
+                .store
+                .remove(tenant, CACHE_VOLUME, &entry.location)
                 .await
-                .is_ok()
             {
-                let _ = self
-                    .store
-                    .remove(tenant, CACHE_VOLUME, &entry.location)
-                    .await;
-                total = total.saturating_sub(entry.size_bytes);
-                removed += 1;
+                Ok(()) => {
+                    self.index
+                        .remove_cache_entry(tenant, &entry.pool, &entry.key)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            match gone {
+                Ok(()) => {
+                    total = total.saturating_sub(entry.size_bytes);
+                    removed += 1;
+                }
+                Err(e) => {
+                    warn!(tenant = %tenant, key = %entry.key, error = %e, "a cache entry could not be evicted")
+                }
             }
         }
         removed
+    }
+
+    /// Have `duties` run [`Self::sweep`] at this node's start and then daily.
+    /// Counted from the start alone, a day would never be over on a node that
+    /// starts again within each. Removing what is gone changes nothing, so
+    /// every node may do it.
+    pub fn sweep_daily(
+        self: &Arc<Self>,
+        duties: &mut crate::application::cluster::ClusterDutyRunner,
+    ) {
+        let files = self.clone();
+        duties.register_node_duty(
+            "step-files-sweep",
+            crate::application::cluster::DutySchedule::every(std::time::Duration::from_secs(
+                24 * 3600,
+            )),
+            move || {
+                let files = files.clone();
+                async move {
+                    let (evicted, expired) = files.sweep(Utc::now()).await;
+                    info!(evicted, expired, "step cache and run artifacts swept");
+                }
+            },
+        );
     }
 
     /// The daily sweep: every tenant's cache, then every expired artifact.
@@ -831,15 +890,18 @@ impl StepFileIndex for InMemoryStepFileIndex {
             .retain(|e| !(&e.tenant_id == tenant && &e.pool == pool && e.key == key));
         Ok(())
     }
-    async fn add_artifact(&self, artifact: &RunArtifact) -> Result<(), String> {
+    async fn add_artifact(&self, artifact: &RunArtifact) -> Result<Option<String>, String> {
         let mut artifacts = self.artifacts.lock();
-        artifacts.retain(|a| {
-            !(a.tenant_id == artifact.tenant_id
-                && a.execution_id == artifact.execution_id
-                && a.name == artifact.name)
-        });
+        let replaced = artifacts
+            .iter()
+            .position(|a| {
+                a.tenant_id == artifact.tenant_id
+                    && a.execution_id == artifact.execution_id
+                    && a.name == artifact.name
+            })
+            .map(|at| artifacts.remove(at).location);
         artifacts.push(artifact.clone());
-        Ok(())
+        Ok(replaced)
     }
     async fn artifacts(
         &self,
@@ -1042,7 +1104,29 @@ impl StepFileIndex for PostgresStepFileIndex {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
-    async fn add_artifact(&self, artifact: &RunArtifact) -> Result<(), String> {
+    async fn add_artifact(&self, artifact: &RunArtifact) -> Result<Option<String>, String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        // Two tries of one artifact take turns, so that the later one is told
+        // of the earlier one's files.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!(
+                "aegis.run_artifacts/{}/{}/{}",
+                artifact.tenant_id.as_str(),
+                artifact.execution_id,
+                artifact.name
+            ))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let replaced: Option<String> = sqlx::query_scalar(
+            "SELECT location FROM run_artifacts WHERE tenant_id = $1 AND execution_id = $2 AND name = $3",
+        )
+        .bind(artifact.tenant_id.as_str())
+        .bind(artifact.execution_id)
+        .bind(&artifact.name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
         sqlx::query(
             "INSERT INTO run_artifacts (tenant_id, execution_id, state_name, step_name, name, location, paths, \
              size_bytes, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
@@ -1060,10 +1144,11 @@ impl StepFileIndex for PostgresStepFileIndex {
         .bind(i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX))
         .bind(artifact.created_at)
         .bind(artifact.expires_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-        Ok(())
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(replaced)
     }
     async fn artifacts(
         &self,
@@ -1113,19 +1198,35 @@ impl StepFileIndex for PostgresStepFileIndex {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
     /// A store in a directory of this machine, by tenant and volume.
     struct DirStore {
         root: tempfile::TempDir,
-        fails: bool,
+        /// While set, nothing is written or read.
+        fails: AtomicBool,
+        /// While set, nothing is removed.
+        refuses_removal: AtomicBool,
     }
 
     impl DirStore {
         fn new() -> Self {
             Self {
                 root: tempfile::tempdir().unwrap(),
-                fails: false,
+                fails: AtomicBool::new(false),
+                refuses_removal: AtomicBool::new(false),
             }
+        }
+        /// How many files it holds, of every tenant and volume.
+        fn files(&self) -> usize {
+            fn count(dir: &Path) -> usize {
+                std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .map(|path| if path.is_dir() { count(&path) } else { 1 })
+                    .sum()
+            }
+            count(self.root.path())
         }
         fn at(&self, tenant: &TenantId, volume: &str, rel: &str) -> PathBuf {
             self.root
@@ -1145,7 +1246,7 @@ mod tests {
             rel: &str,
             local: &Path,
         ) -> Result<u64, String> {
-            if self.fails {
+            if self.fails.load(SeqCst) {
                 return Err("the store is down".to_string());
             }
             let to = self.at(tenant, volume, rel);
@@ -1159,7 +1260,7 @@ mod tests {
             rel: &str,
             local: &Path,
         ) -> Result<(), String> {
-            if self.fails {
+            if self.fails.load(SeqCst) {
                 return Err("the store is down".to_string());
             }
             std::fs::copy(self.at(tenant, volume, rel), local)
@@ -1167,6 +1268,9 @@ mod tests {
                 .map_err(|e| e.to_string())
         }
         async fn remove(&self, tenant: &TenantId, volume: &str, rel: &str) -> Result<(), String> {
+            if self.refuses_removal.load(SeqCst) {
+                return Err("the store removes nothing".to_string());
+            }
             let _ = std::fs::remove_dir_all(self.at(tenant, volume, rel));
             Ok(())
         }
@@ -1326,10 +1430,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_store_that_fails_never_fails_the_step() {
-        let store = Arc::new(DirStore {
-            root: tempfile::tempdir().unwrap(),
-            fails: true,
-        });
+        let store = Arc::new(DirStore::new());
+        store.fails.store(true, SeqCst);
         let index = Arc::new(InMemoryStepFileIndex::default());
         let files = use_case(store, index.clone());
         let t = tenant();
@@ -1477,6 +1579,159 @@ mod tests {
         assert_eq!(expired, 1);
         assert!(files.list_artifacts(&t, run).await.unwrap().is_empty());
         let _unused: HashMap<(), ()> = HashMap::new();
+    }
+
+    /// Run a step that leaves `content` as the artifact `report`: whether it
+    /// was kept.
+    async fn keep_report(files: &StepFilesUseCase, run: uuid::Uuid, content: &str) -> bool {
+        let t = tenant();
+        let report = StepArtifacts {
+            name: "report".into(),
+            paths: vec!["/out/report".into()],
+            expire_in: None,
+        };
+        let plan = files
+            .plan(&step(&t, run), None, Some(&report))
+            .await
+            .unwrap();
+        let left = leave(&plan, 0, content);
+        files.keep(&step(&t, run), plan, &left).await.artifacts_kept
+    }
+
+    /// What the run's artifact `report` holds.
+    async fn report_of(files: &StepFilesUseCase, run: uuid::Uuid) -> String {
+        let out = tempfile::NamedTempFile::new().unwrap();
+        files
+            .download_artifact(&tenant(), run, "report", out.path())
+            .await
+            .expect("its files are there")
+            .expect("its row is there");
+        content_of(out.path())
+    }
+
+    /// Files without a row are found by nothing: not by a reader, and not by
+    /// the sweep.
+    #[tokio::test]
+    async fn an_artifact_whose_row_is_refused_leaves_no_files() {
+        let store = Arc::new(DirStore::new());
+        let pool = sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        pool.close().await;
+        let files = StepFilesUseCase::new(
+            store.clone(),
+            Arc::new(PostgresStepFileIndex::new(pool)),
+            Arc::new(AllTrusted),
+            CacheLimits::default(),
+        );
+        assert!(!keep_report(&files, uuid::Uuid::new_v4(), "one").await);
+        assert_eq!(store.files(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_second_try_that_fails_leaves_what_the_first_one_kept() {
+        let store = Arc::new(DirStore::new());
+        let files = use_case(store.clone(), Arc::new(InMemoryStepFileIndex::default()));
+        let run = uuid::Uuid::new_v4();
+        assert!(keep_report(&files, run, "one").await);
+
+        store.fails.store(true, SeqCst);
+        assert!(!keep_report(&files, run, "two").await);
+        store.fails.store(false, SeqCst);
+        assert_eq!(report_of(&files, run).await, "one");
+    }
+
+    #[tokio::test]
+    async fn a_second_try_that_is_kept_takes_the_place_of_the_first() {
+        let store = Arc::new(DirStore::new());
+        let files = use_case(store.clone(), Arc::new(InMemoryStepFileIndex::default()));
+        let run = uuid::Uuid::new_v4();
+        assert!(keep_report(&files, run, "one").await);
+        assert!(keep_report(&files, run, "two").await);
+        assert_eq!(report_of(&files, run).await, "two");
+        assert_eq!(store.files(), 1, "the first one's files are gone");
+    }
+
+    /// The same, with the rows in PostgreSQL.
+    #[tokio::test]
+    async fn a_stored_row_names_the_files_of_the_last_try_alone() {
+        use crate::infrastructure::repositories::test_db::TestDb;
+
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let store = Arc::new(DirStore::new());
+        let files = StepFilesUseCase::new(
+            store.clone(),
+            Arc::new(PostgresStepFileIndex::new(db.pool.clone())),
+            Arc::new(AllTrusted),
+            CacheLimits::default(),
+        );
+        let run = uuid::Uuid::new_v4();
+        for content in ["one", "two"] {
+            assert!(keep_report(&files, run, content).await);
+            assert_eq!(report_of(&files, run).await, content);
+            assert_eq!(store.files(), 1);
+        }
+        assert_eq!(files.list_artifacts(&tenant(), run).await.unwrap().len(), 1);
+        db.drop().await;
+    }
+
+    /// A node that starts again before a day is over does not put its sweep
+    /// off.
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_runs_at_the_nodes_start_and_then_daily() {
+        use crate::application::cluster::{ClusterDutyRunner, DutyLeasing};
+        use std::time::Duration;
+
+        let index = Arc::new(InMemoryStepFileIndex::default());
+        let files = Arc::new(use_case(Arc::new(DirStore::new()), index.clone()));
+        let run = uuid::Uuid::new_v4();
+        let expired = RunArtifact {
+            tenant_id: tenant(),
+            execution_id: run,
+            state_name: "TEST".into(),
+            step_name: "test".into(),
+            name: "report".into(),
+            location: format!("{run}/report"),
+            paths: vec![],
+            size_bytes: 1,
+            created_at: Utc::now() - ChronoDuration::days(90),
+            expires_at: Utc::now() - ChronoDuration::hours(1),
+        };
+        let mut duties = ClusterDutyRunner::new(DutyLeasing::Solo);
+        files.sweep_daily(&mut duties);
+
+        index.add_artifact(&expired).await.unwrap();
+        let running = duties.spawn();
+        for wait in [Duration::from_secs(1), Duration::from_secs(24 * 3600)] {
+            tokio::time::sleep(wait).await;
+            let left = index.artifacts(&tenant(), run).await.unwrap();
+            assert!(left.is_empty(), "after {wait:?}");
+            index.add_artifact(&expired).await.unwrap();
+        }
+        running.shutdown().await;
+    }
+
+    /// An entry keeps its row until its files are gone, so the next pass finds
+    /// them.
+    #[tokio::test]
+    async fn an_evicted_entry_whose_files_stay_is_tried_again() {
+        let store = Arc::new(DirStore::new());
+        let index = Arc::new(InMemoryStepFileIndex::default());
+        let files = use_case(store.clone(), index.clone());
+        let t = tenant();
+        let run = uuid::Uuid::new_v4();
+        let (_, _, saved) = run_step(&files, &t, run, "npm-a", "one").await;
+        assert!(saved);
+        let later = Utc::now() + ChronoDuration::days(8);
+
+        store.refuses_removal.store(true, SeqCst);
+        assert_eq!(files.evict(&t, later).await, 0);
+        assert_eq!(index.cache_entries(&t).await.unwrap().len(), 1);
+
+        store.refuses_removal.store(false, SeqCst);
+        assert_eq!(files.evict(&t, later).await, 1);
+        assert!(index.cache_entries(&t).await.unwrap().is_empty());
+        assert_eq!(store.files(), 0);
     }
 
     /// What the runs of a test are, by id; a run it does not name has no

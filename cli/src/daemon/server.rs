@@ -3101,19 +3101,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         );
         Arc::new(StepFilesUseCase::new(store, index, pools, limits))
     };
-    {
-        // The daily sweep (E7 item 7, E8 item 5).
-        let step_files = step_files.clone();
-        tokio::spawn(async move {
-            let mut every_day = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
-            every_day.tick().await;
-            loop {
-                every_day.tick().await;
-                let (evicted, expired) = step_files.sweep(chrono::Utc::now()).await;
-                info!(evicted, expired, "step cache and run artifacts swept");
-            }
-        });
-    }
+    // The daily sweep (E7 item 7, E8 item 5).
+    step_files.sweep_daily(&mut duty_runner);
     // AEGIS ADR-172 D1: a node's harness children live in PostgreSQL
     // (migration 112), or in process on a node without one.
     let harness_repo: Arc<dyn aegis_orchestrator_core::domain::harness::HarnessRepository> = {
