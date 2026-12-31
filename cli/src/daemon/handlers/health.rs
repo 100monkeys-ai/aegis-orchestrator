@@ -133,22 +133,32 @@ impl DatabaseReadiness {
     }
 }
 
-/// The body `/health/ready` answers.
+/// The body `/health/ready` answers. `missing_builtins` are the built-in
+/// workflows the Temporal worker has not taken yet; they are named, and with
+/// one of them missing the node is not ready.
 pub(crate) fn readiness_view(
     database: bool,
     temporal: bool,
     cluster_repository: bool,
+    missing_builtins: &[&str],
     uptime_seconds: u64,
 ) -> serde_json::Value {
-    serde_json::json!({
-        "status": if temporal && database { "ready" } else { "degraded" },
+    let builtin_workflows = missing_builtins.is_empty();
+    let ready = temporal && database && builtin_workflows;
+    let mut view = serde_json::json!({
+        "status": if ready { "ready" } else { "degraded" },
         "uptime_seconds": uptime_seconds,
         "dependencies": {
             "database": database,
             "temporal": temporal,
             "cluster_repository": cluster_repository,
+            "builtin_workflows": builtin_workflows,
         }
-    })
+    });
+    if !builtin_workflows {
+        view["missing_builtin_workflows"] = serde_json::json!(missing_builtins);
+    }
+    view
 }
 
 /// The answer, by ADR-152 D9.2. The edge's balancer reads the status alone:
@@ -180,6 +190,7 @@ pub(crate) async fn readiness_handler(
         state.database_readiness.ready().await,
         temporal_ready,
         state.cluster_repo.is_some(),
+        &state.builtin_workflows.missing(),
         state.start_time.elapsed().as_secs(),
     );
     let (status, view) = readiness_answer(view, state.database_readiness.unfit());
@@ -253,7 +264,7 @@ mod tests {
             database,
             "the database answers SELECT 1, yet /health/ready reports database false"
         );
-        let view = readiness_view(database, true, false, 3);
+        let view = readiness_view(database, true, false, &[], 3);
         assert_eq!(view["status"], "ready", "{view}");
         assert_eq!(view["dependencies"]["database"], true, "{view}");
     }
@@ -275,7 +286,7 @@ mod tests {
             !database,
             "the database refuses connections, yet database reads true"
         );
-        let view = readiness_view(database, true, false, 3);
+        let view = readiness_view(database, true, false, &[], 3);
         assert_eq!(view["status"], "degraded", "{view}");
         assert_eq!(view["dependencies"]["database"], false, "{view}");
     }
@@ -296,11 +307,11 @@ mod tests {
     /// keeps the node; a fault of this node alone takes it out.
     #[test]
     fn only_a_fault_of_this_node_alone_fails_readiness() {
-        let (status, body) = readiness_answer(readiness_view(true, true, true, 3), None);
+        let (status, body) = readiness_answer(readiness_view(true, true, true, &[], 3), None);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["status"], "ready", "{body}");
 
-        let (status, body) = readiness_answer(readiness_view(false, true, true, 3), None);
+        let (status, body) = readiness_answer(readiness_view(false, true, true, &[], 3), None);
         assert_eq!(
             status,
             StatusCode::OK,
@@ -309,7 +320,7 @@ mod tests {
         assert_eq!(body["status"], "degraded", "{body}");
 
         let (status, body) = readiness_answer(
-            readiness_view(false, true, true, 3),
+            readiness_view(false, true, true, &[], 3),
             Some("database_unreachable_from_this_node"),
         );
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -375,7 +386,7 @@ mod tests {
             repo.is_some(),
             "clustering is enabled and a pool exists, yet the daemon holds no cluster repository"
         );
-        let view = readiness_view(true, true, repo.is_some(), 3);
+        let view = readiness_view(true, true, repo.is_some(), &[], 3);
         assert_eq!(view["dependencies"]["cluster_repository"], true, "{view}");
 
         assert!(
@@ -387,6 +398,28 @@ mod tests {
             cluster_repository(&config, Some(&pool)).is_none(),
             "a cluster repository on a standalone node"
         );
+    }
+
+    /// zaru ITEM-1463: a node whose worker has not taken a built-in workflow
+    /// does not call itself ready, and names the workflow. The balancer keeps
+    /// it: every node shares the worker.
+    #[test]
+    fn readiness_names_the_built_in_workflows_the_worker_has_not_taken() {
+        let view = readiness_view(true, true, false, &["a-built-in"], 3);
+        let (status, view) = readiness_answer(view, None);
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["status"], "degraded", "{view}");
+        assert_eq!(view["dependencies"]["builtin_workflows"], false, "{view}");
+        assert_eq!(
+            view["missing_builtin_workflows"],
+            serde_json::json!(["a-built-in"]),
+            "{view}"
+        );
+
+        let view = readiness_view(true, true, false, &[], 3);
+        assert_eq!(view["status"], "ready", "{view}");
+        assert_eq!(view["dependencies"]["builtin_workflows"], true, "{view}");
+        assert!(view.get("missing_builtin_workflows").is_none(), "{view}");
     }
 
     /// zaru ITEM-1899: a node that does without Cortex says so, and stays

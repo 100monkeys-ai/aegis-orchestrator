@@ -189,6 +189,9 @@ pub(crate) struct AppState {
     pub(crate) start_time: std::time::Instant,
     /// Whether the database answers, as `/health/ready` reports it.
     pub(crate) database_readiness: Arc<crate::daemon::handlers::health::DatabaseReadiness>,
+    /// The built-in workflows the Temporal worker has not taken yet, as
+    /// `/health/ready` names them.
+    pub(crate) builtin_workflows: Arc<crate::daemon::builtin_workflows::BuiltinWorkflows>,
     /// This node's own executable, served as an edge daemon release
     /// (ADR-157 D10, Update of 2026-12-10).
     pub(crate) daemon_release: Arc<crate::daemon::handlers::daemon_release::SelfRelease>,

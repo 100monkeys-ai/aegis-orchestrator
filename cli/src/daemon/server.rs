@@ -5216,6 +5216,15 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         )
     };
     run_host.clone().spawn();
+    // None is missing on a node that deploys no built-ins.
+    let builtin_workflows = Arc::new(
+        crate::daemon::builtin_workflows::BuiltinWorkflows::expecting(
+            crate::commands::builtins::BUILTIN_WORKFLOWS
+                .iter()
+                .filter(|_| config.spec.deploy_builtins)
+                .map(|(name, _)| *name),
+        ),
+    );
     let app_state = AppState {
         run_steps,
         step_files: Some(step_files.clone()),
@@ -5358,6 +5367,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         config: config.clone(),
         start_time: std::time::Instant::now(),
         database_readiness: database_readiness.clone(),
+        builtin_workflows: builtin_workflows.clone(),
         daemon_release: Arc::new(
             crate::daemon::handlers::daemon_release::SelfRelease::running(),
         ),
@@ -6572,17 +6582,17 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         }
     }
 
-    // --- Deploy vendored built-in agents and workflows ---
+    // --- Deploy vendored built-in agents ---
+    // The built-in workflows follow once the HTTP port is open, below.
+    let force_builtins = config
+        .spec
+        .force_deploy_builtins
+        .as_deref()
+        .map(|v| resolve_env_value(v).unwrap_or_default())
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     if config.spec.deploy_builtins {
         use crate::commands::builtins;
-
-        let force_builtins = config
-            .spec
-            .force_deploy_builtins
-            .as_deref()
-            .map(|v| resolve_env_value(v).unwrap_or_default())
-            .map(|v| v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
 
         let system_tenant = aegis_orchestrator_core::domain::tenant::TenantId::system();
         let mut registered = 0usize;
@@ -6699,93 +6709,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             }
         }
 
-        for (wf_name, wf_template) in builtins::BUILTIN_WORKFLOWS {
-            let deployed = workflow_repo
-                .find_by_name_for_tenant(&system_tenant, wf_name)
-                .await
-                .ok()
-                .flatten();
-
-            let needs_deploy = if force_builtins {
-                true
-            } else {
-                match deployed.as_ref() {
-                    None => true,
-                    Some(workflow) => match builtins::workflow_matches(
-                        workflow,
-                        wf_template,
-                        Some(runtime_registry.as_ref()),
-                    ) {
-                        Ok(true) => {
-                            info!(
-                                "Built-in workflow '{}' v{} already up to date",
-                                wf_name,
-                                workflow.metadata.version.as_deref().unwrap_or("?")
-                            );
-                            false
-                        }
-                        Ok(false) => {
-                            info!(
-                                "Built-in workflow '{}' v{} content drift detected — overwriting",
-                                wf_name,
-                                workflow.metadata.version.as_deref().unwrap_or("?")
-                            );
-                            true
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to compare built-in workflow '{}' against deployed: {}; \
-                                 falling back to overwrite",
-                                wf_name, e
-                            );
-                            true
-                        }
-                    },
-                }
-            };
-
-            if needs_deploy {
-                match register_workflow_use_case
-                    .register_workflow_for_tenant(
-                        &system_tenant,
-                        wf_template,
-                        true,
-                        aegis_orchestrator_core::domain::workflow::WorkflowScope::Global,
-                        &aegis_orchestrator_core::domain::workflow::RegistrationConsent::platform(),
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        registered += 1;
-                        info!("Deployed built-in workflow '{}'", wf_name)
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        error!("Failed to deploy built-in workflow '{}': {:#}", wf_name, e)
-                    }
-                }
-            }
-        }
-
-        // AEGIS ADR-148, A9: each built-in name keeps one active row.
-        let archive =
-            archive_superseded_builtins(workflow_repo.as_ref(), agent_repo.as_ref()).await;
-        if archive.failed > 0 {
-            error!(
-                "Built-in archive step: {} archived, {} failed",
-                archive.archived, archive.failed
-            );
-        } else {
-            info!(
-                "Built-in archive step: {} older row(s) archived",
-                archive.archived
-            );
-        }
-
         let summary = builtin_deploy_summary(
             registered,
             failed,
-            builtins::BUILTIN_AGENTS.len() + builtins::BUILTIN_WORKFLOWS.len(),
+            builtins::BUILTIN_AGENTS.len(),
         );
         if failed == 0 {
             info!("{summary}");
@@ -6809,6 +6736,17 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_context(|| format!("Failed to bind to {addr}"))?;
 
     info!(address = %addr, "Daemon listening");
+
+    if config.spec.deploy_builtins {
+        crate::daemon::builtin_workflows::BuiltinRegistrar {
+            register: register_workflow_use_case.clone(),
+            workflows: workflow_repo.clone(),
+            agents: agent_repo.clone(),
+            runtime_registry: runtime_registry.clone(),
+            force: force_builtins,
+        }
+        .start(&listener, builtin_workflows);
+    }
 
     // Work on what is stored that no start waits for: each on its own, since
     // a build may wait long for transactions that began before it.
@@ -7003,12 +6941,12 @@ pub async fn archive_superseded_builtins(
     outcome
 }
 
-/// The startup's closing line for the built-in deploy: how many built-ins were
-/// registered, how many failed, of how many shipped. Built-ins already up to
+/// The startup's closing line for the built-in agents: how many were
+/// registered, how many failed, of how many shipped. Agents already up to
 /// date count in neither.
 fn builtin_deploy_summary(registered: usize, failed: usize, total: usize) -> String {
     format!(
-        "Built-in template deployment complete: {registered} registered, {failed} failed, of {total} built-ins"
+        "Built-in agent deployment complete: {registered} registered, {failed} failed, of {total} built-in agents"
     )
 }
 
@@ -7252,11 +7190,11 @@ mod tests {
     fn builtin_deploy_summary_names_registered_and_failed() {
         assert_eq!(
             builtin_deploy_summary(0, 5, 21),
-            "Built-in template deployment complete: 0 registered, 5 failed, of 21 built-ins"
+            "Built-in agent deployment complete: 0 registered, 5 failed, of 21 built-in agents"
         );
         assert_eq!(
             builtin_deploy_summary(2, 0, 21),
-            "Built-in template deployment complete: 2 registered, 0 failed, of 21 built-ins"
+            "Built-in agent deployment complete: 2 registered, 0 failed, of 21 built-in agents"
         );
     }
 

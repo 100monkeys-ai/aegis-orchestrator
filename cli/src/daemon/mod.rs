@@ -28,6 +28,9 @@ pub(crate) mod api_key_identity;
 pub mod billing_service;
 pub(crate) mod body_places;
 mod bounded_output;
+pub(crate) mod builtin_workflows;
+#[cfg(test)]
+mod builtin_workflows_tests;
 pub mod client;
 pub(crate) mod cluster_helpers;
 pub(crate) mod cluster_membership;
