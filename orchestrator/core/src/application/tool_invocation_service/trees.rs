@@ -4064,6 +4064,26 @@ impl RunTrees for ToolInvocationService {
         Ok(Some(mount))
     }
 
+    async fn file_digests(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, String>, RunTreeError> {
+        let tree = match self.tree_of_run(tenant_id, run).await {
+            Ok(Ok(tree)) => tree,
+            Ok(Err(sentence)) => return Err(RunTreeError::Refused(sentence)),
+            Err(e) => return Err(RunTreeError::Failed(e.to_string())),
+        };
+        Ok(tree
+            .tree
+            .blobs
+            .into_iter()
+            .filter(|blob| paths.contains(&blob.path))
+            .map(|blob| (blob.path, blob.sha256))
+            .collect())
+    }
+
     fn release_execution(&self, execution: ExecutionId) {
         self.volume_registry.deregister_execution(execution);
     }

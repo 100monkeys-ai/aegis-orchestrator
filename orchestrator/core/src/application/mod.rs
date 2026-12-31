@@ -117,6 +117,7 @@ pub mod run_steps;
 pub mod script_service;
 pub mod start_workflow_execution;
 pub mod state_services;
+pub mod step_cache_keys;
 pub mod step_files;
 mod step_log;
 pub mod step_room;

@@ -847,6 +847,18 @@ pub trait RunTrees: Send + Sync {
         read_only: bool,
     ) -> Result<Option<VolumeMount>, RunTreeError>;
 
+    /// The SHA-256 of each of `paths` the workflow execution `run`'s tree
+    /// holds, by path, as its start verified it; a path the tree does not
+    /// hold is left out. Refused when the run holds no tree.
+    async fn file_digests(
+        &self,
+        _tenant_id: &TenantId,
+        _run: uuid::Uuid,
+        _paths: &[String],
+    ) -> Result<std::collections::BTreeMap<String, String>, RunTreeError> {
+        Err(RunTreeError::Refused(NO_TREE_SERVICE.to_string()))
+    }
+
     /// Forget every registration [`RunTrees::mount_for_execution`] made for
     /// `execution`, once its container ended.
     fn release_execution(&self, execution: crate::domain::execution::ExecutionId);

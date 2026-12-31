@@ -2075,8 +2075,24 @@ impl RunContainerStepUseCase {
             state_name: input.state_name.as_str(),
             step_name: &input.name,
         };
+        // A key may name files of the run's tree (E11). One that cannot be
+        // hashed gives the step no cache, never another step's.
+        let cache = match &input.cache {
+            None => None,
+            Some(cache) => crate::application::step_cache_keys::keyed_by_files(
+                self.trees.get().map(|trees| trees.as_ref()),
+                &input.tenant_id,
+                run,
+                cache,
+            )
+            .await
+            .map_err(|why| {
+                warn!(step_name = %input.name, why = %why, "a step's cache key could not be made; the step runs without its cache");
+            })
+            .ok(),
+        };
         files
-            .plan(&identity, input.cache.as_ref(), input.artifacts.as_ref())
+            .plan(&identity, cache.as_ref(), input.artifacts.as_ref())
             .await
             .map(Some)
             .map_err(RunContainerStepError::Refused)
