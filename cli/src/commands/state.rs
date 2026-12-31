@@ -1,7 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! `aegis host-state list|get|plan|apply` and `aegis provider-state
-//! list|get|plan|apply`: each runs its `aegis.host_state.*` or
+//! `aegis host-state list|get|plan|apply|archive` and `aegis provider-state
+//! list|get|plan|apply|archive`: each runs its `aegis.host_state.*` or
 //! `aegis.provider_state.*` tool over a SEAL session in the workspace, never
 //! a REST action route (ADR-157: every action runs through SEAL). A plan or
 //! apply the orchestrator gates waits for the person's answer in Zaru, under
@@ -53,6 +53,14 @@ pub enum StateCommand {
         #[arg(long, default_value_t = 3600)]
         wait_seconds: u64,
     },
+    /// Archive the state: it leaves the workspace's active states. Nothing
+    /// on a host or at a provider is changed, and its versions are kept.
+    Archive {
+        name: String,
+        /// How long to wait for your answer, in seconds, if one is asked.
+        #[arg(long, default_value_t = 3600)]
+        wait_seconds: u64,
+    },
 }
 
 impl Family {
@@ -94,6 +102,9 @@ pub(crate) async fn act(
             connection,
             wait_seconds,
         } => ("apply", Some(name), connection, Some(wait_seconds)),
+        StateCommand::Archive { name, wait_seconds } => {
+            ("archive", Some(name), None, Some(wait_seconds))
+        }
     };
     let tool = family.tool(verb);
     let mut arguments = match name {
@@ -122,8 +133,9 @@ pub(crate) async fn act(
     }
 }
 
-/// What `answer` shows, one line each: a listing's states, a state, or a
-/// run's hosts (a host state) or resources (a provider state).
+/// What `answer` shows, one line each: a listing's states, a state, an
+/// archived state's name, or a run's hosts (a host state) or resources (a
+/// provider state).
 pub(crate) fn lines(family: Family, answer: &Value) -> Vec<String> {
     let (many, one) = match family {
         Family::Host => ("host_states", "host_state"),
@@ -138,6 +150,15 @@ pub(crate) fn lines(family: Family, answer: &Value) -> Vec<String> {
             lines.extend(yaml.lines().map(|l| format!("  {l}")));
         }
         return lines;
+    }
+    if let Some(name) = answer.get("archived").and_then(Value::as_str) {
+        // Archiving only takes the state out of the active ones: say so,
+        // lest it be read as an undo of what was applied.
+        let untouched = match family {
+            Family::Host => "nothing on its hosts was changed",
+            Family::Provider => "nothing at the provider was changed",
+        };
+        return vec![format!("{name}: archived ({untouched})")];
     }
     match family {
         Family::Host => host_lines(answer),
@@ -388,6 +409,12 @@ mod tests {
             "aegis.host_state.apply" => host_run(false, false),
             "aegis.provider_state.plan" => provider_run(true),
             "aegis.provider_state.apply" => provider_run(false),
+            "aegis.host_state.archive" | "aegis.provider_state.archive" if named == "gone" => {
+                json!({"error": "no state named gone"})
+            }
+            "aegis.host_state.archive" | "aegis.provider_state.archive" => {
+                json!({"archived": named})
+            }
             other => json!({"error": format!("unknown tool {other}")}),
         }
     }
@@ -432,7 +459,9 @@ mod tests {
                         let params = e["payload"]["params"].clone();
                         f.calls.push((params.clone(), signed));
                         let name = params["name"].as_str().unwrap_or_default();
-                        let gated = name.ends_with(".plan") || name.ends_with(".apply");
+                        let gated = name.ends_with(".plan")
+                            || name.ends_with(".apply")
+                            || name.ends_with(".archive");
                         if gated && f.gate != Gate::Open {
                             return axum::Json(
                                 json!({"status": "approval_pending", "approval_id": "ap-7"}),
@@ -478,6 +507,13 @@ mod tests {
         StateCommand::Apply {
             name: name.into(),
             connection: None,
+            wait_seconds: 5,
+        }
+    }
+
+    fn archive(name: &str) -> StateCommand {
+        StateCommand::Archive {
+            name: name.into(),
             wait_seconds: 5,
         }
     }
@@ -640,6 +676,77 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn state_archive_calls_its_tool_over_seal_and_says_what_it_left_alone() {
+        let (fake, session) = serve(Gate::Open).await;
+        let host = act(&session, Family::Host, archive("web"), EVERY)
+            .await
+            .unwrap();
+        let provider = act(&session, Family::Provider, archive("dns"), EVERY)
+            .await
+            .unwrap();
+        assert_eq!(host, json!({"archived": "web"}));
+        assert_eq!(
+            lines(Family::Host, &host),
+            vec!["web: archived (nothing on its hosts was changed)"]
+        );
+        assert_eq!(
+            lines(Family::Provider, &provider),
+            vec!["dns: archived (nothing at the provider was changed)"]
+        );
+        let f = fake.lock().unwrap();
+        sealed_only(&f);
+        assert_eq!(
+            names(&f),
+            vec!["aegis.host_state.archive", "aegis.provider_state.archive"]
+        );
+        assert_eq!(f.calls[0].0["arguments"], json!({"name": "web"}));
+        assert_eq!(f.calls[1].0["arguments"], json!({"name": "dns"}));
+    }
+
+    #[tokio::test]
+    async fn state_an_archive_of_a_state_that_is_not_there_is_an_error() {
+        let (fake, session) = serve(Gate::Open).await;
+        let refused = act(&session, Family::Host, archive("gone"), EVERY)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("aegis.host_state.archive was refused: no state named gone"),
+            "{refused}"
+        );
+        let f = fake.lock().unwrap();
+        sealed_only(&f);
+        assert_eq!(f.calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn state_a_gated_archive_waits_for_the_card_and_a_denied_one_is_an_error() {
+        {
+            let (fake, session) = serve(Gate::Approved).await;
+            let record = act(&session, Family::Host, archive("web"), EVERY)
+                .await
+                .unwrap();
+            assert_eq!(record, json!({"archived": "web"}));
+            let f = fake.lock().unwrap();
+            sealed_only(&f);
+            assert_eq!(f.calls.len(), 1, "the tool was called more than once");
+            assert!(
+                f.paths.iter().any(|p| p == "approvals"),
+                "the card was not waited for"
+            );
+        }
+        let (fake, session) = serve(Gate::Denied).await;
+        let refused = act(&session, Family::Provider, archive("dns"), EVERY)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("Declined"), "{refused}");
+        let f = fake.lock().unwrap();
+        sealed_only(&f);
+        assert_eq!(f.calls.len(), 1);
+    }
+
     #[test]
     fn state_an_apply_shows_each_host_and_fails_when_one_failed() {
         let run = host_run(false, true);
@@ -718,6 +825,12 @@ mod tests {
             StateCommand::Plan { ref name, wait_seconds: 9, .. } if name == "dns"
         ));
         assert!(Cli::try_parse_from(["host-state", "apply"]).is_err());
+        let parsed = Cli::try_parse_from(["provider-state", "archive", "dns"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            StateCommand::Archive { ref name, wait_seconds: 3600 } if name == "dns"
+        ));
+        assert!(Cli::try_parse_from(["host-state", "archive"]).is_err());
         assert!(matches!(
             Cli::try_parse_from(["host-state", "list"]).unwrap().command,
             StateCommand::List

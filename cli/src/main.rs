@@ -136,17 +136,17 @@ enum Commands {
     #[command(name = "edge")]
     Edge(commands::edge::EdgeArgs),
 
-    /// HostStates: list, show, plan and apply the declared state of edge
-    /// hosts, each over a SEAL session (a gated apply waits for your answer
-    /// in Zaru, under Approvals)
+    /// HostStates: list, show, plan, apply and archive the declared state of
+    /// edge hosts, each over a SEAL session (a gated apply waits for your
+    /// answer in Zaru, under Approvals)
     #[command(name = "host-state")]
     HostState {
         #[command(subcommand)]
         command: commands::state::StateCommand,
     },
 
-    /// ProviderStates: list, show, plan and apply declared objects at a
-    /// provider, each over a SEAL session (a gated apply waits for your
+    /// ProviderStates: list, show, plan, apply and archive declared objects
+    /// at a provider, each over a SEAL session (a gated apply waits for your
     /// answer in Zaru, under Approvals)
     #[command(name = "provider-state")]
     ProviderState {
