@@ -135,6 +135,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "mockito",
  "nfsserve",
+ "num-order",
  "opendal",
  "parking_lot",
  "prost",

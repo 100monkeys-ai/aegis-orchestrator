@@ -196,21 +196,6 @@ fn the_mapper_sends_an_action_state_as_kind_action_with_its_action_and_args() {
     assert!(state.get("env").is_none(), "{state}");
 }
 
-#[test]
-fn the_mapper_validates_the_args_templates() {
-    let workflow = parse(&manifest(
-        "update_blackboard",
-        &[("verdict", "{{#if AUDIT.output}}open")],
-        None,
-    ));
-    let error = TemporalWorkflowMapper::validate_templates(&workflow)
-        .expect_err("an unclosed block in an args template is refused");
-    assert!(
-        format!("{error:#}").contains("Invalid template in state STEP args verdict"),
-        "{error:#}"
-    );
-}
-
 /// A System state is refused whatever its command, an action's name
 /// included: no workflow runs a shell command (security-audits/019).
 #[test]
@@ -349,19 +334,6 @@ fn the_mapper_sends_image_generate_as_kind_action_with_its_args_templates() {
         "{state}"
     );
     assert!(state.get("command").is_none(), "{state}");
-
-    TemporalWorkflowMapper::validate_templates(&workflow).expect("the args templates are valid");
-    let broken = parse(&manifest(
-        "image_generate",
-        &[("prompt", "{{#if input.style}}a lighthouse")],
-        None,
-    ));
-    let error = TemporalWorkflowMapper::validate_templates(&broken)
-        .expect_err("an unclosed block in the prompt template is refused");
-    assert!(
-        format!("{error:#}").contains("Invalid template in state STEP args prompt"),
-        "{error:#}"
-    );
 }
 
 // `agent_create` (AEGIS ADR-142 A2, its Update of 2026-12-16): the run

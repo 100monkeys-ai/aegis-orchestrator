@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! How long a rendered text may be, and how often its blocks are filled in.
 
-use super::{render, MissingKey, NotRendered, MAX_COPIED_BYTES, MAX_FILLED_BLOCKS, MAX_TEXT_BYTES};
+use super::{
+    render, render_until, MissingKey, NotRendered, MAX_COPIED_BYTES, MAX_FILLED_BLOCKS,
+    MAX_PATH_BYTES, MAX_TEXT_BYTES,
+};
 use serde_json::json;
+use std::time::Instant;
 
 fn refused(template: &str, data: &serde_json::Value) -> String {
     match render(template, data, MissingKey::Fails) {
@@ -122,6 +126,134 @@ fn a_long_key_is_not_looped_over() {
     assert!(sentence.contains("key"), "{sentence}");
     // Without a block nothing is looped over.
     assert!(render("{{len a}}", &data(MAX_COPIED_BYTES + 1), MissingKey::Fails).is_ok());
+}
+
+/// Each round of a loop is handed the keys on the way to its value.
+#[test]
+fn a_long_path_is_not_looped_over() {
+    let data = |keys: usize| {
+        (0..keys).fold(json!(1), |within, _| {
+            json!({ "k".repeat(MAX_COPIED_BYTES): within })
+        })
+    };
+    let most = MAX_PATH_BYTES / MAX_COPIED_BYTES;
+    let template = "{{#each this}}{{@index}}{{/each}}";
+    assert_eq!(
+        render(template, &data(most), MissingKey::Fails).unwrap(),
+        "0"
+    );
+    let sentence = refused(template, &data(most + 1));
+    assert!(sentence.contains("together"), "{sentence}");
+    // Many keys side by side are no long path.
+    let side_by_side: serde_json::Map<_, _> = (0..100)
+        .map(|n| (format!("{n:0>1000}"), json!(n)))
+        .collect();
+    assert!(render(template, &side_by_side, MissingKey::Fails).is_ok());
+    // Without a block nothing is looped over.
+    assert!(render("{{len this}}", &data(most + 1), MissingKey::Fails).is_ok());
+}
+
+#[test]
+fn two_values_are_compared_as_handlebars_does() {
+    let data = json!({ "a": [1, { "b": 2 }], "same": [1, { "b": 2 }], "text": "x", "one": 1 });
+    for (template, text) in [
+        ("{{eq a same}} {{ne a same}}", "true false"),
+        ("{{eq a text}} {{ne a text}}", "false true"),
+        ("{{eq one 1}} {{eq one \"1\"}}", "true false"),
+        ("{{#if (eq text \"x\")}}y{{else}}n{{/if}}", "y"),
+        ("{{#if (ne text \"x\")}}y{{else}}n{{/if}}", "n"),
+        ("{{#eq text \"x\"}}y{{else}}n{{/eq}}", "y"),
+        ("{{#ne text \"x\"}}y{{else}}n{{/ne}}", "n"),
+        ("{{#ne text \"x\"}}y{{/ne}}", ""),
+        ("{{#gt one 0}}y{{else}}n{{/gt}}", "y"),
+        ("{{#lte one 0}}y{{else}}n{{/lte}}", "n"),
+        ("{{#if (lt one \"2\")}}y{{else}}n{{/if}}", "y"),
+    ] {
+        assert_eq!(
+            render(template, &data, MissingKey::Fails).unwrap(),
+            text,
+            "{template:?}"
+        );
+    }
+    for template in ["{{eq text none}}", "{{ne none text}}", "{{eq text}}"] {
+        assert!(
+            matches!(
+                render(template, &data, MissingKey::Fails),
+                Err(NotRendered::Failed(_))
+            ),
+            "{template:?}"
+        );
+    }
+    assert_eq!(
+        render("{{eq text none}}", &data, MissingKey::IsBlank).unwrap(),
+        "false"
+    );
+}
+
+/// Every pair of these values, asked the package's own comparisons too.
+#[test]
+fn every_comparison_answers_as_handlebars_does() {
+    let values = [
+        json!(null),
+        json!(true),
+        json!(false),
+        json!(0),
+        json!(-1),
+        json!(2),
+        json!(2.0),
+        json!(0.5),
+        json!(-0.5),
+        json!(9_007_199_254_740_992_u64),
+        json!(9_007_199_254_740_993_u64),
+        json!(9_007_199_254_740_992.0),
+        json!(i64::MIN),
+        json!(u64::MAX),
+        json!(1e300),
+        json!("2"),
+        json!("2.0"),
+        json!("-1"),
+        json!("x"),
+        json!(""),
+        json!([1]),
+        json!({ "b": 2 }),
+    ];
+    let template = ["eq", "ne", "gt", "gte", "lt", "lte"]
+        .map(|name| format!("{{{{{name} one other}}}}"))
+        .join(" ");
+    let handlebars = handlebars::Handlebars::new();
+    for one in &values {
+        for other in &values {
+            let data = json!({ "one": one, "other": other });
+            assert_eq!(
+                render(&template, &data, MissingKey::Fails).unwrap(),
+                handlebars.render_template(&template, &data).unwrap(),
+                "{data}"
+            );
+        }
+    }
+}
+
+/// A comparison reads both values whole, so it looks at the clock as well.
+#[test]
+fn nothing_is_compared_when_the_time_is_over() {
+    let data = json!({ "a": [1], "b": [1] });
+    for template in [
+        "{{eq a b}}",
+        "{{ne a b}}",
+        "{{gt a b}}",
+        "{{gte a b}}",
+        "{{lt a b}}",
+        "{{#lte a b}}{{/lte}}",
+        "{{len (eq a b)}}",
+        "{{#eq a b}}{{/eq}}",
+    ] {
+        match render_until(template, &data, MissingKey::Fails, Instant::now()) {
+            Err(NotRendered::Refused(sentence)) => {
+                assert!(sentence.contains("5 seconds"), "{sentence}")
+            }
+            other => panic!("{template:?} gave {other:?}"),
+        }
+    }
 }
 
 /// A template writes to its text only.

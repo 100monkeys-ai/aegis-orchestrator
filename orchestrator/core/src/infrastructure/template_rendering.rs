@@ -10,11 +10,13 @@
 //!
 //! A value that a tag names is lent to it, and written into the text one at a
 //! time. What a tag is handed as a copy (a value looked up in brackets, a
-//! loop's key, a quoted text) is small ([`MAX_COPIED_BYTES`]).
+//! loop's key, a quoted text) is small ([`MAX_COPIED_BYTES`]), and so are the
+//! keys on the way to a loop's value ([`MAX_PATH_BYTES`]).
 //!
 //! Nothing is escaped: a prompt and a webhook's body are plain text or JSON,
 //! and backticks, quotes and angle brackets reach them as they are.
 
+use std::cmp;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -23,10 +25,11 @@ use std::time::{Duration, Instant};
 use handlebars::template::TemplateElement;
 use handlebars::{
     Context, Handlebars, Helper, HelperDef, HelperResult, JsonRender, Output, RenderContext,
-    RenderError, RenderErrorReason, ScopedJson, Template,
+    RenderError, RenderErrorReason, Renderable, ScopedJson, Template,
 };
+use num_order::NumOrd;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 /// The longest text a template may render to, in bytes: 8 MiB.
 pub const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -39,7 +42,12 @@ pub const MAX_FILLED_BLOCKS: usize = 200_000;
 /// data that a template with blocks reads, in bytes: 1 KiB.
 pub const MAX_COPIED_BYTES: usize = 1024;
 
-/// How long a template may render; read whenever a block was filled in.
+/// The longest that the keys on the way to one value of the data are, all of
+/// them together, where a template has blocks, in bytes: 8 KiB.
+pub const MAX_PATH_BYTES: usize = 8 * 1024;
+
+/// How long a template may render; read whenever a block was filled in, and
+/// before two values are compared.
 const MAX_TIME: Duration = Duration::from_secs(5);
 
 /// The helper that counts, called at the end of every block's body.
@@ -69,6 +77,15 @@ pub fn render<T: Serialize>(
     data: &T,
     missing: MissingKey,
 ) -> Result<String, NotRendered> {
+    render_until(template, data, missing, Instant::now() + MAX_TIME)
+}
+
+fn render_until<T: Serialize>(
+    template: &str,
+    data: &T,
+    missing: MissingKey,
+    until: Instant,
+) -> Result<String, NotRendered> {
     if let Some(refusal) = crate::domain::template_shape::refusal(template) {
         return Err(NotRendered::Refused(refusal));
     }
@@ -80,10 +97,10 @@ pub fn render<T: Serialize>(
         .iter()
         .any(|element| matches!(element, TemplateElement::HelperBlock(_)));
     let data = Context::wraps(data)?;
-    if has_blocks && has_a_long_key(data.data()) {
-        return Err(NotRendered::Refused(format!(
-            "the template has blocks, and its data has a key of more than {MAX_COPIED_BYTES} bytes"
-        )));
+    if has_blocks {
+        if let Some(refusal) = too_long_keys(data.data()) {
+            return Err(NotRendered::Refused(refusal));
+        }
     }
 
     let over = Arc::new(OnceLock::new());
@@ -95,11 +112,22 @@ pub fn render<T: Serialize>(
         COUNT,
         Box::new(Filled {
             blocks: AtomicUsize::new(0),
-            until: Instant::now() + MAX_TIME,
+            until,
             over: over.clone(),
         }),
     );
     handlebars.register_helper("lookup", Box::new(Lookup { over: over.clone() }));
+    for (name, compare) in COMPARISONS {
+        handlebars.register_helper(
+            name,
+            Box::new(Compared {
+                name,
+                compare,
+                until,
+                over: over.clone(),
+            }),
+        );
+    }
     handlebars.register_template("template", template);
 
     let mut text = BoundedText {
@@ -132,26 +160,150 @@ fn count_blocks(template: &mut Template, counted: &[TemplateElement]) {
     }
 }
 
-fn has_a_long_key(data: &Value) -> bool {
-    let mut unread = vec![data];
-    while let Some(value) = unread.pop() {
+/// Why a template with blocks does not render `data`, by the keys it has.
+fn too_long_keys(data: &Value) -> Option<String> {
+    let mut unread = vec![(data, 0)];
+    while let Some((value, path)) = unread.pop() {
         match value {
-            Value::Array(items) => unread.extend(items),
+            Value::Array(items) => unread.extend(items.iter().map(|item| (item, path))),
             Value::Object(fields) => {
-                if fields.keys().any(|key| key.len() > MAX_COPIED_BYTES) {
-                    return true;
+                for (key, value) in fields {
+                    if key.len() > MAX_COPIED_BYTES {
+                        return Some(format!(
+                            "the template has blocks, and its data has a key of more than \
+                             {MAX_COPIED_BYTES} bytes"
+                        ));
+                    }
+                    let path = path + key.len();
+                    if path > MAX_PATH_BYTES {
+                        return Some(format!(
+                            "the template has blocks, and its data has keys inside each other \
+                             that are together longer than {MAX_PATH_BYTES} bytes"
+                        ));
+                    }
+                    unread.push((value, path));
                 }
-                unread.extend(fields.values());
             }
             _ => {}
         }
     }
-    false
+    None
 }
 
 /// The error that ends a rendering which is over a limit.
 fn end(over: &OnceLock<String>, sentence: String) -> RenderError {
     RenderErrorReason::Other(over.get_or_init(|| sentence).clone()).into()
+}
+
+/// Ends a rendering whose time is over.
+fn in_time(until: Instant, over: &OnceLock<String>) -> Result<(), RenderError> {
+    if Instant::now() < until {
+        return Ok(());
+    }
+    Err(end(
+        over,
+        format!(
+            "the template took longer than {} seconds to render",
+            MAX_TIME.as_secs()
+        ),
+    ))
+}
+
+/// What a comparison asks of its two values.
+enum Comparison {
+    /// That they are equal, or that they are not.
+    Equal(bool),
+    /// That they have an order, and which.
+    Ordered(fn(cmp::Ordering) -> bool),
+}
+
+/// Handlebars' comparisons.
+const COMPARISONS: [(&str, Comparison); 6] = [
+    ("eq", Comparison::Equal(true)),
+    ("ne", Comparison::Equal(false)),
+    ("gt", Comparison::Ordered(cmp::Ordering::is_gt)),
+    ("gte", Comparison::Ordered(cmp::Ordering::is_ge)),
+    ("lt", Comparison::Ordered(cmp::Ordering::is_lt)),
+    ("lte", Comparison::Ordered(cmp::Ordering::is_le)),
+];
+
+/// How two values stand to each other, if they have an order: two numbers, two
+/// texts, two of yes and no, or a number and a text that is one.
+fn order(one: &Value, other: &Value) -> Option<cmp::Ordering> {
+    match (one, other) {
+        (Value::Number(one), Value::Number(other)) => order_of_numbers(one, other),
+        (Value::String(one), Value::String(other)) => Some(one.cmp(other)),
+        (Value::Bool(one), Value::Bool(other)) => Some(one.cmp(other)),
+        (Value::Number(one), Value::String(other)) => order_of_numbers(one, &other.parse().ok()?),
+        (Value::String(one), Value::Number(other)) => order_of_numbers(&one.parse().ok()?, other),
+        _ => None,
+    }
+}
+
+/// By what the numbers are worth, whole or not, with nothing rounded.
+fn order_of_numbers(one: &Number, other: &Number) -> Option<cmp::Ordering> {
+    match (one.as_i128(), other.as_i128()) {
+        (Some(one), Some(other)) => Some(one.cmp(&other)),
+        (Some(one), None) => one.num_partial_cmp(&other.as_f64()?),
+        (None, Some(other)) => one.as_f64()?.num_partial_cmp(&other),
+        (None, None) => one.as_f64()?.partial_cmp(&other.as_f64()?),
+    }
+}
+
+/// A comparison as Handlebars has it, but in the time a template has: it reads
+/// its two values whole, however large they are.
+struct Compared {
+    name: &'static str,
+    compare: Comparison,
+    until: Instant,
+    over: Arc<OnceLock<String>>,
+}
+
+impl Compared {
+    fn holds(&self, h: &Helper<'_>, strict: bool) -> Result<bool, RenderError> {
+        let value = |at: usize| {
+            h.param(at)
+                .filter(|param| !(strict && param.is_value_missing()))
+                .map(|param| param.value())
+                .ok_or(RenderErrorReason::ParamNotFoundForIndex(self.name, at))
+        };
+        let (one, other) = (value(0)?, value(1)?);
+        in_time(self.until, &self.over)?;
+        Ok(match self.compare {
+            Comparison::Equal(equal) => (one == other) == equal,
+            Comparison::Ordered(asked) => order(one, other).is_some_and(asked),
+        })
+    }
+}
+
+impl HelperDef for Compared {
+    fn call<'reg: 'rc, 'rc>(
+        &self,
+        h: &Helper<'rc>,
+        r: &'reg Handlebars<'reg>,
+        ctx: &'rc Context,
+        rc: &mut RenderContext<'reg, 'rc>,
+        out: &mut dyn Output,
+    ) -> HelperResult {
+        let holds = self.holds(h, r.strict_mode())?;
+        if !h.is_block() {
+            out.write(if holds { "true" } else { "false" })?;
+            return Ok(());
+        }
+        let body = if holds { h.template() } else { h.inverse() };
+        body.map_or(Ok(()), |body| body.render(r, ctx, rc, out))
+    }
+
+    fn call_inner<'reg: 'rc, 'rc>(
+        &self,
+        h: &Helper<'rc>,
+        r: &'reg Handlebars<'reg>,
+        _: &'rc Context,
+        _: &mut RenderContext<'reg, 'rc>,
+    ) -> Result<ScopedJson<'rc>, RenderError> {
+        let holds = self.holds(h, r.strict_mode())?;
+        Ok(ScopedJson::Derived(Value::Bool(holds)))
+    }
 }
 
 /// `lookup` as Handlebars has it, but for its use in brackets, which hands the
@@ -234,17 +386,13 @@ impl HelperDef for Filled {
         _: &mut RenderContext<'reg, 'rc>,
         _: &mut dyn Output,
     ) -> HelperResult {
-        let sentence = if self.blocks.fetch_add(1, Ordering::Relaxed) >= MAX_FILLED_BLOCKS {
-            format!("the template's blocks were filled in more than {MAX_FILLED_BLOCKS} times")
-        } else if Instant::now() >= self.until {
-            format!(
-                "the template took longer than {} seconds to render",
-                MAX_TIME.as_secs()
-            )
-        } else {
-            return Ok(());
-        };
-        Err(RenderErrorReason::Other(self.over.get_or_init(|| sentence).clone()).into())
+        if self.blocks.fetch_add(1, Ordering::Relaxed) >= MAX_FILLED_BLOCKS {
+            return Err(end(
+                &self.over,
+                format!("the template's blocks were filled in more than {MAX_FILLED_BLOCKS} times"),
+            ));
+        }
+        in_time(self.until, &self.over)
     }
 }
 

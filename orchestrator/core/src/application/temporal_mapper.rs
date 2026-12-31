@@ -29,7 +29,7 @@
 
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::*;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -1295,117 +1295,6 @@ impl TemporalWorkflowMapper {
             ConsensusStrategy::Unanimous => "unanimous".to_string(),
             ConsensusStrategy::BestOfN => "best_of_n".to_string(),
         }
-    }
-
-    /// Validate Handlebars templates in workflow
-    ///
-    /// This ensures all templates can be parsed before sending to TypeScript worker
-    pub fn validate_templates(workflow: &Workflow) -> Result<()> {
-        let handlebars = handlebars::Handlebars::new();
-
-        for (state_name, state) in &workflow.spec.states {
-            match &state.kind {
-                StateKind::Agent { input, .. } => {
-                    handlebars
-                        .render_template(input, &serde_json::json!({}))
-                        .with_context(|| {
-                            format!("Invalid template in state {state_name}: {input}")
-                        })?;
-                }
-                StateKind::System { env, .. } => {
-                    for (key, value) in env {
-                        handlebars
-                            .render_template(value, &serde_json::json!({}))
-                            .with_context(|| {
-                                format!("Invalid template in state {state_name} env {key}: {value}")
-                            })?;
-                    }
-                }
-                StateKind::Action { args, .. } => {
-                    for (key, value) in args {
-                        handlebars
-                            .render_template(value, &serde_json::json!({}))
-                            .with_context(|| {
-                                format!(
-                                    "Invalid template in state {state_name} args {key}: {value}"
-                                )
-                            })?;
-                    }
-                }
-                StateKind::ParallelAgents { agents, .. } => {
-                    for agent in agents {
-                        handlebars
-                            .render_template(&agent.input, &serde_json::json!({}))
-                            .with_context(|| {
-                                format!(
-                                    "Invalid template in parallel agent {}: {}",
-                                    agent.agent, agent.input
-                                )
-                            })?;
-                    }
-                }
-                StateKind::ContainerRun { env, .. } => {
-                    for (key, value) in env {
-                        handlebars
-                            .render_template(value, &serde_json::json!({}))
-                            .with_context(|| {
-                                format!(
-                                    "Invalid template in ContainerRun state {state_name} env {key}: {value}"
-                                )
-                            })?;
-                    }
-                }
-                StateKind::ParallelContainerRun { steps, .. } => {
-                    for step in steps {
-                        for (key, value) in &step.env {
-                            handlebars
-                                .render_template(value, &serde_json::json!({}))
-                                .with_context(|| {
-                                    format!(
-                                        "Invalid template in ParallelContainerRun state {} step {} env {}: {}",
-                                        state_name, step.name, key, value
-                                    )
-                                })?;
-                        }
-                    }
-                }
-                StateKind::Human { .. } => {
-                    // Human states have no Handlebars templates to validate.
-                }
-                StateKind::ImageBuild {
-                    source, build_args, ..
-                } => {
-                    let templates = [
-                        ("source.tree", &source.tree),
-                        ("source.revision", &source.revision),
-                    ]
-                    .into_iter()
-                    .chain(build_args.iter().map(|(key, value)| (key.as_str(), value)));
-                    for (key, value) in templates {
-                        handlebars
-                            .render_template(value, &serde_json::json!({}))
-                            .with_context(|| {
-                                format!(
-                                    "Invalid template in image.build state {state_name} {key}: {value}"
-                                )
-                            })?;
-                    }
-                }
-                StateKind::Subworkflow { input, .. } => {
-                    if let Some(tmpl) = input {
-                        handlebars
-                            .render_template(tmpl, &serde_json::json!({}))
-                            .with_context(|| {
-                                format!(
-                                    "Invalid template in Subworkflow state {state_name} input: {tmpl}"
-                                )
-                            })?;
-                    }
-                }
-            }
-        }
-
-        Ok(())
     }
 }
 
