@@ -762,6 +762,37 @@ mod tests {
         StateName::new("TEST").expect("state name")
     }
 
+    /// Wait until `containers` has started `count` services.
+    async fn until_started(containers: &FakeContainers, count: usize) {
+        while containers.started.lock().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A state asked to stop while its services start loses them once they
+    /// have: the stop waits for its own state's start.
+    #[tokio::test]
+    async fn a_stop_during_a_states_own_start_removes_what_it_started() {
+        let containers = Arc::new(FakeContainers::default());
+        let networks = Arc::new(FakeNetworks::new(vec![], vec![5432]));
+        let services = Arc::new(use_case(containers.clone(), networks));
+        let run = uuid::Uuid::new_v4();
+        let starting = {
+            let services = services.clone();
+            tokio::spawn(async move {
+                services
+                    .start(run, &TenantId::consumer(), &test_state(), &[postgres()])
+                    .await
+            })
+        };
+        until_started(&containers, 1).await;
+
+        assert_eq!(services.stop_run(run).await, 1);
+        starting.await.unwrap().expect("the services had started");
+        assert_eq!(*containers.removed.lock(), ["ctr-postgres"]);
+        assert!(services.peers().of(run, &test_state()).is_empty());
+    }
+
     #[tokio::test]
     async fn a_states_services_start_and_become_its_steps_peers() {
         let containers = Arc::new(FakeContainers::default());
