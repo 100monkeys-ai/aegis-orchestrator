@@ -17,7 +17,7 @@
 //! | `GET` | `/v1/colony/teams` | Bearer JWT |
 //! | `POST` | `/v1/colony/teams` | Bearer JWT |
 //! | `DELETE` | `/v1/colony/teams/:team_id` | Bearer JWT (Owner) |
-//! | `GET` | `/v1/colony/members` | Bearer JWT (team member) |
+//! | `GET` | `/v1/colony/members` | Bearer JWT (team member; former members to Owner/Admin only) |
 //! | `POST` | `/v1/colony/invitations` | Bearer JWT (Owner/Admin) |
 //! | `GET` | `/v1/colony/invitations` | Bearer JWT (team member) |
 //! | `DELETE` | `/v1/colony/invitations/:id` | Bearer JWT (Owner/Admin) |
@@ -46,7 +46,8 @@ use aegis_orchestrator_core::application::team_service::{
 use aegis_orchestrator_core::domain::billing::{SubscriptionStatus, TenantSubscription};
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::team::{
-    InvitationStatus, MembershipRole, MembershipStatus, Team, TeamId, TeamInvitationId, TeamSlug,
+    InvitationStatus, MembershipRepository, MembershipRole, MembershipStatus, Team, TeamId,
+    TeamInvitationId, TeamSlug,
 };
 use aegis_orchestrator_core::domain::tenancy::{TenantKind, TenantTier};
 use aegis_orchestrator_core::infrastructure::iam::keycloak_admin_client::{
@@ -669,19 +670,6 @@ pub(crate) async fn list_members(
         Err(r) => return *r,
     };
 
-    // Authorization: caller must be an Active member.
-    match caller_role(&state, team.id, &identity.sub).await {
-        Ok(Some((_, MembershipStatus::Active))) => {}
-        Ok(_) => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({"error": "not_a_member"})),
-            )
-                .into_response()
-        }
-        Err(r) => return *r,
-    }
-
     let repo = match state.membership_repo.clone() {
         Some(r) => r,
         None => {
@@ -692,7 +680,26 @@ pub(crate) async fn list_members(
                 .into_response()
         }
     };
-    let members = match repo.find_by_team(&team.id).await {
+    members_answer(
+        repo.as_ref(),
+        state.keycloak_admin.as_deref(),
+        &team,
+        &identity.sub,
+    )
+    .await
+}
+
+/// What `caller` is answered when they ask for the members of `team`. Only an
+/// active member may ask. They are answered the active members; an owner or
+/// admin, who manages the members, is also answered the former ones, each
+/// with its status.
+async fn members_answer(
+    repo: &dyn MembershipRepository,
+    kc: Option<&KeycloakAdminClient>,
+    team: &Team,
+    caller: &str,
+) -> axum::response::Response {
+    let mut members = match repo.find_by_team(&team.id).await {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -702,9 +709,22 @@ pub(crate) async fn list_members(
                 .into_response()
         }
     };
+    let Some(role) = members
+        .iter()
+        .find(|m| m.user_id == caller && m.status == MembershipStatus::Active)
+        .map(|m| m.role)
+    else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "not_a_member"})),
+        )
+            .into_response();
+    };
+    if !role.can_manage_membership() {
+        members.retain(|m| m.status == MembershipStatus::Active);
+    }
 
     // Enrich with email/name from Keycloak where available.
-    let kc = state.keycloak_admin.clone();
     let realm = match team.tier {
         TenantTier::Enterprise => format!("team-{}", team.slug.as_str()),
         _ => "zaru-consumer".to_string(),
@@ -712,7 +732,7 @@ pub(crate) async fn list_members(
 
     let mut out = Vec::with_capacity(members.len());
     for m in members {
-        let (email, name) = if let Some(kc) = &kc {
+        let (email, name) = if let Some(kc) = kc {
             match kc.get_user(&realm, &m.user_id).await {
                 Ok(Some(u)) => {
                     let name = match (&u.first_name, &u.last_name) {
@@ -1658,6 +1678,138 @@ mod tests {
         team.resume().unwrap();
         let listed = serde_json::json!(team_summary(&team, &member, 2));
         assert_eq!(listed["suspension"], serde_json::Value::Null);
+    }
+
+    /// The user ids Keycloak was asked for, in order.
+    type AskedFor = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A loopback stand-in for the Keycloak admin API that knows every user
+    /// by id, `{id}@example.test`, and records whom it was asked for.
+    async fn keycloak_of_everybody() -> (KeycloakAdminClient, AskedFor) {
+        use aegis_orchestrator_core::domain::secrets::SensitiveString;
+        use aegis_orchestrator_core::infrastructure::iam::keycloak_admin_client::KeycloakAdminConfig;
+        let asked = AskedFor::default();
+        let record = asked.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let record = record.clone();
+            async move {
+                let Some((_, id)) = uri.path().split_once("/users/") else {
+                    return Json(
+                        serde_json::json!({"access_token": "admin-token", "expires_in": 300}),
+                    );
+                };
+                record.lock().unwrap().push(id.to_string());
+                Json(serde_json::json!({
+                    "id": id,
+                    "email": format!("{id}@example.test"),
+                    "firstName": id,
+                    "createdTimestamp": 0,
+                }))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let kc = KeycloakAdminClient::new(KeycloakAdminConfig {
+            host: format!("http://{addr}"),
+            admin_username: "admin".to_string(),
+            admin_password: SensitiveString::new("admin-password"),
+        });
+        (kc, asked)
+    }
+
+    /// The member list as `caller` reads it, of a team with the active
+    /// `owner`, `admin` and `member` and the former `left` and `left-admin`:
+    /// the status, the body, and whom Keycloak was asked for.
+    async fn member_list_for(caller: &str) -> (u16, serde_json::Value, Vec<String>) {
+        use crate::daemon::handlers::test_support::Memberships;
+        use aegis_orchestrator_core::domain::team::Membership;
+        let team = Team::provision("Acme".into(), "owner".into(), TenantTier::Business).unwrap();
+        let active = |id: &str, role| Membership::new_active(team.id, id.into(), role);
+        let former = |id: &str, role| Membership {
+            status: MembershipStatus::Revoked,
+            revoked_at: Some(chrono::Utc::now()),
+            ..active(id, role)
+        };
+        let members = Memberships(vec![
+            active("owner", MembershipRole::Owner),
+            former("left", MembershipRole::Member),
+            active("admin", MembershipRole::Admin),
+            former("left-admin", MembershipRole::Admin),
+            active("member", MembershipRole::Member),
+        ]);
+        let (kc, asked) = keycloak_of_everybody().await;
+        let answer = members_answer(&members, Some(&kc), &team, caller).await;
+        let status = answer.status().as_u16();
+        let bytes = axum::body::to_bytes(answer.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let asked = asked.lock().unwrap().clone();
+        (status, serde_json::from_slice(&bytes).unwrap(), asked)
+    }
+
+    /// `(email, status)` of each member in an answered list.
+    fn listed(body: &serde_json::Value) -> Vec<(&str, &str)> {
+        body["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m["email"].as_str().unwrap(), m["status"].as_str().unwrap()))
+            .collect()
+    }
+
+    /// aegis-architecture ITEM-626: a plain member's list holds the active
+    /// members, its count is theirs, and nobody else is looked up for it.
+    #[tokio::test]
+    async fn a_plain_member_is_listed_the_active_members() {
+        let (status, body, asked) = member_list_for("member").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            listed(&body),
+            [
+                ("owner@example.test", "active"),
+                ("admin@example.test", "active"),
+                ("member@example.test", "active"),
+            ]
+        );
+        assert_eq!(body["count"], 3);
+        assert_eq!(asked, ["owner", "admin", "member"]);
+    }
+
+    /// aegis-architecture ITEM-626: who manages the members also reads the
+    /// former ones, each with its status.
+    #[tokio::test]
+    async fn an_owner_and_an_admin_are_listed_the_former_members_too() {
+        for caller in ["owner", "admin"] {
+            let (status, body, _) = member_list_for(caller).await;
+            assert_eq!(status, 200, "{caller}: {body}");
+            assert_eq!(
+                listed(&body),
+                [
+                    ("owner@example.test", "active"),
+                    ("left@example.test", "revoked"),
+                    ("admin@example.test", "active"),
+                    ("left-admin@example.test", "revoked"),
+                    ("member@example.test", "active"),
+                ],
+                "{caller}"
+            );
+            assert_eq!(body["count"], 5, "{caller}");
+        }
+    }
+
+    /// A former member, whatever their role was, and a stranger are refused,
+    /// and nobody is looked up for them.
+    #[tokio::test]
+    async fn the_member_list_is_refused_to_who_is_no_active_member() {
+        for caller in ["left", "left-admin", "stranger"] {
+            let (status, body, asked) = member_list_for(caller).await;
+            assert_eq!(status, 403, "{caller}: {body}");
+            assert_eq!(body, serde_json::json!({"error": "not_a_member"}));
+            assert!(asked.is_empty(), "{caller}: {asked:?}");
+        }
     }
 
     fn issued_view() -> InvitationIssuedView {
