@@ -64,10 +64,11 @@ pub struct ToolRouter {
 /// because these are registry-write operations with their own structural
 /// validation via aegis.schema.validate before they reach this point.
 ///
-/// `edge_executor`: ADR-117 system-tier tools whose canonical execution
-/// target is the edge daemon (or fan-out across many daemons) rather than
-/// the local builtin / MCP / SEAL chain. `list_tools` advertises
-/// `executor = "edge"` for these.
+/// `edge_executor`: ADR-117 tools whose canonical execution target is the
+/// edge daemon rather than the local builtin / MCP / SEAL chain. `list_tools`
+/// advertises `executor = "edge"` for these. No builtin is one today: the
+/// fleet tools run on the controller, which fans out (see
+/// [`runs_on_the_controller`]).
 ///
 /// `fleet_capable`: ADR-117 tools eligible for fleet (multi-target) fan
 /// out via `aegis.edge.fleet.invoke`. Currently only that tool itself; the
@@ -97,6 +98,13 @@ pub(crate) struct BuiltinToolDefinition {
     operator_only: bool,
 }
 
+/// Whether `tool_name` is a fleet tool, which the controller runs: it
+/// resolves the targets and fans out, so the edge pre-routing hook leaves it
+/// alone (AEGIS ADR-117; DEC-117 clauses 7 and 8).
+pub(crate) fn runs_on_the_controller(tool_name: &str) -> bool {
+    tool_name.starts_with("aegis.edge.fleet.")
+}
+
 impl BuiltinToolDefinition {
     const fn new(name: &'static str, description: &'static str) -> Self {
         Self {
@@ -119,11 +127,6 @@ impl BuiltinToolDefinition {
 
     const fn skip_judge(mut self) -> Self {
         self.skip_judge = true;
-        self
-    }
-
-    const fn edge_executor(mut self) -> Self {
-        self.edge_executor = true;
         self
     }
 
@@ -344,9 +347,9 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.execution.file", "Read a file from a completed execution's workspace volume. Use this to retrieve output files after an agent or task execution finishes. Given volume_id, it reads the file from that volume of yours, such as an image aegis.image.generate saved.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.attachment.read", "Read the contents of a file attached to a chat message. Returns the file content (UTF-8 text or base64-encoded bytes for binary), MIME type, size, and SHA-256 digest. Tenant-scoped and read-only.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.edge.facts", "Reads facts of your workspace's edge hosts and changes nothing: for each host the target names, its basics and the groups you ask for, such as memory, disks, containers, units, ports or certificates. It takes no command and no path. A host whose own edge is away is read through its hub. A group that cannot be read says why, and the others still answer. A host that nothing reaches is named with the reason. Each host has a minute to answer, and a second read is refused while one of your workspace still runs.").read_only().skip_judge(),
-    BuiltinToolDefinition::new("aegis.edge.fleet.list", "Resolve an edge fleet target (selector / group / @node / all) and return the matched node ids without dispatching. Resolves only nodes in the caller's own tenant.").skip_judge().edge_executor(),
-    BuiltinToolDefinition::new("aegis.edge.fleet.invoke", "Dispatch a tool to a fleet of edge daemons (selector / group / @node / all) under a dispatch policy (mode, failure_policy, require_min_targets, deadline_secs). Answers once the run ends: each host's outcome and output (of a long one its beginning and end, with a line that says how much is missing), the hosts skipped, and the reason when it was cancelled. Fleet-capable. Waits for your approval.").skip_judge().edge_executor().fleet_capable().requires_approval(),
-    BuiltinToolDefinition::new("aegis.edge.fleet.cancel", "Cancel an in-flight fleet operation by fleet_command_id.").skip_judge().edge_executor(),
+    BuiltinToolDefinition::new("aegis.edge.fleet.list", "Resolve an edge fleet target (selector / group / @node / all) and return the matched node ids without dispatching. Resolves only nodes in the caller's own tenant.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.edge.fleet.invoke", "Dispatch a tool to a fleet of edge daemons (selector / group / @node / all) under a dispatch policy (mode, failure_policy, require_min_targets, deadline_secs). Answers once the run ends: each host's outcome and output (of a long one its beginning and end, with a line that says how much is missing), the hosts skipped, and the reason when it was cancelled. Fleet-capable. Waits for your approval.").skip_judge().fleet_capable().requires_approval(),
+    BuiltinToolDefinition::new("aegis.edge.fleet.cancel", "Cancel an in-flight fleet operation by fleet_command_id.").skip_judge(),
     BuiltinToolDefinition::new("aegis.approval.status", "Returns the status of a tool call that waited for its user's approval (approval_pending, approved_once, approved_always, denied, expired, auto_allowed, auto_denied) and, once it ran, its result. Only the call's own user can read it.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.goal.create", "Hold the user's request as a goal that the executions started for it are bound to. Called by the turn, never by a model.").skip_judge(),
     BuiltinToolDefinition::new("aegis.goal.evaluate", "Judge the goal after an execution turn with the built-in judge agent goal-judge, and answer whether a round is granted. Blocks at most 45 s, answering judging until the verdict is in. Called by the turn, never by a model.").skip_judge(),
@@ -3057,7 +3060,7 @@ impl ToolRouter {
                 "failure_policy": { "type": "string", "enum": ["fail-fast", "continue", "stop-after"], "description": "What a failed host does to the run. Default fail-fast." },
                 "stop_after": { "type": "integer", "minimum": 1, "description": "Failures that stop the run when failure_policy is stop-after. Default 1." },
                 "require_min_targets": { "type": "integer", "minimum": 1, "description": "The run is cancelled, reaching no host, when fewer hosts resolve." },
-                "deadline_secs": { "type": "integer", "minimum": 1, "description": "Each host's deadline in seconds. Default 60." },
+                "deadline_secs": { "type": "integer", "minimum": 1, "maximum": crate::domain::edge_fleet::MAX_FLEET_DEADLINE_SECS, "description": "Each host's deadline in seconds, at most a day (86400). Default 60." },
                 "fleet_command_id": { "type": "string", "format": "uuid", "description": "The run's id, named by the caller so it can cancel the run while this call waits. Refused when a run with that id is in flight. Default: a new id." }
             },
             "required": ["target", "tool_name"]
@@ -3909,8 +3912,8 @@ mod tests {
         "aegis.environment.list",
     ];
 
-    /// Pre-consolidation `EDGE_EXECUTOR_TOOLS` membership (frozen).
-    const FROZEN_EDGE_EXECUTOR_TOOLS: &[&str] = &[
+    /// The fleet tools (ADR-117): coordination tools the controller runs.
+    const FLEET_TOOLS: &[&str] = &[
         "aegis.edge.fleet.list",
         "aegis.edge.fleet.invoke",
         "aegis.edge.fleet.cancel",
@@ -4019,21 +4022,26 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_edge_executor_tool_in_old_list_remains_edge_executor() {
-        for name in FROZEN_EDGE_EXECUTOR_TOOLS {
+    /// The fleet tools run on the controller, which resolves the targets and
+    /// fans out (ADR-117; DEC-117 clause 7): none advertises
+    /// `executor: edge`.
+    #[tokio::test]
+    async fn the_fleet_tools_run_on_the_controller() {
+        let tools = ToolRouter::new(vec![]).list_tools().await.unwrap();
+        for name in FLEET_TOOLS {
             let def = BuiltinToolDefinition::lookup(name).unwrap_or_else(|| {
-                panic!(
-                    "tool `{name}` from frozen EDGE_EXECUTOR_TOOLS list is missing from \
-                     BUILTIN_TOOL_DEFINITIONS"
-                )
+                panic!("tool `{name}` is missing from BUILTIN_TOOL_DEFINITIONS")
             });
-            assert!(
-                def.edge_executor,
-                "tool `{name}` was in EDGE_EXECUTOR_TOOLS before consolidation but \
-                 BuiltinToolDefinition::edge_executor is now false — regression!"
-            );
+            assert!(!def.edge_executor, "{name} is marked edge_executor");
+            let listed = tools
+                .iter()
+                .find(|t| t.name == *name)
+                .unwrap_or_else(|| panic!("{name} is not listed"));
+            assert_eq!(listed.executor, None, "{name} advertises an executor");
+            assert!(runs_on_the_controller(name), "{name}");
         }
+        assert!(!runs_on_the_controller("cmd.run"));
+        assert!(!runs_on_the_controller("host.apply"));
     }
 
     #[test]

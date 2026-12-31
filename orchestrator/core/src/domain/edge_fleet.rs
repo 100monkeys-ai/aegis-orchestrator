@@ -84,11 +84,25 @@ pub struct FleetPolicyChoice {
     pub deadline_secs: Option<u64>,
 }
 
+/// The longest deadline a fleet call may choose for each host: a day. That
+/// leaves room for a build step that runs for tens of minutes, and both sides
+/// can keep it (DEC-117 clause 9).
+pub const MAX_FLEET_DEADLINE_SECS: u64 = 86_400;
+
 impl FleetDispatchPolicy {
-    /// The policy `choice` names; what it leaves out is the default.
-    pub fn from_choice(choice: &FleetPolicyChoice) -> Self {
+    /// The policy `choice` names; what it leaves out is the default. A
+    /// `deadline_secs` above [`MAX_FLEET_DEADLINE_SECS`] is refused, with the
+    /// sentence the caller is answered.
+    pub fn from_choice(choice: &FleetPolicyChoice) -> Result<Self, String> {
+        if let Some(secs) = choice.deadline_secs {
+            if secs > MAX_FLEET_DEADLINE_SECS {
+                return Err(format!(
+                    "deadline_secs {secs} is above the longest fleet deadline, {MAX_FLEET_DEADLINE_SECS} seconds"
+                ));
+            }
+        }
         let default = Self::default();
-        Self {
+        Ok(Self {
             mode: match choice.mode.as_deref() {
                 Some("parallel") => FleetMode::Parallel,
                 Some("rolling") => FleetMode::Rolling {
@@ -107,7 +121,7 @@ impl FleetDispatchPolicy {
                 .deadline_secs
                 .map(Duration::from_secs)
                 .unwrap_or(default.per_target_deadline),
-        }
+        })
     }
 }
 
@@ -169,7 +183,7 @@ mod tests {
             "require_min_targets": 5, "deadline_secs": 9,
         }))
         .unwrap();
-        let policy = FleetDispatchPolicy::from_choice(&choice);
+        let policy = FleetDispatchPolicy::from_choice(&choice).unwrap();
         assert_eq!(policy.mode, FleetMode::Rolling { batch: 3 });
         assert_eq!(policy.max_concurrency, Some(2));
         assert_eq!(policy.failure_policy, FailurePolicy::StopAfter(4));
@@ -180,11 +194,12 @@ mod tests {
             mode: Some("parallel".into()),
             failure_policy: Some("continue".into()),
             ..FleetPolicyChoice::default()
-        });
+        })
+        .unwrap();
         assert_eq!(parallel.mode, FleetMode::Parallel);
         assert_eq!(parallel.failure_policy, FailurePolicy::ContinueOnError);
 
-        let unchosen = FleetDispatchPolicy::from_choice(&FleetPolicyChoice::default());
+        let unchosen = FleetDispatchPolicy::from_choice(&FleetPolicyChoice::default()).unwrap();
         let default = FleetDispatchPolicy::default();
         assert_eq!(unchosen.mode, default.mode);
         assert_eq!(unchosen.failure_policy, default.failure_policy);
@@ -192,6 +207,26 @@ mod tests {
     }
 
     use super::*;
+
+    /// A chosen deadline is one both sides can keep (DEC-117 clause 9): up
+    /// to `MAX_FLEET_DEADLINE_SECS` is taken, a longer one is refused.
+    #[test]
+    fn a_fleet_deadline_above_the_longest_is_refused() {
+        let choosing = |secs: u64| FleetPolicyChoice {
+            deadline_secs: Some(secs),
+            ..FleetPolicyChoice::default()
+        };
+        let longest = FleetDispatchPolicy::from_choice(&choosing(MAX_FLEET_DEADLINE_SECS)).unwrap();
+        assert_eq!(
+            longest.per_target_deadline,
+            Duration::from_secs(MAX_FLEET_DEADLINE_SECS)
+        );
+        assert!(i64::try_from(MAX_FLEET_DEADLINE_SECS).is_ok());
+        for secs in [MAX_FLEET_DEADLINE_SECS + 1, i64::MAX as u64 + 1, u64::MAX] {
+            let refused = FleetDispatchPolicy::from_choice(&choosing(secs)).unwrap_err();
+            assert!(refused.contains("deadline_secs"), "{refused}");
+        }
+    }
 
     #[test]
     fn default_policy_is_conservative() {

@@ -719,14 +719,17 @@ mod tests {
     /// `executor` and `fleet_capable` fields plumbed up from `ToolMetadata`,
     /// and `lookup()` must return them so `tool_advertises_edge_executor` can
     /// implement EdgeRouter step 3 instead of always returning false.
+    ///
+    /// The edge tool is a stand-in: no builtin is one today, since the fleet
+    /// tools run on the controller.
     #[tokio::test]
     async fn lookup_surfaces_edge_executor_flag() {
         let catalog = StandardToolCatalog::new();
         catalog
             .refresh_from(vec![
                 crate::infrastructure::tool_router::ToolMetadata {
-                    name: "aegis.edge.fleet.invoke".to_string(),
-                    description: "Fleet invoke".to_string(),
+                    name: "host.facts".to_string(),
+                    description: "A tool an edge runs".to_string(),
                     input_schema: json!({"type": "object"}),
                     executor: Some("edge".to_string()),
                     fleet_capable: true,
@@ -742,7 +745,7 @@ mod tests {
             .await;
 
         // Edge tool: executor == "edge"
-        let edge = catalog.lookup("aegis.edge.fleet.invoke").await.unwrap();
+        let edge = catalog.lookup("host.facts").await.unwrap();
         assert_eq!(edge.executor.as_deref(), Some("edge"));
         assert!(edge.fleet_capable);
 
@@ -766,7 +769,7 @@ mod tests {
                     .unwrap_or(false)
             }
         };
-        assert!(advertises("aegis.edge.fleet.invoke".to_string()).await);
+        assert!(advertises("host.facts".to_string()).await);
         assert!(!advertises("aegis.agent.list".to_string()).await);
         assert!(!advertises("does.not.exist".to_string()).await);
     }
@@ -783,7 +786,7 @@ mod tests {
                     name: "aegis.edge.fleet.invoke".to_string(),
                     description: "Fleet invoke".to_string(),
                     input_schema: json!({"type": "object"}),
-                    executor: Some("edge".to_string()),
+                    executor: None,
                     fleet_capable: true,
                 },
                 crate::infrastructure::tool_router::ToolMetadata {

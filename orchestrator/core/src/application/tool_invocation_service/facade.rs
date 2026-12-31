@@ -5433,6 +5433,10 @@ impl ToolInvocationService {
         tenant_scope: &TenantScope,
     ) -> Option<Result<ToolInvocationResult, SealSessionError>> {
         use crate::application::edge::fleet::answered_output::AnsweredOutput;
+        // A fleet tool is the controller's, whatever `target` it names.
+        if crate::infrastructure::tool_router::runs_on_the_controller(tool_name) {
+            return None;
+        }
         let dispatcher = self.edge_dispatcher.as_ref()?;
         let resolver = self.edge_resolver.as_ref()?;
 
@@ -5684,7 +5688,8 @@ impl ToolInvocationService {
                 &security_context.name,
             ),
             resolved: resolved.clone(),
-            policy: crate::domain::cluster::FleetDispatchPolicy::from_choice(&choice),
+            policy: crate::domain::cluster::FleetDispatchPolicy::from_choice(&choice)
+                .map_err(SealSessionError::InvalidArguments)?,
         };
         let fleet_id = inv.fleet_command_id.0.to_string();
         // The run is answered once it ends, as the REST route streams it.

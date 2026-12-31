@@ -3759,6 +3759,47 @@ async fn a_run_that_is_not_narrowed_sends_a_tool_to_a_host() {
     }
 }
 
+/// A fleet tool is the controller's (DEC-117 clause 7): with one connected
+/// edge in the tenant, or with a node its own `target` names, the edge
+/// pre-routing hook leaves it to the controller and the edge is sent nothing.
+#[tokio::test]
+async fn a_fleet_tool_is_left_to_the_controller() {
+    let w = world();
+    let a = tenant(ALICE);
+    let box_a = edge(&a, &["host.facts"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let (guard, seen) = hub(&w, box_a.node_id, facts);
+    let id = identity(ALICE);
+    for tool in [
+        "aegis.edge.fleet.list",
+        "aegis.edge.fleet.invoke",
+        "aegis.edge.fleet.cancel",
+    ] {
+        for args in [
+            json!({}),
+            json!({ "target": { "edge_node_id": box_a.node_id.to_string() } }),
+        ] {
+            let routed = w
+                .service
+                .try_dispatch_via_edge(
+                    tool,
+                    &args,
+                    ExecutionId::new(),
+                    Some(&id),
+                    &operator_context(),
+                    &scope(ALICE),
+                )
+                .await;
+            assert!(routed.is_none(), "{tool} {args} went to the edge");
+        }
+    }
+    drop(guard);
+    assert!(
+        seen.await.unwrap().is_empty(),
+        "the edge was sent a fleet tool"
+    );
+}
+
 /// The edge actions the REST routes had without a tool (seal-on-rest step
 /// 2): an enrollment token, a host's name and tags, a host's revocation,
 /// a group's life, and a ring's removal. Each acts in its caller's tenant
