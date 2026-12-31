@@ -132,7 +132,8 @@ impl RateLimitOverrideRepository {
     }
 
     /// Insert or update an override.  The unique constraint is
-    /// `(tenant_id, user_id, resource_type, bucket)`.
+    /// `(tenant_id, user_id, resource_type, bucket)`, with NULLs
+    /// equal (migration 185).
     pub async fn upsert(
         &self,
         req: &CreateOverrideRequest,
@@ -238,5 +239,84 @@ impl RateLimitOverrideRepository {
                 oldest_window_start: row.get("oldest_window_start"),
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::repositories::test_db::TestDb;
+
+    const MIGRATION: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../cli/migrations/185_one_rate_limit_override_row.sql"
+    );
+
+    fn request(tenant: Option<&str>, user: Option<&str>, limit: i64) -> CreateOverrideRequest {
+        CreateOverrideRequest {
+            tenant_id: tenant.map(str::to_owned),
+            user_id: user.map(str::to_owned),
+            resource_type: "agent_execution".into(),
+            bucket: "monthly".into(),
+            limit_value: limit,
+            burst_value: None,
+        }
+    }
+
+    /// The same override saved twice is one row with the second value, for a
+    /// tenant (`user_id` NULL) and for a user (`tenant_id` NULL)
+    /// (aegis-architecture ITEM-319).
+    #[tokio::test]
+    async fn an_override_saved_twice_is_one_row_with_the_second_value() {
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let repo = RateLimitOverrideRepository::new(db.pool.clone());
+        for (tenant, user) in [(Some("aegis-system"), None), (None, Some("person-1"))] {
+            let first = repo.upsert(&request(tenant, user, 100)).await.unwrap();
+            let second = repo.upsert(&request(tenant, user, 900)).await.unwrap();
+            assert_eq!(first.id, second.id, "the second save updates the row");
+            let rows = repo.list(tenant, user).await.unwrap();
+            assert_eq!(rows.len(), 1, "one row for {tenant:?} {user:?}");
+            assert_eq!(rows[0].limit_value, 900);
+        }
+        db.drop().await;
+    }
+
+    /// Migration 185 keeps the newest row of each override the old constraint
+    /// let in twice, and touches no other.
+    #[tokio::test]
+    async fn the_migration_keeps_the_newest_of_two_rows() {
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        db.apply(
+            "ALTER TABLE rate_limit_overrides DROP CONSTRAINT rate_limit_overrides_unique;
+             ALTER TABLE rate_limit_overrides ADD CONSTRAINT rate_limit_overrides_unique
+                 UNIQUE (tenant_id, user_id, resource_type, bucket);
+             INSERT INTO rate_limit_overrides
+                 (user_id, resource_type, bucket, limit_value, updated_at)
+             VALUES ('person-1', 'llm_call', 'daily', 2, NOW()),
+                    ('person-1', 'llm_call', 'daily', 1, NOW() - INTERVAL '1 day'),
+                    ('person-1', 'llm_call', 'hourly', 3, NOW()),
+                    ('person-2', 'llm_call', 'daily', 4, NOW());",
+        )
+        .await
+        .unwrap();
+
+        let migration = std::fs::read_to_string(MIGRATION).expect("read migration 185");
+        db.apply(&migration).await.unwrap();
+
+        let repo = RateLimitOverrideRepository::new(db.pool.clone());
+        let mut limits: Vec<i64> = repo
+            .list(None, None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.limit_value)
+            .collect();
+        limits.sort_unstable();
+        assert_eq!(limits, [2, 3, 4]);
+        db.drop().await;
     }
 }
