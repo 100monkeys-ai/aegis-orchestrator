@@ -47,6 +47,7 @@ use aegis_orchestrator_core::application::credential_service::{
     CredentialError, CredentialManagementService, OwnerKeyValue, StoreApiKeyCommand,
     StoreAppConnection, StoreOwnMcpServer,
 };
+use aegis_orchestrator_core::application::stimulus_router::to_its_end;
 use aegis_orchestrator_core::domain::api_scope::ApiScope;
 use aegis_orchestrator_core::domain::credential::{
     CredentialBindingId, CredentialGrantId, CredentialProvider, CredentialScope, CredentialType,
@@ -1707,7 +1708,8 @@ fn app_failure(e: anyhow::Error) -> Response {
 /// App's key (AEGIS ADR-157, Update of 2026-12-30, R12): 201 with its
 /// metadata, 400 `invalid_app_connection` for an id that is no number or a key
 /// that is none. The key is sent nowhere to be checked, and no answer and no
-/// log line holds it.
+/// log line holds it. It is stored to the end, with its audit row, though the
+/// person stops waiting.
 pub(crate) async fn store_app_handler(
     State(state): State<CredentialsAppsState>,
     request: axum::extract::Request,
@@ -1717,32 +1719,34 @@ pub(crate) async fn store_app_handler(
         Ok(form) => form,
         Err(refused) => return refused,
     };
-    let stored = service
-        .store_app_connection(StoreAppConnection {
-            owner_user_id,
-            tenant_id,
-            label: payload.label,
-            key: AppKey {
-                app_id: payload.app_id,
-                installation_id: payload.installation_id,
-                private_key: payload.private_key,
-            },
-        })
+    let command = StoreAppConnection {
+        owner_user_id,
+        tenant_id,
+        label: payload.label,
+        key: AppKey {
+            app_id: payload.app_id,
+            installation_id: payload.installation_id,
+            private_key: payload.private_key,
+        },
+    };
+    let stored = to_its_end(async move {
+        let binding = service.store_app_connection(command).await?;
+        append_after_act(
+            state.audit.as_ref(),
+            VaultAuditRow::binding(
+                binding.owner_user_id.clone(),
+                VaultAction::BindingStored,
+                binding.id,
+                &lifecycle_state(VaultCaller::Session, Some(&binding)),
+            ),
+        )
         .await;
-    let binding = match stored {
+        anyhow::Ok(binding)
+    });
+    let binding = match stored.await {
         Ok(binding) => binding,
         Err(e) => return app_failure(e),
     };
-    append_after_act(
-        state.audit.as_ref(),
-        VaultAuditRow::binding(
-            binding.owner_user_id.clone(),
-            VaultAction::BindingStored,
-            binding.id,
-            &lifecycle_state(VaultCaller::Session, Some(&binding)),
-        ),
-    )
-    .await;
     (
         StatusCode::CREATED,
         Json(json!({"id": binding.id.to_string(), "credential": binding})),
@@ -1754,7 +1758,7 @@ pub(crate) async fn store_app_handler(
 /// connection, with the App and the installation it is for. Another person's
 /// reads as one that does not exist, to a team's manager and an operator too.
 /// The service writes the audit row, with the key itself: a refusal can come
-/// after that.
+/// after that. It is replaced to the end though the person stops waiting.
 pub(crate) async fn replace_app_handler(
     State(state): State<CredentialsAppsState>,
     Path(id): Path<String>,
@@ -1774,10 +1778,12 @@ pub(crate) async fn replace_app_handler(
         installation_id: payload.installation_id,
         private_key: payload.private_key,
     };
-    let replaced = service
-        .replace_app_connection(&user_id, &tenant_id, &binding_id, key)
-        .await;
-    let binding = match replaced {
+    let replaced = to_its_end(async move {
+        service
+            .replace_app_connection(&user_id, &tenant_id, &binding_id, key)
+            .await
+    });
+    let binding = match replaced.await {
         Ok(Some(binding)) => binding,
         Ok(None) => {
             return (

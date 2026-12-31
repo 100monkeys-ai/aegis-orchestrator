@@ -50,6 +50,8 @@ pub(super) struct Kept {
     /// How many projects it says a group has, where that is not how many it
     /// lists.
     counted: Option<u64>,
+    /// The first group goes away once the first page of the list was read.
+    shrinks: bool,
 }
 
 fn project(name: &str) -> Option<Value> {
@@ -94,7 +96,11 @@ impl Kept {
             "groups/list" => {
                 let one: Vec<&Value> = self.groups.iter().skip(page - 1).take(1).collect();
                 let count = self.groups.len();
-                (200, Some(json!({ "groups": one, "total_count": count })))
+                let answer = json!({ "groups": one, "total_count": count });
+                if self.shrinks && page == 1 {
+                    self.groups.remove(0);
+                }
+                (200, Some(answer))
             }
             "groups/get" => match at {
                 Some(at) => (200, Some(self.groups[at].clone())),
@@ -292,6 +298,24 @@ async fn a_list_that_is_not_as_long_as_its_count_changes_nothing() {
         }
         assert!(writes(&t).is_empty(), "{field}");
     }
+}
+
+/// The object moves to the page that was read already, and the count of the
+/// last page is that of the entries read: only the first page's count tells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_changes_while_it_is_read_creates_nothing() {
+    let mut registration = groups();
+    registration["kinds"][0]["pages"]["total"] = json!("total_count");
+    let mut kept = Kept {
+        shrinks: true,
+        ..Kept::drifted()
+    };
+    kept.groups.push(json!({ "id": 3, "name": "third" }));
+    let (t, _) = node(kept, registration, GROUP).await;
+    let apply = t.act("apply", json!({})).await;
+    assert_eq!(apply["failed"], 1, "{apply}");
+    assert!(said(&apply).contains("while it was read"), "{apply}");
+    assert!(writes(&t).is_empty(), "{:?}", writes(&t));
 }
 
 /// A fixed argument of the list is sent with each of its pages, and to no

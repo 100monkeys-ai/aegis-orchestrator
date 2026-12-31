@@ -791,8 +791,29 @@ async fn a_new_key_without_its_installation_is_told_and_audited() {
     assert_eq!(changing.replaced_keys().await, 1);
 }
 
-/// A vault that keeps what it is given and whose answer is lost.
-struct AnswerLost(TestSecretStore);
+/// A vault that keeps what it is given and whose answer is lost: it fails, or
+/// where `waits`, it never comes.
+struct AnswerLost {
+    kept: TestSecretStore,
+    waits: bool,
+}
+
+impl AnswerLost {
+    fn vault(waits: bool) -> Arc<SecretsManager> {
+        let kept = TestSecretStore::new();
+        Arc::new(SecretsManager::from_store(
+            Arc::new(Self { kept, waits }),
+            Arc::new(EventBus::new(64)),
+        ))
+    }
+}
+
+/// `act`, which is to end by itself however long the vault takes.
+async fn ended<T>(act: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(120), act)
+        .await
+        .expect("it still waits for the vault")
+}
 
 #[async_trait]
 impl SecretStore for AnswerLost {
@@ -801,7 +822,7 @@ impl SecretStore for AnswerLost {
         engine: &str,
         path: &str,
     ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
-        self.0.read(engine, path).await
+        self.kept.read(engine, path).await
     }
     async fn write(
         &self,
@@ -809,7 +830,10 @@ impl SecretStore for AnswerLost {
         path: &str,
         secret: HashMap<String, SensitiveString>,
     ) -> Result<(), SecretsError> {
-        self.0.write(engine, path, secret).await?;
+        self.kept.write(engine, path, secret).await?;
+        if self.waits {
+            std::future::pending::<()>().await;
+        }
         Err(SecretsError::ConfigError("no answer in time".into()))
     }
     async fn generate_dynamic(
@@ -817,20 +841,20 @@ impl SecretStore for AnswerLost {
         engine: &str,
         role: &str,
     ) -> Result<DomainDynamicSecret, SecretsError> {
-        self.0.generate_dynamic(engine, role).await
+        self.kept.generate_dynamic(engine, role).await
     }
     async fn renew_lease(
         &self,
         lease: &str,
         increment: std::time::Duration,
     ) -> Result<std::time::Duration, SecretsError> {
-        self.0.renew_lease(lease, increment).await
+        self.kept.renew_lease(lease, increment).await
     }
     async fn revoke_lease(&self, lease: &str) -> Result<(), SecretsError> {
-        self.0.revoke_lease(lease).await
+        self.kept.revoke_lease(lease).await
     }
     async fn transit_sign(&self, key: &str, data: &[u8]) -> Result<String, SecretsError> {
-        self.0.transit_sign(key, data).await
+        self.kept.transit_sign(key, data).await
     }
     async fn transit_verify(
         &self,
@@ -838,61 +862,59 @@ impl SecretStore for AnswerLost {
         data: &[u8],
         signature: &str,
     ) -> Result<bool, SecretsError> {
-        self.0.transit_verify(key, data, signature).await
+        self.kept.transit_verify(key, data, signature).await
     }
     async fn transit_encrypt(&self, key: &str, data: &[u8]) -> Result<String, SecretsError> {
-        self.0.transit_encrypt(key, data).await
+        self.kept.transit_encrypt(key, data).await
     }
     async fn transit_decrypt(&self, key: &str, data: &str) -> Result<Vec<u8>, SecretsError> {
-        self.0.transit_decrypt(key, data).await
+        self.kept.transit_decrypt(key, data).await
     }
 }
 
 /// Whether the vault holds the key is not known then, and no row names it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_key_whose_write_was_not_answered_is_owed_a_delete() {
-    let mut vault = Shared::new().member("http://127.0.0.1:1");
-    vault.secrets = Arc::new(SecretsManager::from_store(
-        Arc::new(AnswerLost(TestSecretStore::new())),
-        Arc::new(EventBus::new(64)),
-    ));
-    let changing = Changing::put(&mut vault, Meanwhile::NotSaved);
-    store(&vault, "The App", "11", "22")
-        .await
-        .expect_err("the vault did not answer");
-    let owed = changing.owed.lock().unwrap().clone();
-    assert_eq!(owed.len(), 1, "{owed:?}");
-    assert!(owed[0].contains(USER), "{owed:?}");
+    for waits in [false, true] {
+        let mut vault = Shared::new().member("http://127.0.0.1:1");
+        vault.secrets = AnswerLost::vault(waits);
+        let changing = Changing::put(&mut vault, Meanwhile::NotSaved);
+        ended(store(&vault, "The App", "11", "22"))
+            .await
+            .expect_err("the vault did not answer");
+        let owed = changing.owed.lock().unwrap().clone();
+        assert_eq!(owed.len(), 1, "{waits}: {owed:?}");
+        assert!(owed[0].contains(USER), "{waits}: {owed:?}");
+    }
 }
 
 /// Nor is it when a key is replaced, and the connection may be gone by then.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_replaced_key_whose_write_was_not_answered_is_owed_a_delete_and_audited() {
-    let mut vault = Shared::new().member("http://127.0.0.1:1");
-    let changing = Changing::put(&mut vault, Meanwhile::Revoked);
-    let stored = store(&vault, "The App", "11", "22").await.unwrap();
-    let secrets = Arc::new(SecretsManager::from_store(
-        Arc::new(AnswerLost(TestSecretStore::new())),
-        Arc::new(EventBus::new(64)),
-    ));
-    vault.service = Arc::new(
-        service(changing.clone(), &secrets, "http://127.0.0.1:1")
-            .with_vault_audit(changing.audit.clone()),
-    );
-    vault
-        .service
-        .replace_app_connection(USER, &tenant(), &stored.id, the_key("11", "33"))
-        .await
-        .expect_err("the vault did not answer");
-    let owed = changing.owed.lock().unwrap().clone();
-    assert_eq!(owed, [stored.secret_path.path().to_string()]);
-    assert_eq!(changing.replaced_keys().await, 1);
-    let rows = changing.audit.rows().await;
-    let row = rows
-        .iter()
-        .find(|row| row.action == VaultAction::BindingRotated)
-        .unwrap();
-    assert_eq!(row.after_state["outcome"], "unknown", "{row:?}");
+    for waits in [false, true] {
+        let mut vault = Shared::new().member("http://127.0.0.1:1");
+        let changing = Changing::put(&mut vault, Meanwhile::Revoked);
+        let stored = store(&vault, "The App", "11", "22").await.unwrap();
+        let secrets = AnswerLost::vault(waits);
+        vault.service = Arc::new(
+            service(changing.clone(), &secrets, "http://127.0.0.1:1")
+                .with_vault_audit(changing.audit.clone()),
+        );
+        let (here, key) = (tenant(), the_key("11", "33"));
+        let replaced = vault
+            .service
+            .replace_app_connection(USER, &here, &stored.id, key);
+        ended(replaced).await.expect_err("the vault did not answer");
+        let owed = changing.owed.lock().unwrap().clone();
+        assert_eq!(owed, [stored.secret_path.path().to_string()], "{waits}");
+        assert_eq!(changing.replaced_keys().await, 1, "{waits}");
+        let rows = changing.audit.rows().await;
+        let row = rows
+            .iter()
+            .find(|row| row.action == VaultAction::BindingRotated)
+            .unwrap();
+        assert_eq!(row.after_state["outcome"], "unknown", "{waits}: {row:?}");
+    }
 }
 
 /// The key goes to the vault before the row that names it.
@@ -945,29 +967,26 @@ async fn a_replacement_without_an_answer_ends_the_standing_choices_too() {
     assert!(standing.is_empty(), "{standing:?}");
 }
 
-/// An "always" was given for one App in one installation.
+/// Every replacement ends them, one for the same installation too: it may be
+/// the second try of one that moved the connection and could not end them.
 #[tokio::test]
-async fn another_installation_ends_the_standing_choices_of_its_connection() {
+async fn a_replaced_key_ends_the_standing_choices_of_its_connection() {
     let vault = Shared::new().member("http://127.0.0.1:1");
     let policies = Arc::new(InMemoryToolApprovalRepository::new());
     assert!(vault.service.set_approval_policies(policies.clone()));
     let id = store(&vault, "The App", "11", "22").await.unwrap().id;
     let other = store(&vault, "Another", "11", "22").await.unwrap().id;
-    for binding in [id, other] {
-        policies.insert_policy(&an_always(binding)).await.unwrap();
-    }
-    // A new key of the same App and installation is no change.
-    for (installation, left) in [("22", 2), ("33", 1)] {
+    policies.insert_policy(&an_always(other)).await.unwrap();
+    for installation in ["22", "33"] {
+        policies.insert_policy(&an_always(id)).await.unwrap();
         vault
             .service
             .replace_app_connection(USER, &tenant(), &id, the_key("11", installation))
             .await
             .unwrap();
         let standing = policies.list_active_policies(&tenant(), USER).await.unwrap();
-        assert_eq!(standing.len(), left, "{installation}");
-        assert!(standing
-            .iter()
-            .any(|choice| choice.binding_id == Some(other.0.to_string())));
+        assert_eq!(standing.len(), 1, "{installation}: {standing:?}");
+        assert_eq!(standing[0].binding_id, Some(other.0.to_string()));
     }
 }
 

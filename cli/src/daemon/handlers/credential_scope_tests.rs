@@ -25,7 +25,9 @@ use aegis_orchestrator_core::domain::credential::{
     CredentialProvider, CredentialScope, CredentialType,
 };
 use aegis_orchestrator_core::domain::iam::AegisRole;
-use aegis_orchestrator_core::domain::secrets::SensitiveString;
+use aegis_orchestrator_core::domain::secrets::{
+    DomainDynamicSecret, SecretStore, SecretsError, SensitiveString,
+};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::vault_audit::VaultAction;
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
@@ -33,7 +35,9 @@ use aegis_orchestrator_core::infrastructure::repositories::postgres_vault_audit:
 use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
 use reqwest::Method;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 const OWNER: &str = "credential-scope-owner";
 const VALUE: &str = "sk-credential-scope-fixture";
@@ -265,16 +269,164 @@ async fn a_credential_route_admits_a_token_with_that_scope_alone() {
     }
 }
 
+fn an_apps_key() -> String {
+    use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+    rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
+        .unwrap()
+        .to_pkcs1_pem(LineEnding::LF)
+        .unwrap()
+        .to_string()
+}
+
+/// A vault that answers each write only once it is let go.
+struct Slow {
+    kept: TestSecretStore,
+    asked: tokio::sync::Notify,
+    go: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl SecretStore for Slow {
+    async fn read(
+        &self,
+        engine: &str,
+        path: &str,
+    ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
+        self.kept.read(engine, path).await
+    }
+    async fn write(
+        &self,
+        engine: &str,
+        path: &str,
+        secret: HashMap<String, SensitiveString>,
+    ) -> Result<(), SecretsError> {
+        self.asked.notify_one();
+        self.go.acquire().await.expect("it is open").forget();
+        self.kept.write(engine, path, secret).await
+    }
+    async fn generate_dynamic(
+        &self,
+        engine: &str,
+        role: &str,
+    ) -> Result<DomainDynamicSecret, SecretsError> {
+        self.kept.generate_dynamic(engine, role).await
+    }
+    async fn renew_lease(
+        &self,
+        lease: &str,
+        increment: Duration,
+    ) -> Result<Duration, SecretsError> {
+        self.kept.renew_lease(lease, increment).await
+    }
+    async fn revoke_lease(&self, lease: &str) -> Result<(), SecretsError> {
+        self.kept.revoke_lease(lease).await
+    }
+    async fn transit_sign(&self, key: &str, data: &[u8]) -> Result<String, SecretsError> {
+        self.kept.transit_sign(key, data).await
+    }
+    async fn transit_verify(
+        &self,
+        key: &str,
+        data: &[u8],
+        signature: &str,
+    ) -> Result<bool, SecretsError> {
+        self.kept.transit_verify(key, data, signature).await
+    }
+    async fn transit_encrypt(&self, key: &str, data: &[u8]) -> Result<String, SecretsError> {
+        self.kept.transit_encrypt(key, data).await
+    }
+    async fn transit_decrypt(&self, key: &str, data: &str) -> Result<Vec<u8>, SecretsError> {
+        self.kept.transit_decrypt(key, data).await
+    }
+}
+
+/// Who gives a key may close the page before the vault answers: the key is
+/// still stored or replaced as a whole, with its row in the audit.
+#[tokio::test]
+async fn an_apps_key_is_kept_whole_when_its_owner_does_not_wait() {
+    let slow = Arc::new(Slow {
+        kept: TestSecretStore::new(),
+        asked: tokio::sync::Notify::new(),
+        go: tokio::sync::Semaphore::new(0),
+    });
+    let event_bus = Arc::new(EventBus::new(16));
+    let audit = Arc::new(InMemoryVaultAuditSink::new());
+    let service = Arc::new(
+        StandardCredentialManagementService::new(
+            Arc::new(InMemoryBindings::default()),
+            Arc::new(SecretsManager::from_store(slow.clone(), event_bus.clone())),
+            event_bus,
+            Arc::new(OAuthProviderRegistry::new()),
+        )
+        .with_vault_audit(audit.clone()),
+    );
+    let scopes = SCOPES.join(" ");
+    let base = serve(
+        credentials_apps_router(CredentialsAppsState {
+            credential_service: Some(service.clone()),
+            audit: audit.clone(),
+            web_client_id: WEB.into(),
+        }),
+        Some(identity_provider_with_claims(&[(
+            "web",
+            consumer(OWNER),
+            scopes.as_str(),
+            json!({ "azp": WEB }),
+        )])),
+        None,
+    )
+    .await;
+    let key = an_apps_key();
+    let mut path = "/v1/credentials/apps".to_string();
+    for (installation, action) in [
+        ("22", VaultAction::BindingStored),
+        ("33", VaultAction::BindingRotated),
+    ] {
+        let mut form =
+            json!({ "app_id": "11", "installation_id": installation, "private_key": key });
+        if installation == "22" {
+            form["label"] = json!("The App");
+        }
+        let form = Some(form);
+        tokio::select! {
+            answer = send(&base, &Method::POST, &path, &form, Some("web")) => {
+                panic!("{path} was answered before the vault did: {answer:?}")
+            }
+            () = slow.asked.notified() => {}
+        }
+        // The connection is closed. The server has the time to see it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        slow.go.add_permits(1);
+        let mut audited = false;
+        for _ in 0..100 {
+            audited = audit.rows().await.iter().any(|row| row.action == action);
+            if audited {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(audited, "{path}");
+        let tenant = TenantId::for_consumer_user(OWNER).expect("owner tenant");
+        let mut installed = String::new();
+        for _ in 0..100 {
+            let kept = service.list_bindings(&tenant, OWNER).await.unwrap();
+            assert_eq!(kept.len(), 1, "{path}");
+            installed = kept[0].metadata.app.clone().unwrap().installation_id;
+            path = format!("/v1/credentials/{}/app", kept[0].id);
+            if installed == installation {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(installed, installation);
+    }
+}
+
 /// An App's key is given by its owner, signed in on the web, and no answer
 /// holds it again.
 #[tokio::test]
 async fn an_apps_key_is_stored_and_replaced_by_its_owner_on_the_web_alone() {
-    use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
-    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
-        .unwrap()
-        .to_pkcs1_pem(LineEnding::LF)
-        .unwrap()
-        .to_string();
+    let key = an_apps_key();
     let line = key.lines().nth(3).unwrap().to_string();
     let event_bus = Arc::new(EventBus::new(16));
     let service = StandardCredentialManagementService::new(

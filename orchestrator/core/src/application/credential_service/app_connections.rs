@@ -388,8 +388,10 @@ impl StandardCredentialManagementService {
 
     /// Replace the key of `user_id`'s own connection `id`; none when it is no
     /// active one of theirs, whoever else may manage their connections, or is
-    /// revoked meanwhile. Another App or installation ends the standing
-    /// choices made on the connection. Any other change made meanwhile stands,
+    /// revoked meanwhile. Every replacement ends the standing choices made on
+    /// the connection, one for the same App and installation too: the one
+    /// before it may have moved the connection and failed to end them. Any
+    /// other change made meanwhile stands,
     /// and this one is refused: before the key is written with
     /// [`CredentialError::ChangedMeanwhile`], after it with
     /// [`CredentialError::KeyWithoutItsApp`]. A new name refuses nothing once
@@ -411,10 +413,7 @@ impl StandardCredentialManagementService {
             return Ok(None);
         };
         let settings = key.checked()?;
-        let moves = binding.metadata.app.as_ref() != Some(&settings);
-        if moves {
-            self.end_standing_choices(&binding).await?;
-        }
+        self.end_standing_choices(&binding).await?;
         // Before the key is written, so that a token of the old one ends, and
         // after it: a member that read the old key in between keeps what it
         // fetched under the first date.
@@ -446,14 +445,12 @@ impl StandardCredentialManagementService {
                 "an App's key was replaced and its connection could not be stored with it"
             );
             // It may be stored all the same, and only its answer lost.
-            if moves {
-                if let Err(e) = self.end_standing_choices(&binding).await {
-                    tracing::error!(
-                        error = %e,
-                        connection = %id,
-                        "the standing choices of a connection whose App or installation may have changed could not be ended"
-                    );
-                }
+            if let Err(e) = self.end_standing_choices(&binding).await {
+                tracing::error!(
+                    error = %e,
+                    connection = %id,
+                    "the standing choices of a connection whose App or installation may have changed could not be ended"
+                );
             }
             self.owe_if_unnamed(&dated).await;
             let revoked = self
@@ -470,10 +467,8 @@ impl StandardCredentialManagementService {
                 .await;
             return Ok(revoked);
         }
-        if moves {
-            // One that was made while the key was written is for the old one.
-            self.end_standing_choices(&binding).await?;
-        }
+        // One that was made while the key was written is for the old one.
+        self.end_standing_choices(&binding).await?;
         self.event_bus
             .publish_credential_event(CredentialEvent::CredentialRotated {
                 binding_id: binding.id,

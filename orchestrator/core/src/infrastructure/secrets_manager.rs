@@ -52,14 +52,18 @@ impl From<vaultrs::error::ClientError> for SecretsError {
     }
 }
 
+/// How long a write waits for the vault's answer. The client that sends it
+/// has no limit of its own.
+const WRITE_LIMIT: Duration = Duration::from_secs(30);
+
+/// Ciphertexts per Transit `batch_input` request.
+const TRANSIT_BATCH_SIZE: usize = 128;
+
 /// Audit 002 §4.37.9 — every raw `reqwest::Client::new()` in the OpenBao path
 /// inherits no implicit total/connect timeout. A non-responsive vault host
 /// (dropped SYNs, dead route, frozen TLS handshake) would hang lease
 /// generation, renewal, revocation, and namespace operations indefinitely.
 /// Use a single helper so every call site applies the same bounded budget.
-/// Ciphertexts per Transit `batch_input` request.
-const TRANSIT_BATCH_SIZE: usize = 128;
-
 fn vault_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -1303,7 +1307,9 @@ impl SecretsManager {
             })
     }
 
-    /// Write a secret to the KV engine and invalidate the cache entry.
+    /// Write a secret to the KV engine and invalidate the cache entry. One
+    /// whose answer does not come within [`WRITE_LIMIT`] fails, and it may
+    /// have been made all the same.
     pub async fn write_secret(
         &self,
         engine: &str,
@@ -1312,7 +1318,14 @@ impl SecretsManager {
         context: &AccessContext,
     ) -> Result<(), SecretsError> {
         self.admit(engine, path, context)?;
-        let result = self.store.write(engine, path, secret).await;
+        let written = self.store.write(engine, path, secret);
+        let result = tokio::time::timeout(WRITE_LIMIT, written)
+            .await
+            .unwrap_or_else(|_| {
+                Err(SecretsError::ConnectionError(
+                    "the vault did not answer the write in time".to_string(),
+                ))
+            });
         // Invalidate cache regardless of success/failure
         self.cache.lock().await.pop(&Self::cache_key(engine, path));
 

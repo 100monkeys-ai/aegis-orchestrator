@@ -262,9 +262,10 @@ impl<'a> ApiCalls<'a> {
     }
 
     /// The whole list `operation` answers, of each entry its two `fields`, the
-    /// name and the id. One that cannot be read to its end, or that is not as
-    /// long as the provider says, is a failure, so that it never says that
-    /// something is absent. `fixed` are arguments beside those of its path.
+    /// name and the id. One that cannot be read to its end, that is not as long
+    /// as the provider says, or whose count is not the same on each page, is a
+    /// failure, so that it never says that something is absent. `fixed` are
+    /// arguments beside those of its path.
     async fn list(
         &self,
         converge: &ToolConverge,
@@ -284,10 +285,15 @@ impl<'a> ApiCalls<'a> {
             return Ok(all.all());
         };
         let total = pages.total.as_deref();
+        let mut first = None;
         for number in 1..=MAX_PAGES {
             let mut args = args.clone();
             pages.ask(&mut args, number);
             let (page, count) = self.page(operation, args, items, total).await?;
+            // An entry can move to a page that was read already.
+            if *first.get_or_insert(count) != count {
+                return Err(not_whole("the list changed while it was read".into()));
+            }
             if page.is_empty() {
                 if total.is_some() {
                     all.has(count).map_err(not_whole)?;
