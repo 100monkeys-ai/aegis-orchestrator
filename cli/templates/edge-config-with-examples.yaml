@@ -44,7 +44,8 @@ spec:
         # /Library, /var/log; windows: C:\). They limit nothing: to limit the
         # paths `fs.*` tools may touch, set `path_allowlist` on their
         # capability in `security_contexts` below. It does not hold `cmd.run`:
-        # limit that by `command_allowlist`.
+        # limit that by `command_allowlist`. This daemon does not run `fs.*`
+        # tools yet, so today only `command_allowlist` limits what it touches.
         mount_points: {{MOUNT_POINTS}}
         # Daemon-advertised k/v labels (region, gpu, etc.). Operator-managed
         # tags are kept server-side and never authored from this file.

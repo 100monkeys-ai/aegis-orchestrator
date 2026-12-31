@@ -735,6 +735,7 @@ mod default_context_tests {
             .unwrap();
         let (_, comment) = above.split_once("local_tools: {{LOCAL_TOOLS}}").unwrap();
         assert!(comment.contains("path_allowlist"), "{comment}");
+        assert!(comment.contains("does not run `fs.*`"), "{comment}");
         assert!(!comment.contains("MUST tighten"), "{comment}");
         // `Capability::allows` checks the list on `fs.*` calls only.
         assert!(comment.contains("`fs.*`"), "{comment}");
