@@ -501,7 +501,9 @@ fn execution_to_history(execution: &Execution) -> Vec<CorrelatedActivityEvent> {
                 ));
             }
 
-            if let Some(consensus) = &results.consensus {
+            // A validation that an error stopped was not announced, and its
+            // history does not tell one either.
+            if let Some(consensus) = results.consensus.as_ref().filter(|_| !results.stopped) {
                 history.push(normalize_domain_event(
                     &DomainEvent::Execution(ExecutionEvent::Validation(
                         ValidationEvent::MultiJudgeConsensus {
@@ -1300,6 +1302,51 @@ mod tests {
         assert_eq!(
             got.len(),
             all.iter().filter(|a| a.timestamp > first).count()
+        );
+    }
+
+    /// The scores kept from a validation that stopped with an error are not a
+    /// validation that was carried out: the history tells none, as the live
+    /// stream told none.
+    #[test]
+    fn the_history_tells_no_validation_that_stopped_with_an_error() {
+        let types = |execution: &Execution| -> Vec<String> {
+            execution_to_history(execution)
+                .into_iter()
+                .map(|event| event.event_type)
+                .collect()
+        };
+        let mut execution = execution_for(AgentId::new());
+        execution.start();
+        execution.start_iteration("act".to_string()).unwrap();
+        execution.complete_iteration("done".to_string());
+        let without_results = types(&execution);
+
+        let results = |stopped: bool| {
+            serde_json::from_value(serde_json::json!({
+                "gradients": [{"score": 0.85, "confidence": 0.9}],
+                "consensus": {
+                    "final_score": 0.85,
+                    "consensus_confidence": 0.9,
+                    "individual_results": [],
+                    "strategy": "average",
+                },
+                "stopped": stopped,
+            }))
+            .expect("stored results are read")
+        };
+        execution
+            .store_validation_results(1, results(true))
+            .unwrap();
+        assert_eq!(types(&execution), without_results);
+
+        execution
+            .store_validation_results(1, results(false))
+            .unwrap();
+        assert_eq!(
+            types(&execution).len(),
+            without_results.len() + 2,
+            "a finished validation tells its score and its consensus"
         );
     }
 

@@ -68,6 +68,7 @@ fn empty_validation_results() -> ValidationResults {
         semantic: None,
         gradients: vec![],
         consensus: None,
+        stopped: false,
     }
 }
 

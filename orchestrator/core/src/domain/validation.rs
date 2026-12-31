@@ -302,11 +302,20 @@ pub struct ValidationResults {
     #[serde(default, alias = "gradient", deserialize_with = "one_or_every_gradient")]
     pub gradients: Vec<GradientResult>,
     pub consensus: Option<MultiJudgeConsensus>,
+    /// Whether a validator stopped the validation with an error. The results
+    /// are then those of the validators before it, and no verdict on the
+    /// iteration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 impl ValidationResults {
-    /// The result of the last validator that ran.
+    /// The result of the last validator that ran, which speaks for the whole
+    /// validation; none when an error stopped it.
     pub fn last_gradient(&self) -> Option<&GradientResult> {
+        if self.stopped {
+            return None;
+        }
         self.gradients.last()
     }
 }
@@ -708,6 +717,18 @@ pub struct ValidationPipelineResult {
     pub blocking_reason: Option<String>,
 }
 
+/// A pipeline that a validator stopped with an error, with what the validators
+/// before it had found.
+#[derive(Debug, Error)]
+#[error("{error}")]
+pub struct PipelineStopped {
+    /// The results collected before the error; `stopped` is set on them.
+    pub results: Box<ValidationResults>,
+    /// The validator's error, as it gave it.
+    #[source]
+    pub error: anyhow::Error,
+}
+
 /// Ordered pipeline of gradient validators applied to each iteration output (ADR-017).
 ///
 /// Constructed by the application layer factory from an agent's `ValidationConfig` and
@@ -730,15 +751,25 @@ impl ValidationPipeline {
     ///
     /// Each entry's `min_score` and `min_confidence` are evaluated independently.
     /// A `MultiJudge` entry's individual results are stored in `GradientResult.metadata`
-    /// and reconstructed into `ValidationResults.consensus`.
+    /// and reconstructed into `ValidationResults.consensus`. A validator's error
+    /// stops the pipeline and is answered with the results before it.
     pub async fn validate(
         &self,
         ctx: &ValidationContext,
-    ) -> anyhow::Result<ValidationPipelineResult> {
+    ) -> Result<ValidationPipelineResult, PipelineStopped> {
         let mut results = ValidationResults::default();
 
         for entry in &self.entries {
-            let result = entry.validator.validate(ctx).await?;
+            let result = match entry.validator.validate(ctx).await {
+                Ok(result) => result,
+                Err(error) => {
+                    results.stopped = true;
+                    return Err(PipelineStopped {
+                        results: Box::new(results),
+                        error,
+                    });
+                }
+            };
 
             // Confidence gate: insufficient confidence is treated as a fail.
             let confidence_ok = result.confidence >= entry.min_confidence;

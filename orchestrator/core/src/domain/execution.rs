@@ -2306,6 +2306,7 @@ mod tests {
             semantic: None,
             gradients: vec![],
             consensus: None,
+            stopped: false,
         };
         exec.store_validation_results(1, results).unwrap();
         assert!(exec.iterations()[0].validation_results.is_some());
@@ -2327,6 +2328,7 @@ mod tests {
             semantic: None,
             gradients: vec![],
             consensus: None,
+            stopped: false,
         };
         let err = exec.store_validation_results(99, results).unwrap_err();
         assert!(matches!(err, ExecutionError::IterationNotFound(99)));

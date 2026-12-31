@@ -551,6 +551,12 @@ pub trait SupervisorObserver: Send + Sync {
         passed: bool,
     );
 
+    /// Called instead of [`Self::on_validation_complete`] when a validator
+    /// stopped the validation with an error after others had scored the
+    /// iteration: an observer that keeps a record stores `results`, theirs.
+    /// It announces nothing, because no validation was finished.
+    async fn on_validation_stopped(&self, _iteration: u8, _results: &ValidationResults) {}
+
     /// Called when every declared output of an iteration was found in the
     /// volume, before the iteration counts as completed, with what was found
     /// (ADR-005, Update of 2026-10-06, O3).
@@ -1324,7 +1330,18 @@ impl Supervisor {
                     policy_violations: vec![],
                     tool_trajectory,
                 };
-                match pipeline.validate(&ctx).await {
+                let validated = match pipeline.validate(&ctx).await {
+                    Ok(pipeline_result) => Ok(pipeline_result),
+                    Err(stopped) => {
+                        if !stopped.results.gradients.is_empty() {
+                            observer
+                                .on_validation_stopped(attempts as u8, &stopped.results)
+                                .await;
+                        }
+                        Err(stopped.error)
+                    }
+                };
+                match validated {
                     Ok(pipeline_result) => {
                         observer
                             .on_validation_complete(

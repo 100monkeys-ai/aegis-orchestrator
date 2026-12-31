@@ -8297,6 +8297,7 @@ fn execution_rejected_by_its_judge(tenant: TenantId) -> Execution {
             }),
             gradients: vec![],
             consensus: None,
+            stopped: false,
         },
     )
     .unwrap();

@@ -2855,6 +2855,173 @@ mod tests {
         assert!(!line.contains(" bytes="), "{line}");
     }
 
+    /// Answers the score it holds, or stops with the error it makes.
+    struct ScoreOrStop(std::result::Result<f64, fn() -> anyhow::Error>);
+
+    #[async_trait]
+    impl crate::domain::validation::GradientValidator for ScoreOrStop {
+        async fn validate(
+            &self,
+            _ctx: &crate::domain::validation::ValidationContext,
+        ) -> Result<crate::domain::validation::GradientResult> {
+            match &self.0 {
+                Ok(score) => Ok(crate::domain::validation::GradientResult {
+                    score: *score,
+                    confidence: 0.9,
+                    reasoning: "scored".to_string(),
+                    signals: vec![],
+                    metadata: HashMap::new(),
+                }),
+                Err(stop) => Err(stop()),
+            }
+        }
+    }
+
+    /// Run one try whose validators are `validators`, in order, and answer the
+    /// error it ended with, the stored execution and whether a validation
+    /// event was published.
+    async fn one_try_validated_by(validators: Vec<ScoreOrStop>) -> (String, Execution, bool) {
+        use crate::domain::validation::{ValidationPipeline, ValidatorEntry, ValidatorKind};
+
+        let repo: Arc<InMemoryExecutionRepository> = Arc::new(InMemoryExecutionRepository::new());
+        let bus = Arc::new(EventBus::new(64));
+        let exec = make_parent_execution(AgentId::new());
+        let tenant_id = exec.tenant_id.clone();
+        repo.save_for_tenant(&tenant_id, &exec).await.unwrap();
+        let monitor = Arc::new(ExecutionMonitor {
+            execution_id: exec.id,
+            agent_id: exec.agent_id,
+            tenant_id: tenant_id.clone(),
+            repository: repo.clone(),
+            event_bus: bus.clone(),
+        });
+        let mut receiver = bus.subscribe();
+        let config = WorkerRuntimeConfig {
+            language: "python".to_string(),
+            version: "3.12".to_string(),
+            isolation: "process".to_string(),
+            env: HashMap::new(),
+            issued_env: Default::default(),
+            image_pull_policy: ImagePullPolicy::IfNotPresent,
+            container_uid: 1000,
+            container_gid: 1000,
+            resources: crate::domain::runtime::ResourceLimits {
+                cpu_millis: None,
+                memory_bytes: None,
+                disk_bytes: None,
+                timeout_seconds: None,
+            },
+            execution: crate::domain::agent::ExecutionStrategy {
+                max_retries: 1,
+                ..Default::default()
+            },
+            volumes: Vec::new(),
+            keep_container_on_failure: false,
+            image: "python:3.12".to_string(),
+            bootstrap_path: None,
+            execution_id: exec.id,
+            workflow_execution_id: None,
+            program_files: Vec::new(),
+            program_input: None,
+            filesystem: None,
+        };
+        let pipeline = ValidationPipeline::new(
+            validators
+                .into_iter()
+                .map(|validator| ValidatorEntry {
+                    kind: ValidatorKind::Semantic,
+                    validator: Box::new(validator),
+                    min_score: 0.7,
+                    min_confidence: 0.0,
+                })
+                .collect(),
+        );
+
+        let ended = Supervisor::new(Arc::new(TestRuntime::default()))
+            .run_loop(
+                config,
+                exec.input.clone(),
+                1,
+                monitor,
+                CancellationToken::new(),
+                Some(Arc::new(pipeline)),
+            )
+            .await
+            .expect_err("a stopped validation passes no try")
+            .to_string();
+
+        let mut validation_event = false;
+        while let Ok(event) = receiver.try_recv() {
+            validation_event |= matches!(
+                event,
+                DomainEvent::Execution(ExecutionEvent::Validation(_))
+            );
+        }
+        let stored = repo
+            .find_by_id_for_tenant(&tenant_id, exec.id)
+            .await
+            .unwrap()
+            .unwrap();
+        (ended, stored, validation_event)
+    }
+
+    fn a_judge_fault() -> anyhow::Error {
+        crate::domain::validation::JudgeFault {
+            judge_agent: "second-judge".to_string(),
+            reason: "the output is not JSON".to_string(),
+            output: "fine".to_string(),
+        }
+        .into()
+    }
+
+    fn a_judges_time_limit() -> anyhow::Error {
+        crate::domain::validation::ValidationStopped(
+            "Judge 'second-judge' timed out after 2 seconds".to_string(),
+        )
+        .into()
+    }
+
+    /// aegis-architecture ITEM-676 (DEC-17 clause 3): a validator that stops
+    /// with an error takes nothing from the ones before it. Their scores are
+    /// stored on the iteration; the execution ends as it did, and no
+    /// validation is announced, because none was finished.
+    #[tokio::test]
+    async fn the_scores_before_a_validator_that_errors_are_stored() {
+        let stops: [(fn() -> anyhow::Error, &str); 2] = [
+            (a_judge_fault, "judge fault: judge agent 'second-judge'"),
+            (
+                a_judges_time_limit,
+                "the last attempt failed validation: Judge 'second-judge' timed out after 2 seconds",
+            ),
+        ];
+        for (stop, ending) in stops {
+            let (ended, stored, validation_event) =
+                one_try_validated_by(vec![ScoreOrStop(Ok(0.85)), ScoreOrStop(Err(stop))]).await;
+
+            assert!(ended.contains(ending), "the run ended with: {ended}");
+            assert!(!validation_event, "a stopped validation is not announced");
+            let results = stored.iterations[0]
+                .validation_results
+                .as_ref()
+                .expect("the first validator's result is stored");
+            let scores: Vec<(f64, f64)> = results
+                .gradients
+                .iter()
+                .map(|g| (g.score, g.confidence))
+                .collect();
+            assert_eq!(scores, vec![(0.85, 0.9)]);
+        }
+    }
+
+    /// A first validator that errors leaves nothing to store.
+    #[tokio::test]
+    async fn a_first_validator_that_errors_stores_no_results() {
+        let (_, stored, validation_event) =
+            one_try_validated_by(vec![ScoreOrStop(Err(a_judge_fault))]).await;
+        assert!(stored.iterations[0].validation_results.is_none());
+        assert!(!validation_event);
+    }
+
     /// `RefinementApplied` carries the refinement recorded on the failed
     /// iteration (its `code_changes`) where there is one, and the empty diff
     /// as before where there is none.
@@ -3077,7 +3244,7 @@ mod tests {
         let pipeline = unwired
             .validation_pipeline(&worker, ExecutionId::new(), &tenant_id)
             .expect("the worker declares validation");
-        let reason = too_large(pipeline.validate(&ctx).await)
+        let reason = too_large(pipeline.validate(&ctx).await.map_err(|s| s.error))
             .expect("without the table the judge is bounded by the stated default");
         assert!(
             reason.contains("against a limit of 24576 bytes."),
@@ -3089,7 +3256,7 @@ mod tests {
             .validation_pipeline(&worker, ExecutionId::new(), &tenant_id)
             .expect("the worker declares validation");
         assert_eq!(
-            too_large(pipeline.validate(&ctx).await),
+            too_large(pipeline.validate(&ctx).await.map_err(|s| s.error)),
             None,
             "with the alias table a 100,000-character output fits the judge's model"
         );
@@ -12416,6 +12583,36 @@ impl DeclaredOutputReader for FsalOutputReader {
     }
 }
 
+impl ExecutionMonitor {
+    /// Store `results` on the iteration, so that `Iteration.validation_results`
+    /// is populated.
+    async fn store_validation_results(
+        &self,
+        iteration: u8,
+        results: &crate::domain::validation::ValidationResults,
+    ) {
+        if let Ok(Some(mut exec)) = self
+            .repository
+            .find_by_id_for_tenant(&self.tenant_id, self.execution_id)
+            .await
+        {
+            if let Err(e) = exec.store_validation_results(iteration, results.clone()) {
+                tracing::warn!(
+                    "Failed to store validation results for execution {} iteration {}: {}",
+                    self.execution_id,
+                    iteration,
+                    e
+                );
+            } else {
+                let _ = self
+                    .repository
+                    .save_for_tenant(&self.tenant_id, &exec)
+                    .await;
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl SupervisorObserver for ExecutionMonitor {
     async fn on_iteration_start(&self, iteration: u8, action: &str) {
@@ -12684,26 +12881,15 @@ impl SupervisorObserver for ExecutionMonitor {
                 },
             ));
 
-        // Persist validation results so Iteration.validation_results is populated.
-        if let Ok(Some(mut exec)) = self
-            .repository
-            .find_by_id_for_tenant(&self.tenant_id, self.execution_id)
-            .await
-        {
-            if let Err(e) = exec.store_validation_results(iteration, results.clone()) {
-                tracing::warn!(
-                    "Failed to store validation results for execution {} iteration {}: {}",
-                    self.execution_id,
-                    iteration,
-                    e
-                );
-            } else {
-                let _ = self
-                    .repository
-                    .save_for_tenant(&self.tenant_id, &exec)
-                    .await;
-            }
-        }
+        self.store_validation_results(iteration, results).await;
+    }
+
+    async fn on_validation_stopped(
+        &self,
+        iteration: u8,
+        results: &crate::domain::validation::ValidationResults,
+    ) {
+        self.store_validation_results(iteration, results).await;
     }
 }
 
