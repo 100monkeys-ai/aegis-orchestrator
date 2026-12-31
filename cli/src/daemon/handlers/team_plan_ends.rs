@@ -3,8 +3,9 @@
 //! The daily job that ends a team's plan (AEGIS ADR-111, Update
 //! `a-plan-ends-2026-12-23`), where it asks Stripe, and what operators see:
 //!
-//! - `GET /v1/admin/team-plan-ends`: every team nothing pays for, with the
-//!   day its plan ended and the day it closes, for any operator.
+//! - `GET /v1/admin/team-plan-ends`: every team nothing pays for now, by name,
+//!   with the day its plan ended and the day it closes, for any operator. Both
+//!   days are `null` until the daily job has stored them.
 //!
 //! The team itself is told by `GET /v1/colony/subscription`.
 
@@ -14,6 +15,7 @@ use aegis_orchestrator_core::application::team_plan_end::{
     PlanEndStore, StripePlans, StripeSilent, TeamPlanEndJob,
 };
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
+use aegis_orchestrator_core::domain::repository::RepositoryError;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_team_plan_end::PostgresPlanEndStore;
 use async_trait::async_trait;
 use axum::extract::State;
@@ -135,6 +137,34 @@ fn team_plan_ends_router(ends: Option<TeamPlanEnds>) -> Router {
         .with_state(ends)
 }
 
+/// Every team nothing pays for as the database has it now, the first to close
+/// first and those without a day last. An end the daily job has not closed yet
+/// does not name a team that is paid for again.
+async fn teams_without_a_plan(store: &dyn PlanEndStore) -> Result<Vec<Value>, RepositoryError> {
+    let ends = store.open_ends().await?;
+    let mut unpaid = Vec::new();
+    for team in store.teams().await? {
+        if store.payments(&team).await?.paid {
+            continue;
+        }
+        let end = ends.iter().find(|end| end.tenant_id == team.tenant_id);
+        unpaid.push((end, team));
+    }
+    unpaid.sort_by_key(|(end, _)| (end.is_none(), end.map(|end| end.closes_on)));
+    Ok(unpaid
+        .iter()
+        .map(|(end, team)| {
+            json!({
+                "tenant_id": team.tenant_id.as_str(),
+                "team": team.display_name,
+                "team_status": team.status.as_str(),
+                "ended_on": end.map(|end| end.ended_on.to_string()),
+                "closes_on": end.map(|end| end.closes_on.to_string()),
+            })
+        })
+        .collect())
+}
+
 async fn list_ends(
     State(ends): State<Option<TeamPlanEnds>>,
     identity: Option<Extension<UserIdentity>>,
@@ -151,18 +181,8 @@ async fn list_ends(
     let Some(ends) = ends else {
         return refused(StatusCode::SERVICE_UNAVAILABLE, "This node has no database");
     };
-    match ends.open_ends().await {
-        Ok(ends) => {
-            let ends: Vec<Value> = ends
-                .iter()
-                .map(|end| {
-                    let mut told = end.told();
-                    told["tenant_id"] = json!(end.tenant_id.as_str());
-                    told
-                })
-                .collect();
-            Json(json!({ "ends": ends })).into_response()
-        }
+    match teams_without_a_plan(ends.as_ref()).await {
+        Ok(ends) => Json(json!({ "ends": ends })).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "the ends of teams' plans could not be read");
             refused(

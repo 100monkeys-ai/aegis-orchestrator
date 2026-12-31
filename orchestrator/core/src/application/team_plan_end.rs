@@ -66,7 +66,7 @@ impl PlanEnd {
         }
     }
 
-    /// What the team and the operators are told.
+    /// What the team is told.
     pub fn told(&self) -> Value {
         json!({
             "ended_on": self.ended_on.to_string(),

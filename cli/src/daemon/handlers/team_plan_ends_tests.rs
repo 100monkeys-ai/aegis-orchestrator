@@ -9,6 +9,7 @@ use aegis_orchestrator_core::application::team_plan_end::{Payments, PlanEnd};
 use aegis_orchestrator_core::domain::iam::AegisRole;
 use aegis_orchestrator_core::domain::repository::RepositoryError;
 use aegis_orchestrator_core::domain::team::Team;
+use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 
 use crate::daemon::handlers::stripe_stand_in::{
@@ -54,30 +55,50 @@ async fn stripe_answers_or_is_silent() {
     assert!(stripe.answers().await.is_err());
 }
 
-/// A store with one open end.
-struct OneEnd;
+/// Three teams: "Paid", whose last end the daily job has not closed yet,
+/// "Unseen", which the job has not seen without a plan yet, and "Closing".
+struct ThreeTeams(Vec<Team>);
+
+impl ThreeTeams {
+    fn new() -> Self {
+        let team = |name: &str| {
+            Team::provision(name.into(), "owner-1".into(), TenantTier::Business).unwrap()
+        };
+        Self(vec![team("Paid"), team("Unseen"), team("Closing")])
+    }
+
+    fn end(team: &Team) -> PlanEnd {
+        PlanEnd {
+            tenant_id: team.tenant_id.clone(),
+            ended_on: "2027-01-01".parse().unwrap(),
+            closes_on: "2027-01-15".parse().unwrap(),
+            paid_again_on: None,
+        }
+    }
+}
 
 #[async_trait]
-impl PlanEndStore for OneEnd {
+impl PlanEndStore for ThreeTeams {
     async fn teams(&self) -> Result<Vec<Team>, RepositoryError> {
-        Ok(Vec::new())
+        Ok(self.0.clone())
     }
     async fn save_team(&self, _: &Team) -> Result<(), RepositoryError> {
         Ok(())
     }
-    async fn payments(&self, _: &Team) -> Result<Payments, RepositoryError> {
-        Ok(Payments::default())
+    async fn payments(&self, team: &Team) -> Result<Payments, RepositoryError> {
+        Ok(Payments {
+            paid: team.display_name == "Paid",
+            stripe_subscriptions: Vec::new(),
+        })
     }
-    async fn end_of(&self, _: &TenantId) -> Result<Option<PlanEnd>, RepositoryError> {
-        Ok(None)
+    async fn end_of(&self, tenant: &TenantId) -> Result<Option<PlanEnd>, RepositoryError> {
+        let team = self.0.iter().find(|team| team.tenant_id == *tenant);
+        Ok(team
+            .filter(|team| team.display_name != "Unseen")
+            .map(Self::end))
     }
     async fn open_ends(&self) -> Result<Vec<PlanEnd>, RepositoryError> {
-        Ok(vec![PlanEnd {
-            tenant_id: TenantId::new("t-0123456789abcdef0123456789abcdef").unwrap(),
-            ended_on: "2027-01-01".parse().unwrap(),
-            closes_on: "2027-01-15".parse().unwrap(),
-            paid_again_on: None,
-        }])
+        Ok(vec![Self::end(&self.0[0]), Self::end(&self.0[2])])
     }
     async fn save_end(&self, _: &PlanEnd) -> Result<(), RepositoryError> {
         Ok(())
@@ -85,12 +106,14 @@ impl PlanEndStore for OneEnd {
 }
 
 #[tokio::test]
-async fn operators_alone_read_which_teams_close_and_when() {
+async fn operators_alone_read_every_team_nothing_pays_for() {
     let iam = identity_provider(&[
         ("readonly", operator(AegisRole::Readonly), ""),
         ("consumer", consumer("consumer-sub"), ""),
     ]);
-    let router = team_plan_ends_router(Some(Arc::new(OneEnd)));
+    let teams = ThreeTeams::new();
+    let closing = teams.0[2].tenant_id.as_str().to_string();
+    let router = team_plan_ends_router(Some(Arc::new(teams)));
     let base = serve(router, Some(iam), None).await;
     let read = |who: Option<&'static str>| {
         let base = base.clone();
@@ -101,7 +124,21 @@ async fn operators_alone_read_which_teams_close_and_when() {
     };
     let (status, body) = read(Some("readonly")).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["ends"][0]["closes_on"], "2027-01-15");
+    // The first to close first; one without a day yet is named too.
+    let ends = body["ends"].as_array().unwrap();
+    let names: Vec<&Value> = ends.iter().map(|end| &end["team"]).collect();
+    assert_eq!(names, ["Closing", "Unseen"], "{body}");
+    assert_eq!(
+        ends[0],
+        json!({
+            "tenant_id": closing,
+            "team": "Closing",
+            "team_status": "active",
+            "ended_on": "2027-01-01",
+            "closes_on": "2027-01-15",
+        })
+    );
+    assert_eq!(ends[1]["closes_on"], Value::Null);
     assert_eq!(read(Some("consumer")).await.0, 403);
     assert_eq!(read(None).await.0, 401);
 }
