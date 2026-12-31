@@ -161,6 +161,18 @@ pub(crate) fn named_or_refused(
     }
 }
 
+/// Refuses `command`, which keeps a choice in the stored session, while
+/// `AEGIS_KEY` is set: calls then present that key and read no stored
+/// session (DEC-93 CLAUSE-805), so the choice would not apply to them.
+pub(crate) fn needs_stored_session(command: &str) -> Result<()> {
+    if env::aegis_key().is_some() {
+        anyhow::bail!(
+            "AEGIS_KEY is set, so commands use that key and not the stored session that `{command}` changes. Unset AEGIS_KEY first."
+        );
+    }
+    Ok(())
+}
+
 /// Store `workspace` as the active session's choice.
 pub fn set_workspace(workspace: Option<String>) -> Result<()> {
     let mut store = load_store()?;
@@ -645,6 +657,35 @@ mod tests {
         assert!(rest_refusal(LoginKind::Device).is_none());
     }
 
+    /// What the commands that keep a choice in the stored session answer, by
+    /// the command's name; empty for one that succeeds. No API listens at
+    /// the address they are given.
+    async fn stored_choice_commands() -> Vec<(&'static str, String)> {
+        use crate::commands::profile::ProfileCommand;
+        use crate::commands::workspace::WorkspaceCommand;
+        use crate::output::OutputFormat::Text;
+
+        let told = |result: Result<()>| result.err().map(|e| e.to_string()).unwrap_or_default();
+        let named = ProfileCommand::Use {
+            name: Some("Fundraising".to_string()),
+            none: false,
+        };
+        let personal = WorkspaceCommand::Use {
+            name: "personal".to_string(),
+        };
+        let used = crate::commands::profile::handle_command(named, "127.0.0.1", 1, Text).await;
+        let cleared =
+            crate::commands::profile::handle_command(ProfileCommand::Clear, "127.0.0.1", 1, Text)
+                .await;
+        let moved =
+            crate::commands::workspace::handle_command(personal, "127.0.0.1", 1, Text).await;
+        vec![
+            ("aegis profile use", told(used)),
+            ("aegis profile clear", told(cleared)),
+            ("aegis workspace use", told(moved)),
+        ]
+    }
+
     /// DEC-93 clause 3 (CLAUSE-805, aegis-architecture ITEM-9): `AEGIS_KEY`
     /// bypasses profile storage as the bearer credential. With it set,
     /// `require_key` presents it as it is before any stored session is read,
@@ -682,6 +723,10 @@ mod tests {
         std::env::set_var("HOME", home.path());
         std::env::set_var("AEGIS_KEY", KEY);
         let presented = require_key().await;
+        let kept_choices = stored_choice_commands().await;
+        let shown = crate::commands::status::session_status(("127.0.0.1", 1))
+            .await
+            .map(|session| crate::commands::status::session_lines(&session));
         let workspace = selected_workspace().map_err(|e| e.to_string());
         let client = api_client(LOCAL_HOST, LOCAL_PORT)
             .await
@@ -739,6 +784,19 @@ mod tests {
         }
 
         assert_eq!(presented.expect("AEGIS_KEY is presented"), KEY);
+        for (command, refused) in kept_choices {
+            assert!(
+                refused.contains("AEGIS_KEY") && refused.contains(command),
+                "{command} says why it changes no stored session: {refused}"
+            );
+        }
+        let shown = shown.expect("aegis status shows the key in use");
+        assert!(shown[0].contains("AEGIS_KEY"), "{shown:?}");
+        assert!(
+            shown.iter().any(|line| line.starts_with("Key's profile:")),
+            "{shown:?}"
+        );
+        assert!(!shown.join("\n").contains(KEY), "the key is never shown");
         assert_eq!(
             workspace,
             Ok(None),

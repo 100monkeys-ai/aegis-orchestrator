@@ -70,7 +70,10 @@ pub(crate) const NO_PROFILE: &str = "none (the account's defaults)";
 /// The signed-in session as `aegis status` shows it.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SessionStatus {
+    /// The signed-in environment; with `AEGIS_KEY`, the API it is sent to.
     pub env: String,
+    /// The credential is `AEGIS_KEY`, not a stored session.
+    pub from_aegis_key: bool,
     pub login: crate::auth::LoginKind,
     /// The profile chosen with `aegis profile use`.
     pub profile: Option<crate::auth::ChosenProfile>,
@@ -94,7 +97,11 @@ pub(crate) fn session_lines(session: &SessionStatus) -> Vec<String> {
     let mut lines = vec![
         format!(
             "Login:          {} ({})",
-            session.login.label(),
+            if session.from_aegis_key {
+                "AEGIS_KEY"
+            } else {
+                session.login.label()
+            },
             session.env
         ),
         format!(
@@ -119,22 +126,47 @@ pub(crate) fn session_lines(session: &SessionStatus) -> Vec<String> {
     lines
 }
 
-/// The active session, with an API key's own profile as the orchestrator at
-/// `api` reports it; `None` when no session is signed in.
-async fn session_status(api: (&str, u16)) -> Option<SessionStatus> {
+/// An API key's own profile, as the orchestrator at `api` reports it.
+async fn key_profile(api: (&str, u16), key: String) -> KeyProfile {
+    let facts = async {
+        let client = crate::daemon::DaemonClient::new(api.0, api.1)?.with_auth(key);
+        crate::daemon::seal_client::validate_api_key(&client).await
+    };
+    match facts.await {
+        Ok(facts) => KeyProfile::Reported(facts.profile),
+        Err(_) => KeyProfile::Unknown,
+    }
+}
+
+/// `AEGIS_KEY` as `aegis status` shows it: an API key with its own profile,
+/// or a device session's access token (`aegis auth token`), which has none.
+async fn aegis_key_status(api: (&str, u16), key: String) -> SessionStatus {
+    let (login, key_profile) = if key.starts_with("aegis_") {
+        (crate::auth::LoginKind::ApiKey, key_profile(api, key).await)
+    } else {
+        (crate::auth::LoginKind::Device, KeyProfile::NotAKey)
+    };
+    SessionStatus {
+        env: api.0.to_string(),
+        from_aegis_key: true,
+        login,
+        profile: None,
+        key_profile,
+    }
+}
+
+/// The credential commands use: `AEGIS_KEY` when it is set, and then no
+/// stored session is read; else the active session. An API key's own profile
+/// is as the orchestrator at `api` reports it. `None` when neither is there.
+pub(crate) async fn session_status(api: (&str, u16)) -> Option<SessionStatus> {
+    if let Some(key) = crate::auth::env::aegis_key() {
+        return Some(aegis_key_status(api, key).await);
+    }
     let session = crate::auth::active_profile().ok().flatten()?;
     let key_profile = match session.login {
         crate::auth::LoginKind::Device => KeyProfile::NotAKey,
         crate::auth::LoginKind::ApiKey => {
-            let facts = async {
-                let client = crate::daemon::DaemonClient::new(api.0, api.1)?
-                    .with_auth(session.access_key.expose().to_string());
-                crate::daemon::seal_client::validate_api_key(&client).await
-            };
-            match facts.await {
-                Ok(facts) => KeyProfile::Reported(facts.profile),
-                Err(_) => KeyProfile::Unknown,
-            }
+            key_profile(api, session.access_key.expose().to_string()).await
         }
     };
     // The profile chosen in the workspace the CLI acts in, and only there.
@@ -143,6 +175,7 @@ async fn session_status(api: (&str, u16)) -> Option<SessionStatus> {
         .and_then(|w| crate::auth::profile_in(&session, w.as_deref()));
     Some(SessionStatus {
         env: session.env,
+        from_aegis_key: false,
         login: session.login,
         profile,
         key_profile,
@@ -812,6 +845,7 @@ mod tests {
     fn a_device_session_with_no_profile_shows_the_accounts_defaults() {
         let lines = session_lines(&SessionStatus {
             env: "myzaru.com".to_string(),
+            from_aegis_key: false,
             login: crate::auth::LoginKind::Device,
             profile: None,
             key_profile: KeyProfile::NotAKey,
@@ -834,6 +868,7 @@ mod tests {
     fn a_chosen_profile_is_shown_by_name_and_id() {
         let lines = session_lines(&SessionStatus {
             env: "myzaru.com".to_string(),
+            from_aegis_key: false,
             login: crate::auth::LoginKind::Device,
             profile: Some(chosen()),
             key_profile: KeyProfile::NotAKey,
@@ -850,6 +885,7 @@ mod tests {
     fn an_api_key_session_shows_the_keys_own_profile() {
         let reported = session_lines(&SessionStatus {
             env: "myzaru.com".to_string(),
+            from_aegis_key: false,
             login: crate::auth::LoginKind::ApiKey,
             profile: None,
             key_profile: KeyProfile::Reported(Some(uuid::Uuid::parse_str(ID).unwrap())),
@@ -865,6 +901,7 @@ mod tests {
 
         let none = session_lines(&SessionStatus {
             env: "myzaru.com".to_string(),
+            from_aegis_key: false,
             login: crate::auth::LoginKind::ApiKey,
             profile: None,
             key_profile: KeyProfile::Reported(None),
@@ -873,6 +910,7 @@ mod tests {
 
         let unknown = session_lines(&SessionStatus {
             env: "myzaru.com".to_string(),
+            from_aegis_key: false,
             login: crate::auth::LoginKind::ApiKey,
             profile: None,
             key_profile: KeyProfile::Unknown,

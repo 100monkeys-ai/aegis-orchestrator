@@ -97,6 +97,11 @@ pub async fn handle_command(
     output_format: OutputFormat,
 ) -> Result<()> {
     match command {
+        ProfileCommand::Use { .. } => crate::auth::needs_stored_session("aegis profile use")?,
+        ProfileCommand::Clear => crate::auth::needs_stored_session("aegis profile clear")?,
+        ProfileCommand::List | ProfileCommand::Show => {}
+    }
+    match command {
         ProfileCommand::List => {
             let selected = crate::auth::selected_profile()?.map(|p| p.id);
             let rows: Vec<ProfileRow> = list_profiles(host, port)

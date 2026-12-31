@@ -163,6 +163,9 @@ pub async fn handle_command(
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
+    if matches!(command, WorkspaceCommand::Use { .. }) {
+        crate::auth::needs_stored_session("aegis workspace use")?;
+    }
     let teams = list_teams(host, port).await?;
     match command {
         WorkspaceCommand::List => {
