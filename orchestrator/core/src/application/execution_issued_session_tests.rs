@@ -46,6 +46,10 @@ use std::sync::{Arc, Mutex};
 const CONTEXT: &str = "issued-session-ctx";
 const PERMITTED: &str = "fs.read";
 const NOT_PERMITTED: &str = "cmd.run";
+/// A second context, which permits the one tool `CONTEXT` does not name. The
+/// tool answers from core itself, so a permitted call of it succeeds here.
+const SCHEMA_CONTEXT: &str = "issued-session-schema-ctx";
+const SCHEMA_TOOL: &str = "aegis.schema.get";
 
 /// The gateway double: records each pre-created session.
 #[derive(Default)]
@@ -98,11 +102,16 @@ impl SecurityTokenIssuerPort for Issuer {
 }
 
 fn context() -> SecurityContext {
+    context_permitting(CONTEXT, PERMITTED)
+}
+
+/// A context named `name` that permits `tool` and nothing else.
+fn context_permitting(name: &str, tool: &str) -> SecurityContext {
     SecurityContext {
-        name: CONTEXT.to_string(),
+        name: name.to_string(),
         description: "issued session test".to_string(),
         capabilities: vec![Capability {
-            tool_pattern: PERMITTED.to_string(),
+            tool_pattern: tool.to_string(),
             path_allowlist: None,
             command_allowlist: None,
             subcommand_allowlist: None,
@@ -171,6 +180,10 @@ async fn node() -> Node {
     let contexts =
         Arc::new(crate::infrastructure::security_context::InMemorySecurityContextRepository::new());
     contexts.save(context()).await.unwrap();
+    contexts
+        .save(context_permitting(SCHEMA_CONTEXT, SCHEMA_TOOL))
+        .await
+        .unwrap();
 
     let executions = Arc::new(
         StandardExecutionService::new(
@@ -230,6 +243,11 @@ impl Node {
     /// Starts a run of `agent` under `CONTEXT` and answers the credentials
     /// its container was issued: (`AEGIS_SEAL_TOKEN`, `AEGIS_SEAL_PRIVATE_KEY`).
     async fn start(&self, agent: &Agent) -> (ExecutionId, String, String) {
+        self.start_under(agent, CONTEXT).await
+    }
+
+    /// [`Self::start`] under the security context named `context`.
+    async fn start_under(&self, agent: &Agent, context: &str) -> (ExecutionId, String, String) {
         self.agents
             .save_for_tenant(&self.tenant, agent)
             .await
@@ -239,13 +257,21 @@ impl Node {
             .start_execution(
                 agent.id,
                 input(),
-                CONTEXT.to_string(),
+                context.to_string(),
                 Some(&person(&self.tenant)),
             )
             .await
             .expect("the run starts");
         for _ in 0..50 {
-            if let Some(config) = self.runtime.spawned.lock().unwrap().last().cloned() {
+            let spawned = self
+                .runtime
+                .spawned
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|config| config.execution_id == execution)
+                .cloned();
+            if let Some(config) = spawned {
                 let issued = &config.issued_env.0;
                 return (
                     execution,
@@ -268,6 +294,16 @@ impl Node {
 /// An envelope calling `tool`, signed with `key` (base64 Ed25519 seed, as
 /// issued) and carrying `token`.
 fn envelope(token: &str, key_b64: &str, tool: &str) -> SealEnvelope {
+    envelope_with(token, key_b64, tool, serde_json::json!({ "command": "true" }))
+}
+
+/// [`envelope`] calling `tool` with `arguments`.
+fn envelope_with(
+    token: &str,
+    key_b64: &str,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> SealEnvelope {
     let seed: [u8; 32] = base64::engine::general_purpose::STANDARD
         .decode(key_b64)
         .unwrap()
@@ -278,7 +314,7 @@ fn envelope(token: &str, key_b64: &str, tool: &str) -> SealEnvelope {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
-        "params": { "name": tool, "arguments": { "command": "true" } },
+        "params": { "name": tool, "arguments": arguments },
     });
     let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let signed_at = chrono::DateTime::parse_from_rfc3339(&timestamp)
@@ -379,6 +415,59 @@ async fn the_gateways_session_names_the_volumes_the_run_holds() {
             "mount_path": "/workspace",
             "read_only": held.policy.write.is_empty(),
         }])
+    );
+}
+
+/// Two runs under two contexts hold two sets of permissions (ADR-088 §A8):
+/// the tool one context permits succeeds for its run and is refused to the
+/// other run, and one run's key signs nothing for the other's token.
+#[tokio::test]
+async fn two_agents_under_two_contexts_hold_their_own_permissions() {
+    let node = node().await;
+    let permitted = make_agent("issued-permitted-agent", None, None);
+    let refused = make_agent("issued-refused-agent", None, None);
+    let (_, permitted_token, permitted_key) = node.start_under(&permitted, SCHEMA_CONTEXT).await;
+    let (_, refused_token, refused_key) = node.start_under(&refused, CONTEXT).await;
+    assert_ne!(permitted_token, refused_token);
+    assert_ne!(permitted_key, refused_key);
+    let call = |token: &str, key: &str| {
+        envelope_with(
+            token,
+            key,
+            SCHEMA_TOOL,
+            serde_json::json!({ "key": "agent/manifest/v1" }),
+        )
+    };
+
+    let answer = node
+        .tools
+        .invoke_tool(&call(&permitted_token, &permitted_key))
+        .await
+        .expect("the context that permits the tool lets its run call it");
+    assert!(
+        answer.is_object() && answer.get("error").is_none(),
+        "the permitted call did not answer the schema: {answer}"
+    );
+
+    let denied = node
+        .tools
+        .invoke_tool(&call(&refused_token, &refused_key))
+        .await;
+    assert!(
+        matches!(denied, Err(SealSessionError::PolicyViolation(_))),
+        "a run was let past its own context: {denied:?}"
+    );
+
+    let crossed = node
+        .tools
+        .invoke_tool(&call(&refused_token, &permitted_key))
+        .await;
+    assert!(
+        matches!(
+            crossed,
+            Err(SealSessionError::SignatureVerificationFailed(_))
+        ),
+        "one run's key signed for another run's token: {crossed:?}"
     );
 }
 
