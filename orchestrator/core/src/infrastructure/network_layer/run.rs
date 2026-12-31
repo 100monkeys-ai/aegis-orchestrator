@@ -136,6 +136,8 @@ pub struct RunNetworkLayer {
     /// run comes back or they are removed (zaru ITEM-1946). Their subnets are
     /// held in `pool`.
     left: Mutex<HashMap<uuid::Uuid, Vec<RunNetwork>>>,
+    /// Set once the engine has said which networks were left.
+    left_read: tokio::sync::OnceCell<()>,
 }
 
 struct Run {
@@ -266,6 +268,7 @@ impl RunNetworkLayer {
             dispatch: std::sync::OnceLock::new(),
             runs: tokio::sync::Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
+            left_read: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -304,12 +307,18 @@ impl RunNetworkLayer {
             .is_none_or(|run| !run.is_taken(&run.steps))
     }
 
-    /// Keep every run network the engine holds now out of other runs' way:
-    /// its subnet is given to no other. Called once at start, before any run
-    /// has a network. Answers how many runs left one.
+    /// Keep every run network a dead process left out of other runs' way:
+    /// its subnet is given to no other. The engine is asked until it has
+    /// answered once: at start, and else before the first run has a network,
+    /// so none this process made is taken for a left one. Answers how many
+    /// runs' networks are left.
     pub async fn claim_left(&self) -> Result<usize, RunNetworkError> {
+        self.left_read.get_or_try_init(|| self.read_left()).await?;
+        Ok(self.left.lock().len())
+    }
+
+    async fn read_left(&self) -> Result<(), RunNetworkError> {
         let networks = self.provider.left().await?;
-        let _runs = self.runs.lock().await;
         let mut left = self.left.lock();
         for network in networks {
             if let Some(subnet) = network.subnet {
@@ -317,7 +326,7 @@ impl RunNetworkLayer {
             }
             left.entry(network.execution_id).or_default().push(network);
         }
-        Ok(left.len())
+        Ok(())
     }
 
     /// The runs whose networks a dead process left and that have not come
@@ -659,6 +668,7 @@ impl RunNetworkLayer {
             match runs.get(&execution_id) {
                 Some(run) => run.clone(),
                 None => {
+                    self.claim_left().await?;
                     let run = Arc::new(self.adopt_run(execution_id).await?);
                     runs.insert(execution_id, run.clone());
                     run
@@ -780,6 +790,7 @@ impl RunNetworkLayer {
         if let Some(run) = runs.get(&execution_id) {
             return Ok(run.clone());
         }
+        self.claim_left().await?;
         // A run that comes back after a restart is on the networks it had; a
         // run whose old networks cannot be used is given new ones.
         let run = if self.is_left(execution_id) {

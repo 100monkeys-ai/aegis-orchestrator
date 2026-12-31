@@ -1071,6 +1071,8 @@ mod tests {
         joined: parking_lot::Mutex<Vec<(String, String)>>,
         /// The network the engine does not remove now.
         stuck: parking_lot::Mutex<Option<String>>,
+        /// Whether the engine does not say now which networks it holds.
+        silent: parking_lot::Mutex<bool>,
     }
 
     impl JoinedNetworks {
@@ -1102,6 +1104,9 @@ mod tests {
         }
 
         async fn left(&self) -> Result<Vec<RunNetwork>, RunNetworkError> {
+            if *self.silent.lock() {
+                return Err(RunNetworkError::Runtime("no answer".to_string()));
+            }
             self.kept.left().await
         }
 
@@ -1306,6 +1311,40 @@ mod tests {
         for _ in 0..12 {
             place_a_service(&restarted, next).await;
         }
+    }
+
+    /// zaru ITEM-1946: an engine that did not answer at start is asked again
+    /// before a run is given networks. Before, the subnets a dead core's runs
+    /// still had were handed out again, and every later run was refused.
+    #[tokio::test]
+    async fn networks_not_read_at_start_are_read_before_a_run_is_given_its_own() {
+        let engine = Arc::new(JoinedNetworks::default());
+        let run_root = tempfile::tempdir().unwrap();
+        let interrupted = uuid::Uuid::new_v4();
+        let left = place_a_service(&layer_on(&engine, &run_root), interrupted).await;
+
+        let restarted = layer_on(&engine, &run_root);
+        *engine.silent.lock() = true;
+        assert!(restarted.claim_left().await.is_err());
+        let next = uuid::Uuid::new_v4();
+        let refused = restarted
+            .place(
+                next,
+                RunNetworkKind::Services,
+                deny_all(next),
+                Duration::ZERO,
+            )
+            .await;
+        assert!(refused.is_err(), "the engine still does not answer");
+
+        *engine.silent.lock() = false;
+        let placed = place_a_service(&restarted, next).await;
+        assert_ne!(placed.nal_address, left.nal_address);
+        assert_eq!(restarted.left_runs(), vec![interrupted]);
+
+        restarted.end_left(interrupted).await;
+        restarted.end_run(next).await;
+        assert!(engine.kept.0.lock().is_empty(), "a network was left");
     }
 
     /// zaru ITEM-1858 beside ITEM-1946: a further service network the engine

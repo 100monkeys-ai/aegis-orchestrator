@@ -374,7 +374,7 @@ pub async fn wire(
             "Run networks left by the last process are kept for their runs"
         ),
         Err(e) => {
-            warn!(error = %e, "Run networks left by the last process could not be read; a new run may be refused their subnets")
+            warn!(error = %e, "Run networks left by the last process could not be read; they are read again before a run is given networks")
         }
     }
     // A `tls: terminate` rule's secret is read as a step's own is (D3, AEGIS
