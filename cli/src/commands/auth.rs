@@ -48,7 +48,8 @@ pub enum AuthCommand {
     },
     /// Revoke the current session and clear local credentials.
     Logout,
-    /// Show the current authentication status.
+    /// Show how commands sign in: with `AEGIS_KEY` when it is set, else
+    /// with the active stored session.
     Status,
     /// Switch to a different stored session, by the name `aegis auth
     /// status` shows.
@@ -61,6 +62,27 @@ pub enum AuthCommand {
 }
 
 pub async fn handle_command(command: AuthCommand, output_format: OutputFormat) -> Result<()> {
+    let notice = key_notice(&command, auth::env::aegis_key().as_deref());
+    run_command(command, output_format).await?;
+    if let Some(notice) = notice {
+        eprintln!("{} {notice}", "!".yellow());
+    }
+    Ok(())
+}
+
+/// What a command that changes the stored session adds while `AEGIS_KEY` is
+/// set: calls present that key and not the session (DEC-93 CLAUSE-805).
+fn key_notice(command: &AuthCommand, aegis_key: Option<&str>) -> Option<&'static str> {
+    let changes_session = matches!(
+        command,
+        AuthCommand::Login { .. } | AuthCommand::Logout | AuthCommand::Switch { .. }
+    );
+    (changes_session && aegis_key.is_some()).then_some(
+        "AEGIS_KEY is set, so commands still use that key and not a stored session. Unset AEGIS_KEY to use the stored session.",
+    )
+}
+
+async fn run_command(command: AuthCommand, output_format: OutputFormat) -> Result<()> {
     match command {
         AuthCommand::Login {
             env,
@@ -357,6 +379,7 @@ async fn revoke_session_at(url: &str, profile: &auth::AegisProfile) -> Result<()
 
 #[derive(Serialize)]
 struct StatusOutput {
+    from_aegis_key: bool,
     session: String,
     login: auth::LoginKind,
     profile: Option<auth::ChosenProfile>,
@@ -368,25 +391,78 @@ struct StatusOutput {
     scope_count: usize,
 }
 
-async fn status(output_format: OutputFormat) -> Result<()> {
-    let store = auth::load_store()?;
+/// `AEGIS_KEY` as `aegis auth status` shows it, without the key.
+#[derive(Serialize)]
+struct KeyStatusOutput {
+    from_aegis_key: bool,
+    login: auth::LoginKind,
+    workspace: String,
+}
 
-    if store.active_profile.is_empty() {
-        println!("Not authenticated. Run 'aegis auth login'.");
-        return Ok(());
+impl KeyStatusOutput {
+    fn lines(&self) -> Vec<String> {
+        vec![
+            format!("{:14} AEGIS_KEY ({})", "Login:", self.login.label()),
+            format!("{:14} {}", "Workspace:", self.workspace),
+            "No stored session is used while AEGIS_KEY is set.".to_string(),
+        ]
     }
+}
 
-    let profile = store.profiles.get(&store.active_profile).ok_or_else(|| {
-        anyhow::anyhow!(
+/// What commands sign in with.
+enum CurrentLogin {
+    Key(KeyStatusOutput),
+    Session(StatusOutput),
+    None,
+}
+
+/// The active stored session; `None` when nobody is signed in.
+fn stored_session() -> Result<Option<auth::AegisProfile>> {
+    let mut store = auth::load_store()?;
+    if store.active_profile.is_empty() {
+        return Ok(None);
+    }
+    match store.profiles.remove(&store.active_profile) {
+        Some(session) => Ok(Some(session)),
+        None => anyhow::bail!(
             "Active profile '{}' not found in store.",
             store.active_profile
-        )
-    })?;
+        ),
+    }
+}
 
-    let output = StatusOutput {
+/// `aegis_key` when it is set, and then `load` is not called: no stored
+/// session is read (DEC-93 CLAUSE-805). Else the session `load` reads.
+/// `workspace` is the one the CLI acts in.
+fn current_login(
+    aegis_key: Option<&str>,
+    workspace: Option<String>,
+    load: impl FnOnce() -> Result<Option<auth::AegisProfile>>,
+) -> Result<CurrentLogin> {
+    if let Some(key) = aegis_key {
+        // An API key starts with `aegis_`; anything else is a device
+        // session's access token, as `aegis auth token` prints it.
+        // With no workspace named, an API key acts in the one it was made
+        // for (ADR-093), which can be a team's.
+        let (login, unnamed) = if key.starts_with("aegis_") {
+            (auth::LoginKind::ApiKey, "the key's own")
+        } else {
+            (auth::LoginKind::Device, "personal")
+        };
+        return Ok(CurrentLogin::Key(KeyStatusOutput {
+            from_aegis_key: true,
+            login,
+            workspace: workspace.unwrap_or_else(|| unnamed.to_string()),
+        }));
+    }
+    let Some(profile) = load()? else {
+        return Ok(CurrentLogin::None);
+    };
+    Ok(CurrentLogin::Session(StatusOutput {
+        from_aegis_key: false,
         session: profile.name.clone(),
         login: profile.login,
-        profile: auth::profile_in(profile, auth::selected_workspace()?.as_deref()),
+        profile: auth::profile_in(&profile, workspace.as_deref()),
         env: profile.env.clone(),
         realm: profile.realm.clone(),
         workspace: profile
@@ -396,6 +472,30 @@ async fn status(output_format: OutputFormat) -> Result<()> {
         roles: profile.roles.clone(),
         expires_at: profile.expires_at.to_rfc3339(),
         scope_count: profile.scopes.len(),
+    }))
+}
+
+async fn status(output_format: OutputFormat) -> Result<()> {
+    let current = current_login(
+        auth::env::aegis_key().as_deref(),
+        auth::selected_workspace()?,
+        stored_session,
+    )?;
+    let output = match current {
+        CurrentLogin::Session(output) => output,
+        CurrentLogin::Key(shown) if output_format.is_structured() => {
+            return render_serialized(output_format, &shown);
+        }
+        CurrentLogin::Key(shown) => {
+            for line in shown.lines() {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        CurrentLogin::None => {
+            println!("Not authenticated. Run 'aegis auth login'.");
+            return Ok(());
+        }
     };
 
     if output_format.is_structured() {
@@ -596,6 +696,87 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["aegis", "login", "--api-key", "aegis_x"]).is_err());
         assert!(Cli::try_parse_from(["aegis", "login", "--api-key=aegis_x"]).is_err());
+    }
+
+    const KEY: &str = "aegis_authstatuskeymarker0000000000";
+
+    /// With `AEGIS_KEY` set, `aegis auth status` shows that key as the
+    /// sign-in and opens no stored session (DEC-93 CLAUSE-805;
+    /// aegis-architecture ITEM-194). The key itself is never shown.
+    #[test]
+    fn with_a_key_the_status_is_the_keys_and_no_store_is_opened() {
+        for (key, kind, workspace) in [
+            (KEY, "API key", "the key's own"),
+            ("eyJ.access.token", "device session", "personal"),
+        ] {
+            let current = current_login(Some(key), None, || panic!("the store was opened"));
+            let Ok(CurrentLogin::Key(shown)) = current else {
+                panic!("not the key's status");
+            };
+            let lines = shown.lines().join("\n");
+            assert!(lines.contains("AEGIS_KEY"), "{lines}");
+            assert!(lines.contains(kind), "{lines}");
+            assert!(lines.contains(workspace), "{lines}");
+            assert!(!lines.contains(key), "the key is never shown");
+            let json = serde_json::to_value(&shown).unwrap();
+            assert_eq!(json["from_aegis_key"], true);
+            assert_eq!(json["workspace"], workspace);
+            assert!(!json.to_string().contains(key), "the key is never shown");
+        }
+    }
+
+    /// Without a key the stored session is the sign-in, as before, and a
+    /// store that cannot be opened is an error.
+    #[test]
+    fn without_a_key_the_status_is_the_stored_sessions() {
+        let none = current_login(None, None, || Ok(None));
+        assert!(matches!(none, Ok(CurrentLogin::None)));
+        assert!(current_login(None, None, || anyhow::bail!("cannot be opened")).is_err());
+
+        let session = auth::AegisProfile {
+            name: "stored.example".to_string(),
+            env: "stored.example".to_string(),
+            realm: auth::Realm::Person.slug().to_string(),
+            workspace: None,
+            client_id: "aegis-cli".to_string(),
+            access_key: KEY.to_string().into(),
+            refresh_key: String::new().into(),
+            expires_at: chrono::Utc::now(),
+            roles: vec![],
+            scopes: vec![],
+            login: auth::LoginKind::ApiKey,
+            chosen_profiles: Default::default(),
+        };
+        let Ok(CurrentLogin::Session(shown)) = current_login(None, None, || Ok(Some(session)))
+        else {
+            panic!("not the stored session's status");
+        };
+        assert_eq!(shown.session, "stored.example");
+        assert!(!shown.from_aegis_key);
+    }
+
+    /// A command that changes the stored session says that calls keep using
+    /// `AEGIS_KEY`, and only while it is set.
+    #[test]
+    fn a_change_of_the_stored_session_says_the_key_is_still_in_use() {
+        let switch = AuthCommand::Switch {
+            session: "myzaru.com".to_string(),
+        };
+        let login = AuthCommand::Login {
+            env: None,
+            non_interactive: false,
+            operator: false,
+            api_key: false,
+            note: None,
+        };
+        for command in [&switch, &login, &AuthCommand::Logout] {
+            let notice = key_notice(command, Some(KEY)).expect("a notice");
+            assert!(notice.contains("AEGIS_KEY"), "{notice}");
+            assert_eq!(key_notice(command, None), None);
+        }
+        for command in [&AuthCommand::Status, &AuthCommand::Token] {
+            assert_eq!(key_notice(command, Some(KEY)), None);
+        }
     }
 }
 
