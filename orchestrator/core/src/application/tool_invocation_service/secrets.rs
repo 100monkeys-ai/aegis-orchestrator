@@ -8,9 +8,14 @@
 //! A write's value is taken out of the call's arguments as the call arrives,
 //! before anything records them, and staged in the tenant's vault under a
 //! hold id (`SecretWriteService`), so any node can complete the answer; the
-//! call goes on carrying the value's length, its SHA-256 fingerprint and the
-//! hold's id. Zaru Web sends the value encrypted to the workspace's key
-//! (`sealed_value`), which is opened here, at the same point. A write or a delete runs only on its person's answer to
+//! call goes on carrying the hold's id and the value's length, a short one
+//! only as "fewer than 16 bytes", and never a digest of the value. Zaru Web
+//! sends the value encrypted to the workspace's key (`sealed_value`), which
+//! is opened here, at the same point; for such a write the call also carries
+//! the SHA-256 of the encrypted form, which the page shows beside the form
+//! (`sealed_sha256`, DEC-164 clause 7).
+//!
+//! A write or a delete runs only on its person's answer to
 //! its approval request, or their standing allow for it, from the stored
 //! request: reached any other way it changes nothing. In a team's
 //! workspace that answer must be an active Owner's or Admin's of the team:
@@ -39,6 +44,22 @@ pub(super) fn changes_a_secret(tool_name: &str) -> bool {
     tool_name == SECRET_WRITE_TOOL || tool_name == SECRET_DELETE_TOOL
 }
 
+/// The SHA-256 of a write's encrypted value: what a person compares between
+/// the page and the card. It says nothing of the value.
+const SEALED_CODE_ARGUMENT: &str = "sealed_sha256";
+
+/// The shortest value whose exact length its card tells.
+const TOLD_LENGTH_BYTES: usize = 16;
+
+/// A value's length as its card tells it: exact from [`TOLD_LENGTH_BYTES`].
+fn told_length(length: usize) -> Value {
+    if length < TOLD_LENGTH_BYTES {
+        json!(format!("fewer than {TOLD_LENGTH_BYTES} bytes"))
+    } else {
+        json!(length)
+    }
+}
+
 const NO_SECRETS: &str = "Secret tools are not available on this node.";
 
 fn arg_str<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
@@ -64,8 +85,9 @@ impl ToolInvocationService {
     }
 
     /// Take a write's value out of its arguments as the call arrives, before
-    /// anything records them: hold it, and leave its length, its SHA-256
-    /// fingerprint and the hold's id in its place. A malformed write is
+    /// anything records them: hold it, and leave its length as
+    /// [`told_length`] tells it, the code of its encrypted form if it came
+    /// encrypted, and the hold's id in its place. A malformed write is
     /// refused before anything is held; any other tool is unchanged.
     pub(super) async fn hold_secret_value(
         &self,
@@ -84,6 +106,14 @@ impl ToolInvocationService {
         // A value taken out of the call goes with it whatever else is wrong.
         let value = map.remove("value");
         let sealed = map.remove(SEALED_VALUE_ARGUMENT);
+        // What the card says of the value is never the caller's to write.
+        for named in ["length", "sha256", SEALED_CODE_ARGUMENT] {
+            map.remove(named);
+        }
+        let sealed_code = sealed
+            .as_ref()
+            .and_then(|sealed| arg_str(sealed, "ciphertext"))
+            .map(fingerprint);
         let service = self
             .secret_writes
             .as_ref()
@@ -135,8 +165,10 @@ impl ToolInvocationService {
                 "`value` is {length} bytes; a secret holds at most {MAX_SECRET_VALUE_BYTES}"
             )));
         }
-        map.insert("length".to_string(), json!(length));
-        map.insert("sha256".to_string(), json!(fingerprint(value.expose())));
+        map.insert("length".to_string(), told_length(length));
+        if let Some(code) = sealed_code {
+            map.insert(SEALED_CODE_ARGUMENT.to_string(), json!(code));
+        }
         let hold = service
             .hold(tenant, person, value)
             .await
@@ -274,8 +306,6 @@ impl ToolInvocationService {
             "store": store.as_str(),
             "path": store.shown(path),
             "field": field,
-            "length": args.get("length"),
-            "sha256": args.get("sha256"),
         }))
     }
 }

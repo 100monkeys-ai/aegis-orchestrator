@@ -216,7 +216,7 @@ async fn vault_secret_key(
 }
 
 /// `aegis.secret.write` over REST: the tool's pipeline holds its card,
-/// which shows the value's length and SHA-256 fingerprint, never the value,
+/// which shows the value's length and the code of its encrypted form, never it,
 /// so the route answers 202 until the person approves.
 async fn write_vault_secret(
     State(s): State<EdgeApiState>,

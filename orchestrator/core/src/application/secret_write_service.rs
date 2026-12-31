@@ -9,8 +9,10 @@
 //! vault, at a staging path keyed by a random hold id
 //! (`pending-secret-writes/<hold>`, under `users/<u->/` for a person's
 //! tenant), outside every path the secret stores list or read. The stored
-//! request names the hold beside the value's length and SHA-256
-//! fingerprint. Whichever node takes the person's answer completes it: the
+//! request names the hold, the value's length and, for a value that came
+//! encrypted, the SHA-256 of that form, never of the value.
+//!
+//! Whichever node takes the person's answer completes it: the
 //! value is written on approval, and its staging entry is deleted on every
 //! terminal outcome (written, denied, refused by a standing deny, expired).
 //! A staged value orphaned past the request's time to wait is swept.
@@ -135,8 +137,8 @@ pub fn valid_field(field: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
-/// A value's SHA-256 fingerprint, as lowercase hex: what a person compares,
-/// never the value.
+/// A text's SHA-256, as lowercase hex. A write's card carries it of the
+/// encrypted form of a value, never of the value.
 pub fn fingerprint(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }

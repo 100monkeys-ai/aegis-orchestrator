@@ -286,6 +286,127 @@ impl PostgresToolApprovalRepository {
         Ok(done)
     }
 
+    /// Every stored `aegis.secret.write` request that still holds the digest
+    /// and the exact length of its value, cleared of both in its arguments,
+    /// its summary and its result (DEC-164 clause 7). Only a write stored by
+    /// an earlier version names a `sha256`.
+    ///
+    /// A sealed row is opened under its tenant's Transit key and sealed
+    /// again. One that cannot be opened is left as it was and logged. A row
+    /// is written only while it holds what was read. It is marked
+    /// (`value_digest_cleared_at`, migration 201) and not opened again once
+    /// it is four days old: by then no request waits any longer
+    /// (`PENDING_APPROVAL_TTL_HOURS`), so no node of an earlier version
+    /// records an answer on it.
+    pub async fn clear_secret_value_digests(
+        &self,
+    ) -> Result<super::former_names_migration::TableRewrite, RepositoryError> {
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, arguments, summary, result, sealed, \
+             created_at < now() - interval '4 days' AS settled \
+             FROM tool_approval_requests \
+             WHERE tool_name = 'aegis.secret.write' AND value_digest_cleared_at IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut done = super::former_names_migration::TableRewrite::default();
+        for row in rows {
+            let id: Uuid = column(&row, "id")?;
+            let tenant_id = tenant(column(&row, "tenant_id")?)?;
+            let sealed: bool = column(&row, "sealed")?;
+            let settled: bool = column(&row, "settled")?;
+            let stored_arguments: Value = column(&row, "arguments")?;
+            let stored_summary: String = column(&row, "summary")?;
+            let stored_result: Option<Value> = column(&row, "result")?;
+            let held = HeldWrite {
+                arguments: stored_arguments.clone(),
+                summary: stored_summary.clone(),
+                result: stored_result.clone(),
+            };
+            let cleared = match self.cleared_write(&tenant_id, sealed, held).await {
+                Ok(cleared) => cleared,
+                Err(e) => {
+                    tracing::warn!(
+                        table = "tool_approval_requests",
+                        id = %id,
+                        reason = %e,
+                        "A stored secret write could not be cleared of its value's digest"
+                    );
+                    done.left += 1;
+                    continue;
+                }
+            };
+            if cleared.is_none() && !settled {
+                continue;
+            }
+            let changed = cleared.is_some();
+            let write = cleared.unwrap_or_else(|| HeldWrite {
+                arguments: stored_arguments.clone(),
+                summary: stored_summary.clone(),
+                result: stored_result.clone(),
+            });
+            let written = sqlx::query(
+                "UPDATE tool_approval_requests SET arguments = $2, summary = $3, result = $4, \
+                 value_digest_cleared_at = CASE WHEN $5 THEN now() END \
+                 WHERE id = $1 AND arguments = $6 AND summary = $7 \
+                 AND result IS NOT DISTINCT FROM $8",
+            )
+            .bind(id)
+            .bind(&write.arguments)
+            .bind(&write.summary)
+            .bind(&write.result)
+            .bind(settled)
+            .bind(&stored_arguments)
+            .bind(&stored_summary)
+            .bind(&stored_result)
+            .execute(&self.pool)
+            .await?;
+            if changed {
+                done.rewritten += written.rows_affected();
+            }
+        }
+        Ok(done)
+    }
+
+    /// A secret write's fields without its value's digest, sealed again if
+    /// they were; None when they hold none.
+    async fn cleared_write(
+        &self,
+        tenant_id: &TenantId,
+        sealed: bool,
+        held: HeldWrite,
+    ) -> Result<Option<HeldWrite>, RepositoryError> {
+        let open = if sealed {
+            let summary = self.unseal(tenant_id, "summary", &held.summary).await?;
+            HeldWrite {
+                arguments: self
+                    .unseal_json(tenant_id, "arguments", &held.arguments)
+                    .await?,
+                summary: text_of("summary", summary.to_vec())?,
+                result: match &held.result {
+                    Some(result) => Some(self.unseal_json(tenant_id, "result", result).await?),
+                    None => None,
+                },
+            }
+        } else {
+            held
+        };
+        let Some(cleared) = open.without_value_digest() else {
+            return Ok(None);
+        };
+        if !sealed {
+            return Ok(Some(cleared));
+        }
+        Ok(Some(HeldWrite {
+            arguments: self.seal_json(tenant_id, &cleared.arguments).await?,
+            summary: self.seal(tenant_id, cleared.summary.as_bytes()).await?,
+            result: match &cleared.result {
+                Some(result) => Some(self.seal_json(tenant_id, result).await?),
+                None => None,
+            },
+        }))
+    }
+
     async fn seal(
         &self,
         tenant_id: &TenantId,
@@ -428,6 +549,46 @@ impl PostgresToolApprovalRepository {
             }
         }
         Ok(requests)
+    }
+}
+
+/// What a stored secret write says of its value.
+struct HeldWrite {
+    arguments: Value,
+    summary: String,
+    result: Option<Value>,
+}
+
+impl HeldWrite {
+    /// The same without the value's `sha256` and `length`; None when neither
+    /// the arguments nor the result names a `sha256`.
+    fn without_value_digest(&self) -> Option<Self> {
+        fn without(held: &Value) -> Option<Value> {
+            let mut cleared = held.clone();
+            let map = cleared.as_object_mut()?;
+            map.remove("sha256")?;
+            map.remove("length");
+            Some(cleared)
+        }
+        let arguments = without(&self.arguments);
+        let result = self.result.as_ref().and_then(without);
+        if arguments.is_none() && result.is_none() {
+            return None;
+        }
+        let summary = if arguments.is_some() {
+            self.summary
+                .lines()
+                .filter(|line| !line.starts_with("sha256: ") && !line.starts_with("length: "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            self.summary.clone()
+        };
+        Some(Self {
+            arguments: arguments.unwrap_or_else(|| self.arguments.clone()),
+            summary,
+            result: result.or_else(|| self.result.clone()),
+        })
     }
 }
 

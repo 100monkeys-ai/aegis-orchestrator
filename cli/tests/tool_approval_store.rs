@@ -1218,6 +1218,163 @@ async fn a_row_written_before_migration_045_still_reads() {
     db.remove().await;
 }
 
+/// A stored secret write, as the versions before migration 201 kept it when
+/// `digest` is given: with the value's length and SHA-256 in its arguments,
+/// its summary and its result.
+fn secret_write(digest: Option<&str>, days_old: i64) -> ToolApprovalRequest {
+    let created_at = chrono::Utc::now() - chrono::Duration::days(days_old);
+    let mut arguments = json!({"store": "workspace", "path": "github", "field": "token"});
+    let mut result = json!({"written": true, "path": "github", "field": "token"});
+    let mut summary =
+        "aegis.secret.write\nstore: workspace\npath: github\nfield: token".to_string();
+    match digest {
+        Some(digest) => {
+            for held in [&mut arguments, &mut result] {
+                held["length"] = json!(6);
+                held["sha256"] = json!(digest);
+            }
+            summary.push_str(&format!("\nlength: 6\nsha256: {digest}"));
+        }
+        None => {
+            arguments["length"] = json!(20);
+            arguments["sealed_sha256"] = json!("code-of-the-encrypted-form");
+            summary.push_str("\nlength: 20\nsealed_sha256: code-of-the-encrypted-form");
+        }
+    }
+    ToolApprovalRequest {
+        tool_name: "aegis.secret.write".to_string(),
+        arguments,
+        summary,
+        status: ToolApprovalStatus::ApprovedOnce,
+        created_at,
+        decided_at: Some(created_at),
+        decided_by: Some(USER.to_string()),
+        result: Some(result),
+        ..request_in(None)
+    }
+}
+
+/// DEC-164 clause 7: a digest of a value kept by an earlier version is taken
+/// out of the arguments, the summary and the result; a write stored since,
+/// another tool's request and a row that cannot be opened stay as they are.
+#[tokio::test]
+async fn stored_digests_of_secret_values_are_cleared_once_and_nothing_else_is() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let transit = Arc::new(TransitStandIn::default());
+    let repo = repo_with(&db.pool, &transit);
+    let old = secret_write(Some("digest-of-the-value"), 30);
+    let recent = secret_write(Some("digest-of-the-value"), 0);
+    let new = secret_write(None, 0);
+    let mut other = secret_write(Some("digest-of-a-file"), 30);
+    other.tool_name = "outbound.send".to_string();
+    let unread = secret_write(Some("digest-of-the-value"), 30);
+    for request in [&old, &recent, &new, &other, &unread] {
+        repo.insert_request(request).await.unwrap();
+    }
+    sqlx::query(
+        "UPDATE tool_approval_requests SET arguments = to_jsonb('vault:v1:unknown'::text) \
+         WHERE id = $1",
+    )
+    .bind(unread.id.0)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let done = repo.clear_secret_value_digests().await.unwrap();
+
+    assert_eq!((done.rewritten, done.left), (2, 1));
+    for cleared in [&old, &recent] {
+        let read = repo.find_request(cleared.id).await.unwrap().unwrap();
+        assert!(
+            !format!("{read:?}").contains("digest-of-the-value"),
+            "{read:?}"
+        );
+        assert_eq!(
+            read.arguments,
+            json!({"store": "workspace", "path": "github", "field": "token"})
+        );
+        assert_eq!(
+            read.summary,
+            "aegis.secret.write\nstore: workspace\npath: github\nfield: token"
+        );
+        assert_eq!(
+            read.result,
+            Some(json!({"written": true, "path": "github", "field": "token"}))
+        );
+    }
+    for column in ["arguments", "summary", "result"] {
+        let stored = stored_columns(&db.pool, old.id).await;
+        let value = stored.iter().find(|(c, _)| *c == column).unwrap();
+        let value = value.1.clone().unwrap_or_default();
+        assert!(
+            value.starts_with("vault:v1:"),
+            "{column} is not sealed: {value}"
+        );
+    }
+    for kept in [&new, &other] {
+        let read = repo.find_request(kept.id).await.unwrap().unwrap();
+        assert_eq!(read.arguments, kept.arguments);
+        assert_eq!(read.summary, kept.summary);
+        assert_eq!(read.result, kept.result);
+    }
+
+    // A second start changes nothing and no longer opens a settled row.
+    let done = repo.clear_secret_value_digests().await.unwrap();
+    assert_eq!((done.rewritten, done.left), (0, 1));
+    let marked: Vec<uuid::Uuid> = sqlx::query(
+        "SELECT id FROM tool_approval_requests WHERE value_digest_cleared_at IS NOT NULL",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| row.get("id"))
+    .collect();
+    assert_eq!(marked, vec![old.id.0]);
+    db.remove().await;
+}
+
+/// A secret write stored before rows were sealed is cleared too.
+#[tokio::test]
+async fn a_digest_in_a_row_that_was_never_sealed_is_cleared() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO tool_approval_requests (id, tenant_id, user_sub, execution_id, agent_id, \
+         tool_name, arguments, summary, security_context_name, status, created_at) \
+         VALUES ($1, $2, $3, $4, $5, 'aegis.secret.write', $6, $7, 'zaru-pro', 'expired', \
+         now() - interval '30 days')",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(tenant().as_str())
+    .bind(USER)
+    .bind(uuid::Uuid::new_v4())
+    .bind(uuid::Uuid::new_v4())
+    .bind(json!({"path": "github", "length": 6, "sha256": "digest-of-the-value"}))
+    .bind("aegis.secret.write\npath: github\nlength: 6\nsha256: digest-of-the-value")
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let done = repo(&db.pool).clear_secret_value_digests().await.unwrap();
+
+    assert_eq!((done.rewritten, done.left), (1, 0));
+    let row = sqlx::query("SELECT arguments, summary, result FROM tool_approval_requests")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(row.get::<Value, _>("arguments"), json!({"path": "github"}));
+    assert_eq!(
+        row.get::<String, _>("summary"),
+        "aegis.secret.write\npath: github"
+    );
+    assert_eq!(row.get::<Option<Value>, _>("result"), None);
+    db.remove().await;
+}
+
 /// Test 4: migration 045 applied again over a migrated schema, with sealed
 /// rows in it, changes nothing.
 #[tokio::test]

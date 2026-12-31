@@ -337,8 +337,8 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
             "labels",
         ]),
     },
-    // A secret's write shows its value's length and fingerprint, never the
-    // value, which the stored call does not carry.
+    // A secret's write shows its value's length and the code of its encrypted
+    // form, never the value, which the stored call does not carry.
     // AEGIS ADR-151: a push shows the commits it sends, and a merge the pull
     // request it merges, each as core read it before the gate.
     ApprovalDeclaration {
@@ -385,7 +385,7 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
     ApprovalDeclaration {
         tool: "aegis.secret.write",
         binding_argument: None,
-        approval_summary: Some(&["store", "path", "field", "length", "sha256"]),
+        approval_summary: Some(&["store", "path", "field", "length", "sealed_sha256"]),
     },
     // ITEM-370: a workflow's landing shows the lane it lands, and its
     // archive push what is sent and where, as Carbon Forge answers them.

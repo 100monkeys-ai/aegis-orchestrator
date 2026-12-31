@@ -2570,9 +2570,13 @@ async fn a_secret_write_waits_for_its_person_and_its_value_is_in_no_answer_reque
         "the request stores the value: {stored}"
     );
     assert_eq!(stored["length"], json!(SECRET_VALUE.len()), "{stored}");
+    // The value came readable, so there is no code to show for it, and no
+    // digest of it either (DEC-164 clause 7).
+    assert!(stored.get("sha256").is_none(), "{stored}");
+    assert!(stored.get("sealed_sha256").is_none(), "{stored}");
     let sha = crate::application::secret_write_service::fingerprint(SECRET_VALUE);
-    assert_eq!(stored["sha256"], json!(sha), "{stored}");
-    for shown in ["host_state", "edge-hub", "ssh_private_key", sha.as_str()] {
+    let length = format!("length: {}", SECRET_VALUE.len());
+    for shown in ["host_state", "edge-hub", "ssh_private_key", length.as_str()] {
         assert!(
             rows[0].summary.contains(shown),
             "the summary lacks {shown}: {}",
@@ -2597,6 +2601,35 @@ async fn a_secret_write_waits_for_its_person_and_its_value_is_in_no_answer_reque
     seen.push(output);
     for text in seen {
         assert!(!text.contains(SECRET_VALUE), "the value leaked: {text}");
+        assert!(!text.contains(&sha), "a digest of the value leaked: {text}");
+    }
+}
+
+/// A value under 16 bytes is only said to be that short. A caller cannot
+/// write what the card says of the value themselves.
+#[tokio::test]
+async fn a_short_secrets_length_is_not_told_and_a_callers_own_code_is_dropped() {
+    for (value, told) in [
+        ("123456789012345", json!("fewer than 16 bytes")),
+        ("1234567890123456", json!(16)),
+    ] {
+        let h = harness().await;
+        let mut args = secret_args();
+        args["value"] = json!(value);
+        for named in ["length", "sha256", "sealed_sha256"] {
+            args[named] = json!("given-by-the-caller");
+        }
+        let token = h.session_for(ExecutionId::new()).await;
+        h.route_tool(&token, SECRET_WRITE, args, None)
+            .await
+            .expect("the write answers");
+        let rows = h.rows().await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].arguments["length"], told, "{rows:?}");
+        let text = format!("{rows:?}");
+        assert!(!text.contains("given-by-the-caller"), "{text}");
+        let sha = crate::application::secret_write_service::fingerprint(value);
+        assert!(!text.contains(&sha), "{text}");
     }
 }
 
@@ -2627,6 +2660,10 @@ async fn an_encrypted_write_stores_its_value_and_its_request_holds_neither_form(
     let h = harness().await;
     let args = sealed_args(&h, SECRET_VALUE).await;
     assert!(!args.to_string().contains(SECRET_VALUE));
+    let sent = args["sealed_value"]["ciphertext"]
+        .as_str()
+        .expect("the encrypted form")
+        .to_string();
     let token = h.session_for(ExecutionId::new()).await;
 
     let value = h
@@ -2640,14 +2677,24 @@ async fn an_encrypted_write_stores_its_value_and_its_request_holds_neither_form(
     let stored = &rows[0].arguments;
     assert!(stored.get("value").is_none(), "{stored}");
     assert!(stored.get("sealed_value").is_none(), "{stored}");
-    // The card shows what the person typed, not its encrypted form.
+    // The card's code is made from the encrypted form, which the page has
+    // too; nothing in the request is made from the value (DEC-164 clause 7).
     assert_eq!(stored["length"], json!(SECRET_VALUE.len()), "{stored}");
+    let code = crate::application::secret_write_service::fingerprint(&sent);
+    assert_eq!(stored["sealed_sha256"], json!(code), "{stored}");
+    assert!(rows[0].summary.contains(&code), "{}", rows[0].summary);
     let sha = crate::application::secret_write_service::fingerprint(SECRET_VALUE);
-    assert_eq!(stored["sha256"], json!(sha), "{stored}");
+    assert!(!format!("{rows:?}").contains(&sha), "{rows:?}");
 
-    h.decide(id, ToolApprovalDecision::Once)
+    let decided = h
+        .decide(id, ToolApprovalDecision::Once)
         .await
         .expect("approved");
+    let result = decided.result.clone().unwrap_or_default();
+    assert_eq!(result["written"], json!(true), "{decided:?}");
+    for named in ["length", "sha256", "sealed_sha256"] {
+        assert!(result.get(named).is_none(), "{named}: {result}");
+    }
     let secret = h.stored_secret("edge-hub").await.expect("it is stored");
     assert_eq!(
         secret.get("ssh_private_key").map(String::as_str),
@@ -2778,7 +2825,10 @@ async fn a_once_approved_write_stores_the_held_value_beside_the_secrets_other_fi
         log.text(),
     ] {
         assert!(!text.contains(SECRET_VALUE), "the value leaked: {text}");
+        let sha = crate::application::secret_write_service::fingerprint(SECRET_VALUE);
+        assert!(!text.contains(&sha), "a digest of the value leaked: {text}");
     }
+    assert!(result.get("length").is_none(), "{result}");
 }
 
 #[tokio::test]

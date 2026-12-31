@@ -928,6 +928,28 @@ pub(crate) async fn rewrite_stored_former_names(
     }
 }
 
+/// Clear the stored secret writes of their values' digests (AEGIS DEC-164
+/// clause 7) and log how many, and how many could not be opened. Each row is
+/// written on its own, so what a stop or a failure leaves, the next start
+/// takes up.
+pub(crate) async fn clear_secret_value_digests(
+    pool: &PgPool,
+    secrets: Arc<aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager>,
+) {
+    let approvals = aegis_orchestrator_core::infrastructure::repositories::postgres_tool_approval::PostgresToolApprovalRepository::new(pool.clone(), secrets);
+    match approvals.clear_secret_value_digests().await {
+        Ok(done) => info!(
+            cleared = done.rewritten,
+            left = done.left,
+            "Cleared stored secret writes of their values' digests"
+        ),
+        Err(e) => error!(
+            error = %e,
+            "Stored secret writes were not all cleared of their values' digests"
+        ),
+    }
+}
+
 /// Hand the credential service the grounding of remote servers' tokens and
 /// `seal_gateway.remote_servers` with each server's grounding tool (AEGIS
 /// ADR-132 (7a) S2, ADR-136 G14): a server named with `grounding_tool` has
@@ -2751,6 +2773,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             &daemon_former_names(config.spec.seal_gateway.as_ref()),
         )
         .await;
+        // Beside the start, not before it: each row takes a few calls to the
+        // vault, and nothing waits for the clearing.
+        let (pool, secrets) = (pool.clone(), secrets_manager.clone());
+        tokio::spawn(async move { clear_secret_value_digests(&pool, secrets).await });
     }
 
     // AEGIS ADR-169 D10: every stored workflow still naming `network_mode`
