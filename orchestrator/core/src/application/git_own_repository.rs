@@ -71,15 +71,32 @@ fn own_git(tree: &Path) -> io::Result<PathBuf> {
     for part in ["info", "pack"] {
         borrows |= holds_link(&objects.join(part))?;
     }
-    for file in ["alternates", "http-alternates"] {
-        borrows |= kind(&objects.join("info").join(file))?.is_some();
-    }
     if borrows {
-        return Err(io::Error::other(
-            "the tree takes objects from another place",
-        ));
+        return Err(io::Error::other(BORROWS));
     }
+    names_no_other_objects(&git)?;
     Ok(git)
+}
+
+const BORROWS: &str = "the tree takes objects from another place";
+
+/// Refuse a `.git` with a file that names other folders to take objects from.
+fn names_no_other_objects(git: &Path) -> io::Result<()> {
+    for file in ["alternates", "http-alternates"] {
+        if kind(&git.join("objects/info").join(file))?.is_some() {
+            return Err(io::Error::other(BORROWS));
+        }
+    }
+    Ok(())
+}
+
+/// Have `repo` load its object folders now, and refuse it when `git`, whose
+/// objects it uses, names others. libgit2 reads `alternates` once, at the
+/// first use of the objects, and keeps what it found; a file written after
+/// this counts for nothing in `repo`.
+fn load_objects(repo: &Repository, git: &Path) -> Result<(), git2::Error> {
+    repo.odb()?;
+    names_no_other_objects(git).map_err(|e| git2::Error::from_str(&e.to_string()))
 }
 
 /// Open the repository of the working tree at `tree`, for a call that reads
@@ -88,7 +105,12 @@ fn own_git(tree: &Path) -> io::Result<PathBuf> {
 /// folder than `tree`, or none: nothing here writes such a setting.
 pub(crate) fn open_tree(tree: &Path) -> Result<Repository, git2::Error> {
     let git = own_git(tree).map_err(|e| git2::Error::from_str(&e.to_string()))?;
-    let repo = Repository::open(&git)?;
+    open_own(&git)
+}
+
+/// Open `git`, the `.git` that [`own_git`] answered.
+fn open_own(git: &Path) -> Result<Repository, git2::Error> {
+    let repo = Repository::open(git)?;
     // Asked of the opened repository, which has read its settings by now and
     // keeps the folder it took from them.
     if repo.path() != git || repo.workdir() != git.parent() {
@@ -96,6 +118,14 @@ pub(crate) fn open_tree(tree: &Path) -> Result<Repository, git2::Error> {
             "the tree's settings name another folder for its files",
         ));
     }
+    // The folder its refs, objects and settings are in: libgit2 reads
+    // `commondir` at the opening alone and keeps the answer.
+    if repo.commondir() != git {
+        return Err(git2::Error::from_str(
+            "the tree holds no repository of its own",
+        ));
+    }
+    load_objects(&repo, git)?;
     Ok(repo)
 }
 
@@ -143,8 +173,11 @@ impl OwnRepository {
         }
     }
 
+    /// Open it. Refused when the tree names other objects by now.
     pub(crate) fn open(&self) -> Result<Repository, git2::Error> {
-        Repository::open_bare(&self.dir)
+        let repo = Repository::open_bare(&self.dir)?;
+        load_objects(&repo, &self.git)?;
+        Ok(repo)
     }
 
     /// `origin`, refused when libgit2 resolved it to any address but the
@@ -246,6 +279,68 @@ mod tests {
         symlink(real.join(".git"), tree.join(".git")).unwrap();
         assert!(OwnRepository::beside(&tree, "https://git.example.invalid/r").is_err());
         assert!(OwnRepository::beside(&real, "https://git.example.invalid/r").is_ok());
+    }
+
+    /// A tree and another repository, which holds a blob the tree does not.
+    fn a_tree_and_another(dirs: &Path) -> (PathBuf, PathBuf, git2::Oid) {
+        let (tree, other) = (dirs.join("tree"), dirs.join("other"));
+        Repository::init(&tree).unwrap();
+        let blob = Repository::init(&other).unwrap().blob(b"other\n").unwrap();
+        (tree, other.join(".git"), blob)
+    }
+
+    /// ITEM-680: `commondir` written after the check.
+    #[test]
+    fn a_repository_that_names_another_at_its_opening_is_refused() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (tree, other, _) = a_tree_and_another(dirs.path());
+
+        let git = own_git(&tree).unwrap();
+        assert!(open_own(&git).is_ok());
+        std::fs::write(git.join("commondir"), other.to_str().unwrap()).unwrap();
+
+        assert!(open_own(&git).is_err());
+    }
+
+    /// ITEM-680: `alternates` written after the check.
+    #[test]
+    fn a_repository_that_names_other_objects_at_its_opening_is_refused() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (tree, other, _) = a_tree_and_another(dirs.path());
+
+        let git = own_git(&tree).unwrap();
+        let own = OwnRepository::beside(&tree, "https://git.example.invalid/r").unwrap();
+        std::fs::create_dir_all(git.join("objects/info")).unwrap();
+        std::fs::write(
+            git.join("objects/info/alternates"),
+            other.join("objects").to_str().unwrap(),
+        )
+        .unwrap();
+
+        assert!(open_own(&git).is_err(), "the tree's");
+        assert!(own.open().is_err(), "the one beside it");
+        assert!(own.open_unshallowed().is_err(), "the one beside it");
+    }
+
+    /// ITEM-680: `alternates` written once the repository is open.
+    #[test]
+    fn an_open_repository_reads_no_other_objects() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (tree, other, blob) = a_tree_and_another(dirs.path());
+
+        let opened = open_tree(&tree).unwrap();
+        let own = OwnRepository::beside(&tree, "https://git.example.invalid/r").unwrap();
+        let beside = own.open().unwrap();
+        let info = tree.join(".git/objects/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(
+            info.join("alternates"),
+            other.join("objects").to_str().unwrap(),
+        )
+        .unwrap();
+
+        assert!(opened.find_blob(blob).is_err(), "the tree's");
+        assert!(beside.find_blob(blob).is_err(), "the one beside it");
     }
 
     /// ITEM-671: a tree that is open stays whole while its volume is in use:
