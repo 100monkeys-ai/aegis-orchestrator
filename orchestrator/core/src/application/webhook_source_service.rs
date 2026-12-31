@@ -3,7 +3,8 @@
 //! Webhook sources (ADR-157 D4): register a tenant's signed sender, keep its
 //! secret in the tenant's own secret store, and verify deliveries with it.
 //! The secret has versions (ADR-068 D3): after a rotation the one before
-//! verifies for [`OLD_SECRET_GRACE_HOURS`], unless its person ends it.
+//! verifies for the hours its person names, [`OLD_SECRET_GRACE_HOURS`] when
+//! they name none.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,9 +33,14 @@ const VERSION_FIELD: &str = "version";
 /// The earlier secrets that still verify, as JSON ([`OldSecret`]).
 const OLD_SECRETS_FIELD: &str = "old_secrets";
 
-/// How long the secret before still verifies after a rotation that keeps it
-/// (ADR-068 D3): the time its person has to set the new one at the sender.
-pub const OLD_SECRET_GRACE_HOURS: i64 = 24;
+/// How long the secret before still verifies after a rotation that names no
+/// hours (ADR-068 D3): the time its person has to set the new one at the
+/// sender.
+pub const OLD_SECRET_GRACE_HOURS: u32 = 24;
+
+/// The most hours a rotation may name: a week, enough for a sender somebody
+/// else looks after, and still an end to a secret that was replaced.
+pub const MAX_OLD_SECRET_GRACE_HOURS: u32 = 7 * 24;
 
 /// How many secrets of one source verify at a time, the current one among
 /// them (ADR-068 D3).
@@ -78,11 +84,33 @@ pub enum WebhookSourceError {
 /// What a rotation does with the secrets before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OldSecrets {
-    /// The current one verifies for [`OLD_SECRET_GRACE_HOURS`] more, and
-    /// those before it until the end they already have.
-    KeepForGrace,
+    /// The current one verifies for these hours more, and those before it no
+    /// longer than that, nor than the end they already have.
+    KeepFor(GraceHours),
     /// None verifies any more.
     End,
+}
+
+/// A number of hours from 1 to [`MAX_OLD_SECRET_GRACE_HOURS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraceHours(u32);
+
+impl OldSecrets {
+    /// Keep them for `hours`, or end them with 0; `None` above
+    /// [`MAX_OLD_SECRET_GRACE_HOURS`].
+    pub fn for_hours(hours: u32) -> Option<Self> {
+        match hours {
+            0 => Some(Self::End),
+            1..=MAX_OLD_SECRET_GRACE_HOURS => Some(Self::KeepFor(GraceHours(hours))),
+            _ => None,
+        }
+    }
+}
+
+impl Default for OldSecrets {
+    fn default() -> Self {
+        Self::KeepFor(GraceHours(OLD_SECRET_GRACE_HOURS))
+    }
 }
 
 /// A new secret, answered once to the person who asked for it.
@@ -413,27 +441,31 @@ impl WebhookSourceService {
         id: Option<Uuid>,
         old: OldSecrets,
     ) -> Result<RotatedSecret, WebhookSourceError> {
-        if old == OldSecrets::End {
+        let OldSecrets::KeepFor(GraceHours(hours)) = old else {
             // What is ended need not be read first, nor waited for.
             let version = match self.stored_secrets(tenant, name, id).await {
                 Ok(Some((stored, _))) => stored.version.saturating_add(1),
                 _ => 1,
             };
             return self.only_version(tenant, name, id, version).await;
-        }
+        };
         for _ in 0..CHANGE_ATTEMPTS {
             let Some((stored, read_at)) = self.stored_secrets(tenant, name, id).await? else {
                 return self.only_version(tenant, name, id, 1).await;
             };
             let now = Utc::now();
-            let until = now + Duration::hours(OLD_SECRET_GRACE_HOURS);
+            let until = now + Duration::hours(i64::from(hours));
             let version = stored.version.saturating_add(1);
             let mut kept = vec![OldSecret {
                 version: stored.version,
                 secret: stored.current,
                 until,
             }];
-            kept.extend(stored.old.into_iter().filter(|o| o.until > now));
+            let earlier = stored.old.into_iter().filter(|o| o.until > now);
+            kept.extend(earlier.map(|o| OldSecret {
+                until: o.until.min(until),
+                ..o
+            }));
             kept.truncate(MAX_ACTIVE_SECRETS - 1);
             let secret = new_secret();
             let next = StoredSecrets {

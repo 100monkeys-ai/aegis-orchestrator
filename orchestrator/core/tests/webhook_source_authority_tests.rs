@@ -409,7 +409,7 @@ async fn a_member_cannot_rotate_another_members_source_secret() {
 
     let refused = w
         .service
-        .rotate_secret(&w.team, "ci", &person(CAROL), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(CAROL), OldSecrets::default())
         .await
         .expect_err("Carol may not rotate Dave's source");
     assert!(is_refused(&refused), "{refused:?}");
@@ -448,7 +448,7 @@ async fn the_owner_and_a_teams_owner_or_admin_may_change_the_source() {
 
     let daves = w
         .service
-        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect("Dave rotates his own source")
         .secret;
@@ -457,7 +457,7 @@ async fn the_owner_and_a_teams_owner_or_admin_may_change_the_source() {
 
     let bobs = w
         .service
-        .rotate_secret(&w.team, "ci", &person(BOB), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(BOB), OldSecrets::default())
         .await
         .expect("an admin rotates it")
         .secret;
@@ -573,7 +573,7 @@ async fn a_rotation_that_a_new_owner_overtakes_answers_no_secret() {
 
     let refused = w
         .service
-        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect_err("the source is no longer his");
     assert!(
@@ -627,13 +627,13 @@ async fn unread_memberships_refuse_everyone_but_the_sources_owner() {
     for sub in [CAROL, ALICE] {
         let refused = w
             .service
-            .rotate_secret(&w.team, "ci", &person(sub), OldSecrets::KeepForGrace)
+            .rotate_secret(&w.team, "ci", &person(sub), OldSecrets::default())
             .await
             .expect_err("no team store: refused");
         assert!(is_refused(&refused), "{sub}: {refused:?}");
     }
     w.service
-        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect("the owner still rotates his own source");
 }
@@ -647,7 +647,7 @@ async fn a_person_changes_the_sources_of_their_own_workspace() {
         .await
         .expect("registered");
     w.service
-        .rotate_secret(&own, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&own, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect("rotated");
     w.service
@@ -733,7 +733,7 @@ async fn the_old_secret_verifies_for_a_day_after_a_rotation() {
 
     let rotated = w
         .service
-        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect("rotated");
 
@@ -750,6 +750,56 @@ async fn the_old_secret_verifies_for_a_day_after_a_rotation() {
     assert!(!verifies(&w, &first, None, A_DAY + 1).await);
 }
 
+/// ADR-068 D3: the period is the caller's to choose, within its bounds. No
+/// hours end the old secret, and more than a week is no choice.
+#[tokio::test]
+async fn a_rotation_names_the_hours_the_old_secret_verifies() {
+    for hours in [1, 168] {
+        let w = world(true);
+        let first = w.daves_source().await;
+        let old = OldSecrets::for_hours(hours).expect("within the bounds");
+
+        let rotated = w
+            .service
+            .rotate_secret(&w.team, "ci", &person(DAVE), old)
+            .await
+            .expect("rotated");
+
+        let end = i64::from(hours) * 60;
+        assert!(verifies(&w, &first, None, end - 1).await, "{hours}");
+        assert!(!verifies(&w, &first, None, end + 1).await, "{hours}");
+        assert!(verifies(&w, &rotated.secret, None, end + 1).await);
+    }
+    assert_eq!(OldSecrets::for_hours(0), Some(OldSecrets::End));
+    assert_eq!(OldSecrets::for_hours(24), Some(OldSecrets::default()));
+    assert_eq!(OldSecrets::for_hours(169), None);
+    assert_eq!(OldSecrets::for_hours(u32::MAX), None);
+}
+
+/// The time a rotation answers holds for every secret before it: one kept
+/// for longer by an earlier rotation does not outlive it.
+#[tokio::test]
+async fn no_old_secret_outlives_the_end_a_rotation_answers() {
+    let w = world(true);
+    let first = w.daves_source().await;
+    let mut secrets = Vec::new();
+    for hours in [168, 1] {
+        let old = OldSecrets::for_hours(hours).expect("within the bounds");
+        let rotated = w
+            .service
+            .rotate_secret(&w.team, "ci", &person(DAVE), old)
+            .await
+            .expect("rotated");
+        secrets.push(rotated.secret);
+    }
+
+    for old in [&first, &secrets[0]] {
+        assert!(verifies(&w, old, None, 59).await);
+        assert!(!verifies(&w, old, None, 61).await);
+    }
+    assert!(verifies(&w, &secrets[1], None, 61).await);
+}
+
 /// The rotation itself can end the secrets before.
 #[tokio::test]
 async fn a_rotation_can_end_the_old_secret_at_once() {
@@ -757,7 +807,7 @@ async fn a_rotation_can_end_the_old_secret_at_once() {
     let first = w.daves_source().await;
     let second = w
         .service
-        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect("rotated");
 
@@ -782,7 +832,7 @@ async fn the_old_secret_can_be_ended_before_its_day_is_over() {
     let first = w.daves_source().await;
     let rotated = w
         .service
-        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect("rotated");
     assert!(verifies(&w, &first, None, 0).await);
@@ -814,7 +864,7 @@ async fn at_most_three_secrets_verify() {
     for _ in 0..3 {
         let rotated = w
             .service
-            .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+            .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
             .await
             .expect("rotated");
         secrets.push(rotated.secret);
@@ -833,7 +883,7 @@ async fn a_signature_that_names_a_version_is_held_to_it() {
     let first = w.daves_source().await;
     let rotated = w
         .service
-        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect("rotated");
 
@@ -853,7 +903,7 @@ async fn a_new_owner_ends_every_old_secret() {
     let first = w.daves_source().await;
     let second = w
         .service
-        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect("rotated");
 
@@ -882,7 +932,7 @@ async fn a_delivery_runs_only_while_its_secret_is_stored() {
     assert_eq!(read, Some(first.into_bytes()));
 
     w.service
-        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect("rotated");
     let kept = delivery.verified(&w.team, "ci", 1).await;
@@ -911,7 +961,7 @@ async fn a_rotation_keeps_what_another_process_stored_meanwhile() {
 
     let rotated = w
         .service
-        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect("rotated");
 
@@ -929,7 +979,7 @@ async fn ending_old_secrets_keeps_what_another_process_stored_meanwhile() {
     let first = w.daves_source().await;
     let second = w
         .service
-        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect("rotated");
     *store.meanwhile.lock().unwrap() = Some(ended_by_another_process());
@@ -965,7 +1015,7 @@ async fn a_rotated_secret_is_not_in_its_debug_text() {
     w.daves_source().await;
     let rotated = w
         .service
-        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.team, "ci", &person(DAVE), OldSecrets::default())
         .await
         .expect("rotated");
     assert!(!format!("{rotated:?}").contains(&rotated.secret));

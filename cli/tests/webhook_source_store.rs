@@ -303,7 +303,7 @@ async fn a_source_stored_before_the_migration_keeps_verifying() {
 
     let rotated = w
         .service
-        .rotate_secret(&w.tenant, "gh", &person(DAVE), OldSecrets::KeepForGrace)
+        .rotate_secret(&w.tenant, "gh", &person(DAVE), OldSecrets::default())
         .await
         .expect("Dave rotates it")
         .secret;

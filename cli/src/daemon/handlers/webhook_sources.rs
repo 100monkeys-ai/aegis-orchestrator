@@ -20,6 +20,7 @@ use serde_json::json;
 use crate::daemon::state::AppState;
 use aegis_orchestrator_core::application::webhook_source_service::{
     OldSecrets, RotatedSecret, WebhookSourceError, WebhookSourceService,
+    MAX_OLD_SECRET_GRACE_HOURS,
 };
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
@@ -128,32 +129,35 @@ pub(crate) async fn delete_webhook_source_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Whether a rotation keeps the old secret for its day: yes, unless the body
-/// says `{"keep_old_secret": false}`. An unknown field is refused, so nobody
-/// takes a secret for ended by a misspelt one.
+/// How many hours a rotation keeps the old secret: a day, unless the body
+/// names others; `{"old_secret_hours": 0}` ends it at once. An unknown field
+/// is refused, so nobody takes a secret for ended by a misspelt one.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RotateBody {
-    keep_old_secret: Option<bool>,
+    old_secret_hours: Option<u32>,
 }
 
 fn old_secrets(body: &[u8]) -> Result<OldSecrets, Answer> {
-    let asked = if body.is_empty() {
+    // Not serde's own text: it repeats what was sent.
+    let not_understood = || {
+        let why = format!(
+            "the body may hold one field, old_secret_hours, a whole number from 0 to {MAX_OLD_SECRET_GRACE_HOURS}; 0 ends the old secret at once"
+        );
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "webhook_source", "message": why })),
+        )
+    };
+    let asked: RotateBody = if body.is_empty() {
         RotateBody::default()
     } else {
-        // Not serde's own text: it repeats what was sent.
-        serde_json::from_slice(body).map_err(|_| {
-            let why = "the body may hold one field, keep_old_secret, which is true or false";
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "webhook_source", "message": why })),
-            )
-        })?
+        serde_json::from_slice(body).map_err(|_| not_understood())?
     };
-    Ok(match asked.keep_old_secret {
-        Some(false) => OldSecrets::End,
-        _ => OldSecrets::KeepForGrace,
-    })
+    match asked.old_secret_hours {
+        Some(hours) => OldSecrets::for_hours(hours).ok_or_else(not_understood),
+        None => Ok(OldSecrets::default()),
+    }
 }
 
 fn rotated_view(name: &str, rotated: &RotatedSecret) -> serde_json::Value {
@@ -211,20 +215,23 @@ pub(crate) async fn end_old_webhook_source_secrets_handler(
 mod tests {
     use super::*;
 
-    /// A rotation keeps the old secret for its day unless the caller says
-    /// not to, and a body it does not understand changes nothing: a person
-    /// who ends a secret must not be told yes to a misspelt field.
+    /// A rotation keeps the old secret for a day unless the caller names
+    /// other hours, and a body it does not understand changes nothing: a
+    /// person who ends a secret must not be told yes to a misspelt field.
     #[test]
-    fn a_rotation_reads_whether_the_old_secret_is_kept() {
-        assert_eq!(old_secrets(b"").unwrap(), OldSecrets::KeepForGrace);
-        assert_eq!(old_secrets(b"{}").unwrap(), OldSecrets::KeepForGrace);
-        let keep = old_secrets(br#"{"keep_old_secret": true}"#).unwrap();
-        assert_eq!(keep, OldSecrets::KeepForGrace);
-        let end = old_secrets(br#"{"keep_old_secret": false}"#).unwrap();
+    fn a_rotation_reads_how_long_the_old_secret_is_kept() {
+        assert_eq!(old_secrets(b"").unwrap(), OldSecrets::default());
+        assert_eq!(old_secrets(b"{}").unwrap(), OldSecrets::default());
+        let week = old_secrets(br#"{"old_secret_hours": 168}"#).unwrap();
+        assert_eq!(Some(week), OldSecrets::for_hours(168));
+        let end = old_secrets(br#"{"old_secret_hours": 0}"#).unwrap();
         assert_eq!(end, OldSecrets::End);
         for body in [
-            r#"{"keep_old_secrets": false}"#,
-            r#"{"keep_old_secret": "false"}"#,
+            r#"{"old_secrets_hours": 0}"#,
+            r#"{"old_secret_hours": "0"}"#,
+            r#"{"old_secret_hours": 1.5}"#,
+            r#"{"old_secret_hours": -1}"#,
+            r#"{"old_secret_hours": 169}"#,
             "no",
         ] {
             let (status, _) = old_secrets(body.as_bytes()).unwrap_err();
@@ -236,12 +243,13 @@ mod tests {
     #[test]
     fn a_refused_rotation_body_is_not_repeated() {
         for body in [
-            r#"{"keep_old_secret": "what-was-sent"}"#,
+            r#"{"old_secret_hours": "what-was-sent"}"#,
             r#"{"what-was-sent": true}"#,
         ] {
             let (_, Json(answer)) = old_secrets(body.as_bytes()).unwrap_err();
             let text = answer.to_string();
-            assert!(text.contains("keep_old_secret"), "{text}");
+            assert!(text.contains("old_secret_hours"), "{text}");
+            assert!(text.contains("0 to 168"), "{text}");
             assert!(!text.contains("what-was-sent"), "{text}");
         }
     }
