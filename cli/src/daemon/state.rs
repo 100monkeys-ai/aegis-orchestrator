@@ -273,3 +273,39 @@ impl AppState {
         }
     }
 }
+
+#[cfg(test)]
+mod remembered_tier_tests {
+    use std::path::Path;
+
+    /// ADR-081, Update of 2026-12-13: only the REST request's identity reads a
+    /// person's tier from what is remembered. Quotas, API keys, attestation
+    /// and billing hold the source itself and read it each time, so no file of
+    /// the daemon but the three that build, hold and mount it names it.
+    #[test]
+    fn only_the_request_identity_reads_the_remembered_tier() {
+        let daemon = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/daemon");
+        let wiring = ["server.rs", "router.rs", "state.rs"].map(|name| daemon.join(name));
+        let mut read = 0;
+        let mut dirs = vec![daemon];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("the daemon's sources are readable") {
+                let path = entry.expect("a directory entry").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if wiring.contains(&path) || path.extension().is_none_or(|ext| ext != "rs") {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).expect("a source file is readable");
+                read += 1;
+                for remembered in ["request_tiers", "tier_cache", "CachedPersonTiers"] {
+                    let named = source.contains(remembered);
+                    assert!(!named, "{} names {remembered}", path.display());
+                }
+            }
+        }
+        assert!(read > 10, "only {read} daemon sources were read");
+    }
+}

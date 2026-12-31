@@ -267,9 +267,13 @@ pub(crate) async fn colony_refusal(
             match team_repo.find_by_tenant_id(tenant_id).await {
                 Ok(team) => {
                     let status = team.map(|team| (team.id, team.status));
-                    state
-                        .team_access
-                        .remember_colony(tenant_id, status, read_at);
+                    // Only an allowing answer is remembered (ADR-081, Update
+                    // of 2026-12-13; DEC-81 clause 8).
+                    if !matches!(status, Some((_, TeamStatus::Suspended))) {
+                        state
+                            .team_access
+                            .remember_colony(tenant_id, status, read_at);
+                    }
                     status
                 }
                 Err(e) => {
@@ -1462,6 +1466,23 @@ pub(crate) mod tests {
             logs.contains("/v1/colony/invitations/{token}/accept"),
             "the log does not name the route:\n{logs}"
         );
+    }
+
+    /// ADR-081, Update of 2026-12-13 (DEC-81 clause 8): only an allowing
+    /// answer is remembered. A suspended team is read again on the next
+    /// request, so its members are let in as soon as it is active again.
+    #[tokio::test]
+    async fn a_suspended_team_is_read_again_on_the_next_request() {
+        let (team_repo, _, state, mut team) = member_of_a_team();
+        team.suspend().unwrap();
+        team_repo.insert(team.clone());
+        let (status, body) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+
+        team.status = TeamStatus::Active;
+        team_repo.insert(team.clone());
+        let (status, body) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     #[tokio::test]
