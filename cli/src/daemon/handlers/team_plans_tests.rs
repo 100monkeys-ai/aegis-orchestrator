@@ -155,6 +155,8 @@ impl Served {
     async fn new(status: TeamStatus, broken: bool) -> Self {
         let mut team =
             Team::provision("Acme".into(), "owner-1".into(), TenantTier::Business).unwrap();
+        // As a stored team is read: with no event of its own.
+        let _ = team.take_events();
         team.status = status;
         let team = Arc::new(OneTeam(Mutex::new(team)));
         let grants = Arc::new(Grants {

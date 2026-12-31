@@ -89,7 +89,7 @@ fn stripe_key(billing: &BillingConfig) -> Option<String> {
 }
 
 /// Build a Stripe client from the resolved `BillingConfig`.
-fn stripe_client_from_config(billing: &BillingConfig) -> Option<stripe::Client> {
+pub(crate) fn stripe_client_from_config(billing: &BillingConfig) -> Option<stripe::Client> {
     stripe_key(billing).map(stripe::Client::new)
 }
 
@@ -1242,7 +1242,9 @@ struct CurrentSubItems {
 /// price metadata on the base plan item. Mirrors `extract_tier_from_subscription`
 /// (which operates on a JSON blob) but avoids the Serialize-roundtrip since
 /// `stripe_billing::Subscription` doesn't derive Serialize.
-fn extract_tier_from_typed_subscription(sub: &stripe_billing::Subscription) -> Option<TenantTier> {
+pub(crate) fn extract_tier_from_typed_subscription(
+    sub: &stripe_billing::Subscription,
+) -> Option<TenantTier> {
     // Only the item flagged as the base plan: a seat add-on's `tier` names
     // the plan it belongs to, not one the subscription pays for (aa ITEM-181).
     sub.items.data.iter().find_map(|item| {

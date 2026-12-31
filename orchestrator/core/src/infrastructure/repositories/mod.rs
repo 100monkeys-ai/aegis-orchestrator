@@ -83,6 +83,7 @@ pub mod postgres_step_logs;
 pub mod postgres_stimulus_receipts;
 pub mod postgres_storage_event;
 pub mod postgres_team;
+pub mod postgres_team_plan_end;
 pub mod postgres_team_plan_grant;
 pub mod postgres_tenant;
 pub mod postgres_tool_approval;

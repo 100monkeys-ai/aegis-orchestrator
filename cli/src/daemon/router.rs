@@ -414,6 +414,10 @@ pub(crate) fn create_router(
         service: app_state.git_repo_service.clone(),
     }));
 
+    // AEGIS ADR-111, Update `a-plan-ends-2026-12-23`: which teams close, and
+    // when, for operators.
+    let router = router.merge(crate::daemon::handlers::team_plan_ends::routes(&app_state));
+
     // BC-7 Git webhook (ADR-081 Wave A3) — HMAC-authenticated, exempt from
     // Keycloak JWT via EXEMPT_PATH_PREFIXES ("/v1/webhooks"). Mounted as its
     // own sub-router over the narrow `GitWebhookReceiver` port so its

@@ -123,6 +123,7 @@ pub mod stimulus;
 pub mod stimulus_router;
 pub mod storage_event_persister;
 pub mod storage_router;
+pub mod team_plan_end;
 pub mod team_service;
 pub mod temporal_mapper;
 pub mod tenant_onboarding;

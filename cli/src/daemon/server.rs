@@ -5207,6 +5207,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ) as Arc<dyn aegis_orchestrator_core::infrastructure::repositories::BillingRepository>
         }),
         billing_config: config.spec.billing.clone(),
+        team_plan_ends: db_pool
+            .as_ref()
+            .map(crate::daemon::handlers::team_plan_ends::ends_in),
         price_list: Arc::new(crate::daemon::handlers::price_list::PriceList::new(
             Default::default(),
         )),
@@ -5279,6 +5282,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     info!("Building router...");
     // Build HTTP router
+    crate::daemon::handlers::team_plan_ends::run_every_day(&app_state);
+
     let app = create_router(Arc::new(app_state), iam_service.clone(), vault_audit);
 
     // Start HTTP server. Audit 002 §4.27: when no network block is supplied

@@ -144,6 +144,9 @@ pub(crate) struct InvitationIssuedView {
 
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct SubscriptionResponse {
+    /// `{ended_on, closes_on}` of a team nothing pays for: it is suspended on
+    /// `closes_on` (ADR-111, Update `a-plan-ends-2026-12-23`, E2).
+    pub plan_end: Option<serde_json::Value>,
     pub tier: String,
     pub members_used: u32,
     pub members_limit: u32,
@@ -1429,7 +1432,28 @@ pub(crate) async fn get_subscription(
         None => (None, None, None),
     };
 
+    // Once something pays again the notice is wrong, even before the daily
+    // job has stored that the end is over.
+    let plan_end = match &state.team_plan_ends {
+        Some(ends) if is_team && !effective_tier.allows_colony() => {
+            match ends.end_of(&tenant_id).await {
+                Ok(end) => end
+                    .filter(|end| end.paid_again_on.is_none())
+                    .map(|end| end.told()),
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"error": e.to_string()})),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        _ => None,
+    };
+
     let resp = SubscriptionResponse {
+        plan_end,
         tier: tier_str(&effective_tier).to_string(),
         members_used,
         members_limit,

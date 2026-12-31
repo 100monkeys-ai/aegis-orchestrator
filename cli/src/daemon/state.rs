@@ -197,6 +197,9 @@ pub(crate) struct AppState {
     pub(crate) billing_config: Option<aegis_orchestrator_core::domain::node_config::BillingConfig>,
     /// The prices shown to everybody, read from Stripe now and then.
     pub(crate) price_list: Arc<crate::daemon::handlers::price_list::PriceList>,
+    /// The ends of teams' plans (AEGIS ADR-111, Update
+    /// `a-plan-ends-2026-12-23`); `None` on a node with no database.
+    pub(crate) team_plan_ends: Option<crate::daemon::handlers::team_plan_ends::TeamPlanEnds>,
     /// Effective personal-tier synchronizer (ADR-111 Phase 3). Owns all writes
     /// to the Keycloak `zaru_tier` attribute, computing `max(personal,
     /// active_colony_tiers)` before each write. Optional until Keycloak admin,
