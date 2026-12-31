@@ -465,6 +465,11 @@ jobs:
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${GITHUB_SHA::7} \
             .
 
+      # The image itself, as the user it runs as in production, before anything
+      # is pushed: its checks by a text pattern work, and how long one takes.
+      - name: Try the runtime image
+        run: aegis-orchestrator/scripts/ci/try-image.sh ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+
       # Push to GHCR in parallel with deploy (for external consumers)
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0

@@ -298,12 +298,13 @@ enum Commands {
 fn main() -> Result<()> {
     low_ports::keep_from_children();
     // Before a runtime, a configuration or a log: this process answers one
-    // check of a daemon and ends.
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|first| first == daemon::schema_check::COMMAND)
-    {
-        daemon::schema_check::answer();
+    // check of a daemon and ends, or tries such checks out.
+    match std::env::args_os().nth(1) {
+        Some(first) if first == daemon::schema_check::COMMAND => daemon::schema_check::answer(),
+        Some(first) if first == daemon::schema_check::TRY => {
+            return daemon::schema_check::try_out();
+        }
+        _ => {}
     }
     run()
 }

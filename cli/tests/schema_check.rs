@@ -4,9 +4,10 @@
 //! own (`daemon::schema_check`), with the program of this build.
 
 use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-use aegis_orchestrator::daemon::schema_check::check_in;
+use aegis_orchestrator::daemon::schema_check::{check_in, TRY};
 use aegis_orchestrator_core::domain::tenant_schema::{check_here, Unmet};
 use serde_json::json;
 
@@ -43,6 +44,19 @@ fn a_check_that_takes_too_long_is_ended() {
         "{answer:?}"
     );
     assert!(begun.elapsed() < Duration::from_secs(60));
+}
+
+/// What the release's pipeline runs in the image: the program starts itself, as
+/// a daemon does.
+#[test]
+fn the_program_tries_its_own_checks_out() {
+    let tried = Command::new(aegis())
+        .arg(TRY)
+        .output()
+        .expect("run the program");
+    let said = String::from_utf8_lossy(&tried.stdout);
+    assert!(tried.status.success(), "{said}{tried:?}");
+    assert!(said.contains("one check: median"), "{said}");
 }
 
 #[test]
