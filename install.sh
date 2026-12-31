@@ -275,6 +275,32 @@ normalize_arch() {
     esac
 }
 
+# The SHA-256 of a file, by sha256sum (Linux) or shasum (macOS); fails when
+# neither is installed.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{ print $1 }'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{ print $1 }'
+    else
+        return 1
+    fi
+}
+
+# The release publishes `<asset>.sha256` (sha256sum's own line) beside each
+# asset. The archive is compared with its first field before it is extracted; a
+# missing tool, a file holding no digest or a mismatch refuses.
+verify_release_asset() {
+    local archive="$1" sums="$2" expected actual
+    expected="$(awk 'NR == 1 { print tolower($1) }' "$sums")"
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] \
+        || die "The release's checksum file for ${archive##*/} holds no sha256; refusing to install."
+    actual="$(sha256_of "$archive")" \
+        || die "Neither sha256sum nor shasum is available to check ${archive##*/}; refusing to install."
+    [[ "$actual" == "$expected" ]] \
+        || die "${archive##*/} does not match the release's published sha256; refusing to install."
+}
+
 install_aegis_from_release() {
     local arch asset url tmpdir extract_dir bin_path install_dir install_path
     tmpdir="$(mktemp -d)"
@@ -314,6 +340,10 @@ install_aegis_from_release() {
 
     info "Downloading aegis ${DOWNLOAD_VERSION} (${asset})..."
     curl -fsSL "$url" -o "$tmpdir/$asset"
+    curl -fsSL "$url.sha256" -o "$tmpdir/$asset.sha256" \
+        || die "The release publishes no sha256 for ${asset}; refusing to install."
+    verify_release_asset "$tmpdir/$asset" "$tmpdir/$asset.sha256"
+    success "${asset} matches the release's published sha256."
 
     info "Extracting release archive..."
     tar -xzf "$tmpdir/$asset" -C "$extract_dir"
@@ -323,8 +353,6 @@ install_aegis_from_release() {
         bin_path="$extract_dir/aegis"
     elif [[ -x "$extract_dir/bin/aegis" ]]; then
         bin_path="$extract_dir/bin/aegis"
-    else
-        bin_path="$(find "$extract_dir" -type f -name aegis -perm -111 | head -n 1 || true)"
     fi
 
     [[ -n "$bin_path" ]] || die "Downloaded archive did not contain an executable aegis binary."

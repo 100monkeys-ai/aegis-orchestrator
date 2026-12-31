@@ -79,14 +79,19 @@ RUN apt-get update && apt-get install -y \
 # (replaces the tcpSocket fallback in pod-relay-coordinator.yaml — ADR-117).
 # Pinned version; multi-arch (amd64/arm64) via runtime uname -m detection.
 ARG GRPC_HEALTH_PROBE_VERSION=v0.4.24
+# The probe's own checksums.txt for that version, per architecture. Change
+# them with the version: the build stops when the download differs.
+ARG GRPC_HEALTH_PROBE_SHA256_AMD64=7e564681110ee4563637457b91e42f62f96b79618a835bb05ae2305acdcc3db0
+ARG GRPC_HEALTH_PROBE_SHA256_ARM64=3759148e22a494149a4abae269adee0d20c428b966683426e2319f9047da521d
 RUN ARCH="$(uname -m)" \
     && case "$ARCH" in \
-        x86_64) ARCH=amd64 ;; \
-        aarch64) ARCH=arm64 ;; \
+        x86_64) ARCH=amd64; PROBE_SHA256="${GRPC_HEALTH_PROBE_SHA256_AMD64}" ;; \
+        aarch64) ARCH=arm64; PROBE_SHA256="${GRPC_HEALTH_PROBE_SHA256_ARM64}" ;; \
         *) echo "unsupported arch: $ARCH" >&2; exit 1 ;; \
     esac \
     && curl -fsSL -o /usr/local/bin/grpc_health_probe \
         "https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-${ARCH}" \
+    && echo "${PROBE_SHA256}  /usr/local/bin/grpc_health_probe" | sha256sum -c - \
     && chmod +x /usr/local/bin/grpc_health_probe
 
 WORKDIR /app
