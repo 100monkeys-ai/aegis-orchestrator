@@ -290,11 +290,10 @@ spec:
       # - /run/sshd is made: a step runs as root, and an sshd run by root
       #   exits without it (ITEM-1343).
       # Translated with loss, each recorded on ITEM-726: a step has no
-      # container engine, so the git step image's `docker build`, SeaweedFS's
-      # two filers (scripts/ci/start-seaweedfs.sh, `docker run`) and rootless
-      # Podman's socket have no translation yet, and AEGIS_TEST_DOCKER,
-      # AEGIS_TEST_PODMAN and AEGIS_SEAWEEDFS_WRITE_BACK_E2E are unset, so
-      # those tests skip rather than fail. The "Disk" steps measured
+      # container engine, so the git step image's `docker build` and rootless
+      # Podman's socket have no translation yet, and AEGIS_TEST_DOCKER and
+      # AEGIS_TEST_PODMAN are unset, so those tests skip rather than fail.
+      # The tests against SeaweedFS skip here too: WRITE_BACK runs them. The "Disk" steps measured
       # GitHub's runner and have no counterpart.
       TEST:
         kind: ContainerRun
@@ -390,4 +389,118 @@ spec:
             - { service: postgres, ports: [5432] }
             - { service: keycloak, ports: [8080] }
             - { service: pgbouncer, ports: [6432] }
+        transitions: []
+
+      # ---- test: the write-back queue's tests against SeaweedFS -------------
+      # GitHub's Test job starts SeaweedFS with scripts/ci/start-seaweedfs.sh:
+      # a master, a volume server and two filers on one PostgreSQL store. Here
+      # the first three are one service and the second filer another. A service
+      # that names peers starts once the ones before it are ready, so the first
+      # filer has made the store's table before the second one looks for it.
+      # A step of its own: with TEST's services they would ask for more than
+      # 4 CPUs and 10 GiB (zaru ITEM-1939). It builds one test and what that
+      # needs, mostly from TEST's cache.
+      WRITE_BACK:
+        kind: ContainerRun
+        name: Test — the write-back queue
+        needs: [TEST]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+        shell: true
+        command:
+          - |
+            set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
+            # deb.debian.org over https: the apt-debian preset admits 443 alone.
+            sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
+            apt-get update
+            # make and perl build git2's vendored OpenSSL (ITEM-1343).
+            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev make perl
+            cp -a /workspace/. /src/ && cd /src
+            cargo test -p aegis-orchestrator-core --locked --test seaweedfs_write_back_e2e
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: /cache/target
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          # With this set the tests run instead of skipping.
+          AEGIS_SEAWEEDFS_WRITE_BACK_E2E: '1'
+          AEGIS_SEAWEEDFS_FILER_A: http://seaweedfs-a:8888
+          AEGIS_SEAWEEDFS_FILER_B: http://seaweedfs-b:8888
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        # With its services 4 CPUs and under 10 GiB. All sizes are estimates.
+        resources: { cpu: 3000, memory: 8Gi, timeout: 60m }
+        services:
+          - name: postgres
+            resources: { cpu: 300, memory: 384Mi }
+            image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/postgres@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
+            env: { POSTGRES_HOST_AUTH_METHOD: trust }
+            ports: [5432]
+          # The image the deployment runs, by the same digest.
+          - name: seaweedfs-a
+            resources: { cpu: 400, memory: 1Gi }
+            image: ghcr.io/100monkeys-ai/mirror/ghcr.io/chrislusf/seaweedfs@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9
+            command:
+              - server
+              - -ip=seaweedfs-a
+              - -ip.bind=0.0.0.0
+              - -master.port=9333
+              - -master.volumeSizeLimitMB=64
+              - -volume.port=8080
+              - -volume.max=20
+              - -filer
+              - -filer.port=8888
+            env:
+              WEED_LEVELDB2_ENABLED: 'false'
+              WEED_POSTGRES2_ENABLED: 'true'
+              WEED_POSTGRES2_CREATETABLE: 'true'
+              WEED_POSTGRES2_HOSTNAME: postgres
+              WEED_POSTGRES2_PORT: '5432'
+              WEED_POSTGRES2_USERNAME: postgres
+              WEED_POSTGRES2_DATABASE: postgres
+              WEED_POSTGRES2_SSLMODE: disable
+              WEED_POSTGRES2_CONNECTION_MAX_IDLE: '2'
+              WEED_POSTGRES2_CONNECTION_MAX_OPEN: '10'
+            ports: [9333, 19333, 8080, 18080, 8888, 18888]
+            network:
+              peers:
+                - { service: postgres, ports: [5432] }
+          - name: seaweedfs-b
+            resources: { cpu: 300, memory: 512Mi }
+            image: ghcr.io/100monkeys-ai/mirror/ghcr.io/chrislusf/seaweedfs@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9
+            command:
+              - filer
+              - -ip=seaweedfs-b
+              - -ip.bind=0.0.0.0
+              - -port=8888
+              - -master=seaweedfs-a:9333
+            env:
+              WEED_LEVELDB2_ENABLED: 'false'
+              WEED_POSTGRES2_ENABLED: 'true'
+              WEED_POSTGRES2_CREATETABLE: 'true'
+              WEED_POSTGRES2_HOSTNAME: postgres
+              WEED_POSTGRES2_PORT: '5432'
+              WEED_POSTGRES2_USERNAME: postgres
+              WEED_POSTGRES2_DATABASE: postgres
+              WEED_POSTGRES2_SSLMODE: disable
+              WEED_POSTGRES2_CONNECTION_MAX_IDLE: '2'
+              WEED_POSTGRES2_CONNECTION_MAX_OPEN: '10'
+            ports: [8888, 18888]
+            network:
+              peers:
+                - { service: postgres, ports: [5432] }
+                - { service: seaweedfs-a, ports: [9333, 19333, 8080, 18080, 8888, 18888] }
+        cache:
+          key: cargo-aegis-orchestrator-write-back
+          restore_keys: [cargo-aegis-orchestrator-test, cargo-aegis-orchestrator-]
+          paths: [/usr/local/rustup, /usr/local/cargo/registry, /cache/target]
+        network:
+          egress:
+            - preset: crates
+            - preset: apt-debian
+            - { host: static.rust-lang.org, ports: [443], protocol: tls }
+          peers:
+            - { service: seaweedfs-a, ports: [8888, 18888] }
+            - { service: seaweedfs-b, ports: [8888, 18888] }
         transitions: []

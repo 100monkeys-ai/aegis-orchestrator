@@ -572,6 +572,49 @@ fn the_pgbouncer_service_names_its_postgres_as_a_peer() {
     assert_eq!(peer["ports"][0].as_u64(), Some(5432));
 }
 
+/// GitHub's Test job starts two SeaweedFS filers on one PostgreSQL store for
+/// the write-back queue's tests. Without a step that does, those tests skip on
+/// Carbon and nothing says so (zaru ITEM-726).
+#[test]
+fn the_write_back_tests_run_against_two_filers_on_one_store() {
+    let spec = spec();
+    let state = &spec["spec"]["states"]["WRITE_BACK"];
+    assert!(
+        script_of(state).contains("--test seaweedfs_write_back_e2e"),
+        "{state:?}"
+    );
+    let env = &state["env"];
+    assert_eq!(env["AEGIS_SEAWEEDFS_WRITE_BACK_E2E"].as_str(), Some("1"));
+    for (name, filer) in [
+        ("AEGIS_SEAWEEDFS_FILER_A", "seaweedfs-a"),
+        ("AEGIS_SEAWEEDFS_FILER_B", "seaweedfs-b"),
+    ] {
+        assert_eq!(
+            env[name].as_str(),
+            Some(format!("http://{filer}:8888").as_str())
+        );
+        let service = state["services"]
+            .as_sequence()
+            .expect("WRITE_BACK has services")
+            .iter()
+            .find(|s| s["name"].as_str() == Some(filer))
+            .unwrap_or_else(|| panic!("WRITE_BACK runs no {filer}"));
+        assert_eq!(
+            service["env"]["WEED_POSTGRES2_HOSTNAME"].as_str(),
+            Some("postgres")
+        );
+        // A name exists for a service only where it names it as a peer.
+        assert!(
+            service["network"]["peers"]
+                .as_sequence()
+                .is_some_and(|peers| peers
+                    .iter()
+                    .any(|peer| peer["service"].as_str() == Some("postgres"))),
+            "{filer} cannot reach its store"
+        );
+    }
+}
+
 /// Every image a state or service pulls is ours or our mirror's
 /// (scripts/ci/base-images.sh), or a template naming a built image.
 #[test]
