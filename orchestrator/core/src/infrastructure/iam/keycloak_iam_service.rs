@@ -47,7 +47,21 @@ impl CachedJwks {
     fn is_expired(&self) -> bool {
         self.fetched_at.elapsed() > self.ttl
     }
+
+    /// Too old to be served even while the realm's keys cannot be fetched.
+    fn is_past_ceiling(&self) -> bool {
+        self.fetched_at.elapsed() > Duration::from_secs(MAX_JWKS_STALENESS_SECS)
+    }
 }
+
+/// The last fetch of a realm's keys, when it failed.
+struct JwksFetchFailure {
+    failed_at: Instant,
+    reason: String,
+}
+
+/// Held by the one request that fetches a realm's keys.
+type JwksTurn = Arc<tokio::sync::Mutex<Option<JwksFetchFailure>>>;
 
 /// Minimal JWKS response structure from Keycloak.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +136,11 @@ const JWKS_REQUEST_TIMEOUT_SECS: u64 = 8;
 ///     Keycloak restart / failover windows), and
 ///   * a hard cap on how long a rotated-out key remains accepted.
 const MAX_JWKS_STALENESS_SECS: u64 = 3600;
+
+/// How long after a failed fetch of a realm's keys the next one waits. Until
+/// then every request gets what the failed one got: the stale keys, or the
+/// refusal when there are none to serve.
+const JWKS_RETRY_PAUSE: Duration = Duration::from_secs(10);
 
 /// The realm-name prefixes a realm family may stand for: Enterprise
 /// tenants' realms (`tenant-{slug}`, tenant onboarding) and Enterprise
@@ -236,6 +255,8 @@ pub struct StandardIamService {
     first_party_clients: HashMap<String, Vec<String>>,
     /// Per-realm JWKS cache.
     jwks_cache: Arc<RwLock<HashMap<String, CachedJwks>>>,
+    /// Realm slug → whose turn it is to fetch its keys.
+    jwks_turns: parking_lot::Mutex<HashMap<String, JwksTurn>>,
     /// HTTP client for JWKS fetching.
     http_client: reqwest::Client,
     /// Custom claim names from config.
@@ -325,6 +346,7 @@ impl StandardIamService {
             family_directory: None,
             first_party_clients,
             jwks_cache: Arc::new(RwLock::new(HashMap::new())),
+            jwks_turns: parking_lot::Mutex::default(),
             http_client,
             claims_config: config.claims.clone(),
             event_bus,
@@ -444,20 +466,68 @@ impl StandardIamService {
         Ok(())
     }
 
-    /// Get or refresh the JWKS for a realm, returning a reference to the cached keys.
+    /// The realm's cached keys, when `fit` accepts them.
+    async fn cached_jwks(
+        &self,
+        realm: &IdentityRealm,
+        fit: fn(&CachedJwks) -> bool,
+    ) -> Option<JwksResponse> {
+        let cache = self.jwks_cache.read().await;
+        let cached = cache.get(&realm.realm_slug)?;
+        fit(cached).then(|| cached.keys.clone())
+    }
+
+    /// Get or refresh the JWKS for a realm. One request at a time fetches a
+    /// realm's keys, and none within [`JWKS_RETRY_PAUSE`] of a failure.
     async fn get_jwks(&self, realm: &IdentityRealm) -> Result<JwksResponse, IamError> {
+        let fresh: fn(&CachedJwks) -> bool = |cached| !cached.is_expired();
+        let servable: fn(&CachedJwks) -> bool = |cached| !cached.is_past_ceiling();
+
         // Check cache first
-        {
-            let cache = self.jwks_cache.read().await;
-            if let Some(cached) = cache.get(&realm.realm_slug) {
-                if !cached.is_expired() {
-                    return Ok(cached.keys.clone());
+        if let Some(keys) = self.cached_jwks(realm, fresh).await {
+            return Ok(keys);
+        }
+
+        // While another request fetches them, the stale keys are served;
+        // with none to serve, its outcome is waited for.
+        let turn = self
+            .jwks_turns
+            .lock()
+            .entry(realm.realm_slug.clone())
+            .or_default()
+            .clone();
+        let mut last_failure = match turn.try_lock() {
+            Ok(held) => held,
+            Err(_) => {
+                if let Some(keys) = self.cached_jwks(realm, servable).await {
+                    return Ok(keys);
                 }
+                turn.lock().await
             }
+        };
+        if let Some(keys) = self.cached_jwks(realm, fresh).await {
+            return Ok(keys);
+        }
+        if let Some(failure) = last_failure
+            .as_ref()
+            .filter(|failure| failure.failed_at.elapsed() < JWKS_RETRY_PAUSE)
+        {
+            if let Some(keys) = self.cached_jwks(realm, servable).await {
+                return Ok(keys);
+            }
+            return Err(IamError::JwksFetchFailed {
+                realm: realm.realm_slug.clone(),
+                reason: failure.reason.clone(),
+            });
         }
 
         // Cache miss or expired — attempt refresh, fall back to stale keys on transient failure
         let refresh_result = self.refresh_jwks(realm).await;
+        *last_failure = refresh_result.as_ref().err().map(|e| JwksFetchFailure {
+            failed_at: Instant::now(),
+            reason: e.to_string(),
+        });
+        drop(last_failure);
         let cache = self.jwks_cache.read().await;
         let cached = cache.get(&realm.realm_slug);
 
@@ -2527,6 +2597,128 @@ mod tests {
         );
         assert_eq!(jwks.keys.len(), 1);
         assert_eq!(jwks.keys[0].kid, "stale-kid");
+    }
+
+    // ── A realm's keys are fetched by one request at a time, and after a
+    //    failure only when a pause is over ─────────────────────────────────
+
+    const KEYS_PATH: &str = "/realms/zaru-consumer/protocol/openid-connect/certs";
+
+    /// One realm, its keys served by `keycloak`. With `stale`, the cache
+    /// holds the key `stale-kid`, a minute old and expired.
+    async fn service_of(keycloak: &mockito::Server, stale: bool) -> StandardIamService {
+        let config = IamConfig {
+            realms: vec![IamRealmConfig {
+                slug: "zaru-consumer".to_string(),
+                issuer_url: TEST_ISSUER.into(),
+                jwks_uri: format!("{}{KEYS_PATH}", keycloak.url()).into(),
+                audience: TEST_AUDIENCE.to_string(),
+                kind: "consumer".to_string(),
+                first_party_clients: vec![],
+            }],
+            jwks_cache_ttl_seconds: 300,
+            claims: IamClaimsConfig::default(),
+            keycloak_admin: None,
+            operator_escalation: Default::default(),
+        };
+        let event_bus = Arc::new(EventBus::with_default_capacity());
+        let service = StandardIamService::new(&config, event_bus).expect("test config must build");
+        if stale {
+            let cached = CachedJwks {
+                keys: JwksResponse {
+                    keys: vec![JwkKey {
+                        kty: "RSA".to_string(),
+                        kid: "stale-kid".to_string(),
+                        n: "n".to_string(),
+                        e: "AQAB".to_string(),
+                        alg: Some("RS256".to_string()),
+                        key_use: Some("sig".to_string()),
+                    }],
+                },
+                fetched_at: Instant::now()
+                    .checked_sub(Duration::from_secs(60))
+                    .expect("instant subtraction within representable range"),
+                ttl: Duration::from_secs(1),
+            };
+            let mut cache = service.jwks_cache.write().await;
+            cache.insert("zaru-consumer".to_string(), cached);
+        }
+        service
+    }
+
+    #[tokio::test]
+    async fn requests_at_once_wait_for_one_fetch() {
+        let mut keycloak = mockito::Server::new_async().await;
+        let body = serde_json::json!({
+            "keys": [{"kty": "RSA", "kid": "new-kid", "n": "n", "e": "AQAB"}]
+        });
+        let fetch = keycloak
+            .mock("GET", KEYS_PATH)
+            .with_header("content-type", "application/json")
+            .with_body(body.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let service = service_of(&keycloak, false).await;
+        let realm = service.realms[0].clone();
+
+        let asked = (0..20).map(|_| service.get_jwks(&realm));
+        for jwks in futures::future::join_all(asked).await {
+            assert_eq!(jwks.expect("the fetched keys").keys[0].kid, "new-kid");
+        }
+        fetch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn after_a_failed_fetch_the_stale_keys_are_served_without_another() {
+        let mut keycloak = mockito::Server::new_async().await;
+        let fetch = keycloak
+            .mock("GET", KEYS_PATH)
+            .with_status(503)
+            .expect(1)
+            .create_async()
+            .await;
+        let service = service_of(&keycloak, true).await;
+        let realm = service.realms[0].clone();
+
+        for _ in 0..20 {
+            let jwks = service.get_jwks(&realm).await.expect("the stale keys");
+            assert_eq!(jwks.keys[0].kid, "stale-kid");
+        }
+        fetch.assert_async().await;
+    }
+
+    /// With no keys to serve either, the requests are refused; the realm is
+    /// asked again when the pause is over.
+    #[tokio::test]
+    async fn after_a_failed_fetch_the_next_one_waits_for_the_pause() {
+        let mut keycloak = mockito::Server::new_async().await;
+        let fetch = keycloak
+            .mock("GET", KEYS_PATH)
+            .with_status(503)
+            .expect(2)
+            .create_async()
+            .await;
+        let service = service_of(&keycloak, false).await;
+        let realm = service.realms[0].clone();
+
+        for round in 0..2 {
+            for _ in 0..20 {
+                let err = service.get_jwks(&realm).await.expect_err("no keys");
+                assert!(
+                    matches!(err, IamError::JwksFetchFailed { .. }),
+                    "round {round}: got {err:?}"
+                );
+            }
+            let turn = service.jwks_turns.lock()["zaru-consumer"].clone();
+            let mut last_failure = turn.lock().await;
+            let failure = last_failure.as_mut().expect("the fetch failed");
+            failure.failed_at = failure
+                .failed_at
+                .checked_sub(JWKS_RETRY_PAUSE)
+                .expect("instant subtraction within representable range");
+        }
+        fetch.assert_async().await;
     }
 
     // ── MCP connections from team realms, and other clients' tokens
