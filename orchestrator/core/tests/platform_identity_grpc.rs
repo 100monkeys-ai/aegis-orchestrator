@@ -471,6 +471,6 @@ fn spec_platform_names_how_first_certificates_are_issued() {
             .unwrap_err()
             .to_string(),
         "spec.platform.first_certificates.services names orchestrator, which is not a \
-         platform client (temporal-worker)"
+         platform client (temporal-worker, fuse-daemon)"
     );
 }

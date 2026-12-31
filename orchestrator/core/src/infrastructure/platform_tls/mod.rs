@@ -40,17 +40,23 @@ pub enum PlatformService {
     Orchestrator,
     /// aegis-temporal-worker.
     TemporalWorker,
+    /// The host's FUSE daemon (`aegis fuse-daemon`, ADR-107), FsalService's
+    /// only caller (zaru ITEM-1462). Its certificate is written into its own
+    /// directory on the host (Update U3).
+    FuseDaemon,
 }
 
 impl PlatformService {
     /// The services that call platform RPCs, and so are issued client
     /// certificates.
-    pub const CLIENTS: &'static [PlatformService] = &[PlatformService::TemporalWorker];
+    pub const CLIENTS: &'static [PlatformService] =
+        &[PlatformService::TemporalWorker, PlatformService::FuseDaemon];
 
     pub fn name(self) -> &'static str {
         match self {
             PlatformService::Orchestrator => "orchestrator",
             PlatformService::TemporalWorker => "temporal-worker",
+            PlatformService::FuseDaemon => "fuse-daemon",
         }
     }
 
@@ -91,6 +97,7 @@ impl PlatformService {
         [
             PlatformService::Orchestrator,
             PlatformService::TemporalWorker,
+            PlatformService::FuseDaemon,
         ]
         .into_iter()
         .find(|service| service.name() == name)

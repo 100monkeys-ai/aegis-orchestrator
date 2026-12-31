@@ -214,6 +214,16 @@ async fn the_key_file_is_made_once_with_mode_0600_and_a_readable_one_is_refused(
     assert!(refused.to_string().contains("must be 0600"), "{refused}");
 }
 
+/// The host's FUSE daemon is named as a platform client before anything uses
+/// the name, so a configuration that names it is taken (zaru ITEM-1462).
+#[test]
+fn the_fuse_daemon_is_a_platform_client_that_calls_no_execution_events() {
+    let fuse = PlatformService::client_named("fuse-daemon").expect("a platform client");
+    assert_eq!(fuse.san(), "spiffe://aegis/platform/fuse-daemon");
+    assert_eq!(PlatformService::from_san(&fuse.san()), Some(fuse));
+    assert!(!PlatformRpc::ExecutionEvents.callers().contains(&fuse));
+}
+
 #[test]
 fn the_table_admits_the_worker_to_execution_events_and_no_one_else() {
     assert_eq!(
