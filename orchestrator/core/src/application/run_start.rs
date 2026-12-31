@@ -238,7 +238,10 @@ async fn fail_run(
     let now = Utc::now();
     record.status = ExecutionStatus::Failed;
     record.last_transition_at = now;
-    runs.save_for_tenant(tenant_id, &record).await?;
+    // The run may have ended since its record was read: its first end stays.
+    if !runs.save_end(tenant_id, &record).await? {
+        return Ok(false);
+    }
     runs.append_event(
         run,
         BEFORE_EVERY_EVENT,
@@ -271,4 +274,41 @@ pub async fn end_lost_starts(
         }
     }
     Ok(ended)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::complete_workflow_execution::tests::{
+        seed_execution, EndedAfterTheRead,
+    };
+    use crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+
+    /// A cancel ended the run while the failure of its start was on the way:
+    /// the record keeps the cancel, and the failure is not put among the
+    /// run's events.
+    #[tokio::test]
+    async fn a_failed_start_that_arrives_after_a_cancel_leaves_the_cancel_on_the_record() {
+        let runs = EndedAfterTheRead {
+            inner: InMemoryWorkflowExecutionRepository::new(),
+            other_end: Mutex::new(Some(ExecutionStatus::Cancelled)),
+        };
+        let tenant_id = TenantId::consumer();
+        let run = seed_execution(&runs.inner, &tenant_id, "start-fails-late").await;
+
+        let failed = fail_run(&runs, &tenant_id, run, "the start failed")
+            .await
+            .unwrap();
+
+        assert!(!failed, "the run had ended: this call did not end it");
+        let stands = runs
+            .inner
+            .find_by_id_for_tenant(&tenant_id, run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stands.status, ExecutionStatus::Cancelled);
+        let events = runs.inner.find_events_by_execution(run, 10, 0).await;
+        assert!(events.unwrap().is_empty(), "no failure among its events");
+    }
 }

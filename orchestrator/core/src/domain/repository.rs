@@ -1534,6 +1534,23 @@ pub trait WorkflowExecutionRepository: Send + Sync {
         Ok(true)
     }
 
+    /// Write the end of `execution` (completed, failed or cancelled), only
+    /// when its record has none yet. `true` when this call wrote it; `false`
+    /// when the record had already ended, which it leaves as it is. An end of
+    /// a workflow run is written here, and only the caller answered `true`
+    /// publishes it and counts it, so a run has one end and it is told once.
+    /// The condition is part of the write itself, as in
+    /// [`Self::save_unfinished`], which this is by default: several servers
+    /// write, and a look at the record before the write does not hold them
+    /// apart.
+    async fn save_end(
+        &self,
+        tenant_id: &TenantId,
+        execution: &crate::domain::workflow::WorkflowExecution,
+    ) -> Result<bool, RepositoryError> {
+        self.save_unfinished(tenant_id, execution).await
+    }
+
     /// Give the edge host `edge` to `execution_id`, a run that is pending and
     /// has no other, unless another run of the tenant that has not ended has it (DEC-117
     /// clause 16: a runner takes one run at a time). Answers whether the run

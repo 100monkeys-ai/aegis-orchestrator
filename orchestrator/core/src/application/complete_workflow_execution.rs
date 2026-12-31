@@ -16,8 +16,9 @@
 //!
 //! 1. Load workflow execution from repository
 //! 2. Update status to completed/failed
-//! 3. Persist final state to repository
-//! 4. Publish DomainEvent::WorkflowExecutionCompleted
+//! 3. Write the end to the repository, only when the record has none yet:
+//!    the first end of a run stays
+//! 4. Publish the run's end, when this call wrote it
 //! 5. If had refinements: trigger Cortex pattern learning
 //!
 //! # Architecture
@@ -72,6 +73,9 @@ pub struct CompletedWorkflowExecution {
 /// Complete Workflow Execution Use Case
 #[async_trait]
 pub trait CompleteWorkflowExecutionUseCase: Send + Sync {
+    /// End a workflow execution of `tenant_id`. A run ends once: when its
+    /// record already has an end, that end stays, nothing is published or
+    /// counted, and the answer names the end that stands.
     async fn complete_execution_for_tenant(
         &self,
         tenant_id: &TenantId,
@@ -184,11 +188,45 @@ impl CompleteWorkflowExecutionUseCase for StandardCompleteWorkflowExecutionUseCa
             execution.final_output = request.final_output;
         }
 
-        // Step 5: Persist to repository
-        self.execution_repository
-            .save_for_tenant(tenant_id, &execution)
+        // Step 5: Write the end, unless the record has one already. Another
+        // writer may have ended the run since step 2 read it, on this server
+        // or on another, so the store decides in the write itself.
+        let wrote = self
+            .execution_repository
+            .save_end(tenant_id, &execution)
             .await
             .context("Failed to persist execution to repository")?;
+        if !wrote {
+            let Some(standing) = self
+                .execution_repository
+                .find_by_id_for_tenant(tenant_id, execution_id)
+                .await
+                .context("Failed to query execution repository")?
+            else {
+                anyhow::bail!("Workflow execution not found: {}", request.execution_id);
+            };
+            if !matches!(
+                standing.status,
+                ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
+            ) {
+                anyhow::bail!(
+                    "Workflow execution {} was not ended: its record was not written",
+                    request.execution_id
+                );
+            }
+            info!(
+                tenant_id = %tenant_id,
+                execution_id = %request.execution_id,
+                asked = ?request.status,
+                stands = ?standing.status,
+                "Workflow execution had already ended; its first end stays"
+            );
+            return Ok(CompletedWorkflowExecution {
+                execution_id: request.execution_id,
+                status: format!("{:?}", standing.status).to_lowercase(),
+                completed_at: standing.last_transition_at,
+            });
+        }
 
         // Step 6: Publish domain event
         let event = match request.status {
@@ -242,7 +280,7 @@ impl CompleteWorkflowExecutionUseCase for StandardCompleteWorkflowExecutionUseCa
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::domain::events::WorkflowEvent;
     use crate::domain::execution::ExecutionId;
@@ -333,7 +371,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn seed_execution(
+    pub(crate) async fn seed_execution(
         repo: &InMemoryWorkflowExecutionRepository,
         tenant_id: &TenantId,
         workflow_name: &str,
@@ -627,6 +665,274 @@ mod tests {
             saved.current_state,
             StateName::new("START").unwrap(),
             "current_state should remain at initial state when final_state is None"
+        );
+    }
+
+    /// A store in which another writer ends the run just after this one has
+    /// read it as still going: the time between a writer's look at the record
+    /// and its write, in which a run's token is withdrawn over the network.
+    pub(crate) struct EndedAfterTheRead {
+        pub(crate) inner: InMemoryWorkflowExecutionRepository,
+        pub(crate) other_end: std::sync::Mutex<Option<ExecutionStatus>>,
+    }
+
+    #[async_trait]
+    impl WorkflowExecutionRepository for EndedAfterTheRead {
+        async fn save_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            execution: &WorkflowExecution,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            self.inner.save_for_tenant(tenant_id, execution).await
+        }
+
+        async fn save_started(
+            &self,
+            tenant_id: &TenantId,
+            execution: &WorkflowExecution,
+        ) -> Result<bool, crate::domain::repository::RepositoryError> {
+            self.inner.save_started(tenant_id, execution).await
+        }
+
+        async fn save_unfinished(
+            &self,
+            tenant_id: &TenantId,
+            execution: &WorkflowExecution,
+        ) -> Result<bool, crate::domain::repository::RepositoryError> {
+            self.inner.save_unfinished(tenant_id, execution).await
+        }
+
+        async fn add_running_state(
+            &self,
+            tenant_id: &TenantId,
+            execution_id: ExecutionId,
+            state: &StateName,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            self.inner
+                .add_running_state(tenant_id, execution_id, state)
+                .await
+        }
+
+        async fn remove_running_state(
+            &self,
+            tenant_id: &TenantId,
+            execution_id: ExecutionId,
+            state: &StateName,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            self.inner
+                .remove_running_state(tenant_id, execution_id, state)
+                .await
+        }
+
+        async fn find_tenant_id_by_execution(
+            &self,
+            id: ExecutionId,
+        ) -> Result<Option<TenantId>, crate::domain::repository::RepositoryError> {
+            self.inner.find_tenant_id_by_execution(id).await
+        }
+
+        async fn find_by_id_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            id: ExecutionId,
+        ) -> Result<Option<WorkflowExecution>, crate::domain::repository::RepositoryError> {
+            let read = self.inner.find_by_id_for_tenant(tenant_id, id).await?;
+            let other_end = self.other_end.lock().unwrap().take();
+            if let (Some(run), Some(status)) = (&read, other_end) {
+                let mut ended = run.clone();
+                ended.status = status;
+                ended.final_output = Some(json!({"written_by": "the first end"}));
+                self.inner.save_for_tenant(tenant_id, &ended).await?;
+            }
+            Ok(read)
+        }
+
+        async fn find_active_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Vec<WorkflowExecution>, crate::domain::repository::RepositoryError> {
+            self.inner.find_active_for_tenant(tenant_id).await
+        }
+
+        async fn find_by_workflow_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            workflow_id: crate::domain::workflow::WorkflowId,
+            limit: usize,
+            offset: usize,
+        ) -> Result<Vec<WorkflowExecution>, crate::domain::repository::RepositoryError> {
+            self.inner
+                .find_by_workflow_for_tenant(tenant_id, workflow_id, limit, offset)
+                .await
+        }
+
+        async fn update_temporal_linkage_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            execution_id: ExecutionId,
+            temporal_workflow_id: &str,
+            temporal_run_id: &str,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            self.inner
+                .update_temporal_linkage_for_tenant(
+                    tenant_id,
+                    execution_id,
+                    temporal_workflow_id,
+                    temporal_run_id,
+                )
+                .await
+        }
+
+        async fn append_event(
+            &self,
+            execution_id: ExecutionId,
+            sequence_number: i64,
+            event_type: String,
+            payload: serde_json::Value,
+            iteration_number: Option<u8>,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            self.inner
+                .append_event(
+                    execution_id,
+                    sequence_number,
+                    event_type,
+                    payload,
+                    iteration_number,
+                )
+                .await
+        }
+
+        async fn find_events_by_execution(
+            &self,
+            id: ExecutionId,
+            limit: usize,
+            offset: usize,
+        ) -> Result<
+            Vec<crate::domain::workflow::WorkflowExecutionEventRecord>,
+            crate::domain::repository::RepositoryError,
+        > {
+            self.inner.find_events_by_execution(id, limit, offset).await
+        }
+
+        async fn count_by_workflow_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            workflow_id: crate::domain::workflow::WorkflowId,
+        ) -> Result<i64, crate::domain::repository::RepositoryError> {
+            self.inner
+                .count_by_workflow_for_tenant(tenant_id, workflow_id)
+                .await
+        }
+
+        async fn list_paginated_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            limit: usize,
+            offset: usize,
+        ) -> Result<Vec<WorkflowExecution>, crate::domain::repository::RepositoryError> {
+            self.inner
+                .list_paginated_for_tenant(tenant_id, limit, offset)
+                .await
+        }
+
+        async fn list_paginated_all(
+            &self,
+            limit: usize,
+            offset: usize,
+        ) -> Result<Vec<WorkflowExecution>, crate::domain::repository::RepositoryError> {
+            self.inner.list_paginated_all(limit, offset).await
+        }
+    }
+
+    /// End a run as `late` asks, from a caller that read its record as still
+    /// going while another writer stored `first` before this one wrote.
+    /// Answers what the caller was told, the record as it then stands, and how
+    /// many ends the late caller published.
+    async fn end_after_another_end(
+        first: ExecutionStatus,
+        late: CompletionStatus,
+    ) -> (CompletedWorkflowExecution, WorkflowExecution, usize) {
+        let repo = Arc::new(EndedAfterTheRead {
+            inner: InMemoryWorkflowExecutionRepository::new(),
+            other_end: std::sync::Mutex::new(Some(first)),
+        });
+        let tenant_id = TenantId::consumer();
+        let execution_id = seed_execution(&repo.inner, &tenant_id, "two-ends").await;
+        let event_bus = Arc::new(EventBus::new(8));
+        let mut receiver = event_bus.subscribe();
+        let service = StandardCompleteWorkflowExecutionUseCase::new(repo.clone(), event_bus);
+
+        let told = service
+            .complete_execution_for_tenant(
+                &tenant_id,
+                CompleteWorkflowExecutionRequest {
+                    execution_id: execution_id.to_string(),
+                    status: late,
+                    final_blackboard: Some(json!({"late": true})),
+                    final_output: Some(json!({"written_by": "the late end"})),
+                    error_reason: None,
+                    artifacts: None,
+                    final_state: Some("END".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+
+        let stands = repo
+            .inner
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut published = 0;
+        while receiver.try_recv().is_ok() {
+            published += 1;
+        }
+        (told, stands, published)
+    }
+
+    /// A cancel ended the run while its completion was on the way: the record
+    /// keeps the cancel, with what the cancel wrote, and the completion that
+    /// came late publishes no second end.
+    #[tokio::test]
+    async fn a_completion_that_arrives_after_a_cancel_leaves_the_cancel_on_the_record() {
+        let (told, stands, published) =
+            end_after_another_end(ExecutionStatus::Cancelled, CompletionStatus::Success).await;
+
+        assert_eq!(stands.status, ExecutionStatus::Cancelled);
+        assert_eq!(
+            stands.final_output,
+            Some(json!({"written_by": "the first end"}))
+        );
+        assert_eq!(stands.blackboard.get("late"), None);
+        assert_eq!(stands.current_state, StateName::new("START").unwrap());
+        assert_eq!(published, 0, "the late end is not published");
+        assert_eq!(
+            told.status,
+            "cancelled",
+            "the caller is told the end that stands"
+        );
+    }
+
+    /// The run completed while a cancel was ending its record: the record
+    /// keeps the completion, and the cancel that came late publishes no
+    /// second end.
+    #[tokio::test]
+    async fn a_cancel_that_arrives_after_a_completion_leaves_the_completion_on_the_record() {
+        let (told, stands, published) =
+            end_after_another_end(ExecutionStatus::Completed, CompletionStatus::Cancelled).await;
+
+        assert_eq!(stands.status, ExecutionStatus::Completed);
+        assert_eq!(
+            stands.final_output,
+            Some(json!({"written_by": "the first end"}))
+        );
+        assert_eq!(stands.blackboard.get("late"), None);
+        assert_eq!(published, 0, "the late end is not published");
+        assert_eq!(
+            told.status,
+            "completed",
+            "the caller is told the end that stands"
         );
     }
 }
