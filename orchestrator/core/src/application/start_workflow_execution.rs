@@ -237,6 +237,10 @@ pub struct StandardStartWorkflowExecutionUseCase {
     /// `steps-by-size-2026-12-23`, P4). Set once at the composition root via
     /// `set_step_rooms()`; unset, no run is refused for its steps' size.
     step_rooms: std::sync::OnceLock<Arc<crate::application::step_room::StepRooms>>,
+    /// Whose Carbon pipelines this node runs (`spec.carbon_pipelines`). Set
+    /// once at the composition root via `set_carbon_pipelines()`; unset,
+    /// every workspace's.
+    carbon_pipelines: std::sync::OnceLock<crate::domain::carbon_pipelines::CarbonPipelines>,
     /// Where a run whose steps name a runner is placed (DEC-117 clause 10),
     /// and this use case itself, which a waiting run is started by. Set once
     /// at the composition root via `set_run_places()`; unset, such a run is
@@ -416,6 +420,7 @@ impl StandardStartWorkflowExecutionUseCase {
             run_contexts: std::sync::OnceLock::new(),
             run_starts: std::sync::OnceLock::new(),
             step_rooms: std::sync::OnceLock::new(),
+            carbon_pipelines: std::sync::OnceLock::new(),
             run_places: std::sync::OnceLock::new(),
         }
     }
@@ -563,10 +568,15 @@ impl StandardStartWorkflowExecutionUseCase {
             .await;
         drop(place);
         let ready = match free {
-            Ok(None) => self
-                .hand_to_our_servers(&runs_on, &mut accepted)
-                .await
-                .map(|()| None),
+            Ok(None) => {
+                match self.refuse_unlisted_pipeline(&tenant_id, &request, identity.as_ref()) {
+                    Ok(()) => self
+                        .hand_to_our_servers(&runs_on, &mut accepted)
+                        .await
+                        .map(|()| None),
+                    Err(refused) => Err(refused),
+                }
+            }
             taken => taken,
         };
         let started = match ready {
@@ -1003,6 +1013,28 @@ impl StandardStartWorkflowExecutionUseCase {
     /// servers. Wired once at startup.
     pub fn set_step_rooms(&self, rooms: Arc<crate::application::step_room::StepRooms>) {
         let _ = self.step_rooms.set(rooms);
+    }
+
+    /// Run the Carbon pipelines of the workspaces `rule` names only. Wired
+    /// once at startup.
+    pub fn set_carbon_pipelines(&self, rule: crate::domain::carbon_pipelines::CarbonPipelines) {
+        let _ = self.carbon_pipelines.set(rule);
+    }
+
+    /// Refuse the run that `identity` starts by `request` where it is a
+    /// Carbon pipeline's whose workspace our servers do not run. Asked of a
+    /// run that our servers are to hold.
+    fn refuse_unlisted_pipeline(
+        &self,
+        tenant_id: &TenantId,
+        request: &StartWorkflowExecutionRequest,
+        identity: Option<&UserIdentity>,
+    ) -> Result<()> {
+        let Some(rule) = self.carbon_pipelines.get() else {
+            return Ok(());
+        };
+        rule.admit(tenant_id, identity, request.workload_initiator.as_ref())
+            .map_err(|why| crate::domain::execution::ExecutionError::Refused(why).into())
     }
 
     /// Read the profile a start's input names through `profiles` (AEGIS
@@ -1576,6 +1608,12 @@ impl StandardStartWorkflowExecutionUseCase {
         let placing = self
             .placing(tenant_id, &workflow, &request, identity)
             .await?;
+
+        // Whose Carbon pipelines our servers run is about their room, and a
+        // run on its workspace's own machine takes none.
+        if placing.is_none() {
+            self.refuse_unlisted_pipeline(tenant_id, &request, identity)?;
+        }
 
         // AEGIS ADR-152, Update `steps-by-size-2026-12-23`, P4: a step that
         // no server could hold is said to be before the run's tree is copied.
@@ -2562,6 +2600,109 @@ mod tests {
                 assert_eq!(engine.calls()[0].execution_id, first.execution_id());
             }
         }
+    }
+
+    /// A start in the consumer tenant, on a node whose configuration lists
+    /// `listed`; `None` for one without the setting.
+    async fn start_on_a_node_that_lists(
+        listed: Option<&[&str]>,
+        identity: Option<&UserIdentity>,
+        workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+        input: serde_json::Value,
+    ) -> Result<StartedWorkflowExecution> {
+        use crate::domain::carbon_pipelines::CarbonPipelines;
+        use crate::domain::node_config::CarbonPipelinesConfig;
+        let workflow = build_test_workflow("outreach");
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        workflow_repo
+            .save_for_tenant(&TenantId::consumer(), &workflow)
+            .await
+            .unwrap();
+        let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-1"));
+        let service = StandardStartWorkflowExecutionUseCase::new(
+            workflow_repo,
+            Arc::new(InMemoryWorkflowExecutionRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(Some(engine))),
+            Arc::new(EventBus::new(32)),
+        );
+        service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+        let config = listed.map(|tenants| CarbonPipelinesConfig {
+            tenants: tenants.iter().map(|t| t.to_string()).collect(),
+        });
+        service.set_carbon_pipelines(CarbonPipelines::new(config.as_ref()).unwrap());
+        service
+            .start_execution_for_tenant(
+                &TenantId::consumer(),
+                StartWorkflowExecutionRequest {
+                    workload_initiator: workload,
+                    seal_attestation: None,
+                    workflow_id: workflow.metadata.name.clone(),
+                    input,
+                    blackboard: None,
+                    version: None,
+                    tenant_id: Some(TenantId::consumer()),
+                    security_context_name: None,
+                    intent: None,
+                },
+                identity,
+            )
+            .await
+    }
+
+    /// `spec.carbon_pipelines`: a Carbon pipeline's run starts on a node
+    /// that lists its workspace or has no list, and on no other.
+    #[tokio::test]
+    async fn a_carbon_pipelines_run_starts_only_where_its_workspace_is_listed() {
+        let (mut initiator, workload) = a_workload();
+        initiator.src = json!({
+            "iss": crate::domain::workload_identity::CARBON_FORGE_ISSUER,
+            "sub": "carbon-forge:instance:i:workspace:w:tree:t:pipeline:ci",
+        });
+        let consumer = TenantId::consumer();
+        let here = [consumer.as_str()];
+        for listed in [None, Some(&here[..])] {
+            let started = start_on_a_node_that_lists(
+                listed,
+                Some(&workload),
+                Some(initiator.clone()),
+                json!({}),
+            )
+            .await;
+            assert!(started.is_ok(), "{listed:?}: {started:?}");
+        }
+        for listed in [&[][..], &["t-listed"][..]] {
+            let refused = start_on_a_node_that_lists(
+                Some(listed),
+                Some(&workload),
+                Some(initiator.clone()),
+                json!({}),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    refused.downcast_ref::<crate::domain::execution::ExecutionError>(),
+                    Some(crate::domain::execution::ExecutionError::Refused(sentence))
+                        if sentence == crate::domain::carbon_pipelines::NOT_RUN_HERE_YET
+                ),
+                "{refused}"
+            );
+        }
+    }
+
+    /// A person's run is a plain workflow's, whatever its input says.
+    #[tokio::test]
+    async fn a_persons_run_is_not_held_to_the_pipelines_list() {
+        let person = identity(
+            "person-1",
+            crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Pro,
+                tenant_id: TenantId::consumer(),
+            },
+        );
+        let input = json!({ "carbon_pipeline": { "run_id": "r" } });
+        let started = start_on_a_node_that_lists(Some(&[]), Some(&person), None, input).await;
+        assert!(started.is_ok(), "{started:?}");
     }
 
     /// Every tenant's own tier context, as a test reads it.

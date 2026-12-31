@@ -2574,6 +2574,7 @@ mod tests {
                 trees: None,
                 image_builds: None,
                 step_images: None,
+                carbon_pipelines: None,
                 image_tag: None,
                 deploy_builtins: false,
                 force_deploy_builtins: None,

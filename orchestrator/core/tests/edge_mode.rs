@@ -1558,6 +1558,44 @@ spec:
         assert_eq!(status, ExecutionStatus::Pending);
     }
 
+    /// A Carbon pipeline of a workspace that our servers do not run starts on
+    /// the workspace's own machine, which uses no room of ours. Our servers do
+    /// not take it over where no machine of its own comes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_pipeline_our_servers_do_not_run_starts_on_its_own_machine_alone() {
+        use aegis_orchestrator_core::domain::carbon_pipelines::{
+            CarbonPipelines, NOT_RUN_HERE_YET,
+        };
+        use aegis_orchestrator_core::domain::node_config::CarbonPipelinesConfig;
+        let nobodys = CarbonPipelinesConfig { tenants: vec![] };
+        for on_at_all in [true, false] {
+            let server = Server::placing();
+            let rule = CarbonPipelines::new(Some(&nobodys)).unwrap();
+            server.starts.set_carbon_pipelines(rule);
+            let runner = server.runner(&["linux"]).await;
+            let _on = on_at_all.then(|| server.connect(&runner));
+            let pipeline = signed("trunk", Some(false));
+            let started = server
+                .start_signed(or_hosted(), serde_json::json!({}), pipeline)
+                .await;
+            let run = run_of(&started.unwrap());
+            minutes(6).await;
+            let record = server.record(run).await;
+            if on_at_all {
+                assert_eq!(server.given().await, [run]);
+                assert_eq!(record.edge_id, Some(runner.node_id.0));
+            } else {
+                assert!(server.given().await.is_empty());
+                assert_eq!(record.status, ExecutionStatus::Failed);
+                let events = server.executions.find_events_by_execution(run, 10, 0);
+                let events = events.await.unwrap();
+                let why = events.iter().map(|event| &event.payload["error"]);
+                let why: Vec<_> = why.collect();
+                assert_eq!(why, [NOT_RUN_HERE_YET]);
+            }
+        }
+    }
+
     /// A machine that is connected and busy is waited for. A run that has a
     /// machine stays on it when the machine is lost, and one that had none
     /// yet is moved then.

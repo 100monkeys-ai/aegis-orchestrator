@@ -255,6 +255,11 @@ pub struct NodeConfigSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_images: Option<StepImagesConfig>,
 
+    /// Whose Carbon pipelines run in this node's own room. Absent: every
+    /// workspace's, which the start log says once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carbon_pipelines: Option<CarbonPipelinesConfig>,
+
     /// Whether to deploy vendored built-in agent and workflow templates on startup.
     /// Includes agent-creator-agent, workflow-generator-planner-agent, judge agents, etc.
     /// Default: false (disabled). Enable in deployment configs that need agent/workflow generation.
@@ -2621,6 +2626,16 @@ pub struct StepImagesConfig {
     pub tenants: Vec<String>,
 }
 
+/// `spec.carbon_pipelines`: the workspaces whose Carbon pipelines this node
+/// runs ([`crate::domain::carbon_pipelines`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CarbonPipelinesConfig {
+    /// The workspaces, by their tenants' slugs. Empty: nobody's run. It is
+    /// always written out, so a list left out by mistake stops the start.
+    pub tenants: Vec<String>,
+}
+
 /// `spec.trees` (AEGIS ADR-147): where workflow runs' code trees live.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3659,6 +3674,7 @@ impl Default for NodeConfigSpec {
             trees: None,
             image_builds: None,
             step_images: None,
+            carbon_pipelines: None,
             image_tag: None,
             deploy_builtins: false,
             force_deploy_builtins: None,
@@ -4328,6 +4344,9 @@ impl NodeConfigManifest {
         }
 
         crate::domain::step_image::StepImages::new(self.spec.step_images.as_ref())
+            .map_err(anyhow::Error::msg)?;
+
+        crate::domain::carbon_pipelines::CarbonPipelines::new(self.spec.carbon_pipelines.as_ref())
             .map_err(anyhow::Error::msg)?;
 
         // Validate node ID is not empty
@@ -5015,6 +5034,7 @@ mod tests {
                 trees: None,
                 image_builds: None,
                 step_images: None,
+                carbon_pipelines: None,
                 image_tag: None,
                 deploy_builtins: false,
                 force_deploy_builtins: None,

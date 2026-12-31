@@ -56,6 +56,7 @@ pub mod app_connection;
 pub mod billing;
 pub mod cache_pool;
 pub mod canvas;
+pub mod carbon_pipelines;
 pub mod client_address;
 pub mod cluster;
 pub mod cluster_membership;

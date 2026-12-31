@@ -2666,6 +2666,15 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         if let Some(pool) = db_pool.as_ref() {
             uc.set_run_contexts(daemon_tenant_run_contexts(pool));
         }
+        uc.set_carbon_pipelines(
+            aegis_orchestrator_core::domain::carbon_pipelines::CarbonPipelines::new(
+                config.spec.carbon_pipelines.as_ref(),
+            )
+            .map_err(anyhow::Error::msg)?,
+        );
+        if config.spec.carbon_pipelines.is_none() {
+            warn!("spec.carbon_pipelines is not set: every workspace's Carbon pipelines run here");
+        }
         Arc::new(uc)
     };
 
@@ -7925,6 +7934,26 @@ models:
         ] {
             assert_eq!(body.matches(wiring).count(), times, "{wiring}");
         }
+    }
+
+    /// `spec.carbon_pipelines`: the daemon gives the start of a run the list
+    /// its configuration names, once. Read from start_daemon's own source, as
+    /// the wiring above is; the refusal is proved in core by
+    /// `a_carbon_pipelines_run_starts_only_where_its_workspace_is_listed`.
+    #[test]
+    fn carbon_pipelines_the_daemon_gives_the_start_of_a_run_its_list() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        assert_eq!(body.matches("uc.set_carbon_pipelines(").count(), 1);
+        assert_eq!(
+            body.matches("config.spec.carbon_pipelines.as_ref()")
+                .count(),
+            1
+        );
     }
 
     /// AEGIS ADR-174 D1: a node whose configuration sets spec.image_builds
