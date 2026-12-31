@@ -11,7 +11,23 @@ RUN apt-get update && apt-get install -y \
     libfuse3-dev protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+# rustup-init at a pinned version, checked against the sha256 published
+# beside it (static.rust-lang.org/rustup/archive/<version>/<target>/
+# rustup-init.sha256) before it runs. It installs no toolchain:
+# rust-toolchain.toml names the compiler below.
+ARG RUSTUP_VERSION=1.29.4
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+        amd64) target=x86_64-unknown-linux-gnu; sha=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13 ;; \
+        arm64) target=aarch64-unknown-linux-gnu; sha=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125 ;; \
+        *) echo "no pinned rustup-init for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    curl --proto "=https" --tlsv1.2 -sSfo /tmp/rustup-init \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${target}/rustup-init"; \
+    echo "${sha}  /tmp/rustup-init" | sha256sum -c -; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --default-toolchain none; \
+    rm -f /tmp/rustup-init
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 WORKDIR /build
