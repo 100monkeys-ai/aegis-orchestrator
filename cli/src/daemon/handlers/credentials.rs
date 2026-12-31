@@ -6299,6 +6299,133 @@ mod own_mcp_route_tests {
         assert_eq!(vault.audit.rows().await.len(), rows);
     }
 
+    /// A key scoped to the team's whole tenant, held by neither caller: a
+    /// member of the tenant reads it, an administrator of its team manages
+    /// it, and every other request is answered as for a binding that does not
+    /// exist (ADR-078; ADR-158 R14).
+    #[tokio::test]
+    async fn a_tenants_credential_is_read_by_its_members_and_managed_by_its_administrators() {
+        let vault = vault().await;
+        let ws = workspace(&vault);
+        let id = vault
+            .service
+            .store_api_key(StoreApiKeyCommand {
+                owner_user_id: "tenant-key-owner-sub".into(),
+                tenant_id: vault.team.tenant_id.clone(),
+                provider: CredentialProvider::new("openai"),
+                label: "the tenant's key".into(),
+                scope: CredentialScope::Tenant,
+                api_key_value: SensitiveString::new("sk-tenant"),
+                credential_type: CredentialType::Secret,
+            })
+            .await
+            .expect("stored")
+            .0
+            .to_string();
+        let missing = uuid::Uuid::new_v4().to_string();
+        let rotation = Some(json!({"value": "sk-other"}));
+
+        for (token, tenant) in [
+            ("member-token", None),
+            ("outsider-token", None),
+            ("admin-token", None),
+        ] {
+            let (status, answer) = call(
+                &vault,
+                Method::GET,
+                &format!("/v1/credentials/{id}"),
+                None,
+                token,
+                tenant,
+            )
+            .await;
+            let refused = call(
+                &vault,
+                Method::GET,
+                &format!("/v1/credentials/{missing}"),
+                None,
+                token,
+                tenant,
+            )
+            .await;
+            assert_eq!(
+                (status, answer.to_string().replace(&id, "<id>")),
+                (refused.0, refused.1.to_string().replace(&missing, "<id>")),
+                "{token} outside the tenant's workspace"
+            );
+            assert_ne!(status, 200, "{token} outside the tenant's workspace");
+        }
+
+        for token in ["member-token", "admin-token"] {
+            let (status, answer) = call(
+                &vault,
+                Method::GET,
+                &format!("/v1/credentials/{id}"),
+                None,
+                token,
+                Some(&ws),
+            )
+            .await;
+            assert_eq!(status, 200, "{token} reads the tenant's key: {answer}");
+            assert!(!answer.to_string().contains("sk-tenant"), "{answer}");
+        }
+
+        for (method, suffix, body) in [
+            (Method::POST, "/rotate", rotation.clone()),
+            (
+                Method::POST,
+                "/grants",
+                Some(json!({"target_type": "all_agents"})),
+            ),
+            (Method::DELETE, "", None),
+        ] {
+            let (status, answer) = call(
+                &vault,
+                method.clone(),
+                &format!("/v1/credentials/{id}{suffix}"),
+                body.clone(),
+                "member-token",
+                Some(&ws),
+            )
+            .await;
+            let refused = call(
+                &vault,
+                method.clone(),
+                &format!("/v1/credentials/{missing}{suffix}"),
+                body,
+                "member-token",
+                Some(&ws),
+            )
+            .await;
+            assert_eq!(
+                (status, answer.to_string().replace(&id, "<id>")),
+                (refused.0, refused.1.to_string().replace(&missing, "<id>")),
+                "a member's {method} {suffix}"
+            );
+            assert!(!(200..300).contains(&status), "a member's {method} {suffix}");
+        }
+        assert!(row(&vault, &id).await.grants.is_empty());
+
+        for (method, suffix, body) in [
+            (Method::POST, "/rotate", rotation),
+            (Method::DELETE, "", None),
+        ] {
+            let (status, answer) = call(
+                &vault,
+                method.clone(),
+                &format!("/v1/credentials/{id}{suffix}"),
+                body,
+                "admin-token",
+                Some(&ws),
+            )
+            .await;
+            assert!(
+                (200..300).contains(&status),
+                "an administrator's {method} {suffix} answered {status} {answer}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn another_persons_server_is_answered_as_missing() {
         let vault = vault().await;
