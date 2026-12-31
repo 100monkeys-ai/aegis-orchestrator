@@ -453,7 +453,7 @@ async fn a_steps_secrets_are_recorded_before_its_host_is_given_them() {
 
     open.host.unrecorded.store(true, Ordering::SeqCst);
     let refused = within(open.runs.run_step(with_secret())).await;
-    let refused = refused.err().expect("a refusal").to_string();
+    let refused = refused.expect_err("a refusal").to_string();
     assert!(refused.contains("could not be recorded"), "{refused}");
     assert!(!refused.contains("hunter2"), "{refused}");
     assert_eq!(open.host.containers.lock().len(), 1);

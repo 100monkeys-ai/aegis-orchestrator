@@ -244,7 +244,7 @@ async fn a_stored_schema_over_a_limit_is_named_and_its_text_is_not_told() {
     expected.sort();
     looked.over.sort();
     assert_eq!(looked.over, expected);
-    assert_eq!(looked.later, [later.clone()]);
+    assert_eq!(looked.later, std::slice::from_ref(&later));
     assert_eq!(looked.manifests, 50 + 4);
     assert_eq!(looked.unread, 1);
     for over in expected.iter().chain([&later]) {

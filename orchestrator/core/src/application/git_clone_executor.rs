@@ -4612,15 +4612,21 @@ mod credential_tests {
         let mut graph = std::fs::read(&path).unwrap();
         // Eight bytes, then a table of chunks: a name and where it starts.
         let start_of = |name: &[u8]| {
-            let entry = graph[8..].chunks_exact(12).find(|e| e.starts_with(name));
+            let entry = graph[8..]
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .find(|e| e.starts_with(name));
             let at: [u8; 8] = entry.expect("the chunk")[4..].try_into().unwrap();
             u64::from_be_bytes(at) as usize
         };
         let (ids, commits) = (start_of(b"OIDL"), start_of(b"CDAT"));
         let id = Oid::from_str(commit).unwrap();
         let row = graph[ids..commits]
-            .chunks_exact(20)
-            .position(|have| have == id.as_bytes())
+            .as_chunks::<20>()
+            .0
+            .iter()
+            .position(|have| have.as_slice() == id.as_bytes())
             .expect("the commit is in the graph");
         // Its tree, then its first parent.
         let parent = commits + row * 36 + 20;

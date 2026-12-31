@@ -188,10 +188,13 @@ async fn core_seals_over_whatever_signature_the_caller_sent() {
     assert_ne!(again.signature, stolen.signature);
 }
 
+/// The host, the run and the names of the secrets sent for it.
+type Kept = (NodeId, Option<String>, Vec<String>);
+
 /// Keeps what it is told, unless it is `full`.
 #[derive(Default)]
 struct SecretLog {
-    kept: Mutex<Vec<(NodeId, Option<String>, Vec<String>)>>,
+    kept: Mutex<Vec<Kept>>,
     full: bool,
 }
 

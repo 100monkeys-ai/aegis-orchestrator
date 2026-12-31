@@ -5868,7 +5868,8 @@ mod tests {
                     &tier,
                     Some((&bus, "cus_test")),
                 )
-                .await;
+                .await
+                .unwrap();
                 if let Some((from, to)) = change {
                     match events.try_recv() {
                         Ok(DomainEvent::Team(TeamEvent::StatusChanged {
@@ -5887,7 +5888,7 @@ mod tests {
             team_repo
                 .saves_fail
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            reconcile_team_suspension_with(
+            let answer = reconcile_team_suspension_with(
                 &team_repo,
                 &service,
                 &tenant_id,
@@ -5895,6 +5896,7 @@ mod tests {
                 Some((&bus, "cus_test")),
             )
             .await;
+            assert!(answer.is_err(), "the failure is told");
             let unsaved = events.try_recv();
             assert!(unsaved.is_err(), "an unsaved change: {unsaved:?}");
         }
@@ -5930,7 +5932,8 @@ mod tests {
                 &TenantTier::Pro,
                 Some((&bus, "cus_test")),
             )
-            .await;
+            .await
+            .unwrap();
 
             for _ in 0..100 {
                 if cache.colony(&tenant_id).is_none() {

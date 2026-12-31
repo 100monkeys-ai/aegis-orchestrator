@@ -1645,6 +1645,7 @@ pub(crate) async fn create_calendar_handler(
 /// person with `scope`, signed in on Zaru Web. A key of the platform or a
 /// client's token is refused with 403 `web_only`. A body that does not read is
 /// answered by its position alone, since serde's message can quote the key.
+#[allow(clippy::result_large_err)]
 async fn app_form<T: serde::de::DeserializeOwned>(
     state: &CredentialsAppsState,
     scope: ApiScope,

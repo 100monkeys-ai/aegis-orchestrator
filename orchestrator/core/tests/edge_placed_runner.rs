@@ -108,14 +108,14 @@ async fn a_step_of_an_edge_run_is_refused_where_the_run_is_not_held() {
     let runner = PlacedRunner::new(hosted.clone(), executions, EdgeRunsHere::default());
     for named in [Some(tenant.clone()), None] {
         let refused = runner.run_step(step(recorded[0], named)).await;
-        let refused = refused.err().expect("a refusal").to_string();
+        let refused = refused.expect_err("a refusal").to_string();
         assert!(refused.contains("not run hosted instead"), "{refused}");
     }
     assert_eq!(hosted.0.load(Ordering::SeqCst), 0);
     let mut alone = step(recorded[0], None);
     alone.run_endpoint = None;
     for config in [step(recorded[1], Some(tenant)), alone] {
-        let asked = runner.run_step(config).await.err().expect("the engine's");
+        let asked = runner.run_step(config).await.expect_err("the engine's");
         assert!(asked.to_string().contains("asked here"), "{asked}");
     }
     assert_eq!(hosted.0.load(Ordering::SeqCst), 2);

@@ -2619,9 +2619,6 @@ mod run_output_scope_tests;
 #[path = "run_reads_routes_tests.rs"]
 mod run_reads_routes_tests;
 
-/// zaru ITEM-1461 follow-up: the workflow execution handlers query on the
-/// daemon's core pool (`AppState::db_pool`) and never open a pool of their
-/// own per request.
 #[cfg(test)]
 mod live_log_tests {
     //! A run's live log ends when the run has ended, also when its end was
@@ -2733,6 +2730,9 @@ spec:
     }
 }
 
+/// zaru ITEM-1461 follow-up: the workflow execution handlers query on the
+/// daemon's core pool (`AppState::db_pool`) and never open a pool of their
+/// own per request.
 #[cfg(test)]
 mod core_pool_tests {
     #[test]

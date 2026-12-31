@@ -394,14 +394,16 @@ spec:
         ))
     }
 
+    /// A run, the host on its record, and the one it is placed on.
+    type Given = (ExecutionId, Option<Uuid>, Option<Uuid>);
+
     /// A workflow engine that looks at a run's record as it is given the run.
     struct Engine {
         tenant: TenantId,
         executions: Arc<InMemoryWorkflowExecutionRepository>,
         runs: Arc<EdgeRuns>,
-        /// Each run it was given: the host on its record, and the one it is
-        /// placed on.
-        given: Mutex<Vec<(ExecutionId, Option<Uuid>, Option<Uuid>)>>,
+        /// Each run it was given.
+        given: Mutex<Vec<Given>>,
     }
 
     #[async_trait]
