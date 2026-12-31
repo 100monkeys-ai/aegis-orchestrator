@@ -19,7 +19,7 @@
 //!
 //! **Of several members that start together one looks:** a look takes its row
 //! in `data_steps` (migration 056), which nobody takes again for
-//! [`ONE_FOR_ALL`]. A look that breaks off gives the row back.
+//! `ONE_FOR_ALL`. A look that breaks off gives the row back.
 //!
 //! An inline spec's version (`workflows.ephemeral`) is left out: it is checked
 //! each time it is sent.

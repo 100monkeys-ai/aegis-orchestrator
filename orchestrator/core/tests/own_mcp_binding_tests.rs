@@ -797,16 +797,14 @@ async fn a_replaced_secret_makes_another_record_for_everybody_who_uses_it() {
         updated_at: Utc::now(),
         domain_events: Vec::new(),
     };
-    let members = Members {
-        rows: vec![
-            Membership::new_active(team_id, ALICE.to_string(), MembershipRole::Admin),
-            Membership::new_active(team_id, BOB.to_string(), MembershipRole::Member),
-        ],
-    };
+    let members = Members::of(vec![
+        Membership::new_active(team_id, ALICE.to_string(), MembershipRole::Admin),
+        Membership::new_active(team_id, BOB.to_string(), MembershipRole::Member),
+    ]);
     let vault = vault();
     let service = vault
         .service
-        .with_membership_repo(Arc::new(members))
+        .with_membership_repo(members)
         .with_team_repo(Arc::new(Teams(Some(team))));
     let binding = service
         .store_own_mcp_server(StoreOwnMcpServer {
@@ -1009,12 +1007,12 @@ async fn a_shared_server_is_listed_again_for_the_admin_who_asks() {
     let vault = vault();
     let listing: Arc<dyn OwnMcpListing> = vault.listing.clone();
     let service_with = |admins: &[&str]| {
-        let members = Arc::new(Members {
-            rows: admins
+        let members = Members::of(
+            admins
                 .iter()
                 .map(|sub| Membership::new_active(team_id, sub.to_string(), MembershipRole::Admin))
                 .collect(),
-        });
+        );
         let service = StandardCredentialManagementService::new(
             vault.bindings.clone(),
             vault.secrets.clone(),

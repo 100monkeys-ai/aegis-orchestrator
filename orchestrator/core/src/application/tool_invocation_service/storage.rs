@@ -1426,7 +1426,6 @@ const LANDING_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 struct WorkflowRunRepository {
     run: uuid::Uuid,
     person: String,
-    label: String,
     binding_id: crate::domain::git_repo::GitRepoBindingId,
     branch: String,
     git_ref: String,
@@ -1526,7 +1525,6 @@ impl ToolInvocationService {
         Ok(Ok(WorkflowRunRepository {
             run,
             person,
-            label: binding.label.clone(),
             binding_id: binding.id,
             branch: entry
                 .branch

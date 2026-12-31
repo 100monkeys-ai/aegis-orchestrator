@@ -166,6 +166,8 @@ impl KindMapping {
     }
 }
 
+// A registration holds a few kinds, nearly all of them `Tools`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "mode", rename_all = "lowercase")]
 pub enum KindVia {

@@ -1971,7 +1971,7 @@ async fn capture_left(
 ) -> Result<CapturedOutput, CaptureError> {
     let exit_code = within(limit, exit_code_of(docker, container_id, limit)).await?;
     if let Some(live) = &keep.live {
-        live.from_the_beginning();
+        live.begins_again();
     }
     let mut streams = StepStreams::new(keep);
     // The step's own limit no longer counts: it has ended within it.
@@ -3818,7 +3818,7 @@ mod tests {
             fn text(&self, _stream: LogStream, text: &str) {
                 self.0.lock().unwrap().push_str(text);
             }
-            fn from_the_beginning(&self) {}
+            fn begins_again(&self) {}
             fn phase(&self, _phase: StepPhase) {}
             fn container(&self, _id: &str) {}
         }

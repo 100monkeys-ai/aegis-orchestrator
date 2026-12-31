@@ -232,7 +232,7 @@ async fn a_secret_split_over_two_pieces_is_never_told() {
         fn text(&self, _stream: LogStream, text: &str) {
             self.0.lock().unwrap().push_str(text);
         }
-        fn from_the_beginning(&self) {}
+        fn begins_again(&self) {}
         fn phase(&self, _phase: StepPhase) {}
         fn container(&self, _id: &str) {}
     }

@@ -1354,7 +1354,7 @@ impl LiveOutput for Unsent {
     fn text(&self, _: LogStream, text: &str) {
         self.0.lock().push_str(text);
     }
-    fn from_the_beginning(&self) {}
+    fn begins_again(&self) {}
     fn phase(&self, _: StepPhase) {}
     fn container(&self, _: &str) {}
 }

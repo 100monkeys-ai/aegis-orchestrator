@@ -639,7 +639,7 @@ pub(crate) mod tests {
             (ExecutionStatus::Failed, false),
             (ExecutionStatus::Completed, false),
         ] {
-            let (execution_id, repo) = record(&tenant_id, status).await;
+            let (execution_id, repo) = record(&tenant_id, status.clone()).await;
             let asked = Arc::new(AskedAgents::default());
             let run_agents: Arc<dyn RunAgentsCanceller> = asked.clone();
 

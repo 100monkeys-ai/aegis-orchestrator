@@ -727,7 +727,8 @@ fn payload_too_large_response(cap: u64, size: UploadSize) -> (StatusCode, Json<s
 /// What is known of a refused upload's size.
 #[derive(Clone, Copy)]
 enum UploadSize {
-    /// The caller's `Content-Length`; no body frame was read.
+    /// What the caller said, as `Content-Length` or as the whole of an upload
+    /// in pieces; no body frame was read.
     Declared(u64),
     /// The running count when it crossed the cap; the rest was never read.
     ReceivedSoFar(u64),
@@ -1049,7 +1050,10 @@ pub(crate) async fn upload_piece(
         )
     })?;
     if params.total > max_file_size {
-        return Err(payload_too_large_response(max_file_size));
+        return Err(payload_too_large_response(
+            max_file_size,
+            UploadSize::Declared(params.total),
+        ));
     }
     let data = read_body_capped(request.into_body(), UPLOAD_PIECE_MAX_BYTES).await?;
 

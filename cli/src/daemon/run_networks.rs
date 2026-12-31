@@ -393,7 +393,7 @@ pub async fn wire(
     ));
     let hosted = Arc::new(
         RunStepNetworks::new(
-            layer,
+            layer.clone(),
             presets.clone(),
             ceilings.clone(),
             run_contexts.clone(),

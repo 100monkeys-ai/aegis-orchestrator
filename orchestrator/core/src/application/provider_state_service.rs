@@ -6,6 +6,7 @@
 //! provider tool call made as the run's person with the binding the run
 //! chose; this service owns the resource.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -411,25 +412,26 @@ impl ProviderStateService {
         let mut problems = Vec::new();
         for (i, kind) in spec.kinds.iter().enumerate() {
             let Some(api) = kind.api() else { continue };
-            if !described.contains_key(&api) {
-                let apis = self.apis.get().and_then(|apis| apis.upgrade());
-                let apis = apis.ok_or_else(|| {
-                    ProviderStateError::Unavailable(
-                        "this node reaches no gateway, so an api cannot be checked".into(),
-                    )
-                })?;
-                match apis.describe(tenant, api, ApiOwner::Workspace).await {
-                    Ok(description) => {
-                        described.insert(api, description);
-                    }
-                    Err(why) => {
-                        problems.push(format!("kinds[{i}]: {why}"));
-                        continue;
+            let description = match described.entry(api) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(unknown) => {
+                    let apis = self.apis.get().and_then(|apis| apis.upgrade());
+                    let apis = apis.ok_or_else(|| {
+                        ProviderStateError::Unavailable(
+                            "this node reaches no gateway, so an api cannot be checked".into(),
+                        )
+                    })?;
+                    match apis.describe(tenant, api, ApiOwner::Workspace).await {
+                        Ok(description) => unknown.insert(description),
+                        Err(why) => {
+                            problems.push(format!("kinds[{i}]: {why}"));
+                            continue;
+                        }
                     }
                 }
-            }
+            };
             problems.extend(
-                kind.operation_problems(&described[&api])
+                kind.operation_problems(description)
                     .into_iter()
                     .map(|problem| format!("kinds[{i}]: {problem}")),
             );

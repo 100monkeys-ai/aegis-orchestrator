@@ -286,6 +286,7 @@ async fn what_the_file_service_does_is_recorded_as_done_over_fuse() {
                 write_paths: Vec::new(),
             }),
             workflow_execution_id: run.to_string(),
+            request_id: uuid::Uuid::new_v4().to_string(),
         }))
         .await;
     assert!(listed.is_ok(), "the listing was refused: {listed:?}");
@@ -331,6 +332,7 @@ async fn the_file_service_keeps_the_registered_path_rules() {
             path: path.to_string(),
             policy: everything(write),
             workflow_execution_id: run.to_string(),
+            request_id: uuid::Uuid::new_v4().to_string(),
         })
     };
     let readdir = |path: &str| {
@@ -340,6 +342,7 @@ async fn the_file_service_keeps_the_registered_path_rules() {
             path: path.to_string(),
             policy: everything(true),
             workflow_execution_id: run.to_string(),
+            request_id: uuid::Uuid::new_v4().to_string(),
         })
     };
 

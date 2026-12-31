@@ -12,7 +12,7 @@
 //! which, and the host keeps that one. A rotation then goes on to a key it has
 //! just made: it never ends with one that was on disk before.
 //!
-//! A rotation, a renewal and an enrollment take turns ([`hold`]): two at once
+//! A rotation, a renewal and an enrollment take turns (`hold`): two at once
 //! could overwrite the one key the controller knows.
 
 use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::RotateEdgeKeyResponse;

@@ -94,7 +94,7 @@ pub trait LiveOutput: Send + Sync {
     fn text(&self, stream: LogStream, text: &str);
     /// The step's own streams are read from their beginning again: what was
     /// told of them already comes once more and is not kept twice.
-    fn from_the_beginning(&self);
+    fn begins_again(&self);
     fn phase(&self, phase: StepPhase);
     /// The step's process runs in the container `id`.
     fn container(&self, id: &str);

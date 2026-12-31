@@ -4378,7 +4378,7 @@ async fn a_run_in_a_team_carries_a_connection_only_while_its_person_is_a_member(
 /// workload started has no person, and keeps its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_runs_own_token_is_carried_in_a_team_only_while_its_person_is_a_member() {
-    use crate::application::credential_service::CredentialManagementService;
+    use crate::application::credential_service::ToolCredentialSource;
     let stub = StubGateway::new(vec![], remote_result());
     let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
     let vault = Vault::new("https://token.example.test/token");
@@ -4436,7 +4436,7 @@ async fn a_runs_own_token_is_carried_in_a_team_only_while_its_person_is_a_member
 /// their connection, and no other is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_end_of_a_run_gives_back_its_token_whoever_is_in_the_team() {
-    use crate::application::credential_service::CredentialManagementService;
+    use crate::application::credential_service::ToolCredentialSource;
     use crate::domain::execution_token::{ExecutionToken, ExecutionTokens};
     let stub = StubGateway::new(vec![], remote_result());
     let (url, tls, _shutdown) = serve_tls(stub.clone()).await;

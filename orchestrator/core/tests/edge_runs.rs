@@ -904,7 +904,7 @@ impl LiveOutput for Told {
     fn text(&self, stream: LogStream, text: &str) {
         self.0.lock().push((stream, text.to_string()));
     }
-    fn from_the_beginning(&self) {}
+    fn begins_again(&self) {}
     fn phase(&self, _: StepPhase) {}
     fn container(&self, _: &str) {}
 }

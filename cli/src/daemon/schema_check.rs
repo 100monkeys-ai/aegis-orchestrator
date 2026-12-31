@@ -6,7 +6,7 @@
 //! How long a pattern looks at a text is bounded by no count, and a thread that
 //! matches cannot be stopped. So a daemon starts its own program again for such
 //! a check ([`use_own_process`]): it reads the schema and the value, answers,
-//! and ends itself after [`LONGEST`] when it has no answer by then. The value
+//! and ends itself after `LONGEST` when it has no answer by then. The value
 //! is then refused, not its schema. The process is given nothing of the
 //! daemon's environment.
 //!

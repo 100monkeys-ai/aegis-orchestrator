@@ -199,7 +199,7 @@ impl LiveOutput for Shared {
         }
     }
 
-    fn from_the_beginning(&self) {
+    fn begins_again(&self) {
         let mut waiting = locked(&self.waiting);
         waiting.stdout.again = waiting.stdout.bytes;
         waiting.stderr.again = waiting.stderr.bytes;
@@ -415,7 +415,7 @@ mod tests {
     fn what_was_told_before_a_restart_is_not_told_twice() {
         let shared = Shared::default();
         locked(&shared.waiting).stdout.bytes = "one ─\n".len() as u64;
-        shared.from_the_beginning();
+        shared.begins_again();
         shared.text(LogStream::Stdout, "one");
         shared.text(LogStream::Stderr, "warning\n");
         shared.text(LogStream::Stdout, " ─\ntwo\n");
