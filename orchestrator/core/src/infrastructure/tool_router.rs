@@ -2162,7 +2162,7 @@ impl ToolRouter {
             "properties": {
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of results to return.",
+                    "description": "Maximum number of results to return, at most 200. When more follow, the answer's `next_offset` is the offset of the next page.",
                     "default": 20
                 },
                 "offset": {
@@ -2935,8 +2935,13 @@ impl ToolRouter {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of results.",
+                    "description": "Maximum number of results, at most 200. When more follow, the answer's `next_offset` is the offset of the next page.",
                     "default": 20
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Results to skip, newest first: the `next_offset` of the page before.",
+                    "default": 0
                 }
             }
         })

@@ -7564,8 +7564,147 @@ async fn aegis_task_list_emits_ended_at_tenant_id_and_iteration_count() {
     );
 }
 
+/// A page of `aegis.task.list` holds at most 200 executions, whatever
+/// `limit` asks, and says where the next page begins.
+#[tokio::test]
+async fn aegis_task_list_answers_a_page_and_where_the_next_begins() {
+    let executions: Vec<Execution> = (0..250)
+        .map(|_| make_task_execution_with_intent(Some("work".to_string())))
+        .collect();
+    let service = build_task_list_service_with_executions(executions);
+    let mut args = serde_json::json!({ "limit": 10_000 });
+    let result = service
+        .invoke_aegis_task_list_tool(&mut args, &test_tenant_scope())
+        .await
+        .expect("task list should return a result");
+    let ToolInvocationResult::Direct(payload) = result else {
+        panic!("expected direct payload");
+    };
+    assert_eq!(payload["count"], 200, "a page holds at most 200 executions");
+    assert_eq!(payload["limit"], 200, "the page says its own limit");
+    assert_eq!(payload["offset"], 0);
+    assert_eq!(payload["next_offset"], 200, "the next page begins at 200");
+}
+
+/// The last page of `aegis.task.list` names no next one.
+#[tokio::test]
+async fn aegis_task_lists_last_page_names_no_next_one() {
+    let exec = make_task_execution_with_intent(Some("work".to_string()));
+    let service = build_task_list_service_with_executions(vec![exec]);
+    let payload = invoke_task_list(&service).await;
+    assert_eq!(payload["count"], 1);
+    assert_eq!(payload.get("next_offset"), Some(&Value::Null));
+}
+
+/// `aegis.workflow.executions.list` says on its last page that there is no
+/// next one.
+#[tokio::test]
+async fn aegis_workflow_execution_lists_last_page_names_no_next_one() {
+    let (service, _) =
+        build_workflow_list_service_with_input(serde_json::json!({"intent": "work"})).await;
+    let mut args = serde_json::json!({ "limit": 1 });
+    let result = service
+        .invoke_aegis_workflow_execution_list_tool(&mut args, &test_tenant_scope())
+        .await
+        .expect("workflow execution list should return a result");
+    let ToolInvocationResult::Direct(payload) = result else {
+        panic!("expected direct list payload");
+    };
+    assert_eq!(payload["limit"], 1);
+    assert_eq!(payload.get("next_offset"), Some(&Value::Null));
+}
+
+/// A page of the active runs holds none that has ended and says where the
+/// next one begins; each row says where its run came from.
+#[tokio::test]
+async fn aegis_workflow_execution_list_pages_the_active_runs_with_their_origin() {
+    use crate::domain::execution::ExecutionStatus;
+    let mut ids = Vec::new();
+    let (service, workflow_id) = build_workflow_list_service_with_runs(|workflow| {
+        let from_carbon = serde_json::json!({
+            "password": "not for the list",
+            "carbon_pipeline": {"run_id": "r-1", "tree": "repos/app", "revision_id": 42}
+        });
+        let runs: Vec<_> = [
+            (ExecutionStatus::Running, from_carbon),
+            (ExecutionStatus::Completed, serde_json::json!({})),
+            (ExecutionStatus::Pending, serde_json::json!({})),
+            (ExecutionStatus::Failed, serde_json::json!({})),
+            (ExecutionStatus::Running, serde_json::json!({})),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(at, (status, input))| {
+            let mut run = crate::domain::workflow::WorkflowExecution::new(
+                workflow,
+                ExecutionId::new(),
+                input,
+                "aegis-system-operator".to_string(),
+            );
+            run.status = status;
+            run.started_at -= chrono::Duration::minutes(at as i64);
+            run
+        })
+        .collect();
+        ids.extend(runs.iter().map(|run| run.id.to_string()));
+        runs
+    })
+    .await;
+    for workflow in [None, Some(workflow_id.to_string())] {
+        for (offset, expected, next) in [
+            (0, vec![&ids[0], &ids[2]], serde_json::json!(2)),
+            (2, vec![&ids[4]], Value::Null),
+        ] {
+            let mut args = serde_json::json!({ "active": true, "limit": 2, "offset": offset });
+            if let Some(workflow) = &workflow {
+                args["workflow_id"] = serde_json::json!(workflow);
+            }
+            let result = service
+                .invoke_aegis_workflow_execution_list_tool(&mut args, &test_tenant_scope())
+                .await
+                .expect("the active runs should be listed");
+            let ToolInvocationResult::Direct(payload) = result else {
+                panic!("expected direct list payload");
+            };
+            let rows = payload["executions"].as_array().expect("rows");
+            let listed: Vec<&str> = rows
+                .iter()
+                .map(|row| row["execution_id"].as_str().expect("an id"))
+                .collect();
+            assert_eq!(listed, expected, "offset {offset}");
+            assert_eq!(payload.get("next_offset"), Some(&next), "offset {offset}");
+            let origin = if offset == 0 {
+                serde_json::json!({
+                    "kind": "carbon_forge", "run_id": "r-1", "tree": "repos/app", "revision": 42
+                })
+            } else {
+                serde_json::json!({"kind": "other"})
+            };
+            assert_eq!(rows[0]["origin"], origin);
+            assert!(!payload.to_string().contains("not for the list"));
+        }
+    }
+}
+
 async fn build_workflow_list_service_with_input(
     input_params: serde_json::Value,
+) -> (ToolInvocationService, crate::domain::workflow::WorkflowId) {
+    build_workflow_list_service_with_runs(|workflow| {
+        vec![crate::domain::workflow::WorkflowExecution::new(
+            workflow,
+            ExecutionId::new(),
+            input_params,
+            "aegis-system-operator".to_string(),
+        )]
+    })
+    .await
+}
+
+/// A service whose store holds one workflow and the runs `runs` makes of it.
+async fn build_workflow_list_service_with_runs(
+    runs: impl FnOnce(
+        &crate::domain::workflow::Workflow,
+    ) -> Vec<crate::domain::workflow::WorkflowExecution>,
 ) -> (ToolInvocationService, crate::domain::workflow::WorkflowId) {
     let router = Arc::new(ToolRouter::new(vec![]));
     let middleware = Arc::new(SealMiddleware::new());
@@ -7583,16 +7722,12 @@ async fn build_workflow_list_service_with_input(
         .expect("workflow should save");
 
     let workflow_id = workflow.id;
-    let execution = crate::domain::workflow::WorkflowExecution::new(
-        &workflow,
-        ExecutionId::new(),
-        input_params,
-        "aegis-system-operator".to_string(),
-    );
-    workflow_execution_repo
-        .save_for_tenant(&tenant_id, &execution)
-        .await
-        .expect("workflow execution should save");
+    for execution in runs(&workflow) {
+        workflow_execution_repo
+            .save_for_tenant(&tenant_id, &execution)
+            .await
+            .expect("workflow execution should save");
+    }
 
     let service = ToolInvocationService::new(
         repo,

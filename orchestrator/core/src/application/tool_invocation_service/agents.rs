@@ -636,19 +636,22 @@ impl ToolInvocationService {
             }
         };
 
+        // One event more than the page says whether another page follows.
         match port
-            .agent_logs_snapshot(&tenant_id, agent_uuid, limit, offset)
+            .agent_logs_snapshot(&tenant_id, agent_uuid, limit + 1, offset)
             .await
         {
             Ok(events) => {
-                let total = events.len();
+                let page = crate::domain::repository::ListPage::of(events, limit, offset);
+                let total = page.rows.len();
                 Ok(ToolInvocationResult::Direct(serde_json::json!({
                     "tool": "aegis.agent.logs",
                     "agent_id": agent_id_str,
-                    "events": events,
+                    "events": page.rows,
                     "total": total,
                     "limit": limit,
                     "offset": offset,
+                    "next_offset": page.next_offset,
                 })))
             }
             Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({

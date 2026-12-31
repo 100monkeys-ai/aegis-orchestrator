@@ -458,6 +458,7 @@ impl ToolInvocationService {
         args: &mut Value,
         scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
+        use crate::domain::repository::{ExecutionsOf, ListPage};
         // ADR-097: bind/verify the requested tenant against the authenticated
         // scope and thread it through the repository query. Prior to this
         // fix the captured tenant was discarded and the handler invoked the
@@ -473,16 +474,21 @@ impl ToolInvocationService {
             .and_then(|s| uuid::Uuid::parse_str(s).ok())
             .map(crate::domain::agent::AgentId);
 
-        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+        /// The most executions one page holds.
+        const LONGEST_PAGE: u64 = 200;
+        let asked = |name: &str| args.get(name).and_then(|v| v.as_u64());
+        let limit = asked("limit").unwrap_or(20).min(LONGEST_PAGE) as usize;
+        let offset = asked("offset").unwrap_or(0) as usize;
 
+        // One row more than the page says whether another page follows.
         let listed = if all_tenants && agent_id.is_none() {
             // AEGIS ADR-129 D17: under an active escalation and without an
             // `agent_id`, the most recent executions of every tenant, each
             // carrying its `tenant_id`, as the REST route lists them for an
-            // operator (`list_recent_all_paginated`).
+            // operator.
             match &self.execution_repository {
                 Some(repo) => repo
-                    .list_recent_all_paginated(limit, 0)
+                    .list_rows(&ExecutionsOf::EveryTenant, true, limit + 1, offset)
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}")),
                 None => Err(anyhow::anyhow!(
@@ -490,25 +496,31 @@ impl ToolInvocationService {
                 )),
             }
         } else {
+            let of = match agent_id {
+                Some(agent_id) => ExecutionsOf::Agent(tenant_id, agent_id),
+                None => ExecutionsOf::Tenant(tenant_id),
+            };
             self.execution_service
-                .list_executions_for_tenant(&tenant_id, agent_id, None, limit, 0)
+                .list_execution_rows(&of, true, limit + 1, offset)
                 .await
         };
         match listed {
-            Ok(executions) => {
-                let entries: Vec<serde_json::Value> = executions
+            Ok(rows) => {
+                let page = ListPage::of(rows, limit, offset);
+                let entries: Vec<serde_json::Value> = page
+                    .rows
                     .iter()
                     .map(|e| {
                         serde_json::json!({
                             "id": e.id.0.to_string(),
                             "agent_id": e.agent_id.0.to_string(),
                             "tenant_id": e.tenant_id.as_str(),
-                            "started_by": e.started_by(),
+                            "started_by": e.started_by,
                             "status": format!("{:?}", e.status).to_lowercase(),
                             "started_at": e.started_at,
                             "ended_at": e.ended_at,
-                            "iteration_count": e.iterations().len(),
-                            "summary": super::summary::summarize_intent(&e.input.intent),
+                            "iteration_count": e.iteration_count,
+                            "summary": super::summary::summarize_intent(&e.intent_start),
                         })
                     })
                     .collect();
@@ -516,7 +528,10 @@ impl ToolInvocationService {
                 Ok(ToolInvocationResult::Direct(serde_json::json!({
                     "tool": "aegis.task.list",
                     "count": entries.len(),
-                    "executions": entries
+                    "executions": entries,
+                    "limit": limit,
+                    "offset": offset,
+                    "next_offset": page.next_offset,
                 })))
             }
             Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({

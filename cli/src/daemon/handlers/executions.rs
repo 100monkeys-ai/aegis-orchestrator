@@ -28,8 +28,8 @@ use aegis_orchestrator_core::domain::agent::AgentId;
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::repository::{
-    ExecutionRepository, OperatorRead, RepositoryError, WorkflowExecutionRepository,
-    WorkflowRepository,
+    ExecutionRepository, ExecutionsOf, ListPage, OperatorRead, RepositoryError,
+    WorkflowExecutionRepository, WorkflowRepository,
 };
 use aegis_orchestrator_core::domain::team::{MembershipRepository, TeamRepository};
 use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -37,7 +37,8 @@ use aegis_orchestrator_core::domain::volume::{VolumeId, VolumeOwnership};
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
 use crate::daemon::handlers::{
-    is_operator, tenant_id_from_identity, tenant_id_from_request, TENANT_DELEGATION_HEADER,
+    is_operator, next_offset_header, tenant_id_from_identity, tenant_id_from_request,
+    TENANT_DELEGATION_HEADER,
 };
 use crate::daemon::state::AppState;
 
@@ -807,24 +808,24 @@ pub(crate) async fn list_executions_handler(
     let tenant_id = run_tenant(identity, workspace, tenant_id_from_identity(identity));
     state.refuse_outsider(&tenant_id, identity).await?;
 
-    Ok(axum::Json(
-        list_executions(
-            state.execution_repo.as_ref(),
-            state.execution_service.as_ref(),
-            state.workflow_repo.as_ref(),
-            state.max_list_limit,
-            identity,
-            workspace,
-            &query,
-        )
-        .await,
-    ))
+    let (answer, next_offset) = list_executions(
+        state.execution_repo.as_ref(),
+        state.execution_service.as_ref(),
+        state.workflow_repo.as_ref(),
+        state.max_list_limit,
+        identity,
+        workspace,
+        &query,
+    )
+    .await;
+    Ok((next_offset_header(next_offset), axum::Json(answer)))
 }
 
 /// `GET /v1/executions`'s answer for `query` as `identity` sees it: an
 /// array of executions, newest first, the `limit` (20 when absent, capped
 /// at `max_limit`) after the first `offset` (0 when absent), or
-/// `{"error": …}`. A page shorter than `limit` is the last.
+/// `{"error": …}`; and the offset the next page begins at, `None` when this
+/// page is the last.
 ///
 /// A person who named a team (`workspace`) is listed that team's executions
 /// ([`run_tenant`]), whoever started them. In a company's own tenant the list
@@ -839,14 +840,14 @@ pub(crate) async fn list_executions(
     identity: Option<&UserIdentity>,
     workspace: Option<&TenantId>,
     query: &ListExecutionsQuery,
-) -> serde_json::Value {
+) -> (serde_json::Value, Option<usize>) {
     let agent_id = query.agent_id.map(AgentId);
     let limit = query.limit.unwrap_or(20).min(max_limit);
     let offset = query.offset.unwrap_or(0);
     let tenant_id = run_tenant(identity, workspace, tenant_id_from_identity(identity));
     let asker = who_asks(identity, &tenant_id);
     if asker == Asker::Unknown {
-        return serde_json::json!([]);
+        return (serde_json::json!([]), None);
     }
 
     // Resolve workflow_name to a WorkflowId if provided
@@ -857,10 +858,11 @@ pub(crate) async fn list_executions(
         {
             Ok(Some(wf)) => Some(wf.id),
             Ok(None) => {
-                return serde_json::json!({"error": format!("Workflow '{}' not found", wf_name)});
+                let error = format!("Workflow '{wf_name}' not found");
+                return (serde_json::json!({"error": error}), None);
             }
             Err(e) => {
-                return serde_json::json!({"error": e.to_string()});
+                return (serde_json::json!({"error": e.to_string()}), None);
             }
         }
     } else {
@@ -891,29 +893,44 @@ pub(crate) async fn list_executions(
         Asker::Person(person) if !tenant_id.is_team() => Some(person),
         _ => None,
     };
-    let executions_result = if let Some(person) = own_alone {
+    // One row more than the page says whether another page follows. The limit
+    // to a person's own executions is part of what is read, so that row is
+    // one of theirs too.
+    let read = limit.saturating_add(1);
+    let listed = if let Some(person) = own_alone {
+        let of = ExecutionsOf::StartedBy {
+            tenant: tenant_id,
+            person: person.to_string(),
+            agent: agent_id,
+            workflows: workflow_ids,
+        };
         execution_repo
-            .find_started_by_for_tenant(&tenant_id, person, agent_id, &workflow_ids, limit, offset)
+            .list_rows(&of, false, read, offset)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))
     } else if is_operator(identity) && agent_id.is_none() && workflow_id.is_none() {
         execution_repo
-            .list_recent_all_paginated(limit, offset)
+            .list_rows(&ExecutionsOf::EveryTenant, false, read, offset)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))
-    } else if workflow_ids.len() > 1 {
-        execution_service
-            .list_executions_for_workflows_for_tenant(&tenant_id, &workflow_ids, limit, offset)
-            .await
     } else {
+        let of = if workflow_id.is_some() {
+            ExecutionsOf::Workflows(tenant_id, workflow_ids)
+        } else if let Some(agent_id) = agent_id {
+            ExecutionsOf::Agent(tenant_id, agent_id)
+        } else {
+            ExecutionsOf::Tenant(tenant_id)
+        };
         execution_service
-            .list_executions_for_tenant(&tenant_id, agent_id, workflow_id, limit, offset)
+            .list_execution_rows(&of, false, read, offset)
             .await
     };
 
-    match executions_result {
-        Ok(executions) => {
-            let json_executions: Vec<serde_json::Value> = executions
+    match listed {
+        Ok(rows) => {
+            let page = ListPage::of(rows, limit, offset);
+            let json_executions: Vec<serde_json::Value> = page
+                .rows
                 .into_iter()
                 .map(|exec| {
                     serde_json::json!({
@@ -923,13 +940,13 @@ pub(crate) async fn list_executions(
                         "started_at": exec.started_at,
                         "ended_at": exec.ended_at,
                         "tenant_id": exec.tenant_id.as_str(),
-                        "started_by": exec.started_by(),
+                        "started_by": exec.started_by,
                     })
                 })
                 .collect();
-            serde_json::json!(json_executions)
+            (serde_json::json!(json_executions), page.next_offset)
         }
-        Err(e) => serde_json::json!({"error": e.to_string()}),
+        Err(e) => (serde_json::json!({"error": e.to_string()}), None),
     }
 }
 
@@ -2317,7 +2334,9 @@ mod list_offset_tests {
     //! so every page was the first). Driven through the daemon's real
     //! authentication stack (`test_support::serve`).
 
-    use super::{list_executions, ListExecutionsQuery, DEFAULT_MAX_EXECUTION_LIST_LIMIT};
+    use super::{
+        list_executions, next_offset_header, ListExecutionsQuery, DEFAULT_MAX_EXECUTION_LIST_LIMIT,
+    };
     use crate::daemon::handlers::test_support::{consumer, identity_provider, operator, serve};
     use aegis_orchestrator_core::application::execution::ExecutionService;
     use aegis_orchestrator_core::domain::agent::AgentId;
@@ -2497,19 +2516,18 @@ mod list_offset_tests {
         State(state): State<ListState>,
         identity: Option<Extension<UserIdentity>>,
         Query(query): Query<ListExecutionsQuery>,
-    ) -> axum::Json<serde_json::Value> {
-        axum::Json(
-            list_executions(
-                state.service.repo.as_ref(),
-                state.service.as_ref(),
-                state.workflows.as_ref(),
-                DEFAULT_MAX_EXECUTION_LIST_LIMIT,
-                identity.as_ref().map(|identity| &identity.0),
-                None,
-                &query,
-            )
-            .await,
+    ) -> (axum::http::HeaderMap, axum::Json<serde_json::Value>) {
+        let (answer, next_offset) = list_executions(
+            state.service.repo.as_ref(),
+            state.service.as_ref(),
+            state.workflows.as_ref(),
+            DEFAULT_MAX_EXECUTION_LIST_LIMIT,
+            identity.as_ref().map(|identity| &identity.0),
+            None,
+            &query,
         )
+        .await;
+        (next_offset_header(next_offset), axum::Json(answer))
     }
 
     /// One execution of `agent` in `tenant`, started `second` seconds after
@@ -2547,9 +2565,8 @@ mod list_offset_tests {
         newest_first.iter().map(|e| e.id.0.to_string()).collect()
     }
 
-    /// `GET /v1/executions{query}` as `caller`: the status and the ids
-    /// answered, in order.
-    async fn list(service: StoreListed, caller: UserIdentity, query: &str) -> (u16, Vec<String>) {
+    /// `GET /v1/executions{query}` as `caller`.
+    async fn answer(service: StoreListed, caller: UserIdentity, query: &str) -> reqwest::Response {
         let router = Router::new()
             .route("/v1/executions", get(list_route))
             .with_state(ListState {
@@ -2562,12 +2579,18 @@ mod list_offset_tests {
             None,
         )
         .await;
-        let response = reqwest::Client::new()
+        reqwest::Client::new()
             .get(format!("{base}/v1/executions{query}"))
             .bearer_auth("caller")
             .send()
             .await
-            .expect("loopback request");
+            .expect("loopback request")
+    }
+
+    /// The status and the ids `GET /v1/executions{query}` answers `caller`,
+    /// in order.
+    async fn list(service: StoreListed, caller: UserIdentity, query: &str) -> (u16, Vec<String>) {
+        let response = answer(service, caller, query).await;
         let status = response.status().as_u16();
         let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
         let ids = body
@@ -2633,6 +2656,35 @@ mod list_offset_tests {
                 expected[range.clone()].to_vec(),
                 "{query} answers the rows {range:?}, newest first"
             );
+        }
+    }
+
+    /// A page that others follow names the offset of the next one, also
+    /// when the server's highest page cut what `limit` asked; the last page
+    /// names none.
+    #[tokio::test]
+    async fn a_page_names_the_offset_of_the_next_one() {
+        let tenant = TenantId::for_consumer_user("owner-sub").expect("owner tenant");
+        let agent = AgentId::new();
+        for (held, query, rows, next) in [
+            (45, "?limit=20", 20, Some("20")),
+            (45, "?limit=20&offset=20", 20, Some("40")),
+            (45, "?limit=20&offset=40", 5, None),
+            (40, "?limit=20&offset=20", 20, None),
+            (1001, "?limit=5000", 1000, Some("1000")),
+        ] {
+            let service = StoreListed::default();
+            let executions: Vec<Execution> =
+                (0..held).map(|i| execution(&tenant, agent, i)).collect();
+            stored(&service.repo, &executions).await;
+            let response = answer(service, consumer("owner-sub"), query).await;
+            let named = response
+                .headers()
+                .get("x-next-offset")
+                .map(|value| value.to_str().expect("a number").to_string());
+            let body: Vec<serde_json::Value> = response.json().await.expect("an array");
+            assert_eq!(body.len(), rows, "{held} held, {query}");
+            assert_eq!(named.as_deref(), next, "{held} held, {query}");
         }
     }
 

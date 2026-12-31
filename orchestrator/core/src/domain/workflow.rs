@@ -4066,11 +4066,81 @@ impl WorkflowExecution {
 
     /// Who started the run (aa ITEM-299).
     pub fn started_by(&self) -> crate::domain::workload_identity_exchange::RunStarter {
-        crate::domain::workload_identity_exchange::RunStarter::of_record(
+        Self::starter_recorded(
             self.workload_initiator.as_ref(),
-            self.initiating_user_sub.as_deref(),
             self.initiating_identity_kind.as_ref(),
+            self.initiating_user_sub.as_deref(),
         )
+    }
+
+    /// [`Self::started_by`] of what a run records of its start, for a list
+    /// that does not hold the run.
+    pub fn starter_recorded(
+        workload: Option<&crate::domain::workload_identity_exchange::WorkloadInitiator>,
+        identity_kind: Option<&crate::domain::iam::IdentityKind>,
+        user_sub: Option<&str>,
+    ) -> crate::domain::workload_identity_exchange::RunStarter {
+        crate::domain::workload_identity_exchange::RunStarter::of_record(
+            workload,
+            user_sub,
+            identity_kind,
+        )
+    }
+
+    /// The texts of what Carbon Forge dispatched a run with that its origin
+    /// tells.
+    pub const ORIGIN_TEXTS: [&'static str; 5] = ["run_id", "event", "tree", "lane", "cut"];
+
+    /// How many characters of each of [`Self::ORIGIN_TEXTS`] an origin tells
+    /// at most: as many as the longest path of a tree has.
+    pub const ORIGIN_TEXT_CHARS: usize = 1_024;
+
+    /// Where the run came from, with only what is known: what Carbon Forge
+    /// dispatched it with, else whether a person started it. Nothing else of
+    /// the run's input is told.
+    pub fn origin(&self) -> serde_json::Value {
+        Self::origin_recorded(
+            self.input
+                .get(crate::domain::execution_token::CARBON_PIPELINE_INPUT_KEY),
+            self.initiating_user_sub.is_some(),
+        )
+    }
+
+    /// [`Self::origin`] of what a run records of its start, for a list that
+    /// does not hold the run: `pipeline`, which its input holds of Carbon
+    /// Forge, and whether it names a person.
+    pub fn origin_recorded(
+        pipeline: Option<&serde_json::Value>,
+        names_a_person: bool,
+    ) -> serde_json::Value {
+        let pipeline = pipeline.and_then(serde_json::Value::as_object);
+        let kind = match pipeline {
+            Some(_) => "carbon_forge",
+            None if names_a_person => "person",
+            None => "other",
+        };
+        let mut origin = serde_json::Map::new();
+        origin.insert("kind".to_string(), serde_json::json!(kind));
+        let Some(pipeline) = pipeline else {
+            return serde_json::Value::Object(origin);
+        };
+        for key in Self::ORIGIN_TEXTS {
+            if let Some(text) = pipeline
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                let text: String = text.chars().take(Self::ORIGIN_TEXT_CHARS).collect();
+                origin.insert(key.to_string(), serde_json::json!(text));
+            }
+        }
+        if let Some(revision) = pipeline
+            .get("revision_id")
+            .and_then(serde_json::Value::as_i64)
+        {
+            origin.insert("revision".to_string(), serde_json::json!(revision));
+        }
+        serde_json::Value::Object(origin)
     }
 
     /// Transition to a new state

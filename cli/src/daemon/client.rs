@@ -239,26 +239,54 @@ impl DaemonClient {
         agent_id: Option<Uuid>,
         limit: usize,
     ) -> Result<Vec<ExecutionInfo>> {
-        let mut url = format!("{}/v1/executions?limit={}", self.base_url, limit);
-        if let Some(aid) = agent_id {
-            url.push_str(&format!("&agent_id={aid}"));
-        }
-
-        let response = self
-            .request(reqwest::Method::GET, &url)
-            .send()
+        let filter = agent_id.map(|id| format!("&agent_id={id}"));
+        self.read_pages("/v1/executions", filter.as_deref(), limit, "executions")
             .await
-            .context("Failed to list executions")?;
+    }
 
-        if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to list executions: {error_text}");
+    /// The first `limit` rows of the list at `path`, read page by page: a
+    /// server answers at most its own highest page and names the offset of
+    /// the next one in `x-next-offset`.
+    async fn read_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        filter: Option<&str>,
+        limit: usize,
+        what: &str,
+    ) -> Result<Vec<T>> {
+        let base = &self.base_url;
+        let filter = filter.unwrap_or_default();
+        let mut rows: Vec<T> = Vec::new();
+        let mut offset = 0;
+        loop {
+            let left = limit.saturating_sub(rows.len());
+            let url = format!("{base}{path}?limit={left}&offset={offset}{filter}");
+            let response = self
+                .request(reqwest::Method::GET, &url)
+                .send()
+                .await
+                .with_context(|| format!("Failed to list {what}"))?;
+
+            if !response.status().is_success() {
+                let error_text = response.text().await.unwrap_or_default();
+                anyhow::bail!("Failed to list {what}: {error_text}");
+            }
+
+            let next = response
+                .headers()
+                .get(crate::daemon::handlers::NEXT_OFFSET_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<usize>().ok());
+            let page: Vec<T> = response
+                .json()
+                .await
+                .with_context(|| format!("Failed to parse {what} response"))?;
+            rows.extend(page);
+            match next {
+                Some(next) if next > offset && rows.len() < limit => offset = next,
+                _ => return Ok(rows),
+            }
         }
-
-        response
-            .json()
-            .await
-            .context("Failed to parse executions response")
     }
 
     pub async fn stream_logs(
@@ -1421,28 +1449,14 @@ impl DaemonClient {
         limit: usize,
         workflow_id: Option<uuid::Uuid>,
     ) -> Result<Vec<WorkflowExecutionInfo>> {
-        let mut url = format!("{}/v1/workflows/executions?limit={}", self.base_url, limit);
-        if let Some(wid) = workflow_id {
-            url.push_str(&format!("&workflow_id={wid}"));
-        }
-
-        let response = self
-            .request(reqwest::Method::GET, url)
-            .send()
-            .await
-            .context("Failed to list workflow executions")?;
-
-        if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to list workflow executions: {error_text}");
-        }
-
-        let executions: Vec<WorkflowExecutionInfo> = response
-            .json()
-            .await
-            .context("Failed to parse workflow executions response")?;
-
-        Ok(executions)
+        let filter = workflow_id.map(|id| format!("&workflow_id={id}"));
+        self.read_pages(
+            "/v1/workflows/executions",
+            filter.as_deref(),
+            limit,
+            "workflow executions",
+        )
+        .await
     }
 
     /// Describe a workflow (get YAML definition)
@@ -1719,6 +1733,52 @@ mod debug_tests {
             vec![Some(team.to_string()), None, None],
             "the team workspace was not named, or a value that is not a team's was sent"
         );
+    }
+
+    /// Two of five executions a page, each page but the last naming where
+    /// the next begins, as a server whose highest page is two answers.
+    async fn two_a_page(
+        axum::extract::Query(query): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >,
+    ) -> (axum::http::HeaderMap, axum::Json<serde_json::Value>) {
+        let asked = |name: &str| query.get(name).and_then(|v| v.parse::<usize>().ok());
+        let offset = asked("offset").unwrap_or(0);
+        let limit = asked("limit").unwrap_or(20).min(2);
+        let end = (offset + limit).min(5);
+        let mut headers = axum::http::HeaderMap::new();
+        if end < 5 {
+            headers.insert("x-next-offset", axum::http::HeaderValue::from(end));
+        }
+        let rows: Vec<serde_json::Value> = (offset..end)
+            .map(|at| {
+                serde_json::json!({
+                    "id": uuid::Uuid::from_u128(at as u128),
+                    "agent_id": uuid::Uuid::nil(),
+                    "status": "Completed",
+                })
+            })
+            .collect();
+        (headers, axum::Json(serde_json::Value::Array(rows)))
+    }
+
+    /// A list is read page by page until it holds the rows asked for, or
+    /// the server names no next page: a server's highest page cuts nothing
+    /// off unsaid.
+    #[tokio::test]
+    async fn a_list_is_read_page_by_page_to_the_rows_asked_for() {
+        let app = axum::Router::new().route("/v1/executions", axum::routing::get(two_a_page));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = super::DaemonClient::new("127.0.0.1", addr.port()).unwrap();
+        for (limit, expected) in [(1, 0..1), (3, 0..3), (50, 0..5)] {
+            let rows = client.list_executions(None, limit).await.expect("served");
+            let ids: Vec<u128> = rows.iter().map(|row| row.id.as_u128()).collect();
+            assert_eq!(ids, expected.collect::<Vec<u128>>(), "limit {limit}");
+        }
     }
 
     #[test]

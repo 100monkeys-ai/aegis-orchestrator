@@ -9,7 +9,6 @@
 //! run's events, and what its containers did from their logs.
 
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
-use crate::domain::execution_token::CARBON_PIPELINE_INPUT_KEY;
 use crate::domain::repository::{RepositoryError, WorkflowExecutionRepository, WorkflowRepository};
 use crate::domain::step_image::ImageName;
 use crate::domain::step_log::{page, LogRead, StepLogs, StepPhase, TryRecord};
@@ -18,7 +17,7 @@ use crate::domain::workflow::{
     StateKind, Workflow, WorkflowExecution, WorkflowExecutionEventRecord, WorkflowState,
 };
 use chrono::{DateTime, Utc};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -405,37 +404,9 @@ fn in_order(workflow: &Workflow) -> Vec<(&str, &WorkflowState)> {
     ordered
 }
 
-/// Where `execution` came from, with only what is known: what Carbon Forge
-/// dispatched it with, else whether a person started it. Nothing else of the
-/// run's input is answered.
+/// Where `execution` came from ([`WorkflowExecution::origin`]).
 pub fn origin_view(execution: &WorkflowExecution) -> Value {
-    let pipeline = execution
-        .input
-        .get(CARBON_PIPELINE_INPUT_KEY)
-        .and_then(Value::as_object);
-    let kind = match pipeline {
-        Some(_) => "carbon_forge",
-        None if execution.initiating_user_sub.is_some() => "person",
-        None => "other",
-    };
-    let mut origin = Map::new();
-    origin.insert("kind".to_string(), json!(kind));
-    let Some(pipeline) = pipeline else {
-        return Value::Object(origin);
-    };
-    for key in ["run_id", "event", "tree", "lane", "cut"] {
-        if let Some(text) = pipeline
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-        {
-            origin.insert(key.to_string(), json!(text));
-        }
-    }
-    if let Some(revision) = pipeline.get("revision_id").and_then(Value::as_i64) {
-        origin.insert("revision".to_string(), json!(revision));
-    }
-    Value::Object(origin)
+    execution.origin()
 }
 
 /// A text of a workflow that a run fills in when it comes to the state.

@@ -175,6 +175,7 @@ pub(crate) async fn dashboard_summary_handler(
         Ok(events) => events.len(),
         Err(_) => 0,
     };
+    use aegis_orchestrator_core::domain::repository::{ExecutionsOf, WorkflowRunsOf};
     // Cross-tenant aggregation via the unscoped repo methods (ADR-097).
     // The previous `find_recent_for_tenant(&TenantId::system())` /
     // `list_paginated_for_tenant(&TenantId::system())` only returned the
@@ -182,13 +183,13 @@ pub(crate) async fn dashboard_summary_handler(
     // therefore reported false counts to operator dashboards.
     let recent_execution_count = state
         .execution_repo
-        .list_recent_all_paginated(25, 0)
+        .list_rows(&ExecutionsOf::EveryTenant, false, 25, 0)
         .await
         .map(|items| items.len())
         .unwrap_or_default();
     let recent_workflow_execution_count = state
         .workflow_execution_repo
-        .list_paginated_all(25, 0)
+        .list_rows(&WorkflowRunsOf::EveryTenant, false, 25, 0)
         .await
         .map(|items| items.len())
         .unwrap_or_default();

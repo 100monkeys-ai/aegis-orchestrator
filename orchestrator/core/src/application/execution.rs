@@ -52,7 +52,7 @@ use crate::domain::execution::{
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::iam::UserIdentity;
 use crate::domain::node_config::resolve_env_value;
-use crate::domain::repository::ExecutionRepository;
+use crate::domain::repository::{ExecutionListRow, ExecutionRepository, ExecutionsOf};
 use crate::domain::runtime::RuntimeError;
 use crate::domain::supervisor::{
     DeclaredOutputReader, OutputHead, OutputLocation, Supervisor, SupervisorObserver,
@@ -344,6 +344,45 @@ pub trait ExecutionService: Send + Sync {
         }
         rows.sort_by_key(|e| std::cmp::Reverse(e.started_at));
         Ok(rows.into_iter().skip(offset).take(limit).collect())
+    }
+
+    /// The rows a list of `of` shows: newest first, at most `limit` after
+    /// the first `offset`, with the beginning of each intent where
+    /// `with_intent` asks for it. What a list reads instead of whole
+    /// executions.
+    ///
+    /// The default implementation reads the executions whole;
+    /// [`StandardExecutionService`] asks its store for the rows alone.
+    async fn list_execution_rows(
+        &self,
+        of: &ExecutionsOf,
+        with_intent: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ExecutionListRow>> {
+        let executions = match of {
+            ExecutionsOf::EveryTenant => {
+                return Err(anyhow!("this service lists one tenant's executions"));
+            }
+            ExecutionsOf::Tenant(tenant) => {
+                self.list_executions_for_tenant(tenant, None, None, limit, offset)
+                    .await?
+            }
+            ExecutionsOf::Agent(tenant, agent) => {
+                self.list_executions_for_tenant(tenant, Some(*agent), None, limit, offset)
+                    .await?
+            }
+            ExecutionsOf::Workflows(tenant, workflows) => {
+                self.list_executions_for_workflows_for_tenant(tenant, workflows, limit, offset)
+                    .await?
+            }
+            ExecutionsOf::StartedBy { .. } => {
+                return Err(anyhow!(
+                    "this service does not list by who started an execution"
+                ));
+            }
+        };
+        Ok(ExecutionListRow::of_each(executions, with_intent))
     }
 
     /// Permanently delete an execution record and all its iterations within
@@ -14908,6 +14947,19 @@ impl ExecutionService for StandardExecutionService {
             offset,
         )
         .await
+    }
+
+    async fn list_execution_rows(
+        &self,
+        of: &ExecutionsOf,
+        with_intent: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ExecutionListRow>> {
+        Ok(self
+            .repository
+            .list_rows(of, with_intent, limit, offset)
+            .await?)
     }
 
     async fn start_child_execution(

@@ -391,6 +391,44 @@ impl World {
             .clone()
     }
 
+    /// The ids on each page of two of `GET /v1/executions`, with `filter`
+    /// added to the query, from the first page on for as long as a page names
+    /// the next one.
+    async fn pages(
+        &self,
+        filter: &str,
+        bearer: &str,
+        workspace: Option<&TenantId>,
+    ) -> Vec<Vec<String>> {
+        let mut pages = Vec::new();
+        let mut offset = "0".to_string();
+        loop {
+            let query = format!("?limit=2&offset={offset}{filter}");
+            let mut request = reqwest::Client::new()
+                .get(format!("{}/v1/executions{query}", self.base))
+                .bearer_auth(bearer);
+            if let Some(workspace) = workspace {
+                request = request.header("X-Tenant-Id", workspace.as_str());
+            }
+            let response = request.send().await.expect("loopback request");
+            assert_eq!(response.status().as_u16(), 200, "{bearer} {query}");
+            let next = response
+                .headers()
+                .get("x-next-offset")
+                .map(|value| value.to_str().expect("a number").to_string());
+            let rows: Vec<Value> = response.json().await.expect("a list");
+            pages.push(
+                rows.iter()
+                    .map(|run| run["id"].as_str().expect("an id").to_string())
+                    .collect(),
+            );
+            match next {
+                Some(next) if pages.len() < 20 => offset = next,
+                _ => return pages,
+            }
+        }
+    }
+
     /// The status of `run` and its row in the list both say that `starter`
     /// started it.
     async fn says_who_started(
@@ -948,6 +986,68 @@ async fn in_a_companys_tenant_a_run_is_its_starters() {
         .ask(Method::POST, &cancel(run), "company-starter", None)
         .await;
     assert_eq!(status, 200, "{body}");
+}
+
+/// In a company's tenant every page of the list holds runs its reader
+/// started and no others, and says that another follows only when they
+/// started more. A filter by agent changes nothing of it.
+#[tokio::test]
+async fn in_a_companys_tenant_each_page_holds_its_readers_runs_alone() {
+    let w = world().await;
+    let company = TenantId::from_realm_slug(COMPANY).unwrap();
+    let held = w
+        .repo
+        .find_by_id_for_tenant(&company, w.in_company.id)
+        .await
+        .expect("the store answers")
+        .expect("the run is held");
+    let mut starters = vec![held.id.0.to_string()];
+    let mut colleagues = Vec::new();
+    for second in 1..=8 {
+        let mut run = held.clone();
+        run.id = ExecutionId::new();
+        run.started_at = held.started_at - chrono::Duration::seconds(second);
+        let (starter, theirs) = if second % 2 == 0 {
+            ("company-starter", &mut starters)
+        } else {
+            ("company-colleague", &mut colleagues)
+        };
+        run.initiating_user_sub = Some(starter.to_string());
+        theirs.push(run.id.0.to_string());
+        w.repo
+            .save_for_tenant(&company, &run)
+            .await
+            .expect("the run is saved");
+    }
+    let by_agent = format!("&agent_id={}", held.agent_id.0);
+    for filter in ["", by_agent.as_str()] {
+        for (reader, theirs) in [
+            ("company-starter", &starters),
+            ("company-colleague", &colleagues),
+        ] {
+            let expected: Vec<Vec<String>> = theirs.chunks(2).map(<[String]>::to_vec).collect();
+            let pages = w.pages(filter, reader, None).await;
+            assert_eq!(pages, expected, "{reader} {filter}");
+        }
+    }
+}
+
+/// Every member of a team pages through all of the team's runs, whoever
+/// started them.
+#[tokio::test]
+async fn a_member_pages_through_all_runs_of_the_team() {
+    let w = world().await;
+    let mut of_the_team =
+        [w.in_team, w.nobodys, w.of_one_who_left].map(|run| run.id.0.to_string());
+    of_the_team.sort();
+    for member in [STARTER, COLLEAGUE, ADMIN, OWNER] {
+        let pages = w.pages("", member, Some(&w.team)).await;
+        let sizes: Vec<usize> = pages.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [2, 1], "{member}");
+        let mut listed = pages.concat();
+        listed.sort();
+        assert_eq!(listed, of_the_team, "{member}");
+    }
 }
 
 /// A service account that names a tenant in `X-Tenant-Id` reads and cancels

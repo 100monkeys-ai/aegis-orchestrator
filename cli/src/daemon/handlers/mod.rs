@@ -65,6 +65,19 @@ pub(crate) mod workspace_secrets;
 /// default used in configuration rendering.
 pub const DEFAULT_MAX_EXECUTION_LIST_LIMIT: usize = 1000;
 
+/// The response header that names the offset of a list's next page; absent
+/// on the last page.
+pub(crate) const NEXT_OFFSET_HEADER: &str = "x-next-offset";
+
+/// [`NEXT_OFFSET_HEADER`] of a page whose next one begins at `next_offset`.
+pub(crate) fn next_offset_header(next_offset: Option<usize>) -> axum::http::HeaderMap {
+    let mut headers = axum::http::HeaderMap::new();
+    if let Some(next_offset) = next_offset {
+        headers.insert(NEXT_OFFSET_HEADER, next_offset.into());
+    }
+    headers
+}
+
 #[derive(Debug, Clone, serde::Deserialize, Default)]
 pub(crate) struct LimitQuery {
     #[serde(default)]

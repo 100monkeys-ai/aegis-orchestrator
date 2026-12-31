@@ -362,17 +362,18 @@ impl aegis_orchestrator_core::application::ports::AgentActivityPort for DaemonAg
         limit: usize,
         offset: usize,
     ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
-        let agent_id = aegis_orchestrator_core::domain::agent::AgentId(agent_id);
+        let of = aegis_orchestrator_core::domain::repository::ExecutionsOf::Agent(
+            tenant_id.clone(),
+            aegis_orchestrator_core::domain::agent::AgentId(agent_id),
+        );
         let executions = self
             .execution_repo
-            .find_by_agent_for_tenant(tenant_id, agent_id, limit + offset, 0)
+            .list_rows(&of, false, limit, offset)
             .await
             .map_err(|e: aegis_orchestrator_core::domain::repository::RepositoryError| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
 
         let entries: Vec<serde_json::Value> = executions
             .iter()
-            .skip(offset)
-            .take(limit)
             .map(|e| {
                 serde_json::json!({
                     "execution_id": e.id.0.to_string(),
@@ -380,7 +381,7 @@ impl aegis_orchestrator_core::application::ports::AgentActivityPort for DaemonAg
                     "status": format!("{:?}", e.status).to_lowercase(),
                     "started_at": e.started_at,
                     "ended_at": e.ended_at,
-                    "iteration_count": e.iterations().len(),
+                    "iteration_count": e.iteration_count,
                 })
             })
             .collect();

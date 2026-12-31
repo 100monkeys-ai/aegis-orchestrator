@@ -170,16 +170,27 @@ impl CorrelatedActivityStreamService {
         tenant_id: &TenantId,
         _verbose: bool,
     ) -> Result<Vec<CorrelatedActivityEvent>> {
-        let executions = self
+        // The history of a run is read from the run held whole, so the runs
+        // are read one at a time.
+        let of = crate::domain::repository::ExecutionsOf::Agent(tenant_id.clone(), agent_id);
+        let listed = self
             .execution_repository
-            .find_by_agent_for_tenant(tenant_id, agent_id, 50, 0)
+            .list_rows(&of, false, 50, 0)
             .await?;
         let mut history = Vec::new();
 
-        for execution in executions {
+        for run in listed {
+            let Some(execution) = self
+                .execution_repository
+                .find_by_id_for_tenant(tenant_id, run.id)
+                .await?
+            else {
+                continue;
+            };
             history.extend(execution_to_history(&execution));
+            drop(execution);
             if let Some(repo) = &self.workflow_execution_repository {
-                let records = repo.find_events_by_execution(execution.id, 500, 0).await?;
+                let records = repo.find_events_by_execution(run.id, 500, 0).await?;
                 for record in records {
                     let event = stored_repository_row(&record.payload, Some(agent_id))
                         .or_else(|| workflow_record_to_activity(record.payload));

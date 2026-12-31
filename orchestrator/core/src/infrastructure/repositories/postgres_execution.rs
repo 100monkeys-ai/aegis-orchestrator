@@ -47,7 +47,9 @@ use crate::domain::cluster_membership::{ExecutionOwnership, NodeProcess};
 use crate::domain::execution::{
     Execution, ExecutionHierarchy, ExecutionId, ExecutionInput, ExecutionStatus, Iteration,
 };
-use crate::domain::repository::{ExecutionRepository, RepositoryError};
+use crate::domain::repository::{
+    ExecutionListRow, ExecutionRepository, ExecutionsOf, RepositoryError, LISTED_INTENT_CHARS,
+};
 use crate::domain::tenant::TenantId;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -987,6 +989,113 @@ impl ExecutionRepository for PostgresExecutionRepository {
             });
         }
         Ok(executions)
+    }
+
+    /// The columns a list shows: of the input the beginning of its intent,
+    /// and only where asked; of the iterations their recorded number.
+    async fn list_rows(
+        &self,
+        of: &ExecutionsOf,
+        with_intent: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ExecutionListRow>, RepositoryError> {
+        let held = match of {
+            ExecutionsOf::EveryTenant => "TRUE",
+            ExecutionsOf::Tenant(_) => "tenant_id = $4",
+            ExecutionsOf::Agent(..) => "tenant_id = $4 AND agent_id = $5",
+            ExecutionsOf::Workflows(..) => {
+                "tenant_id = $4 AND workflow_execution_id IN \
+                 (SELECT id FROM workflow_executions WHERE workflow_id = ANY($5))"
+            }
+            ExecutionsOf::StartedBy { .. } => {
+                "tenant_id = $4 AND initiating_user_sub = $5 \
+                 AND ($6::uuid IS NULL OR agent_id = $6) \
+                 AND ($7::uuid[] IS NULL OR workflow_execution_id IN \
+                 (SELECT id FROM workflow_executions WHERE workflow_id = ANY($7)))"
+            }
+        };
+        let sql = format!(
+            r#"
+            SELECT
+                id, tenant_id, agent_id, status, started_at, completed_at, current_iteration,
+                initiating_user_sub, initiating_user_kind, workload_initiator,
+                CASE WHEN $1 THEN left(input->>'intent', {LISTED_INTENT_CHARS}) END AS intent_start
+            FROM executions
+            WHERE {held}
+            ORDER BY started_at DESC, id DESC
+            LIMIT $2 OFFSET $3
+            "#
+        );
+        let query = sqlx::query(&sql)
+            .bind(with_intent)
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .bind(i64::try_from(offset).unwrap_or(i64::MAX));
+        let query = match of {
+            ExecutionsOf::EveryTenant => query,
+            ExecutionsOf::Tenant(tenant) => query.bind(tenant.as_str()),
+            ExecutionsOf::Agent(tenant, agent) => query.bind(tenant.as_str()).bind(agent.0),
+            ExecutionsOf::Workflows(tenant, workflows) => query
+                .bind(tenant.as_str())
+                .bind(workflows.iter().map(|w| w.0).collect::<Vec<uuid::Uuid>>()),
+            ExecutionsOf::StartedBy {
+                tenant,
+                person,
+                agent,
+                workflows,
+            } => {
+                let workflows: Option<Vec<uuid::Uuid>> =
+                    (!workflows.is_empty()).then(|| workflows.iter().map(|w| w.0).collect());
+                query
+                    .bind(tenant.as_str())
+                    .bind(person.as_str())
+                    .bind(agent.map(|agent| agent.0))
+                    .bind(workflows)
+            }
+        };
+        let rows = query
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut listed = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let tenant: String = row.get("tenant_id");
+            let tenant_id = TenantId::from_string(&tenant).map_err(|e| {
+                RepositoryError::Serialization(format!("Invalid tenant_id in database: {e}"))
+            })?;
+            let status: String = row.get("status");
+            let status = match status.as_str() {
+                "pending" => ExecutionStatus::Pending,
+                "running" => ExecutionStatus::Running,
+                "completed" => ExecutionStatus::Completed,
+                "failed" => ExecutionStatus::Failed,
+                "cancelled" => ExecutionStatus::Cancelled,
+                other => {
+                    return Err(RepositoryError::Serialization(format!(
+                        "Unknown execution status value from database: '{other}'"
+                    )))
+                }
+            };
+            let iterations: i32 = row.get("current_iteration");
+            let user_sub: Option<String> = row.get("initiating_user_sub");
+            listed.push(ExecutionListRow {
+                id: ExecutionId(row.get("id")),
+                agent_id: AgentId(row.get("agent_id")),
+                tenant_id,
+                status,
+                started_at: row.get("started_at"),
+                ended_at: row.get("completed_at"),
+                iteration_count: usize::try_from(iterations).unwrap_or_default(),
+                started_by: crate::domain::workload_identity_exchange::RunStarter::of_record(
+                    recorded_workload(row.get("workload_initiator")).as_ref(),
+                    user_sub.as_deref(),
+                    recorded_kind(row.get("initiating_user_kind")).as_ref(),
+                ),
+                intent_start: row.get("intent_start"),
+            });
+        }
+        Ok(listed)
     }
 
     async fn list_recent_all_paginated(

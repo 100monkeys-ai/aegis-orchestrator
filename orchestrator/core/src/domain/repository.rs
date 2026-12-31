@@ -463,6 +463,170 @@ impl OperatorRead {
     }
 }
 
+/// How many characters of a run's intent a list row holds at most: enough
+/// for the summary a list shows.
+pub const LISTED_INTENT_CHARS: usize = 2_000;
+
+/// The beginning of `intent`, as a list row holds it.
+fn intent_start(intent: &str) -> String {
+    intent.chars().take(LISTED_INTENT_CHARS).collect()
+}
+
+/// One page of a list, and where the next one begins.
+#[derive(Debug, Clone)]
+pub struct ListPage<T> {
+    pub rows: Vec<T>,
+    /// The offset of the first row after this page; `None` on the last.
+    pub next_offset: Option<usize>,
+}
+
+impl<T> ListPage<T> {
+    /// The page of `limit` rows from `offset`, of `rows` read from `offset`
+    /// with one row more than `limit`: that row says there is a next page.
+    pub fn of(mut rows: Vec<T>, limit: usize, offset: usize) -> Self {
+        let more = limit > 0 && rows.len() > limit;
+        rows.truncate(limit);
+        Self {
+            rows,
+            next_offset: more.then(|| offset.saturating_add(limit)),
+        }
+    }
+}
+
+/// Which agent executions a list holds.
+#[derive(Debug, Clone)]
+pub enum ExecutionsOf {
+    /// Every tenant's; only an operator may ask it.
+    EveryTenant,
+    /// One tenant's.
+    Tenant(TenantId),
+    /// One agent's, in one tenant.
+    Agent(TenantId, AgentId),
+    /// Those of any of the workflows, in one tenant.
+    Workflows(TenantId, Vec<WorkflowId>),
+    /// Those `person` started in one tenant and nobody else's: of `agent`
+    /// when one is given, and of any of `workflows` when there are some.
+    StartedBy {
+        tenant: TenantId,
+        person: String,
+        agent: Option<AgentId>,
+        workflows: Vec<WorkflowId>,
+    },
+}
+
+/// An agent execution as a list shows it, without its input and its
+/// iterations, which may be large.
+#[derive(Debug, Clone)]
+pub struct ExecutionListRow {
+    pub id: ExecutionId,
+    pub agent_id: AgentId,
+    pub tenant_id: TenantId,
+    pub status: crate::domain::execution::ExecutionStatus,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub iteration_count: usize,
+    pub started_by: crate::domain::workload_identity_exchange::RunStarter,
+    /// The first [`LISTED_INTENT_CHARS`] characters of the intent, where the
+    /// list asked for them.
+    pub intent_start: Option<String>,
+}
+
+impl ExecutionListRow {
+    /// The rows of executions held whole.
+    pub fn of_each(executions: Vec<Execution>, with_intent: bool) -> Vec<Self> {
+        executions
+            .into_iter()
+            .map(|execution| Self {
+                id: execution.id,
+                agent_id: execution.agent_id,
+                iteration_count: execution.iterations().len(),
+                started_by: execution.started_by(),
+                intent_start: execution
+                    .input
+                    .intent
+                    .as_deref()
+                    .filter(|_| with_intent)
+                    .map(intent_start),
+                tenant_id: execution.tenant_id,
+                status: execution.status,
+                started_at: execution.started_at,
+                ended_at: execution.ended_at,
+            })
+            .collect()
+    }
+}
+
+/// Which workflow runs a list holds.
+#[derive(Debug, Clone)]
+pub enum WorkflowRunsOf {
+    /// Every tenant's; only an operator may ask it.
+    EveryTenant,
+    /// One tenant's.
+    Tenant(TenantId),
+    /// One workflow's, in one tenant.
+    Workflow(TenantId, WorkflowId),
+    /// Those that are pending or running: of `tenant`, or of every tenant
+    /// when it is none, which only an operator may ask; and of `workflow`
+    /// alone when one is given.
+    Active {
+        tenant: Option<TenantId>,
+        workflow: Option<WorkflowId>,
+    },
+}
+
+/// A workflow run as a list shows it, without its input, its blackboard and
+/// its outputs, which may be large.
+#[derive(Debug, Clone)]
+pub struct WorkflowRunListRow {
+    pub id: ExecutionId,
+    pub workflow_id: WorkflowId,
+    pub tenant_id: TenantId,
+    pub status: crate::domain::execution::ExecutionStatus,
+    pub current_state: crate::domain::workflow::StateName,
+    pub running_states: Vec<crate::domain::workflow::StateName>,
+    pub edge_id: Option<uuid::Uuid>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub last_transition_at: chrono::DateTime<chrono::Utc>,
+    pub started_by: crate::domain::workload_identity_exchange::RunStarter,
+    /// Where the run came from, as
+    /// [`WorkflowExecution::origin`](crate::domain::workflow::WorkflowExecution::origin)
+    /// says it.
+    pub origin: serde_json::Value,
+    /// The first [`LISTED_INTENT_CHARS`] characters of the input's `intent`,
+    /// where the list asked for them.
+    pub intent_start: Option<String>,
+}
+
+impl WorkflowRunListRow {
+    /// The rows of runs held whole.
+    pub fn of_each(
+        runs: Vec<crate::domain::workflow::WorkflowExecution>,
+        with_intent: bool,
+    ) -> Vec<Self> {
+        runs.into_iter()
+            .map(|run| Self {
+                id: run.id,
+                workflow_id: run.workflow_id,
+                started_by: run.started_by(),
+                origin: run.origin(),
+                intent_start: run
+                    .input
+                    .get("intent")
+                    .and_then(|intent| intent.as_str())
+                    .filter(|_| with_intent)
+                    .map(intent_start),
+                tenant_id: run.tenant_id,
+                status: run.status,
+                current_state: run.current_state,
+                running_states: run.running_states,
+                edge_id: run.edge_id,
+                started_at: run.started_at,
+                last_transition_at: run.last_transition_at,
+            })
+            .collect()
+    }
+}
+
 /// Repository interface for Execution aggregates
 /// One repository per aggregate root (Execution Context)
 #[async_trait]
@@ -608,6 +772,48 @@ pub trait ExecutionRepository: Send + Sync {
         tenant_id: &TenantId,
         id: ExecutionId,
     ) -> Result<(), RepositoryError>;
+
+    /// The rows a list of `of` shows: newest first, runs of one instant by
+    /// id, at most `limit` after the first `offset`; with the beginning of
+    /// each intent where `with_intent` asks for it. What a list reads
+    /// instead of whole executions.
+    ///
+    /// The default implementation reads the executions whole; the Postgres
+    /// repository reads the columns a row holds and no others.
+    async fn list_rows(
+        &self,
+        of: &ExecutionsOf,
+        with_intent: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ExecutionListRow>, RepositoryError> {
+        let executions = match of {
+            ExecutionsOf::EveryTenant => self.list_recent_all_paginated(limit, offset).await?,
+            ExecutionsOf::Tenant(tenant) => {
+                self.find_recent_for_tenant(tenant, limit, offset).await?
+            }
+            ExecutionsOf::Agent(tenant, agent) => {
+                self.find_by_agent_for_tenant(tenant, *agent, limit, offset)
+                    .await?
+            }
+            ExecutionsOf::Workflows(tenant, workflows) => self
+                .find_by_workflows_for_tenant(tenant, workflows, offset.saturating_add(limit))
+                .await?
+                .into_iter()
+                .skip(offset)
+                .collect(),
+            ExecutionsOf::StartedBy {
+                tenant,
+                person,
+                agent,
+                workflows,
+            } => {
+                self.find_started_by_for_tenant(tenant, person, *agent, workflows, limit, offset)
+                    .await?
+            }
+        };
+        Ok(ExecutionListRow::of_each(executions, with_intent))
+    }
 
     async fn count_by_agent_for_tenant(
         &self,
@@ -901,6 +1107,29 @@ pub trait WorkflowRepository: Send + Sync {
         self.find_by_id_for_tenant(&TenantId::system(), id).await
     }
 
+    /// The names of those of `ids` that `tenant_id` sees, as
+    /// [`Self::find_by_id_visible`] finds each; an id it does not find has
+    /// none.
+    ///
+    /// The default implementation reads each workflow whole; the Postgres
+    /// repository reads the names in one query.
+    async fn names_visible(
+        &self,
+        tenant_id: &TenantId,
+        ids: &[WorkflowId],
+    ) -> Result<std::collections::HashMap<WorkflowId, String>, RepositoryError> {
+        let mut names = std::collections::HashMap::new();
+        for id in ids {
+            if names.contains_key(id) {
+                continue;
+            }
+            if let Some(workflow) = self.find_by_id_visible(tenant_id, *id).await? {
+                names.insert(*id, workflow.metadata.name);
+            }
+        }
+        Ok(names)
+    }
+
     /// Fetch a workflow by ID, checking the requesting tenant first then falling through to the
     /// system tenant. Returns `Ok(Some(...))` if found in either tenant, `Ok(None)` if absent
     /// in both. Mirrors the agent visibility pattern.
@@ -1140,6 +1369,37 @@ pub trait WorkflowExecutionRepository: Send + Sync {
             from += read;
         }
         Ok(active.into_iter().skip(offset).take(limit).collect())
+    }
+
+    /// The rows a list of `of` shows: newest first, runs of one instant by
+    /// id, at most `limit` after the first `offset`; with the beginning of
+    /// each input's `intent` where `with_intent` asks for it. What a list
+    /// reads instead of whole runs.
+    ///
+    /// The default implementation reads the runs whole; the Postgres
+    /// repository reads the columns a row holds and no others.
+    async fn list_rows(
+        &self,
+        of: &WorkflowRunsOf,
+        with_intent: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<WorkflowRunListRow>, RepositoryError> {
+        let runs = match of {
+            WorkflowRunsOf::EveryTenant => self.list_paginated_all(limit, offset).await?,
+            WorkflowRunsOf::Tenant(tenant) => {
+                self.list_paginated_for_tenant(tenant, limit, offset).await?
+            }
+            WorkflowRunsOf::Workflow(tenant, workflow) => {
+                self.find_by_workflow_for_tenant(tenant, *workflow, limit, offset)
+                    .await?
+            }
+            WorkflowRunsOf::Active { tenant, workflow } => {
+                self.list_active(tenant.as_ref(), *workflow, limit, offset)
+                    .await?
+            }
+        };
+        Ok(WorkflowRunListRow::of_each(runs, with_intent))
     }
 
     async fn count_by_workflow_for_tenant(

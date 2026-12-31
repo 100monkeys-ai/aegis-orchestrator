@@ -491,6 +491,30 @@ impl WorkflowRepository for PostgresWorkflowRepository {
         row.as_ref().map(workflow_of_row).transpose()
     }
 
+    /// The rows [`Self::find_by_id_visible`] finds, by name alone.
+    async fn names_visible(
+        &self,
+        tenant_id: &TenantId,
+        ids: &[WorkflowId],
+    ) -> Result<std::collections::HashMap<WorkflowId, String>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, name
+            FROM workflows
+            WHERE id = ANY($2) AND tenant_id IN ($1, 'aegis-system')
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(ids.iter().map(|id| id.0).collect::<Vec<uuid::Uuid>>())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(rows
+            .iter()
+            .map(|row| (WorkflowId(row.get("id")), row.get("name")))
+            .collect())
+    }
+
     /// The newest active row of the name, the tenant's before a global one;
     /// newest by `created_at`, never by version text.
     async fn find_by_name_for_tenant(

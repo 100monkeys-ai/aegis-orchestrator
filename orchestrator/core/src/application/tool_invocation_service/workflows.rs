@@ -714,9 +714,7 @@ impl ToolInvocationService {
         };
 
         let active = args.get("active").and_then(Value::as_bool) == Some(true);
-        let executions = if let Some(workflow_ref) =
-            args.get("workflow_id").and_then(|v| v.as_str())
-        {
+        let asked = if let Some(workflow_ref) = args.get("workflow_id").and_then(|v| v.as_str()) {
             let workflow_id = if let Ok(uuid) = uuid::Uuid::parse_str(workflow_ref) {
                 crate::domain::workflow::WorkflowId(uuid)
             } else if let Some(workflow_repo) = &self.workflow_repository {
@@ -745,24 +743,26 @@ impl ToolInvocationService {
                 })));
             };
 
-            if active {
-                repo.list_active(Some(&tenant_id), Some(workflow_id), limit, offset)
-                    .await
-            } else {
-                repo.find_by_workflow_for_tenant(&tenant_id, workflow_id, limit, offset)
-                    .await
-            }
-        } else if active {
-            repo.list_active(Some(&tenant_id), None, limit, offset)
-                .await
+            Some(workflow_id)
         } else {
-            repo.list_paginated_for_tenant(&tenant_id, limit, offset)
-                .await
+            None
+        };
+        use crate::domain::repository::{ListPage, WorkflowRunsOf};
+        let of = match asked {
+            workflow if active => WorkflowRunsOf::Active {
+                tenant: Some(tenant_id),
+                workflow,
+            },
+            Some(workflow_id) => WorkflowRunsOf::Workflow(tenant_id, workflow_id),
+            None => WorkflowRunsOf::Tenant(tenant_id),
         };
 
-        match executions {
-            Ok(executions) => {
-                let items: Vec<Value> = executions
+        // One row more than the page says whether another page follows.
+        match repo.list_rows(&of, true, limit + 1, offset).await {
+            Ok(rows) => {
+                let page = ListPage::of(rows, limit, offset);
+                let items: Vec<Value> = page
+                    .rows
                     .into_iter()
                     .map(|execution| {
                         serde_json::json!({
@@ -774,15 +774,9 @@ impl ToolInvocationService {
                             "edge_id": execution.edge_id,
                             "started_at": execution.started_at,
                             "last_transition_at": execution.last_transition_at,
-                            "started_by": execution.started_by(),
-                            "origin": crate::application::run_steps::origin_view(&execution),
-                            "summary": super::summary::summarize_intent(
-                                &execution
-                                    .input
-                                    .get("intent")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_owned),
-                            ),
+                            "started_by": execution.started_by,
+                            "origin": execution.origin,
+                            "summary": super::summary::summarize_intent(&execution.intent_start),
                         })
                     })
                     .collect();
@@ -793,6 +787,7 @@ impl ToolInvocationService {
                     "executions": items,
                     "limit": limit,
                     "offset": offset,
+                    "next_offset": page.next_offset,
                 })))
             }
             Err(error) => Ok(ToolInvocationResult::Direct(serde_json::json!({

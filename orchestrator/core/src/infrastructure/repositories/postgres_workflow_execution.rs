@@ -53,7 +53,10 @@
 //! ```
 
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
-use crate::domain::repository::{RepositoryError, WorkflowExecutionRepository};
+use crate::domain::repository::{
+    RepositoryError, WorkflowExecutionRepository, WorkflowRunListRow, WorkflowRunsOf,
+    LISTED_INTENT_CHARS,
+};
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{Blackboard, StateName, WorkflowExecution, WorkflowId};
 use anyhow::Result;
@@ -165,6 +168,31 @@ fn identity_kind_of(row: &sqlx::postgres::PgRow) -> Option<crate::domain::iam::I
         .ok()
         .flatten()
         .and_then(|kind| serde_json::from_value(kind).ok())
+}
+
+/// The SQL of what a list reads of a run's input to say where the run came
+/// from: the object under Carbon Forge's key with no more than
+/// [`WorkflowExecution::origin_recorded`] tells, or NULL when there is none.
+/// A number too long for a revision is left out.
+fn origin_columns() -> String {
+    let key = crate::domain::execution_token::CARBON_PIPELINE_INPUT_KEY;
+    let chars = WorkflowExecution::ORIGIN_TEXT_CHARS;
+    let texts: String = WorkflowExecution::ORIGIN_TEXTS
+        .iter()
+        .map(|text| {
+            format!(
+                "'{text}', CASE WHEN jsonb_typeof(input_params->'{key}'->'{text}') = 'string' \
+                 THEN left(input_params->'{key}'->>'{text}', {chars}) END, "
+            )
+        })
+        .collect();
+    format!(
+        "CASE WHEN jsonb_typeof(input_params->'{key}') = 'object' \
+         THEN jsonb_build_object({texts}'revision_id', \
+         CASE WHEN jsonb_typeof(input_params->'{key}'->'revision_id') = 'number' \
+         AND length(input_params->'{key}'->>'revision_id') <= 20 \
+         THEN input_params->'{key}'->'revision_id' END) END"
+    )
 }
 
 pub struct PostgresWorkflowExecutionRepository {
@@ -1318,6 +1346,104 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             active.extend(self.find_by_id_for_tenant(&tenant, ExecutionId(id)).await?);
         }
         Ok(active)
+    }
+
+    /// The columns a list shows: of the input where the run came from, and
+    /// the beginning of its `intent` only where asked; of the blackboard and
+    /// the outputs nothing.
+    async fn list_rows(
+        &self,
+        of: &WorkflowRunsOf,
+        with_intent: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<WorkflowRunListRow>, RepositoryError> {
+        let held = match of {
+            WorkflowRunsOf::EveryTenant => "TRUE",
+            WorkflowRunsOf::Tenant(_) => "tenant_id = $4",
+            WorkflowRunsOf::Workflow(..) => "tenant_id = $4 AND workflow_id = $5",
+            WorkflowRunsOf::Active { .. } => {
+                "status IN ('pending', 'running') \
+                 AND ($4::text IS NULL OR tenant_id = $4) \
+                 AND ($5::uuid IS NULL OR workflow_id = $5)"
+            }
+        };
+        let carbon_pipeline = origin_columns();
+        let sql = format!(
+            r#"
+            SELECT
+                id, tenant_id, workflow_id, status, current_state, running_states, edge_id,
+                started_at, last_transition_at, initiating_user_sub,
+                initiating_identity_kind, workload_initiator,
+                CASE WHEN $1 AND jsonb_typeof(input_params->'intent') = 'string'
+                     THEN left(input_params->>'intent', {LISTED_INTENT_CHARS})
+                END AS intent_start,
+                {carbon_pipeline} AS carbon_pipeline
+            FROM workflow_executions
+            WHERE {held}
+            ORDER BY started_at DESC, id DESC
+            LIMIT $2 OFFSET $3
+            "#
+        );
+        let query = sqlx::query(&sql)
+            .bind(with_intent)
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .bind(i64::try_from(offset).unwrap_or(i64::MAX));
+        let query = match of {
+            WorkflowRunsOf::EveryTenant => query,
+            WorkflowRunsOf::Tenant(tenant) => query.bind(tenant.as_str()),
+            WorkflowRunsOf::Workflow(tenant, workflow) => {
+                query.bind(tenant.as_str()).bind(workflow.0)
+            }
+            WorkflowRunsOf::Active { tenant, workflow } => query
+                .bind(tenant.as_ref().map(|tenant| tenant.as_str()))
+                .bind(workflow.map(|workflow| workflow.0)),
+        };
+        let rows = query
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut listed = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let tenant: String = row.get("tenant_id");
+            let tenant_id = TenantId::from_string(&tenant).map_err(|e| {
+                RepositoryError::Serialization(format!("Invalid tenant_id in database: {e}"))
+            })?;
+            let status: String = row.get("status");
+            let current_state: String = row.get("current_state");
+            let user_sub: Option<String> = row.get("initiating_user_sub");
+            let carbon_pipeline: Option<serde_json::Value> = row.get("carbon_pipeline");
+            listed.push(WorkflowRunListRow {
+                id: ExecutionId(row.get("id")),
+                workflow_id: WorkflowId(row.get("workflow_id")),
+                tenant_id,
+                status: match status.as_str() {
+                    "running" => ExecutionStatus::Running,
+                    "completed" => ExecutionStatus::Completed,
+                    "failed" => ExecutionStatus::Failed,
+                    "cancelled" => ExecutionStatus::Cancelled,
+                    _ => ExecutionStatus::Pending,
+                },
+                current_state: StateName::new(&current_state)
+                    .unwrap_or_else(|_| StateName::new("start").unwrap()),
+                running_states: recorded_running_states(row),
+                edge_id: recorded_edge(row),
+                started_at: row.get("started_at"),
+                last_transition_at: row.get("last_transition_at"),
+                started_by: WorkflowExecution::starter_recorded(
+                    recorded_workload(row).as_ref(),
+                    identity_kind_of(row).as_ref(),
+                    user_sub.as_deref(),
+                ),
+                origin: WorkflowExecution::origin_recorded(
+                    carbon_pipeline.as_ref(),
+                    user_sub.is_some(),
+                ),
+                intent_start: row.get("intent_start"),
+            });
+        }
+        Ok(listed)
     }
 
     async fn list_paginated_all(

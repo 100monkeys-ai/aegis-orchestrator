@@ -9,7 +9,7 @@ use std::sync::Arc;
 use aegis_orchestrator_core::application::run_steps::RunStepsReader;
 use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
 use aegis_orchestrator_core::domain::repository::{
-    WorkflowExecutionRepository, WorkflowRepository,
+    WorkflowExecutionRepository, WorkflowRepository, WorkflowRunListRow,
 };
 use aegis_orchestrator_core::domain::step_log::{
     LogBatch, LogPiece, LogStream, NewTry, Server, StepLogs,
@@ -224,6 +224,11 @@ async fn each_route_needs_a_caller_and_its_own_scope() {
     }
 }
 
+/// `run` as a list holds it.
+fn listed(run: &WorkflowExecution) -> WorkflowRunListRow {
+    WorkflowRunListRow::of_each(vec![run.clone()], false).remove(0)
+}
+
 /// The input is what Carbon Forge dispatches a pipeline run with. The origin
 /// is read from it, so a run stored before `origin` was answered has it too.
 #[test]
@@ -248,7 +253,7 @@ fn a_row_of_the_list_says_where_its_run_came_from() {
             }
         }),
     );
-    let row = run_row(&cut, Some("repos/app/ci"));
+    let row = run_row(&listed(&cut), Some("repos/app/ci"));
     assert_eq!(
         row["origin"],
         json!({
@@ -267,7 +272,7 @@ fn a_row_of_the_list_says_where_its_run_came_from() {
 
     let mut by_a_person = run_of(&workflow, json!({}));
     by_a_person.initiating_user_sub = Some("u-1".into());
-    let row = run_row(&by_a_person, None);
+    let row = run_row(&listed(&by_a_person), None);
     assert_eq!(row["origin"], json!({"kind": "person"}));
     assert_eq!(row["workflow_name"], Value::Null);
 }

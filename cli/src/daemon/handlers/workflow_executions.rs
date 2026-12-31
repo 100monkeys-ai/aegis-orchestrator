@@ -23,7 +23,9 @@ use aegis_orchestrator_core::application::run_steps::{is_told, Rendered};
 use aegis_orchestrator_core::domain::events::WorkflowEvent;
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
-use aegis_orchestrator_core::domain::repository::WorkflowExecutionRepository;
+use aegis_orchestrator_core::domain::repository::{
+    ListPage, WorkflowExecutionRepository, WorkflowRunListRow, WorkflowRunsOf,
+};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{WorkflowExecutionEventRecord, WorkflowId};
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
@@ -32,7 +34,9 @@ use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::work
 use aegis_orchestrator_core::infrastructure::TemporalEventPayload;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
-use crate::daemon::handlers::{is_operator, tenant_for_request};
+use crate::daemon::handlers::{
+    is_operator, next_offset_header, tenant_for_request, DEFAULT_MAX_EXECUTION_LIST_LIMIT,
+};
 use crate::daemon::ports::{
     cancel_workflow_run, CancelOutcome, TemporalGrpcRunControl, TemporalRunControl,
 };
@@ -79,19 +83,13 @@ pub(crate) async fn workflow_name_map_for_ids(
     tenant_id: &TenantId,
     workflow_ids: &[aegis_orchestrator_core::domain::workflow::WorkflowId],
 ) -> HashMap<Uuid, String> {
-    let mut map = HashMap::new();
-    for workflow_id in workflow_ids {
-        if map.contains_key(&workflow_id.0) {
-            continue;
-        }
-        if let Ok(Some(workflow)) = workflow_repo
-            .find_by_id_visible(tenant_id, *workflow_id)
-            .await
-        {
-            map.insert(workflow_id.0, workflow.metadata.name);
-        }
-    }
-    map
+    workflow_repo
+        .names_visible(tenant_id, workflow_ids)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, name)| (id.0, name))
+        .collect()
 }
 
 pub(crate) fn workflow_event_message(event: &WorkflowEvent) -> String {
@@ -512,6 +510,10 @@ pub(crate) async fn workflow_execution_temporal_linkage(
 }
 
 /// GET /v1/workflows/executions - List workflow executions (paginated, newest first)
+///
+/// `limit` (20 when absent) is held to the node's `max_execution_list_limit`;
+/// a page that others follow names the next one's offset in `x-next-offset`.
+/// `active=true` lists the pending and the running ones alone.
 pub(crate) async fn list_workflow_executions_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
@@ -525,7 +527,14 @@ pub(crate) async fn list_workflow_executions_handler(
     let limit = params
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(20);
+        .unwrap_or(20)
+        .min(
+            state
+                .config
+                .spec
+                .max_execution_list_limit
+                .unwrap_or(DEFAULT_MAX_EXECUTION_LIST_LIMIT),
+        );
     let offset = params
         .get("offset")
         .and_then(|v| v.parse::<usize>().ok())
@@ -539,50 +548,45 @@ pub(crate) async fn list_workflow_executions_handler(
     // filter is supplied, return executions across every tenant — each
     // carries its own `tenant_id` in the projection.
     let every_tenant = is_operator(identity_ref) && workflow_id.is_none();
-    let repo_result = if params.get("active").is_some_and(|value| value == "true") {
-        state
-            .workflow_execution_repo
-            .list_active(
-                (!every_tenant).then_some(&tenant_id),
-                workflow_id,
-                limit,
-                offset,
-            )
-            .await
+    let of = if params.get("active").is_some_and(|value| value == "true") {
+        WorkflowRunsOf::Active {
+            tenant: (!every_tenant).then(|| tenant_id.clone()),
+            workflow: workflow_id,
+        }
     } else if every_tenant {
-        state
-            .workflow_execution_repo
-            .list_paginated_all(limit, offset)
-            .await
+        WorkflowRunsOf::EveryTenant
     } else if let Some(workflow_id) = workflow_id {
-        state
-            .workflow_execution_repo
-            .find_by_workflow_for_tenant(&tenant_id, workflow_id, limit, offset)
-            .await
+        WorkflowRunsOf::Workflow(tenant_id.clone(), workflow_id)
     } else {
-        state
-            .workflow_execution_repo
-            .list_paginated_for_tenant(&tenant_id, limit, offset)
-            .await
+        WorkflowRunsOf::Tenant(tenant_id.clone())
     };
 
-    match repo_result {
-        Ok(executions) => {
-            let workflow_ids: Vec<_> = executions
+    // One row more than the page says whether another page follows.
+    match state
+        .workflow_execution_repo
+        .list_rows(&of, false, limit.saturating_add(1), offset)
+        .await
+    {
+        Ok(rows) => {
+            let page = ListPage::of(rows, limit, offset);
+            let workflow_ids: Vec<_> = page
+                .rows
                 .iter()
                 .map(|execution| execution.workflow_id)
                 .collect();
             let workflow_name_map =
                 workflow_name_map_for_ids(state.workflow_repo.clone(), &tenant_id, &workflow_ids)
                     .await;
-            let list: Vec<serde_json::Value> = executions
+            let list: Vec<serde_json::Value> = page
+                .rows
                 .iter()
                 .map(|e| {
                     let workflow_name = workflow_name_map.get(&e.workflow_id.0);
                     run_row(e, workflow_name.map(String::as_str))
                 })
                 .collect();
-            Ok((StatusCode::OK, Json(list)).into_response())
+            let headers = next_offset_header(page.next_offset);
+            Ok((StatusCode::OK, headers, Json(list)).into_response())
         }
         Err(e) => Ok((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -594,10 +598,7 @@ pub(crate) async fn list_workflow_executions_handler(
 
 /// A run as a row of `GET /v1/workflows/executions`. `origin` says where it
 /// came from; nothing else of its input is answered.
-fn run_row(
-    execution: &aegis_orchestrator_core::domain::workflow::WorkflowExecution,
-    workflow_name: Option<&str>,
-) -> serde_json::Value {
+fn run_row(execution: &WorkflowRunListRow, workflow_name: Option<&str>) -> serde_json::Value {
     serde_json::json!({
         "execution_id": execution.id.0,
         "workflow_id": execution.workflow_id.0,
@@ -608,7 +609,7 @@ fn run_row(
         "edge_id": execution.edge_id,
         "started_at": execution.started_at,
         "last_transition_at": execution.last_transition_at,
-        "origin": aegis_orchestrator_core::application::run_steps::origin_view(execution),
+        "origin": execution.origin,
         "tenant_id": execution.tenant_id.as_str(),
     })
 }
