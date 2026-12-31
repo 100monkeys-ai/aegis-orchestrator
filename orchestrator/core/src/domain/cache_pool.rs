@@ -3,11 +3,15 @@
 //! # Which of a tenant's cache entries a run reads and writes (AEGIS ADR-050 E10)
 //!
 //! Every entry of a tenant's step cache belongs to a pool. A run writes one
-//! pool, its own, and reads two: its own, then the trusted one.
+//! pool, its own, and reads at most two: its own, then the trusted one of
+//! the tree its workload's token signed (E13). A run whose token signs no
+//! tree reads its own alone.
 //!
-//! - **Trusted.** What Carbon Forge dispatched on a tree's trunk or on a cut
-//!   that is taken, for a tree that has cut over, as its workload's token
-//!   says ([`WorkloadInitiator::signed_origin`]) and its input too.
+//! - **Trusted, one for each tree.** What Carbon Forge dispatched on that
+//!   tree's trunk or on a cut of it that is taken, for a tree that has cut
+//!   over, as its workload's token says
+//!   ([`WorkloadInitiator::signed_origin`]) and its input too. The pool is
+//!   named by the tree the token signed, never by the input.
 //! - **Every other run** has the pool of what it runs: its lane, a cut that
 //!   is not taken, its workload's subject, or the tenant's other runs. A run
 //!   whose input and token do not agree has a pool apart from all of these. A
@@ -27,7 +31,9 @@ use crate::domain::run_tree::TREES_INPUT_KEY;
 use crate::domain::tenant::TenantId;
 use crate::domain::workload_identity_exchange::{SignedOrigin, WorkloadInitiator};
 
-const TRUSTED: &str = "trusted";
+/// How the name of a tree's trusted pool begins. An entry saved under the
+/// bare word, before each tree had its own, is in no run's pool.
+const TRUSTED: &str = "trusted|";
 
 /// A pool of a tenant's cache entries. A pool never crosses a tenant: every
 /// entry is found by its tenant first.
@@ -35,8 +41,9 @@ const TRUSTED: &str = "trusted";
 pub struct CachePool(String);
 
 impl CachePool {
-    pub fn trusted() -> Self {
-        Self(TRUSTED.to_string())
+    /// The trusted pool of `tree`, as a workload's token names the tree.
+    pub fn trusted(tree: &str) -> Self {
+        Self(format!("{TRUSTED}{tree}"))
     }
 
     /// The pool an index row names.
@@ -95,7 +102,8 @@ impl CachePool {
         }
         match (signed, &origin) {
             (Some(SignedOrigin::Trunk), RunOrigin::Trunk | RunOrigin::Cut(_)) if !unlanded => {
-                Self::trusted()
+                // A signed origin has a signed tree, and `by` is that tree.
+                Self::trusted(&by)
             }
             (Some(SignedOrigin::Candidate), RunOrigin::Candidate)
             | (Some(SignedOrigin::Lane), RunOrigin::Lane(_)) => Self(format!("run|{by}|{on}")),
@@ -103,20 +111,47 @@ impl CachePool {
         }
     }
 
+    /// Whether it is some tree's trusted pool.
     pub fn is_trusted(&self) -> bool {
-        self.0 == TRUSTED
+        self.0.starts_with(TRUSTED)
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
 
-    /// The pools a run that writes this one reads, in order.
-    pub fn read_from(&self) -> Vec<Self> {
-        if self.is_trusted() {
-            return vec![self.clone()];
-        }
-        vec![self.clone(), Self::trusted()]
+/// The pools of one run: the one it writes, and the trusted one of the tree
+/// its workload's token signed, where it signed one (E13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunPools {
+    own: CachePool,
+    trusted: Option<CachePool>,
+}
+
+impl RunPools {
+    pub fn new(own: CachePool, trusted: Option<CachePool>) -> Self {
+        Self { own, trusted }
+    }
+
+    /// The pools of the run with this `input`, started by `workload` if one
+    /// started it. The tree is the one the token signed: a tree that only
+    /// the input names opens no pool.
+    pub fn of_run(input: &Value, workload: Option<&WorkloadInitiator>) -> Self {
+        let tree = workload.and_then(WorkloadInitiator::signed_tree);
+        let own = CachePool::of_run(input, workload);
+        Self::new(own, tree.map(CachePool::trusted))
+    }
+
+    /// The pool it writes.
+    pub fn own(&self) -> &CachePool {
+        &self.own
+    }
+
+    /// The pools it reads, in order.
+    pub fn read_from(&self) -> Vec<CachePool> {
+        let trusted = self.trusted.iter().filter(|trusted| **trusted != self.own);
+        std::iter::once(&self.own).chain(trusted).cloned().collect()
     }
 }
 
@@ -136,9 +171,9 @@ fn other_lanes(input: &Value) -> String {
 /// The pool of a run, read from its record.
 #[async_trait::async_trait]
 pub trait CachePools: Send + Sync {
-    /// The pool the run `run` of `tenant` writes. A run whose record cannot
-    /// be read is an error, never a run of the trusted pool.
-    async fn pool_of(&self, tenant: &TenantId, run: uuid::Uuid) -> anyhow::Result<CachePool>;
+    /// The pools of the run `run` of `tenant`. A run whose record cannot be
+    /// read is an error, never a run of a trusted pool.
+    async fn pool_of(&self, tenant: &TenantId, run: uuid::Uuid) -> anyhow::Result<RunPools>;
 }
 
 #[cfg(test)]
@@ -280,7 +315,7 @@ mod tests {
             pool(lane("feat/x"), Some(&shadow)),
             pool(proposed, Some(&forge)),
             pool(lane("feat/x"), None),
-            CachePool::trusted(),
+            CachePool::trusted(TREE),
         ];
         let distinct: std::collections::HashSet<_> = pools.iter().collect();
         assert_eq!(distinct.len(), pools.len(), "{pools:?}");
@@ -309,7 +344,7 @@ mod tests {
             pool(proposed.clone(), Some(&y)),
             pool(prepared.clone(), Some(&candidate)),
             pool(trunk.clone(), Some(&concluded)),
-            CachePool::trusted(),
+            CachePool::trusted(TREE),
         ];
         let x = on_lane("feat/x");
         for input in [&trunk, &prepared, &lane("feat/y"), &proposed] {
@@ -380,7 +415,7 @@ mod tests {
         };
         let files = |lane: &str| json!([{ "workspace": "w", "path": "app", "lane": lane }]);
         let of_none = pools(None);
-        assert!(of_none.contains(&CachePool::trusted()));
+        assert!(of_none.contains(&CachePool::trusted(TREE)));
         for (key, value) in [
             (STARTED_FROM_INPUT_KEY, json!({ "as": "lane" })),
             (STARTED_FROM_INPUT_KEY, json!({ "as": "proposed" })),
@@ -405,6 +440,21 @@ mod tests {
         );
     }
 
+    /// AEGIS ADR-050 E13: each tree has a common pool of its own.
+    #[test]
+    fn two_trees_of_a_tenant_have_a_common_pool_each() {
+        let trunk = json!({ "tree": "repos/app", "event": "lane.landed" });
+        let one = workload(&format!("{TREE}:pipeline:ci"), Some(true));
+        let other = workload(
+            "carbon-forge:instance:i:workspace:w:tree:u:pipeline:ci",
+            Some(true),
+        );
+        let of_one = pool(trunk.clone(), Some(&one));
+        let of_other = pool(trunk, Some(&other));
+        assert!(of_one.is_trusted() && of_other.is_trusted());
+        assert_ne!(of_one, of_other);
+    }
+
     /// A lane's run has its lane's pool, whatever the lane is called.
     #[test]
     fn a_lane_has_its_own_pool_whatever_its_name() {
@@ -413,14 +463,58 @@ mod tests {
         }
     }
 
+    /// AEGIS ADR-050 E13 items 2 and 3: a run reads its own pool, then the
+    /// common one of the tree its token signed, and no other tree's.
     #[test]
-    fn a_run_reads_its_own_pool_then_the_common_one() {
-        let own = CachePool::named("run|tenant|none");
-        assert_eq!(own.read_from(), vec![own.clone(), CachePool::trusted()]);
+    fn a_run_reads_its_own_pool_then_its_trees_common_one() {
+        const OTHER: &str = "carbon-forge:instance:i:workspace:w:tree:u";
+        let input = |pipeline: Value| json!({ "carbon_pipeline": pipeline });
+        let trunk = input(json!({ "tree": "repos/app", "event": "lane.landed" }));
+        let lane = input(json!({ "tree": "repos/app", "lane": "feat/x" }));
+        let proposed = input(json!({ "tree": "repos/app", "lane": "feat/x", "proposed": true }));
+        let landed = workload(&format!("{TREE}:pipeline:ci"), Some(true));
+        let elsewhere = workload(&format!("{OTHER}:pipeline:ci"), Some(true));
+
+        let of_trunk = RunPools::of_run(&trunk, Some(&landed));
+        assert_eq!(of_trunk.own(), &CachePool::trusted(TREE));
         assert_eq!(
-            CachePool::trusted().read_from(),
-            vec![CachePool::trusted()],
-            "a run of the common pool reads that pool alone"
+            of_trunk.read_from(),
+            vec![CachePool::trusted(TREE)],
+            "a run of a common pool reads that pool alone"
         );
+        let of_the_other = RunPools::of_run(&trunk, Some(&elsewhere));
+        assert_eq!(of_the_other.read_from(), vec![CachePool::trusted(OTHER)]);
+
+        // A lane's run, a proposed one and a shadow of the trunk read their
+        // own tree's common pool after their own.
+        let shadow = workload(&format!("{TREE}:pipeline:ci"), Some(false));
+        for (input, by) in [
+            (&lane, on_lane("feat/x")),
+            (&proposed, on_lane("feat/x")),
+            (&trunk, shadow),
+        ] {
+            let pools = RunPools::of_run(input, Some(&by));
+            assert!(!pools.own().is_trusted(), "{input}");
+            assert_eq!(
+                pools.read_from(),
+                vec![pools.own().clone(), CachePool::trusted(TREE)],
+                "{input}"
+            );
+        }
+
+        // A run whose token signs no tree reads its own pool alone, whatever
+        // tree its input names.
+        let unsigned = workload("repo:acme/app:pull_request", None);
+        for by in [None, Some(&unsigned)] {
+            for input in [&trunk, &lane] {
+                let pools = RunPools::of_run(input, by);
+                assert_eq!(pools.read_from(), vec![pools.own().clone()], "{input}");
+            }
+        }
+
+        // An entry saved before each tree had its own pool is in none.
+        let before = CachePool::named("trusted");
+        assert!(!before.is_trusted());
+        assert!(!of_trunk.read_from().contains(&before));
     }
 }

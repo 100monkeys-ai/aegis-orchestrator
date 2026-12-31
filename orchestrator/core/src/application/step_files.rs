@@ -326,7 +326,8 @@ impl StepFilesUseCase {
             // An entry never changes once saved (E7 item 4), and it is saved
             // in the run's own pool alone (E10).
             if matches!(exact, Ok(None)) {
-                plan.cache_save = Some((plan.collect.len(), pool, cache.key.clone()));
+                let own = pool.own().clone();
+                plan.cache_save = Some((plan.collect.len(), own, cache.key.clone()));
                 plan.collect.push(CollectRequest {
                     paths: cache.paths.clone(),
                     into: plan.work.path().join("cache"),
@@ -617,7 +618,7 @@ impl StepFilesUseCase {
 
     /// Remove `tenant`'s entries unused for the limit's days, then the least
     /// recently used while the rest exceed its bytes (E7 item 7), those of
-    /// the trusted pool last (E10).
+    /// each tree's trusted pool last (E10, E13 item 5).
     pub async fn evict(&self, tenant: &TenantId, now: DateTime<Utc>) -> usize {
         let mut entries = match self.index.cache_entries(tenant).await {
             Ok(entries) => entries,
@@ -1287,6 +1288,7 @@ impl StepFileIndex for PostgresStepFileIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::cache_pool::RunPools;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
@@ -1430,13 +1432,16 @@ mod tests {
         s
     }
 
-    /// Every run is a trusted one.
+    /// The tree these tests' runs are of, as a token names it.
+    const TREE: &str = "carbon-forge:instance:i:workspace:w:tree:t";
+
+    /// Every run is a trusted one of [`TREE`].
     struct AllTrusted;
 
     #[async_trait::async_trait]
     impl CachePools for AllTrusted {
-        async fn pool_of(&self, _: &TenantId, _: uuid::Uuid) -> anyhow::Result<CachePool> {
-            Ok(CachePool::trusted())
+        async fn pool_of(&self, _: &TenantId, _: uuid::Uuid) -> anyhow::Result<RunPools> {
+            Ok(RunPools::new(CachePool::trusted(TREE), None))
         }
     }
 
@@ -1529,7 +1534,7 @@ mod tests {
         index
             .add_cache_entry(&CacheEntry {
                 tenant_id: t.clone(),
-                pool: CachePool::trusted(),
+                pool: CachePool::trusted(TREE),
                 key: "npm-a".into(),
                 location: "entries/x".into(),
                 paths: vec![KeptPath {
@@ -1598,7 +1603,7 @@ mod tests {
             index
                 .add_cache_entry(&CacheEntry {
                     tenant_id: t.clone(),
-                    pool: CachePool::trusted(),
+                    pool: CachePool::trusted(TREE),
                     key: key.into(),
                     location: format!("entries/{key}"),
                     paths: vec![],
@@ -1827,19 +1832,24 @@ mod tests {
     /// What the runs of a test are, by id; a run it does not name has no
     /// record.
     #[derive(Default)]
-    struct Pools(parking_lot::Mutex<HashMap<uuid::Uuid, CachePool>>);
+    struct Pools(parking_lot::Mutex<HashMap<uuid::Uuid, RunPools>>);
 
     impl Pools {
+        /// A run of [`TREE`] that writes `pool`.
         fn run(&self, pool: CachePool) -> uuid::Uuid {
+            self.run_of(RunPools::new(pool, Some(CachePool::trusted(TREE))))
+        }
+
+        fn run_of(&self, pools: RunPools) -> uuid::Uuid {
             let run = uuid::Uuid::new_v4();
-            self.0.lock().insert(run, pool);
+            self.0.lock().insert(run, pools);
             run
         }
     }
 
     #[async_trait::async_trait]
     impl CachePools for Pools {
-        async fn pool_of(&self, _: &TenantId, run: uuid::Uuid) -> anyhow::Result<CachePool> {
+        async fn pool_of(&self, _: &TenantId, run: uuid::Uuid) -> anyhow::Result<RunPools> {
             self.0
                 .lock()
                 .get(&run)
@@ -1886,13 +1896,13 @@ mod tests {
                 run_step(&files, &t, pools.run(own.clone()), &key, "the lane").await;
             assert!(saved, "a run keeps a cache of its own");
 
-            let trusted = pools.run(CachePool::trusted());
+            let trusted = pools.run(CachePool::trusted(TREE));
             let (restored, held, saved) = run_step(&files, &t, trusted, &key, "trunk").await;
             assert_ne!(held.as_deref(), Some("the lane"), "restored {restored:?}");
             assert_ne!(restored.as_ref(), Some(&key));
             assert!(saved, "another pool's entry does not stand for the key");
 
-            let again = pools.run(CachePool::trusted());
+            let again = pools.run(CachePool::trusted(TREE));
             let (_, held, _) = run_step(&files, &t, again, &key, "x").await;
             assert_eq!(held.as_deref(), Some("trunk"));
 
@@ -1906,12 +1916,63 @@ mod tests {
         }
     }
 
+    /// AEGIS ADR-050 E13: a run restores from the common pool of its own
+    /// tree alone. Neither a run of no tree, nor a lane's run, nor a trunk
+    /// run restores what another tree's trunk run saved, by its key or by a
+    /// restore key.
+    #[tokio::test]
+    async fn a_run_restores_nothing_of_another_trees_common_pool() {
+        let pools = Arc::new(Pools::default());
+        let files = StepFilesUseCase::new(
+            Arc::new(DirStore::new()),
+            Arc::new(InMemoryStepFileIndex::default()),
+            pools.clone(),
+            CacheLimits::default(),
+        );
+        let t = tenant();
+        let theirs = CachePool::trusted("carbon-forge:instance:i:workspace:w:tree:u");
+        let of_theirs = || RunPools::new(theirs.clone(), None);
+        let run = pools.run_of(of_theirs());
+        let (_, _, saved) = run_step(&files, &t, run, "npm-a", "theirs").await;
+        assert!(saved);
+
+        let ours = CachePool::trusted(TREE);
+        let lane = |name: &str| CachePool::named(format!("run|t|lane:{name}"));
+        for (own, trusted) in [
+            (CachePool::named("other|tenant|none"), None),
+            (lane("feat/x"), Some(ours.clone())),
+            (ours.clone(), None),
+        ] {
+            let said = format!("{own:?}");
+            let pools_of = || RunPools::new(own.clone(), trusted.clone());
+            // By a restore key, while its own pools hold nothing.
+            let first = pools.run_of(pools_of());
+            let (restored, held, saved) = run_step(&files, &t, first, "npm-b", "ours").await;
+            assert_eq!((restored, held), (None, None), "{said}");
+            assert!(saved, "{said}");
+            // By the very key the other tree saved.
+            let second = pools.run_of(pools_of());
+            let (restored, held, saved) = run_step(&files, &t, second, "npm-a", "ours").await;
+            assert_ne!(held.as_deref(), Some("theirs"), "{said} restored {restored:?}");
+            assert_ne!(restored.as_deref(), Some("npm-a"), "{said}");
+            assert!(saved, "another tree's entry does not stand for the key: {said}");
+        }
+
+        // A lane's run restores what its own tree's trunk run saved, and the
+        // other tree's run still finds its own.
+        let run = pools.run_of(RunPools::new(lane("feat/y"), Some(ours)));
+        let (_, held, _) = run_step(&files, &t, run, "npm-a", "x").await;
+        assert_eq!(held.as_deref(), Some("ours"));
+        let (_, held, _) = run_step(&files, &t, pools.run_of(of_theirs()), "npm-a", "x").await;
+        assert_eq!(held.as_deref(), Some("theirs"));
+    }
+
     /// E7 item 2: no pool, the trusted one included, crosses a tenant.
     #[tokio::test]
     async fn no_pool_crosses_a_tenant() {
         let pools = Arc::new(Pools::default());
         let (alice, bob) = (tenant(), TenantId::new("u-bob").unwrap());
-        let common = CachePool::trusted();
+        let common = CachePool::trusted(TREE);
         let lane = CachePool::named("run|t|lane:feat/x");
         // The pool alice's entry is in, and the pool of bob's run.
         for (saved_in, asked_from) in [(&common, &common), (&lane, &lane), (&common, &lane)] {
@@ -1982,8 +2043,55 @@ mod tests {
         let now = Utc::now();
         let lane = CachePool::named("run|t|lane:feat/x");
         for (pool, key, used_days_ago) in [
-            (CachePool::trusted(), "old", 3),
-            (CachePool::trusted(), "mid", 2),
+            (CachePool::trusted(TREE), "old", 3),
+            (CachePool::trusted(TREE), "mid", 2),
+            (lane.clone(), "new", 1),
+            (lane, "newest", 0),
+        ] {
+            index
+                .add_cache_entry(&CacheEntry {
+                    tenant_id: t.clone(),
+                    pool,
+                    key: key.into(),
+                    location: format!("entries/{key}"),
+                    paths: vec![],
+                    size_bytes: 100,
+                    saved_at: now - ChronoDuration::days(used_days_ago),
+                    last_used_at: now - ChronoDuration::days(used_days_ago),
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(files.evict(&t, now).await, 2);
+        let left: Vec<String> = index
+            .cache_entries(&t)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        assert_eq!(left, vec!["old", "mid"]);
+    }
+
+    /// AEGIS ADR-050 E13 item 5: every tree's common pool goes last.
+    #[tokio::test]
+    async fn eviction_by_size_takes_every_trees_common_pool_last() {
+        let index = Arc::new(InMemoryStepFileIndex::default());
+        let files = StepFilesUseCase::new(
+            Arc::new(DirStore::new()),
+            index.clone(),
+            Arc::new(Pools::default()),
+            CacheLimits {
+                max_bytes_per_tenant: 250,
+                evict_after_days: 7,
+            },
+        );
+        let t = tenant();
+        let now = Utc::now();
+        let lane = CachePool::named("run|tree-a|lane:feat/x");
+        for (pool, key, used_days_ago) in [
+            (CachePool::named("trusted|tree-a"), "old", 3),
+            (CachePool::named("trusted|tree-b"), "mid", 2),
             (lane.clone(), "new", 1),
             (lane, "newest", 0),
         ] {
@@ -2082,7 +2190,7 @@ mod tests {
         assert_eq!(plan.restored_key, None);
         assert!(plan.collect.is_empty(), "an entry never changes once saved");
         let entry = index
-            .cache_entry(&t, &CachePool::trusted(), "npm-a")
+            .cache_entry(&t, &CachePool::trusted(TREE), "npm-a")
             .await
             .unwrap()
             .expect("the entry stays");
@@ -2137,7 +2245,7 @@ mod tests {
         let added = index
             .add_cache_entry(&CacheEntry {
                 tenant_id: tenant.clone(),
-                pool: CachePool::trusted(),
+                pool: CachePool::trusted(TREE),
                 key: key.to_string(),
                 location,
                 paths: vec![KeptPath {

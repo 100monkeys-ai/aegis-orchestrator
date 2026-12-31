@@ -958,7 +958,8 @@ impl crate::domain::cache_pool::CachePools for RecordedCachePools {
         &self,
         tenant: &crate::domain::tenant::TenantId,
         run: uuid::Uuid,
-    ) -> anyhow::Result<crate::domain::cache_pool::CachePool> {
+    ) -> anyhow::Result<crate::domain::cache_pool::RunPools> {
+        use crate::domain::cache_pool::{CachePool, RunPools};
         let execution = self
             .workflow_executions
             .find_by_id_for_tenant(tenant, ExecutionId(run))
@@ -966,14 +967,12 @@ impl crate::domain::cache_pool::CachePools for RecordedCachePools {
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .ok_or_else(|| anyhow::anyhow!("workflow execution {run} has no record"))?;
         if workload_is_unrecorded(&execution) {
-            return Ok(crate::domain::cache_pool::CachePool::named(
-                UNRECORDED_WORKLOAD_POOL,
-            ));
+            // Which tree its token signed is not known: it reads no
+            // trusted pool.
+            let own = CachePool::named(UNRECORDED_WORKLOAD_POOL);
+            return Ok(RunPools::new(own, None));
         }
-        Ok(crate::domain::cache_pool::CachePool::of_run(
-            &execution.input,
-            execution.workload_initiator.as_ref(),
-        ))
+        Ok(RunPools::of_run(&execution.input, execution.workload_initiator.as_ref()))
     }
 }
 
@@ -5670,7 +5669,8 @@ spec:
                     .save_for_tenant(&tenant, &execution)
                     .await
                     .unwrap();
-                found.push(pools.pool_of(&tenant, run).await.unwrap());
+                let of_run = pools.pool_of(&tenant, run).await.unwrap();
+                found.push(of_run.own().clone());
             }
             assert!(!found[0].is_trusted());
             for pool in &found[1..] {
@@ -5726,8 +5726,9 @@ spec:
             .pool_of(&tenant, run)
             .await
             .unwrap();
-        assert!(!pool.is_trusted());
-        assert_ne!(pool, CachePool::of_run(&execution.input, None));
+        assert!(!pool.own().is_trusted());
+        assert_ne!(pool.own(), &CachePool::of_run(&execution.input, None));
+        assert_eq!(pool.read_from(), vec![pool.own().clone()]);
     }
 
     /// aegis-architecture ITEM-40 (Q-52): which runs read a team's secret.
