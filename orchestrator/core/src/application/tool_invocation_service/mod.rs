@@ -435,6 +435,59 @@ impl ToolInvocationService {
     }
 }
 
+/// How a wait tool's loop runs.
+pub(super) struct WaitBounds {
+    /// The time between two reads: at least a second.
+    pub(super) poll: std::time::Duration,
+    /// How long the call waits, in seconds: at most the tool's ceiling.
+    pub(super) timeout_secs: u64,
+    /// When the call stops waiting.
+    pub(super) deadline: std::time::Instant,
+}
+
+impl WaitBounds {
+    /// The pause before the next read: `poll`, and no longer than the time
+    /// left until the deadline.
+    pub(super) fn pause(&self) -> std::time::Duration {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        self.poll.min(left)
+    }
+}
+
+/// The shortest time between two reads of a wait tool.
+pub(super) const MIN_WAIT_POLL_SECONDS: u64 = 1;
+
+/// A wait tool's bounds for `args`: `poll_interval_seconds`, else
+/// `default_poll_secs`, held between [`MIN_WAIT_POLL_SECONDS`] and the
+/// ceiling; `timeout_seconds`, else the ceiling, held at most to
+/// `max_timeout_secs`, the tool's own default (600 s for `aegis.task.wait`,
+/// 300 s for `aegis.workflow.wait` and `aegis.execute.wait`).
+pub(super) fn wait_bounds(
+    args: &Value,
+    default_poll_secs: u64,
+    max_timeout_secs: u64,
+) -> WaitBounds {
+    let max_timeout_secs = max_timeout_secs.max(MIN_WAIT_POLL_SECONDS);
+    let poll_secs = args
+        .get("poll_interval_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(default_poll_secs)
+        .clamp(MIN_WAIT_POLL_SECONDS, max_timeout_secs);
+    let timeout_secs = args
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(max_timeout_secs)
+        .min(max_timeout_secs);
+    let now = std::time::Instant::now();
+    WaitBounds {
+        poll: std::time::Duration::from_secs(poll_secs),
+        timeout_secs,
+        deadline: now
+            .checked_add(std::time::Duration::from_secs(timeout_secs))
+            .unwrap_or(now),
+    }
+}
+
 /// The tier a call is held to: the calling person's, which the facade
 /// resolved into the caller identity (AEGIS ADR-081, Update of 2026-12-12);
 /// for a session with no person, its SecurityContext's, `None` for a
@@ -467,6 +520,78 @@ pub(crate) fn bind_input_tenant(input: &mut Value, tenant: &TenantId) {
             "tenant_id".to_string(),
             Value::String(tenant.as_str().to_string()),
         );
+    }
+}
+
+#[cfg(test)]
+mod wait_bounds_tests {
+    use super::wait_bounds;
+    use std::time::{Duration, Instant};
+
+    /// A wait tool reads at most once a second and waits at most its own
+    /// ceiling: 600 s for `aegis.task.wait`, 300 s for `aegis.workflow.wait`
+    /// and `aegis.execute.wait`. A value the call does not name is the
+    /// tool's default.
+    #[test]
+    fn a_wait_polls_at_most_once_a_second_and_never_past_its_ceiling() {
+        let before = Instant::now();
+        let widest = wait_bounds(
+            &serde_json::json!({ "poll_interval_seconds": 0, "timeout_seconds": u64::MAX }),
+            10,
+            600,
+        );
+        assert_eq!(widest.poll, Duration::from_secs(1));
+        assert_eq!(widest.timeout_secs, 600);
+        assert!(widest.deadline <= Instant::now() + Duration::from_secs(600));
+        assert!(widest.deadline >= before);
+
+        let unnamed = wait_bounds(&serde_json::json!({}), 5, 300);
+        assert_eq!(unnamed.poll, Duration::from_secs(5));
+        assert_eq!(unnamed.timeout_secs, 300);
+
+        let named = wait_bounds(
+            &serde_json::json!({ "poll_interval_seconds": 2, "timeout_seconds": 45 }),
+            5,
+            300,
+        );
+        assert_eq!(named.poll, Duration::from_secs(2));
+        assert_eq!(named.timeout_secs, 45);
+    }
+
+    /// The pause before the last read ends with the timeout, also when the
+    /// call names a longer pause.
+    #[test]
+    fn a_pause_never_outlasts_the_timeout() {
+        let short = wait_bounds(
+            &serde_json::json!({ "poll_interval_seconds": 60, "timeout_seconds": 2 }),
+            5,
+            300,
+        );
+        assert_eq!(short.poll, Duration::from_secs(60));
+        assert!(short.pause() <= Duration::from_secs(2));
+
+        let long = wait_bounds(
+            &serde_json::json!({ "poll_interval_seconds": 2, "timeout_seconds": 300 }),
+            5,
+            300,
+        );
+        assert_eq!(long.pause(), Duration::from_secs(2));
+    }
+
+    /// Each wait loop takes its pause and its end from [`wait_bounds`].
+    #[test]
+    fn every_wait_tool_takes_its_bounds_from_wait_bounds() {
+        for (file, source) in [
+            ("tasks.rs", include_str!("tasks.rs")),
+            ("workflows.rs", include_str!("workflows.rs")),
+        ] {
+            assert!(source.contains("super::wait_bounds("), "{file}");
+            assert!(source.contains("sleep(bounds.pause())"), "{file}");
+            assert!(
+                !source.contains(".get(\"poll_interval_seconds\")"),
+                "{file} reads poll_interval_seconds itself"
+            );
+        }
     }
 }
 

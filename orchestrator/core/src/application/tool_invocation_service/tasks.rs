@@ -264,7 +264,8 @@ impl ToolInvocationService {
     }
 
     /// Blocking poll tool — waits for an execution to reach a terminal state.
-    /// Polls every `poll_interval_seconds` (default 10s) up to `timeout_seconds` (default 600s).
+    /// Polls every `poll_interval_seconds` (default 10s, at least 1s) up to
+    /// `timeout_seconds` (default and at most 600s).
     /// Returns the final execution status, output, and error (if any).
     pub(super) async fn invoke_aegis_task_wait_tool(
         &self,
@@ -290,17 +291,8 @@ impl ToolInvocationService {
                 .map_err(|e| SealSessionError::InvalidArguments(format!("Invalid UUID: {e}")))?,
         );
 
-        let poll_interval = args
-            .get("poll_interval_seconds")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(10);
-        let timeout = args
-            .get("timeout_seconds")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(600);
-
-        let poll_duration = std::time::Duration::from_secs(poll_interval);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+        let bounds = super::wait_bounds(args, 10, 600);
+        let timeout = bounds.timeout_secs;
 
         loop {
             match self
@@ -335,7 +327,7 @@ impl ToolInvocationService {
                         })));
                     }
 
-                    if std::time::Instant::now() >= deadline {
+                    if std::time::Instant::now() >= bounds.deadline {
                         return Ok(ToolInvocationResult::Direct(serde_json::json!({
                             "tool": "aegis.task.wait",
                             "execution_id": exec_id_str,
@@ -346,7 +338,7 @@ impl ToolInvocationService {
                         })));
                     }
 
-                    tokio::time::sleep(poll_duration).await;
+                    tokio::time::sleep(bounds.pause()).await;
                 }
                 Err(e) => {
                     return Ok(ToolInvocationResult::Direct(serde_json::json!({

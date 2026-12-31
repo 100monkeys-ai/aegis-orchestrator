@@ -2264,7 +2264,7 @@ impl ToolRouter {
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Maximum wait time in seconds (default: 300)."
+                    "description": "Maximum wait time in seconds (default: 300), at most 300."
                 }
             },
             "required": ["execution_id"]
@@ -2507,7 +2507,7 @@ impl ToolRouter {
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Maximum wait time in seconds (default: 300)."
+                    "description": "Maximum wait time in seconds (default: 300), at most 300."
                 }
             },
             "required": ["execution_id"]
@@ -2816,7 +2816,7 @@ impl ToolRouter {
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Maximum seconds to wait before returning a timeout (default 600).",
+                    "description": "Maximum seconds to wait before returning a timeout (default 600), at most 600.",
                     "minimum": 1
                 }
             },
@@ -2840,7 +2840,7 @@ impl ToolRouter {
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Maximum seconds to wait before returning a timeout (default 600).",
+                    "description": "Maximum seconds to wait before returning a timeout (default 600), at most 600.",
                     "minimum": 1
                 }
             },

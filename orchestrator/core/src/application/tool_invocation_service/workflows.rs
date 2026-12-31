@@ -967,17 +967,9 @@ impl ToolInvocationService {
             }
         };
 
-        let poll_interval = args
-            .get("poll_interval_seconds")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(5);
-        let timeout = args
-            .get("timeout_seconds")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(300);
-
-        let poll_duration = std::time::Duration::from_secs(poll_interval);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+        // `aegis.execute.wait` is this tool.
+        let bounds = super::wait_bounds(args, 5, 300);
+        let timeout = bounds.timeout_secs;
 
         loop {
             match repo.find_by_id_for_tenant(&tenant_id, execution_id).await {
@@ -1054,7 +1046,7 @@ impl ToolInvocationService {
                         return Ok(ToolInvocationResult::Direct(answer));
                     }
 
-                    if std::time::Instant::now() >= deadline {
+                    if std::time::Instant::now() >= bounds.deadline {
                         return Ok(ToolInvocationResult::Direct(serde_json::json!({
                             "tool": "aegis.workflow.wait",
                             "execution_id": execution_id_str,
@@ -1068,7 +1060,7 @@ impl ToolInvocationService {
                         })));
                     }
 
-                    tokio::time::sleep(poll_duration).await;
+                    tokio::time::sleep(bounds.pause()).await;
                 }
                 Ok(None) => {
                     return Ok(ToolInvocationResult::Direct(serde_json::json!({
