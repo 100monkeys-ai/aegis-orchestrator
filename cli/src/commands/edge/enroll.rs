@@ -11,12 +11,13 @@ use clap::Args;
 use std::path::Path;
 
 use super::bootstrap::{
-    replace_identity, run_bootstrap, BootstrapPlan, BootstrapPolicy,
+    replace_config, run_bootstrap, BootstrapPlan, BootstrapPolicy,
     OutputFormat as BootstrapOutputFormat,
 };
 use super::grpc;
 use super::handshake::{
     persist_handshake_outcome_to_config, run_attest_and_challenge, HandshakeOutcome,
+    HeldByAnotherKey,
 };
 use super::service::{
     self as svc, InstallArgs as ServiceInstallArgs, InstallOutcome, ServiceManager, ServiceState,
@@ -32,7 +33,8 @@ pub struct EnrollArgs {
     /// Disable interactive prompts (CI / config-management runs).
     #[arg(long)]
     pub non_interactive: bool,
-    /// Assume Overwrite for every conflict.
+    /// Enroll again: write a new config, and keep the node id and the key. A
+    /// key that cannot be used is replaced.
     #[arg(long)]
     pub force: bool,
     /// Assume Reuse for every conflict (errors if a Reuse decision is unsafe).
@@ -142,6 +144,13 @@ pub async fn enroll_with(
         require_rootless_engine(configured.as_deref()).await?;
     }
 
+    // A dry run writes nothing, so it waits for nobody.
+    let held = if policy.dry_run {
+        None
+    } else {
+        Some(super::keys::hold(&resolved_state_dir).await?)
+    };
+
     run_bootstrap(plan, &policy, bootstrap_output, enrollment_jwt).await?;
 
     // --dry-run terminates before the wire flow per BootstrapPolicy contract.
@@ -167,12 +176,14 @@ pub async fn enroll_with(
              on keep-existing reuse",
         )?;
         remove_enrollment_token(&resolved_state_dir);
+        drop(held);
         emit_output(&outcome, &node_token_path, output, /*reused=*/ true)?;
         if super::handshake::decode_enrollment_claims(enrollment_jwt)?.runs_builds {
             eprintln!(
                 "aegis edge: `--keep-existing` kept this host's enrollment, so \"Runs builds\" \
-                 and the labels of the new token were not taken. Enrol again without \
-                 `--keep-existing` to take them."
+                 and the labels of the new token were not taken. Enroll again with a new token \
+                 and `--force` to take them: that writes a new aegis-config.yaml and keeps this \
+                 host's node id and key."
             );
         }
         // Even on the keep-existing short-circuit, the supervisor may not be
@@ -185,15 +196,12 @@ pub async fn enroll_with(
     }
 
     // Steps 2-4 (wire): AttestNode → ChallengeNode → persist NodeSecurityToken.
-    // A host that is enrolled already (`--force`) shows a new key and stores it
-    // once the controller has taken it: a refusal leaves the host as it was.
+    // A host that is enrolled already (`--force`) stores its new config once
+    // the answer has passed every check: until then it stays as it was.
     let replaces = node_token_path.exists();
-    let signing_key = if replaces {
-        grpc::generate_signing_key()
-    } else {
-        grpc::load_signing_key(&resolved_state_dir)
-            .context("load freshly-bootstrapped node.key")?
-    };
+    let held_key = grpc::load_signing_key(&resolved_state_dir)
+        .context("load node.key after bootstrap")?;
+    let next_key = super::keys::next_key(&resolved_state_dir)?;
 
     // The cep claim of the enrollment JWT pins which controller to dial.
     // The bootstrap step already validated the JWT is well-formed; we
@@ -210,18 +218,19 @@ pub async fn enroll_with(
     let node_id = grpc::load_node_id_from_config(&resolved_state_dir)
         .context("read minted node_id from aegis-config.yaml after bootstrap")?;
 
-    let outcome =
-        run_attest_and_challenge(&claims.cep, &node_id, &signing_key, enrollment_jwt).await?;
-    if replaces {
-        replace_identity(
-            &resolved_state_dir,
-            &signing_key,
-            &claims.cep,
-            &node_id,
-            policy.minimal_config,
-        )
-        .context("store the new key and config")?;
+    // A rotation may not be confirmed yet: then the controller may know this
+    // host by either key. The newer one is shown first, so that a key that was
+    // replaced does not come back. `node.key` follows only when the controller
+    // says that it knows the host by another key.
+    let mut signing_key = next_key.as_ref().unwrap_or(&held_key);
+    let mut answer =
+        run_attest_and_challenge(&claims.cep, &node_id, signing_key, enrollment_jwt).await;
+    let known_by_another = answer.as_ref().is_err_and(|e| e.is::<HeldByAnotherKey>());
+    if next_key.is_some() && known_by_another {
+        signing_key = &held_key;
+        answer = run_attest_and_challenge(&claims.cep, &node_id, signing_key, enrollment_jwt).await;
     }
+    let outcome = answer?;
 
     // zaru ITEM-1480, ITEM-1864: the edge has the controller's keys before it
     // has a token, or it is not enrolled.
@@ -230,6 +239,15 @@ pub async fn enroll_with(
          command; it is not enrolled. Enrol it again with a new token",
     )?;
     super::pinned_keys::pin(&resolved_state_dir, controller_keys)?;
+    if replaces {
+        replace_config(
+            &resolved_state_dir,
+            &claims.cep,
+            &node_id,
+            policy.minimal_config,
+        )
+        .context("store the new config")?;
+    }
 
     // Persist node.token AFTER the handshake succeeds. Atomic-write +
     // mode-0600 mirrors how `bootstrap.rs` and `keys.rs` treat secrets — a
@@ -250,6 +268,12 @@ pub async fn enroll_with(
         "persist handshake outcome (tenant_id, controller_endpoint) to aegis-config.yaml",
     )?;
     remove_enrollment_token(&resolved_state_dir);
+
+    super::keys::keep(&resolved_state_dir, signing_key)?;
+    super::keys::forget_next_key(&resolved_state_dir);
+    super::keys::prune_archive(&resolved_state_dir);
+    // The daemon started below renews its token at once.
+    drop(held);
 
     emit_output(&outcome, &node_token_path, output, /*reused=*/ false)?;
 

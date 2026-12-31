@@ -159,11 +159,18 @@ impl ChallengeNodeUseCase {
                 }
                 Err(EnrollEdgeError::NodeEnrolledToAnotherTenant) => {
                     return Err(anyhow!(
-                        "Node is already enrolled under another tenant; revoke it first"
+                        "Node is already enrolled under another tenant; run `aegis edge logout` \
+                         on the host, then enroll it again"
                     ));
                 }
+                // Kept as the error's cause, so that the host is told by the
+                // status that it may show another key it has.
                 Err(EnrollEdgeError::NodeHeld(held)) => {
-                    return Err(anyhow!("{held}. This token was not used"));
+                    let said = format!("{held}. This token was not used");
+                    return Err(anyhow::Error::new(held).context(said));
+                }
+                Err(EnrollEdgeError::KeyRevoked(revoked)) => {
+                    return Err(anyhow!("{revoked}. This token was not used"));
                 }
                 Err(EnrollEdgeError::Other(e)) => {
                     return Err(anyhow!("Edge enrollment failed: {e}"));
@@ -521,12 +528,15 @@ mod tests {
     /// can assert that the fix actually persisted the daemon.
     struct CapturingEdgeRepo {
         upserted: Mutex<Option<EdgeDaemon>>,
+        /// The machine that runs builds under every node id.
+        builder: Option<EdgeDaemon>,
     }
 
     impl CapturingEdgeRepo {
         fn new() -> Self {
             Self {
                 upserted: Mutex::new(None),
+                builder: None,
             }
         }
     }
@@ -545,7 +555,10 @@ mod tests {
             Ok(())
         }
         async fn get(&self, _: &NodeId) -> anyhow::Result<Option<EdgeDaemon>> {
-            Ok(None)
+            Ok(self.builder.clone())
+        }
+        async fn runs_builds(&self, _: &NodeId) -> anyhow::Result<bool> {
+            Ok(self.builder.is_some())
         }
         async fn list_by_tenant(&self, _: &TenantId) -> anyhow::Result<Vec<EdgeDaemon>> {
             Ok(vec![])
@@ -770,6 +783,77 @@ mod tests {
             "tenant-abc",
             "persisted EdgeDaemon must carry the JWT's `tid` claim"
         );
+    }
+
+    /// The refusal of another key under the node id of a machine that runs
+    /// builds can be told from every other one: a host that has two keys shows
+    /// its other one only then.
+    #[tokio::test]
+    async fn a_node_held_by_another_key_is_a_refusal_of_its_own() {
+        let signing_key =
+            SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(getrandom::SysRng));
+        let challenge = NodeChallenge {
+            challenge_id: Uuid::new_v4(),
+            node_id: NodeId::new(),
+            nonce: vec![7; 32],
+            public_key: signing_key.verifying_key().to_bytes().to_vec(),
+            role: NodeRole::Edge,
+            capabilities: NodeCapabilityAdvertisement::default(),
+            grpc_address: String::new(),
+            created_at: Utc::now(),
+        };
+        let builder = EdgeDaemon {
+            node_id: challenge.node_id,
+            tenant_id: TenantId::new("tenant-abc".to_string()).unwrap(),
+            public_key: vec![1; 32],
+            capabilities: EdgeCapabilities::default(),
+            status: NodePeerStatus::Active,
+            connection: crate::domain::edge::EdgeConnectionState::Disconnected {
+                since: Utc::now(),
+            },
+            last_heartbeat_at: None,
+            enrolled_at: Utc::now(),
+            display_name: "builder-1".to_string(),
+        };
+        let secret_store: Arc<dyn SecretStore> = Arc::new(EdgeStubSecretStore);
+        let issuer = "https://relay.example".to_string();
+        let enroll_edge_service = Arc::new(EnrollEdgeService::new(
+            Arc::new(CapturingEdgeRepo {
+                upserted: Mutex::new(None),
+                builder: Some(builder),
+            }),
+            Arc::new(OneShotTokenRepo::new()),
+            secret_store.clone(),
+            EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
+            issuer.clone(),
+        ));
+        let uc = ChallengeNodeUseCase::new(
+            Arc::new(InMemoryChallengeRepo {
+                challenge: Mutex::new(Some(challenge.clone())),
+            }),
+            Arc::new(InMemoryClusterRepo),
+            secret_store,
+            EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
+        )
+        .with_enroll_edge_service(enroll_edge_service);
+
+        let refused = uc
+            .execute(ChallengeNodeRequest {
+                challenge_id: challenge.challenge_id,
+                node_id: challenge.node_id,
+                challenge_signature: signing_key.sign(&challenge.nonce).to_bytes().to_vec(),
+                bootstrap_proof: Some(BootstrapProof::EnrollmentToken(
+                    fake_edge_jwt(&issuer, "tenant-abc").into(),
+                )),
+            })
+            .await
+            .map(|_| ())
+            .expect_err("another key");
+        assert!(refused
+            .downcast_ref::<crate::domain::edge::NodeHeldByAnotherKey>()
+            .is_some());
+        let refused = refused.to_string();
+        assert!(refused.contains("This token was not used"), "{refused}");
     }
 
     /// Regression: a wired `ChallengeNodeUseCase` MUST refuse to mint a

@@ -70,6 +70,35 @@ struct StubState {
     /// The keys document sent with the challenge's answer: `None` sends
     /// [`CONTROLLER_KEYS`], an empty one sends none at all.
     controller_keys: Option<&'static str>,
+    /// The key this controller knows the host by. Once it is set, the
+    /// controller answers from it, as the real one does, and not from a script.
+    holds: Option<Vec<u8>>,
+    /// The host runs no builds, so an enrollment may give it any key.
+    takes_any_key: bool,
+    /// The node tokens a rotation has replaced. They are refused.
+    replaced_tokens: Vec<String>,
+    next_rotation: Rotation,
+    /// How often the host has asked for a rotation or a renewal.
+    rotate_calls: usize,
+}
+
+/// What becomes of a rotation the host asks for.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Rotation {
+    #[default]
+    Answered,
+    /// The controller takes the key, and its answer does not arrive.
+    AnswerLost,
+    /// As [`Self::AnswerLost`], and the host knows it only once it has asked
+    /// again, or after three seconds.
+    AnswerLostLate,
+    NotReceived,
+}
+
+/// A node token for `node_id`, unlike any other.
+fn fresh_node_token(node_id: &str) -> String {
+    let token = make_node_security_token(node_id, "tenant-a");
+    format!("{token}{}", Uuid::new_v4().simple())
 }
 
 /// A controller's keys document as an edge pins it.
@@ -105,6 +134,65 @@ impl ScriptedStub {
 
     fn script_controller_keys(&self, document: &'static str) {
         self.state.lock().controller_keys = Some(document);
+    }
+
+    /// Wait until the host has asked for `calls` rotations, three seconds at
+    /// the most.
+    async fn asked_to_rotate(&self, calls: usize) {
+        for _ in 0..60 {
+            if self.state.lock().rotate_calls >= calls {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Take the rotation `req` asks for, as the controller does, and answer
+    /// what becomes of it.
+    fn take_rotation(
+        &self,
+        req: RotateEdgeKeyRequest,
+    ) -> (Rotation, Result<RotateEdgeKeyResponse, Status>) {
+        use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::RotateEdgeKeyInner;
+        use ed25519_dalek::{Signature, VerifyingKey};
+        use prost::Message;
+
+        let envelope = req.current_envelope.expect("an envelope");
+        let inner = RotateEdgeKeyInner::decode(envelope.payload.as_slice()).expect("a payload");
+        let mut s = self.state.lock();
+        s.rotate_calls += 1;
+        let Some(held) = s.holds.clone() else {
+            return (
+                Rotation::NotReceived,
+                Err(Status::unimplemented("rotate_edge_key")),
+            );
+        };
+        let fate = std::mem::take(&mut s.next_rotation);
+        if fate == Rotation::NotReceived {
+            return (fate, Err(Status::unavailable("try again")));
+        }
+        if s.replaced_tokens.contains(&envelope.node_security_token) {
+            let refused = Status::internal("the presented token is revoked");
+            return (Rotation::NotReceived, Err(refused));
+        }
+        let held: [u8; 32] = held.try_into().expect("32 bytes");
+        let held = VerifyingKey::from_bytes(&held).expect("a public key");
+        let signature = Signature::from_slice(&envelope.signature).expect("a signature");
+        if held.verify_strict(&envelope.payload, &signature).is_err() {
+            let refused = Status::internal("old-key signature invalid");
+            return (Rotation::NotReceived, Err(refused));
+        }
+        s.holds = Some(req.new_public_key);
+        s.replaced_tokens.push(envelope.node_security_token);
+        if fate != Rotation::Answered {
+            return (fate, Err(Status::unavailable("try again")));
+        }
+        let answer = RotateEdgeKeyResponse {
+            node_security_token: fresh_node_token(&inner.node_id),
+            expires_at: None,
+            overlap_until: None,
+        };
+        (fate, Ok(answer))
     }
 }
 
@@ -145,7 +233,13 @@ impl NodeClusterService for ScriptedStub {
             s.last_attest_role = Some(req.role);
             s.last_attest_public_key = Some(req.public_key.clone());
             s.last_attest_node_id = Some(req.node_id.clone());
-            s.attest_response.take()
+            match s.holds {
+                Some(_) => Some(Ok(AttestNodeResponse {
+                    challenge_nonce: vec![8u8; 32],
+                    challenge_id: Uuid::new_v4().to_string(),
+                })),
+                None => s.attest_response.take(),
+            }
         };
         match scripted {
             Some(Ok(r)) => Ok(Response::new(r)),
@@ -175,7 +269,22 @@ impl NodeClusterService for ScriptedStub {
             s.last_challenge_proof = req.bootstrap_proof.map(|bp| match bp {
                 aegis_orchestrator_core::infrastructure::aegis_cluster_proto::challenge_node_request::BootstrapProof::EnrollmentToken(t) => t,
             });
-            s.challenge_response.take()
+            match s.holds.clone() {
+                // As for a machine that runs builds.
+                Some(held)
+                    if !s.takes_any_key && s.last_attest_public_key.as_ref() != Some(&held) =>
+                {
+                    Some(Err(Status::failed_precondition("another key holds it")))
+                }
+                Some(_) => {
+                    s.holds = s.last_attest_public_key.clone();
+                    Some(Ok(ChallengeNodeResponse {
+                        node_security_token: fresh_node_token(&req.node_id),
+                        expires_at: None,
+                    }))
+                }
+                None => s.challenge_response.take(),
+            }
         };
         let keys = self.state.lock().controller_keys.unwrap_or(CONTROLLER_KEYS);
         match scripted {
@@ -257,9 +366,13 @@ impl NodeClusterService for ScriptedStub {
     }
     async fn rotate_edge_key(
         &self,
-        _r: Request<RotateEdgeKeyRequest>,
+        request: Request<RotateEdgeKeyRequest>,
     ) -> Result<Response<RotateEdgeKeyResponse>, Status> {
-        Err(Status::unimplemented("rotate_edge_key"))
+        let (fate, answer) = self.take_rotation(request.into_inner());
+        if fate == Rotation::AnswerLostLate {
+            self.asked_to_rotate(2).await;
+        }
+        answer.map(Response::new)
     }
     async fn issue_enrollment_token(
         &self,
@@ -640,7 +753,25 @@ async fn a_token_for_builds_makes_the_machine_a_runner() {
     let stderr = String::from_utf8_lossy(&kept.stderr);
     assert!(kept.status.success(), "{stderr}");
     assert!(stderr.contains("Runs builds"), "{stderr}");
+    assert!(stderr.contains("`--force`"), "{stderr}");
     assert_eq!(stub.snapshot().attest_calls, 1);
+
+    // `--force` takes that choice, and the machine shows the key it has.
+    let key = shown_key(&stub);
+    stub.script_attest(Ok(AttestNodeResponse {
+        challenge_nonce: vec![4u8; 32],
+        challenge_id: Uuid::new_v4().to_string(),
+    }));
+    stub.script_challenge(Ok(ChallengeNodeResponse {
+        node_security_token: make_node_security_token(&node_id, "tenant-a"),
+        expires_at: None,
+    }));
+    let token = make_builds_jwt(&endpoint);
+    let again = enroll_command(&token, home.path(), &["--force"]).await;
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(again.status.success(), "{stderr}");
+    assert_eq!(stub.snapshot().attest_calls, 2);
+    assert_eq!(shown_key(&stub), key);
 }
 
 /// Where no rootless engine answers, the token stays good: the controller is
@@ -888,9 +1019,9 @@ async fn enroll_can_be_tried_again_after_a_failure() {
     assert_eq!(read_persisted_node_id(tmp.path()), node_id);
 }
 
-/// `--force` on an enrolled host makes a new key and a new config. Until the
-/// controller has taken the key, the host keeps the ones it is enrolled with,
-/// so a refusal leaves it as it was.
+/// `--force` on an enrolled host writes a new config and keeps the key. Until
+/// the controller has answered, the host keeps the config it is enrolled with
+/// too, so a refusal leaves it as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_new_enrollment_leaves_the_host_enrolled_as_it_was() {
     use aegis_orchestrator::commands::edge::grpc::load_signing_key;
@@ -935,7 +1066,8 @@ async fn a_refused_new_enrollment_leaves_the_host_enrolled_as_it_was() {
     try_with(issued("tenant-b"), true)
         .await
         .expect("the new enrollment");
-    for (file, before) in HELD.iter().zip(&before) {
+    assert_eq!(read("node.key"), before[0], "node.key changed");
+    for (file, before) in HELD.iter().zip(&before).skip(1) {
         assert_ne!(&read(file), before, "{file} is the old one");
     }
     let key = load_signing_key(tmp.path()).expect("node.key");
@@ -946,6 +1078,160 @@ async fn a_refused_new_enrollment_leaves_the_host_enrolled_as_it_was() {
         read_persisted_tenant_id(tmp.path()).as_deref(),
         Some("tenant-b")
     );
+}
+
+/// Enroll the host at `state_dir` once: the controller issues a token, or
+/// gives `refusal`.
+async fn try_to_enroll(
+    stub: &ScriptedStub,
+    endpoint: &str,
+    state_dir: &Path,
+    force: bool,
+    refusal: Option<Status>,
+) -> anyhow::Result<()> {
+    stub.script_attest(Ok(AttestNodeResponse {
+        challenge_nonce: vec![8u8; 32],
+        challenge_id: Uuid::new_v4().to_string(),
+    }));
+    stub.script_challenge(match refusal {
+        Some(refusal) => Err(refusal),
+        None => Ok(ChallengeNodeResponse {
+            node_security_token: make_node_security_token(&Uuid::new_v4().to_string(), "tenant-a"),
+            expires_at: None,
+        }),
+    });
+    let token = make_enrollment_jwt("BEASTLY1", "tenant-a", endpoint);
+    let mut args = enroll_args(token, state_dir);
+    args.flags.force = force;
+    enroll_run(args, OutputFormat::Text).await
+}
+
+/// The public key the controller was last shown.
+fn shown_key(stub: &ScriptedStub) -> Vec<u8> {
+    stub.snapshot().last_attest_public_key.expect("a key")
+}
+
+/// The public half of the key the host at `state_dir` holds.
+fn held_key(state_dir: &Path) -> Vec<u8> {
+    use aegis_orchestrator::commands::edge::grpc::load_signing_key;
+    let key = load_signing_key(state_dir).expect("node.key");
+    key.verifying_key().to_bytes().to_vec()
+}
+
+/// An enrolled host shows the key it has when it enrolls again, at every try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enrolled_host_enrolls_again_with_the_key_it_has() {
+    let stub = ScriptedStub::default();
+    let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+
+    try_to_enroll(&stub, &endpoint, dir, false, None)
+        .await
+        .expect("the first enrollment");
+    let key = shown_key(&stub);
+
+    let unavailable = Status::unavailable("try again");
+    try_to_enroll(&stub, &endpoint, dir, true, Some(unavailable))
+        .await
+        .expect_err("no token");
+    assert_eq!(shown_key(&stub), key);
+    assert_eq!(held_key(dir), key);
+
+    try_to_enroll(&stub, &endpoint, dir, true, None)
+        .await
+        .expect("the next try");
+    assert_eq!(shown_key(&stub), key);
+    assert_eq!(held_key(dir), key);
+}
+
+/// A host that is not enrolled yet shows one key at every try, with `--force`
+/// too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_enrollment_shows_one_key_at_every_try() {
+    let stub = ScriptedStub::default();
+    let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+
+    let unavailable = Status::unavailable("try again");
+    try_to_enroll(&stub, &endpoint, dir, false, Some(unavailable))
+        .await
+        .expect_err("no token");
+    let key = shown_key(&stub);
+
+    try_to_enroll(&stub, &endpoint, dir, true, None)
+        .await
+        .expect("the next try");
+    assert_eq!(shown_key(&stub), key);
+    assert_eq!(held_key(dir), key);
+}
+
+/// A host whose key cannot be used gets a new one, and shows that one at every
+/// try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_cannot_be_used_is_replaced_once() {
+    let stub = ScriptedStub::default();
+    let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+
+    try_to_enroll(&stub, &endpoint, dir, false, None)
+        .await
+        .expect("the first enrollment");
+    let first = shown_key(&stub);
+    std::fs::write(dir.join("node.key"), [1u8; 16]).expect("damage the key");
+
+    let unavailable = Status::unavailable("try again");
+    try_to_enroll(&stub, &endpoint, dir, true, Some(unavailable))
+        .await
+        .expect_err("no token");
+    let second = shown_key(&stub);
+    assert_ne!(second, first);
+
+    try_to_enroll(&stub, &endpoint, dir, true, None)
+        .await
+        .expect("the next try");
+    assert_eq!(shown_key(&stub), second);
+    assert_eq!(held_key(dir), second);
+}
+
+/// An enrolled host that enrolls again and is given no controller keys keeps
+/// everything it is enrolled with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_without_controller_keys_leaves_an_enrolled_host_as_it_was() {
+    let stub = ScriptedStub::default();
+    let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    let held = || {
+        [
+            "node.key",
+            "node.token",
+            "aegis-config.yaml",
+            "controller.jwks",
+        ]
+        .map(|file| (file, std::fs::read(dir.join(file)).expect(file)))
+    };
+
+    try_to_enroll(&stub, &endpoint, dir, false, None)
+        .await
+        .expect("the first enrollment");
+    let before = held();
+
+    stub.script_controller_keys("");
+    try_to_enroll(&stub, &endpoint, dir, true, None)
+        .await
+        .expect_err("no controller keys");
+    for (before, after) in before.iter().zip(&held()) {
+        assert!(before == after, "{} changed", before.0);
+    }
+
+    stub.script_controller_keys(CONTROLLER_KEYS);
+    try_to_enroll(&stub, &endpoint, dir, true, None)
+        .await
+        .expect("the next try");
+    assert_eq!(shown_key(&stub), held_key(dir));
 }
 
 /// `--dry-run` must skip the wire flow entirely.
@@ -1395,6 +1681,386 @@ async fn enroll_writes_host_aware_capabilities_to_aegis_config() {
         !caps.mount_points.is_empty(),
         "mount_points must have at least one entry"
     );
+}
+
+/// `aegis edge keys rotate`: the host ends with the key the controller knows it
+/// by, whatever becomes of the answer.
+#[cfg(unix)]
+mod rotation {
+    use super::*;
+    use aegis_orchestrator::commands::edge::{grpc::load_signing_key, token::refresh_in};
+    use std::path::PathBuf;
+
+    /// A host that is enrolled at a controller which knows it by its key.
+    struct Host {
+        stub: ScriptedStub,
+        endpoint: String,
+        home: tempfile::TempDir,
+        _shutdown: tokio::sync::oneshot::Sender<()>,
+    }
+
+    impl Host {
+        async fn enrolled() -> Self {
+            let stub = ScriptedStub::default();
+            let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+            let home = tempfile::tempdir().expect("tempdir");
+            let host = Self {
+                stub,
+                endpoint,
+                home,
+                _shutdown,
+            };
+            host.stub.script_attest(Ok(AttestNodeResponse {
+                challenge_nonce: vec![8u8; 32],
+                challenge_id: Uuid::new_v4().to_string(),
+            }));
+            host.stub.script_challenge(Ok(ChallengeNodeResponse {
+                node_security_token: fresh_node_token(&Uuid::new_v4().to_string()),
+                expires_at: None,
+            }));
+            host.enroll(false).await.expect("the first enrollment");
+            host.stub.state.lock().holds = Some(host.key());
+            host
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.home.path().join(".aegis/edge")
+        }
+
+        async fn enroll(&self, force: bool) -> anyhow::Result<()> {
+            let token = make_enrollment_jwt("BEASTLY1", "tenant-a", &self.endpoint);
+            let mut args = enroll_args(token, &self.dir());
+            args.flags.force = force;
+            enroll_run(args, OutputFormat::Text).await
+        }
+
+        /// Run `aegis edge keys rotate`, and answer whether it succeeded.
+        async fn rotate(&self, fate: Rotation) -> bool {
+            self.rotate_with(fate, &[]).await.status.success()
+        }
+
+        /// Run `aegis edge keys rotate` with `flags`.
+        async fn rotate_with(&self, fate: Rotation, flags: &[&str]) -> std::process::Output {
+            self.stub.state.lock().next_rotation = fate;
+            let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_aegis"))
+                .args(["edge", "keys", "rotate", "--force"])
+                .args(flags)
+                .env("HOME", self.home.path())
+                .output()
+                .await
+                .expect("start aegis");
+            eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+            out
+        }
+
+        /// The public half of the key this host has.
+        fn key(&self) -> Vec<u8> {
+            let key = load_signing_key(&self.dir()).expect("node.key");
+            key.verifying_key().to_bytes().to_vec()
+        }
+
+        /// The files in the archive.
+        fn archived(&self) -> Vec<PathBuf> {
+            std::fs::read_dir(self.dir().join("archive"))
+                .expect("the archive")
+                .map(|entry| entry.expect("an entry").path())
+                .collect()
+        }
+
+        /// The key the controller knows this host by.
+        fn known_key(&self) -> Vec<u8> {
+            self.stub.state.lock().holds.clone().expect("a key")
+        }
+
+        /// The replaced tokens have run out, and with them their refusal.
+        fn tokens_run_out(&self) {
+            self.stub.state.lock().replaced_tokens.clear();
+        }
+
+        /// The host has the controller's key and no other, and its token is
+        /// good.
+        async fn assert_connected(&self) {
+            assert_eq!(self.key(), self.known_key());
+            assert!(!self.dir().join("node.key.next").exists());
+            refresh_in(&self.dir()).await.expect("a good token");
+        }
+    }
+
+    /// Make the file at `path` one that was last written two days ago.
+    fn age(path: &Path) {
+        let two_days = std::time::Duration::from_secs(2 * 86_400);
+        let file = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open the file");
+        file.set_modified(std::time::SystemTime::now() - two_days)
+            .expect("set its time");
+    }
+
+    /// A replaced key is kept for `--keep-old` (24 hours) from its replacement,
+    /// however old it is, and the first rotation after that deletes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replaced_key_is_kept_from_its_replacement_on() {
+        let host = Host::enrolled().await;
+        let node_key = host.dir().join("node.key");
+        let first = std::fs::read(&node_key).expect("node.key");
+        age(&node_key);
+
+        assert!(host.rotate(Rotation::Answered).await);
+        let archived = host.archived();
+        let kept = archived
+            .iter()
+            .find(|path| std::fs::read(path).expect("an archived file") == first)
+            .expect("the replaced key is in the archive");
+        assert_mode_0600(kept);
+
+        // Two days later. The name is changed too, because the next rotation
+        // may come within the second that names the file.
+        let two_days_in = kept.with_file_name("before.key");
+        std::fs::rename(kept, &two_days_in).expect("rename it");
+        age(&two_days_in);
+        let second = std::fs::read(&node_key).expect("node.key");
+
+        assert!(host.rotate(Rotation::Answered).await);
+        assert!(!two_days_in.exists());
+        assert!(host
+            .archived()
+            .iter()
+            .any(|path| std::fs::read(path).expect("an archived file") == second));
+    }
+
+    /// The host always has the key the controller knows it by, also when a
+    /// second rotation starts before the first one is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_rotations_at_once_leave_the_key_the_controller_knows() {
+        let host = Host::enrolled().await;
+        let second = async {
+            host.stub.asked_to_rotate(1).await;
+            host.rotate(Rotation::Answered).await
+        };
+        let (first, _) = tokio::join!(host.rotate(Rotation::AnswerLostLate), second);
+        assert!(!first);
+
+        let known = host.known_key();
+        let has_it = ["node.key", "node.key.next"].iter().any(|file| {
+            let seed = std::fs::read(host.dir().join(file)).unwrap_or_default();
+            <[u8; 32]>::try_from(seed).is_ok_and(|seed| {
+                let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+                key.verifying_key().to_bytes().to_vec() == known
+            })
+        });
+        assert!(has_it, "the key the controller knows is on no disk");
+
+        host.tokens_run_out();
+        refresh_in(&host.dir()).await.expect("the renewal");
+        host.assert_connected().await;
+    }
+
+    /// Waiting does not help when somebody else has the key, so the message
+    /// says what does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unconfirmed_rotation_says_when_to_revoke_the_host() {
+        let host = Host::enrolled().await;
+        let out = host.rotate_with(Rotation::AnswerLost, &[]).await;
+        assert!(!out.status.success());
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("revoke this host"), "{said}");
+    }
+
+    /// An archived key does not wait for the next rotation to be deleted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renewal_and_an_enrollment_delete_a_key_that_was_kept_long_enough() {
+        for enrolls in [false, true] {
+            let host = Host::enrolled().await;
+            assert!(host.rotate(Rotation::Answered).await);
+            let archived = host.archived();
+            assert!(!archived.is_empty());
+            archived.iter().for_each(|path| age(path));
+
+            if enrolls {
+                host.enroll(true).await.expect("the enrollment");
+            } else {
+                refresh_in(&host.dir()).await.expect("the renewal");
+            }
+            assert!(host.archived().is_empty(), "enrolls: {enrolls}");
+        }
+    }
+
+    /// `--keep-old` holds for whatever deletes the archived key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renewal_keeps_an_archived_key_as_long_as_its_rotation_said() {
+        let host = Host::enrolled().await;
+        let out = host
+            .rotate_with(Rotation::Answered, &["--keep-old", "7d"])
+            .await;
+        assert!(out.status.success());
+        let archived = host.archived();
+        archived.iter().for_each(|path| age(path));
+
+        refresh_in(&host.dir()).await.expect("the renewal");
+        assert_eq!(host.archived().len(), archived.len());
+    }
+
+    /// `node.key.pub` is the public half of `node.key`, from the enrollment on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_public_half_on_disk_is_that_of_the_key() {
+        let host = Host::enrolled().await;
+        let public_half = || std::fs::read(host.dir().join("node.key.pub")).expect("node.key.pub");
+        assert_eq!(public_half(), host.key());
+
+        assert!(host.rotate(Rotation::Answered).await);
+        assert_eq!(public_half(), host.key());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_enrollment_after_a_rotation_that_did_not_arrive_keeps_the_key() {
+        let host = Host::enrolled().await;
+        let first = host.key();
+        assert!(!host.rotate(Rotation::NotReceived).await);
+        assert!(host.dir().join("node.key.next").exists());
+
+        host.enroll(true).await.expect("the enrollment");
+        assert_eq!(host.key(), first);
+        host.assert_connected().await;
+    }
+
+    /// An enrollment never puts a replaced key back in force, also where the
+    /// controller would take any key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_enrollment_shows_the_newer_key_first() {
+        let host = Host::enrolled().await;
+        host.stub.state.lock().takes_any_key = true;
+        assert!(!host.rotate(Rotation::AnswerLost).await);
+        let newer = host.known_key();
+
+        host.enroll(true).await.expect("the enrollment");
+        assert_eq!(host.known_key(), newer);
+        host.assert_connected().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_rotation_ends_with_a_key_of_its_own() {
+        let host = Host::enrolled().await;
+        assert!(!host.rotate(Rotation::NotReceived).await);
+        let left = std::fs::read(host.dir().join("node.key.next")).expect("node.key.next");
+
+        assert!(host.rotate(Rotation::Answered).await);
+        assert_ne!(
+            std::fs::read(host.dir().join("node.key")).expect("node.key"),
+            left
+        );
+        host.assert_connected().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_token_renewal_needs_only_the_key_that_is_in_force() {
+        let host = Host::enrolled().await;
+        assert!(!host.rotate(Rotation::AnswerLost).await);
+        host.tokens_run_out();
+        std::fs::remove_file(host.dir().join("node.key")).expect("remove node.key");
+
+        refresh_in(&host.dir()).await.expect("the renewal");
+        host.assert_connected().await;
+    }
+
+    /// A host that was revoked is told to log out, and shows no other key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoked_host_shows_no_other_key() {
+        use aegis_orchestrator_core::domain::edge::KeyRevoked;
+        let host = Host::enrolled().await;
+        assert!(!host.rotate(Rotation::NotReceived).await);
+        host.stub.state.lock().holds = None;
+        host.stub.script_attest(Ok(AttestNodeResponse {
+            challenge_nonce: vec![8u8; 32],
+            challenge_id: Uuid::new_v4().to_string(),
+        }));
+        host.stub
+            .script_challenge(Err(Status::unauthenticated(KeyRevoked.to_string())));
+        let asked = host.stub.snapshot().attest_calls;
+
+        let refused = host.enroll(true).await.expect_err("a revoked key");
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("aegis edge logout"), "{refused}");
+        assert_eq!(host.stub.snapshot().attest_calls, asked + 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rotation_leaves_one_key() {
+        let host = Host::enrolled().await;
+        let first = host.key();
+        assert!(host.rotate(Rotation::Answered).await);
+        assert_ne!(host.key(), first);
+        host.assert_connected().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_enrollment_after_an_unanswered_rotation_finds_the_key() {
+        let host = Host::enrolled().await;
+        let first = host.key();
+        assert!(!host.rotate(Rotation::AnswerLost).await);
+        assert_ne!(host.known_key(), first);
+        assert_mode_0600(&host.dir().join("node.key.next"));
+
+        host.enroll(true).await.expect("the enrollment");
+        host.assert_connected().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_rotation_finds_the_key_of_an_unanswered_one() {
+        let host = Host::enrolled().await;
+        let seed = || std::fs::read(host.dir().join("node.key")).expect("node.key");
+        let first = seed();
+        assert!(!host.rotate(Rotation::AnswerLost).await);
+        let taken = std::fs::read(host.dir().join("node.key.next")).expect("node.key.next");
+
+        // The controller still refuses the replaced token, and the key stays.
+        assert!(!host.rotate(Rotation::Answered).await);
+        assert!(host.dir().join("node.key.next").exists());
+
+        host.tokens_run_out();
+        assert!(host.rotate(Rotation::Answered).await);
+        assert_ne!(seed(), taken);
+        // Both keys that it replaced are kept.
+        let archived: Vec<_> = host
+            .archived()
+            .iter()
+            .map(|path| std::fs::read(path).expect("an archived file"))
+            .collect();
+        assert!(archived.contains(&first));
+        assert!(archived.contains(&taken));
+        host.assert_connected().await;
+    }
+
+    /// The daemon renews its token this way, so it finds the key by itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_token_renewal_finds_the_key_of_an_unanswered_rotation() {
+        let host = Host::enrolled().await;
+        assert!(!host.rotate(Rotation::AnswerLost).await);
+        refresh_in(&host.dir()).await.expect_err("a replaced token");
+
+        host.tokens_run_out();
+        refresh_in(&host.dir()).await.expect("the renewal");
+        host.assert_connected().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rotation_that_did_not_arrive_is_made_by_the_next_one() {
+        let host = Host::enrolled().await;
+        let first = host.key();
+        assert!(!host.rotate(Rotation::NotReceived).await);
+        assert_eq!(host.key(), first);
+        assert!(host.dir().join("node.key.next").exists());
+
+        // The host is still enrolled with the key it has, and a renewal leaves
+        // the other one for the next rotation.
+        refresh_in(&host.dir()).await.expect("the renewal");
+        assert_eq!(host.key(), first);
+        assert!(host.dir().join("node.key.next").exists());
+
+        assert!(host.rotate(Rotation::Answered).await);
+        assert_ne!(host.key(), first);
+        host.assert_connected().await;
+    }
 }
 
 /// Persistence contract: a re-enroll on the same host MUST reuse the

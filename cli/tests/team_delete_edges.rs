@@ -300,8 +300,7 @@ async fn deleting_a_user_tenant_revokes_its_edges() {
 }
 
 /// DEC-117 clause 4 (CLAUSE-933): revoking an edge marks it Revoked, keeps its
-/// row and blacklists every token issued to it; a revoked edge cannot rotate;
-/// a later enrolment of the node (a fresh one-use token) lifts both.
+/// row and blacklists every token issued to it; a revoked edge cannot rotate.
 #[tokio::test]
 async fn revoking_an_edge_marks_it_revoked_and_blacklists_its_tokens() {
     let Some(db) = TestDb::create().await else {
@@ -335,15 +334,12 @@ async fn revoking_an_edge_marks_it_revoked_and_blacklists_its_tokens() {
         "a revoked edge cannot rotate its key"
     );
 
-    edges.upsert(&edge).await.expect("enroll the node again");
-    assert!(enrolled(&edges, &edge.node_id).await);
-
     db.remove().await;
 }
 
 /// zaru ITEM-907: a machine's record names who had its token issued for as
-/// long as it is enrolled by that token: a new key keeps it, a revocation ends
-/// it, and the next enrollment replaces it, also by nobody known.
+/// long as it is enrolled by that token: a new key keeps it, the next
+/// enrollment replaces it, also by nobody known, and a revocation ends it.
 #[tokio::test]
 async fn a_machine_names_who_enrolled_it_until_it_is_revoked_or_enrolled_again() {
     let Some(db) = TestDb::create().await else {
@@ -376,18 +372,22 @@ async fn a_machine_names_who_enrolled_it_until_it_is_revoked_or_enrolled_again()
         Some(first)
     );
 
-    edges.revoke(&edge.node_id, until).await.expect("revoke");
-    assert_eq!(edges.enrolled_by(&edge.node_id).await.unwrap(), None);
-
     edges
         .enroll(&edge, Some(&second), false)
         .await
         .expect("enroll");
     assert_eq!(
         edges.enrolled_by(&edge.node_id).await.unwrap(),
-        Some(second)
+        Some(second.clone())
     );
     edges.enroll(&edge, None, false).await.expect("enroll");
+    assert_eq!(edges.enrolled_by(&edge.node_id).await.unwrap(), None);
+
+    edges
+        .enroll(&edge, Some(&second), false)
+        .await
+        .expect("enroll");
+    edges.revoke(&edge.node_id, until).await.expect("revoke");
     assert_eq!(edges.enrolled_by(&edge.node_id).await.unwrap(), None);
 
     db.remove().await;
@@ -439,10 +439,11 @@ async fn a_machine_runs_builds_while_it_is_enrolled_by_a_token_made_for_it() {
         .expect("the revoked row");
     assert!(!kept, "a revocation ends it in the row too");
 
-    edges.enroll(&edge, None, true).await.expect("enroll");
-    assert!(edges.runs_builds(&edge.node_id).await.unwrap());
-    edges.enroll(&edge, None, false).await.expect("enroll");
-    assert!(!edges.runs_builds(&edge.node_id).await.unwrap());
+    let next = edge_of(edge.tenant_id.as_str());
+    edges.enroll(&next, None, true).await.expect("enroll");
+    assert!(edges.runs_builds(&next.node_id).await.unwrap());
+    edges.enroll(&next, None, false).await.expect("enroll");
+    assert!(!edges.runs_builds(&next.node_id).await.unwrap());
 
     db.remove().await;
 }
@@ -496,16 +497,14 @@ async fn pinned(pool: &PgPool, group: &EdgeGroup) -> Vec<NodeId> {
     read.expect("the group").pinned_members
 }
 
-/// DEC-117 clause 10: a node id stays with its key until the machine is
-/// revoked, when the enrolled machine or the next one is for builds. The same
-/// key enrolls again, and after a revocation any key does.
+/// DEC-117 clause 10: a node id stays with its key when the enrolled machine or
+/// the next one is for builds. The same key enrolls again.
 #[tokio::test]
-async fn a_machine_that_runs_builds_keeps_its_node_until_it_is_revoked() {
+async fn a_machine_that_runs_builds_keeps_its_node() {
     let Some(db) = TestDb::create().await else {
         return;
     };
     let edges = PgEdgeDaemonRepository::new(db.pool.clone());
-    let until = Utc::now() + chrono::Duration::hours(1);
     for (runs, next_runs) in [(true, true), (true, false), (false, true)] {
         let said = format!("runs builds: {runs}, then {next_runs}");
         let edge = edge_of("t-4d5e6f7a-8b9c-4d0e-9f2a-3b4c5d6e7f80");
@@ -521,12 +520,6 @@ async fn a_machine_that_runs_builds_keeps_its_node_until_it_is_revoked() {
         assert_eq!(stored.public_key, edge.public_key, "{said}");
         assert_eq!(edges.runs_builds(&edge.node_id).await.unwrap(), runs);
         assert_eq!(pinned(&db.pool, &group).await, group.pinned_members);
-
-        edges.revoke(&edge.node_id, until).await.expect("revoke");
-        edges.enroll(&next, None, next_runs).await.expect("enroll");
-        let stored = edges.get(&edge.node_id).await.unwrap().expect("the edge");
-        assert_eq!(stored.public_key, next.public_key, "{said}");
-        assert_eq!(edges.runs_builds(&edge.node_id).await.unwrap(), next_runs);
     }
     db.remove().await;
 }
@@ -558,23 +551,34 @@ async fn a_pin_ends_when_its_node_is_enrolled_with_another_key() {
     db.remove().await;
 }
 
-/// DEC-117 clause 18: a revocation ends the enrollment that was pinned, so the
-/// next one is pinned by nobody yet, also with the same key.
+/// DEC-117 clause 4: a revocation ends the node id. No key enrolls under it
+/// again, in its workspace or in another, and the node stays revoked.
 #[tokio::test]
-async fn a_pin_ends_when_its_node_is_enrolled_after_a_revocation() {
+async fn a_revoked_node_is_enrolled_by_no_key() {
     let Some(db) = TestDb::create().await else {
         return;
     };
     let edges = PgEdgeDaemonRepository::new(db.pool.clone());
     let until = Utc::now() + chrono::Duration::hours(1);
-    let edge = edge_of("t-7a8b9c0d-1e2f-4a3b-8c5d-6e7f8091a2b3");
-    edges.enroll(&edge, None, true).await.expect("enroll");
-    let group = pinning(&db.pool, &edge, "builders").await;
+    for runs in [false, true] {
+        let edge = edge_of("t-0d1e2f3a-4b5c-4d6e-8f8a-91a2b3c4d5e6");
+        let mut elsewhere = edge.clone();
+        elsewhere.tenant_id = TenantId::new("t-1e2f3a4b-5c6d-4e7f-9a9b-a2b3c4d5e6f7").unwrap();
+        edges.enroll(&edge, None, runs).await.expect("enroll");
+        edges.revoke(&edge.node_id, until).await.expect("revoke");
 
-    edges.revoke(&edge.node_id, until).await.expect("revoke");
-    edges.enroll(&edge, None, true).await.expect("enroll");
-    assert_eq!(pinned(&db.pool, &group).await, group.pinned_members[1..]);
-
+        for again in [&edge, &with_key(&edge, 8), &elsewhere] {
+            let said = format!(
+                "runs builds: {runs}, in {} with key {}",
+                again.tenant_id.as_str(),
+                again.public_key[0]
+            );
+            let refused = edges.enroll(again, None, runs).await;
+            let refused = refused.expect_err(&said).to_string();
+            assert!(refused.contains("key was revoked"), "{said}: {refused}");
+            assert!(revoked(&edges, &edge.node_id).await, "{said}");
+        }
+    }
     db.remove().await;
 }
 
@@ -590,10 +594,10 @@ async fn two_first_enrollments_of_one_node_take_turns() {
         let said = format!("runs builds: {runs}, then {next_runs}");
         let edge = edge_of("t-8b9c0d1e-2f3a-4b4c-9d6e-7f8091a2b3c4");
         let next = with_key(&edge, 9);
-        // An enrollment writes its row and then this table, so the first one
-        // stops between the two.
+        // A first enrollment writes its row and then this table, so it stops
+        // between the two.
         let mut hold = db.pool.begin().await.expect("begin");
-        sqlx::query("LOCK TABLE edge_token_blacklist IN SHARE ROW EXCLUSIVE MODE")
+        sqlx::query("LOCK TABLE edge_groups IN SHARE ROW EXCLUSIVE MODE")
             .execute(&mut *hold)
             .await
             .expect("hold the table");

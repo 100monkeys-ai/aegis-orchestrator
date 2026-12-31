@@ -177,6 +177,14 @@ pub struct EdgeGroup {
     pub created_at: DateTime<Utc>,
 }
 
+/// What a change gives an [`EdgeGroup`]; what is `None` stays as it is.
+#[derive(Debug, Clone, Default)]
+pub struct EdgeGroupChange {
+    pub name: Option<String>,
+    pub selector: Option<EdgeSelector>,
+    pub pinned_members: Option<Vec<NodeId>>,
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // EdgeDaemon (sibling aggregate of NodePeer)
 // ──────────────────────────────────────────────────────────────────────────────
@@ -208,9 +216,10 @@ pub struct EdgeDaemon {
     pub display_name: String,
 }
 
-/// One enrolment of an edge host. A machine that is revoked and enrolled anew
-/// has the same `node_id`, and may be another tenant's: what was given to it
-/// under one enrolment is not for the next.
+/// One enrolment of an edge host. A machine that runs no builds may enrol again
+/// with another key and keep its `node_id`: what was given to it under one
+/// enrolment is not for the next. A `node_id` that was revoked is enrolled by
+/// nobody again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Enrolment {
     pub node_id: NodeId,
@@ -356,8 +365,15 @@ impl EdgeSupport {
 /// holds. Pipelines and groups name a machine by its node id, so the id stays
 /// with its key until somebody has revoked the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("This node id is enrolled with another key, and a machine that runs builds keeps its node id until it is revoked. Revoke it among the workspace's edge hosts, then enroll it again with `--force`. A group that had pinned it has to pin it again")]
+#[error("This node id is enrolled with another key, and a machine that runs builds keeps its node id and its key until it is revoked. Revoke it among the workspace's edge hosts, run `aegis edge logout` on the host, then enroll it again. It gets a new node id, so change the pipelines and the group pins that name it")]
 pub struct NodeHeldByAnotherKey;
+
+/// The refusal of an enrollment under a node id that was revoked, with any key.
+/// A revocation ends the node id and every key its host holds, so the host
+/// comes back as another node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("This key was revoked. Run `aegis edge logout` on the host, then enroll it again")]
+pub struct KeyRevoked;
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Repository traits
@@ -409,9 +425,9 @@ pub trait EdgeDaemonRepository: Send + Sync {
     /// issued and whether the token was made for a machine that runs builds,
     /// so that no key is ever held under another's name or choice. Refused with
     /// [`NodeHeldByAnotherKey`] where another key holds the node and either
-    /// enrollment is for builds. A node that is enrolled with another key, or
-    /// again after a revocation, leaves the pinned members of its workspace's
-    /// groups in the same write. The default serves the same doubles: it keeps
+    /// enrollment is for builds, and with [`KeyRevoked`] where the node was
+    /// revoked. A node that is enrolled with another key leaves the pinned
+    /// members of its workspace's groups in the same write. The default serves the same doubles: it keeps
     /// neither and refuses nothing.
     async fn enroll(
         &self,
@@ -526,6 +542,28 @@ pub trait EdgeGroupRepository: Send + Sync {
     /// cross-tenant aggregation path (ADR-097).
     async fn list_all(&self) -> Result<Vec<EdgeGroup>, EdgeGroupRepoError>;
     async fn update(&self, group: &EdgeGroup) -> Result<(), EdgeGroupRepoError>;
+    /// Write what `change` gives, and answer the group as it is then. A store
+    /// that others write to does it in one write, so that a part not given
+    /// keeps what another writer has just stored. The default serves the
+    /// in-memory test doubles: it reads the group and writes it whole.
+    async fn amend(
+        &self,
+        id: &EdgeGroupId,
+        change: &EdgeGroupChange,
+    ) -> Result<EdgeGroup, EdgeGroupRepoError> {
+        let mut group = self.get(id).await?.ok_or(EdgeGroupRepoError::NotFound)?;
+        if let Some(name) = &change.name {
+            group.name = name.clone();
+        }
+        if let Some(selector) = &change.selector {
+            group.selector = selector.clone();
+        }
+        if let Some(pinned) = &change.pinned_members {
+            group.pinned_members = pinned.clone();
+        }
+        self.update(&group).await?;
+        Ok(group)
+    }
     async fn delete(&self, id: &EdgeGroupId) -> Result<(), EdgeGroupRepoError>;
 }
 

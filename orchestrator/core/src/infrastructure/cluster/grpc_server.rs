@@ -494,7 +494,15 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .challenge_node_use_case
             .execute(app_req)
             .await
-            .map_err(|e| Status::unauthenticated(e.to_string()))?;
+            .map_err(|e| {
+                use crate::domain::edge::NodeHeldByAnotherKey;
+                // The one refusal after which a host shows another key it has.
+                if e.downcast_ref::<NodeHeldByAnotherKey>().is_some() {
+                    Status::failed_precondition(e.to_string())
+                } else {
+                    Status::unauthenticated(e.to_string())
+                }
+            })?;
 
         let mut response = Response::new(ChallengeNodeResponse {
             node_security_token: resp.node_security_token,

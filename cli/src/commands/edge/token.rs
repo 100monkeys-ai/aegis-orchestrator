@@ -14,7 +14,7 @@ use anyhow::Result;
 use chrono::Utc;
 use clap::Subcommand;
 
-use super::grpc;
+use super::{grpc, keys};
 
 #[derive(Debug, Subcommand)]
 pub enum TokenCommand {
@@ -43,22 +43,49 @@ pub async fn run(cmd: TokenCommand) -> Result<()> {
 /// its expiry. The daemon calls this on its own schedule (ADR-157 D1), and
 /// a running daemon's next reconnect reads the new token.
 pub async fn refresh_in(state_dir: &std::path::Path) -> Result<String> {
+    // A host that is not enrolled is told so, and nothing is written.
+    grpc::load_node_security_token(state_dir)?;
+    let _held = keys::hold(state_dir).await?;
+    refresh_held(state_dir).await
+}
+
+/// [`refresh_in`] for a caller that has the [`keys::hold`] on `state_dir`.
+pub(super) async fn refresh_held(state_dir: &std::path::Path) -> Result<String> {
     let state_dir = state_dir.to_path_buf();
-    let key = grpc::load_signing_key(&state_dir)?;
     let token = grpc::load_node_security_token(&state_dir)?;
     let node_id = grpc::node_id_from_token(&token)?;
     let endpoint = grpc::load_controller_endpoint(&state_dir)?;
 
     // Same-key: pass the same SigningKey as both old and new — the orchestrator
     // accepts this as a token-only refresh.
-    let req = grpc::build_rotate_request(&key, &key, &node_id, &token)?;
-    let (resp, offered) = grpc::call_rotate(&endpoint, req).await?;
+    let mut answer = match grpc::load_signing_key(&state_dir) {
+        Ok(key) => keys::ask(&endpoint, &key, &key, &node_id, &token).await,
+        Err(e) => Err(e),
+    };
+    // A rotation may not be confirmed yet: then the controller may know this
+    // host by the other key.
+    let mut confirmed = false;
+    if answer.is_err() {
+        if let Ok(Some(next)) = keys::next_key(&state_dir) {
+            if let Ok(taken) = keys::ask(&endpoint, &next, &next, &node_id, &token).await {
+                keys::keep(&state_dir, &next)?;
+                confirmed = true;
+                answer = Ok(taken);
+            }
+        }
+    }
+    let (resp, offered) = answer?;
 
     grpc::atomic_write_secret(
         &state_dir.join("node.token"),
         resp.node_security_token.as_bytes(),
     )?;
+    // Otherwise the file stays for the next rotation, which removes it.
+    if confirmed {
+        keys::forget_next_key(&state_dir);
+    }
     super::pinned_keys::take_at_renewal(&state_dir, offered.as_deref());
+    keys::prune_archive(&state_dir);
 
     Ok(resp
         .expires_at

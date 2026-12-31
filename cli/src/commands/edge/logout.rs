@@ -5,7 +5,7 @@
 //!
 //! Logout means logout: the whole `~/.aegis/edge` directory (or the override
 //! supplied via `--state-dir`) is removed, not just a hand-picked subset of
-//! credential files. Leaving `aegis-config.yaml` or `node.pub` behind would
+//! credential files. Leaving `aegis-config.yaml` or `node.key.pub` behind would
 //! pin the next enrollment to the previous (orphaned) `spec.node.id`, which
 //! defeats the purpose of logging out.
 //!

@@ -256,6 +256,13 @@ fn map_attest_status(status: Status) -> anyhow::Error {
     }
 }
 
+/// The controller knows the node by another key than the one it was shown. The
+/// enrollment token was not used, so a host that has two keys can show the
+/// other one.
+#[derive(Debug, thiserror::Error)]
+#[error("ChallengeNode rejected bootstrap_proof (FailedPrecondition): {0}")]
+pub struct HeldByAnotherKey(String);
+
 /// Translate a tonic `Status` returned by `ChallengeNode` into a
 /// user-friendly `anyhow::Error`. Bootstrap-proof validation failures
 /// (expired token, already-redeemed jti, audience mismatch) surface as
@@ -263,7 +270,8 @@ fn map_attest_status(status: Status) -> anyhow::Error {
 /// distinguish the cases without re-examining server logs.
 fn map_challenge_status(status: Status) -> anyhow::Error {
     match status.code() {
-        tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition => anyhow!(
+        tonic::Code::FailedPrecondition => HeldByAnotherKey(status.message().to_string()).into(),
+        tonic::Code::InvalidArgument => anyhow!(
             "ChallengeNode rejected bootstrap_proof ({:?}): {}",
             status.code(),
             status.message()

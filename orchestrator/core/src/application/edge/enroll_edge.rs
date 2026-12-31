@@ -13,8 +13,9 @@ use std::sync::Arc;
 
 use crate::domain::cluster::NodePeerStatus;
 use crate::domain::edge::{
-    EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EnrollmentTokenClaims,
-    EnrollmentTokenError, EnrollmentTokenRepository, NodeHeldByAnotherKey,
+    EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeStatus,
+    EnrollmentTokenClaims, EnrollmentTokenError, EnrollmentTokenRepository, KeyRevoked,
+    NodeHeldByAnotherKey,
 };
 use crate::domain::secrets::SecretStore;
 use crate::domain::shared_kernel::{NodeId, TenantId};
@@ -34,11 +35,13 @@ pub enum EnrollEdgeError {
     #[error("invalid tenant id: {0}")]
     InvalidTenant(String),
     /// ADR-117 clause 4 (ITEM-1474): the `node_id` is already enrolled under
-    /// another tenant. A node changes tenant only by being revoked first.
+    /// another tenant. A node never changes its tenant.
     #[error("node already enrolled under another tenant")]
     NodeEnrolledToAnotherTenant,
     #[error(transparent)]
     NodeHeld(#[from] NodeHeldByAnotherKey),
+    #[error(transparent)]
+    KeyRevoked(#[from] KeyRevoked),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -103,9 +106,14 @@ impl EnrollEdgeService {
         // A node_id bound to one tenant is never rebound to another by a
         // fresh enrollment (ITEM-1474): the other tenant would receive the
         // edge's tool calls. Checked before the token is redeemed, so a
-        // refused enrollment consumes nothing. Same-tenant re-enrollment
-        // (reinstall, key loss) stays allowed, for a machine that runs builds
-        // once it is revoked. The store checks that again as it writes.
+        // refused enrollment consumes nothing. Same-tenant re-enrollment stays
+        // allowed, with another key only where neither machine runs builds. A
+        // revoked node is enrolled by no key. The store checks both again as it
+        // writes.
+        let status = self.edge_repo.edge_status(&node_id).await?;
+        if matches!(status, Some(EdgeStatus::Revoked { .. })) {
+            return Err(KeyRevoked.into());
+        }
         if let Some(existing) = self.edge_repo.get(&node_id).await? {
             if existing.tenant_id.as_str() != tenant_id.as_str() {
                 return Err(EnrollEdgeError::NodeEnrolledToAnotherTenant);
@@ -223,6 +231,8 @@ mod tests {
         runs_builds: Mutex<bool>,
         /// The row `get` answers: an edge already enrolled before this call.
         preexisting: Option<crate::domain::edge::EdgeDaemon>,
+        /// Every node was revoked.
+        revoked: bool,
     }
 
     #[async_trait]
@@ -253,6 +263,19 @@ mod tests {
             _node_id: &NodeId,
         ) -> anyhow::Result<Option<crate::domain::edge::EdgeDaemon>> {
             Ok(self.preexisting.clone())
+        }
+        async fn edge_status(
+            &self,
+            _: &NodeId,
+        ) -> anyhow::Result<Option<crate::domain::edge::EdgeStatus>> {
+            use crate::domain::edge::EdgeStatus;
+            let enrolled = self.preexisting.as_ref().map(|_| EdgeStatus::Enrolled);
+            let at = chrono::Utc::now();
+            Ok(if self.revoked {
+                Some(EdgeStatus::Revoked { at })
+            } else {
+                enrolled
+            })
         }
         async fn list_by_tenant(
             &self,
@@ -645,12 +668,46 @@ mod tests {
                 Ok(_) => assert!(same),
                 Err(refused) => {
                     let refused = refused.to_string();
-                    for part in ["another key", "Revoke it", "--force", "pin"] {
+                    for part in ["another key", "Revoke it", "aegis edge logout", "group"] {
                         assert!(refused.contains(part), "{refused}");
                     }
                 }
             }
         }
+    }
+
+    /// A host that was revoked is told how to come back, and its token is not
+    /// used up.
+    #[tokio::test]
+    async fn a_revoked_node_is_enrolled_by_no_key() {
+        let edge_repo = std::sync::Arc::new(CapturingEdgeRepo {
+            revoked: true,
+            ..Default::default()
+        });
+        let token_repo = std::sync::Arc::new(AcceptOnceTokenRepo {
+            called: StdMutex::new(false),
+        });
+        let svc = EnrollEdgeService::new(
+            edge_repo.clone(),
+            token_repo.clone(),
+            std::sync::Arc::new(AlwaysVerifyStore),
+            "transit/keys/test".into(),
+            "issuer.test".into(),
+        );
+        let refused = svc
+            .enroll(
+                &enrollment_jwt("t-owner"),
+                NodeId::new(),
+                vec![2u8; 32],
+                EdgeCapabilities::default(),
+            )
+            .await
+            .map(|_| ())
+            .expect_err("a revoked node")
+            .to_string();
+        assert!(refused.contains("aegis edge logout"), "{refused}");
+        assert!(edge_repo.last.lock().await.is_none());
+        assert!(!*token_repo.called.lock().unwrap());
     }
 
     /// Re-enrolling an edge under the tenant that already owns it stays allowed.

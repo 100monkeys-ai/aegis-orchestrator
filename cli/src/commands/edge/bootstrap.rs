@@ -4,7 +4,6 @@
 
 use anyhow::{Context, Result};
 use base64::Engine;
-use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -121,7 +120,8 @@ pub(crate) enum ConflictResolution {
 ///
 /// Decision matrix (per ADR-117 §"Bootstrap on first enrollment"):
 ///
-/// * `--force`           → always Overwrite.
+/// * `--force`           → always Overwrite. The key is replaced only when it
+///   cannot be used (see [`run_bootstrap`]).
 /// * `--keep-existing`   → Reuse if `is_reuse_safe`; error otherwise.
 /// * `--non-interactive` (or no flags — interactive TUI is not yet
 ///   implemented, so the default conservative path is non-interactive) →
@@ -163,14 +163,14 @@ pub(crate) fn resolve_conflict(
     if policy.non_interactive {
         anyhow::bail!(
             "{} already exists at {}; --non-interactive run cannot prompt — \
-             pass --force to overwrite or --keep-existing to reuse",
+             pass --force to enroll again or --keep-existing to keep this enrollment",
             artifact,
             path.display()
         )
     } else {
         anyhow::bail!(
             "{} already exists at {}; interactive prompts are not yet implemented \
-             — pass --force to overwrite or --keep-existing to reuse",
+             — pass --force to enroll again or --keep-existing to keep this enrollment",
             artifact,
             path.display()
         )
@@ -204,42 +204,35 @@ pub async fn run_bootstrap(
 
     // Without a node.token this host is not enrolled: a key or a config here
     // was left by a try that did not finish, and this one goes on with it.
-    // One that is enrolled keeps its key and config until the controller has
-    // answered; what `--force` replaces is stored then (`replace_identity`).
+    // One that is enrolled keeps its config until the controller has answered;
+    // the one `--force` writes is stored then (`replace_config`).
     let enrolled = plan.state_dir.join("node.token").exists();
     let policy = &BootstrapPolicy {
         keep_existing: policy.keep_existing || (!policy.force && !enrolled),
         ..policy.clone()
     };
 
+    // The controller knows a host by its key, so a key that can be used is
+    // kept, with `--force` too. Any other is replaced here, before the
+    // controller is asked: the key on disk is always the one the host shows.
     let key_path = plan.state_dir.join("node.key");
+    let usable = holds_key(&key_path)?;
     if key_path.exists() {
-        let key_path_for_check = key_path.clone();
-        let resolution = resolve_conflict(policy, "node.key", &key_path, || {
-            // Reuse-safety check: the existing key file must be a valid
-            // 32-byte Ed25519 seed. A truncated / corrupt file would cause
-            // the daemon to fail at every connect — error early instead.
-            let bytes = fs::read(&key_path_for_check)
-                .with_context(|| format!("read existing {}", key_path_for_check.display()))?;
-            if bytes.len() != 32 {
-                anyhow::bail!(
-                    "existing node.key is {} bytes, expected 32 (Ed25519 seed)",
-                    bytes.len()
-                );
-            }
+        resolve_conflict(policy, "node.key", &key_path, || {
+            anyhow::ensure!(
+                usable,
+                "existing node.key is not 32 bytes long (Ed25519 seed)"
+            );
             Ok(())
         })?;
-        if resolution == ConflictResolution::Overwrite && !enrolled {
-            generate_ed25519_keypair(&key_path)?;
-        }
-    } else {
+    }
+    if !usable {
         generate_ed25519_keypair(&key_path)?;
     }
 
     // Persist the enrollment token.
     let token_path = plan.state_dir.join("enrollment.jwt");
-    fs::write(&token_path, token).with_context(|| format!("write {}", token_path.display()))?;
-    set_file_perms(&token_path, 0o600)?;
+    super::grpc::atomic_write_secret(&token_path, token.as_bytes())?;
 
     // Emit a minimal or annotated config if missing — or, if present,
     // consult policy to decide whether to overwrite or reuse.
@@ -364,16 +357,14 @@ fn write_config(cfg_path: &Path, endpoint: &str, node_id: &str, minimal: bool) -
     super::grpc::atomic_write_secret(cfg_path, body.as_bytes())
 }
 
-/// Store the key and the config of a host that was enrolled and has enrolled
-/// again with `--force`, once the controller has taken `key`.
-pub(super) fn replace_identity(
+/// Store the config of a host that was enrolled and has enrolled again with
+/// `--force`, once the controller's answer has passed every check.
+pub(super) fn replace_config(
     state_dir: &Path,
-    key: &SigningKey,
     endpoint: &str,
     node_id: &str,
     minimal: bool,
 ) -> Result<()> {
-    store_keypair(&state_dir.join("node.key"), key)?;
     let cfg_path = state_dir.join("aegis-config.yaml");
     write_config(&cfg_path, endpoint, node_id, minimal)
 }
@@ -460,34 +451,32 @@ fn extract_cep_claim(token: &str) -> Result<String> {
     Ok(c.cep)
 }
 
-fn generate_ed25519_keypair(path: &Path) -> Result<()> {
-    store_keypair(path, &super::grpc::generate_signing_key())
+/// Whether the file at `path` holds a key: an Ed25519 seed of 32 bytes. One
+/// that is there and cannot be read is an error, so that it is not replaced.
+fn holds_key(path: &Path) -> Result<bool> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes.len() == 32),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("read existing {}", path.display())),
+    }
 }
 
-fn store_keypair(path: &Path, signing_key: &SigningKey) -> Result<()> {
+fn generate_ed25519_keypair(path: &Path) -> Result<()> {
+    let signing_key = super::grpc::generate_signing_key();
     super::grpc::atomic_write_secret(path, &signing_key.to_bytes())?;
     let pub_bytes = signing_key.verifying_key().to_bytes();
-    let pub_path = path.with_extension("pub");
+    // `node.key.pub`, the file a rotation replaces.
+    let pub_path = path.with_extension("key.pub");
     fs::write(&pub_path, pub_bytes)
         .with_context(|| format!("write pubkey to {}", pub_path.display()))?;
     Ok(())
 }
 
 #[cfg(unix)]
-fn set_file_perms(path: &Path, mode: u32) -> Result<()> {
+fn set_dir_perms(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let perms = fs::Permissions::from_mode(mode);
     fs::set_permissions(path, perms)?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_dir_perms(path: &Path, mode: u32) -> Result<()> {
-    set_file_perms(path, mode)
-}
-
-#[cfg(not(unix))]
-fn set_file_perms(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
 
@@ -543,22 +532,36 @@ mod policy_tests {
     }
 
     #[test]
-    fn force_overwrites_existing_node_key() {
-        // Regression: prior code silently reused any node.key on disk because
-        // the `--force` flag was never read. With wiring, a 32-byte placeholder
-        // key must be replaced by a fresh one.
+    fn force_replaces_only_a_key_that_cannot_be_used() {
+        for (existing, kept) in [(vec![7u8; 32], true), (vec![7u8; 16], false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            write_existing_key(tmp.path(), &existing);
+            let policy = BootstrapPolicy {
+                force: true,
+                ..Default::default()
+            };
+            run_with_policy(tmp.path(), policy, &make_token("controller.example:443"))
+                .expect("--force must succeed when artifacts exist");
+            let after = fs::read(tmp.path().join("node.key")).unwrap();
+            assert_eq!(after.len(), 32);
+            assert_eq!(after == existing, kept);
+        }
+    }
+
+    /// The token is written to a file of its own and moved into place, so a
+    /// file that was there before never holds it.
+    #[test]
+    fn the_enrollment_token_is_stored_as_a_new_file() {
         let tmp = tempfile::tempdir().unwrap();
-        let placeholder = [0u8; 32];
-        write_existing_key(tmp.path(), &placeholder);
-        let policy = BootstrapPolicy {
-            force: true,
-            ..Default::default()
-        };
-        run_with_policy(tmp.path(), policy, &make_token("controller.example:443"))
-            .expect("--force must succeed when artifacts exist");
-        let after = fs::read(tmp.path().join("node.key")).unwrap();
-        assert_eq!(after.len(), 32);
-        assert_ne!(after, placeholder, "--force must replace the existing key");
+        let stored = tmp.path().join("enrollment.jwt");
+        let earlier = tmp.path().join("earlier");
+        fs::write(&stored, "earlier").unwrap();
+        fs::hard_link(&stored, &earlier).unwrap();
+
+        let token = make_token("controller.example:443");
+        run_with_policy(tmp.path(), BootstrapPolicy::default(), &token).unwrap();
+        assert_eq!(fs::read_to_string(&stored).unwrap(), token);
+        assert_eq!(fs::read_to_string(&earlier).unwrap(), "earlier");
     }
 
     #[test]

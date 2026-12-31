@@ -18,7 +18,8 @@
 //! a daemon host is a spoke of several hubs, once per hub, and never of
 //! itself (migration 072); and a hub ring (ADR-157 Update R1 to R6) is
 //! declared only with trust provisioned ahead, heals past its grace,
-//! restores past its hold, and keeps each move sealed and audited.
+//! restores past its hold, and keeps each move sealed and audited; and a
+//! change of an edge group writes only what it was given.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,11 +27,15 @@ use std::sync::Arc;
 use aegis_orchestrator_core::application::edge::fleet::resolver::{
     EdgeFleetResolver, ResolvedHost,
 };
+use aegis_orchestrator_core::application::edge::manage_groups::{
+    ManageGroupError, ManageGroupsService,
+};
 use aegis_orchestrator_core::application::edge::manage_rings::{ManageRingsService, RingError};
 use aegis_orchestrator_core::application::edge::manage_spokes::{ManageSpokesService, SpokeError};
 use aegis_orchestrator_core::domain::cluster::NodePeerStatus;
 use aegis_orchestrator_core::domain::edge::{
-    EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeTarget,
+    EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeGroupId,
+    EdgeSelector, EdgeTarget,
 };
 use aegis_orchestrator_core::domain::edge_ring::{
     HubRingDeclaration, HubRingRepository, MoveReason, RingRepoError,
@@ -445,6 +450,145 @@ async fn a_daemon_host_is_a_spoke_of_several_hubs_once_per_hub_and_never_of_itse
         .await
         .unwrap();
     assert_eq!(repo.get(&a, &other.id).await.unwrap().unwrap().daemon, None);
+    db.remove().await;
+}
+
+fn groups(db: &TestDb) -> ManageGroupsService {
+    ManageGroupsService::new(Arc::new(PgEdgeGroupRepository::new(db.pool.clone())))
+}
+
+/// Return once a statement on this database waits for a lock.
+async fn waiting_for_a_lock(pool: &PgPool) {
+    for _ in 0..400 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read what waits");
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("no statement waits for a lock");
+}
+
+/// A rename leaves the members as they are when it is written, not as they
+/// were when it began.
+#[tokio::test]
+async fn a_rename_brings_no_member_back() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let a = tenant("a");
+    let (stays, leaves) = (NodeId::new(), NodeId::new());
+    let groups = groups(&db);
+    let group = groups
+        .create(
+            a.clone(),
+            "builders".into(),
+            EdgeSelector::default(),
+            vec![stays, leaves],
+            "user-a".into(),
+        )
+        .await
+        .expect("store a group");
+
+    // The rename reads the group, and waits to write until this has.
+    let mut other = db.pool.begin().await.expect("begin");
+    sqlx::query(
+        "UPDATE edge_groups SET pinned_members = array_remove(pinned_members, $1::uuid)
+         WHERE id = $2",
+    )
+    .bind(leaves.0)
+    .bind(group.id.0)
+    .execute(&mut *other)
+    .await
+    .expect("take a member out");
+    let release = async {
+        waiting_for_a_lock(&db.pool).await;
+        other.commit().await.expect("commit without the member");
+    };
+    let rename = groups.amend(&a, group.id, Some("runners".into()), None, None);
+    let (renamed, ()) = tokio::join!(rename, release);
+
+    let renamed = renamed.expect("rename the group");
+    let stored = groups.get(&a, group.id).await.expect("read the group");
+    for (what, group) in [("answered", renamed), ("stored", stored)] {
+        assert_eq!(group.name, "runners", "{what}");
+        assert_eq!(group.pinned_members, vec![stays], "{what}");
+    }
+    db.remove().await;
+}
+
+#[tokio::test]
+async fn a_group_change_writes_each_part_it_is_given_and_leaves_the_rest() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (a, b) = (tenant("a"), tenant("b"));
+    let (first, second) = (NodeId::new(), NodeId::new());
+    let groups = groups(&db);
+    let create = |name: &str| {
+        groups.create(
+            a.clone(),
+            name.to_string(),
+            EdgeSelector::default(),
+            vec![first],
+            "user-a".into(),
+        )
+    };
+    let id = create("builders").await.expect("store a group").id;
+    create("others").await.expect("store another group");
+    let linux = EdgeSelector {
+        os: Some("linux".into()),
+        ..EdgeSelector::default()
+    };
+
+    let selected = groups
+        .amend(&a, id, None, Some(linux.clone()), None)
+        .await
+        .expect("change the selector");
+    assert_eq!(selected.name, "builders");
+    assert_eq!(selected.selector, linux);
+    assert_eq!(selected.pinned_members, vec![first]);
+
+    let pinned = groups
+        .amend(&a, id, None, None, Some(vec![second]))
+        .await
+        .expect("change the members");
+    assert_eq!(pinned.selector, linux);
+    assert_eq!(pinned.pinned_members, vec![second]);
+
+    let emptied = groups
+        .amend(&a, id, None, None, Some(Vec::new()))
+        .await
+        .expect("take every member out");
+    assert!(emptied.pinned_members.is_empty());
+
+    let taken = groups
+        .amend(&a, id, Some("others".into()), None, None)
+        .await;
+    assert!(matches!(taken, Err(ManageGroupError::Exists)), "{taken:?}");
+    let foreign = groups.amend(&b, id, Some("mine".into()), None, None).await;
+    assert!(
+        matches!(foreign, Err(ManageGroupError::CrossTenant)),
+        "{foreign:?}"
+    );
+    let unknown = groups
+        .amend(&a, EdgeGroupId::new(), Some("none".into()), None, None)
+        .await;
+    assert!(
+        matches!(unknown, Err(ManageGroupError::NotFound)),
+        "{unknown:?}"
+    );
+
+    let stored = groups.get(&a, id).await.expect("read the group");
+    assert_eq!(stored.name, "builders");
+    assert_eq!(stored.selector, linux);
+    assert!(stored.pinned_members.is_empty());
     db.remove().await;
 }
 

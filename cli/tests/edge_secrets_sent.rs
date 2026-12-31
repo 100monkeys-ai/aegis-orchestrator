@@ -137,18 +137,16 @@ async fn a_workspace_can_tell_which_secrets_a_lost_machine_was_sent() {
     }
     assert_eq!(log.sent(&tenant, &host).await.unwrap(), sent);
 
-    // Enrolled anew, for another workspace: what is sent to the machine under
-    // its earlier enrolment is recorded for neither.
-    let mut anew = edge.clone();
-    anew.tenant_id = other.clone();
-    anew.enrolled_at = Utc::now();
+    // Enrolled anew, as another node of another workspace: what is sent to the
+    // machine under its earlier enrolment is recorded for neither.
+    let anew = edge_of(&other);
     edges.upsert(&anew).await.expect("enroll anew");
     assert!(log.sending(&enrolled, None, &both).await.is_err());
-    assert!(log.sent(&other, &host).await.unwrap().is_empty());
+    assert!(log.sent(&other, &anew.node_id).await.unwrap().is_empty());
     assert_eq!(log.sent(&tenant, &host).await.unwrap(), sent);
     let its_own = log.sending(&anew.enrolment(), None, &again).await;
     its_own.unwrap();
-    assert_eq!(log.sent(&other, &host).await.unwrap().len(), 1);
+    assert_eq!(log.sent(&other, &anew.node_id).await.unwrap().len(), 1);
 
     db.remove().await;
 }

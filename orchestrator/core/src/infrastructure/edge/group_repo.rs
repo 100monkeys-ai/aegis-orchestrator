@@ -11,7 +11,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::domain::edge::{
-    EdgeGroup, EdgeGroupId, EdgeGroupRepoError, EdgeGroupRepository, EdgeSelector,
+    EdgeGroup, EdgeGroupChange, EdgeGroupId, EdgeGroupRepoError, EdgeGroupRepository, EdgeSelector,
 };
 use crate::domain::shared_kernel::{NodeId, TenantId};
 
@@ -146,6 +146,45 @@ impl EdgeGroupRepository for PgEdgeGroupRepository {
         match res {
             Ok(r) if r.rows_affected() == 0 => Err(EdgeGroupRepoError::NotFound),
             Ok(_) => Ok(()),
+            Err(e) if is_unique_violation(&e) => Err(EdgeGroupRepoError::GroupExists),
+            Err(e) => Err(EdgeGroupRepoError::Other(e.into())),
+        }
+    }
+
+    async fn amend(
+        &self,
+        id: &EdgeGroupId,
+        change: &EdgeGroupChange,
+    ) -> Result<EdgeGroup, EdgeGroupRepoError> {
+        let selector_json = change
+            .selector
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| EdgeGroupRepoError::Other(e.into()))?;
+        let pinned: Option<Vec<Uuid>> = change
+            .pinned_members
+            .as_ref()
+            .map(|members| members.iter().map(|n| n.0).collect());
+        let res = sqlx::query(
+            r#"
+            UPDATE edge_groups
+            SET name = COALESCE($2::text, name),
+                selector_json = COALESCE($3::jsonb, selector_json),
+                pinned_members = COALESCE($4::uuid[], pinned_members)
+            WHERE id = $1
+            RETURNING *
+            "#,
+        )
+        .bind(id.0)
+        .bind(change.name.as_deref())
+        .bind(selector_json)
+        .bind(pinned)
+        .fetch_optional(&self.pool)
+        .await;
+        match res {
+            Ok(Some(row)) => row_to_group(&row),
+            Ok(None) => Err(EdgeGroupRepoError::NotFound),
             Err(e) if is_unique_violation(&e) => Err(EdgeGroupRepoError::GroupExists),
             Err(e) => Err(EdgeGroupRepoError::Other(e.into())),
         }

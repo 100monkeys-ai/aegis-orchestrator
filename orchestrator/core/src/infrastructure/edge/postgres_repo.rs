@@ -10,7 +10,7 @@ use sqlx::Row;
 use crate::domain::cluster::NodePeerStatus;
 use crate::domain::edge::{
     EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeStatus,
-    NodeHeldByAnotherKey,
+    KeyRevoked, NodeHeldByAnotherKey,
 };
 use crate::domain::edge_enrollment::TokenIssuedBy;
 use crate::domain::shared_kernel::{NodeId, TenantId};
@@ -77,7 +77,8 @@ pub async fn revoke_tenant_edges(
 /// Whether `edge` is the machine that its node is enrolled as, by its key. The
 /// enrollments of one node take turns from here to their commit, also while
 /// the node has no row yet. Refused where another key holds the node and
-/// either of the two machines is for builds.
+/// either of the two machines is for builds, and for every key where the node
+/// was revoked, in whichever workspace that was.
 async fn is_the_enrolled_machine(
     conn: &mut sqlx::PgConnection,
     edge: &EdgeDaemon,
@@ -87,18 +88,20 @@ async fn is_the_enrolled_machine(
         .bind(format!("edge-enrollment:{}", edge.node_id.0))
         .execute(&mut *conn)
         .await?;
-    let enrolled: Option<(Vec<u8>, bool)> = sqlx::query_as(
-        "SELECT public_key, runs_builds FROM edge_daemons \
-         WHERE node_id = $1 AND tenant_id = $2 AND revoked_at IS NULL FOR UPDATE",
+    let known: Option<(Vec<u8>, bool, bool)> = sqlx::query_as(
+        "SELECT public_key, runs_builds, revoked_at IS NOT NULL FROM edge_daemons \
+         WHERE node_id = $1 AND (tenant_id = $2 OR revoked_at IS NOT NULL) FOR UPDATE",
     )
     .bind(edge.node_id.0)
     .bind(edge.tenant_id.as_str())
     .fetch_optional(&mut *conn)
     .await?;
-    match enrolled {
-        Some((key, _)) if key == edge.public_key => Ok(true),
-        Some((_, ran_builds)) if runs_builds || ran_builds => Err(NodeHeldByAnotherKey.into()),
-        _ => Ok(false),
+    match known {
+        None => Ok(false),
+        Some((_, _, true)) => Err(KeyRevoked.into()),
+        Some((key, _, _)) if key == edge.public_key => Ok(true),
+        Some((_, ran_builds, _)) if runs_builds || ran_builds => Err(NodeHeldByAnotherKey.into()),
+        Some(_) => Ok(false),
     }
 }
 
@@ -207,13 +210,11 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
                 enrolled_by = EXCLUDED.enrolled_by,
                 enrolled_door = EXCLUDED.enrolled_door,
                 runs_builds = EXCLUDED.runs_builds,
-                enrolled_at = CASE WHEN edge_daemons.revoked_at IS NULL
-                                    AND edge_daemons.public_key = EXCLUDED.public_key
+                enrolled_at = CASE WHEN edge_daemons.public_key = EXCLUDED.public_key
                                    THEN edge_daemons.enrolled_at
-                                   ELSE EXCLUDED.enrolled_at END,
-                revoked_at = NULL
+                                   ELSE EXCLUDED.enrolled_at END
             WHERE edge_daemons.tenant_id = EXCLUDED.tenant_id
-               OR edge_daemons.revoked_at IS NOT NULL
+              AND edge_daemons.revoked_at IS NULL
             "#,
         )
         .bind(edge.node_id.0)
@@ -230,24 +231,16 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
         .bind(runs_builds)
         .execute(&mut *tx)
         .await?;
-        // An edge's tenant is immutable while it is enrolled (ITEM-1474): a
-        // conflicting row owned by another tenant is left untouched and the
-        // write is refused. A revoked edge's node may be enrolled afresh, as
-        // before revoke kept the row. No edge is written under a deleted
-        // tenant (ITEM-12: a deleted team's enrolment tokens enrol nothing).
+        // An edge's tenant is immutable (ITEM-1474): a conflicting row owned by
+        // another tenant is left untouched and the write is refused, as it is
+        // for a revoked edge. No edge is written under a deleted tenant
+        // (ITEM-12: a deleted team's enrolment tokens enrol nothing).
         if result.rows_affected() == 0 {
             anyhow::bail!(
                 "edge {} is enrolled under another tenant, or its tenant is deleted; refusing",
                 edge.node_id.0
             );
         }
-        // A fresh enrolment (a new one-use token) lifts a revocation, and the
-        // node-wide blacklist entry with it; a rotated-out token stays
-        // blacklisted until it expires.
-        sqlx::query("DELETE FROM edge_token_blacklist WHERE token_id = $1")
-            .bind(node_blacklist_id(&edge.node_id))
-            .execute(&mut *tx)
-            .await?;
         if !same_machine {
             unpin(&mut tx, edge).await?;
         }

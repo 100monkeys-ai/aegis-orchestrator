@@ -12,10 +12,13 @@
 //! ~/.aegis/edge/
 //!   node.key             32-byte Ed25519 secret (mode 0600)
 //!   node.key.pub         32-byte Ed25519 public (informational)
+//!   node.key.next        the key of a rotation that is not confirmed yet (0600)
 //!   node.token           NodeSecurityToken (RS256 JWT)
 //!   enrollment.jwt       one-time enrollment JWT (removed once enrolled)
 //!   aegis-config.yaml    NodeConfig manifest (controller endpoint lives here)
 //!   archive/             rotated-out keypairs awaiting --keep-old expiry
+//!   keep-old             the --keep-old of the last rotation
+//!   .lock                held by the command that changes the key or the token
 //! ```
 
 use anyhow::{anyhow, Context, Result};
@@ -24,6 +27,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use prost::Message;
 use rand_core::OsRng;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -339,23 +343,77 @@ pub fn generate_signing_key() -> SigningKey {
     SigningKey::generate(&mut csprng)
 }
 
-/// Atomically write `bytes` to `path` with mode 0600. Same-directory tempfile
-/// + `rename` guarantees there is never a window where neither file exists.
+/// Atomically write `bytes` to `path` with mode 0600. A tempfile in the same
+/// directory and a `rename` guarantee there is never a window where neither
+/// file exists. The bytes are on the disk before the rename, and the rename is
+/// before this answers. A write that fails leaves no tempfile, and one that a
+/// crash left is removed by the next write.
 pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| anyhow!("path has no parent: {}", path.display()))?;
     fs::create_dir_all(dir).with_context(|| format!("mkdir -p {}", dir.display()))?;
+    remove_unfinished(dir);
     let tmp = dir.join(format!(
         ".{}.tmp-{}",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("aegis"),
-        std::process::id()
+        uuid::Uuid::new_v4()
     ));
-    fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
-    set_file_perms(&tmp, 0o600)?;
-    fs::rename(&tmp, path)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    let stored = create_secret(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, path))
+        .and_then(|()| sync_dir(dir));
+    if stored.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    stored.with_context(|| format!("write {}", path.display()))
+}
+
+/// Remove the tempfiles of [`atomic_write_secret`] that a crash left in `dir`.
+/// One younger than ten minutes may belong to a write that is under way.
+fn remove_unfinished(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let unfinished = name
+            .to_str()
+            .filter(|name| name.starts_with('.'))
+            .and_then(|name| name.rsplit_once(".tmp-"))
+            .is_some_and(|(_, id)| uuid::Uuid::parse_str(id).is_ok());
+        let age = || entry.metadata().ok()?.modified().ok()?.elapsed().ok();
+        if unfinished && age().is_some_and(|age| age > Duration::from_secs(600)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Put the names in `dir` on the disk, where its file system can do that.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
+    match fs::File::open(dir)?.sync_all() {
+        Err(e) if matches!(e.kind(), InvalidInput | Unsupported) => Ok(()),
+        synced => synced,
+    }
+}
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Create the file a secret is written to, which only its owner can open.
+/// Fails where a file is there already.
+fn create_secret(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 #[cfg(unix)]
@@ -427,6 +485,55 @@ pub async fn call_rotate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_file_is_created_for_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = create_secret(&dir.path().join("secret")).unwrap();
+        let mode = file.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_secret_that_cannot_be_stored_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("taken");
+        fs::create_dir(&path).unwrap();
+        atomic_write_secret(&path, b"secret").unwrap_err();
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["taken"]);
+    }
+
+    /// A crash can leave the file a secret was being written to. The next write
+    /// removes it, and leaves the one that another command is writing now.
+    #[test]
+    fn a_write_removes_what_a_crash_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let unfinished = || {
+            let name = format!(".node.key.tmp-{}", uuid::Uuid::new_v4());
+            let path = dir.path().join(name);
+            fs::write(&path, b"secret").unwrap();
+            path
+        };
+        let (left, under_way) = (unfinished(), unfinished());
+        let other = dir.path().join(".other.tmp-file");
+        fs::write(&other, b"not ours").unwrap();
+        for path in [&left, &other] {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+                .unwrap();
+        }
+
+        atomic_write_secret(&dir.path().join("node.token"), b"token").unwrap();
+        assert!(!left.exists());
+        assert!(under_way.exists());
+        assert!(other.exists());
+    }
 
     #[test]
     fn parse_duration_supports_common_units() {

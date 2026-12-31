@@ -6,7 +6,7 @@ use chrono::Utc;
 use std::sync::Arc;
 
 use crate::domain::edge::{
-    EdgeGroup, EdgeGroupId, EdgeGroupRepoError, EdgeGroupRepository, EdgeSelector,
+    EdgeGroup, EdgeGroupChange, EdgeGroupId, EdgeGroupRepoError, EdgeGroupRepository, EdgeSelector,
 };
 use crate::domain::shared_kernel::{NodeId, TenantId};
 
@@ -94,19 +94,6 @@ impl ManageGroupsService {
         self.repo.get(&id).await?.ok_or(ManageGroupError::NotFound)
     }
 
-    pub async fn update(
-        &self,
-        tenant: &TenantId,
-        mut group: EdgeGroup,
-    ) -> Result<EdgeGroup, ManageGroupError> {
-        if &group.tenant_id != tenant {
-            return Err(ManageGroupError::CrossTenant);
-        }
-        group.tenant_id = tenant.clone();
-        self.repo.update(&group).await?;
-        Ok(group)
-    }
-
     /// Changes the tenant's group `id`: its name, selector and pinned
     /// members, each only when given.
     pub async fn amend(
@@ -117,17 +104,13 @@ impl ManageGroupsService {
         selector: Option<EdgeSelector>,
         pinned: Option<Vec<NodeId>>,
     ) -> Result<EdgeGroup, ManageGroupError> {
-        let mut group = self.get(tenant, id).await?;
-        if let Some(name) = name {
-            group.name = name;
-        }
-        if let Some(selector) = selector {
-            group.selector = selector;
-        }
-        if let Some(pinned) = pinned {
-            group.pinned_members = pinned;
-        }
-        self.update(tenant, group).await
+        self.get(tenant, id).await?;
+        let change = EdgeGroupChange {
+            name,
+            selector,
+            pinned_members: pinned,
+        };
+        Ok(self.repo.amend(&id, &change).await?)
     }
 
     pub async fn delete(&self, tenant: &TenantId, id: EdgeGroupId) -> Result<(), ManageGroupError> {
