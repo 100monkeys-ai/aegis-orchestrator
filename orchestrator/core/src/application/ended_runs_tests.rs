@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use uuid::Uuid;
 
-use super::ended_runs::{EndedRuns, EngineRuns, UnfinishedRuns};
+use super::ended_runs::{EndedRuns, EngineClose, EngineEnd, EngineRun, EngineRuns, UnfinishedRuns};
 use crate::domain::events::WorkflowEvent;
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
 use crate::domain::repository::WorkflowExecutionRepository;
@@ -48,24 +48,34 @@ impl UnfinishedRuns for Asked {
 
 /// What the engine says of a run; `None` is an engine that does not answer.
 #[derive(Default)]
-struct Engine(Mutex<HashMap<Uuid, Option<bool>>>);
+struct Engine(Mutex<HashMap<Uuid, Option<EngineRun>>>);
 
 impl Engine {
-    fn says(&self, run: ExecutionId, open: Option<bool>) {
-        self.0.lock().insert(run.0, open);
+    fn says(&self, run: ExecutionId, said: Option<EngineRun>) {
+        self.0.lock().insert(run.0, said);
     }
 }
 
 #[async_trait]
 impl EngineRuns for Engine {
-    async fn is_open(&self, run: ExecutionId) -> anyhow::Result<bool> {
+    async fn run(&self, run: ExecutionId) -> anyhow::Result<EngineRun> {
         self.0
             .lock()
             .get(&run.0)
-            .copied()
+            .cloned()
             .flatten()
             .ok_or_else(|| anyhow::anyhow!("no answer"))
     }
+}
+
+/// A run the engine closed as `close`, for `reason`, and kept nothing else of.
+fn closed(close: EngineClose, reason: Option<&str>) -> Option<EngineRun> {
+    Some(EngineRun::Ended(EngineEnd {
+        close,
+        reason: reason.map(str::to_string),
+        final_blackboard: None,
+        final_output: None,
+    }))
 }
 
 /// An engine that is asked and never answers.
@@ -74,7 +84,7 @@ struct Silent(Mutex<usize>);
 
 #[async_trait]
 impl EngineRuns for Silent {
-    async fn is_open(&self, _: ExecutionId) -> anyhow::Result<bool> {
+    async fn run(&self, _: ExecutionId) -> anyhow::Result<EngineRun> {
         *self.0.lock() += 1;
         std::future::pending().await
     }
@@ -123,21 +133,25 @@ impl World {
         }
     }
 
-    async fn status(&self) -> ExecutionStatus {
+    async fn record(&self) -> WorkflowExecution {
         self.records
             .find_by_id_for_tenant(&self.tenant, self.run)
             .await
             .unwrap()
             .unwrap()
-            .status
+    }
+
+    async fn status(&self) -> ExecutionStatus {
+        self.record().await.status
     }
 }
 
+/// A run the engine does not know at all: nothing says how it ended.
 #[tokio::test]
 async fn a_run_its_engine_ended_without_a_word_is_failed_once_and_says_why() {
     let world = World::new().await;
     let mut events = world.bus.subscribe();
-    world.engine.says(world.run, Some(false));
+    world.engine.says(world.run, Some(EngineRun::Unknown));
 
     world.ended.sweep().await;
     assert_eq!(
@@ -171,16 +185,20 @@ async fn a_run_its_engine_ended_without_a_word_is_failed_once_and_says_why() {
 #[tokio::test]
 async fn an_open_run_and_one_the_engine_does_not_answer_for_are_left_alone() {
     let world = World::new().await;
+    let open = || Some(EngineRun::Open);
+    let gone = || Some(EngineRun::Unknown);
     for answer in [
-        Some(true),
-        Some(true),
+        open(),
+        open(),
         None,
         None,
-        Some(false),
+        gone(),
         None,
-        Some(false),
+        closed(EngineClose::Completed, None),
+        None,
+        gone(),
     ] {
-        world.engine.says(world.run, answer);
+        world.engine.says(world.run, answer.clone());
         world.ended.sweep().await;
         assert_eq!(world.status().await, ExecutionStatus::Running, "{answer:?}");
     }
@@ -213,7 +231,9 @@ async fn an_engine_that_never_answers_ends_the_pass_and_no_run() {
 #[tokio::test]
 async fn a_run_that_reported_its_own_end_keeps_it() {
     let world = World::new().await;
-    world.engine.says(world.run, Some(false));
+    world
+        .engine
+        .says(world.run, closed(EngineClose::Failed, Some("too late")));
     world.ended.sweep().await;
     world
         .listener
@@ -230,4 +250,111 @@ async fn a_run_that_reported_its_own_end_keeps_it() {
     world.ended.sweep().await;
     assert_eq!(world.status().await, ExecutionStatus::Completed);
     assert!(events.try_recv().is_err(), "nothing more is said of it");
+}
+
+/// zaru ITEM-2062: a run that completed while its end was lost is completed
+/// on record, with the blackboard and the output it ended with, and never
+/// failed.
+#[tokio::test]
+async fn a_run_the_engine_completed_is_completed_on_record_with_what_it_ended_with() {
+    let world = World::new().await;
+    let mut events = world.bus.subscribe();
+    world.engine.says(
+        world.run,
+        Some(EngineRun::Ended(EngineEnd {
+            close: EngineClose::Completed,
+            reason: None,
+            final_blackboard: Some(serde_json::json!({"CHECK": {"status": "success"}})),
+            final_output: Some(serde_json::json!({"answer": 42})),
+        })),
+    );
+
+    world.ended.sweep().await;
+    assert_eq!(
+        world.status().await,
+        ExecutionStatus::Running,
+        "its own last word may still be on its way"
+    );
+    world.ended.sweep().await;
+    let record = world.record().await;
+    assert_eq!(record.status, ExecutionStatus::Completed);
+    assert_eq!(
+        record.blackboard.get("CHECK"),
+        Some(&serde_json::json!({"status": "success"}))
+    );
+    assert_eq!(record.final_output, Some(serde_json::json!({"answer": 42})));
+    match events.recv().await.unwrap() {
+        DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionCompleted {
+            execution_id, ..
+        }) => assert_eq!(execution_id, world.run),
+        other => panic!("expected WorkflowExecutionCompleted, got {other:?}"),
+    }
+
+    world.ended.sweep().await;
+    world.ended.sweep().await;
+    assert!(events.try_recv().is_err(), "it ends once");
+}
+
+/// What a reader is told of a run that was stopped from outside it.
+const UNCHECKED: &str =
+    "Some or all of its steps may have finished. Check them before you run it again.";
+
+/// What stands on record, and what is told, of a run the engine closed so.
+async fn recorded(close: EngineClose, reason: Option<&str>) -> (ExecutionStatus, DomainEvent) {
+    let world = World::new().await;
+    let mut events = world.bus.subscribe();
+    world.engine.says(world.run, closed(close, reason));
+    world.ended.sweep().await;
+    world.ended.sweep().await;
+    (world.status().await, events.recv().await.unwrap())
+}
+
+/// Why a run failed, as the event of its end says.
+fn failed_for(told: (ExecutionStatus, DomainEvent)) -> String {
+    match told {
+        (
+            ExecutionStatus::Failed,
+            DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionFailed { reason, .. }),
+        ) => reason,
+        other => panic!("expected a failed run, got {other:?}"),
+    }
+}
+
+/// A run the engine failed fails for the engine's reason, where it holds one.
+#[tokio::test]
+async fn a_run_the_engine_failed_fails_for_the_engines_reason() {
+    let told = recorded(EngineClose::Failed, Some("the check did not pass")).await;
+    assert_eq!(failed_for(told), "the check did not pass");
+    let told = recorded(EngineClose::Failed, None).await;
+    assert_eq!(
+        failed_for(told),
+        format!(
+            "This run failed without reporting its end, and the workflow engine holds no \
+             reason. {UNCHECKED}"
+        )
+    );
+}
+
+/// A run the engine stopped, at its time limit or on somebody's word, is
+/// failed and says which.
+#[tokio::test]
+async fn a_run_the_engine_stopped_is_failed_and_says_which() {
+    let told = recorded(EngineClose::TimedOut, None).await;
+    let said = format!("This run reached its time limit and was stopped. {UNCHECKED}");
+    assert_eq!(failed_for(told), said);
+    let told = recorded(EngineClose::Terminated, Some("maintenance")).await;
+    let said = format!("This run was stopped in the workflow engine: maintenance. {UNCHECKED}");
+    assert_eq!(failed_for(told), said);
+    let told = recorded(EngineClose::Terminated, None).await;
+    let said = format!("This run was stopped in the workflow engine. {UNCHECKED}");
+    assert_eq!(failed_for(told), said);
+}
+
+#[tokio::test]
+async fn a_run_the_engine_cancelled_is_cancelled_on_record() {
+    let (status, told) = recorded(EngineClose::Cancelled, Some("cancelled")).await;
+    assert_eq!(status, ExecutionStatus::Cancelled);
+    let DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionCancelled { .. }) = told else {
+        panic!("expected WorkflowExecutionCancelled, got {told:?}");
+    };
 }

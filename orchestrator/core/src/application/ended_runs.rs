@@ -11,6 +11,11 @@
 //! stands still, and every unfinished one that holds room or whose steps
 //! stopped asking for it, and ends the record of one the engine no longer
 //! runs. What a run's end gives back is given back by that.
+//!
+//! The record ends as the engine closed the run: a run that completed while
+//! its last word was lost is completed on record, never failed (zaru
+//! ITEM-2062). Only a run the engine does not know at all is failed with a
+//! sentence that says nothing told how it ended.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -37,11 +42,45 @@ pub trait UnfinishedRuns: Send + Sync {
     async fn unfinished(&self) -> anyhow::Result<Vec<Uuid>>;
 }
 
-/// Whether the workflow engine still runs a run. An engine that cannot say
-/// is an error, never a run that is gone.
+/// How the workflow engine closed a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineClose {
+    Completed,
+    Failed,
+    Cancelled,
+    /// The engine stopped the run at its time limit.
+    TimedOut,
+    /// Somebody stopped the run in the engine itself.
+    Terminated,
+}
+
+/// The end of a run as the workflow engine holds it: how it closed, why, and
+/// what the run ended with where the engine kept that.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineEnd {
+    pub close: EngineClose,
+    pub reason: Option<String>,
+    pub final_blackboard: Option<serde_json::Value>,
+    pub final_output: Option<serde_json::Value>,
+}
+
+/// What the workflow engine holds of a run.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineRun {
+    /// The engine still runs it.
+    Open,
+    /// The engine closed it, and says how.
+    Ended(EngineEnd),
+    /// The engine has no run by that id.
+    Unknown,
+}
+
+/// What the workflow engine holds of a run. An engine that cannot say, or
+/// whose answer does not say how a closed run ended, is an error, never a run
+/// that is gone.
 #[async_trait]
 pub trait EngineRuns: Send + Sync {
-    async fn is_open(&self, run: ExecutionId) -> anyhow::Result<bool>;
+    async fn run(&self, run: ExecutionId) -> anyhow::Result<EngineRun>;
 }
 
 pub struct EndedRuns {
@@ -77,29 +116,37 @@ impl EndedRuns {
         let before = std::mem::take(&mut *self.gone.lock());
         let mut gone = HashSet::new();
         for run in runs {
-            let asked = self.engine.is_open(ExecutionId(run));
+            let asked = self.engine.run(ExecutionId(run));
             let Ok(answer) = tokio::time::timeout(ANSWER_WITHIN, asked).await else {
                 // The other runs would wait as long, each for nothing.
                 tracing::warn!(execution_id = %run, "the workflow engine does not answer; its runs are asked for in the next pass");
                 break;
             };
-            match answer {
-                Ok(true) => {}
-                Ok(false) if !before.contains(&run) => {
-                    gone.insert(run);
-                }
-                Ok(false) => match self.records.end_without_engine(ExecutionId(run)).await {
-                    Ok(true) => {
-                        tracing::warn!(execution_id = %run, "the workflow engine no longer runs this run; its record was ended");
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        tracing::error!(execution_id = %run, error = %e, "a run the workflow engine no longer runs could not be ended");
-                        gone.insert(run);
-                    }
-                },
+            let ended = match answer {
+                Ok(EngineRun::Open) => continue,
                 Err(e) => {
-                    tracing::warn!(execution_id = %run, error = %e, "the workflow engine did not say whether it runs this run");
+                    tracing::warn!(execution_id = %run, error = %e, "the workflow engine did not say whether it runs this run, or how it ended");
+                    continue;
+                }
+                Ok(_) if !before.contains(&run) => {
+                    gone.insert(run);
+                    continue;
+                }
+                Ok(EngineRun::Unknown) => self.records.end_without_engine(ExecutionId(run)).await,
+                Ok(EngineRun::Ended(end)) => {
+                    self.records
+                        .end_as_engine_closed(ExecutionId(run), &end)
+                        .await
+                }
+            };
+            match ended {
+                Ok(true) => {
+                    tracing::warn!(execution_id = %run, "the workflow engine no longer runs this run; its record was ended");
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::error!(execution_id = %run, error = %e, "a run the workflow engine no longer runs could not be ended");
+                    gone.insert(run);
                 }
             }
         }

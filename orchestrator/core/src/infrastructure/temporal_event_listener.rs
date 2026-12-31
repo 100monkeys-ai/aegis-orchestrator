@@ -59,6 +59,7 @@ use crate::application::complete_workflow_execution::{
     CompleteWorkflowExecutionRequest, CompleteWorkflowExecutionUseCase, CompletionStatus,
     StandardCompleteWorkflowExecutionUseCase,
 };
+use crate::application::ended_runs::{EngineClose, EngineEnd};
 use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason, WorkflowEvent};
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
 use crate::domain::execution_event_receipt::MissingEvents;
@@ -87,13 +88,56 @@ const EVENT_TYPE_WORKFLOW_CONCURRENCY_WAITING: &str = "WorkflowConcurrencyWaitin
 const VALIDATION_FEEDBACK_FILE_NAME: &str = "validation_feedback";
 
 /// Where the end of a run its engine ended stands in the run's events: after
-/// every event the run itself could have sent, and the same each time.
-const ENDED_BY_ENGINE_SEQUENCE: i64 = i32::MAX as i64;
+/// every event the run itself could have sent, and the same each time. An end
+/// at this place was not reported by the run: it was recorded after the
+/// workflow engine was asked.
+pub const ENDED_BY_ENGINE_SEQUENCE: i64 = i32::MAX as i64;
 
-/// Why such a run failed.
+/// Why a run failed that the engine does not know: nothing says how it ended.
 const ENDED_BY_ENGINE: &str =
     "This run stopped without reporting its end. Some or all of its steps may have \
      finished. Check them before you run it again.";
+
+/// What a reader is told of a run that was stopped from outside it.
+const STEPS_UNCHECKED: &str =
+    "Some or all of its steps may have finished. Check them before you run it again.";
+
+/// A run the engine holds as failed, with no reason.
+const ENGINE_FAILED: &str =
+    "This run failed without reporting its end, and the workflow engine holds no reason.";
+
+/// A run the engine stopped at its time limit.
+const ENGINE_TIMED_OUT: &str = "This run reached its time limit and was stopped.";
+
+/// A run somebody stopped in the engine itself; the reason given follows it.
+const ENGINE_STOPPED: &str = "This run was stopped in the workflow engine";
+
+/// The event that ends the record of a run its workflow engine closed as
+/// `end`, and the reason on it. `None` is a run the engine does not know.
+fn engine_end_event(end: Option<&EngineEnd>) -> (&'static str, Option<String>) {
+    let Some(end) = end else {
+        return ("WorkflowExecutionFailed", Some(ENDED_BY_ENGINE.to_string()));
+    };
+    let reason = end
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty());
+    let why = match (end.close, reason) {
+        (EngineClose::Completed, _) => return ("WorkflowExecutionCompleted", None),
+        (EngineClose::Cancelled, reason) => {
+            return ("WorkflowExecutionCancelled", reason.map(str::to_string));
+        }
+        (EngineClose::Failed, Some(reason)) => reason.to_string(),
+        (EngineClose::Failed, None) => format!("{ENGINE_FAILED} {STEPS_UNCHECKED}"),
+        (EngineClose::TimedOut, _) => format!("{ENGINE_TIMED_OUT} {STEPS_UNCHECKED}"),
+        (EngineClose::Terminated, Some(reason)) => {
+            format!("{ENGINE_STOPPED}: {reason}. {STEPS_UNCHECKED}")
+        }
+        (EngineClose::Terminated, None) => format!("{ENGINE_STOPPED}. {STEPS_UNCHECKED}"),
+    };
+    ("WorkflowExecutionFailed", Some(why))
+}
 
 /// How long core may take to handle one event from the worker before
 /// `ExecutionEvents.Publish` answers Unavailable so the worker retries: under
@@ -722,9 +766,29 @@ impl TemporalEventListener {
         Ok(())
     }
 
-    /// End the record of a run its workflow engine no longer runs, as the
+    /// End the record of a run its workflow engine does not know, as the
     /// run's own failure would. `false` when the record is gone or has ended.
     pub async fn end_without_engine(&self, execution_id: ExecutionId) -> Result<bool> {
+        self.end_from_engine(execution_id, None).await
+    }
+
+    /// End the record of a run its workflow engine closed, as the engine
+    /// closed it and as the run's own last event would have: completed,
+    /// failed or cancelled, with the engine's reason and with what the run
+    /// ended with. `false` when the record is gone or has ended.
+    pub async fn end_as_engine_closed(
+        &self,
+        execution_id: ExecutionId,
+        end: &EngineEnd,
+    ) -> Result<bool> {
+        self.end_from_engine(execution_id, Some(end)).await
+    }
+
+    async fn end_from_engine(
+        &self,
+        execution_id: ExecutionId,
+        end: Option<&EngineEnd>,
+    ) -> Result<bool> {
         let Some(tenant_id) = self
             .execution_repository
             .find_tenant_id_by_execution(execution_id)
@@ -747,12 +811,15 @@ impl TemporalEventListener {
         ) {
             return Ok(false);
         }
+        let (event_type, error) = engine_end_event(end);
         self.handle_event(TemporalEventPayload {
-            event_type: "WorkflowExecutionFailed".to_string(),
+            event_type: event_type.to_string(),
             execution_id: execution_id.to_string(),
             temporal_sequence_number: ENDED_BY_ENGINE_SEQUENCE,
             workflow_id: Some(current.workflow_id.to_string()),
-            error: Some(ENDED_BY_ENGINE.to_string()),
+            error,
+            final_blackboard: end.and_then(|end| end.final_blackboard.clone()),
+            final_output: end.and_then(|end| end.final_output.clone()),
             timestamp: Utc::now().to_rfc3339(),
             ..Default::default()
         })

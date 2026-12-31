@@ -29,6 +29,7 @@ use aegis_orchestrator_core::domain::repository::{
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{WorkflowExecutionEventRecord, WorkflowId};
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+use aegis_orchestrator_core::infrastructure::temporal_event_listener::ENDED_BY_ENGINE_SEQUENCE;
 use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::common::v1::WorkflowExecution as TemporalWorkflowExecution;
 use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::workflowservice::v1::DeleteWorkflowExecutionRequest;
 use aegis_orchestrator_core::infrastructure::TemporalEventPayload;
@@ -463,6 +464,17 @@ pub(crate) fn workflow_log_event_from_payload(
             .unwrap_or_else(|| "Workflow execution failed".to_string()),
         "WorkflowExecutionCancelled" => "Workflow execution cancelled".to_string(),
         _ => event_type.clone(),
+    };
+    // An end at this place was not reported by the run (zaru ITEM-2062).
+    let message = if payload.ends_run()
+        && payload.temporal_sequence_number == ENDED_BY_ENGINE_SEQUENCE
+    {
+        format!(
+            "{}. Recorded after the workflow engine was asked: the run did not report its end",
+            message.trim_end_matches('.')
+        )
+    } else {
+        message
     };
     let message = if payload.missing_events.is_empty() {
         message
@@ -2655,7 +2667,7 @@ mod live_log_tests {
     //! A run's live log ends when the run has ended, also when its end was
     //! not among the events this node heard.
 
-    use super::{LiveLog, TemporalEventPayload};
+    use super::{LiveLog, TemporalEventPayload, ENDED_BY_ENGINE_SEQUENCE};
     use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
     use aegis_orchestrator_core::domain::repository::WorkflowExecutionRepository;
     use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -2777,6 +2789,53 @@ spec:
             "Workflow execution failed: the check did not pass. Missing when it ended: event 3, \
              events 5 to 7"
         );
+    }
+
+    /// zaru ITEM-2062: an end the run did not report, recorded after the
+    /// workflow engine was asked, says so in the run's log.
+    #[tokio::test]
+    async fn the_log_says_when_an_end_was_recorded_after_asking_the_engine() {
+        for (event_type, error, said) in [
+            (
+                "WorkflowExecutionCompleted",
+                None,
+                "Workflow execution completed. Recorded after the workflow engine was asked: \
+                 the run did not report its end",
+            ),
+            (
+                "WorkflowExecutionFailed",
+                Some("The check did not pass."),
+                "Workflow execution failed: The check did not pass. Recorded after the \
+                 workflow engine was asked: the run did not report its end",
+            ),
+        ] {
+            let (repo, log) = log_of(ExecutionStatus::Failed).await;
+            let run = log.execution_id;
+            let end = TemporalEventPayload {
+                event_type: event_type.to_string(),
+                execution_id: run.to_string(),
+                temporal_sequence_number: ENDED_BY_ENGINE_SEQUENCE,
+                error: error.map(str::to_string),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                ..Default::default()
+            };
+            repo.append_event(
+                run,
+                ENDED_BY_ENGINE_SEQUENCE,
+                end.event_type.clone(),
+                serde_json::to_value(&end).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+            let bus = EventBus::new(16);
+            let told: Vec<_> =
+                tokio::time::timeout(Duration::from_secs(5), log.follow(&bus).collect())
+                    .await
+                    .expect("the log of an ended run stays open");
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert_eq!(told[0].message, said);
+        }
     }
 
     #[tokio::test]

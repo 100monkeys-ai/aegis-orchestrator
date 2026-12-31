@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use aegis_orchestrator_core::{
@@ -16,17 +16,21 @@ use aegis_orchestrator_core::{
         CompleteWorkflowExecutionRequest, CompleteWorkflowExecutionUseCase, CompletionStatus,
         StandardCompleteWorkflowExecutionUseCase,
     },
+    application::ended_runs::{EngineClose, EngineEnd, EngineRun, EngineRuns},
     domain::execution::{ExecutionId, ExecutionStatus},
     domain::node_config::NodeConfigManifest,
     domain::repository::WorkflowExecutionRepository,
     domain::tenant::TenantId,
     infrastructure::event_bus::EventBus,
     infrastructure::temporal_proto::temporal::api::{
-        common::v1::WorkflowExecution as TemporalWorkflowExecution,
-        enums::v1::WorkflowExecutionStatus,
+        common::v1::{Payloads, WorkflowExecution as TemporalWorkflowExecution},
+        enums::v1::{HistoryEventFilterType, WorkflowExecutionStatus},
+        failure::v1::Failure,
+        history::v1::{history_event::Attributes, HistoryEvent},
         workflowservice::v1::{
             DeleteWorkflowExecutionRequest, DescribeWorkflowExecutionRequest,
-            DescribeWorkflowExecutionResponse, RequestCancelWorkflowExecutionRequest,
+            DescribeWorkflowExecutionResponse, GetWorkflowExecutionHistoryRequest,
+            RequestCancelWorkflowExecutionRequest,
         },
     },
 };
@@ -114,57 +118,224 @@ impl TemporalRunControl for TemporalGrpcRunControl<'_> {
     }
 }
 
-/// Whether Temporal still runs a run, for the runs it may have ended without
-/// a word.
+/// What Temporal holds of a run, for the runs that may have ended without a
+/// word: whether it still runs one and, of one it closed, how and why.
 pub(crate) struct TemporalRuns {
     pub(crate) config: NodeConfigManifest,
 }
 
 #[async_trait::async_trait]
-impl aegis_orchestrator_core::application::ended_runs::EngineRuns for TemporalRuns {
-    async fn is_open(&self, run: ExecutionId) -> Result<bool> {
-        let control = TemporalGrpcRunControl {
-            config: &self.config,
+impl EngineRuns for TemporalRuns {
+    async fn run(&self, run: ExecutionId) -> Result<EngineRun> {
+        let namespace = temporal_namespace(&self.config)?;
+        let mut client = connect_temporal_workflow_client(&self.config).await?;
+        let described = client
+            .describe_workflow_execution(DescribeWorkflowExecutionRequest {
+                namespace: namespace.clone(),
+                execution: Some(TemporalWorkflowExecution {
+                    workflow_id: run.0.to_string(),
+                    run_id: String::new(),
+                }),
+            })
+            .await
+            .map(tonic::Response::into_inner);
+        let run_id = match described_run(described)? {
+            Described::Open => return Ok(EngineRun::Open),
+            Described::Unknown => return Ok(EngineRun::Unknown),
+            Described::Closed { run_id } => run_id,
         };
-        Ok(control.run(run).await? == TemporalRun::Open)
+        // The one event that closed the run that was described, and no other
+        // part of its history: the run's own events stay what its record is
+        // made of (AEGIS ADR-170).
+        let closing = client
+            .get_workflow_execution_history(GetWorkflowExecutionHistoryRequest {
+                namespace,
+                execution: Some(TemporalWorkflowExecution {
+                    workflow_id: run.0.to_string(),
+                    run_id,
+                }),
+                maximum_page_size: 1,
+                history_event_filter_type: HistoryEventFilterType::CloseEvent as i32,
+                ..Default::default()
+            })
+            .await;
+        let history = match closing {
+            Ok(answer) => answer.into_inner().history,
+            // Temporal kept the closed run no longer.
+            Err(status)
+                if status.code() == tonic::Code::NotFound
+                    && !status.message().to_lowercase().contains("namespace") =>
+            {
+                return Ok(EngineRun::Unknown);
+            }
+            Err(status) => anyhow::bail!(
+                "Failed to read how the workflow's Temporal run closed: {status}"
+            ),
+        };
+        let events = history.map(|history| history.events).unwrap_or_default();
+        Ok(EngineRun::Ended(engine_end_from_close(events.last())?))
     }
 }
 
-/// Reads a DescribeWorkflowExecution answer: an open run (running or
-/// paused) is [`TemporalRun::Open`]; a closed run, or none by that id
-/// (`NOT_FOUND`), is [`TemporalRun::Gone`]; any other error is an error, and
-/// so are a namespace that is not found and an answer without a status, which
-/// say nothing of the run.
-pub(crate) fn temporal_run_from_describe(
+/// What a DescribeWorkflowExecution answer says of a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Described {
+    /// Running or paused.
+    Open,
+    /// Closed; `run_id` names the run that closed.
+    Closed { run_id: String },
+    /// Temporal has no run by that id (`NOT_FOUND`).
+    Unknown,
+}
+
+/// Reads a DescribeWorkflowExecution answer. Any error but `NOT_FOUND` is an
+/// error, and so are a namespace that is not found and an answer without a
+/// status, which say nothing of the run.
+pub(crate) fn described_run(
     described: std::result::Result<DescribeWorkflowExecutionResponse, tonic::Status>,
-) -> Result<TemporalRun> {
+) -> Result<Described> {
     match described {
         Ok(response) => {
-            let status = response
-                .workflow_execution_info
-                .map(|info| info.status)
-                .unwrap_or_default();
-            if status == WorkflowExecutionStatus::Unspecified as i32 {
+            let info = response.workflow_execution_info.unwrap_or_default();
+            if info.status == WorkflowExecutionStatus::Unspecified as i32 {
                 anyhow::bail!("Temporal described the workflow's run without a status");
             }
-            if status == WorkflowExecutionStatus::Running as i32
-                || status == WorkflowExecutionStatus::Paused as i32
+            if info.status == WorkflowExecutionStatus::Running as i32
+                || info.status == WorkflowExecutionStatus::Paused as i32
             {
-                Ok(TemporalRun::Open)
+                Ok(Described::Open)
             } else {
-                Ok(TemporalRun::Gone)
+                Ok(Described::Closed {
+                    run_id: info
+                        .execution
+                        .map(|execution| execution.run_id)
+                        .unwrap_or_default(),
+                })
             }
         }
         Err(status)
             if status.code() == tonic::Code::NotFound
                 && !status.message().to_lowercase().contains("namespace") =>
         {
-            Ok(TemporalRun::Gone)
+            Ok(Described::Unknown)
         }
         Err(status) => Err(anyhow::anyhow!(
             "Failed to describe the workflow's Temporal run: {status}"
         )),
     }
+}
+
+/// Reads a DescribeWorkflowExecution answer for a cancel: an open run is
+/// [`TemporalRun::Open`]; a closed run, or none by that id, is
+/// [`TemporalRun::Gone`]; what [`described_run`] refuses is an error.
+pub(crate) fn temporal_run_from_describe(
+    described: std::result::Result<DescribeWorkflowExecutionResponse, tonic::Status>,
+) -> Result<TemporalRun> {
+    Ok(match described_run(described)? {
+        Described::Open => TemporalRun::Open,
+        Described::Closed { .. } | Described::Unknown => TemporalRun::Gone,
+    })
+}
+
+/// How a run ended, from the event that closed it in Temporal. The worker
+/// returns from a run it failed or cancelled itself, so Temporal holds that
+/// run as completed: its end is in the result the worker returned. An event
+/// that closes no run, or a result that names no end AEGIS knows, is an
+/// error: it says nothing of the run.
+pub(crate) fn engine_end_from_close(event: Option<&HistoryEvent>) -> Result<EngineEnd> {
+    let Some(attributes) = event.and_then(|event| event.attributes.as_ref()) else {
+        anyhow::bail!("Temporal gave no closing event of the workflow's run");
+    };
+    let closed = |close: EngineClose, reason: Option<String>| EngineEnd {
+        close,
+        reason,
+        final_blackboard: None,
+        final_output: None,
+    };
+    match attributes {
+        Attributes::WorkflowExecutionCompletedEventAttributes(returned) => {
+            end_from_worker_result(returned.result.as_ref())
+        }
+        Attributes::WorkflowExecutionFailedEventAttributes(failed) => Ok(closed(
+            EngineClose::Failed,
+            failed.failure.as_ref().and_then(failure_with_causes),
+        )),
+        Attributes::WorkflowExecutionCanceledEventAttributes(_) => {
+            Ok(closed(EngineClose::Cancelled, None))
+        }
+        Attributes::WorkflowExecutionTimedOutEventAttributes(_) => {
+            Ok(closed(EngineClose::TimedOut, None))
+        }
+        Attributes::WorkflowExecutionTerminatedEventAttributes(terminated) => {
+            let reason = terminated.reason.trim();
+            let reason = (!reason.is_empty()).then(|| reason.to_string());
+            Ok(closed(EngineClose::Terminated, reason))
+        }
+        _ => anyhow::bail!("Temporal's last event of the workflow's run does not close it"),
+    }
+}
+
+/// The end the worker's result names: its `status`, its `error` (or the
+/// error of its last step's output), its `blackboard` and its `final_output`.
+fn end_from_worker_result(result: Option<&Payloads>) -> Result<EngineEnd> {
+    let payload = result
+        .and_then(|result| result.payloads.first())
+        .context("Temporal completed the workflow's run without a result")?;
+    let result: serde_json::Value = serde_json::from_slice(&payload.data)
+        .context("The result of the workflow's Temporal run is not JSON")?;
+    let close = match result.get("status").and_then(serde_json::Value::as_str) {
+        Some("completed") => EngineClose::Completed,
+        Some("failed") => EngineClose::Failed,
+        Some("cancelled") => EngineClose::Cancelled,
+        Some("timed_out") => EngineClose::TimedOut,
+        other => anyhow::bail!(
+            "The result of the workflow's Temporal run names no end AEGIS knows: {other:?}"
+        ),
+    };
+    let text = |value: Option<&serde_json::Value>| -> Option<String> {
+        value
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let reason = match close {
+        EngineClose::Completed => None,
+        _ => {
+            let own = text(result.get("error"));
+            own.or_else(|| text(result.pointer("/output/error")))
+        }
+    };
+    Ok(EngineEnd {
+        close,
+        reason,
+        final_blackboard: result
+            .get("blackboard")
+            .filter(|blackboard| blackboard.is_object())
+            .cloned(),
+        final_output: result
+            .get("final_output")
+            .filter(|output| !output.is_null())
+            .cloned(),
+    })
+}
+
+/// A failure's message followed by each cause's message, joined by ": ", as
+/// the worker names its own failures.
+fn failure_with_causes(failure: &Failure) -> Option<String> {
+    let mut messages = Vec::new();
+    let mut current = Some(failure);
+    while let Some(failure) = current {
+        if messages.len() == 10 {
+            break;
+        }
+        let message = failure.message.trim();
+        if !message.is_empty() {
+            messages.push(message);
+        }
+        current = failure.cause.as_deref();
+    }
+    (!messages.is_empty()).then(|| messages.join(": "))
 }
 
 /// What a workflow cancel did.
@@ -392,6 +563,7 @@ impl aegis_orchestrator_core::application::ports::AgentActivityPort for DaemonAg
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use aegis_orchestrator_core::application::ended_runs::{EngineClose, EngineEnd};
     use aegis_orchestrator_core::domain::events::WorkflowEvent;
     use aegis_orchestrator_core::domain::workflow::{
         StateKind, StateName, Workflow, WorkflowExecution, WorkflowMetadata, WorkflowSpec,
@@ -399,6 +571,14 @@ pub(crate) mod tests {
     };
     use aegis_orchestrator_core::infrastructure::event_bus::DomainEvent;
     use aegis_orchestrator_core::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+    use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::common::v1::{
+        Payload, Payloads,
+    };
+    use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::failure::v1::Failure;
+    use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::history::v1::{
+        history_event::Attributes, HistoryEvent, WorkflowExecutionCompletedEventAttributes,
+        WorkflowExecutionFailedEventAttributes, WorkflowExecutionTerminatedEventAttributes,
+    };
     use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::workflow::v1::WorkflowExecutionInfo;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -660,6 +840,212 @@ pub(crate) mod tests {
             assert_eq!(*asked.0.lock().unwrap(), expected, "{status:?}");
         }
         assert!(receiver.try_recv().is_err(), "no second end is told");
+    }
+
+    /// zaru ITEM-2062: a run Temporal closed is told apart from one it does
+    /// not know, and names the very run that closed.
+    #[test]
+    fn a_describe_answer_tells_a_closed_run_from_one_temporal_does_not_know() {
+        let mut closed = described(WorkflowExecutionStatus::Completed);
+        let info = closed.workflow_execution_info.as_mut().unwrap();
+        info.execution = Some(TemporalWorkflowExecution {
+            workflow_id: "run".to_string(),
+            run_id: "first-try".to_string(),
+        });
+        let closed = described_run(Ok(closed)).unwrap();
+        let run_id = "first-try".to_string();
+        assert_eq!(closed, Described::Closed { run_id });
+        for status in [
+            WorkflowExecutionStatus::Running,
+            WorkflowExecutionStatus::Paused,
+        ] {
+            assert_eq!(
+                described_run(Ok(described(status))).unwrap(),
+                Described::Open,
+                "{status:?}"
+            );
+        }
+        assert_eq!(
+            described_run(Err(tonic::Status::not_found("workflow not found"))).unwrap(),
+            Described::Unknown
+        );
+        assert!(described_run(Err(tonic::Status::unavailable("down"))).is_err());
+        let no_namespace = tonic::Status::not_found("Namespace aegis is not found.");
+        assert!(
+            described_run(Err(no_namespace)).is_err(),
+            "a namespace that is not there says nothing of the run"
+        );
+    }
+
+    fn close_event(attributes: Attributes) -> HistoryEvent {
+        HistoryEvent {
+            attributes: Some(attributes),
+            ..Default::default()
+        }
+    }
+
+    /// A run the worker returned from, with `result` as the worker wrote it.
+    fn returned(result: serde_json::Value) -> HistoryEvent {
+        close_event(Attributes::WorkflowExecutionCompletedEventAttributes(
+            WorkflowExecutionCompletedEventAttributes {
+                result: Some(Payloads {
+                    payloads: vec![Payload {
+                        data: serde_json::to_vec(&result).unwrap(),
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            },
+        ))
+    }
+
+    fn ended(close: EngineClose, reason: Option<&str>) -> EngineEnd {
+        EngineEnd {
+            close,
+            reason: reason.map(str::to_string),
+            final_blackboard: None,
+            final_output: None,
+        }
+    }
+
+    /// zaru ITEM-2062: the worker returns from a run it failed or cancelled
+    /// itself, so Temporal holds such a run as completed. How it ended, and
+    /// what it ended with, is in the result the worker returned
+    /// (`aegis-temporal-worker`, `src/workflows/aegis-workflow.ts`).
+    #[test]
+    fn a_run_the_worker_returned_from_ended_as_its_result_says() {
+        let blackboard = serde_json::json!({"CHECK": {"status": "success"}});
+        assert_eq!(
+            engine_end_from_close(Some(&returned(serde_json::json!({
+                "status": "completed",
+                "iterations": 1,
+                "blackboard": blackboard,
+                "final_output": {"answer": 42},
+            }))))
+            .unwrap(),
+            EngineEnd {
+                close: EngineClose::Completed,
+                reason: None,
+                final_blackboard: Some(blackboard.clone()),
+                final_output: Some(serde_json::json!({"answer": 42})),
+            }
+        );
+        assert_eq!(
+            engine_end_from_close(Some(&returned(serde_json::json!({
+                "status": "failed",
+                "error": "the check did not pass",
+                "blackboard": blackboard,
+            }))))
+            .unwrap(),
+            EngineEnd {
+                final_blackboard: Some(blackboard),
+                ..ended(EngineClose::Failed, Some("the check did not pass"))
+            }
+        );
+        assert_eq!(
+            engine_end_from_close(Some(&returned(serde_json::json!({
+                "status": "failed",
+                "output": {"error": "exit code 1"},
+            }))))
+            .unwrap(),
+            ended(EngineClose::Failed, Some("exit code 1"))
+        );
+        assert_eq!(
+            engine_end_from_close(Some(&returned(serde_json::json!({
+                "status": "cancelled",
+                "error": "superseded by a newer run",
+            }))))
+            .unwrap(),
+            ended(EngineClose::Cancelled, Some("superseded by a newer run"))
+        );
+        // The worker's result type names this end too (`src/types.ts`,
+        // `WorkflowResult`).
+        assert_eq!(
+            engine_end_from_close(Some(&returned(serde_json::json!({
+                "status": "timed_out",
+                "error": "over its limit",
+            }))))
+            .unwrap(),
+            ended(EngineClose::TimedOut, Some("over its limit"))
+        );
+        for unsaid in [
+            serde_json::json!({"status": "paused"}),
+            serde_json::json!({"blackboard": {}}),
+            serde_json::json!("completed"),
+        ] {
+            assert!(
+                engine_end_from_close(Some(&returned(unsaid.clone()))).is_err(),
+                "a result that names no end AEGIS knows says nothing of the run: {unsaid}"
+            );
+        }
+        assert!(
+            engine_end_from_close(Some(&close_event(
+                Attributes::WorkflowExecutionCompletedEventAttributes(Default::default())
+            )))
+            .is_err(),
+            "a completed run without a result says nothing of how it ended"
+        );
+    }
+
+    /// A run Temporal closed itself ends as Temporal closed it, for its reason.
+    #[test]
+    fn a_run_temporal_closed_itself_ended_as_its_closing_event_says() {
+        let failed = close_event(Attributes::WorkflowExecutionFailedEventAttributes(
+            WorkflowExecutionFailedEventAttributes {
+                failure: Some(Failure {
+                    message: "Activity task failed".to_string(),
+                    cause: Some(Box::new(Failure {
+                        message: "event 9 was refused".to_string(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ));
+        let end = engine_end_from_close(Some(&failed)).unwrap();
+        let said = "Activity task failed: event 9 was refused";
+        assert_eq!(end, ended(EngineClose::Failed, Some(said)));
+        assert_eq!(
+            engine_end_from_close(Some(&close_event(
+                Attributes::WorkflowExecutionFailedEventAttributes(Default::default())
+            )))
+            .unwrap(),
+            ended(EngineClose::Failed, None)
+        );
+        assert_eq!(
+            engine_end_from_close(Some(&close_event(
+                Attributes::WorkflowExecutionCanceledEventAttributes(Default::default())
+            )))
+            .unwrap(),
+            ended(EngineClose::Cancelled, None)
+        );
+        assert_eq!(
+            engine_end_from_close(Some(&close_event(
+                Attributes::WorkflowExecutionTimedOutEventAttributes(Default::default())
+            )))
+            .unwrap(),
+            ended(EngineClose::TimedOut, None)
+        );
+        let terminated = WorkflowExecutionTerminatedEventAttributes {
+            reason: "maintenance".to_string(),
+            ..Default::default()
+        };
+        let terminated = Attributes::WorkflowExecutionTerminatedEventAttributes(terminated);
+        let end = engine_end_from_close(Some(&close_event(terminated))).unwrap();
+        assert_eq!(end, ended(EngineClose::Terminated, Some("maintenance")));
+        assert!(
+            engine_end_from_close(None).is_err(),
+            "no closing event says nothing of the run"
+        );
+        assert!(engine_end_from_close(Some(&HistoryEvent::default())).is_err());
+        assert!(
+            engine_end_from_close(Some(&close_event(
+                Attributes::WorkflowExecutionContinuedAsNewEventAttributes(Default::default())
+            )))
+            .is_err(),
+            "a run that went on as a new one has not ended"
+        );
     }
 
     fn described(status: WorkflowExecutionStatus) -> DescribeWorkflowExecutionResponse {
