@@ -3,6 +3,8 @@
 //! Carbon Forge ADR-0217 D3.9: a state naming an environment waits for its
 //! reviewers and its timer, and never runs in a run that may have none.
 
+use std::time::Duration;
+
 use super::*;
 use crate::application::tool_approval_service::{
     ApprovedCallRunner, ToolApprovalError, WorkloadApprovers,
@@ -27,6 +29,7 @@ metadata:
   name: app-deploy
   version: "1.0.0"
 spec:
+  timeout: 80h
   initial_state: BUILD
   states:
     BUILD:
@@ -84,13 +87,23 @@ struct Fixture {
     workflow: Workflow,
 }
 
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// A deploy whose run may take 80 hours: a review's 72, and eight to run.
 async fn fixture() -> Fixture {
+    fixture_bounded(Some(80 * HOUR)).await
+}
+
+/// The deploy as it is stored with `timeout`, registered before one was asked
+/// of it when that is `None`.
+async fn fixture_bounded(timeout: Option<Duration>) -> Fixture {
     let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
     let environments = Arc::new(InMemoryEnvironmentRepository::new());
     let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
     let workflows = Arc::new(InMemoryWorkflowRepository::new());
     let mut workflow = WorkflowParser::parse_yaml(DEPLOY).expect("the deploy parses");
     workflow.tenant_id = tenant.clone();
+    workflow.spec.timeout = timeout;
     workflows.save_for_tenant(&tenant, &workflow).await.unwrap();
     let approvals = Arc::new(
         ToolApprovalService::new(
@@ -195,8 +208,39 @@ impl Fixture {
         self.run(cut_input(), Err(workload(Some(true)))).await
     }
 
+    /// Set `run` back as if it had started `hours` ago.
+    async fn started_hours_ago(&self, run: Uuid, hours: i64) {
+        let mut execution = self
+            .executions
+            .find_by_id_for_tenant(&self.tenant, ExecutionId(run))
+            .await
+            .unwrap()
+            .expect("the run");
+        execution.started_at = Utc::now() - chrono::Duration::hours(hours);
+        self.executions
+            .save_for_tenant(&self.tenant, &execution)
+            .await
+            .unwrap();
+    }
+
+    /// Whether `run` arrived at the environment, and whether anyone was
+    /// asked to review it.
+    async fn waits(&self, run: Uuid) -> (bool, bool) {
+        let entry = self
+            .environments
+            .entry(&self.tenant, run, "production")
+            .await
+            .unwrap();
+        let cards = self
+            .approvals
+            .list_for_user(&self.tenant, REVIEWER, None)
+            .await
+            .unwrap();
+        (entry.is_some(), !cards.is_empty())
+    }
+
     async fn enter(&self, run: Uuid, state: &str) -> EnvironmentStep {
-        self.gate.enter(&self.tenant, run, state).await
+        self.gate.enter(&self.tenant, run, state, None).await
     }
 
     async fn card(&self, run: Uuid, state: &str) -> ToolApprovalId {
@@ -611,6 +655,98 @@ async fn an_environment_changed_while_a_run_waits_refuses_it() {
     let changed = refusal(f.enter(run, "MIGRATE").await);
     assert!(changed.contains("changed"), "{changed}");
     refusal(f.enter(run, "MIGRATE").await);
+}
+
+/// AEGIS ADR-015, "a run is not ended while it waits to enter a deploy
+/// environment", item 3: a run its review could outlast is refused before
+/// anyone is asked.
+#[tokio::test]
+async fn a_run_its_review_would_outlast_is_refused_before_a_card_is_posted() {
+    let f = fixture().await;
+    f.environment(json!({ "reviewers": [REVIEWER] })).await;
+    let run = f.cut_run().await;
+    f.started_hours_ago(run, 9).await;
+    let refused = refusal(f.enter(run, "MIGRATE").await);
+    assert!(
+        refused.starts_with(
+            "state MIGRATE would wait up to 72h to enter deploy environment production, and this run has 7"
+        ),
+        "{refused}"
+    );
+    assert!(
+        refused.ends_with(" left; set spec.timeout to cover it"),
+        "{refused}"
+    );
+    assert_eq!(f.waits(run).await, (false, false));
+}
+
+/// Item 3: a wait timer is held to the time left as a review is, with no
+/// reviewer at all.
+#[tokio::test]
+async fn a_run_its_wait_timer_would_outlast_is_refused_before_it_starts() {
+    let f = fixture().await;
+    f.environment(json!({ "wait_minutes": 4830 })).await;
+    let run = f.cut_run().await;
+    let refused = refusal(f.enter(run, "MIGRATE").await);
+    assert!(
+        refused.contains("would wait up to 80h 30m to enter deploy environment production"),
+        "{refused}"
+    );
+    assert_eq!(f.waits(run).await, (false, false));
+}
+
+/// Item 3 and the Consequence: a deploy registered before a timeout was asked
+/// of it is held to the six hours its run has.
+#[tokio::test]
+async fn a_deploy_stored_with_no_timeout_is_refused_its_review() {
+    let f = fixture_bounded(None).await;
+    f.environment(json!({ "reviewers": [REVIEWER] })).await;
+    let run = f.cut_run().await;
+    let refused = refusal(f.enter(run, "MIGRATE").await);
+    assert!(refused.contains("this run has 5h 59m"), "{refused}");
+    assert_eq!(f.waits(run).await, (false, false));
+
+    // What holds it up for less than it has left still lets it in.
+    let f = fixture_bounded(None).await;
+    f.environment(json!({})).await;
+    let run = f.cut_run().await;
+    assert!(is_entered(&f.enter(run, "MIGRATE").await));
+}
+
+/// A run's bound is counted from its first state, not from its start: what
+/// its worker says it has left is what it is held to.
+#[tokio::test]
+async fn a_run_is_held_to_the_end_its_worker_counts() {
+    let f = fixture().await;
+    f.environment(json!({ "reviewers": [REVIEWER] })).await;
+    let run = f.cut_run().await;
+    let ends_in = |hours| Some(Utc::now() + chrono::Duration::hours(hours));
+    let refused = refusal(f.gate.enter(&f.tenant, run, "MIGRATE", ends_in(71)).await);
+    assert!(refused.contains("this run has 70h 59m"), "{refused}");
+
+    // It waited nine hours for its concurrency group.
+    f.started_hours_ago(run, 9).await;
+    let step = f.gate.enter(&f.tenant, run, "MIGRATE", ends_in(80)).await;
+    assert!(
+        matches!(step, EnvironmentStep::AwaitingReview { .. }),
+        "{step:?}"
+    );
+}
+
+/// The check is made on arrival: a run already waiting is not refused as its
+/// time runs down.
+#[tokio::test]
+async fn a_run_already_waiting_is_not_refused_as_its_time_runs_down() {
+    let f = fixture().await;
+    f.environment(json!({ "reviewers": [REVIEWER] })).await;
+    let run = f.cut_run().await;
+    let card = f.card(run, "MIGRATE").await;
+    f.started_hours_ago(run, 60).await;
+    assert_eq!(f.card(run, "DEPLOY").await, card);
+    f.answer(card, REVIEWER, ToolApprovalDecision::Once)
+        .await
+        .expect("the reviewer answers");
+    assert!(is_entered(&f.enter(run, "MIGRATE").await));
 }
 
 /// A secret the network layer injects is read for a run, not for a state:

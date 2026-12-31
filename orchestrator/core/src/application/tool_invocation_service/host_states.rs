@@ -914,7 +914,7 @@ impl ToolInvocationService {
             _ => return HostActionAnswer::refused("the action's arguments are not a JSON object"),
         };
         if let Some(refused) = self
-            .host_action_environment(tenant, run, state, action)
+            .host_action_environment(tenant, run, state, action, &args)
             .await
         {
             return refused;
@@ -1058,6 +1058,7 @@ impl ToolInvocationService {
         run: uuid::Uuid,
         state: Option<&str>,
         action: &str,
+        args: &serde_json::Map<String, Value>,
     ) -> Option<HostActionAnswer> {
         use crate::application::deploy_environment_service::StateEnvironments;
         if action == ENVIRONMENT_ENTER {
@@ -1066,7 +1067,14 @@ impl ToolInvocationService {
                     "this node has no deploy environments, so a state that names one is not run",
                 ));
             };
-            return Some(environment_answer(gate.enter(tenant, run, state).await));
+            let run_ends_at = args
+                .get("run_ends_at")
+                .and_then(Value::as_str)
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .map(|at| at.with_timezone(&chrono::Utc));
+            return Some(environment_answer(
+                gate.enter(tenant, run, state, run_ends_at).await,
+            ));
         }
         // The outcome of a review is read before its run has entered.
         if action == HOST_ACTION_OUTCOME {

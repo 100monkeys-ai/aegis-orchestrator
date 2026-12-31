@@ -675,10 +675,12 @@ spec:
     /// that names one is refused, naming the state.
     #[test]
     fn a_workflow_naming_an_environment_is_refused() {
-        let deploy = READS_ITS_LANE.replace(
-            "      env:\n",
-            "      environment: production\n      env:\n",
-        );
+        let deploy = READS_ITS_LANE
+            .replace(
+                "      env:\n",
+                "      environment: production\n      env:\n",
+            )
+            .replace("spec:\n", "spec:\n  timeout: 80h\n");
         let refusal = start_refusal(&workflow(&deploy), Some("carbon-forge"))
             .expect("a proposed run naming an environment was started");
         assert!(refusal.contains("no environment"), "{refusal}");

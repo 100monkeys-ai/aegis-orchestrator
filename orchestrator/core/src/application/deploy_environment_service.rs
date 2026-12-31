@@ -21,6 +21,7 @@
 //! environment's reviewers answers it, and no standing choice does.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -39,7 +40,10 @@ use crate::domain::tenant::TenantId;
 use crate::domain::tool_approval::{
     ApprovalContract, ToolApprovalId, ToolApprovalStatus, ENVIRONMENT_ENTER_TOOL,
 };
-use crate::domain::workflow::{StateName, Workflow, WorkflowExecution};
+use crate::domain::workflow::{
+    hours_and_minutes, StateName, Workflow, WorkflowExecution, DEFAULT_RUN_TIMEOUT,
+    ENVIRONMENT_REVIEW_WAIT,
+};
 use crate::domain::workload_identity::RegistryStatus;
 
 /// What the review card shows, in this order.
@@ -136,6 +140,45 @@ fn run_refusal(execution: &WorkflowExecution) -> Option<&'static str> {
     (!workload.deploy_environment()).then_some(RUN_HAS_NO_DEPLOY_ENVIRONMENT)
 }
 
+/// Why a run arriving at `environment` is refused it, when what it would wait
+/// for is longer than the time it has left (AEGIS ADR-015, "a run is not ended
+/// while it waits to enter a deploy environment", item 3). `run_ends_at` is
+/// the end its worker holds it to; without one it is counted from when the
+/// run was started, its wait for a concurrency group included.
+fn outlasting_wait(
+    execution: &WorkflowExecution,
+    workflow: &Workflow,
+    environment: &EnvironmentRecord,
+    state: &str,
+    run_ends_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let review = if environment.spec.reviewers.is_empty() {
+        Duration::ZERO
+    } else {
+        ENVIRONMENT_REVIEW_WAIT
+    };
+    let timer = Duration::from_secs(u64::from(environment.spec.wait_minutes) * 60);
+    let wait = review.max(timer);
+    let ends_at = match run_ends_at {
+        Some(at) => at,
+        // A timeout past the last date there is bounds nothing.
+        None => execution.started_at.checked_add_signed(
+            chrono::Duration::from_std(workflow.spec.timeout.unwrap_or(DEFAULT_RUN_TIMEOUT))
+                .ok()?,
+        )?,
+    };
+    let left = (ends_at - now).to_std().unwrap_or_default();
+    (wait > left).then(|| {
+        format!(
+            "state {state} would wait up to {} to enter deploy environment {}, and this run has {} left; set spec.timeout to cover it",
+            hours_and_minutes(wait),
+            environment.spec.name,
+            hours_and_minutes(left)
+        )
+    })
+}
+
 impl EnvironmentGate {
     pub fn new(
         environments: Arc<dyn EnvironmentRepository>,
@@ -184,9 +227,16 @@ impl EnvironmentGate {
 
     /// Ask to enter the environment `state` of `run` names. Every call
     /// answers at once with where the run stands; the caller waits and asks
-    /// again.
-    pub async fn enter(&self, tenant: &TenantId, run: Uuid, state: &str) -> EnvironmentStep {
-        match self.try_enter(tenant, run, state).await {
+    /// again. `run_ends_at` is when the run's own timeout ends it, as its
+    /// worker counts it.
+    pub async fn enter(
+        &self,
+        tenant: &TenantId,
+        run: Uuid,
+        state: &str,
+        run_ends_at: Option<DateTime<Utc>>,
+    ) -> EnvironmentStep {
+        match self.try_enter(tenant, run, state, run_ends_at).await {
             Ok(step) => step,
             Err(sentence) => EnvironmentStep::Refused(sentence),
         }
@@ -197,6 +247,7 @@ impl EnvironmentGate {
         tenant: &TenantId,
         run: Uuid,
         state: &str,
+        run_ends_at: Option<DateTime<Utc>>,
     ) -> Result<EnvironmentStep, String> {
         let Some((execution, workflow, name)) = self.named(tenant, run, state).await? else {
             return Ok(EnvironmentStep::NotNamed);
@@ -232,6 +283,24 @@ impl EnvironmentGate {
             ));
         }
         let now = Utc::now();
+        let arrived = self
+            .environments
+            .entry(tenant, run, &name)
+            .await
+            .map_err(|e| unread("the run's entry to its environment", e))?
+            .is_some();
+        if !arrived {
+            if let Some(refusal) = outlasting_wait(
+                &execution,
+                &workflow,
+                &environment,
+                state,
+                run_ends_at,
+                now,
+            ) {
+                return Err(refusal);
+            }
+        }
         let (entry, raises_card) = self
             .environments
             .arrive(&EnvironmentEntry::arriving(&environment, run, state, now))

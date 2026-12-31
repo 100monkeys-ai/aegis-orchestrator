@@ -2273,12 +2273,107 @@ spec:
         assert!(!diamond_yaml.contains("concurrency"), "{diamond_yaml}");
     }
 
-    /// `A_DEPLOY` with its MIGRATE state in the environment `value` gives.
+    /// `A_DEPLOY` with its MIGRATE state in the environment `value` gives, and
+    /// the time to be reviewed.
     fn a_deploy_in(value: &str) -> String {
-        A_DEPLOY.replace(
-            "      concurrency: { group: deploy-production }\n",
-            &format!("      environment: {value}\n"),
+        A_DEPLOY
+            .replace(
+                "      concurrency: { group: deploy-production }\n",
+                &format!("      environment: {value}\n"),
+            )
+            .replace("spec:\n", "spec:\n  timeout: 80h\n")
+    }
+
+    /// A workflow of one state after another, each in one of `environments`,
+    /// whose spec begins with `line`.
+    fn a_deploy_through(environments: &[&str], line: &str) -> String {
+        let states: String = environments
+            .iter()
+            .enumerate()
+            .map(|(i, environment)| {
+                let transitions = if i + 1 == environments.len() {
+                    " []".to_string()
+                } else {
+                    format!(
+                        "\n        - condition: on_success\n          target: STEP{}",
+                        i + 1
+                    )
+                };
+                format!(
+                    r#"
+    STEP{i}:
+      kind: ContainerRun
+      name: step{i}
+      image: "alpine:3.20"
+      command: ["true"]
+      environment: {environment}
+      transitions:{transitions}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: deploy
+  version: "1.0.0"
+spec:
+  {line}
+  initial_state: STEP0
+  states:{states}
+"#
         )
+    }
+
+    /// AEGIS ADR-015, "a run is not ended while it waits to enter a deploy
+    /// environment", item 1: a deploy its reviews could outlast is refused.
+    #[test]
+    fn a_deploy_its_reviews_could_outlast_is_refused_at_registration() {
+        let one =
+            "this workflow enters deploy environment production, and each review may wait 72h; ";
+        let two = "this workflow enters deploy environments production, staging, and each review may wait 72h; ";
+        for (environments, line, sentence) in [
+            (
+                &["production"][..],
+                "context: {}",
+                format!("{one}spec.timeout is not set, so a run ends at 6h. Set it to longer than 72h, with time for the run as well"),
+            ),
+            (
+                &["production"][..],
+                "timeout: 26h",
+                format!("{one}spec.timeout is 26h. Set it to longer than 72h, with time for the run as well"),
+            ),
+            (
+                &["production"][..],
+                "timeout: 72h",
+                format!("{one}spec.timeout is 72h. Set it to longer than 72h, with time for the run as well"),
+            ),
+            (
+                &["staging", "production"][..],
+                "timeout: 80h",
+                format!("{two}spec.timeout is 80h. Set it to longer than 144h, with time for the run as well"),
+            ),
+        ] {
+            let refusal = WorkflowParser::parse_yaml(&a_deploy_through(environments, line))
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(refusal.contains(&sentence), "{line}: {refusal:?}");
+        }
+    }
+
+    /// Item 1: with the time for each different environment's review the
+    /// deploy is registered, and an environment named twice is reviewed once.
+    #[test]
+    fn a_deploy_with_time_for_its_reviews_is_registered() {
+        for (environments, line) in [
+            (&["production"][..], "timeout: 80h"),
+            (&["production", "production"][..], "timeout: 80h"),
+            (&["staging", "production"][..], "timeout: 150h"),
+        ] {
+            WorkflowParser::parse_yaml(&a_deploy_through(environments, line))
+                .unwrap_or_else(|e| panic!("{environments:?}, {line}: {e}"));
+        }
     }
 
     /// Carbon Forge ADR-0217 D3.9: a state names its environment, which the

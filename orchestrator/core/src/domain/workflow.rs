@@ -2193,16 +2193,50 @@ fn validate_registry_credentials(spec: &WorkflowSpec) -> Result<(), WorkflowErro
     Ok(())
 }
 
+/// How long a run may take when its workflow's `spec.timeout` says nothing
+/// (AEGIS ADR-015, the run timeout Update of 2026-12-23): the default the
+/// worker holds it to.
+pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// How long an environment's review may wait: as long as any approval does.
+pub const ENVIRONMENT_REVIEW_WAIT: Duration =
+    Duration::from_secs(crate::domain::tool_approval::PENDING_APPROVAL_TTL_HOURS as u64 * 60 * 60);
+
+/// `duration` in hours, minutes and seconds, naming those it has: `72h`,
+/// `80h 30m`, `45s`.
+pub fn hours_and_minutes(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    let parts: Vec<String> = [
+        (seconds / 3600, "h"),
+        (seconds / 60 % 60, "m"),
+        (seconds % 60, "s"),
+    ]
+    .iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, unit)| format!("{count}{unit}"))
+    .collect();
+    if parts.is_empty() {
+        "0s".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 /// Registration refuses a state whose `environment` no environment can be
 /// named, a template among them: what a state deploys to is read in its
-/// manifest (Carbon Forge ADR-0217 D3.9).
+/// manifest (Carbon Forge ADR-0217 D3.9). It refuses a workflow the reviews
+/// of its environments could outlast too, whoever reviews them: that can
+/// change after it is registered (AEGIS ADR-015, "a run is not ended while it
+/// waits to enter a deploy environment", items 1 and 2).
 fn validate_environments(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
     let mut names: Vec<&StateName> = spec.states.keys().collect();
     names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let mut environments: BTreeSet<&str> = BTreeSet::new();
     for name in names {
         let Some(environment) = spec.states[name].environment.as_deref() else {
             continue;
         };
+        environments.insert(environment);
         if !crate::domain::deploy_environment::is_environment_name(environment) {
             return Err(WorkflowError::InvalidContainerState {
                 state: name.clone(),
@@ -2212,7 +2246,28 @@ fn validate_environments(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
             });
         }
     }
-    Ok(())
+    let reviews = ENVIRONMENT_REVIEW_WAIT * environments.len() as u32;
+    if environments.is_empty() || spec.timeout.is_some_and(|timeout| timeout > reviews) {
+        return Ok(());
+    }
+    Err(WorkflowError::ReviewsOutlastRun {
+        environments: format!(
+            "environment{} {}",
+            if environments.len() == 1 { "" } else { "s" },
+            environments.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+        review: hours_and_minutes(ENVIRONMENT_REVIEW_WAIT),
+        timeout: spec.timeout.map_or_else(
+            || {
+                format!(
+                    "not set, so a run ends at {}",
+                    hours_and_minutes(DEFAULT_RUN_TIMEOUT)
+                )
+            },
+            hours_and_minutes,
+        ),
+        reviews: hours_and_minutes(reviews),
+    })
 }
 
 /// Registration refuses a cache or artifacts it cannot keep, either on a
@@ -4269,6 +4324,14 @@ pub enum WorkflowError {
 
     #[error("{owner} is refused: {reason}")]
     InvalidNetwork { owner: String, reason: String },
+
+    #[error("this workflow enters deploy {environments}, and each review may wait {review}; spec.timeout is {timeout}. Set it to longer than {reviews}, with time for the run as well.")]
+    ReviewsOutlastRun {
+        environments: String,
+        review: String,
+        timeout: String,
+        reviews: String,
+    },
 
     #[error("the concurrency group of {owner} is refused: {reason}")]
     InvalidConcurrencyGroup { owner: String, reason: String },
