@@ -118,8 +118,20 @@ impl StorageProvider for OpenDalStorageProvider {
     /// [`Operator::remove_all`] is deprecated in favour of this exact call —
     /// upstream defines it as `delete_with(path).recursive(true)` — and the
     /// deprecation is an error under CI's `-D warnings`.
+    ///
+    /// The operator's own root is not a directory to delete: a path OpenDAL
+    /// reads as it (`/`, an empty path, slashes only, any of these with
+    /// whitespace around it) is refused with [`StorageError::InvalidPath`],
+    /// as the other providers refuse theirs.
     async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
         crate::domain::storage::check_plain_storage_path(path)?;
+        // The root holds every volume. OpenDAL's own reading of the path is
+        // asked, since it also trims whitespace.
+        if opendal::raw::normalize_path(path) == "/" {
+            return Err(StorageError::InvalidPath(
+                "The storage root is not deleted".to_string(),
+            ));
+        }
         self.operator
             .delete_with(path)
             .recursive(true)
@@ -462,6 +474,55 @@ mod tests {
             .expect("deleting a file through delete_directory should succeed");
 
         assert!(!root.join("lonely.txt").exists(), "the file must be gone");
+    }
+
+    /// The provider's own root is not a directory to delete: every spelling
+    /// OpenDAL reads as it is refused, whitespace around the path included,
+    /// and what lies under the root stays (aegis-architecture ITEM-658).
+    /// Asked of the `fs` service, read back with `std::fs`, and of `memory`,
+    /// the service the shipped binary registers.
+    #[tokio::test]
+    async fn delete_directory_of_the_root_is_refused() {
+        let (tmp, on_disk) = scratch();
+        let root = tmp.path();
+        place(root, "aegis/volumes/tenant/volume/kept.txt", "kept");
+        place(root, "kept.txt", "kept");
+
+        let in_memory = create_storage_provider(StorageBackend::OpenDal {
+            provider: "memory".to_string(),
+            options: HashMap::new(),
+        })
+        .expect("the memory scheme is registered");
+        in_memory
+            .write_new_file(
+                "/volume/kept.txt",
+                0o644,
+                bytes::Bytes::from_static(b"kept"),
+            )
+            .await
+            .expect("fixture");
+
+        for path in ["/", "", "//", " ", "/ ", " / ", "// "] {
+            for (service, provider) in [("fs", &on_disk), ("memory", &in_memory)] {
+                let answer = provider.delete_directory(path).await;
+                assert!(
+                    matches!(answer, Err(StorageError::InvalidPath(_))),
+                    "{service}: delete of {path:?}: {answer:?}"
+                );
+            }
+        }
+        assert!(
+            root.join("kept.txt").exists(),
+            "a file under the root was removed"
+        );
+        assert!(
+            root.join("aegis/volumes/tenant/volume/kept.txt").exists(),
+            "a volume's file under the root was removed"
+        );
+        in_memory
+            .stat("/volume/kept.txt")
+            .await
+            .expect("the file in memory is still there");
     }
 
     /// `create_directory` appends a trailing slash and `delete_directory` does
