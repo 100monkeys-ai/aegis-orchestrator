@@ -402,6 +402,20 @@ pub(crate) fn create_router(
         },
     ));
 
+    // The configuration layers, for operators to read and write (AEGIS
+    // ADR-073, clauses 7 and 13), over their own narrow state.
+    let router = router.merge(crate::daemon::handlers::config_layers::admin_config_router(
+        crate::daemon::handlers::config_layers::AdminConfigState {
+            layers: app_state.db_pool.clone().map(|pool| {
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::cluster::PgConfigLayerRepository::new(
+                        Arc::new(pool),
+                    ),
+                ) as Arc<dyn crate::daemon::handlers::config_layers::ConfigLayerStore>
+            }),
+        },
+    ));
+
     // Admin rate-limit override management (ADR-072, ADR-073 §9). Mounted as
     // its own sub-router over the narrow `RateLimitOverrideStore` port so the
     // operator-only gate in `handlers::admin` is exercised through the real
@@ -972,6 +986,18 @@ mod tests {
         assert!(
             src.contains("audit_log::admin_audit_log_router("),
             "the audit log is not routed"
+        );
+    }
+
+    /// AEGIS ADR-073, clauses 7 and 13: the configuration layers' routes
+    /// are mounted on the daemon.
+    #[test]
+    fn operators_read_and_write_the_configuration_layers() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            src.contains("config_layers::admin_config_router("),
+            "the configuration layers are not routed"
         );
     }
 

@@ -20,6 +20,9 @@ pub(crate) mod billing_time_limit;
 pub(crate) mod canvas;
 pub(crate) mod cluster;
 pub(crate) mod colony;
+pub(crate) mod config_layers;
+#[cfg(test)]
+mod config_layers_tests;
 pub(crate) mod consumer;
 pub(crate) mod cortex;
 pub(crate) mod credentials;
