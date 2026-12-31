@@ -194,6 +194,21 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
     ) -> anyhow::Result<()> {
         let caps_json = serde_json::to_value(&edge.capabilities)?;
         let mut tx = self.pool.begin().await?;
+        // No edge is written under a deleted tenant (ITEM-12: a deleted
+        // team's enrolment tokens enrol nothing). The tenant's row is held
+        // until the edge is stored. Whoever writes both takes the tenant's
+        // row before its edges.
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM tenants WHERE slug = $1 FOR SHARE")
+                .bind(edge.tenant_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if status.as_deref() == Some("deleted") {
+            anyhow::bail!(
+                "the tenant of edge {} is deleted; refusing to enrol the edge",
+                edge.node_id.0
+            );
+        }
         let same_machine = is_the_enrolled_machine(&mut tx, edge, runs_builds).await?;
         let result = sqlx::query(
             r#"
@@ -202,12 +217,7 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
                 enrolled_at, last_heartbeat_at, display_name, enrolled_by, enrolled_door,
                 runs_builds
             )
-            SELECT $1::uuid, $2::text, $3::bytea, $4::jsonb, $5::text[], $6::text,
-                   $7::timestamptz, $8::timestamptz, $9::text, $10::text, $11::text,
-                   $12::boolean
-            WHERE NOT EXISTS (
-                SELECT 1 FROM tenants WHERE slug = $2::text AND status = 'deleted'
-            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             ON CONFLICT (node_id) DO UPDATE SET
                 tenant_id = EXCLUDED.tenant_id,
                 public_key = EXCLUDED.public_key,
@@ -242,11 +252,10 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
         .await?;
         // An edge's tenant is immutable (ITEM-1474): a conflicting row owned by
         // another tenant is left untouched and the write is refused, as it is
-        // for a revoked edge. No edge is written under a deleted tenant
-        // (ITEM-12: a deleted team's enrolment tokens enrol nothing).
+        // for a revoked edge.
         if result.rows_affected() == 0 {
             anyhow::bail!(
-                "edge {} is enrolled under another tenant, or its tenant is deleted; refusing",
+                "edge {} is enrolled under another tenant; refusing",
                 edge.node_id.0
             );
         }

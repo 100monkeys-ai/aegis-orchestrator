@@ -259,6 +259,19 @@ impl TeamRepository for PgTeamRepository {
                 .await
                 .map_err(db)?;
         if let Some(tenant) = gone.as_deref() {
+            // The tenant row is kept and marked deleted; the edge store
+            // refuses to enrol under it, so an enrolment token issued to the
+            // team before now enrols nothing. Its row comes before the edges,
+            // as it does in an enrolment, which holds it meanwhile.
+            sqlx::query(
+                "UPDATE tenants SET status = 'deleted', \
+                 deleted_at = COALESCE(deleted_at, NOW()), updated_at = NOW() \
+                 WHERE slug = $1",
+            )
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
             // ADR-111 Addendum, DEC-111 clause 8 (aegis-architecture ITEM-12):
             // the team's edges are revoked in the same transaction, marked
             // Revoked with their rows kept and every token of each
@@ -269,18 +282,6 @@ impl TeamRepository for PgTeamRepository {
                 tenant,
                 Utc::now() + crate::application::cluster::node_token::NODE_TOKEN_TTL,
             )
-            .await
-            .map_err(db)?;
-            // The tenant row is kept and marked deleted; the edge store
-            // refuses to enrol under it, so an enrolment token issued to the
-            // team before now enrols nothing.
-            sqlx::query(
-                "UPDATE tenants SET status = 'deleted', \
-                 deleted_at = COALESCE(deleted_at, NOW()), updated_at = NOW() \
-                 WHERE slug = $1",
-            )
-            .bind(tenant)
-            .execute(&mut *tx)
             .await
             .map_err(db)?;
         }

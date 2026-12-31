@@ -1143,6 +1143,119 @@ async fn a_group_is_read_by_its_workspace_and_name_alone() {
     db.remove().await;
 }
 
+/// Returns once `count` statements on this database wait for a lock, or `task`
+/// is over.
+async fn until_waiting<T>(pool: &PgPool, count: i64, task: &tokio::task::JoinHandle<T>) {
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read what waits");
+        if task.is_finished() || waiting >= count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the statement neither ended nor waited for a lock");
+}
+
+/// What `task` answers, which must be over soon after nothing holds it up.
+async fn ended<T>(task: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(20), task)
+        .await
+        .expect("neither side holds up the other")
+        .expect("the task ran")
+}
+
+/// DEC-111 clause 8: a delete that starts while a host is being enrolled
+/// under the team takes that host too.
+#[tokio::test]
+async fn a_delete_during_an_enrolment_revokes_the_enrolled_edge() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let tenant = "t-1a2b3c4d-5e6f-4708-91a2-b3c4d5e6f708";
+    let id = team(&db.pool, tenant, "infra").await;
+    let edge = edge_of(tenant);
+    // A first enrolment writes its edge and then this table, so it stops
+    // between the two.
+    let mut held = db.pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE edge_groups IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .expect("hold the table");
+
+    let (store, enrolled) = (PgEdgeDaemonRepository::new(db.pool.clone()), edge.clone());
+    let enrolment = tokio::spawn(async move { store.upsert(&enrolled).await });
+    until_waiting(&db.pool, 1, &enrolment).await;
+    assert!(!enrolment.is_finished(), "the enrolment is under way");
+
+    let teams = PgTeamRepository::new(db.pool.clone());
+    let delete = tokio::spawn(async move { teams.delete(&id).await });
+    until_waiting(&db.pool, 2, &delete).await;
+    held.rollback().await.expect("let the table go");
+
+    ended(enrolment).await.expect("the enrolment came first");
+    ended(delete).await.expect("delete the team");
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    assert!(revoked(&edges, &edge.node_id).await);
+
+    db.remove().await;
+}
+
+/// DEC-111 clause 8: an enrolment that starts while its team is being deleted
+/// enrols nothing.
+#[tokio::test]
+async fn an_enrolment_during_a_delete_enrols_nothing() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let tenant = "t-8f7e6d5c-4b3a-4291-8071-f6e5d4c3b2a1";
+    let id = team(&db.pool, tenant, "infra").await;
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let there = edge_of(tenant);
+    edges.upsert(&there).await.expect("enroll an edge");
+    // The delete writes this entry as it revokes the team's edge, and waits
+    // for whoever holds it.
+    let entry = format!("node:{}", there.node_id.0);
+    sqlx::query(
+        "INSERT INTO edge_token_blacklist (token_id, node_id, expires_at) \
+         VALUES ($1, $2, NOW() + INTERVAL '1 hour')",
+    )
+    .bind(&entry)
+    .bind(there.node_id.0)
+    .execute(&db.pool)
+    .await
+    .expect("insert the entry");
+    let mut held = db.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM edge_token_blacklist WHERE token_id = $1 FOR UPDATE")
+        .bind(&entry)
+        .execute(&mut *held)
+        .await
+        .expect("hold the entry");
+
+    let teams = PgTeamRepository::new(db.pool.clone());
+    let delete = tokio::spawn(async move { teams.delete(&id).await });
+    until_waiting(&db.pool, 1, &delete).await;
+    assert!(!delete.is_finished(), "the delete is under way");
+
+    let late = edge_of(tenant);
+    let (store, enrolled) = (PgEdgeDaemonRepository::new(db.pool.clone()), late.clone());
+    let enrolment = tokio::spawn(async move { store.upsert(&enrolled).await });
+    until_waiting(&db.pool, 2, &enrolment).await;
+    held.rollback().await.expect("let go of the entry");
+
+    ended(delete).await.expect("delete the team");
+    assert!(ended(enrolment).await.is_err(), "the delete came first");
+    assert!(edges.edge_status(&late.node_id).await.unwrap().is_none());
+    assert!(revoked(&edges, &there.node_id).await);
+
+    db.remove().await;
+}
+
 /// DEC-117 clause 6 (CLAUSE-935): a rotation replaces the key and blacklists
 /// the token it was presented with until that token expires, and no other.
 #[tokio::test]
