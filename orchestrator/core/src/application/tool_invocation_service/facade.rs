@@ -5320,9 +5320,10 @@ impl ToolInvocationService {
                 self.invoke_aegis_volume_create(args, caller_identity, tenant_scope)
                     .await,
             ),
-            "aegis.volume.delete" => {
-                Some(self.invoke_aegis_volume_delete(args, caller_identity).await)
-            }
+            "aegis.volume.delete" => Some(
+                self.invoke_aegis_volume_delete(args, caller_identity, tenant_scope)
+                    .await,
+            ),
             "aegis.volume.list" => Some(
                 self.invoke_aegis_volume_list(args, caller_identity, tenant_scope)
                     .await,

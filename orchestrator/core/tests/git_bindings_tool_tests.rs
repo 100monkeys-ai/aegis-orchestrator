@@ -16,6 +16,7 @@
 //! | The run tool lists `repositories` | `aegis_workflow_run_advertises_repositories` |
 //! | A removal while the storage refuses, and after | `aegis_git_delete_answers_deleting_while_the_storage_refuses` |
 //! | A delete of its volume while a clone or refresh runs, and after | `aegis_volume_delete_answers_busy_while_a_clone_or_refresh_runs` |
+//! | A delete of a volume kept in another workspace | `aegis_volume_delete_finds_no_volume_of_another_workspace` |
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -725,6 +726,28 @@ async fn aegis_volume_delete_answers_busy_while_a_clone_or_refresh_runs() {
             .await
             .contains_key(directory));
     }
+}
+
+/// A volume the person keeps in another workspace is not found by a delete in
+/// this one, and stays as it is.
+#[tokio::test]
+async fn aegis_volume_delete_finds_no_volume_of_another_workspace() {
+    let fixture = fixture().await;
+    let elsewhere = TenantId::for_consumer_user(OTHER).unwrap();
+    let kept = fixture.binding(&elsewhere, PERSON, "elsewhere").await;
+    let before = fixture.volumes.find_by_id(kept.volume_id).await.unwrap();
+
+    let refused = fixture
+        .call(
+            DELETE_VOLUME,
+            json!({ "volume_id": kept.volume_id.0.to_string() }),
+        )
+        .await
+        .expect_err("the volume was deleted")
+        .refusal();
+    assert_eq!(refused.http_status, 404, "{refused:?}");
+    let after = fixture.volumes.find_by_id(kept.volume_id).await.unwrap();
+    assert_eq!(after.map(|v| v.status), before.map(|v| v.status));
 }
 
 /// The catalogue lists `aegis.git.list` with a schema of no arguments, and

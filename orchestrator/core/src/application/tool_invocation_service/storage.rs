@@ -36,6 +36,33 @@ fn user_tier(identity: Option<&UserIdentity>) -> ZaruTier {
     }
 }
 
+/// The person a volume or file tool acts for: their `sub`, and the plan whose
+/// limits hold. Volumes belong to a person (AEGIS ADR-079), so a call for
+/// nobody, and one of an operator, a service account or a workload, which have
+/// no plan, is 403 `CREDENTIAL_BINDING_REQUIRED`. A member of an enterprise
+/// tenant's realm has the Enterprise plan.
+fn storage_caller(
+    identity: Option<&UserIdentity>,
+    tool: &str,
+) -> Result<(String, ZaruTier), SealSessionError> {
+    let refused = |why: &str| {
+        let message = format!("{tool}: volumes and files belong to a person, and {why}");
+        SealSessionError::InvalidArguments(message.clone())
+            .answered(CallerAnswer::CredentialBindingRequired { message })
+    };
+    let identity = identity.ok_or_else(|| refused("this run acts for no person"))?;
+    let tier = match &identity.identity_kind {
+        IdentityKind::ConsumerUser { zaru_tier, .. } => zaru_tier.clone(),
+        IdentityKind::TenantUser { .. } => ZaruTier::Enterprise,
+        IdentityKind::Operator { .. }
+        | IdentityKind::ServiceAccount { .. }
+        | IdentityKind::Workload { .. } => {
+            return Err(refused("this call's identity has no plan for them"));
+        }
+    };
+    Ok((identity.sub.clone(), tier))
+}
+
 fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, SealSessionError> {
     args.get(key).and_then(|v| v.as_str()).ok_or_else(|| {
         SealSessionError::InvalidArguments(format!(
@@ -307,6 +334,7 @@ impl ToolInvocationService {
         caller: Option<&UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> ToolResult {
+        let (owner, _) = storage_caller(caller, "aegis.file.list")?;
         let svc = match &self.file_operations_service {
             Some(s) => s,
             None => return not_configured("aegis.file.list", "file operations service"),
@@ -314,7 +342,6 @@ impl ToolInvocationService {
         let tenant_id = Self::enforce_tenant_arg(args, scope)?;
         let volume_id = require_str(args, "volume_id")?;
         let path = require_str(args, "path")?;
-        let owner = user_sub(caller);
         let vid = parse_volume_id(volume_id)?;
 
         let entries = svc
@@ -331,6 +358,7 @@ impl ToolInvocationService {
         caller: Option<&UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> ToolResult {
+        let (owner, _) = storage_caller(caller, "aegis.file.read")?;
         let svc = match &self.file_operations_service {
             Some(s) => s,
             None => return not_configured("aegis.file.read", "file operations service"),
@@ -338,7 +366,6 @@ impl ToolInvocationService {
         let tenant_id = Self::enforce_tenant_arg(args, scope)?;
         let volume_id = require_str(args, "volume_id")?;
         let path = require_str(args, "path")?;
-        let owner = user_sub(caller);
         let vid = parse_volume_id(volume_id)?;
 
         let content = svc
@@ -363,6 +390,7 @@ impl ToolInvocationService {
         caller: Option<&UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> ToolResult {
+        let (owner, tier) = storage_caller(caller, "aegis.file.write")?;
         let svc = match &self.file_operations_service {
             Some(s) => s,
             None => return not_configured("aegis.file.write", "file operations service"),
@@ -371,8 +399,6 @@ impl ToolInvocationService {
         let volume_id = require_str(args, "volume_id")?;
         let path = require_str(args, "path")?;
         let content = require_str(args, "content")?;
-        let owner = user_sub(caller);
-        let tier = user_tier(caller);
         let vid = parse_volume_id(volume_id)?;
 
         svc.write_file_for_tier(&vid, &tenant_id, &owner, path, content.as_bytes(), &tier)
@@ -388,6 +414,7 @@ impl ToolInvocationService {
         caller: Option<&UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> ToolResult {
+        let (owner, _) = storage_caller(caller, "aegis.file.delete")?;
         let svc = match &self.file_operations_service {
             Some(s) => s,
             None => return not_configured("aegis.file.delete", "file operations service"),
@@ -395,7 +422,6 @@ impl ToolInvocationService {
         let tenant_id = Self::enforce_tenant_arg(args, scope)?;
         let volume_id = require_str(args, "volume_id")?;
         let path = require_str(args, "path")?;
-        let owner = user_sub(caller);
         let vid = parse_volume_id(volume_id)?;
 
         svc.delete_path(&vid, &tenant_id, &owner, path)
@@ -411,6 +437,7 @@ impl ToolInvocationService {
         caller: Option<&UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> ToolResult {
+        let (owner, _) = storage_caller(caller, "aegis.file.mkdir")?;
         let svc = match &self.file_operations_service {
             Some(s) => s,
             None => return not_configured("aegis.file.mkdir", "file operations service"),
@@ -418,7 +445,6 @@ impl ToolInvocationService {
         let tenant_id = Self::enforce_tenant_arg(args, scope)?;
         let volume_id = require_str(args, "volume_id")?;
         let path = require_str(args, "path")?;
-        let owner = user_sub(caller);
         let vid = parse_volume_id(volume_id)?;
 
         svc.create_directory(&vid, &tenant_id, &owner, path)
@@ -438,6 +464,7 @@ impl ToolInvocationService {
         caller: Option<&UserIdentity>,
         _scope: &crate::domain::iam::TenantScope,
     ) -> ToolResult {
+        let (owner, tier) = storage_caller(caller, "aegis.volume.create")?;
         let svc = match &self.user_volume_service {
             Some(s) => s,
             None => return not_configured("aegis.volume.create", "user volume service"),
@@ -445,8 +472,6 @@ impl ToolInvocationService {
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
         let label = require_str(args, "label")?;
         let size_limit_bytes = require_i64(args, "size_limit_bytes")? as u64;
-        let owner = user_sub(caller);
-        let tier = user_tier(caller);
 
         let cmd = crate::application::volume_manager::CreateUserVolumeCommand {
             tenant_id,
@@ -476,11 +501,11 @@ impl ToolInvocationService {
         caller: Option<&UserIdentity>,
         _scope: &crate::domain::iam::TenantScope,
     ) -> ToolResult {
+        let (owner, _) = storage_caller(caller, "aegis.volume.list")?;
         let svc = match &self.user_volume_service {
             Some(s) => s,
             None => return not_configured("aegis.volume.list", "user volume service"),
         };
-        let owner = user_sub(caller);
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
 
         let vols = svc
@@ -506,17 +531,22 @@ impl ToolInvocationService {
 
     pub(super) async fn invoke_aegis_volume_delete(
         &self,
-        args: &Value,
+        args: &mut Value,
         caller: Option<&UserIdentity>,
+        scope: &crate::domain::iam::TenantScope,
     ) -> ToolResult {
+        let (owner, _) = storage_caller(caller, "aegis.volume.delete")?;
         let svc = match &self.user_volume_service {
             Some(s) => s,
             None => return not_configured("aegis.volume.delete", "user volume service"),
         };
+        let tenant_id = Self::enforce_tenant_arg(args, scope)?;
         let volume_id = require_str(args, "volume_id")?;
-        let owner = user_sub(caller);
         let vid = parse_volume_id(volume_id)?;
 
+        svc.owned_volume(&tenant_id, &owner, &vid)
+            .await
+            .map_err(IntoRefusal::into_refusal)?;
         let deletion = svc
             .delete_volume(&vid, &owner)
             .await
@@ -531,12 +561,11 @@ impl ToolInvocationService {
         caller: Option<&UserIdentity>,
         _scope: &crate::domain::iam::TenantScope,
     ) -> ToolResult {
+        let (owner, tier) = storage_caller(caller, "aegis.volume.quota")?;
         let svc = match &self.user_volume_service {
             Some(s) => s,
             None => return not_configured("aegis.volume.quota", "user volume service"),
         };
-        let owner = user_sub(caller);
-        let tier = user_tier(caller);
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
 
         let usage = svc
@@ -2393,6 +2422,60 @@ mod tests {
     use super::*;
     use crate::domain::git_repo::{CloneStrategy, GitRef, GitRepoBinding};
     use crate::domain::shared_kernel::{TenantId, VolumeId};
+
+    /// A volume or file tool acts for a person at their plan's limits. A call
+    /// for nobody, and one whose identity has no plan, is 403
+    /// `CREDENTIAL_BINDING_REQUIRED`, naming the tool.
+    #[test]
+    fn a_storage_call_acts_for_a_person_with_a_plan() {
+        let caller = |identity_kind: IdentityKind| UserIdentity {
+            sub: "caller-sub".to_string(),
+            realm_slug: "realm".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind,
+        };
+        let nobody = [
+            None,
+            Some(caller(IdentityKind::Operator {
+                aegis_role: crate::domain::iam::AegisRole::Admin,
+            })),
+            Some(caller(IdentityKind::ServiceAccount {
+                client_id: "a-client".to_string(),
+            })),
+            Some(caller(IdentityKind::Workload {
+                tenant_id: TenantId::consumer(),
+                binding: uuid::Uuid::nil(),
+                issuer: uuid::Uuid::nil(),
+            })),
+        ];
+        for identity in &nobody {
+            let refusal = storage_caller(identity.as_ref(), "aegis.volume.create")
+                .expect_err("the call was not refused")
+                .refusal();
+            assert_eq!(refusal.http_status, 403, "{identity:?}: {refusal:?}");
+            assert_eq!(refusal.code, "CREDENTIAL_BINDING_REQUIRED", "{identity:?}");
+            assert!(
+                refusal.message.starts_with("aegis.volume.create: "),
+                "{identity:?}: {refusal:?}"
+            );
+        }
+
+        let consumer = caller(IdentityKind::ConsumerUser {
+            zaru_tier: ZaruTier::Pro,
+            tenant_id: TenantId::consumer(),
+        });
+        let member = caller(IdentityKind::TenantUser {
+            tenant_slug: "acme".to_string(),
+        });
+        for (person, tier) in [(consumer, ZaruTier::Pro), (member, ZaruTier::Enterprise)] {
+            assert_eq!(
+                storage_caller(Some(&person), "aegis.volume.create").expect("a person's call"),
+                ("caller-sub".to_string(), tier)
+            );
+        }
+    }
 
     /// The gate cuts an argument at its limit without a word, so the list
     /// ends before it and says how many it does not name.

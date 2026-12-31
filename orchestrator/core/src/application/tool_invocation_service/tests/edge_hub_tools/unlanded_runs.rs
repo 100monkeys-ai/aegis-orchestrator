@@ -138,6 +138,15 @@ impl AnAgent {
         self
     }
 
+    /// The agent as one of a run that acts for nobody.
+    fn for_no_person(mut self) -> Self {
+        self.execution.initiating_user_sub = None;
+        self.w.service.execution_service = Arc::new(LogsTestExecutionService {
+            execution: self.execution.clone(),
+        });
+        self
+    }
+
     /// What the agent's call of `tool` answers: the refusal's text as `Err`.
     async fn calls(&self, tool: &str, args: Value) -> Result<Value, String> {
         let answer = self
@@ -364,6 +373,41 @@ async fn an_agent_of_a_run_of_the_trunks_pipeline_writes_its_persons_files() {
         assert_eq!(written["success"], true, "{case}: {written}");
         assert_eq!(files.notes_in(files.kept), "second", "{case}");
     }
+}
+
+/// An agent of a run that acts for nobody is refused every volume and file
+/// tool with that reason, and nothing changes.
+#[tokio::test]
+async fn an_agent_of_a_run_for_no_person_has_no_volumes_and_no_files() {
+    let agent = agent_of(json!({}), pipeline_on("trunk")).await;
+    let mut agent = agent.for_no_person();
+    let files = agent.with_files().await;
+    let kept = files.kept.to_string();
+    let notes = json!({ "volume_id": kept, "path": "/notes.txt" });
+    for (tool, args) in [
+        (
+            "aegis.file.write",
+            json!({ "volume_id": kept, "path": "/notes.txt", "content": "second" }),
+        ),
+        ("aegis.file.read", notes.clone()),
+        ("aegis.file.list", json!({ "volume_id": kept, "path": "/" })),
+        (
+            "aegis.file.mkdir",
+            json!({ "volume_id": kept, "path": "/new" }),
+        ),
+        ("aegis.file.delete", notes),
+        ("aegis.volume.list", json!({})),
+        ("aegis.volume.quota", json!({})),
+        (
+            "aegis.volume.create",
+            json!({ "label": "new", "size_limit_bytes": 1024 }),
+        ),
+        ("aegis.volume.delete", json!({ "volume_id": kept })),
+    ] {
+        let refused = agent.calls(tool, args).await.unwrap_err();
+        assert!(refused.contains("acts for no person"), "{tool}: {refused}");
+    }
+    assert_eq!(files.notes_in(files.kept), "first");
 }
 
 /// One that was started from a proposed or a shadow run opens none either.
