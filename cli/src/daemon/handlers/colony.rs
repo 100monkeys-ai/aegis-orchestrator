@@ -91,6 +91,15 @@ pub(crate) struct TeamSummary {
     pub role: String,
     pub status: String,
     pub member_count: u32,
+    /// Why nobody can act in the team, and since when; `null` while it is
+    /// active. `status` is the caller's membership, not the team's.
+    pub suspension: Option<TeamSuspension>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct TeamSuspension {
+    pub reason: &'static str,
+    pub since: String,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -363,6 +372,29 @@ pub(crate) async fn workspace_access(
         .into_response()
 }
 
+/// `team` as the list of the caller's teams shows it, with their membership
+/// `m` and its active members.
+fn team_summary(
+    team: &Team,
+    m: &aegis_orchestrator_core::domain::team::Membership,
+    member_count: u32,
+) -> TeamSummary {
+    TeamSummary {
+        id: team.id.to_string(),
+        slug: team.slug.as_str().to_string(),
+        display_name: team.display_name.clone(),
+        tier: tier_str(&team.tier).to_string(),
+        tenant_id: team.tenant_id.as_str().to_string(),
+        role: m.role.as_str().to_string(),
+        status: m.status.as_str().to_string(),
+        member_count,
+        suspension: team.suspended_since().map(|since| TeamSuspension {
+            reason: aegis_orchestrator_core::domain::team::SUSPENSION_REASON,
+            since: since.to_rfc3339(),
+        }),
+    }
+}
+
 /// `GET /v1/colony/teams` — list teams the caller belongs to.
 pub(crate) async fn list_teams(
     State(state): State<Arc<AppState>>,
@@ -416,16 +448,7 @@ pub(crate) async fn list_teams(
             }
         };
         let count = membership_repo.count_active(&team.id).await.unwrap_or(0);
-        out.push(TeamSummary {
-            id: team.id.to_string(),
-            slug: team.slug.as_str().to_string(),
-            display_name: team.display_name.clone(),
-            tier: tier_str(&team.tier).to_string(),
-            tenant_id: team.tenant_id.as_str().to_string(),
-            role: m.role.as_str().to_string(),
-            status: m.status.as_str().to_string(),
-            member_count: count,
-        });
+        out.push(team_summary(&team, &m, count));
     }
     let count = out.len();
     (
@@ -1507,6 +1530,32 @@ mod tests {
         let (status, body) = access(&world.teams, MEMBER, Some(lapsed)).await;
         assert_eq!(status, 402, "{body}");
         assert_eq!(body["error"], "colony_suspended");
+    }
+
+    /// aegis-architecture ITEM-33: the list of a person's teams says which one
+    /// is suspended, why, and since when.
+    #[test]
+    fn a_suspended_team_is_listed_with_why_and_since_when() {
+        use aegis_orchestrator_core::domain::team::Membership;
+        let mut team =
+            Team::provision("Acme".into(), "user-1".into(), TenantTier::Business).unwrap();
+        let member = Membership::new_active(team.id, "user-2".into(), MembershipRole::Member);
+        let listed = serde_json::json!(team_summary(&team, &member, 2));
+        assert_eq!(listed["suspension"], serde_json::Value::Null);
+
+        team.suspend().unwrap();
+        let listed = serde_json::json!(team_summary(&team, &member, 2));
+        assert_eq!(
+            listed["suspension"],
+            serde_json::json!({
+                "reason": "owner_subscription_below_business",
+                "since": team.updated_at.to_rfc3339(),
+            })
+        );
+
+        team.resume().unwrap();
+        let listed = serde_json::json!(team_summary(&team, &member, 2));
+        assert_eq!(listed["suspension"], serde_json::Value::Null);
     }
 
     fn issued_view() -> InvitationIssuedView {

@@ -111,16 +111,16 @@ fn forbid(code: &'static str, message: &'static str) -> Response {
 
 /// Recovery allowlist for suspended team tenants.
 ///
-/// A suspended colony MUST remain reachable on a narrow set of paths so the
-/// team owner can inspect the team and restore a Business-or-higher
-/// subscription via the billing portal. Everything else 402s.
+/// A suspended colony MUST remain reachable on a narrow set of paths so its
+/// people can see that it is suspended, and its owner can restore a
+/// Business-or-higher subscription. Everything else 402s.
 fn suspension_allowlisted(method: &Method, path: &str) -> bool {
     // Billing endpoints (checkout, portal, subscription, seats, invoices)
     // must remain reachable so the owner can self-serve recovery.
-    path.starts_with("/v1/billing")
-        // Read-only team views let the owner see who is affected by the
-        // suspension while deciding how to recover.
-        || (method == Method::GET && path.starts_with("/v1/teams"))
+    path.starts_with("/v1/billing/")
+        // The caller's own teams, each with its suspension: the one page of
+        // a suspended team (aegis-architecture ITEM-33).
+        || (method == Method::GET && path == "/v1/colony/teams")
 }
 
 /// Apply the ADR-111 colony suspension gate.
@@ -156,7 +156,7 @@ impl IntoResponse for SuspendedColony {
             "error": "colony_suspended",
             "team_id": self.team_id,
             "tenant_id": self.tenant_id,
-            "reason": "owner_subscription_below_business",
+            "reason": crate::domain::team::SUSPENSION_REASON,
             "remediation": "Team owner must restore a Business or Enterprise subscription."
         });
         (StatusCode::PAYMENT_REQUIRED, Json(body)).into_response()
@@ -1695,8 +1695,7 @@ pub(crate) mod tests {
         let router = Router::new()
             .route("/v1/agents", get(handler))
             .route("/v1/billing/portal", axum::routing::post(handler))
-            .route("/v1/teams", get(handler))
-            .route("/v1/teams", axum::routing::post(handler))
+            .fallback(handler)
             .layer(axum::middleware::from_fn_with_state(
                 state,
                 tenant_context_middleware,
@@ -1760,41 +1759,40 @@ pub(crate) mod tests {
         assert_eq!(body, tenant_id.as_str());
     }
 
+    /// aegis-architecture ITEM-33: a suspended team's people list their teams,
+    /// which says why the team is closed, and reach billing. Its members, its
+    /// invitations, its settings and every write stay closed.
     #[tokio::test]
-    async fn suspended_team_tenant_allows_team_read() {
-        // GET /v1/teams must remain reachable so the owner can see what is
-        // affected by the suspension.
-        let (team_repo, membership_repo, slug, _team_id, tenant_id) = suspended_team_fixture();
-        let state = state_with_repos(team_repo, membership_repo);
-        let app = build_suspension_app(state, Some(consumer_identity("user-1")));
-
-        let req = HttpRequest::builder()
-            .method(Method::GET)
-            .uri("/v1/teams")
-            .header("x-tenant-id", slug)
-            .body(Body::empty())
-            .unwrap();
-        let (status, body) = call(app, req).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, tenant_id.as_str());
-    }
-
-    #[tokio::test]
-    async fn suspended_team_tenant_blocks_team_write() {
-        // Write endpoints on /v1/teams are NOT allowlisted — a suspended
-        // colony must refuse mutations until it is resumed.
-        let (team_repo, membership_repo, slug, _team_id, _tenant_id) = suspended_team_fixture();
-        let state = state_with_repos(team_repo, membership_repo);
-        let app = build_suspension_app(state, Some(consumer_identity("user-1")));
-
-        let req = HttpRequest::builder()
-            .method(Method::POST)
-            .uri("/v1/teams")
-            .header("x-tenant-id", slug)
-            .body(Body::empty())
-            .unwrap();
-        let (status, _body) = call(app, req).await;
-        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+    async fn a_suspended_team_opens_its_list_of_teams_and_billing_alone() {
+        for (method, uri, open) in [
+            (Method::GET, "/v1/colony/teams", true),
+            (Method::GET, "/v1/billing/subscription", true),
+            (Method::POST, "/v1/billing/checkout", true),
+            (Method::POST, "/v1/colony/teams", false),
+            (Method::GET, "/v1/colony/members", false),
+            (Method::GET, "/v1/colony/invitations", false),
+            (Method::GET, "/v1/colony/saml", false),
+            (Method::DELETE, "/v1/colony/teams/some-team", false),
+            (Method::GET, "/v1/colony/teams/some-team", false),
+            (Method::GET, "/v1/billingx", false),
+        ] {
+            let (team_repo, membership_repo, slug, _team_id, _tenant_id) = suspended_team_fixture();
+            let state = state_with_repos(team_repo, membership_repo);
+            let app = build_suspension_app(state, Some(consumer_identity("user-1")));
+            let req = HttpRequest::builder()
+                .method(method.clone())
+                .uri(uri)
+                .header("x-tenant-id", slug)
+                .body(Body::empty())
+                .unwrap();
+            let (status, _body) = call(app, req).await;
+            let expected = if open {
+                StatusCode::OK
+            } else {
+                StatusCode::PAYMENT_REQUIRED
+            };
+            assert_eq!(status, expected, "{method} {uri}");
+        }
     }
 
     #[tokio::test]

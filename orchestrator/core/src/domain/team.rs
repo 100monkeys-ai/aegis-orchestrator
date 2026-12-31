@@ -356,6 +356,9 @@ pub enum TeamEvent {
 // Aggregate Root — Team
 // ============================================================================
 
+/// Why a team is suspended (ADR-111 §Colony Suspension), as the API names it.
+pub const SUSPENSION_REASON: &str = "owner_subscription_below_business";
+
 /// Aggregate root for a team tenant (ADR-111 §Domain Model).
 ///
 /// A team wraps a [`TenantId`] (`t-{uuid}`) and owns the tier, owner, and
@@ -466,6 +469,12 @@ impl Team {
             changed_at: self.updated_at,
         });
         Ok(())
+    }
+
+    /// When this team was suspended; `None` for an active one. A team is
+    /// saved again only when its status changes, so its last change is that.
+    pub fn suspended_since(&self) -> Option<DateTime<Utc>> {
+        (self.status == TeamStatus::Suspended).then_some(self.updated_at)
     }
 
     /// Drain and return the buffered [`TeamEvent`]s. The application service
