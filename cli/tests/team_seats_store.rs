@@ -1,9 +1,8 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! A team's joins and removals against a real PostgreSQL (ADR-111, DEC-111
-//! clause 4): the member, the seat count and the bill owed at Stripe are
-//! stored together or not at all, and the bill is sent afterwards, until
-//! Stripe answers.
+//! A team's joins, removals and deletion against a real PostgreSQL (ADR-111,
+//! DEC-111 clauses 1 and 4): the change and what it owes at Stripe are stored
+//! together or not at all, and Stripe is told afterwards, until it answers.
 //!
 //! CI sets `AEGIS_TEST_POSTGRES_URL`; elsewhere the tests say they were
 //! skipped and pass.
@@ -19,7 +18,7 @@ use aegis_orchestrator_core::application::team_service::{
 };
 use aegis_orchestrator_core::application::vault_delete_outbox::{CLAIM_LEASE, FIRST_BACKOFF};
 use aegis_orchestrator_core::domain::secrets::SensitiveBytes;
-use aegis_orchestrator_core::domain::team::{Team, TeamId};
+use aegis_orchestrator_core::domain::team::{Team, TeamId, TeamRepository};
 use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
@@ -128,6 +127,9 @@ impl TestDb {
 struct Stripe {
     down: AtomicBool,
     told: Mutex<Vec<u32>>,
+    cancelled: Mutex<Vec<String>>,
+    /// The owner's tenant and the most extra seats it may keep.
+    lowered: Mutex<Vec<(String, u32)>>,
 }
 
 #[async_trait]
@@ -155,8 +157,22 @@ impl BillingService for Stripe {
     }
     async fn cancel_team_subscription(
         &self,
-        _tenant_id: &TenantId,
+        tenant_id: &TenantId,
     ) -> Result<(), BillingServiceError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(BillingServiceError::Stripe("503".to_string()));
+        }
+        let tenant = tenant_id.as_str().to_string();
+        self.cancelled.lock().unwrap().push(tenant);
+        Ok(())
+    }
+    async fn lower_owner_seats(
+        &self,
+        owner: &TenantId,
+        needed: u32,
+    ) -> Result<(), BillingServiceError> {
+        let owner = owner.as_str().to_string();
+        self.lowered.lock().unwrap().push((owner, needed));
         Ok(())
     }
 }
@@ -208,6 +224,27 @@ async fn team(db: &TestDb, svc: &StandardTeamService, stripe_id: Option<&str>) -
     .await
     .expect("insert the team's subscription");
     team
+}
+
+/// The owner's own tenant, with a running Stripe subscription.
+async fn owner_pays(db: &TestDb) {
+    db.run(
+        "INSERT INTO tenants (slug, display_name, status, keycloak_realm, openbao_namespace, \
+         created_at, updated_at) VALUES ('u-ownersub', 'Owner', 'active', 'zaru-consumer', \
+         'tenant-u-ownersub', now(), now())",
+    )
+    .await;
+    db.run(
+        "INSERT INTO tenant_subscriptions \
+         (tenant_id, stripe_customer_id, stripe_subscription_id, tier, status) \
+         VALUES ('u-ownersub', 'cus_owner', 'sub_owner', 'business', 'active')",
+    )
+    .await;
+}
+
+async fn delete(db: &TestDb, team: &Team) -> bool {
+    let teams = PgTeamRepository::new(db.pool.clone());
+    teams.delete(&team.id).await.is_ok()
 }
 
 async fn join(svc: &StandardTeamService, team: &Team, user: &str) -> Result<(), TeamServiceError> {
@@ -325,6 +362,99 @@ async fn a_team_with_no_stripe_subscription_owes_no_bill() {
     join(&svc, &team, "ada").await.expect("join");
     assert_eq!(db.seat_count().await, 2);
     assert_eq!(db.owed().await, 0);
+    db.remove().await;
+}
+
+/// A deleted team's own subscription is cancelled, and again after Stripe was
+/// down: the deletion stands and does not wait for it.
+#[tokio::test]
+async fn a_deleted_team_is_cancelled_at_stripe_until_stripe_answers() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let svc = service(&db.pool);
+    let team = team(&db, &svc, Some("sub_team")).await;
+    let stripe = Arc::new(Stripe::default());
+    let drain = drain(&db.pool, &stripe);
+    stripe.down.store(true, Ordering::SeqCst);
+
+    assert!(delete(&db, &team).await);
+    let start = Utc::now() + chrono::Duration::seconds(5);
+    assert_eq!(drain.drain_once(start).await.unwrap().retried, 1);
+    assert_eq!(db.owed().await, 1, "still owed");
+
+    stripe.down.store(false, Ordering::SeqCst);
+    let due = start + chrono::Duration::from_std(FIRST_BACKOFF).unwrap();
+    assert_eq!(drain.drain_once(due).await.unwrap().completed, 1);
+    assert_eq!(*stripe.cancelled.lock().unwrap(), [team.tenant_id.as_str()]);
+    assert!(stripe.told.lock().unwrap().is_empty(), "no seats are billed");
+    assert_eq!(db.owed().await, 0);
+    db.remove().await;
+}
+
+/// The owner pays for the seats: after one of their teams is deleted they
+/// keep what the other one uses beyond its five included seats, no more.
+#[tokio::test]
+async fn an_owner_keeps_only_the_seats_their_other_teams_use() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let svc = service(&db.pool);
+    owner_pays(&db).await;
+    let gone = team(&db, &svc, None).await;
+    let kept = team(&db, &svc, None).await;
+    db.run(&format!(
+        "INSERT INTO team_memberships (team_id, user_id, role, status, joined_at) \
+         SELECT '{}', 'member-' || n, 'member', 'active', now() FROM generate_series(1, 6) n",
+        kept.id.0
+    ))
+    .await;
+    let stripe = Arc::new(Stripe::default());
+    let drain = drain(&db.pool, &stripe);
+
+    assert!(delete(&db, &gone).await);
+    let first = Utc::now() + chrono::Duration::seconds(5);
+    assert_eq!(drain.drain_once(first).await.unwrap().completed, 1);
+    assert!(delete(&db, &kept).await);
+    let second = Utc::now() + chrono::Duration::seconds(5);
+    assert_eq!(drain.drain_once(second).await.unwrap().completed, 1);
+
+    let owner = "u-ownersub".to_string();
+    assert_eq!(
+        *stripe.lowered.lock().unwrap(),
+        [(owner.clone(), 2), (owner, 0)]
+    );
+    db.remove().await;
+}
+
+/// Nobody pays at Stripe: a deletion owes nothing.
+#[tokio::test]
+async fn a_deleted_team_nobody_pays_for_owes_nothing() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let svc = service(&db.pool);
+    let team = team(&db, &svc, None).await;
+
+    assert!(delete(&db, &team).await);
+    assert_eq!(db.owed().await, 0);
+    db.remove().await;
+}
+
+/// What a deletion owes cannot be stored: the team is not deleted.
+#[tokio::test]
+async fn a_team_whose_end_of_billing_is_not_stored_is_not_deleted() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let svc = service(&db.pool);
+    let team = team(&db, &svc, Some("sub_team")).await;
+    db.run("ALTER TABLE pending_team_bills ADD CONSTRAINT fault CHECK (attempts < 0)")
+        .await;
+
+    assert!(!delete(&db, &team).await);
+    let teams = PgTeamRepository::new(db.pool.clone());
+    assert!(teams.find_by_id(&team.id).await.unwrap().is_some());
     db.remove().await;
 }
 

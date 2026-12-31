@@ -248,17 +248,17 @@ impl TeamRepository for PgTeamRepository {
     }
 
     async fn delete(&self, id: &TeamId) -> Result<(), RepositoryError> {
-        // The team's whole tree in the vault is owed in the same transaction
-        // (migration 077).
+        // The end of the team's billing and its whole tree in the vault are
+        // owed in the same transaction (migrations 205 and 077).
         let db = |e: sqlx::Error| RepositoryError::Database(e.to_string());
         let mut tx = self.pool.begin().await.map_err(db)?;
-        let gone: Option<String> =
-            sqlx::query_scalar("DELETE FROM teams WHERE id = $1 RETURNING tenant_id")
+        let gone: Option<(String, String)> =
+            sqlx::query_as("DELETE FROM teams WHERE id = $1 RETURNING tenant_id, owner_user_id")
                 .bind(id.0)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(db)?;
-        if let Some(tenant) = gone.as_deref() {
+        if let Some((tenant, owner)) = &gone {
             // The tenant row is kept and marked deleted; the edge store
             // refuses to enrol under it, so an enrolment token issued to the
             // team before now enrols nothing. Its row comes before the edges,
@@ -284,9 +284,12 @@ impl TeamRepository for PgTeamRepository {
             )
             .await
             .map_err(db)?;
+            super::postgres_team_bill_queue::owe_end(&mut tx, tenant, owner)
+                .await
+                .map_err(db)?;
         }
         if let Some(tree) = gone
-            .and_then(|t| TenantId::from_string(&t).ok())
+            .and_then(|(tenant, _)| TenantId::from_string(&tenant).ok())
             .as_ref()
             .and_then(crate::application::vault_delete_outbox::owned_tree)
         {

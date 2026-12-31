@@ -1,9 +1,10 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! The teams whose billing Stripe has not confirmed yet, in PostgreSQL
-//! (`pending_team_bills`; ADR-111, DEC-111 clause 4): written by the transaction
-//! that stores a join or a removal ([`store_seats`]), claimed with
-//! `FOR UPDATE SKIP LOCKED` by any node's drain.
+//! (`pending_team_bills`; ADR-111, DEC-111 clauses 1 and 4): written by the
+//! transaction that stores a join or a removal ([`store_seats`]) or deletes
+//! the team ([`owe_end`]), claimed with `FOR UPDATE SKIP LOCKED` by any
+//! node's drain.
 
 use std::time::Duration;
 
@@ -38,6 +39,16 @@ pub const ENQUEUE_SQL: &str = "INSERT INTO pending_team_bills (tenant_id, owner_
      ON CONFLICT (tenant_id) DO UPDATE SET id = gen_random_uuid(), enqueued_at = now(), \
      attempts = 0, next_attempt_at = now(), last_error = NULL";
 
+/// The end of a deleted team's billing, as [`ENQUEUE_SQL`] owes a bill: when
+/// the team or its owner, the tenants of `$3`, has a running Stripe
+/// subscription.
+pub const ENQUEUE_END_SQL: &str = "INSERT INTO pending_team_bills (tenant_id, owner_user_id) \
+     SELECT $1::TEXT, $2::TEXT \
+     WHERE EXISTS (SELECT 1 FROM tenant_subscriptions s WHERE s.tenant_id = ANY($3) \
+                   AND s.stripe_subscription_id IS NOT NULL AND s.status <> 'canceled') \
+     ON CONFLICT (tenant_id) DO UPDATE SET id = gen_random_uuid(), enqueued_at = now(), \
+     attempts = 0, next_attempt_at = now(), last_error = NULL";
+
 pub const CLAIM_SQL: &str = "UPDATE pending_team_bills p \
      SET claimed_by = $1, claimed_until = $2 + make_interval(secs => $4), attempts = p.attempts + 1 \
      FROM (SELECT tenant_id FROM pending_team_bills \
@@ -67,6 +78,26 @@ pub async fn store_seats(conn: &mut PgConnection, team: &TeamId) -> Result<(), s
         .execute(&mut *conn)
         .await?;
     sqlx::query(ENQUEUE_SQL).bind(team.0).execute(conn).await?;
+    Ok(())
+}
+
+/// Owe the end of every charge for a team, in the transaction that deletes
+/// it. `tenant` and `owner_user_id` are the deleted row's.
+pub async fn owe_end(
+    conn: &mut PgConnection,
+    tenant: &str,
+    owner_user_id: &str,
+) -> Result<(), sqlx::Error> {
+    let mut payers = vec![tenant.to_string()];
+    if let Ok(owner) = TenantId::for_consumer_user(owner_user_id) {
+        payers.push(owner.as_str().to_string());
+    }
+    sqlx::query(ENQUEUE_END_SQL)
+        .bind(tenant)
+        .bind(owner_user_id)
+        .bind(payers)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 

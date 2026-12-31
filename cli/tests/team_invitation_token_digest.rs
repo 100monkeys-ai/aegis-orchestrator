@@ -164,6 +164,13 @@ impl BillingService for NoBilling {
     ) -> Result<String, BillingServiceError> {
         Ok("cus_test".to_string())
     }
+    async fn lower_owner_seats(
+        &self,
+        _owner: &TenantId,
+        _needed: u32,
+    ) -> Result<(), BillingServiceError> {
+        Ok(())
+    }
     async fn cancel_team_subscription(
         &self,
         _tenant_id: &TenantId,

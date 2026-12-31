@@ -599,10 +599,9 @@ pub(crate) async fn delete_team(
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    // Cancel billing (best-effort) via team_service's underlying billing. The
-    // trait does not expose cancel_team_subscription today at the TeamService
-    // layer — delegate directly to the billing service that provisioned it.
-    // Deletion of the underlying rows is repository-driven.
+    // The delete also owes the end of the team's billing: Stripe is told
+    // after it, until it answers, so Stripe cannot fail a deletion (DEC-111
+    // clause 1).
     if let Err(e) = team_repo.delete(&team_id).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,

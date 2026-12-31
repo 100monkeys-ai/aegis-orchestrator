@@ -91,12 +91,23 @@ pub trait BillingService: Send + Sync {
         tier: TenantTier,
     ) -> Result<String, BillingServiceError>;
 
-    /// Cancel the Stripe subscription attached to a team tenant (if any) and
-    /// transition the persisted subscription to
+    /// Cancel the Stripe subscription of a deleted team's own (if any) at
+    /// once, with no refund, and store it as
     /// [`SubscriptionStatus::Canceled`](crate::domain::billing::SubscriptionStatus::Canceled).
-    /// Idempotent — calling on a tenant with no active subscription is a no-op.
+    /// Done again, or for a team with no running subscription, it does
+    /// nothing.
     async fn cancel_team_subscription(
         &self,
         tenant_id: &TenantId,
+    ) -> Result<(), BillingServiceError>;
+
+    /// Lower the extra seats on the subscription of `owner`, a person's own
+    /// tenant, to `needed` when it has more, with the unused days credited on
+    /// the next invoice. Seats are never raised here, and an owner with no
+    /// running subscription is left alone.
+    async fn lower_owner_seats(
+        &self,
+        owner: &TenantId,
+        needed: u32,
     ) -> Result<(), BillingServiceError>;
 }

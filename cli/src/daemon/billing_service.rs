@@ -19,15 +19,19 @@ use aegis_orchestrator_core::infrastructure::repositories::BillingRepository;
 use async_trait::async_trait;
 use chrono::Utc;
 use stripe::{IdempotencyKey, RequestStrategy, StripeRequest};
-use stripe_billing::subscription::{CancelSubscription, RetrieveSubscription, UpdateSubscription};
+use stripe_billing::subscription::{
+    CancelSubscription, RetrieveSubscription, UpdateSubscription,
+    UpdateSubscriptionProrationBehavior,
+};
 use stripe_core::customer::CreateCustomer;
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
 
 use crate::daemon::handlers::billing_time_limit::STRIPE_TIME_LIMIT;
 
 use crate::daemon::handlers::billing::{
-    find_seat_price_id, plan_lines_from_typed, seat_update_for_members, PlanLine, SeatUpdate,
+    find_seat_price_id, plan_lines_from_typed, seat_update_for_members, seat_update_to_lower,
+    PlanLine, SeatUpdate,
 };
 
 /// Stripe-backed implementation of
@@ -54,6 +58,93 @@ impl StripeBillingService {
         }
         Ok(stripe::Client::new(key))
     }
+
+    /// The stored subscription of `tenant_id` with its id at Stripe, while it
+    /// runs there. Stripe is not needed to know that there is none.
+    async fn running(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<(TenantSubscription, String)>, BillingServiceError> {
+        let sub = self
+            .subscription_repo
+            .get_subscription(tenant_id)
+            .await
+            .map_err(|e| BillingServiceError::Repository(e.to_string()))?;
+        Ok(sub
+            .filter(|sub| sub.status != SubscriptionStatus::Canceled)
+            .and_then(|sub| {
+                let id = sub.stripe_subscription_id.clone()?;
+                Some((sub, id))
+            }))
+    }
+}
+
+/// The subscription as Stripe has it now, and its lines with their ids.
+async fn read_lines(
+    stripe_client: &stripe::Client,
+    id: &stripe_billing::SubscriptionId,
+) -> Result<(stripe_billing::SubscriptionStatus, Vec<(String, PlanLine)>), BillingServiceError> {
+    let remote = RetrieveSubscription::new(id.clone())
+        .send(stripe_client)
+        .await
+        .map_err(|e| BillingServiceError::Stripe(e.to_string()))?;
+    let lines = remote
+        .items
+        .data
+        .iter()
+        .map(|item| item.id.to_string())
+        .zip(plan_lines_from_typed(&remote))
+        .collect();
+    Ok((remote.status, lines))
+}
+
+/// Lower the extra seats of a subscription to `needed`, with the unused days
+/// credited on its next invoice (DEC-111 clause 1). The line is read first,
+/// so doing this twice changes it once.
+async fn lower_seat_line(
+    stripe_client: &stripe::Client,
+    stripe_sub_id: &str,
+    needed: u32,
+) -> Result<(), BillingServiceError> {
+    let id: stripe_billing::SubscriptionId = stripe_sub_id
+        .parse()
+        .expect("SubscriptionId parse is infallible");
+    let (status, lines) = read_lines(stripe_client, &id).await?;
+    if matches!(status, stripe_billing::SubscriptionStatus::Canceled) {
+        return Ok(());
+    }
+    let items = seat_update_to_lower(&lines, needed).into_items();
+    if items.is_empty() {
+        return Ok(());
+    }
+    UpdateSubscription::new(id)
+        .items(items)
+        .proration_behavior(UpdateSubscriptionProrationBehavior::CreateProrations)
+        .send(stripe_client)
+        .await
+        .map_err(|e| BillingServiceError::Stripe(e.to_string()))?;
+    Ok(())
+}
+
+/// Cancel a subscription now, unless Stripe says it is canceled already.
+/// Neither a credit nor a last invoice is asked for, and Stripe makes none by
+/// itself: the time paid for is not refunded (DEC-111 clause 1).
+async fn cancel_at_once(
+    stripe_client: &stripe::Client,
+    stripe_sub_id: &str,
+) -> Result<(), BillingServiceError> {
+    let id: stripe_billing::SubscriptionId = stripe_sub_id
+        .parse()
+        .expect("SubscriptionId parse is infallible");
+    let (status, _) = read_lines(stripe_client, &id).await?;
+    if matches!(status, stripe_billing::SubscriptionStatus::Canceled) {
+        return Ok(());
+    }
+    CancelSubscription::new(id)
+        .send(stripe_client)
+        .await
+        .map_err(|e| BillingServiceError::Stripe(e.to_string()))?;
+    Ok(())
 }
 
 /// Bill the members a team has beyond its plan's included seats, on the
@@ -71,17 +162,7 @@ async fn set_seat_line(
     let parsed_sub_id: stripe_billing::SubscriptionId = stripe_sub_id
         .parse()
         .expect("SubscriptionId parse is infallible");
-    let remote = RetrieveSubscription::new(parsed_sub_id.clone())
-        .send(stripe_client)
-        .await
-        .map_err(|e| BillingServiceError::Stripe(e.to_string()))?;
-    let lines: Vec<(String, PlanLine)> = remote
-        .items
-        .data
-        .iter()
-        .map(|item| item.id.to_string())
-        .zip(plan_lines_from_typed(&remote))
-        .collect();
+    let (_, lines) = read_lines(stripe_client, &parsed_sub_id).await?;
 
     let seat_price = match plan_to_price(&lines) {
         Some((tier, interval)) => find_seat_price_id(stripe_client, tier, interval).await,
@@ -134,17 +215,9 @@ impl BillingService for StripeBillingService {
         members: u32,
         owed: Uuid,
     ) -> Result<(), BillingServiceError> {
-        let sub = self
-            .subscription_repo
-            .get_subscription(tenant_id)
-            .await
-            .map_err(|e| BillingServiceError::Repository(e.to_string()))?;
         // A team that has not paid at Stripe, or no longer does, has no
         // seats to bill.
-        let Some(stripe_sub_id) = sub
-            .filter(|sub| sub.status != SubscriptionStatus::Canceled)
-            .and_then(|sub| sub.stripe_subscription_id)
-        else {
+        let Some((_, stripe_sub_id)) = self.running(tenant_id).await? else {
             return Ok(());
         };
         set_seat_line(&self.stripe_client()?, &stripe_sub_id, members, owed).await?;
@@ -209,27 +282,10 @@ impl BillingService for StripeBillingService {
         &self,
         tenant_id: &TenantId,
     ) -> Result<(), BillingServiceError> {
-        let stripe_client = self.stripe_client()?;
-
-        let mut sub = match self
-            .subscription_repo
-            .get_subscription(tenant_id)
-            .await
-            .map_err(|e| BillingServiceError::Repository(e.to_string()))?
-        {
-            Some(s) => s,
-            None => return Ok(()),
+        let Some((mut sub, stripe_sub_id)) = self.running(tenant_id).await? else {
+            return Ok(());
         };
-
-        if let Some(stripe_sub_id) = sub.stripe_subscription_id.clone() {
-            let parsed: stripe_billing::SubscriptionId = stripe_sub_id
-                .parse()
-                .expect("SubscriptionId parse is infallible");
-            if let Err(e) = CancelSubscription::new(parsed).send(&stripe_client).await {
-                warn!(error = %e, "Failed to cancel Stripe subscription");
-                return Err(BillingServiceError::Stripe(e.to_string()));
-            }
-        }
+        cancel_at_once(&self.stripe_client()?, &stripe_sub_id).await?;
 
         sub.status = SubscriptionStatus::Canceled;
         sub.updated_at = Utc::now();
@@ -237,6 +293,20 @@ impl BillingService for StripeBillingService {
             .upsert_subscription(&sub)
             .await
             .map_err(|e| BillingServiceError::Repository(e.to_string()))?;
+        info!(tenant_id = %tenant_id, "A deleted team's subscription is cancelled");
+        Ok(())
+    }
+
+    async fn lower_owner_seats(
+        &self,
+        owner: &TenantId,
+        needed: u32,
+    ) -> Result<(), BillingServiceError> {
+        let Some((_, stripe_sub_id)) = self.running(owner).await? else {
+            return Ok(());
+        };
+        lower_seat_line(&self.stripe_client()?, &stripe_sub_id, needed).await?;
+        info!(tenant_id = %owner, needed, "An owner's seats follow a deleted team");
         Ok(())
     }
 }

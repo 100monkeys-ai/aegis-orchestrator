@@ -5121,8 +5121,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 billing_cfg.clone(),
                 billing_repo_for_service,
             ));
-            // What teams owe at Stripe after a join or a removal is sent by
-            // every node, each claiming its own teams.
+            // What teams owe at Stripe after a join, a removal or a deletion
+            // is sent by every node, each claiming its own teams.
             let team_bills = Arc::new(
                 aegis_orchestrator_core::application::team_bill_outbox::TeamBillDrain::new(
                     Arc::new(

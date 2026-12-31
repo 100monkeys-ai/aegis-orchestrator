@@ -1205,6 +1205,13 @@ mod tests {
         ) -> Result<(), BillingServiceError> {
             Ok(())
         }
+        async fn lower_owner_seats(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: u32,
+        ) -> Result<(), BillingServiceError> {
+            Ok(())
+        }
     }
 
     fn build_service() -> StandardTeamService {

@@ -914,6 +914,28 @@ pub(crate) fn seat_update_for_members(
     })
 }
 
+/// What brings the seat line of `lines` down to `needed` extra seats. A
+/// line that has no more than that, or is not there, is left alone: nothing
+/// is ever added (DEC-111 clause 1).
+pub(crate) fn seat_update_to_lower(lines: &[(String, PlanLine)], needed: u32) -> SeatUpdate {
+    let quantity = u64::from(needed);
+    let seat_line = lines
+        .iter()
+        .find(|(_, line)| line.kind.as_deref() == Some("seat"));
+    match seat_line {
+        Some((item_id, line)) if line.quantity > quantity => match quantity {
+            0 => SeatUpdate::Remove {
+                item_id: item_id.clone(),
+            },
+            quantity => SeatUpdate::Set {
+                item_id: item_id.clone(),
+                quantity,
+            },
+        },
+        _ => SeatUpdate::Nothing,
+    }
+}
+
 /// The seats a subscription payload pays for: the tier's included seats and
 /// the quantity of its seat line, which may stand anywhere in the list.
 fn seats_paid_for(obj: &serde_json::Value, tier: &str) -> u32 {

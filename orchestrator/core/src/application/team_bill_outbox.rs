@@ -1,16 +1,20 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! What a team owes at Stripe, billed after its members changed (ADR-111,
-//! DEC-111 clause 4).
+//! What a team owes at Stripe, billed after its members changed or the team
+//! was deleted (ADR-111, DEC-111 clauses 1 and 4).
 //!
-//! The transaction that stores a join or a removal also writes that the
-//! team's bill is owed (`pending_team_bills`): one row for a team, however many
-//! changes wait. [`TeamBillDrain`] runs on every node. It claims due rows (a
-//! claim is exclusive and leased, as a vault delete's is), tells Stripe how
-//! many members the team has when it does so, not how many it had when the
-//! row was written, and removes the row only once Stripe has answered. A
-//! failure keeps the row and retries it after the backoff of
+//! The transaction that stores a join, a removal or a deletion also writes
+//! that the team's bill is owed (`pending_team_bills`): one row for a team,
+//! however many changes wait. [`TeamBillDrain`] runs on every node. It claims
+//! due rows (a claim is exclusive and leased, as a vault delete's is), tells
+//! Stripe how the team is when it does so, not how it was when the row was
+//! written, and removes the row only once Stripe has answered. A failure
+//! keeps the row and retries it after the backoff of
 //! [`super::vault_delete_outbox`].
+//!
+//! A team that is gone is billed nothing more: its own subscription is
+//! cancelled, and its owner's seats are lowered to what their other teams
+//! use.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -130,12 +134,29 @@ impl TeamBillDrain {
     /// sent and not yet removed, so sending twice is the same as sending once.
     async fn settle(&self, owed: &PendingTeamBill) -> anyhow::Result<()> {
         let Some(team) = self.teams.find_by_tenant_id(&owed.tenant_id).await? else {
-            return Ok(());
+            return self.end(owed).await;
         };
         let members = self.memberships.count_active(&team.id).await?;
         self.billing
             .bill_seats(&team.tenant_id, members, owed.id)
             .await?;
+        Ok(())
+    }
+
+    /// End every charge for a deleted team. Seats at Stripe do not say which
+    /// team they were bought for, so the owner keeps as many as their other
+    /// teams use beyond the seats each includes.
+    async fn end(&self, owed: &PendingTeamBill) -> anyhow::Result<()> {
+        self.billing
+            .cancel_team_subscription(&owed.tenant_id)
+            .await?;
+        let mut needed = 0u32;
+        for team in self.teams.find_by_owner(&owed.owner_user_id).await? {
+            let members = self.memberships.count_active(&team.id).await?;
+            needed = needed.saturating_add(members.saturating_sub(team.tier.included_seats()));
+        }
+        let owner = TenantId::for_consumer_user(&owed.owner_user_id)?;
+        self.billing.lower_owner_seats(&owner, needed).await?;
         Ok(())
     }
 }
