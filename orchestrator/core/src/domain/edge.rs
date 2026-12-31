@@ -97,6 +97,24 @@ pub struct EdgeSelector {
     pub tags: Vec<TagMatch>,
 }
 
+impl EdgeSelector {
+    /// Whether this selects by tools or labels, which a host's own daemon
+    /// advertises. Its tags are set by its workspace.
+    pub fn by_tools_or_labels(&self) -> bool {
+        !self.tools.is_empty() || !self.labels.is_empty()
+    }
+
+    /// Whether this names a tag that a machine must have. A tag to lack is
+    /// none: it fits every machine that was given no tag at all.
+    pub fn requires_a_tag(&self) -> bool {
+        self.tags.iter().any(|tag| match tag {
+            TagMatch::Has(_) => true,
+            TagMatch::AnyOf(tags) | TagMatch::AllOf(tags) => !tags.is_empty(),
+            TagMatch::NoneOf(_) => false,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LabelMatch {
     Equals(String, String),
@@ -175,6 +193,23 @@ pub struct EdgeGroup {
     pub pinned_members: Vec<NodeId>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
+}
+
+impl EdgeGroup {
+    /// Whether `edge` is a member now: a machine of the group's own tenant
+    /// that it pins, or that its selector fits.
+    pub fn has(&self, edge: &EdgeDaemon) -> bool {
+        edge.tenant_id == self.tenant_id
+            && (self.pinned_members.contains(&edge.node_id)
+                || edge.capabilities.satisfies(&self.selector))
+    }
+
+    /// Whether `edge` is a member for runs: one the group pins, or one its
+    /// selector fits, where that names a tag the machine must have.
+    pub fn has_for_runs(&self, edge: &EdgeDaemon) -> bool {
+        self.has(edge)
+            && (self.selector.requires_a_tag() || self.pinned_members.contains(&edge.node_id))
+    }
 }
 
 /// What a change gives an [`EdgeGroup`]; what is `None` stays as it is.
@@ -456,6 +491,19 @@ pub trait EdgeDaemonRepository: Send + Sync {
         Ok(None)
     }
 
+    /// The machines of `tenant_id` that [`Self::runs_builds`] holds for. The
+    /// default serves in-memory test doubles; the Postgres store reads them
+    /// all at once.
+    async fn registered_for_builds(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<NodeId>> {
+        let mut registered = Vec::new();
+        for edge in self.list_by_tenant(tenant_id).await? {
+            if self.runs_builds(&edge.node_id).await? {
+                registered.push(edge.node_id);
+            }
+        }
+        Ok(registered)
+    }
+
     /// The edge's status; `None` when no row exists.
     async fn edge_status(&self, node_id: &NodeId) -> anyhow::Result<Option<EdgeStatus>> {
         Ok(self.get(node_id).await?.map(|_| EdgeStatus::Enrolled))
@@ -540,6 +588,16 @@ pub trait EdgeGroupRepository: Send + Sync {
         &self,
         tenant_id: &TenantId,
     ) -> Result<Vec<EdgeGroup>, EdgeGroupRepoError>;
+    /// The tenant's group of this name. The default serves in-memory test
+    /// doubles; the Postgres store reads the one row.
+    async fn get_by_name(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<Option<EdgeGroup>, EdgeGroupRepoError> {
+        let groups = self.list_by_tenant(tenant_id).await?;
+        Ok(groups.into_iter().find(|group| group.name == name))
+    }
     /// List every edge group across every tenant. Operator-only
     /// cross-tenant aggregation path (ADR-097).
     async fn list_all(&self) -> Result<Vec<EdgeGroup>, EdgeGroupRepoError>;

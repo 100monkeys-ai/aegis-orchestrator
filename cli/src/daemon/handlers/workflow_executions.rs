@@ -735,6 +735,8 @@ pub(crate) async fn get_workflow_execution_handler(
 /// `aegis.workflow.status` answers them. `waiting_for_runner` is null, or
 /// since when and for which runner the whole run waits. `edge_id` is the edge
 /// host it was placed on, null for a run on the hosted servers.
+/// `hosted_instead` says since when and why a run that was for a runner is on
+/// the hosted servers, and is null for any other.
 fn run_answer(
     execution: &aegis_orchestrator_core::domain::workflow::WorkflowExecution,
     workflow_name: Option<String>,
@@ -752,6 +754,7 @@ fn run_answer(
         "waiting_for_room": waiting_for_room,
         "waiting_for_runner": waiting_for_runner,
         "edge_id": execution.edge_id,
+        "hosted_instead": aegis_orchestrator_core::application::edge::run_placement::hosted_instead(&execution.input),
         "started_at": execution.started_at,
         "last_transition_at": execution.last_transition_at,
         "blackboard": execution.blackboard.to_json(),
@@ -2465,6 +2468,13 @@ spec:
         run.edge_id = Some(edge);
         let answer = run_answer(&run, None, None, Vec::new(), None);
         assert_eq!(answer["edge_id"], edge.to_string());
+        let instead = answer.get("hosted_instead");
+        assert_eq!(instead, Some(&serde_json::Value::Null));
+
+        let why = serde_json::json!({ "since": "2026-12-30T00:00:00Z", "sentence": "off" });
+        run.input = serde_json::json!({ "edge_run_hosted_instead": why });
+        let answer = run_answer(&run, None, None, Vec::new(), None);
+        assert_eq!(answer["hosted_instead"], why);
     }
 }
 

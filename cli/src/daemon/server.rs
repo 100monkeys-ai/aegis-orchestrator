@@ -4563,13 +4563,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     start_workflow_execution_use_case.set_run_starts(run_starts.clone());
     // A run that waits for its runner says so in its status (DEC-117 clause
     // 16), whichever server it waits on.
-    if let Some((edges, _, streams, ..)) = edge_components.as_ref() {
+    if let Some((edges, groups, streams, ..)) = edge_components.as_ref() {
         use aegis_orchestrator_core::application::edge::run_placement::{EdgeRunners, WaitingRuns};
         tool_invocation_service.set_waiting_runs(Arc::new(WaitingRuns {
             starts: run_starts.clone(),
             executions: workflow_execution_repo.clone(),
             workflows: workflow_repo.clone(),
-            runners: EdgeRunners::new(edges.clone(), streams.clone()),
+            runners: EdgeRunners::new(edges.clone(), groups.clone(), streams.clone()),
         }));
     }
     let starting_runs = workflow_execution_repo.clone();
@@ -5800,7 +5800,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 runs.set_tree_files(edge_tree_files);
                 if edge_runs_here.set(runs.clone()).is_ok() {
                     starts_on_edges.set_run_places(RunPlaces {
-                        runners: EdgeRunners::new(edge.0.clone(), edge.2.clone()),
+                        runners: EdgeRunners::new(edge.0.clone(), edge.1.clone(), edge.2.clone()),
                         runs,
                         member: joined_cluster
                             .as_ref()

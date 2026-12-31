@@ -6,19 +6,23 @@
 //! A machine takes the runs of its own workspace, personal or team, once it
 //! is registered for builds and while its owner has not turned that off. A
 //! run whose machines are all off or busy waits for one; a run with no such
-//! machine is refused. A run for an edge host is never run hosted instead:
-//! choosing hosted is its caller's to do.
+//! machine is refused. A run for an edge host is run hosted instead only where
+//! its pipeline allows that, and only while it has no machine: once none that
+//! fits has been connected for [`HOSTED_AFTER`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::run_services::services_refusal;
-use crate::domain::edge::{EdgeDaemon, EdgeDaemonRepository, Enrolment, EDGE_RUNNER_TOOL};
+use crate::domain::edge::{
+    EdgeDaemon, EdgeDaemonRepository, EdgeGroup, EdgeGroupRepository, Enrolment, EDGE_RUNNER_TOOL,
+};
 use crate::domain::execution::ExecutionId;
 use crate::domain::repository::{RepositoryError, WorkflowExecutionRepository, WorkflowRepository};
 use crate::domain::run_start::{RunStarts, StartPhase};
@@ -30,6 +34,9 @@ use crate::infrastructure::edge::EdgeConnectionRegistry;
 
 /// How long a run waits for a machine that is off or busy.
 pub const WAITS_AT_MOST: Duration = Duration::from_secs(24 * 3600);
+/// How long no machine that fits a run may have been connected before our
+/// servers take it over, where its pipeline allows that.
+pub const HOSTED_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How often a waiting run looks for a free machine.
 pub const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// At how many of these looks it reads its own record and its workspace's
@@ -45,6 +52,28 @@ pub const NOT_STARTED: &str = "nothing was started, and it is not run hosted ins
 /// that holds it: the run's stream ends there, so its steps go there. Core
 /// writes it; a caller's is taken out.
 pub const EDGE_RUN_MEMBER_INPUT_KEY: &str = "edge_run_member";
+
+/// Where the record of a run for a runner that was started on our servers
+/// says so, as `{since, sentence}`. Its steps are given room there for this
+/// alone. Core writes it; a caller's is taken out.
+pub const HOSTED_INSTEAD_INPUT_KEY: &str = "edge_run_hosted_instead";
+
+/// What the record of a run for `on` says when our servers take it over at
+/// `now`.
+pub fn say_hosted_instead(on: &RunsOn, now: DateTime<Utc>) -> serde_json::Value {
+    let sentence = format!(
+        "This run is for {}. None was connected for five minutes, so it was started on our servers, as its pipeline allows.",
+        on.said()
+    );
+    serde_json::json!({ "since": now.to_rfc3339(), "sentence": sentence })
+}
+
+/// Since when and why the run of `input` is on our servers though it was for
+/// a runner; `None` for any other run.
+pub fn hosted_instead(input: &serde_json::Value) -> Option<&serde_json::Value> {
+    let said = input.get(HOSTED_INSTEAD_INPUT_KEY);
+    said.filter(|said| said.is_object())
+}
 
 /// What a server needs to place a run on an edge host.
 pub struct RunPlaces {
@@ -72,6 +101,12 @@ impl NoRunner {
     }
 }
 
+/// Whether the host itself says that it runs containers.
+fn runs_containers(edge: &EdgeDaemon) -> bool {
+    let tools = &edge.capabilities.local_tools;
+    tools.iter().any(|tool| tool == EDGE_RUNNER_TOOL)
+}
+
 fn unread(what: &str, e: impl std::fmt::Display) -> NoRunner {
     tracing::error!(error = %e, what, "the edge hosts a run may be placed on could not be read");
     NoRunner::Unread(format!("{what} could not be read"))
@@ -81,6 +116,7 @@ fn unread(what: &str, e: impl std::fmt::Display) -> NoRunner {
 #[derive(Clone)]
 pub struct EdgeRunners {
     edges: Arc<dyn EdgeDaemonRepository>,
+    groups: Arc<dyn EdgeGroupRepository>,
     streams: EdgeConnectionRegistry,
     /// How many runs of each workspace wait here.
     waiting: Arc<Mutex<HashMap<TenantId, usize>>>,
@@ -107,9 +143,14 @@ impl Drop for WaitingPlace {
 }
 
 impl EdgeRunners {
-    pub fn new(edges: Arc<dyn EdgeDaemonRepository>, streams: EdgeConnectionRegistry) -> Self {
+    pub fn new(
+        edges: Arc<dyn EdgeDaemonRepository>,
+        groups: Arc<dyn EdgeGroupRepository>,
+        streams: EdgeConnectionRegistry,
+    ) -> Self {
         Self {
             edges,
+            groups,
             streams,
             waiting: Arc::default(),
             asked: Arc::default(),
@@ -170,8 +211,7 @@ impl EdgeRunners {
     /// Why `edge` takes no run of its own tenant.
     async fn why_not(&self, edge: &EdgeDaemon) -> Result<Option<String>, NoRunner> {
         let node = edge.node_id;
-        let tools = &edge.capabilities.local_tools;
-        if !tools.iter().any(|tool| tool == EDGE_RUNNER_TOOL) {
+        if !runs_containers(edge) {
             return Ok(Some(format!(
                 "Edge host {node} does not run containers: its owner sets `cluster.edge.runner: true` in the host's own configuration, with Podman or Docker working and an `aegis` that knows the setting"
             )));
@@ -185,6 +225,35 @@ impl EdgeRunners {
         }))
     }
 
+    /// The edge group `name` of `tenant`, when it is one for runs: its
+    /// workspace chose the members, by tag or one by one. Another tenant's is
+    /// answered as one that does not exist.
+    async fn group(&self, tenant: &TenantId, name: &str) -> Result<EdgeGroup, NoRunner> {
+        let group = self.groups.get_by_name(tenant, name).await;
+        let group = group.map_err(|e| unread(&format!("The edge group {name:?}"), e))?;
+        let group = group.ok_or_else(|| {
+            NoRunner::Refused(format!("This workspace has no edge group named {name:?}"))
+        })?;
+        if group.selector.by_tools_or_labels() {
+            return Err(NoRunner::Refused(format!(
+                "The edge group {name:?} selects its machines by tools or labels, which a group for builds must not: take them out, and choose its machines by tags or pinned members"
+            )));
+        }
+        if !group.selector.requires_a_tag() && group.pinned_members.is_empty() {
+            return Err(NoRunner::Refused(format!(
+                "The edge group {name:?} names no tag and pins no machine, and a group for builds needs one of them: add a tag that its machines were enrolled with, or pin the machines"
+            )));
+        }
+        Ok(group)
+    }
+
+    /// Whether one of `found` is connected now, busy or not.
+    pub fn any_on(&self, found: &[Enrolment]) -> bool {
+        found
+            .iter()
+            .any(|edge| self.streams.is_connected(&edge.node_id))
+    }
+
     /// The machines of `tenant` that may run `workflow`, whose steps are for
     /// `on`, whether or not each is on and free now; never none.
     pub async fn matching(
@@ -193,24 +262,30 @@ impl EdgeRunners {
         workflow: &Workflow,
         on: &RunsOn,
     ) -> Result<Vec<Enrolment>, NoRunner> {
-        let has_labels = |edge: &EdgeDaemon| {
+        let group = match &on.group {
+            Some(name) => Some(self.group(tenant, name).await?),
+            None => None,
+        };
+        let fits = |edge: &EdgeDaemon| {
             let tags = &edge.capabilities.tags;
             on.labels.iter().all(|label| tags.contains(label))
+                && group.as_ref().is_none_or(|group| group.has_for_runs(edge))
         };
         let mut runners = Vec::new();
         match on.node {
             Some(node) => {
                 let edge = self.runner(tenant, NodeId(node)).await?;
-                runners.extend(has_labels(&edge).then_some(edge));
+                runners.extend(fits(&edge).then_some(edge));
             }
             None => {
+                let unread = |e| unread("The workspace's edge hosts", e);
                 let edges = self.edges.list_by_tenant(tenant).await;
-                let edges = edges.map_err(|e| unread("The workspace's edge hosts", e))?;
-                for edge in edges.into_iter().filter(has_labels) {
-                    if self.why_not(&edge).await?.is_none() {
-                        runners.push(edge);
-                    }
-                }
+                let edges = edges.map_err(unread)?;
+                let registered = self.edges.registered_for_builds(tenant).await;
+                let registered = registered.map_err(unread)?;
+                runners.extend(edges.into_iter().filter(|edge| {
+                    fits(edge) && runs_containers(edge) && registered.contains(&edge.node_id)
+                }));
             }
         }
         let mut found = Vec::new();
@@ -236,6 +311,24 @@ impl EdgeRunners {
         })))
     }
 
+    /// Whether `edge`, which a run for `on` has taken, may still run
+    /// `workflow`: under the same enrolment, and in the group as it is now.
+    pub async fn may_still_run(
+        &self,
+        tenant: &TenantId,
+        workflow: &Workflow,
+        on: &RunsOn,
+        edge: &Enrolment,
+    ) -> Result<(), NoRunner> {
+        if self.matching(tenant, workflow, on).await?.contains(edge) {
+            return Ok(());
+        }
+        Err(NoRunner::Refused(format!(
+            "Edge host {}, which this run had taken, is no longer one it may run on",
+            edge.node_id
+        )))
+    }
+
     /// Give `run` the first machine of `found` that is on and free, or none.
     pub async fn claim(
         &self,
@@ -256,14 +349,18 @@ impl EdgeRunners {
 
     /// What a run for `on` waits for, while `found` are its machines.
     fn waits(&self, on: &RunsOn, found: &[Enrolment]) -> String {
-        let is_on = |edge: &Enrolment| self.streams.is_connected(&edge.node_id);
-        let why = if found.iter().any(is_on) {
+        let why = if self.any_on(found) {
             "busy with another run"
         } else {
             "off"
         };
+        let or_hosted = if on.or_hosted {
+            ", and starts on our servers once no such machine was connected for five minutes"
+        } else {
+            ""
+        };
         format!(
-            "This run waits for {}, which is {why}. It waits for 24 hours at most.",
+            "This run waits for {}, which is {why}. It waits for 24 hours at most{or_hosted}.",
             on.said()
         )
     }

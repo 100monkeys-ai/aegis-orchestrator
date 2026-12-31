@@ -397,6 +397,17 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
         Ok(runs.unwrap_or(false))
     }
 
+    async fn registered_for_builds(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<NodeId>> {
+        let registered: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT node_id FROM edge_daemons \
+             WHERE tenant_id = $1 AND runs_builds AND revoked_at IS NULL",
+        )
+        .bind(tenant_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(registered.into_iter().map(NodeId).collect())
+    }
+
     async fn edge_status(&self, node_id: &NodeId) -> anyhow::Result<Option<EdgeStatus>> {
         let row: Option<Option<DateTime<Utc>>> =
             sqlx::query_scalar("SELECT revoked_at FROM edge_daemons WHERE node_id = $1")

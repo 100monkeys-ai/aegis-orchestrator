@@ -31,6 +31,9 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 struct StubRepo {
     edges: Mutex<HashMap<NodeId, EdgeDaemon>>,
+    /// How often it was read which machines of a workspace are registered for
+    /// builds, for all of them at once.
+    registrations_read: Mutex<usize>,
     /// The hosts whose enrolment token was made with "Runs builds".
     registered: Mutex<HashSet<NodeId>>,
 }
@@ -54,6 +57,13 @@ impl EdgeDaemonRepository for StubRepo {
     }
     async fn runs_builds(&self, node_id: &NodeId) -> anyhow::Result<bool> {
         Ok(self.registered.lock().await.contains(node_id))
+    }
+    async fn registered_for_builds(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<NodeId>> {
+        *self.registrations_read.lock().await += 1;
+        let edges = self.list_by_tenant(tenant_id).await?;
+        let registered = self.registered.lock().await;
+        let nodes = edges.iter().map(|edge| edge.node_id);
+        Ok(nodes.filter(|node| registered.contains(node)).collect())
     }
     async fn upsert(&self, edge: &EdgeDaemon) -> anyhow::Result<()> {
         self.edges.lock().await.insert(edge.node_id, edge.clone());
@@ -125,6 +135,8 @@ impl EdgeDaemonRepository for StubRepo {
 #[derive(Default)]
 struct StubGroups {
     groups: Mutex<HashMap<EdgeGroupId, EdgeGroup>>,
+    /// The groups whose rows cannot be read.
+    unreadable: Mutex<HashSet<EdgeGroupId>>,
 }
 
 #[async_trait]
@@ -146,14 +158,28 @@ impl EdgeGroupRepository for StubGroups {
         &self,
         tenant_id: &TenantId,
     ) -> Result<Vec<EdgeGroup>, EdgeGroupRepoError> {
-        Ok(self
-            .groups
-            .lock()
-            .await
-            .values()
-            .filter(|g| &g.tenant_id == tenant_id)
-            .cloned()
-            .collect())
+        let groups = self.groups.lock().await;
+        let groups = groups.values().filter(|g| &g.tenant_id == tenant_id);
+        let groups: Vec<EdgeGroup> = groups.cloned().collect();
+        let unreadable = self.unreadable.lock().await;
+        if groups.iter().any(|g| unreadable.contains(&g.id)) {
+            return Err(anyhow::anyhow!("a row cannot be read").into());
+        }
+        Ok(groups)
+    }
+    async fn get_by_name(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<Option<EdgeGroup>, EdgeGroupRepoError> {
+        let groups = self.groups.lock().await;
+        let mut groups = groups.values();
+        let found = groups.find(|g| &g.tenant_id == tenant_id && g.name == name);
+        let unreadable = self.unreadable.lock().await;
+        if found.is_some_and(|g| unreadable.contains(&g.id)) {
+            return Err(anyhow::anyhow!("a row cannot be read").into());
+        }
+        Ok(found.cloned())
     }
     async fn list_all(&self) -> Result<Vec<EdgeGroup>, EdgeGroupRepoError> {
         Ok(self.groups.lock().await.values().cloned().collect())
@@ -180,7 +206,11 @@ async fn a_run_is_placed_only_on_a_registered_runner_of_its_own_workspace() {
     let team = TenantId::new("t-acme".to_string()).unwrap();
     let repo = Arc::new(StubRepo::default());
     let streams = EdgeConnectionRegistry::new();
-    let runners = EdgeRunners::new(repo.clone(), streams.clone());
+    let runners = EdgeRunners::new(
+        repo.clone(),
+        Arc::new(StubGroups::default()),
+        streams.clone(),
+    );
 
     let runner = |tenant: &TenantId| {
         let mut edge = make_edge(tenant, &[], "linux");
@@ -245,7 +275,10 @@ async fn a_run_is_placed_only_on_a_registered_runner_of_its_own_workspace() {
 mod placed {
     use super::*;
     use aegis_orchestrator_core::application::edge::run_placement::{
-        RunPlaces, WaitingRuns, EDGE_RUN_MEMBER_INPUT_KEY,
+        RunPlaces, WaitingRuns, EDGE_RUN_MEMBER_INPUT_KEY, HOSTED_INSTEAD_INPUT_KEY,
+    };
+    use aegis_orchestrator_core::application::git_repo_service::{
+        PreparedRepository, RunMount, RunRepositories, RunRepositoryError,
     };
     use aegis_orchestrator_core::application::ports::{StartWorkflowParams, WorkflowEnginePort};
     use aegis_orchestrator_core::application::run_container_step::StepNetworks;
@@ -254,11 +287,13 @@ mod placed {
         StartWorkflowExecutionUseCase, StartedWorkflowExecution,
     };
     use aegis_orchestrator_core::application::state_services::ServiceNetworks;
+    use aegis_orchestrator_core::application::step_room::{DeclaredStates, RecordedStates};
     use aegis_orchestrator_core::domain::edge::Enrolment;
     use aegis_orchestrator_core::domain::edge_run::{
         ContainerOrder, RunFiles, RunOrder, ServiceNetworkOrder,
     };
     use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
+    use aegis_orchestrator_core::domain::git_repo::RunRepository;
     use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
     use aegis_orchestrator_core::domain::network_policy::NetworkPolicy;
     use aegis_orchestrator_core::domain::repository::{
@@ -397,6 +432,7 @@ spec:
     struct Server {
         mine: TenantId,
         repo: Arc<StubRepo>,
+        groups: Arc<StubGroups>,
         streams: EdgeConnectionRegistry,
         workflows: Arc<InMemoryWorkflowRepository>,
         executions: Arc<InMemoryWorkflowExecutionRepository>,
@@ -431,6 +467,7 @@ spec:
             Self {
                 mine,
                 repo: Arc::new(StubRepo::default()),
+                groups: Arc::new(StubGroups::default()),
                 streams: EdgeConnectionRegistry::new(),
                 workflows,
                 executions,
@@ -451,7 +488,7 @@ spec:
 
         fn place(&self) {
             self.starts.set_run_places(RunPlaces {
-                runners: EdgeRunners::new(self.repo.clone(), self.streams.clone()),
+                runners: self.runners(),
                 runs: self.runs.clone(),
                 member: self.member,
             });
@@ -570,13 +607,55 @@ spec:
             saved.unwrap();
         }
 
+        fn runners(&self) -> EdgeRunners {
+            let (edges, groups) = (self.repo.clone(), self.groups.clone());
+            EdgeRunners::new(edges, groups, self.streams.clone())
+        }
+
+        /// The edge group `name` of `tenant`: the machines tagged `tag`, and
+        /// the `pinned` ones.
+        async fn group(
+            &self,
+            tenant: &TenantId,
+            name: &str,
+            tag: &str,
+            pinned: &[&EdgeDaemon],
+        ) -> EdgeGroup {
+            let selector = EdgeSelector {
+                tags: vec![TagMatch::Has(tag.to_string())],
+                ..Default::default()
+            };
+            self.group_by(tenant, name, selector, pinned).await
+        }
+
+        /// [`Self::group`], with the machines that `selector` fits.
+        async fn group_by(
+            &self,
+            tenant: &TenantId,
+            name: &str,
+            selector: EdgeSelector,
+            pinned: &[&EdgeDaemon],
+        ) -> EdgeGroup {
+            let group = EdgeGroup {
+                id: EdgeGroupId::new(),
+                tenant_id: tenant.clone(),
+                name: name.to_string(),
+                selector,
+                pinned_members: pinned.iter().map(|edge| edge.node_id).collect(),
+                created_by: PERSON.to_string(),
+                created_at: Utc::now(),
+            };
+            self.groups.create(&group).await.unwrap();
+            group
+        }
+
         /// What the status of `run` says it waits for.
         async fn waits(&self, run: ExecutionId) -> Option<String> {
             let waiting = WaitingRuns {
                 starts: self.records.clone(),
                 executions: self.executions.clone(),
                 workflows: self.workflows.clone(),
-                runners: EdgeRunners::new(self.repo.clone(), self.streams.clone()),
+                runners: self.runners(),
             };
             let said = waiting.of(&self.mine, run.0).await?;
             assert!(said["since"].is_string(), "{said}");
@@ -1050,6 +1129,555 @@ spec:
         assert!(server.given().await.is_empty());
     }
 
+    /// A step names an edge group, and its run is on the first member that is
+    /// free. A machine of another workspace, one that is not registered for
+    /// builds and one outside the group are left out.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_is_on_a_free_member_of_its_group() {
+        let server = Server::placing();
+        let tagged = server.runner(&["builds"]).await;
+        let pinned = server.runner(&[]).await;
+        let outside = server.runner(&["other"]).await;
+        let as_runner = |tenant: &TenantId| {
+            let mut edge = make_edge(tenant, &["builds"], "linux");
+            edge.capabilities.local_tools.push("runner".into());
+            edge
+        };
+        let unregistered = as_runner(&server.mine);
+        server.repo.upsert(&unregistered).await.unwrap();
+        let theirs = as_runner(&TenantId::new("t-acme".to_string()).unwrap());
+        server.repo.register(&theirs).await;
+        let all = [&tagged, &pinned, &outside, &unregistered, &theirs];
+        let _on = all.map(|edge| server.connect(edge));
+        let members = [&pinned, &theirs];
+        server
+            .group(&server.mine, "builders", "builds", &members)
+            .await;
+
+        let grouped = || on(MANIFEST, "{ group: builders }");
+        let mut taken = HashSet::new();
+        for _ in 0..2 {
+            let run = run_of(&server.start(grouped()).await.unwrap());
+            taken.insert(server.record(run).await.edge_id);
+        }
+        let expected = [&tagged, &pinned].map(|edge| Some(edge.node_id.0));
+        assert_eq!(taken, HashSet::from(expected));
+
+        // Both members are busy now, and no other machine takes the third.
+        let third = run_of(&server.start(grouped()).await.unwrap());
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(server.record(third).await.edge_id, None);
+        let waits = server.waits(third).await.expect("it waits");
+        let group = "a runner of the group \"builders\"";
+        assert!(waits.contains(group), "{waits}");
+        assert!(waits.contains("busy with another run"), "{waits}");
+    }
+
+    /// A group that is not there, another workspace's, and one with no
+    /// machine registered for builds are refused at once, also when our
+    /// servers may take over.
+    #[tokio::test]
+    async fn a_group_without_a_runner_is_refused_at_once() {
+        let server = Server::placing();
+        let member = make_edge(&server.mine, &["builds"], "linux");
+        server.repo.upsert(&member).await.unwrap();
+        let _on = server.connect(&member);
+        server.group(&server.mine, "builders", "builds", &[]).await;
+        let team = TenantId::new("t-acme".to_string()).unwrap();
+        server.group(&team, "theirs", "builds", &[&member]).await;
+        for (name, why) in [
+            ("nobody", "no edge group named \"nobody\""),
+            ("theirs", "no edge group named \"theirs\""),
+            ("builders", "registered for builds"),
+        ] {
+            for more in ["", ", or_hosted: true"] {
+                let manifest = on(MANIFEST, &format!("{{ group: {name}{more} }}"));
+                let refused = server.refused(manifest, serde_json::json!({})).await;
+                assert!(refused.contains(why), "{why}: {refused}");
+            }
+        }
+    }
+
+    /// The members of a group for runs are chosen by their workspace, by tag
+    /// or one by one. A group that selects by tools or labels takes no run,
+    /// also with a tag or a pinned member beside them; the fleet tools still
+    /// find its machines.
+    #[tokio::test]
+    async fn a_group_that_selects_by_tools_or_labels_takes_no_run() {
+        let server = Server::placing();
+        let mut machine = server.runner(&["builds"]).await;
+        let has = &mut machine.capabilities;
+        has.custom_labels.insert("release".into(), "yes".into());
+        has.local_tools.push("signer".into());
+        server.repo.register(&machine).await;
+        let _on = server.connect(&machine);
+
+        let by_label = || EdgeSelector {
+            labels: vec![LabelMatch::Exists("release".into())],
+            ..Default::default()
+        };
+        let by_tool = EdgeSelector {
+            tools: vec!["signer".into()],
+            ..Default::default()
+        };
+        let with_tag = EdgeSelector {
+            tags: vec![TagMatch::Has("builds".into())],
+            ..by_label()
+        };
+        let pinned = [&machine];
+        for (name, selector, pinned) in [
+            ("labelled", by_label(), &[][..]),
+            ("equipped", by_tool, &[][..]),
+            ("tagged", with_tag, &[][..]),
+            ("pinned", by_label(), &pinned[..]),
+        ] {
+            let group = server.group_by(&server.mine, name, selector, pinned);
+            assert!(group.await.has(&machine), "{name}");
+            for more in ["", ", or_hosted: true"] {
+                let manifest = on(MANIFEST, &format!("{{ group: {name}{more} }}"));
+                let refused = server.refused(manifest, serde_json::json!({})).await;
+                for why in ["by tools or labels", "take them out", "tags or pinned members"] {
+                    assert!(refused.contains(why), "{name}: {refused}");
+                }
+            }
+        }
+    }
+
+    /// A selector counts for runs only when it names a tag that a machine must
+    /// have. Without one, a group has the machines it pins, and one that pins
+    /// none takes no run; the fleet tools still find every machine it fits.
+    #[tokio::test(start_paused = true)]
+    async fn a_group_without_a_tag_has_only_its_pinned_members() {
+        let by_tag = |tag: TagMatch| EdgeSelector {
+            tags: vec![tag],
+            ..Default::default()
+        };
+        let by_system = EdgeSelector {
+            os: Some("linux".into()),
+            arch: Some("x86_64".into()),
+            ..Default::default()
+        };
+        let by_os = EdgeSelector {
+            os: Some("linux".into()),
+            ..Default::default()
+        };
+        for (said, selector) in [
+            ("nothing", EdgeSelector::default()),
+            ("an operating system", by_os),
+            ("a system", by_system),
+            ("a tag to lack", by_tag(TagMatch::NoneOf(vec!["other".into()]))),
+            ("no tag in a list", by_tag(TagMatch::AllOf(Vec::new()))),
+        ] {
+            let server = Server::placing();
+            let pinned = server.runner(&[]).await;
+            let fits = server.runner(&["builds"]).await;
+            let _on = [&pinned, &fits].map(|edge| server.connect(edge));
+            let mine = &server.mine;
+            let unpinned = server.group_by(mine, "unpinned", selector.clone(), &[]);
+            assert!(unpinned.await.has(&fits), "{said}");
+            for more in ["", ", or_hosted: true"] {
+                let manifest = on(MANIFEST, &format!("{{ group: unpinned{more} }}"));
+                let refused = server.refused(manifest, serde_json::json!({})).await;
+                for why in ["names no tag", "pins no machine"] {
+                    assert!(refused.contains(why), "{said}: {refused}");
+                }
+            }
+
+            let members = [&pinned];
+            server.group_by(mine, "builders", selector, &members).await;
+            let grouped = || on(MANIFEST, "{ group: builders }");
+            let first = run_of(&server.start(grouped()).await.unwrap());
+            let second = run_of(&server.start(grouped()).await.unwrap());
+            minutes(1).await;
+            let edge = Some(pinned.node_id.0);
+            assert_eq!(server.record(first).await.edge_id, edge, "{said}");
+            assert_eq!(server.record(second).await.edge_id, None, "{said}");
+        }
+    }
+
+    /// A machine's system may narrow the tag of a group.
+    #[tokio::test(start_paused = true)]
+    async fn a_system_narrows_the_tag_of_a_group() {
+        let server = Server::placing();
+        let mut other = make_edge(&server.mine, &["builds"], "windows");
+        other.capabilities.local_tools.push("runner".into());
+        server.repo.register(&other).await;
+        let linux = server.runner(&["builds"]).await;
+        let _on = [&other, &linux].map(|edge| server.connect(edge));
+        let selector = EdgeSelector {
+            os: Some("linux".into()),
+            tags: vec![TagMatch::Has("builds".into())],
+            ..Default::default()
+        };
+        let mine = &server.mine;
+        server.group_by(mine, "builders", selector, &[]).await;
+        let grouped = || on(MANIFEST, "{ group: builders }");
+        let first = run_of(&server.start(grouped()).await.unwrap());
+        let second = run_of(&server.start(grouped()).await.unwrap());
+        minutes(1).await;
+        let edge = Some(linux.node_id.0);
+        assert_eq!(server.record(first).await.edge_id, edge);
+        assert_eq!(server.record(second).await.edge_id, None);
+    }
+
+    /// One look at a run's machines reads once which of them are registered
+    /// for builds, however many fit.
+    #[tokio::test]
+    async fn a_look_reads_the_registrations_of_all_machines_at_once() {
+        use aegis_orchestrator_core::domain::runner_choice::run_on;
+
+        let server = Server::placing();
+        for _ in 0..3 {
+            server.runner(&["builds"]).await;
+        }
+        let mut unregistered = make_edge(&server.mine, &["builds"], "linux");
+        unregistered.capabilities.local_tools.push("runner".into());
+        server.repo.upsert(&unregistered).await.unwrap();
+        server.group(&server.mine, "builders", "builds", &[]).await;
+
+        let workflow = workflow(&on(MANIFEST, "{ group: builders }"));
+        let runs_on = run_on(&workflow.spec, None).unwrap().expect("a runner");
+        let runners = server.runners();
+        let found = runners.matching(&server.mine, &workflow, &runs_on).await;
+        let found = found.unwrap();
+        assert_eq!(found.len(), 3);
+        let left_out = unregistered.node_id;
+        assert!(found.iter().all(|edge| edge.node_id != left_out));
+        assert_eq!(*server.repo.registrations_read.lock().await, 1);
+    }
+
+    /// A group that cannot be read holds up the runs that name it, and no
+    /// others.
+    #[tokio::test]
+    async fn a_group_that_cannot_be_read_holds_up_no_other() {
+        let server = Server::placing();
+        let runner = server.runner(&["builds"]).await;
+        let _on = server.connect(&runner);
+        let mine = &server.mine;
+        server.group(mine, "builders", "builds", &[]).await;
+        let broken = server.group(mine, "broken", "builds", &[]).await;
+        server.groups.unreadable.lock().await.insert(broken.id);
+
+        let input = serde_json::json!({});
+        let refused = server.refused(on(MANIFEST, "{ group: broken }"), input);
+        let refused = refused.await;
+        assert!(refused.contains("could not be read"), "{refused}");
+        let started = server.start(on(MANIFEST, "{ group: builders }")).await;
+        let record = server.record(run_of(&started.unwrap())).await;
+        assert_eq!(record.edge_id, Some(runner.node_id.0));
+    }
+
+    /// Two workspaces may each have a group of one name. A run is on a member
+    /// of its own workspace's, and waits for one also while the other's is
+    /// free.
+    #[tokio::test(start_paused = true)]
+    async fn a_group_is_the_one_of_the_runs_own_workspace() {
+        let server = Server::placing();
+        let team = TenantId::new("t-acme".to_string()).unwrap();
+        let mut theirs = make_edge(&team, &["builds"], "linux");
+        theirs.capabilities.local_tools.push("runner".into());
+        server.repo.register(&theirs).await;
+        let ours = server.runner(&["builds"]).await;
+        let _on = [&theirs, &ours].map(|edge| server.connect(edge));
+        server.group(&team, "builders", "builds", &[&theirs]).await;
+        server.group(&server.mine, "builders", "builds", &[]).await;
+
+        let grouped = || on(MANIFEST, "{ group: builders }");
+        let first = run_of(&server.start(grouped()).await.unwrap());
+        let second = run_of(&server.start(grouped()).await.unwrap());
+        minutes(1).await;
+        let edge = Some(ours.node_id.0);
+        assert_eq!(server.record(first).await.edge_id, edge);
+        assert_eq!(server.record(second).await.edge_id, None);
+    }
+
+    /// A group, and our servers behind it, change nothing about whose files a
+    /// run may bring to a runner.
+    #[tokio::test]
+    async fn a_group_takes_no_forks_lane_and_no_unsigned_proposed_run() {
+        let server = Server::placing();
+        let runner = server.runner(&["builds"]).await;
+        let _on = server.connect(&runner);
+        server.group(&server.mine, "builders", "builds", &[]).await;
+        let nothing = serde_json::json!({});
+        let fork = serde_json::json!({ "carbon_pipeline": { "from_fork": true } });
+        let proposed = serde_json::json!({ "carbon_pipeline": { "proposed": true } });
+        for edge in ["{ group: builders }", "{ group: builders, or_hosted: true }"] {
+            for (input, workload) in [
+                (&nothing, signed("lane", Some(true))),
+                (&fork, signed("lane", Some(false))),
+                (&proposed, signed("lane", None)),
+                (&proposed, None),
+            ] {
+                let said = format!("{edge} {input} {workload:?}");
+                let refused = server.refused_signed(on(MANIFEST, edge), input.clone(), workload);
+                assert!(refused.await.contains("fork"), "{said}");
+            }
+        }
+    }
+
+    async fn minutes(count: u64) {
+        tokio::time::sleep(Duration::from_secs(60 * count)).await;
+    }
+
+    /// Labels, with our servers allowed to take over.
+    fn or_hosted() -> String {
+        on(MANIFEST, "{ labels: [linux], or_hosted: true }")
+    }
+
+    /// A run whose pipeline allows it starts on our servers once none of its
+    /// machines was connected for five minutes, and says so. The same run
+    /// without that line goes on waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_starts_on_our_servers_where_its_pipeline_allows_it() {
+        let server = Server::placing();
+        server.runner(&["linux"]).await;
+        let moves = run_of(&server.start(or_hosted()).await.unwrap());
+        let stays = server.start(on(MANIFEST, "{ labels: [linux] }")).await;
+        let stays = run_of(&stays.unwrap());
+
+        minutes(4).await;
+        assert!(server.given().await.is_empty());
+        let said = server.waits(moves).await.expect("it waits");
+        assert!(said.contains("our servers"), "{said}");
+        let said = server.waits(stays).await.expect("it waits");
+        assert!(!said.contains("our servers"), "{said}");
+
+        minutes(2).await;
+        assert_eq!(server.given().await, [moves]);
+        assert_eq!(server.waits(moves).await, None);
+        let record = server.record(moves).await;
+        assert_eq!(record.edge_id, None);
+        let why = &record.input[HOSTED_INSTEAD_INPUT_KEY];
+        assert!(why["since"].is_string(), "{why}");
+        let sentence = why["sentence"].as_str().expect("a sentence");
+        assert!(sentence.contains("the label linux"), "{sentence}");
+
+        // Its steps are given room on a server, and the other's are not.
+        let states = RecordedStates {
+            executions: server.executions.clone(),
+            workflows: server.workflows.clone(),
+        };
+        for (run, expected) in [(moves, true), (stays, false)] {
+            let hosted = states.hosted_instead(&server.mine, run.0).await;
+            assert_eq!(hosted, Ok(expected));
+        }
+        minutes(60).await;
+        assert_eq!(server.given().await, [moves]);
+        let status = server.record(stays).await.status;
+        assert_eq!(status, ExecutionStatus::Pending);
+    }
+
+    /// A machine that is connected and busy is waited for. A run that has a
+    /// machine stays on it when the machine is lost, and one that had none
+    /// yet is moved then.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_runner_is_waited_for_and_a_begun_run_is_not_moved() {
+        let server = Server::placing();
+        let runner = server.runner(&["linux"]).await;
+        let connected = server.connect(&runner);
+        let begun = run_of(&server.start(or_hosted()).await.unwrap());
+        let waits = run_of(&server.start(or_hosted()).await.unwrap());
+        minutes(20).await;
+        assert_eq!(server.given().await, [begun]);
+
+        drop(connected);
+        minutes(4).await;
+        assert_eq!(server.given().await, [begun]);
+        minutes(2).await;
+        assert_eq!(server.given().await, [begun, waits]);
+        let edge = Some(runner.node_id.0);
+        assert_eq!(server.record(begun).await.edge_id, edge);
+        assert_eq!(server.record(waits).await.edge_id, None);
+    }
+
+    /// Machines that cannot be read are not taken for off: the five minutes
+    /// begin once they are read again.
+    #[tokio::test(start_paused = true)]
+    async fn a_group_that_cannot_be_read_does_not_move_its_run() {
+        let server = Server::placing();
+        server.runner(&["builds"]).await;
+        let group = server.group(&server.mine, "builders", "builds", &[]).await;
+        let grouped = on(MANIFEST, "{ group: builders, or_hosted: true }");
+        let run = run_of(&server.start(grouped).await.unwrap());
+        server.groups.unreadable.lock().await.insert(group.id);
+        minutes(20).await;
+        assert!(server.given().await.is_empty());
+        assert_eq!(server.record(run).await.status, ExecutionStatus::Pending);
+
+        server.groups.unreadable.lock().await.clear();
+        minutes(4).await;
+        assert!(server.given().await.is_empty());
+        minutes(3).await;
+        assert_eq!(server.given().await, [run]);
+    }
+
+    /// A machine that a run was given is its own although the answer was
+    /// lost: the run is not moved while the machine is off, and starts there
+    /// once it is on.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_whose_claims_answer_was_lost_is_not_moved() {
+        let server = Server::placing();
+        let runner = server.runner(&["linux"]).await;
+        let run = run_of(&server.start(or_hosted()).await.unwrap());
+        minutes(1).await;
+        let node = runner.node_id.0;
+        let runs = &server.executions;
+        let claimed = runs.claim_edge_host(&server.mine, run, node).await;
+        assert!(claimed.unwrap());
+        minutes(20).await;
+        assert!(server.given().await.is_empty());
+
+        let _on = server.connect(&runner);
+        minutes(1).await;
+        assert_eq!(server.given().await, [run]);
+        assert_eq!(server.record(run).await.edge_id, Some(node));
+    }
+
+    /// A group is read again for as long as a run waits. Once it is gone, or
+    /// has no machine for builds left, the run fails and is not moved.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_run_fails_once_its_group_has_no_runner() {
+        for change in ["deleted", "selects others", "untagged", "member revoked"] {
+            let server = Server::placing();
+            let runner = server.runner(&["builds"]).await;
+            let mut group = server.group(&server.mine, "builders", "builds", &[]).await;
+            let grouped = on(MANIFEST, "{ group: builders, or_hosted: true }");
+            let run = run_of(&server.start(grouped).await.unwrap());
+            minutes(1).await;
+            let status = server.record(run).await.status;
+            assert_eq!(status, ExecutionStatus::Pending, "{change}");
+            match change {
+                "deleted" => server.groups.delete(&group.id).await.unwrap(),
+                "selects others" => {
+                    group.selector.tags = vec![TagMatch::Has("other".into())];
+                    server.groups.update(&group).await.unwrap();
+                }
+                "untagged" => {
+                    group.selector = EdgeSelector::default();
+                    server.groups.update(&group).await.unwrap();
+                }
+                _ => server.repo.delete(&runner.node_id).await.unwrap(),
+            }
+            minutes(10).await;
+            let status = server.record(run).await.status;
+            assert_eq!(status, ExecutionStatus::Failed, "{change}");
+            assert!(server.given().await.is_empty(), "{change}");
+        }
+    }
+
+    /// Repositories whose preparation goes on until it is let go.
+    #[derive(Default)]
+    struct HeldPreparation {
+        began: tokio::sync::Notify,
+        go: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl RunRepositories for HeldPreparation {
+        async fn prepare_for_run(
+            &self,
+            _: &TenantId,
+            _: Option<&str>,
+            _: Uuid,
+            entries: &[RunRepository],
+        ) -> Result<Vec<RunRepository>, RunRepositoryError> {
+            self.began.notify_one();
+            self.go.notified().await;
+            Ok(entries.to_vec())
+        }
+        async fn mounts_for_run(
+            &self,
+            _: &TenantId,
+            _: Option<&str>,
+            _: Uuid,
+            _: &[RunRepository],
+        ) -> Result<Vec<RunMount>, RunRepositoryError> {
+            Ok(Vec::new())
+        }
+        fn release_run(&self, _: Uuid) {}
+        fn take_prepared(&self, _: Uuid) -> Vec<PreparedRepository> {
+            Vec::new()
+        }
+    }
+
+    /// A run's preparation can take minutes. A machine that is unpinned or
+    /// revoked meanwhile is not given the run, which fails.
+    #[tokio::test]
+    async fn a_machine_that_left_its_group_during_the_preparation_gets_no_run() {
+        for change in ["none", "unpinned", "revoked"] {
+            let server = Server::placing();
+            let runner = server.runner(&[]).await;
+            let _on = server.connect(&runner);
+            let held = Arc::new(HeldPreparation::default());
+            server.starts.set_repositories(held.clone());
+            let members = [&runner];
+            let group = server.group_by(
+                &server.mine,
+                "builders",
+                EdgeSelector::default(),
+                &members,
+            );
+            let mut group = group.await;
+
+            let repositories = serde_json::json!([{ "binding_id": Uuid::new_v4() }]);
+            let input = serde_json::json!({ "repositories": repositories });
+            let start = server.start_with(on(MANIFEST, "{ group: builders }"), input);
+            let changed = async {
+                held.began.notified().await;
+                match change {
+                    "unpinned" => {
+                        group.pinned_members.clear();
+                        server.groups.update(&group).await.unwrap();
+                    }
+                    "revoked" => server.repo.delete(&runner.node_id).await.unwrap(),
+                    _ => {}
+                }
+                held.go.notify_one();
+            };
+            let (started, ()) = tokio::join!(start, changed);
+            if change == "none" {
+                let run = run_of(&started.unwrap());
+                assert_eq!(server.given().await, [run]);
+                continue;
+            }
+            let refused = format!("{:#}", started.unwrap_err());
+            assert!(refused.contains("not started"), "{change}: {refused}");
+            assert!(server.given().await.is_empty(), "{change}");
+            let recorded = server
+                .executions
+                .list_paginated_for_tenant(&server.mine, 10, 0)
+                .await
+                .unwrap();
+            assert_eq!(recorded.len(), 1, "{change}");
+            assert_eq!(recorded[0].status, ExecutionStatus::Failed, "{change}");
+        }
+    }
+
+    /// Whoever starts a run does not allow what its pipeline does not say:
+    /// not with the machine they name, nor by writing that it was done. The
+    /// machine a start names is not exchanged for our servers either.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_cannot_send_a_run_to_our_servers() {
+        let server = Server::placing();
+        let runner = server.runner(&["linux"]).await;
+        let node = runner.node_id.0;
+        let allowing = serde_json::json!({ "edge_run_on": { "node": node, "or_hosted": true } });
+        let refused = server.refused(MANIFEST.to_string(), allowing).await;
+        assert!(refused.contains("names one machine"), "{refused}");
+
+        let named = serde_json::json!({
+            "edge_run_on": { "node": node },
+            HOSTED_INSTEAD_INPUT_KEY: { "since": "now", "sentence": "mine" },
+        });
+        let run = run_of(&server.start_with(or_hosted(), named).await.unwrap());
+        minutes(10).await;
+        assert!(server.given().await.is_empty());
+        let record = server.record(run).await;
+        assert_eq!(record.status, ExecutionStatus::Pending);
+        assert!(record.input.get(HOSTED_INSTEAD_INPUT_KEY).is_none());
+    }
+
     /// Networks that place a step on one of this name.
     struct Named(&'static str);
 
@@ -1320,6 +1948,55 @@ async fn group_exists_unique_per_tenant() {
         dup,
         Err(aegis_orchestrator_core::application::edge::manage_groups::ManageGroupError::Exists)
     ));
+}
+
+/// A group is made and renamed only with a name that a step can give and that
+/// reads as it is written. One that has another name since before is changed
+/// in everything else all the same, also when that name is sent along.
+#[tokio::test]
+async fn a_group_is_named_as_a_step_can_name_it() {
+    let list = include_str!("fixtures/edge-group-names.json");
+    let list: serde_json::Value = serde_json::from_str(list).unwrap();
+    let names = |which: &str| -> Vec<String> {
+        let names = list[which].as_array().expect(which).iter();
+        names.map(|name| name.as_str().unwrap().into()).collect()
+    };
+    let repo = Arc::new(StubGroups::default());
+    let svc = ManageGroupsService::new(repo.clone());
+    let tenant = TenantId::new("tenant-a").unwrap();
+    let create = |name: &str| {
+        svc.create(
+            tenant.clone(),
+            name.to_string(),
+            EdgeSelector::default(),
+            vec![],
+            "user-1".into(),
+        )
+    };
+    let mut group = create("builders").await.unwrap();
+    let taken = names("taken");
+    for name in &taken {
+        create(name).await.expect(name);
+    }
+    for name in names("refused") {
+        let made = create(&name).await.map(|_| ());
+        let renamed = svc.amend(&tenant, group.id, Some(name.clone()), None, None);
+        for refused in [made, renamed.await.map(|_| ())] {
+            let refused = refused.expect_err(&name).to_string();
+            assert!(refused.contains("can all be seen"), "{name:?}: {refused}");
+        }
+    }
+    assert_eq!(svc.list(&tenant).await.unwrap().len(), taken.len() + 1);
+
+    group.name = "builders ".to_string();
+    repo.update(&group).await.unwrap();
+    for sent in [None, Some(group.name.clone())] {
+        let pinned = vec![NodeId::new()];
+        let amended = svc.amend(&tenant, group.id, sent, None, Some(pinned.clone()));
+        let amended = amended.await.unwrap();
+        assert_eq!(amended.name, group.name);
+        assert_eq!(amended.pinned_members, pinned);
+    }
 }
 
 #[test]

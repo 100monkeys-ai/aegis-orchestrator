@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::domain::edge::{
     EdgeGroup, EdgeGroupChange, EdgeGroupId, EdgeGroupRepoError, EdgeGroupRepository, EdgeSelector,
 };
+use crate::domain::runner_choice::{is_group_name, GROUP_NAME_RULE};
 use crate::domain::shared_kernel::{NodeId, TenantId};
 
 pub struct ManageGroupsService {
@@ -22,6 +23,8 @@ pub enum ManageGroupError {
     NotFound,
     #[error("cross-tenant access denied")]
     CrossTenant,
+    #[error("a group's name must be {}", GROUP_NAME_RULE)]
+    Name,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -49,6 +52,9 @@ impl ManageGroupsService {
         pinned: Vec<NodeId>,
         created_by: String,
     ) -> Result<EdgeGroup, ManageGroupError> {
+        if !is_group_name(&name) {
+            return Err(ManageGroupError::Name);
+        }
         let group = EdgeGroup {
             id: EdgeGroupId::new(),
             tenant_id: tenant,
@@ -94,6 +100,24 @@ impl ManageGroupsService {
         self.repo.get(&id).await?.ok_or(ManageGroupError::NotFound)
     }
 
+    /// The name that a change gives the tenant's group `id`, or `None` where it
+    /// sends the stored one back. That one is neither checked nor written, so a
+    /// rename made meanwhile stays.
+    async fn new_name(
+        &self,
+        tenant: &TenantId,
+        id: EdgeGroupId,
+        name: String,
+    ) -> Result<Option<String>, ManageGroupError> {
+        if self.get(tenant, id).await?.name == name {
+            return Ok(None);
+        }
+        if !is_group_name(&name) {
+            return Err(ManageGroupError::Name);
+        }
+        Ok(Some(name))
+    }
+
     /// Changes the tenant's group `id`: its name, selector and pinned
     /// members, each only when given.
     pub async fn amend(
@@ -104,6 +128,10 @@ impl ManageGroupsService {
         selector: Option<EdgeSelector>,
         pinned: Option<Vec<NodeId>>,
     ) -> Result<EdgeGroup, ManageGroupError> {
+        let name = match name {
+            Some(name) => self.new_name(tenant, id, name).await?,
+            None => None,
+        };
         self.get(tenant, id).await?;
         let change = EdgeGroupChange {
             name,

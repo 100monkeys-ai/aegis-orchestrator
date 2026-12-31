@@ -667,6 +667,227 @@ async fn a_rotation_replaces_only_the_key_that_signed_it() {
     db.remove().await;
 }
 
+/// An edge of `tenant` that runs containers.
+fn runner_of(tenant: &str) -> EdgeDaemon {
+    let mut edge = edge_of(tenant);
+    edge.capabilities.local_tools = vec!["runner".into()];
+    edge
+}
+
+/// The machines that a run for the group `builders` of `tenant` may be placed
+/// on now, or why there is none.
+async fn builders_of(pool: &PgPool, tenant: &TenantId) -> Result<Vec<NodeId>, String> {
+    use aegis_orchestrator_core::application::edge::run_placement::EdgeRunners;
+    use aegis_orchestrator_core::domain::runner_choice::run_on;
+    use aegis_orchestrator_core::infrastructure::edge::EdgeConnectionRegistry;
+    use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
+    use std::sync::Arc;
+
+    let workflow = WorkflowParser::parse_yaml(
+        r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: ci
+  version: "1.0.0"
+spec:
+  initial_state: CHECK
+  states:
+    CHECK:
+      kind: ContainerRun
+      placement: edge
+      edge: { group: builders }
+      name: check
+      image: "docker.io/library/busybox:1"
+      command: ["true"]
+      transitions: []
+"#,
+    )
+    .expect("the manifest parses");
+    let on = run_on(&workflow.spec, None).unwrap().expect("a runner");
+    let runners = EdgeRunners::new(
+        Arc::new(PgEdgeDaemonRepository::new(pool.clone())),
+        Arc::new(PgEdgeGroupRepository::new(pool.clone())),
+        EdgeConnectionRegistry::new(),
+    );
+    let found = runners.matching(tenant, &workflow, &on).await;
+    let found = found.map_err(|none| none.why())?;
+    Ok(found.iter().map(|edge| edge.node_id).collect())
+}
+
+/// DEC-117 clause 18: a machine for builds that a group pins takes the group's
+/// runs, also after it enrolled again and after another key was refused.
+#[tokio::test]
+async fn a_pinned_machine_for_builds_keeps_its_place_in_its_group() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let edge = runner_of("t-1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d");
+    edges.enroll(&edge, None, true).await.expect("enroll");
+    pinning(&db.pool, &edge, "builders").await;
+    edges.enroll(&edge, None, true).await.expect("enroll again");
+    let refused = edges.enroll(&with_key(&edge, 9), None, true).await;
+    assert!(refused.is_err());
+
+    let found = builders_of(&db.pool, &edge.tenant_id).await;
+    assert_eq!(found, Ok(vec![edge.node_id]));
+    db.remove().await;
+}
+
+/// DEC-117 clause 18: a node that is enrolled with another key takes no run of
+/// the group that pinned it, also once it is for builds.
+#[tokio::test]
+async fn a_node_with_another_key_has_no_place_in_its_group() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let edge = runner_of("t-2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e");
+    edges.enroll(&edge, None, false).await.expect("enroll");
+    pinning(&db.pool, &edge, "builders").await;
+    let next = with_key(&edge, 9);
+    edges.enroll(&next, None, false).await.expect("enroll");
+    edges.enroll(&next, None, true).await.expect("for builds");
+
+    let refused = builders_of(&db.pool, &edge.tenant_id).await;
+    let refused = refused.expect_err("no machine");
+    assert!(refused.contains("registered for builds"), "{refused}");
+    db.remove().await;
+}
+
+/// DEC-117 clauses 4 and 18: a machine that was revoked takes no run of the
+/// group that pins it.
+#[tokio::test]
+async fn a_revoked_machine_has_no_place_in_its_group() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let edge = runner_of("t-3c4d5e6f-7a8b-4c9d-8e1f-2a3b4c5d6e7f");
+    edges.enroll(&edge, None, true).await.expect("enroll");
+    pinning(&db.pool, &edge, "builders").await;
+    let found = builders_of(&db.pool, &edge.tenant_id).await;
+    assert_eq!(found, Ok(vec![edge.node_id]));
+
+    let until = Utc::now() + chrono::Duration::hours(1);
+    edges.revoke(&edge.node_id, until).await.expect("revoke");
+    let refused = builders_of(&db.pool, &edge.tenant_id).await;
+    let refused = refused.expect_err("no machine");
+    assert!(refused.contains("registered for builds"), "{refused}");
+    db.remove().await;
+}
+
+/// A change that sends a group's stored name back does not undo a rename made
+/// meanwhile, also where that name could not be given today.
+#[tokio::test]
+async fn a_name_sent_back_undoes_no_rename() {
+    use aegis_orchestrator_core::application::edge::manage_groups::ManageGroupsService;
+    use std::sync::Arc;
+
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edge = edge_of("t-4d5e6f7a-8b9c-4d0e-9f2a-3b4c5d6e7f81");
+    let group = pinning(&db.pool, &edge, "our  builders").await;
+    let groups = PgEdgeGroupRepository::new(db.pool.clone());
+    let groups = ManageGroupsService::new(Arc::new(groups));
+
+    // The change reads the group, and waits to write until this has.
+    let mut other = db.pool.begin().await.expect("begin");
+    sqlx::query("UPDATE edge_groups SET name = 'builders' WHERE id = $1")
+        .bind(group.id.0)
+        .execute(&mut *other)
+        .await
+        .expect("rename the group");
+    let release = async {
+        waiting_for_a_lock(&db.pool, 1).await;
+        other.commit().await.expect("commit the rename");
+    };
+    let linux = EdgeSelector {
+        os: Some("linux".into()),
+        ..EdgeSelector::default()
+    };
+    let name = Some(group.name.clone());
+    let change = groups.amend(&edge.tenant_id, group.id, name, Some(linux.clone()), None);
+    let (changed, ()) = tokio::join!(change, release);
+
+    let changed = changed.expect("change the selector");
+    let stored = groups.get(&edge.tenant_id, group.id).await;
+    let stored = stored.expect("read the group");
+    for (what, group) in [("answered", changed), ("stored", stored)] {
+        assert_eq!(group.name, "builders", "{what}");
+        assert_eq!(group.selector, linux, "{what}");
+    }
+    db.remove().await;
+}
+
+/// DEC-117 clause 18: one read names the machines of a workspace that are
+/// registered for builds: none of another workspace, none enrolled without
+/// that, and none that is revoked.
+#[tokio::test]
+async fn one_read_names_the_machines_registered_for_builds() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let edges = PgEdgeDaemonRepository::new(db.pool.clone());
+    let ours = "t-7d6e5f40-3b2c-4d1e-8f90-8b7c6d5e4f30";
+    let theirs = "t-8e7f6051-4c3d-4e2f-9fa1-9c8d7e6f5041";
+    let (one, two, revoked) = (edge_of(ours), edge_of(ours), edge_of(ours));
+    let (plain, other) = (edge_of(ours), edge_of(theirs));
+    for (edge, runs_builds) in [
+        (&one, true),
+        (&two, true),
+        (&revoked, true),
+        (&plain, false),
+        (&other, true),
+    ] {
+        let enrolled = edges.enroll(edge, None, runs_builds).await;
+        enrolled.expect("enroll");
+    }
+    let until = Utc::now() + chrono::Duration::hours(1);
+    edges.revoke(&revoked.node_id, until).await.expect("revoke");
+
+    for (edge, expected) in [(&one, vec![&one, &two]), (&other, vec![&other])] {
+        let read = edges.registered_for_builds(&edge.tenant_id).await.unwrap();
+        assert_eq!(read.len(), expected.len());
+        assert!(expected.iter().all(|edge| read.contains(&edge.node_id)));
+    }
+    db.remove().await;
+}
+
+/// Two workspaces may each have a group of one name, and a row that cannot be
+/// read does not keep another group of its workspace from being read.
+#[tokio::test]
+async fn a_group_is_read_by_its_workspace_and_name_alone() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let ours = edge_of("t-9f807162-5d4e-4f30-8ab2-0d9e8f706152");
+    let theirs = edge_of("t-a0918273-6e5f-4041-9bc3-1e0f90817263");
+    let builders = pinning(&db.pool, &ours, "builders").await;
+    let elsewhere = pinning(&db.pool, &theirs, "builders").await;
+    let broken = pinning(&db.pool, &ours, "broken").await;
+    sqlx::query("UPDATE edge_groups SET selector_json = '\"none\"' WHERE id = $1")
+        .bind(broken.id.0)
+        .execute(&db.pool)
+        .await
+        .expect("break a row");
+
+    let groups = PgEdgeGroupRepository::new(db.pool.clone());
+    let (ours, theirs) = (&ours.tenant_id, &theirs.tenant_id);
+    for (tenant, expected) in [(ours, &builders), (theirs, &elsewhere)] {
+        let read = groups.get_by_name(tenant, "builders").await.unwrap();
+        assert_eq!(read.map(|group| group.id), Some(expected.id));
+    }
+    assert!(groups.get_by_name(ours, "broken").await.is_err());
+    let none = groups.get_by_name(theirs, "broken").await.unwrap();
+    assert!(none.is_none());
+    let none = groups.get_by_name(ours, "Builders").await.unwrap();
+    assert!(none.is_none());
+    db.remove().await;
+}
+
 /// DEC-117 clause 6 (CLAUSE-935): a rotation replaces the key and blacklists
 /// the token it was presented with until that token expires, and no other.
 #[tokio::test]

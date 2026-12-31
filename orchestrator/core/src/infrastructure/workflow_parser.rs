@@ -302,7 +302,9 @@ pub enum StateKindYaml {
         /// `edge`: the step runs on the runner that `edge` names.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placement: Option<PlacementYaml>,
-        /// The runner: `{labels: [...]}` or `{node: <id>}`.
+        /// The runner: `{labels: [...]}`, `{node: <id>}` or `{group: <name>}`.
+        /// With `or_hosted: true` beside it, the hosted servers take over when
+        /// no such machine has been connected for five minutes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Option<crate::domain::runner_choice::RunnerKeys>")]
         edge: Option<Box<crate::domain::runner_choice::RunnerChoice>>,
@@ -314,7 +316,9 @@ pub enum StateKindYaml {
         /// `edge`: every step runs on the runner that `edge` names.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placement: Option<PlacementYaml>,
-        /// The runner: `{labels: [...]}` or `{node: <id>}`.
+        /// The runner: `{labels: [...]}`, `{node: <id>}` or `{group: <name>}`.
+        /// With `or_hosted: true` beside it, the hosted servers take over when
+        /// no such machine has been connected for five minutes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Option<crate::domain::runner_choice::RunnerKeys>")]
         edge: Option<Box<crate::domain::runner_choice::RunnerChoice>>,
@@ -668,8 +672,7 @@ impl WorkflowParser {
             (None, None) => Ok(None),
             (Some(PlacementYaml::Edge), Some(edge)) => Ok(Some(edge)),
             (Some(PlacementYaml::Edge), None) => Err(WorkflowParseError::ValidationError(
-                "placement: edge needs `edge`, with the runner's `labels` or its `node`"
-                    .to_string(),
+                "placement: edge needs `edge`, with one of `labels`, `node` or `group`".to_string(),
             )),
             (None, Some(_)) => Err(WorkflowParseError::ValidationError(
                 "`edge` names a runner and needs `placement: edge`".to_string(),
@@ -1635,8 +1638,8 @@ spec:
         assert_eq!(runs_on(&two_steps("", "").unwrap().spec), Ok(None));
         let written = two_steps(&labels("linux"), &labels("gpu, linux")).unwrap();
         let expected = RunsOn {
-            node: None,
             labels: vec!["linux".to_string(), "gpu".to_string()],
+            ..RunsOn::default()
         };
         let yaml = WorkflowParser::to_yaml(&written).unwrap();
         let read = WorkflowParser::parse_yaml(&yaml).unwrap();
@@ -1672,6 +1675,53 @@ spec:
                 labels("linux"),
                 "needs `placement: edge`",
             ),
+        ] {
+            let refused = two_steps(&first, &second).expect_err(why);
+            assert!(refused.contains(why), "{first}: {refused}");
+        }
+    }
+
+    /// ADR-117, third Update of 2026-12-30: a step may name an edge group, and
+    /// beside any name that our servers may take over, which all steps say or
+    /// none does.
+    #[test]
+    fn a_step_names_a_group_and_whether_our_servers_may_take_over() {
+        use crate::domain::runner_choice::{run_on, runs_on};
+        let edge = |edge: &str| format!("placement: edge\n      edge: {{ {edge} }}");
+        let group = edge("group: \"our builders\", or_hosted: true");
+        let labels = edge("labels: [gpu], or_hosted: true");
+        let written = two_steps(&group, &labels).unwrap();
+        let yaml = WorkflowParser::to_yaml(&written).unwrap();
+        let read = WorkflowParser::parse_yaml(&yaml).unwrap();
+        for spec in [&written.spec, &read.spec] {
+            let on = runs_on(spec).unwrap().unwrap();
+            assert!(on.or_hosted);
+            assert_eq!(
+                on.said(),
+                "a runner of the group \"our builders\" with the label gpu"
+            );
+        }
+        // The machine that a start names is not exchanged for our servers.
+        let named = run_on(&written.spec, Some(uuid::Uuid::new_v4()));
+        assert!(!named.unwrap().unwrap().or_hosted);
+
+        let one = || edge("group: one");
+        let plain = two_steps(&one(), &one()).unwrap();
+        assert!(!runs_on(&plain.spec).unwrap().unwrap().or_hosted);
+        let long = edge(&format!("group: {}", "a".repeat(129)));
+        for (first, second, why) in [
+            (one(), edge("group: two"), "names another group"),
+            (edge("group: one, labels: [gpu]"), one(), "exactly one"),
+            (edge("or_hosted: true"), one(), "exactly one"),
+            (edge("group: \" \""), one(), "edge.group"),
+            // They turn the direction of the text, or are not seen at all.
+            (edge(r#"group: "a\u202Eb""#), one(), "edge.group"),
+            (edge(r#"group: "a\u2066b""#), one(), "edge.group"),
+            (edge(r#"group: "a\u200Bb""#), one(), "edge.group"),
+            (edge(r#"group: "a\u00ADb""#), one(), "edge.group"),
+            (edge(r#"group: "a\uFEFFb""#), one(), "edge.group"),
+            (long, one(), "edge.group"),
+            (edge("group: one, or_hosted: true"), one(), "`or_hosted`"),
         ] {
             let refused = two_steps(&first, &second).expect_err(why);
             assert!(refused.contains(why), "{first}: {refused}");

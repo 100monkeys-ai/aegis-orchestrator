@@ -515,21 +515,16 @@ impl EdgeFleetResolver {
                 if &group.tenant_id != tenant {
                     return Err(EdgeRouterError::GroupNotFound(*group_id));
                 }
-                let mut set: HashSet<NodeId> = edges
+                let out: Vec<NodeId> = edges
                     .iter()
                     .filter(|e| connected.contains(&e.node_id))
-                    .filter(|e| e.capabilities.satisfies(&group.selector))
+                    .filter(|e| group.has(e))
                     .map(|e| e.node_id)
                     .collect();
-                for pinned in &group.pinned_members {
-                    if connected.contains(pinned) && edges.iter().any(|e| &e.node_id == pinned) {
-                        set.insert(*pinned);
-                    }
-                }
-                if set.is_empty() {
+                if out.is_empty() {
                     return Err(EdgeRouterError::NoMatchingEdges);
                 }
-                Ok(set.into_iter().collect())
+                Ok(out)
             }
         }
     }

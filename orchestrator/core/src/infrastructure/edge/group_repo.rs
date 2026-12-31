@@ -118,6 +118,20 @@ impl EdgeGroupRepository for PgEdgeGroupRepository {
         rows.iter().map(row_to_group).collect()
     }
 
+    async fn get_by_name(
+        &self,
+        tenant_id: &TenantId,
+        name: &str,
+    ) -> Result<Option<EdgeGroup>, EdgeGroupRepoError> {
+        let row = sqlx::query("SELECT * FROM edge_groups WHERE tenant_id = $1 AND name = $2")
+            .bind(tenant_id.as_str())
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| EdgeGroupRepoError::Other(e.into()))?;
+        row.map(|r| row_to_group(&r)).transpose()
+    }
+
     async fn list_all(&self) -> Result<Vec<EdgeGroup>, EdgeGroupRepoError> {
         let rows = sqlx::query("SELECT * FROM edge_groups")
             .fetch_all(&self.pool)

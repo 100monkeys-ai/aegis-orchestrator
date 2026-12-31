@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::application::edge::run_placement::EDGE_RUN_MEMBER_INPUT_KEY;
+use crate::application::edge::run_placement::{hosted_instead, EDGE_RUN_MEMBER_INPUT_KEY};
 use crate::domain::cluster::NodeId;
 use crate::domain::execution::ExecutionId;
 use crate::domain::repository::{WorkflowExecutionRepository, WorkflowRepository};
@@ -47,6 +47,12 @@ pub trait DeclaredStates: Send + Sync {
         run: Uuid,
         state: &str,
     ) -> Result<WorkflowState, String>;
+
+    /// Whether the run was for a runner and was started on our servers
+    /// instead. By default, none was.
+    async fn hosted_instead(&self, _tenant: &TenantId, _run: Uuid) -> Result<bool, String> {
+        Ok(false)
+    }
 
     /// The member that holds the run's stream, where the run is on an edge
     /// host; `None` for a run on our servers. By default, none is on one.
@@ -89,6 +95,16 @@ impl DeclaredStates for RecordedStates {
             .ok()
             .and_then(|name| workflow.spec.states.get(&name).cloned())
             .ok_or_else(|| format!("the run's workflow has no state {state:?}"))
+    }
+
+    async fn hosted_instead(&self, tenant: &TenantId, run: Uuid) -> Result<bool, String> {
+        let execution = answered("the state's run", || {
+            self.executions
+                .find_by_id_for_tenant(tenant, ExecutionId(run))
+        })
+        .await?;
+        Ok(execution
+            .is_some_and(|run| run.edge_id.is_none() && hosted_instead(&run.input).is_some()))
     }
 
     async fn holder_of_edge_run(
@@ -409,9 +425,15 @@ impl StepRooms {
         // server that holds the run reaches it.
         match self.states.holder_of_edge_run(tenant, run).await {
             Ok(None) if names_a_runner(&declared.kind) => {
-                return RoomAnswer::Refused(format!(
-                    "State {state} is for a runner and its run is on none, so it was not run; it is not run hosted instead"
-                ));
+                match self.states.hosted_instead(tenant, run).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return RoomAnswer::Refused(format!(
+                            "State {state} is for a runner and its run is on none, so it was not run; it is not run hosted instead"
+                        ));
+                    }
+                    Err(sentence) => return RoomAnswer::Refused(sentence),
+                }
             }
             Ok(None) => {}
             Ok(Some(_)) if self.alone => return RoomAnswer::Here,
@@ -700,16 +722,45 @@ spec:
         }
     }
 
+    /// [`WORKFLOW`] with every step for a runner.
+    fn for_a_runner() -> Workflow {
+        let kind = "kind: ContainerRun\n";
+        let placed = format!("{kind}      placement: edge\n      edge: {{ labels: [linux] }}\n");
+        let manifest = WORKFLOW.replace(kind, &placed);
+        WorkflowParser::parse_yaml(&manifest).expect("the workflow parses")
+    }
+
+    /// Every run was for a runner and was started on our servers instead.
+    struct HostedInstead(Workflow);
+
+    #[async_trait]
+    impl DeclaredStates for HostedInstead {
+        async fn state(&self, t: &TenantId, r: Uuid, state: &str) -> Result<WorkflowState, String> {
+            Manifest(self.0.clone()).state(t, r, state).await
+        }
+        async fn hosted_instead(&self, _: &TenantId, _: Uuid) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    /// A state for a runner takes room as any other once its run was started
+    /// on our servers.
+    #[tokio::test]
+    async fn a_state_of_a_run_our_servers_took_over_takes_room_there() {
+        let (one, _) = rooms(12, 0, 0);
+        let states = Arc::new(HostedInstead(for_a_runner()));
+        let rooms = StepRooms::new(one.clone(), states, false);
+        let server = NodeId(Uuid::from_u128(7));
+        assert_eq!(check(&rooms).await, RoomAnswer::On(server));
+        assert_eq!(one.asked.lock().len(), 1);
+    }
+
     /// A state that names a runner, of a run that is on none, takes no room
     /// on a server.
     #[tokio::test]
     async fn a_state_for_a_runner_is_not_run_on_a_server() {
-        let kind = "kind: ContainerRun\n";
-        let placed = format!("{kind}      placement: edge\n      edge: {{ labels: [linux] }}\n");
-        let manifest = WORKFLOW.replace(kind, &placed);
-        let manifest = WorkflowParser::parse_yaml(&manifest).expect("the workflow parses");
         let (one, _) = rooms(12, 0, 0);
-        let rooms = StepRooms::new(one.clone(), Arc::new(Manifest(manifest)), false);
+        let rooms = StepRooms::new(one.clone(), Arc::new(Manifest(for_a_runner())), false);
         match check(&rooms).await {
             RoomAnswer::Refused(why) => assert!(why.contains("not run hosted instead"), "{why}"),
             answer => panic!("it was answered {answer:?}"),

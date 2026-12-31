@@ -18,8 +18,9 @@
 //! - **Purpose:** Implements internal responsibilities for start workflow execution
 
 use crate::application::edge::run_placement::{
-    NoRunner, RunPlaces, WaitingPlace, EDGE_RUN_MEMBER_INPUT_KEY, LOOKS_BEFORE_READING_AGAIN,
-    LOOK_EVERY, NOT_STARTED, WAITING_AT_MOST, WAITS_AT_MOST,
+    say_hosted_instead, NoRunner, RunPlaces, WaitingPlace, EDGE_RUN_MEMBER_INPUT_KEY, HOSTED_AFTER,
+    HOSTED_INSTEAD_INPUT_KEY, LOOKS_BEFORE_READING_AGAIN, LOOK_EVERY, NOT_STARTED, WAITING_AT_MOST,
+    WAITS_AT_MOST,
 };
 use crate::application::ports::WorkflowEnginePort;
 use crate::application::run_start::Starting;
@@ -276,6 +277,11 @@ fn says_fork(input: &serde_json::Value) -> bool {
 
 /// Write into `input` that `member` holds the run, whose steps go there.
 fn held_by(member: NodeId, input: &mut serde_json::Value) {
+    write_own(EDGE_RUN_MEMBER_INPUT_KEY, serde_json::json!(member.0), input);
+}
+
+/// Write `value` into a run's `input` under `key`, which is core's own.
+fn write_own(key: &str, value: serde_json::Value, input: &mut serde_json::Value) {
     if !input.is_object() {
         // As the workflow engine is given an input that is no object.
         let given = input.take();
@@ -284,7 +290,7 @@ fn held_by(member: NodeId, input: &mut serde_json::Value) {
             given => serde_json::json!({ "input": given }),
         };
     }
-    input[EDGE_RUN_MEMBER_INPUT_KEY] = serde_json::json!(member.0);
+    input[key] = value;
 }
 
 /// The workflows that `workflow` starts, each with the state that does, by
@@ -530,10 +536,17 @@ impl StandardStartWorkflowExecutionUseCase {
             .free_runner(&tenant_id, &accepted, &starting, &runs_on, found)
             .await;
         drop(place);
-        let started = match free {
+        let ready = match free {
+            Ok(None) => self
+                .hand_to_our_servers(&runs_on, &mut accepted)
+                .await
+                .map(|()| None),
+            taken => taken,
+        };
+        let started = match ready {
             Ok(edge) => {
                 starting.enter(StartPhase::Accepted);
-                accepted.edge = Some(edge);
+                accepted.edge = edge;
                 self.start_accepted(
                     &tenant_id,
                     request,
@@ -554,11 +567,33 @@ impl StandardStartWorkflowExecutionUseCase {
         charge.settle().await;
     }
 
-    /// The runner `accepted` has taken, once one was on and free; an error
-    /// when it was ended, has waited too long, or has no runner any more. The
-    /// runs that wait here ask for a machine one at a time, so many of them
-    /// ask the database no more often than one; `found` are the machines as
-    /// they were read last.
+    /// Note on `accepted`, which was for `runs_on`, that it starts on our
+    /// servers. Refused where none of them could hold one of its steps, as any
+    /// hosted run is.
+    async fn hand_to_our_servers(&self, runs_on: &RunsOn, accepted: &mut Accepted) -> Result<()> {
+        if let Some(rooms) = self.step_rooms.get() {
+            if let Some(sentence) = rooms.refuse_start(&accepted.workflow).await {
+                return Err(crate::domain::execution::ExecutionError::Refused(sentence).into());
+            }
+        }
+        let said = say_hosted_instead(runs_on, Utc::now());
+        write_own(HOSTED_INSTEAD_INPUT_KEY, said, &mut accepted.input);
+        Ok(())
+    }
+
+    /// Whether `run` is on record with no machine. One it asked for may be its
+    /// own although the answer was lost.
+    async fn has_no_machine(&self, tenant_id: &TenantId, run: ExecutionId) -> bool {
+        let runs = &self.execution_repository;
+        let record = runs.find_by_id_for_tenant(tenant_id, run).await;
+        matches!(record, Ok(Some(record)) if record.edge_id.is_none())
+    }
+
+    /// The runner `accepted` has taken, once one was on and free; `None` once
+    /// our servers take it over; an error when it was ended, has waited too
+    /// long, or has no runner any more. The runs that wait here ask for a
+    /// machine one at a time, so many of them ask the database no more often
+    /// than one; `found` are the machines as they were read last.
     async fn free_runner(
         &self,
         tenant_id: &TenantId,
@@ -566,7 +601,7 @@ impl StandardStartWorkflowExecutionUseCase {
         starting: &Starting,
         runs_on: &RunsOn,
         mut found: Vec<Enrolment>,
-    ) -> Result<Enrolment> {
+    ) -> Result<Option<Enrolment>> {
         let refused = |why: String| {
             anyhow::Error::new(crate::domain::execution::ExecutionError::Refused(why))
         };
@@ -574,6 +609,7 @@ impl StandardStartWorkflowExecutionUseCase {
         let runners = &places.runners;
         let (workflow, run) = (&accepted.workflow, accepted.execution_id);
         let until = tokio::time::Instant::now() + WAITS_AT_MOST;
+        let mut last_on = tokio::time::Instant::now();
         let mut looks_before_reading = 0;
         loop {
             tokio::time::sleep(LOOK_EVERY).await;
@@ -595,7 +631,7 @@ impl StandardStartWorkflowExecutionUseCase {
                 asks.retain(|edge| found.contains(edge));
                 let runs = self.execution_repository.as_ref();
                 match runners.claim(runs, tenant_id, run, &asks).await {
-                    Ok(Some(edge)) => return Ok(edge),
+                    Ok(Some(edge)) => return Ok(Some(edge)),
                     // The machine is busy, or this run was ended and keeps
                     // the others from asking.
                     Ok(None) => read_again |= !asks.is_empty(),
@@ -604,11 +640,19 @@ impl StandardStartWorkflowExecutionUseCase {
                     }
                 }
             }
+            // Machines that could not be read are not taken for off.
+            if found.is_empty() || runners.any_on(&found) {
+                last_on = tokio::time::Instant::now();
+            }
             if read_again {
                 if starting.over().await {
                     return Err(refused(
                         "This run was ended while it waited for its runner.".to_string(),
                     ));
+                }
+                let hosted = runs_on.or_hosted && last_on.elapsed() >= HOSTED_AFTER;
+                if hosted && self.has_no_machine(tenant_id, run).await {
+                    return Ok(None);
                 }
                 looks_before_reading = LOOKS_BEFORE_READING_AGAIN;
             }
@@ -1379,9 +1423,11 @@ impl StandardStartWorkflowExecutionUseCase {
         normalized_blackboard: Option<HashMap<String, serde_json::Value>>,
         charge: &mut StartCharge,
     ) -> Result<StartedWorkflowExecution> {
-        // Which server holds a run on an edge host is core's to write.
+        // Which server holds a run on an edge host, and that our servers took
+        // a run over, is core's to write.
         if let serde_json::Value::Object(input) = &mut request.input {
             input.remove(EDGE_RUN_MEMBER_INPUT_KEY);
+            input.remove(HOSTED_INSTEAD_INPUT_KEY);
         }
 
         // Step 1: Load workflow from repository
@@ -1776,6 +1822,22 @@ impl StandardStartWorkflowExecutionUseCase {
             lock.clone()
                 .ok_or_else(|| anyhow::anyhow!("Workflow engine not connected yet"))?
         };
+
+        // What was prepared above can have taken minutes. A machine that was
+        // revoked meanwhile, or left the run's group, is not given the run.
+        if let Some((places, edge)) = &placed {
+            let refused = |why: String| {
+                anyhow::Error::new(crate::domain::execution::ExecutionError::Refused(format!(
+                    "{why}; the run was not started, and it is not run hosted instead"
+                )))
+            };
+            let named = named_machine(&request.input).map_err(refused)?;
+            if let Some(on) = run_on(&workflow.spec, named).map_err(refused)? {
+                let runners = &places.runners;
+                let still = runners.may_still_run(tenant_id, &workflow, &on, edge).await;
+                still.map_err(|none| refused(none.why()))?;
+            }
+        }
 
         // Known here before the engine sends the run's first step.
         if let Some((places, edge)) = placed {

@@ -559,6 +559,7 @@ fn map_group_err(e: crate::application::edge::manage_groups::ManageGroupError) -
         ManageGroupError::Exists => ApiError::conflict("group exists"),
         ManageGroupError::NotFound => ApiError::not_found("group"),
         ManageGroupError::CrossTenant => ApiError::not_found("group"),
+        ManageGroupError::Name => ApiError::bad_request(e.to_string()),
         ManageGroupError::Other(e) => ApiError::internal(e.to_string()),
     }
 }

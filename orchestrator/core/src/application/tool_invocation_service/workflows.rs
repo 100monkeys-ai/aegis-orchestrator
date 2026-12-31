@@ -847,6 +847,7 @@ impl ToolInvocationService {
                         "waiting_for_room": self.waiting_for_room(&tenant_id, execution_id.0).await,
                         "waiting_for_runner": self.waiting_for_runner(&tenant_id, execution_id.0).await,
                         "edge_id": execution.edge_id,
+                        "hosted_instead": crate::application::edge::run_placement::hosted_instead(&execution.input),
                         "input": execution.input,
                         "blackboard": execution.blackboard.data(),
                         "state_outputs": execution.state_outputs,
