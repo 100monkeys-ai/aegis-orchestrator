@@ -1290,6 +1290,13 @@ fn is_to_end(held: &stripe_billing::Subscription) -> bool {
     held.cancel_at_period_end || held.cancel_at.is_some()
 }
 
+/// Whether `held` ends on a day of its own and not with its period. Stripe
+/// credits the paid time after such a day, and asks for it again when the day
+/// is withdrawn (aa ITEM-668).
+fn is_to_end_on_a_day(held: &stripe_billing::Subscription) -> bool {
+    held.cancel_at.is_some() && !held.cancel_at_period_end
+}
+
 /// Send `update` of `held` so that `held` goes on after it, whatever was to
 /// end it. Stripe takes only one of the two names in a request. It names the
 /// day of a plan that ends with its period too, and `cancel_at_period_end`
@@ -2518,15 +2525,16 @@ fn items_to_preview_items(
 }
 
 /// Stripe's preview of the invoice that changing `held` to `items` at once
-/// makes. It changes nothing. The change withdraws the day `held` was to end,
-/// and so does the preview: the time after that day is paid for too.
+/// makes; with no items, that of keeping it as it is. It changes nothing. The
+/// change withdraws the day `held` was to end, and so does the preview: the
+/// time after that day is paid for too.
 async fn preview_of_change(
     stripe: &stripe::Client,
     held: &stripe_billing::Subscription,
     items: &[UpdateSubscriptionItems],
 ) -> Result<stripe_billing::Invoice, stripe::StripeError> {
     let details = CreatePreviewInvoiceSubscriptionDetails {
-        items: Some(items_to_preview_items(items)),
+        items: (!items.is_empty()).then(|| items_to_preview_items(items)),
         proration_behavior: Some(
             CreatePreviewInvoiceSubscriptionDetailsProrationBehavior::AlwaysInvoice,
         ),
@@ -2536,7 +2544,7 @@ async fn preview_of_change(
         .subscription(held.id.as_str().to_string())
         .subscription_details(details)
         .build();
-    if held.cancel_at.is_some() && !held.cancel_at_period_end {
+    if is_to_end_on_a_day(held) {
         unset(&mut request.body, "subscription_details[cancel_at]");
     }
     request.customize().send(stripe).await
@@ -2547,9 +2555,34 @@ struct PreviewLine {
     proration: bool,
     /// When the time it is for starts, in seconds since the epoch.
     starts: i64,
+    /// When that time ends.
+    ends: i64,
     amount: i64,
     /// Taken off `amount`. None on a proration, whose amount has it already.
     discount: i64,
+}
+
+/// The lines of Stripe's preview `invoice`. One is a proration of this change,
+/// or of an earlier one that still waited for an invoice; Stripe says so in a
+/// place of its own for each.
+fn preview_lines(invoice: &stripe_billing::Invoice) -> Vec<PreviewLine> {
+    invoice
+        .lines
+        .data
+        .iter()
+        .map(|l| PreviewLine {
+            proration: l.parent.as_ref().is_some_and(|parent| {
+                let changed = parent.subscription_item_details.as_ref();
+                let waited = parent.invoice_item_details.as_ref();
+                changed.is_some_and(|line| line.proration)
+                    || waited.is_some_and(|line| line.proration)
+            }),
+            starts: l.period.start,
+            ends: l.period.end,
+            amount: l.amount,
+            discount: l.discount_amounts.iter().flatten().map(|d| d.amount).sum(),
+        })
+        .collect()
 }
 
 /// What a change charges at once: its prorations, and the whole price of a
@@ -2600,7 +2633,8 @@ fn unix_to_utc(ts: i64) -> Option<chrono::DateTime<chrono::Utc>> {
 ///   `effective_at`.
 /// * `cancel_at_period_end` — sub ends at `effective_at`, no charge.
 /// * `no_change` — current subscription already matches the request. One that
-///   matches it but was to end or change is kept: `upgrade_immediate`, no charge.
+///   matches it but was to end or change is kept: `upgrade_immediate`, with no
+///   charge unless it was to end on a day of its own.
 pub(crate) async fn preview_tier_change_handler(
     State(state): State<Arc<AppState>>,
     identity: Option<Extension<UserIdentity>>,
@@ -2611,7 +2645,16 @@ pub(crate) async fn preview_tier_change_handler(
             Ok(ctx) => ctx,
             Err(resp) => return *resp,
         };
+    preview_tier_change(stripe, stripe_sub, body).await
+}
 
+/// What changing the subscription `stripe_sub` as `body` asks would do: the
+/// part of [`preview_tier_change_handler`] that talks to Stripe.
+async fn preview_tier_change(
+    stripe: stripe::Client,
+    stripe_sub: stripe_billing::Subscription,
+    body: TierChangeRequest,
+) -> axum::response::Response {
     let current = current_sub_items_from(&stripe_sub);
     let AskedChange {
         target_tier,
@@ -2640,7 +2683,8 @@ pub(crate) async fn preview_tier_change_handler(
             }),
         )
             .into_response(),
-        // Applied at once, as an upgrade that costs nothing now.
+        // Applied at once, as an upgrade. It costs nothing now, unless the
+        // plan was to end on a day of its own.
         TierChangeDirection::Keep => {
             let next_renewal = renewal_amount_cents(
                 &stripe,
@@ -2650,15 +2694,50 @@ pub(crate) async fn preview_tier_change_handler(
             )
             .await
             .unwrap_or(0);
+            let kept = TierChangePreview {
+                target_tier: body.target_tier.clone(),
+                action: "upgrade_immediate".into(),
+                proration_amount_cents: 0,
+                next_renewal_amount_cents: next_renewal,
+                effective_at: period_end_dt,
+                seats: body.seats,
+            };
+            if !is_to_end_on_a_day(&stripe_sub) {
+                return (StatusCode::OK, Json(kept)).into_response();
+            }
+
+            let invoice = match preview_of_change(&stripe, &stripe_sub, &[]).await {
+                Ok(invoice) => invoice,
+                Err(e) => {
+                    warn!(error = %e, "Failed to preview what keeping a plan costs");
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error": "Failed to preview tier change"})),
+                    )
+                        .into_response();
+                }
+            };
+            let lines = preview_lines(&invoice);
+            let charged_now_cents = charged_now(&lines, period_end_ts);
+            // The day cut the period short. Without it the period runs to the
+            // end of the time now paid for, and the plan renews then.
+            let renews = lines
+                .iter()
+                .filter(|line| line.proration)
+                .map(|line| line.ends)
+                .chain(period_end_ts)
+                .max();
             (
                 StatusCode::OK,
-                Json(TierChangePreview {
-                    target_tier: body.target_tier.clone(),
-                    action: "upgrade_immediate".into(),
-                    proration_amount_cents: 0,
-                    next_renewal_amount_cents: next_renewal,
-                    effective_at: period_end_dt,
-                    seats: body.seats,
+                Json(WholeChargePreview {
+                    preview: TierChangePreview {
+                        proration_amount_cents: charged_now_cents,
+                        next_renewal_amount_cents: renewal_in(&lines, renews)
+                            .unwrap_or(next_renewal),
+                        effective_at: renews.and_then(unix_to_utc),
+                        ..kept
+                    },
+                    charged_now_cents,
                 }),
             )
                 .into_response()
@@ -2733,23 +2812,8 @@ pub(crate) async fn preview_tier_change_handler(
             // `amount_due` on the upcoming invoice preview includes BOTH what
             // is charged now AND the next period's full charge — Stripe's
             // "upcoming invoice" concept rolls them together. We only want
-            // the first here. The `proration` flag in async-stripe 1.0 is on
-            // `line.parent.subscription_item_details`.
-            let lines: Vec<PreviewLine> = preview_invoice
-                .lines
-                .data
-                .iter()
-                .map(|l| PreviewLine {
-                    proration: l
-                        .parent
-                        .as_ref()
-                        .and_then(|p| p.subscription_item_details.as_ref())
-                        .is_some_and(|sid| sid.proration),
-                    starts: l.period.start,
-                    amount: l.amount,
-                    discount: l.discount_amounts.iter().flatten().map(|d| d.amount).sum(),
-                })
-                .collect();
+            // the first here.
+            let lines = preview_lines(&preview_invoice);
             let proration_total = charged_now(&lines, period_end_ts);
 
             let next_renewal = renewal_amount_cents(
@@ -2891,16 +2955,44 @@ async fn apply_tier_change(
             .into_response(),
         TierChangeDirection::Keep => {
             // A pending downgrade ended with its schedule, above.
+            let mut charged = Charged::default();
             if is_to_end(&stripe_sub) {
-                let update = UpdateSubscription::new(stripe_sub_id.clone());
-                if let Err(e) = send_and_go_on(&stripe, &stripe_sub, update).await {
-                    warn!(error = %e, "Failed to withdraw a cancellation");
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(json!({"error": "Failed to withdraw the cancellation"})),
-                    )
-                        .into_response();
+                let mut update = UpdateSubscription::new(stripe_sub_id.clone());
+                if is_to_end_on_a_day(&stripe_sub) {
+                    // Paid now, as the preview says, and not left for the
+                    // next invoice.
+                    update = update
+                        .proration_behavior(UpdateSubscriptionProrationBehavior::AlwaysInvoice)
+                        .payment_behavior(UpdateSubscriptionPaymentBehavior::ErrorIfIncomplete)
+                        .expand(vec!["latest_invoice".to_string()]);
                 }
+                let newest_before = newest_invoice(&stripe_sub);
+                let changed = match send_and_go_on(&stripe, &stripe_sub, update).await {
+                    Ok(changed) => changed,
+                    Err(e) if is_payment_refused(&e) => {
+                        info!(tenant_id = %tenant_id, "Plan not kept: the payment was refused");
+                        return payment_refused();
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed to withdraw a cancellation");
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({"error": "Failed to withdraw the cancellation"})),
+                        )
+                            .into_response();
+                    }
+                };
+                charged = match charged_for_the_change(&stripe, newest_before, changed).await {
+                    Ok(charged) => charged,
+                    Err(e) => {
+                        warn!(error = %e, "Failed to pay the invoice of keeping a plan");
+                        return (
+                            StatusCode::PAYMENT_REQUIRED,
+                            Json(json!({"error": "Your plan goes on, but its payment failed"})),
+                        )
+                            .into_response();
+                    }
+                };
             }
             info!(tenant_id = %tenant_id, "The plan held goes on");
             (
@@ -2909,8 +3001,8 @@ async fn apply_tier_change(
                     action: "upgrade_immediate".into(),
                     target_tier: body.target_tier.clone(),
                     seats: body.seats,
-                    proration_invoice_id: None,
-                    proration_amount_cents: 0,
+                    proration_invoice_id: charged.invoice,
+                    proration_amount_cents: charged.cents,
                     effective_at: None,
                 }),
             )
@@ -5037,6 +5129,7 @@ mod tests {
         let line = |proration, starts, amount| PreviewLine {
             proration,
             starts,
+            ends: renewal,
             amount,
             discount: 0,
         };
@@ -5054,6 +5147,7 @@ mod tests {
         let line = |proration, starts, amount, discount| PreviewLine {
             proration,
             starts,
+            ends: renewal,
             amount,
             discount,
         };

@@ -621,7 +621,7 @@ async fn choosing_the_plan_held_withdraws_what_would_end_it() {
     let held = |changes: Value| with(on("business", 9_900), changes);
     let release = "POST /v1/subscription_schedules/sub_sched_1/release";
     let goes_on = Call::of(CHANGE, &[("cancel_at_period_end", "false")]);
-    let no_day = Call::of(CHANGE, &[("cancel_at", "")]);
+    let no_day = without_its_day();
     let both = json!({"cancel_at_period_end": true, "cancel_at": PERIOD_END});
     for (held, sent) in [
         (
@@ -648,6 +648,166 @@ async fn choosing_the_plan_held_withdraws_what_would_end_it() {
         assert_eq!(answer["action"] == "no_change", sent.is_none());
         assert_eq!(answer["proration_amount_cents"], 0);
         assert_eq!(stripe.done(), Vec::from_iter(sent));
+    }
+}
+
+/// The request that keeps a plan set to end on a day of its own, and has what
+/// that costs paid at once.
+fn without_its_day() -> Call {
+    Call::of(
+        CHANGE,
+        &[
+            ("cancel_at", ""),
+            ("expand[0]", "latest_invoice"),
+            ("payment_behavior", "error_if_incomplete"),
+            ("proration_behavior", "always_invoice"),
+        ],
+    )
+}
+
+/// The Business plan set to end on a day inside the time paid for. Stripe
+/// names that day as the end of its period too.
+fn cut_short() -> Value {
+    let mut held = with(on("business", 9_900), json!({"cancel_at": OWN_DAY}));
+    held["items"]["data"][0]["current_period_end"] = json!(OWN_DAY);
+    held
+}
+
+/// A proration of the time from `OWN_DAY` to the end of the period, as a line
+/// of an invoice: `from` a change of the plan, or an item that was waiting.
+fn proration(from: &str, cents: i64) -> Value {
+    let mut parent = json!({ "type": from });
+    parent[from] = json!({
+        "invoice_item": "ii_1",
+        "proration": true,
+        "subscription": "sub_1",
+        "subscription_item": "si_base"
+    });
+    json!({
+        "id": "il_1",
+        "object": "line_item",
+        "amount": cents,
+        "currency": "usd",
+        "discountable": false,
+        "discounts": [],
+        "livemode": false,
+        "metadata": {},
+        "parent": parent,
+        "period": {"start": OWN_DAY, "end": PERIOD_END},
+        "subtotal": cents
+    })
+}
+
+/// What a person is shown before they keep `held`, the Business plan.
+async fn shown_for_keeping(stripe: &StripeStandIn, held: Value) -> (u16, Value) {
+    stripe
+        .answers("GET /v1/subscriptions/sub_1", Answer::ok(held))
+        .answers("GET /v1/prices", Answer::ok(prices()));
+    let id: SubscriptionId = "sub_1".parse().expect("an id");
+    let held = RetrieveSubscription::new(id)
+        .send(&stripe.client)
+        .await
+        .expect("the subscription held");
+    let request = TierChangeRequest {
+        target_tier: "business".to_string(),
+        billing_interval: "month".to_string(),
+        seats: 5,
+    };
+    told(preview_tier_change(stripe.client.clone(), held, request).await).await
+}
+
+/// A plan that ends inside the time paid for was credited the rest. Keeping it
+/// costs that rest again, less a credit that still waits for an invoice, and
+/// the person sees it before they say yes.
+#[tokio::test]
+async fn keeping_a_plan_that_was_cut_short_shows_what_it_costs() {
+    let rest = proration("subscription_item_details", 1_000);
+    let credit = proration("invoice_item_details", -300);
+    for (lines, cents, next) in [
+        (vec![rest.clone()], 1_000, PERIOD_END),
+        (vec![credit, rest], 700, PERIOD_END),
+        (vec![], 0, OWN_DAY),
+    ] {
+        let stripe = StripeStandIn::start().await;
+        let preview = "POST /v1/invoices/create_preview";
+        let lines = json!({ "lines": list(lines) });
+        let previewed = with(invoice("in_next", "draft", 0), lines);
+        stripe.answers(preview, Answer::ok(previewed));
+
+        let (status, answer) = shown_for_keeping(&stripe, cut_short()).await;
+
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["action"], "upgrade_immediate");
+        assert_eq!(answer["charged_now_cents"], cents);
+        assert_eq!(answer["proration_amount_cents"], cents);
+        assert_eq!(answer["next_renewal_amount_cents"], 9_900);
+        let day = answer["effective_at"].as_str().expect("a day");
+        let day: chrono::DateTime<chrono::Utc> = day.parse().expect("a time");
+        assert_eq!(day.timestamp(), next);
+        assert_eq!(
+            stripe.done(),
+            [Call::of(
+                preview,
+                &[
+                    ("subscription", "sub_1"),
+                    ("subscription_details[cancel_at]", ""),
+                    ("subscription_details[proration_behavior]", "always_invoice"),
+                ]
+            )]
+        );
+    }
+}
+
+/// While Stripe cannot say what keeping the plan costs, nobody is told that it
+/// costs nothing.
+#[tokio::test]
+async fn a_cost_of_keeping_that_is_not_known_is_not_shown_as_none() {
+    let stripe = StripeStandIn::start().await;
+    stripe.answers("POST /v1/invoices/create_preview", Answer::fault());
+
+    let (status, answer) = shown_for_keeping(&stripe, cut_short()).await;
+
+    assert_eq!(status, 502, "{answer}");
+    assert!(answer.get("proration_amount_cents").is_none());
+}
+
+/// A plan that would have ended with its period is paid to that day: keeping
+/// it costs nothing, and Stripe is not asked.
+#[tokio::test]
+async fn keeping_a_plan_to_the_end_of_its_period_costs_nothing() {
+    let stripe = StripeStandIn::start().await;
+    let held = with(on("business", 9_900), json!({"cancel_at_period_end": true}));
+
+    let (status, answer) = shown_for_keeping(&stripe, held).await;
+
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["action"], "upgrade_immediate");
+    assert_eq!(answer["proration_amount_cents"], 0);
+    assert!(stripe.done().is_empty());
+}
+
+/// What was shown is charged with the yes, and the person is told when it is
+/// refused: the plan then still ends on its day.
+#[tokio::test]
+async fn keeping_a_plan_that_was_cut_short_is_paid_at_once() {
+    let kept = newest(on("business", 9_900), invoice("in_new", "paid", 700));
+    let declined = Answer::refused(402, "card_error", "card_declined");
+    for (paid, expected) in [(Answer::ok(kept), 200), (declined, 402)] {
+        let stripe = StripeStandIn::start().await;
+        stripe.answers(CHANGE, paid);
+
+        let held = newest(cut_short(), json!("in_old"));
+        let (status, answer) = change(&stripe, held, "business", 5).await;
+
+        assert_eq!(status, expected, "{answer}");
+        if expected == 200 {
+            assert_eq!(answer["proration_invoice_id"], "in_new");
+            assert_eq!(answer["proration_amount_cents"], 700);
+            assert_eq!(stripe.done(), [without_its_day()]);
+        } else {
+            assert!(answer["error"].as_str().unwrap().contains("refused"));
+            assert!(stripe.done().is_empty());
+        }
     }
 }
 
