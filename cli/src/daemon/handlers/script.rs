@@ -12,6 +12,9 @@
 //! | `PUT    /v1/scripts/:id` | `script:write` | Update + bump version |
 //! | `DELETE /v1/scripts/:id` | `script:write` | Soft-delete |
 //!
+//! Each acts on the caller's own scripts in the workspace the request names
+//! (`tenant_for_request`), and in the caller's own when it names none.
+//!
 //! All JSON endpoints require Keycloak JWT. Handlers themselves do no
 //! business logic — they translate JSON into command structs and defer
 //! to [`ScriptService`].
@@ -21,7 +24,8 @@ use std::sync::Arc;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::Json;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -30,10 +34,29 @@ use aegis_orchestrator_core::application::script_service::{
 };
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::script::{Script, ScriptId};
+use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
-use crate::daemon::handlers::{owner_of, require_identity, tenant_id_from_identity, zaru_tier_of};
-use crate::daemon::state::AppState;
+use crate::daemon::handlers::{owner_of, require_identity, tenant_for_request, zaru_tier_of};
+
+/// What the script routes need of the daemon.
+#[derive(Clone)]
+pub(crate) struct ScriptsState {
+    /// `None` when the daemon has no database: every route answers 503.
+    pub(crate) service: Option<Arc<ScriptService>>,
+}
+
+/// The script routes (ADR-110 §D7), over their own narrow state so their
+/// tests drive every route through the real middleware stack.
+pub(crate) fn scripts_router(state: ScriptsState) -> Router {
+    Router::new()
+        .route("/v1/scripts", post(create_script).get(list_scripts))
+        .route(
+            "/v1/scripts/{id}",
+            get(get_script).put(update_script).delete(delete_script),
+        )
+        .with_state(state)
+}
 
 // ============================================================================
 // Request / response DTOs
@@ -130,9 +153,9 @@ fn script_dto(s: &Script) -> serde_json::Value {
 // ============================================================================
 
 fn script_service(
-    state: &AppState,
+    state: &ScriptsState,
 ) -> Result<Arc<ScriptService>, (StatusCode, Json<serde_json::Value>)> {
-    state.script_service.clone().ok_or((
+    state.service.clone().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({"error": "script service not configured"})),
     ))
@@ -154,16 +177,17 @@ fn require_private_visibility(
 
 /// `POST /v1/scripts` — create a new script at version 1.
 pub(crate) async fn create_script(
-    State(state): State<Arc<AppState>>,
+    State(state): State<ScriptsState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Json(body): Json<ScriptRequestBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("script:write")?;
     require_private_visibility(body.visibility.as_deref())?;
 
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let created_by = owner_of(identity);
     let tier = zaru_tier_of(identity);
     let svc = script_service(&state)?;
@@ -185,14 +209,15 @@ pub(crate) async fn create_script(
 /// `GET /v1/scripts` — list caller's active scripts with optional
 /// server-side filtering by `tag` and `q` (substring).
 pub(crate) async fn list_scripts(
-    State(state): State<Arc<AppState>>,
+    State(state): State<ScriptsState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Query(query): Query<ListScriptsQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("script:read")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let created_by = owner_of(identity);
     let svc = script_service(&state)?;
 
@@ -220,14 +245,15 @@ pub(crate) async fn list_scripts(
 /// Returns `404 Not Found` when the script exists but is owned by
 /// another user (never `403`, to avoid leaking existence).
 pub(crate) async fn get_script(
-    State(state): State<Arc<AppState>>,
+    State(state): State<ScriptsState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("script:read")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let created_by = owner_of(identity);
     let svc = script_service(&state)?;
 
@@ -262,9 +288,10 @@ pub(crate) async fn get_script(
 
 /// `PUT /v1/scripts/:id` — update + bump the version counter.
 pub(crate) async fn update_script(
-    State(state): State<Arc<AppState>>,
+    State(state): State<ScriptsState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Json(body): Json<ScriptRequestBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
@@ -272,7 +299,7 @@ pub(crate) async fn update_script(
     require_private_visibility(body.visibility.as_deref())?;
 
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let created_by = owner_of(identity);
     let svc = script_service(&state)?;
 
@@ -293,14 +320,15 @@ pub(crate) async fn update_script(
 
 /// `DELETE /v1/scripts/:id` — soft-delete.
 pub(crate) async fn delete_script(
-    State(state): State<Arc<AppState>>,
+    State(state): State<ScriptsState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("script:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let created_by = owner_of(identity);
     let svc = script_service(&state)?;
 
@@ -310,3 +338,7 @@ pub(crate) async fn delete_script(
 
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[cfg(test)]
+#[path = "script_workspace_tests.rs"]
+mod script_workspace_tests;

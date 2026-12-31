@@ -1,6 +1,6 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! What the tests of the volume and canvas routes share: a team with two
+//! What the tests of the volume, canvas and script routes share: a team with two
 //! members and a person outside it, two people of one company's tenant, a
 //! request that names a workspace as Zaru Web does, and volumes in memory.
 

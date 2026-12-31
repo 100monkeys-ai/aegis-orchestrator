@@ -78,9 +78,7 @@ use crate::daemon::handlers::operator_escalations::{
 };
 use crate::daemon::handlers::profiles::{profiles_router, ProfilesState};
 use crate::daemon::handlers::schedules::{schedules_router, SchedulesState};
-use crate::daemon::handlers::script::{
-    create_script, delete_script, get_script, list_scripts, update_script,
-};
+use crate::daemon::handlers::script::{scripts_router, ScriptsState};
 use crate::daemon::handlers::seal::{
     attest_seal_handler, context_tools_seal_handler, invoke_seal_handler, list_seal_tools_handler,
 };
@@ -319,13 +317,6 @@ pub(crate) fn create_router(
         )
         // BC-11 Secrets admin (ADR-034)
         .route("/v1/secrets/{path}", get(get_secret_handler))
-        // BC-7 Script persistence (ADR-110 §D7) — saved TypeScript
-        // programs for Live Mode / Code Mode client-side execution.
-        .route("/v1/scripts", post(create_script).get(list_scripts))
-        .route(
-            "/v1/scripts/{id}",
-            get(get_script).put(update_script).delete(delete_script),
-        )
         // Colony management (BC-12 / ADR-111): team CRUD, membership, invitations
         .route("/v1/colony/access", get(workspace_access))
         .route("/v1/colony/teams", get(list_teams).post(create_team))
@@ -393,6 +384,12 @@ pub(crate) fn create_router(
     let router = router.merge(canvas_router(CanvasState {
         service: app_state.canvas_service.clone(),
         event_bus: app_state.event_bus.clone(),
+    }));
+
+    // BC-7 Script persistence (ADR-110 §D7): saved TypeScript programs for
+    // Live Mode / Code Mode client-side execution.
+    let router = router.merge(scripts_router(ScriptsState {
+        service: app_state.script_service.clone(),
     }));
 
     // AEGIS ADR-111, Update `plan-by-hand-2026-12-23`: an operator gives a
@@ -1001,6 +998,20 @@ mod tests {
         for path in ["\"/v1/volumes", "\"/v1/canvas"] {
             assert!(!src.contains(path), "{path} is routed beside its router");
         }
+    }
+
+    /// The script routes are served by the daemon, once: `create_router`
+    /// merges the router that holds them all and routes none of them itself.
+    #[test]
+    fn the_script_routes_are_merged_into_the_daemon_router_once() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let merged = "router.merge(scripts_router(ScriptsState {";
+        assert_eq!(src.matches(merged).count(), 1, "{merged}");
+        assert!(
+            !src.contains("\"/v1/scripts"),
+            "a script route is routed beside its router"
+        );
     }
 
     /// AEGIS ADR-169 D2, Update of 2026-12-19 on where the grants live,
