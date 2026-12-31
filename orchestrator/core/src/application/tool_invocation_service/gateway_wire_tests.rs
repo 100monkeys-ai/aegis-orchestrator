@@ -4018,6 +4018,200 @@ async fn a_runs_own_token_is_carried_in_a_team_only_while_its_person_is_a_member
         .expect("a workload's run calls with its token");
 }
 
+/// AEGIS ADR-147 X4: the end of a run gives back the token it held, also
+/// when its person is no longer in the team. That one call is made with
+/// their connection, and no other is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_of_a_run_gives_back_its_token_whoever_is_in_the_team() {
+    use crate::domain::execution_token::{ExecutionToken, ExecutionTokens};
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let mut h = team_harness(&url, &tls, &vault).await;
+    h.service = h.service.with_run_tree_server(SERVER);
+    let own = vault
+        .bind(
+            &h.tenant,
+            USER,
+            SERVER,
+            CredentialType::Secret,
+            &[("value", MARKER)],
+            &[],
+        )
+        .await;
+    let contexts = crate::domain::execution::ExecutionContexts::from_value(Some(&json!({
+        SERVER: own.0.to_string()
+    })));
+    let run = uuid::Uuid::new_v4();
+    vault
+        .service
+        .store_execution_token(
+            &h.tenant,
+            USER,
+            run,
+            &ExecutionToken {
+                token_id: "token-id".to_string(),
+                secret: SensitiveString::new("the-runs-token"),
+                user_id: "their-user".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+    vault.team.apply(Change::PersonNotAMember, USER);
+    let acting = ToolInvocationService::run_acting(Some(USER), None, contexts.clone());
+    let other = h
+        .service
+        .invoke_remote_tool_with_binding_for_run(
+            run,
+            &h.tenant,
+            &acting,
+            SERVER,
+            "tokens.revoke_execution",
+            json!({ "token_id": "token-id" }),
+        )
+        .await;
+    assert!(
+        other.is_err(),
+        "a call that is not the run's end carried the connection"
+    );
+    h.service
+        .release_for_run(&h.tenant, Some(USER), run, &contexts)
+        .await;
+
+    {
+        let received = stub.received.lock().unwrap();
+        let calls: Vec<&str> = received.tools.iter().map(|c| c.tool.as_str()).collect();
+        assert_eq!(calls, vec!["tokens.revoke_execution"]);
+        let call = &received.tools[0];
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.arguments_json).unwrap(),
+            json!({ "token_id": "token-id" })
+        );
+        assert_eq!(call.credential.as_ref().unwrap().value, MARKER);
+    }
+    assert!(
+        vault
+            .service
+            .execution_token(&h.tenant, USER, run)
+            .await
+            .unwrap()
+            .is_none(),
+        "the token's secret was kept"
+    );
+}
+
+/// A store of teams that does not answer says nothing about the person: the
+/// call fails as a fault of this node, not as a connection that is missing,
+/// and nothing reaches the gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_team_that_cannot_be_read_is_not_told_as_a_missing_connection() {
+    for change in [Change::TeamUnread, Change::MembershipUnread] {
+        let stub = StubGateway::new(vec![], remote_result());
+        let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+        let vault = Vault::new("https://token.example.test/token");
+        let mut h = team_harness(&url, &tls, &vault).await;
+        h.service = h.service.with_run_tree_server(SERVER);
+        let own = vault
+            .bind(
+                &h.tenant,
+                USER,
+                SERVER,
+                CredentialType::Secret,
+                &[("value", MARKER)],
+                &[],
+            )
+            .await;
+        let acting = ToolInvocationService::run_acting(
+            Some(USER),
+            None,
+            crate::domain::execution::ExecutionContexts::from_value(Some(&json!({
+                SERVER: own.0.to_string()
+            }))),
+        );
+        let run = uuid::Uuid::new_v4();
+        vault.team.apply(change, USER);
+
+        let with_connection = h
+            .service
+            .invoke_remote_tool_with_binding_for_run(
+                run,
+                &h.tenant,
+                &acting,
+                SERVER,
+                "pages.read",
+                json!({}),
+            )
+            .await;
+        let with_token = h
+            .service
+            .invoke_remote_tool_for_run(run, &h.tenant, &acting, SERVER, "blobs.get", json!({}))
+            .await;
+
+        for (case, answer) in [("connection", with_connection), ("token", with_token)] {
+            let refusal = answer.expect_err(case).refusal();
+            assert_eq!(
+                (refusal.http_status, refusal.code),
+                (503, "SERVICE_UNAVAILABLE"),
+                "{change:?}, {case}"
+            );
+        }
+        assert!(
+            stub.received.lock().unwrap().tools.is_empty(),
+            "{change:?}: a call reached the gateway"
+        );
+    }
+}
+
+/// A run with several connections of one server is told their names only
+/// while its person is in the team.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_names_connections_only_while_the_person_is_in_the_team() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let h = team_harness(&url, &tls, &vault).await;
+    let mut chosen = Vec::new();
+    for label in ["first label", "second label"] {
+        let id = vault
+            .bind_labelled(&h.tenant, SERVER, MARKER, label, None)
+            .await;
+        chosen.push(id.0.to_string());
+    }
+    let acting = ToolInvocationService::run_acting(
+        Some(USER),
+        None,
+        crate::domain::execution::ExecutionContexts::from_value(Some(&json!({ SERVER: chosen }))),
+    );
+    let run = uuid::Uuid::new_v4();
+    let mut told = Vec::new();
+    for ended in [false, true] {
+        if ended {
+            vault.team.apply(Change::PersonNotAMember, USER);
+        }
+        let refusal = h
+            .service
+            .invoke_remote_tool_with_binding_for_run(
+                run,
+                &h.tenant,
+                &acting,
+                SERVER,
+                "pages.read",
+                json!({}),
+            )
+            .await
+            .expect_err("no connection was named")
+            .refusal();
+        assert_eq!(refusal.code, "CREDENTIAL_BINDING_REQUIRED");
+        told.push(refusal.message);
+    }
+    for label in ["first label", "second label"] {
+        assert!(told[0].contains(label), "a member was not told: {}", told[0]);
+        assert!(!told[1].contains(label), "told after: {}", told[1]);
+    }
+    assert!(stub.received.lock().unwrap().tools.is_empty());
+}
+
 /// S7: `_meta` never reaches the remote server: the call's arguments go to
 /// the gateway exactly as the model wrote them, with no `_meta` and no
 /// `contexts` added.

@@ -742,6 +742,84 @@ async fn a_replaced_secret_is_checked_against_the_template_and_listed() {
 // AEGIS ADR-137, Update of 2026-12-05: own-server tool names carry the
 // owning scope's short id (N1 to N5).
 
+/// ADR-137 R7: a server shared with a team's workspace is listed again for
+/// the admin who asks, also when the person who stored it is no longer in the
+/// team.
+#[tokio::test]
+async fn a_shared_server_is_listed_again_for_the_admin_who_asks() {
+    let team_id = TeamId::new();
+    let workspace = TeamSlug::new(team_id)
+        .to_tenant_id()
+        .expect("a team's workspace");
+    let teams = Arc::new(Teams(Some(Team {
+        id: team_id,
+        slug: TeamSlug::new(team_id),
+        display_name: "Platform".to_string(),
+        owner_user_id: BOB.to_string(),
+        tier: TenantTier::Business,
+        tenant_id: workspace.clone(),
+        status: TeamStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        domain_events: Vec::new(),
+    })));
+    let vault = vault();
+    let listing: Arc<dyn OwnMcpListing> = vault.listing.clone();
+    let service_with = |admins: &[&str]| {
+        let members = Arc::new(Members {
+            rows: admins
+                .iter()
+                .map(|sub| Membership::new_active(team_id, sub.to_string(), MembershipRole::Admin))
+                .collect(),
+        });
+        let service = StandardCredentialManagementService::new(
+            vault.bindings.clone(),
+            vault.secrets.clone(),
+            Arc::new(EventBus::new(64)),
+            Arc::new(OAuthProviderRegistry::new()),
+        )
+        .with_membership_repo(members.clone())
+        .with_team_repo(teams.clone())
+        .with_team_members(teams.clone(), members);
+        assert!(service.set_own_mcp_listing(Arc::downgrade(&listing)));
+        service
+    };
+    let stored = service_with(&[ALICE, BOB])
+        .store_own_mcp_server(StoreOwnMcpServer {
+            tenant_id: workspace.clone(),
+            scope: CredentialScope::Tenant,
+            ..personal(ALICE, "acme", Some("sekret"))
+        })
+        .await
+        .expect("an admin stores the shared server");
+    *vault.listing.answer.lock().unwrap() = Ok(tools(5));
+
+    let after = service_with(&[BOB]);
+    let listed = after
+        .introspect_binding(
+            &CredentialActor::User {
+                user_id: BOB.to_string(),
+                tenant_id: workspace.clone(),
+            },
+            &stored.id,
+        )
+        .await
+        .expect("the server is listed again");
+    assert_eq!(listed.metadata.reach.and_then(|r| r.tool_count), Some(5));
+    assert_eq!(listed.owner_user_id, ALICE, "the server changed hands");
+
+    let refused = after
+        .introspect_binding(
+            &CredentialActor::User {
+                user_id: ALICE.to_string(),
+                tenant_id: workspace,
+            },
+            &stored.id,
+        )
+        .await;
+    assert!(refused.is_err(), "a person outside the team listed it");
+}
+
 /// N1, N4: the stored server's tools are its name and its scope's short id,
 /// the handover carries its label, and the listing was asked for the family.
 #[tokio::test]

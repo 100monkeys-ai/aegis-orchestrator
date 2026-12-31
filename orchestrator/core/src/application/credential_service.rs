@@ -1114,6 +1114,23 @@ pub trait ToolCredentialSource: Send + Sync {
         self.tool_server_credential(actor, server).await
     }
 
+    /// The credential for `server` with which the run `execution_id` gives
+    /// back its execution token at its end (AEGIS ADR-147 Update
+    /// `execution-token-2026-10-17` X4): chosen, read and recorded as
+    /// [`Self::run_tool_server_credential`] does it, but also when the person
+    /// no longer acts in the workspace, since the call only takes a right
+    /// away. For that call alone. The default answers as
+    /// [`Self::run_tool_server_credential`] does.
+    async fn credential_to_revoke_with(
+        &self,
+        actor: &ToolCallActor<'_>,
+        server: &str,
+        execution_id: uuid::Uuid,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        self.run_tool_server_credential(actor, server, execution_id)
+            .await
+    }
+
     /// The acting person's own Active bindings of the provider `server` in
     /// the tenant, each with its context name (AEGIS ADR-132 Update (13)
     /// S11c) and what it reaches: what a run's listing, a call's
@@ -1488,6 +1505,31 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         execution_id: uuid::Uuid,
     ) -> anyhow::Result<Option<SensitiveString>> {
         match self.chosen_server_binding(actor, server).await? {
+            Some(binding) => {
+                self.binding_secret(
+                    binding,
+                    ValueReader::Run {
+                        execution_id,
+                        user_id: actor.user_id,
+                        agent_id: actor.agent_id,
+                    },
+                )
+                .await
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn credential_to_revoke_with(
+        &self,
+        actor: &ToolCallActor<'_>,
+        server: &str,
+        execution_id: uuid::Uuid,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        let crate::domain::execution::ContextChoice::Binding(id) = actor.context else {
+            return Ok(None);
+        };
+        match self.own_active_binding(actor, &id, server).await? {
             Some(binding) => {
                 self.binding_secret(
                     binding,
@@ -2137,6 +2179,23 @@ impl StandardCredentialManagementService {
             "OAuth access token refreshed and stored"
         );
         Ok(refreshed.access_token)
+    }
+
+    /// The binding `id` when it is the acting person's own active one for
+    /// `server` in the workspace. It does not ask whether the person acts
+    /// there now: its caller does, or says why not.
+    async fn own_active_binding(
+        &self,
+        actor: &ToolCallActor<'_>,
+        id: &CredentialBindingId,
+        server: &str,
+    ) -> anyhow::Result<Option<UserCredentialBinding>> {
+        let provider = CredentialProvider::new(server);
+        Ok(self.repo.find_by_id(id).await?.filter(|binding| {
+            Self::is_own_in(binding, actor.tenant_id, actor.user_id)
+                && self.same_server(&binding.provider, &provider)
+                && binding.status == CredentialStatus::Active
+        }))
     }
 
     /// The binding a remote tool server's call reaches for `server`, as the
@@ -2953,9 +3012,12 @@ impl StandardCredentialManagementService {
     }
 
     /// Re-lists the tools of a user-owned MCP server and rewrites the
-    /// binding's reach with the count (AEGIS ADR-137 R7).
+    /// binding's reach with the count (AEGIS ADR-137 R7). It is listed for
+    /// the person who asks, whose right to manage the binding was read; an
+    /// operator is no member of the workspace and asks for its owner.
     async fn introspect_own_server(
         &self,
+        actor: &CredentialActor,
         mut binding: UserCredentialBinding,
     ) -> anyhow::Result<UserCredentialBinding> {
         use crate::domain::own_mcp::{OwnMcpListFailure, OwnMcpListRequest};
@@ -2972,10 +3034,14 @@ impl StandardCredentialManagementService {
             server: server.clone(),
             code: code.to_string(),
         };
+        let asks = match actor {
+            CredentialActor::User { user_id, .. } => user_id,
+            CredentialActor::Operator { .. } => &binding.owner_user_id,
+        };
         let Some(handover) = self
             .own_mcp_handover(
                 &binding.tenant_id,
-                &binding.owner_user_id,
+                asks,
                 &server,
                 Some(binding.id),
             )
@@ -5160,7 +5226,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
             if binding.credential_type == CredentialType::Secret
                 && binding.metadata.service_url.is_some()
             {
-                return self.introspect_own_server(binding).await;
+                return self.introspect_own_server(actor, binding).await;
             }
             return Err(CredentialError::NotARemoteServerBinding {
                 binding_id: binding_id.to_string(),

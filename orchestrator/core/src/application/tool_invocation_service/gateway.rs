@@ -36,8 +36,12 @@ pub(crate) struct GatewayActing {
 /// execution token and never the binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CallCredential {
-    /// The chosen binding (an agent's call; a run's mint and revoke).
+    /// The chosen binding (an agent's call; a run's mint).
     Binding,
+    /// The chosen binding, for the one call that gives back a run's token at
+    /// its end (X4). It only takes a right away, so it is made whether or
+    /// not the run's person still acts in the workspace.
+    BindingToRevoke,
     /// The run's execution token, keyed by its execution id.
     ExecutionToken,
 }
@@ -1581,8 +1585,9 @@ impl ToolInvocationService {
     }
 
     /// A workflow run's call of `tool` with the credential of the binding
-    /// its `contexts` chose: only to ground, mint and revoke the run's
-    /// execution token (ADR-147 Update `execution-token-2026-10-17` X2, X4).
+    /// its `contexts` chose: for the run's execution token, only to ground
+    /// and mint it (ADR-147 Update `execution-token-2026-10-17` X2);
+    /// [`Self::revoke_execution_token_for_run`] gives it back.
     pub(super) async fn invoke_remote_tool_with_binding_for_run(
         &self,
         run: uuid::Uuid,
@@ -1601,6 +1606,31 @@ impl ToolInvocationService {
             args,
             None,
             CallCredential::Binding,
+        )
+        .await
+    }
+
+    /// Give back the execution token `token_id` of the run `run` on `server`
+    /// with the credential of the binding its `contexts` chose (ADR-147
+    /// Update `execution-token-2026-10-17` X4). The tool is fixed here: no
+    /// other call is made with [`CallCredential::BindingToRevoke`].
+    pub(super) async fn revoke_execution_token_for_run(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        server: &str,
+        token_id: &str,
+    ) -> Result<serde_json::Value, SealSessionError> {
+        self.invoke_remote_tool(
+            crate::domain::execution::ExecutionId(run),
+            tenant_id,
+            acting,
+            server,
+            crate::domain::execution_token::REVOKE_EXECUTION_TOOL,
+            serde_json::json!({ "token_id": token_id }),
+            None,
+            CallCredential::BindingToRevoke,
         )
         .await
     }
@@ -2202,6 +2232,49 @@ impl ToolInvocationService {
             .unwrap_or(server)
     }
 
+    /// `Ok` when a call of `user_id` in `tenant_id` may look for a credential
+    /// for `server`: in a team's workspace, while the person acts in it. Asked
+    /// before a choice is read, so a refusal names no connection. A team or a
+    /// membership that cannot be read is a fault of this node and is
+    /// answered as one. A workload is no person and is not asked.
+    async fn may_look_for_credential(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        server: &str,
+    ) -> Result<(), SealSessionError> {
+        use crate::application::active_member::NotActive;
+        if crate::domain::workload_identity_exchange::is_machine_subject(tenant_id, user_id) {
+            return Ok(());
+        }
+        let Err(reason) = self.person_acts_now(tenant_id, user_id).await else {
+            return Ok(());
+        };
+        tracing::warn!(
+            tenant_id = %tenant_id.as_str(),
+            server = %server,
+            %reason,
+            "a call in a team's workspace looks for no credential"
+        );
+        Err(match reason {
+            NotActive::TeamUnread(_) | NotActive::MembershipUnread(_) => {
+                SealSessionError::InternalError(format!(
+                    "whether the person acts in the workspace could not be read: {reason}"
+                ))
+                .answered(CallerAnswer::Internal(InternalFailure::Unavailable))
+            }
+            NotActive::NoStore
+            | NotActive::NoTeam
+            | NotActive::TeamNotActive
+            | NotActive::NotAMember => binding_required(
+                format!(
+                    "This tool needs your own credential for '{server}', and it is used in a team's workspace only while the team is active and you are an active member of it."
+                ),
+                None,
+            ),
+        })
+    }
+
     /// The acting user's credential for `server` (AEGIS ADR-132 H1, H3,
     /// H6), or the refusal `CREDENTIAL_BINDING_REQUIRED`: for a run with no
     /// recorded person, saying so; for a run that named nothing for the
@@ -2237,6 +2310,10 @@ impl ToolInvocationService {
             ))
             .answered(CallerAnswer::Internal(InternalFailure::Unavailable))
         })?;
+        if carries != CallCredential::BindingToRevoke {
+            self.may_look_for_credential(tenant_id, user_id, server)
+                .await?;
+        }
         if carries == CallCredential::ExecutionToken && self.run_tree_server() == Some(server) {
             // The token was given for the run's person, so it is carried as
             // long as their connection is. A run a workload started has none.
@@ -2315,7 +2392,11 @@ impl ToolInvocationService {
         };
         // AEGIS ADR-150 V5: a call inside a run reads the binding's value for
         // the run's person and the execution, and its use is recorded.
-        let resolved = if acting.has_execution_record {
+        let resolved = if carries == CallCredential::BindingToRevoke {
+            source
+                .credential_to_revoke_with(&actor, server, execution_id.0)
+                .await
+        } else if acting.has_execution_record {
             source
                 .run_tool_server_credential(&actor, server, execution_id.0)
                 .await

@@ -1047,8 +1047,8 @@ impl ToolInvocationService {
     }
 
     /// Call `tool` of Carbon Forge for the run `run` with the binding its
-    /// `contexts` chose: only to ground, mint and revoke its execution token
-    /// (ADR-147 Update `execution-token-2026-10-17` X2, X4), and to read the
+    /// `contexts` chose: only to ground and mint its execution token
+    /// (ADR-147 Update `execution-token-2026-10-17` X2), and to read the
     /// revision a candidate holds before a candidate's mint (ADR-167 D12,
     /// Update of 2026-12-21).
     async fn carbon_forge_with_binding(
@@ -1087,7 +1087,9 @@ impl ToolInvocationService {
     ) -> Result<Value, SealSessionError> {
         let server = self.run_tree_server_or_refusal()?;
         let result = match carries {
-            CallCredential::Binding => {
+            // A token is given back by `revoke_execution_token` alone; any
+            // other call with the binding is an ordinary one.
+            CallCredential::Binding | CallCredential::BindingToRevoke => {
                 self.invoke_remote_tool_with_binding_for_run(
                     run, tenant_id, acting, server, tool, args,
                 )
@@ -1111,16 +1113,14 @@ impl ToolInvocationService {
         acting: &GatewayActing,
         token_id: &str,
     ) {
-        match self
-            .carbon_forge_with_binding(
-                run,
-                tenant_id,
-                acting,
-                REVOKE_EXECUTION_TOOL,
-                json!({ "token_id": token_id }),
+        let revoked = async {
+            let server = self.run_tree_server_or_refusal()?;
+            tool_answer(
+                self.revoke_execution_token_for_run(run, tenant_id, acting, server, token_id)
+                    .await?,
             )
-            .await
-        {
+        };
+        match revoked.await {
             Ok(_) => tracing::info!(
                 workflow_execution_id = %run,
                 token_id = %token_id,
