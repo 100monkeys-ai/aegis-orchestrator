@@ -7952,6 +7952,228 @@ async fn a_meta_profile_never_widens_a_keys_connections() {
 }
 
 // ---------------------------------------------------------------------------
+// AEGIS ADR-140 D7: a profile whose connections change while a run on it
+// goes on
+// ---------------------------------------------------------------------------
+
+const GET_FILE: &str = "github.get_file";
+
+/// `USER`'s one profile, which lists `github.get_file` alone. It holds a
+/// `github` connection until a test takes it out.
+struct ReadingProfile {
+    id: uuid::Uuid,
+    held: StdMutex<Option<CredentialBindingId>>,
+}
+
+impl ReadingProfile {
+    fn take_out_its_connection(&self) {
+        *self.held.lock().unwrap() = None;
+    }
+
+    /// The connection it holds now, read as `person`'s.
+    fn held_by(
+        &self,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<Option<CredentialBindingId>, crate::application::profile_service::ProfileError> {
+        if id != self.id || person != Some(USER) {
+            return Err(crate::application::profile_service::ProfileError::NotFound);
+        }
+        Ok(*self.held.lock().unwrap())
+    }
+}
+
+#[async_trait]
+impl crate::application::profile_service::RunProfiles for ReadingProfile {
+    async fn contexts_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, crate::application::profile_service::ProfileError>
+    {
+        let mut contexts = serde_json::Map::new();
+        if let Some(binding) = self.held_by(person, id)? {
+            contexts.insert(GITHUB.to_string(), json!([binding.0.to_string()]));
+        }
+        Ok(contexts)
+    }
+    async fn admission_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<
+        crate::application::profile_service::ProfileAdmission,
+        crate::application::profile_service::ProfileError,
+    > {
+        let held = self.held_by(person, id)?;
+        Ok(crate::application::profile_service::ProfileAdmission {
+            tools: crate::domain::profile::ToolAllowList(vec![
+                crate::domain::profile::ToolPattern::parse(GET_FILE).unwrap(),
+            ]),
+            families: held.map(|_| GITHUB.to_string()).into_iter().collect(),
+        })
+    }
+}
+
+/// A gateway that knows `github`, none of whose tools waits for approval,
+/// `USER`'s two `github` bindings, and the profile holding the one a choice
+/// names.
+async fn reading_harness(
+    url: &str,
+    tls: &Tls,
+    vault: &Vault,
+) -> (Harness, Arc<ReadingProfile>, CredentialBindingId) {
+    let mut h = harness(Setup {
+        agent_tools: vec!["github.lookup"],
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        remote_servers: vec![GITHUB.to_string()],
+        ..Setup::gateway(url)
+    })
+    .await;
+    let chosen = github_bindings(vault, &h.tenant).await;
+    let profile = Arc::new(ReadingProfile {
+        id: uuid::Uuid::new_v4(),
+        held: StdMutex::new(Some(chosen)),
+    });
+    h.service = h.service.with_profiles(profile.clone());
+    (h, profile, chosen)
+}
+
+impl Harness {
+    /// Each run's input as its start wrote it: its profile, if any, and the
+    /// connections it chose.
+    fn started_with(&self, profile: Option<uuid::Uuid>, contexts: Value) {
+        let mut runs = self.executions.0.lock().unwrap();
+        for run in runs.values_mut() {
+            let mut input = json!({ "contexts": contexts.clone() });
+            if let Some(profile) = profile {
+                input["profile"] = json!(profile.to_string());
+            }
+            run.input.input = input;
+        }
+    }
+}
+
+/// The code `result` was refused with, or that it was answered.
+fn code_of(result: &Result<Value, SealSessionError>) -> String {
+    match result {
+        Ok(_) => "answered".to_string(),
+        Err(e) => e.refusal().code.to_string(),
+    }
+}
+
+/// A run keeps the connections it chose at its start, and its profile's list
+/// goes on deciding their tools when the profile no longer holds the
+/// connection: a listed tool is called, any other is refused and not sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profiles_list_stays_over_the_connections_a_run_chose() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let (h, profile, chosen) = reading_harness(&url, &tls, &vault).await;
+    h.started_with(Some(profile.id), json!({ GITHUB: [chosen.0.to_string()] }));
+
+    for held in [true, false] {
+        if !held {
+            profile.take_out_its_connection();
+        }
+        let listed = h.call(h.execution, GET_FILE).await;
+        let other = h.call(h.execution, PUSH_FILES).await;
+        assert_eq!(
+            (code_of(&listed), code_of(&other)),
+            ("answered".to_string(), "TOOL_NOT_IN_PROFILE".to_string()),
+            "the profile holds the connection: {held}"
+        );
+    }
+    assert_eq!(credentials_received(&stub), vec![GITHUB_CHOSEN; 2]);
+}
+
+/// The same for a mailbox and a calendar account, which a run chooses under
+/// `imap` and `caldav` and whose tools are `mail.*` and `calendar.*`. A run
+/// that chose neither is not refused by the profile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profiles_list_stays_over_a_mailbox_and_a_calendar_a_run_chose() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let (h, profile, _) = reading_harness(&url, &tls, &vault).await;
+    let binding = uuid::Uuid::new_v4().to_string();
+    let mut wrong = Vec::new();
+    for (key, tool, args) in [
+        ("imap", "mail.list", json!({})),
+        (
+            "caldav",
+            "calendar.list",
+            json!({ "calendar_id": "personal" }),
+        ),
+    ] {
+        for (contexts, refused) in [
+            (json!({ key: [binding.clone()] }), true),
+            (json!({ key: null }), false),
+            (json!({}), false),
+        ] {
+            h.started_with(Some(profile.id), contexts.clone());
+            let code = code_of(&h.call_with(h.execution, tool, args.clone()).await);
+            if (code == "TOOL_NOT_IN_PROFILE") != refused {
+                wrong.push(format!("{tool} of a run that chose {contexts}: {code}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A run without a profile calls the tools of the connection it chose, and a
+/// run on a profile that chose nothing for a server is told that no profile
+/// names it, not that the tool is not listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_without_a_profile_or_without_a_choice_is_answered_as_ever() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let (h, profile, chosen) = reading_harness(&url, &tls, &vault).await;
+    profile.take_out_its_connection();
+
+    h.started_with(None, json!({ GITHUB: [chosen.0.to_string()] }));
+    let bare = h.call(h.execution, PUSH_FILES).await;
+    assert_eq!(code_of(&bare), "answered", "{bare:?}");
+
+    h.started_with(Some(profile.id), json!({}));
+    let none = h.call(h.execution, PUSH_FILES).await;
+    assert_eq!(code_of(&none), "CREDENTIAL_BINDING_REQUIRED", "{none:?}");
+    assert_eq!(credentials_received(&stub), vec![GITHUB_CHOSEN]);
+}
+
+/// A run is offered only what it may call: a tool of a connection it chose
+/// that its profile does not list is left out, also when the profile no
+/// longer holds the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runs_listing_follows_the_profiles_list_for_the_connections_it_chose() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let (h, profile, chosen) = reading_harness(&url, &tls, &vault).await;
+    let contexts = json!({ GITHUB: [chosen.0.to_string()] });
+    let offered = || async {
+        let tools = h
+            .service
+            .get_available_tools_for_agent_run(&h.tenant, h.agent_id, h.execution, CONTEXT)
+            .await
+            .expect("the run lists");
+        names(&tools)
+    };
+
+    h.started_with(None, contexts.clone());
+    assert_eq!(offered().await, vec!["github.lookup"], "with no profile");
+    h.started_with(Some(profile.id), contexts);
+    assert!(offered().await.is_empty(), "the profile holds it");
+    profile.take_out_its_connection();
+    assert!(offered().await.is_empty(), "the profile holds it no longer");
+}
+
+// ---------------------------------------------------------------------------
 // The person's listing of their remote servers, remembered
 // ---------------------------------------------------------------------------
 

@@ -585,7 +585,7 @@ impl ToolInvocationService {
             .as_ref()
             .and_then(|execution| execution.input.profile())
         {
-            self.narrow_by_profile(tenant_id, person, profile, &mut tools)
+            self.narrow_by_profile(tenant_id, person, profile, &contexts_of_run, &mut tools)
                 .await;
         }
         self.name_chosen_mailboxes(tenant_id, person, &contexts_of_run, &mut tools)
@@ -598,14 +598,15 @@ impl ToolInvocationService {
     }
 
     /// AEGIS ADR-140 D7: keep only the tools `profile` admits, read now as
-    /// `person`'s; a profile that cannot be read admits no tool it would
-    /// govern, so every tool of `mail`, `calendar` or a remote server is
-    /// left out.
+    /// `person`'s, for a caller acting with the connections of `chosen`; a
+    /// profile that cannot be read admits no tool it would govern, so every
+    /// tool of `mail`, `calendar` or a remote server is left out.
     pub(super) async fn narrow_by_profile(
         &self,
         tenant_id: &TenantId,
         person: Option<&str>,
         profile: uuid::Uuid,
+        chosen: &crate::domain::execution::ExecutionContexts,
         tools: &mut Vec<crate::infrastructure::tool_router::ToolMetadata>,
     ) {
         let admission = match self.run_profiles.as_ref() {
@@ -613,7 +614,7 @@ impl ToolInvocationService {
             None => None,
         };
         tools.retain(|tool| match &admission {
-            Some(admission) => self.profile_admits(admission, &tool.name),
+            Some(admission) => self.profile_admits_chosen(admission, chosen, &tool.name),
             None => {
                 let family = tool.name.split('.').next().unwrap_or(&tool.name);
                 !(family == crate::application::profile_service::MAIL_FAMILY
@@ -1334,7 +1335,7 @@ impl ToolInvocationService {
             Vec::new()
         };
         for profile in chain.all() {
-            self.narrow_by_profile(tenant_id, Some(user_id), profile, &mut kept)
+            self.narrow_by_profile(tenant_id, Some(user_id), profile, &named, &mut kept)
                 .await;
         }
         added.retain(|tool| !kept.iter().any(|listed| listed.name == tool.name));
@@ -1750,12 +1751,14 @@ impl ToolInvocationService {
             .await;
         listed.extend(own.tools);
         unlisted.extend(own.unlisted);
-        // AEGIS ADR-140 D7: and only those the profile admits.
+        // AEGIS ADR-140 D7: and only those the profile admits. The choices
+        // are the profile's own, read with it, so they add nothing to it.
         if let Some(profile) = profile {
             self.narrow_by_profile(
                 &session.tenant_id,
                 session.user_id.as_deref(),
                 profile,
+                &Default::default(),
                 &mut listed,
             )
             .await;

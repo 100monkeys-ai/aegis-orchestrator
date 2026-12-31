@@ -2344,7 +2344,13 @@ mod profiles {
             .filter(|t| ["mail.send", "mail.reply", "web.search"].contains(&t.name.as_str()))
             .collect();
         h.service
-            .narrow_by_profile(&h.tenant, Some(USER), h.profiles.id, &mut tools)
+            .narrow_by_profile(
+                &h.tenant,
+                Some(USER),
+                h.profiles.id,
+                &Default::default(),
+                &mut tools,
+            )
             .await;
         let mut names: Vec<_> = tools.into_iter().map(|t| t.name).collect();
         names.sort();

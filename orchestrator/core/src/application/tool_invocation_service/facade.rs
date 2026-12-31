@@ -3689,7 +3689,11 @@ impl ToolInvocationService {
             )),
         };
         let unreadable = match read {
-            Ok(admission) if self.profile_admits(&admission, tool_name) => return Ok(()),
+            Ok(admission) if self.profile_admits(&admission, tool_name) => {
+                return self
+                    .admit_by_choice(&admission, tool_name, execution_id, call_contexts)
+                    .await;
+            }
             Ok(admission) => {
                 // P1: an aegis tool's refusal offers its grant.
                 let access = if crate::domain::aegis_presets::is_aegis_tool(tool_name) {
@@ -3759,6 +3763,70 @@ impl ToolInvocationService {
             }
         }
         None
+    }
+
+    /// AEGIS ADR-140 D7, for a tool `admission` lets through: a run keeps the
+    /// connections it chose at its start, so the profile's list decides their
+    /// tools also when the profile no longer holds a connection of the family.
+    /// A tool of no connection is let through without a read of the record.
+    async fn admit_by_choice(
+        &self,
+        admission: &crate::application::profile_service::ProfileAdmission,
+        tool_name: &str,
+        execution_id: crate::domain::execution::ExecutionId,
+        call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
+    ) -> Result<(), ProfileRefusal> {
+        use crate::application::credential_service::connection_key;
+        let tool = self.remote_tool_former_names.tool(tool_name);
+        if connection_key(&tool, &self.remote_tool_servers).is_none() {
+            return Ok(());
+        }
+        let chosen = match self
+            .execution_service
+            .find_execution_unscoped(execution_id)
+            .await
+        {
+            Ok(Some(execution)) => self
+                .remote_tool_former_names
+                .execution_contexts(execution.input.contexts()),
+            Ok(None) => call_contexts.cloned().unwrap_or_default(),
+            // What the run chose is not known, so it is not let through.
+            Err(_) => {
+                return Err(ProfileRefusal::Other(
+                    EXECUTION_RECORD_UNREADABLE.to_string(),
+                ));
+            }
+        };
+        if self.profile_admits_chosen(admission, &chosen, tool_name) {
+            Ok(())
+        } else {
+            Err(ProfileRefusal::NotAdmitted(None))
+        }
+    }
+
+    /// [`Self::profile_admits`] for a caller acting with the connections of
+    /// `chosen`: a tool of one of them needs an entry of the profile's list,
+    /// whether or not the profile still holds a connection of its family. A
+    /// mailbox is chosen under `imap` and a calendar account under `caldav`.
+    pub(super) fn profile_admits_chosen(
+        &self,
+        admission: &crate::application::profile_service::ProfileAdmission,
+        chosen: &crate::domain::execution::ExecutionContexts,
+        tool_name: &str,
+    ) -> bool {
+        use crate::application::credential_service::connection_key;
+        if !self.profile_admits(admission, tool_name) {
+            return false;
+        }
+        let tool = self.remote_tool_former_names.tool(tool_name);
+        let of_chosen = connection_key(&tool, &self.remote_tool_servers)
+            .is_some_and(|key| chosen.is_filled(key));
+        !of_chosen
+            || self
+                .remote_tool_former_names
+                .spellings(tool_name)
+                .iter()
+                .any(|tool| admission.tools.admits(tool))
     }
 
     /// A `contexts` map with each server read by its own name (Carbon
