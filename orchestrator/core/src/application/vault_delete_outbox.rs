@@ -13,6 +13,11 @@
 //! in the vault, where an entry already gone is done, and removes the row only
 //! then. A failure keeps the row and retries it after a backoff that doubles
 //! up to [`MAX_BACKOFF`].
+//!
+//! The vault can make a write after its caller gave up waiting, and so after
+//! the delete too. Where one may still come, the row says until when
+//! (migration 182), and it is removed only by a look at the path after that
+//! time which finds nothing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +38,10 @@ pub const CLAIM_LIMIT: i64 = 50;
 pub const FIRST_BACKOFF: Duration = Duration::from_secs(30);
 /// The longest wait between retries.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(6 * 3600);
+/// How long after a delete is owed a write to its path may still be made. A
+/// caller waits half a minute for one, and the vault ends a request by itself
+/// after 90 seconds unless it is configured otherwise; this is far more.
+pub const LATE_WRITE: Duration = Duration::from_secs(600);
 
 /// A vault delete owed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +53,8 @@ pub struct PendingVaultDelete {
     pub prefix: bool,
     /// Attempts made before this one.
     pub attempts: i32,
+    /// Until when a write to `path` may still be made; none where none can.
+    pub late_until: Option<DateTime<Utc>>,
 }
 
 /// The pending deletes, as stored.
@@ -67,8 +78,9 @@ pub trait VaultDeleteQueue: Send + Sync {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool>;
-    /// The vault confirmed: the row is removed.
-    async fn complete(&self, id: Uuid) -> anyhow::Result<()>;
+    /// The vault confirmed: the row is removed, unless a write to its path may
+    /// still be made after `now`. Whether it was removed.
+    async fn complete(&self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool>;
     /// Not done: kept, released, and due again at `next`.
     async fn retry_later(&self, id: Uuid, error: &str, next: DateTime<Utc>) -> anyhow::Result<()>;
 }
@@ -108,6 +120,8 @@ pub struct DrainReport {
     pub claimed: usize,
     pub completed: usize,
     pub retried: usize,
+    /// Deleted, and kept to look at the path again.
+    pub waiting: usize,
 }
 
 pub struct VaultDeleteDrain {
@@ -156,9 +170,18 @@ impl VaultDeleteDrain {
                 continue;
             }
             match self.delete(&pending).await {
-                Ok(()) => {
-                    self.queue.complete(pending.id).await?;
-                    report.completed += 1;
+                Ok(found) => {
+                    // What was found may not be the last that comes.
+                    let look_again = found && pending.late_until.is_some();
+                    if !look_again && self.queue.complete(pending.id, now).await? {
+                        report.completed += 1;
+                        continue;
+                    }
+                    let why = "deleted; a write that was under way may still come";
+                    self.queue
+                        .retry_later(pending.id, why, next_look(&pending, now))
+                        .await?;
+                    report.waiting += 1;
                 }
                 Err(e) => {
                     let next = now
@@ -174,9 +197,18 @@ impl VaultDeleteDrain {
         Ok(report)
     }
 
-    async fn delete(&self, pending: &PendingVaultDelete) -> Result<(), SecretsError> {
+    /// Do it. Whether something was there, which is asked only where a write
+    /// may come late.
+    async fn delete(&self, pending: &PendingVaultDelete) -> Result<bool, SecretsError> {
+        let (mount, path) = (&pending.mount, &pending.path);
         if !pending.prefix {
-            return gone_is_done(self.store.delete(&pending.mount, &pending.path).await);
+            let empty = pending.late_until.is_some()
+                && matches!(
+                    self.store.read(mount, path).await,
+                    Err(SecretsError::SecretNotFound { .. })
+                );
+            gone_is_done(self.store.delete(mount, path).await)?;
+            return Ok(!empty);
         }
         let mut folders = vec![prefix_folder(&pending.path)];
         let mut leaves = Vec::new();
@@ -197,7 +229,19 @@ impl VaultDeleteDrain {
         for leaf in leaves {
             gone_is_done(self.store.delete(&pending.mount, &leaf).await)?;
         }
-        Ok(())
+        Ok(true)
+    }
+}
+
+/// When the path of `pending`, deleted at `now`, is looked at again: after its
+/// backoff, and once as soon as no write can come any more.
+fn next_look(pending: &PendingVaultDelete, now: DateTime<Utc>) -> DateTime<Utc> {
+    let after = |wait: Duration| {
+        now + chrono::Duration::from_std(wait).unwrap_or_else(|_| chrono::Duration::hours(6))
+    };
+    match pending.late_until {
+        Some(until) if until > now => after(backoff(pending.attempts)).min(until),
+        _ => after(FIRST_BACKOFF),
     }
 }
 

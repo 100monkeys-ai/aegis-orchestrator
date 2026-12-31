@@ -22,7 +22,8 @@ use aegis_orchestrator_core::application::credential_service::{
     StoreApiKeyCommand,
 };
 use aegis_orchestrator_core::domain::credential::{
-    CredentialProvider, CredentialScope, CredentialType,
+    CredentialBindingId, CredentialBindingRepository, CredentialProvider, CredentialScope,
+    CredentialType,
 };
 use aegis_orchestrator_core::domain::iam::AegisRole;
 use aegis_orchestrator_core::domain::secrets::{
@@ -36,6 +37,7 @@ use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, T
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -283,6 +285,8 @@ struct Slow {
     kept: TestSecretStore,
     asked: tokio::sync::Notify,
     go: tokio::sync::Semaphore,
+    /// Each write fails then.
+    fails: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -302,6 +306,9 @@ impl SecretStore for Slow {
     ) -> Result<(), SecretsError> {
         self.asked.notify_one();
         self.go.acquire().await.expect("it is open").forget();
+        if self.fails.load(Ordering::SeqCst) {
+            return Err(SecretsError::ConnectionError("no answer in time".into()));
+        }
         self.kept.write(engine, path, secret).await
     }
     async fn generate_dynamic(
@@ -340,42 +347,161 @@ impl SecretStore for Slow {
     }
 }
 
+/// The routes for an App's key over a [`Slow`] vault.
+struct SlowVault {
+    base: String,
+    slow: Arc<Slow>,
+    bindings: Arc<InMemoryBindings>,
+    audit: Arc<InMemoryVaultAuditSink>,
+    service: Arc<StandardCredentialManagementService>,
+}
+
+impl SlowVault {
+    async fn new() -> Self {
+        let slow = Arc::new(Slow {
+            kept: TestSecretStore::new(),
+            asked: tokio::sync::Notify::new(),
+            go: tokio::sync::Semaphore::new(0),
+            fails: AtomicBool::new(false),
+        });
+        let bindings = Arc::new(InMemoryBindings::default());
+        let event_bus = Arc::new(EventBus::new(16));
+        let audit = Arc::new(InMemoryVaultAuditSink::new());
+        let service = Arc::new(
+            StandardCredentialManagementService::new(
+                bindings.clone(),
+                Arc::new(SecretsManager::from_store(slow.clone(), event_bus.clone())),
+                event_bus,
+                Arc::new(OAuthProviderRegistry::new()),
+            )
+            .with_vault_audit(audit.clone()),
+        );
+        let scopes = SCOPES.join(" ");
+        let base = serve(
+            credentials_apps_router(CredentialsAppsState {
+                credential_service: Some(service.clone()),
+                audit: audit.clone(),
+                web_client_id: WEB.into(),
+            }),
+            Some(identity_provider_with_claims(&[(
+                "web",
+                consumer(OWNER),
+                scopes.as_str(),
+                json!({ "azp": WEB }),
+            )])),
+            None,
+        )
+        .await;
+        Self {
+            base,
+            slow,
+            bindings,
+            audit,
+            service,
+        }
+    }
+
+    /// Send `form` to `path`, and close the connection once the vault was
+    /// asked to write.
+    async fn ask_and_leave(&self, path: &str, form: Value) {
+        let form = Some(form);
+        tokio::select! {
+            answer = send(&self.base, &Method::POST, path, &form, Some("web")) => {
+                panic!("{path} was answered before the vault did: {answer:?}")
+            }
+            () = self.slow.asked.notified() => {}
+        }
+        // The server has the time to see it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    /// The audit's rows for `action`, once there is one.
+    async fn audited(&self, action: VaultAction) -> Vec<Value> {
+        for _ in 0..100 {
+            let rows = self.audit.rows().await;
+            let of: Vec<Value> = rows
+                .into_iter()
+                .filter(|row| row.action == action)
+                .map(|row| row.after_state)
+                .collect();
+            if !of.is_empty() {
+                return of;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no row says {action:?}");
+    }
+
+    /// The paths whose delete is owed, once there are `count`.
+    async fn owed(&self, count: usize) -> Vec<String> {
+        for _ in 0..100 {
+            let owed = self.bindings.owed.read().await.clone();
+            if owed.len() >= count {
+                return owed;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("fewer than {count} deletes are owed");
+    }
+}
+
+/// The whole of it at once: the person leaves, the connection is revoked, and
+/// only then the vault fails.
+#[tokio::test]
+async fn an_apps_key_whose_write_fails_after_its_owner_left_is_owed_a_delete() {
+    let v = SlowVault::new().await;
+    let key = an_apps_key();
+    let store = "/v1/credentials/apps";
+    let form = |installation: &str| {
+        json!({
+            "app_id": "11", "installation_id": installation,
+            "private_key": key,
+        })
+    };
+    let mut new = form("22");
+    new["label"] = json!("The App");
+    v.slow.go.add_permits(1);
+    let (status, stored) = send(
+        &v.base,
+        &Method::POST,
+        store,
+        &Some(new.clone()),
+        Some("web"),
+    )
+    .await;
+    assert_eq!(status, 201, "{stored}");
+    v.slow.asked.notified().await;
+    let id = stored["id"].as_str().unwrap();
+    let id = CredentialBindingId(uuid::Uuid::parse_str(id).unwrap());
+    let stored = v.bindings.find_by_id(&id).await.unwrap().unwrap();
+
+    v.slow.fails.store(true, Ordering::SeqCst);
+    let replace = format!("/v1/credentials/{id}/app");
+    v.ask_and_leave(&replace, form("33")).await;
+    v.bindings.delete(&id).await.unwrap();
+    v.slow.go.add_permits(1);
+    let rotated = v.audited(VaultAction::BindingRotated).await;
+    assert_eq!(rotated.len(), 1, "{rotated:?}");
+    assert_eq!(rotated[0]["outcome"], "unknown", "{rotated:?}");
+    assert_eq!(v.owed(1).await, [stored.secret_path.path().to_string()]);
+
+    // A first store has no connection yet, so nothing else names its key.
+    v.ask_and_leave(store, new).await;
+    v.slow.go.add_permits(1);
+    let owed = v.owed(2).await;
+    assert_eq!(owed.len(), 2, "{owed:?}");
+    assert!(owed[1].contains(OWNER), "{owed:?}");
+    assert_ne!(owed[0], owed[1]);
+    let tenant = TenantId::for_consumer_user(OWNER).expect("owner tenant");
+    let kept = v.service.list_bindings(&tenant, OWNER).await.unwrap();
+    assert!(kept.is_empty());
+}
+
 /// Who gives a key may close the page before the vault answers: the key is
 /// still stored or replaced as a whole, with its row in the audit.
 #[tokio::test]
 async fn an_apps_key_is_kept_whole_when_its_owner_does_not_wait() {
-    let slow = Arc::new(Slow {
-        kept: TestSecretStore::new(),
-        asked: tokio::sync::Notify::new(),
-        go: tokio::sync::Semaphore::new(0),
-    });
-    let event_bus = Arc::new(EventBus::new(16));
-    let audit = Arc::new(InMemoryVaultAuditSink::new());
-    let service = Arc::new(
-        StandardCredentialManagementService::new(
-            Arc::new(InMemoryBindings::default()),
-            Arc::new(SecretsManager::from_store(slow.clone(), event_bus.clone())),
-            event_bus,
-            Arc::new(OAuthProviderRegistry::new()),
-        )
-        .with_vault_audit(audit.clone()),
-    );
-    let scopes = SCOPES.join(" ");
-    let base = serve(
-        credentials_apps_router(CredentialsAppsState {
-            credential_service: Some(service.clone()),
-            audit: audit.clone(),
-            web_client_id: WEB.into(),
-        }),
-        Some(identity_provider_with_claims(&[(
-            "web",
-            consumer(OWNER),
-            scopes.as_str(),
-            json!({ "azp": WEB }),
-        )])),
-        None,
-    )
-    .await;
+    let v = SlowVault::new().await;
     let key = an_apps_key();
     let mut path = "/v1/credentials/apps".to_string();
     for (installation, action) in [
@@ -387,29 +513,13 @@ async fn an_apps_key_is_kept_whole_when_its_owner_does_not_wait() {
         if installation == "22" {
             form["label"] = json!("The App");
         }
-        let form = Some(form);
-        tokio::select! {
-            answer = send(&base, &Method::POST, &path, &form, Some("web")) => {
-                panic!("{path} was answered before the vault did: {answer:?}")
-            }
-            () = slow.asked.notified() => {}
-        }
-        // The connection is closed. The server has the time to see it.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        slow.go.add_permits(1);
-        let mut audited = false;
-        for _ in 0..100 {
-            audited = audit.rows().await.iter().any(|row| row.action == action);
-            if audited {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(audited, "{path}");
+        v.ask_and_leave(&path, form).await;
+        v.slow.go.add_permits(1);
+        assert_eq!(v.audited(action).await.len(), 1, "{path}");
         let tenant = TenantId::for_consumer_user(OWNER).expect("owner tenant");
         let mut installed = String::new();
         for _ in 0..100 {
-            let kept = service.list_bindings(&tenant, OWNER).await.unwrap();
+            let kept = v.service.list_bindings(&tenant, OWNER).await.unwrap();
             assert_eq!(kept.len(), 1, "{path}");
             installed = kept[0].metadata.app.clone().unwrap().installation_id;
             path = format!("/v1/credentials/{}/app", kept[0].id);

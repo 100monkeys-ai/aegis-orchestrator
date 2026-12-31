@@ -685,8 +685,9 @@ pub trait CredentialBindingRepository: Send + Sync {
 
     /// Owe the delete of the secret at `at`, written for the binding `id`,
     /// unless that binding's row names it: the row was moved or deleted
-    /// between reading it and writing the secret. Whether a delete is owed
-    /// there now.
+    /// between reading it and writing the secret. The write may not have been
+    /// answered and be made later, so the delete is kept until none can come.
+    /// Whether a delete is owed there now.
     async fn owe_unnamed(
         &self,
         _id: &CredentialBindingId,

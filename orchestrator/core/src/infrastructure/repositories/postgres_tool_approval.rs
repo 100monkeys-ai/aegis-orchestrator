@@ -970,6 +970,9 @@ pub struct InMemoryToolApprovalRepository {
     /// The runs schedules started, with each schedule's name: what the
     /// PostgreSQL form reads from the execution records and `schedules`.
     runs: RwLock<HashMap<ExecutionId, (Uuid, String)>>,
+    /// The next revocation of a binding's policies fails.
+    #[cfg(test)]
+    pub(crate) next_revoke_fails: std::sync::atomic::AtomicBool,
 }
 
 impl InMemoryToolApprovalRepository {
@@ -1281,6 +1284,13 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
         binding_id: &str,
         revoked_at: DateTime<Utc>,
     ) -> Result<u64, RepositoryError> {
+        #[cfg(test)]
+        if self
+            .next_revoke_fails
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(RepositoryError::Database("no database".to_string()));
+        }
         let mut revoked = 0;
         for policy in self.policies.write().await.values_mut() {
             if policy.binding_id.as_deref() == Some(binding_id) && policy.revoked_at.is_none() {

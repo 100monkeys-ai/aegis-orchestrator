@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aegis_orchestrator_core::application::vault_delete_outbox::{
-    VaultDeleteDrain, VaultDeleteQueue,
+    VaultDeleteDrain, VaultDeleteQueue, LATE_WRITE,
 };
 use aegis_orchestrator_core::domain::app_connection::AppSettings;
 use aegis_orchestrator_core::domain::credential::{
@@ -102,6 +102,17 @@ impl TestDb {
             .fetch_all(&self.pool)
             .await
             .unwrap()
+    }
+
+    /// How many of them are kept for a write that may still come.
+    async fn late(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pending_vault_deletes \
+             WHERE late_until > now() + interval '9 minutes'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
     }
 }
 
@@ -691,6 +702,15 @@ async fn a_value_that_no_row_names_is_owed_a_delete() {
     let owed = vec![(REALM.to_string(), old.path().to_string(), false)];
     assert!(repo.owe_unnamed(&from.id, old).await.unwrap());
     assert_eq!(db.owed().await, owed);
+    assert_eq!(db.late().await, 1);
+    // Also where the delete was owed already, for a value known to be there.
+    sqlx::query("UPDATE pending_vault_deletes SET late_until = NULL")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(repo.owe_unnamed(&from.id, old).await.unwrap());
+    assert_eq!(db.owed().await, owed);
+    assert_eq!(db.late().await, 1);
     assert!(!repo
         .owe_unnamed(&from.id, &moved.secret_path)
         .await
@@ -728,7 +748,7 @@ async fn a_claim_is_renewed_only_by_the_node_that_still_has_it() {
     assert!(!queue.renew(id, "node-a", lease, lapsed).await.unwrap());
     assert!(queue.renew(id, "node-b", lease, lapsed).await.unwrap());
 
-    queue.complete(id).await.unwrap();
+    assert!(queue.complete(id, lapsed).await.unwrap());
     assert!(!queue.renew(id, "node-b", lease, lapsed).await.unwrap());
     db.remove().await;
 }
@@ -740,14 +760,8 @@ async fn a_delete_owed_by_a_node_that_died_after_its_commit_is_done_by_another_n
     };
     let vault = Arc::new(TestSecretStore::new());
     let (id, path) = binding(&db.pool).await;
-    vault
-        .write(
-            REALM,
-            &path,
-            HashMap::from([("f".to_string(), SensitiveString::new("v"))]),
-        )
-        .await
-        .unwrap();
+    let value = || HashMap::from([("f".to_string(), SensitiveString::new("v"))]);
+    vault.write(REALM, &path, value()).await.unwrap();
     // Node A commits the delete and dies before the vault delete.
     PostgresCredentialBindingRepository::new(db.pool.clone())
         .delete(&CredentialBindingId(id))
@@ -762,8 +776,17 @@ async fn a_delete_owed_by_a_node_that_died_after_its_commit_is_done_by_another_n
     );
     let report = drain.drain_once(Utc::now()).await.unwrap();
 
-    assert_eq!(report.completed, 1);
+    assert_eq!((report.completed, report.waiting), (0, 1));
     assert!(vault.read(REALM, &path).await.is_err());
+
+    // A replacement of the value was under way, and the vault made it late.
+    vault.write(REALM, &path, value()).await.unwrap();
+    let after = Utc::now() + chrono::Duration::from_std(LATE_WRITE).unwrap();
+    let report = drain.drain_once(after).await.unwrap();
+    assert_eq!((report.completed, report.waiting), (0, 1));
+    assert!(vault.read(REALM, &path).await.is_err());
+    let later = after + chrono::Duration::minutes(1);
+    assert_eq!(drain.drain_once(later).await.unwrap().completed, 1);
     assert!(db.owed().await.is_empty());
     db.remove().await;
 }

@@ -2980,11 +2980,27 @@ mod tests {
     pub(super) struct InMemoryBindings {
         /// The next read by id fails.
         pub(super) unreadable: std::sync::atomic::AtomicBool,
+        /// The paths in the vault whose delete is owed.
+        pub(super) owed: RwLock<Vec<String>>,
         rows: RwLock<HashMap<CredentialBindingId, UserCredentialBinding>>,
     }
 
     #[async_trait::async_trait]
     impl CredentialBindingRepository for InMemoryBindings {
+        async fn owe_unnamed(
+            &self,
+            id: &CredentialBindingId,
+            at: &aegis_orchestrator_core::domain::secrets::SecretPath,
+        ) -> anyhow::Result<bool> {
+            let rows = self.rows.read().await;
+            let named = rows
+                .get(id)
+                .is_some_and(|row| row.secret_path.path() == at.path());
+            if !named {
+                self.owed.write().await.push(at.path().to_string());
+            }
+            Ok(!named)
+        }
         async fn prepare_move(
             &self,
             _from: &UserCredentialBinding,

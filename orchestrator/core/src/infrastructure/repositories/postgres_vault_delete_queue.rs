@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
-use crate::application::vault_delete_outbox::{PendingVaultDelete, VaultDeleteQueue};
+use crate::application::vault_delete_outbox::{PendingVaultDelete, VaultDeleteQueue, LATE_WRITE};
 
 pub const ENQUEUE_SQL: &str = "INSERT INTO pending_vault_deletes (mount, path, prefix) \
      VALUES ($1, $2, $3) ON CONFLICT (mount, path, prefix) DO NOTHING";
@@ -26,7 +26,7 @@ pub const CLAIM_SQL: &str = "UPDATE pending_vault_deletes p \
            WHERE next_attempt_at <= $2 AND (claimed_until IS NULL OR claimed_until < $2) \
            ORDER BY next_attempt_at, enqueued_at LIMIT $3 FOR UPDATE SKIP LOCKED) due \
      WHERE p.id = due.id \
-     RETURNING p.id, p.mount, p.path, p.prefix, p.attempts - 1 AS attempts";
+     RETURNING p.id, p.mount, p.path, p.prefix, p.attempts - 1 AS attempts, p.late_until";
 
 /// This node's claim on one row, for the lease again. No row when another
 /// node has claimed it since, or it is done.
@@ -34,7 +34,10 @@ pub const RENEW_SQL: &str = "UPDATE pending_vault_deletes \
      SET claimed_until = $3 + make_interval(secs => $4) \
      WHERE id = $1 AND claimed_by = $2";
 
-pub const COMPLETE_SQL: &str = "DELETE FROM pending_vault_deletes WHERE id = $1";
+/// Asked in the same statement whether a write may still come: that can be
+/// learned while the delete is done.
+pub const COMPLETE_SQL: &str = "DELETE FROM pending_vault_deletes \
+     WHERE id = $1 AND (late_until IS NULL OR late_until <= $2)";
 
 pub const RETRY_LATER_SQL: &str = "UPDATE pending_vault_deletes \
      SET claimed_by = NULL, claimed_until = NULL, next_attempt_at = $3, last_error = $2 \
@@ -54,6 +57,28 @@ pub async fn enqueue(
         .bind(prefix)
         .execute(conn)
         .await?;
+    Ok(())
+}
+
+/// Owe the delete of the one entry at `path` in `mount`, where a write that
+/// was under way may still come for [`LATE_WRITE`], in the caller's
+/// transaction. A delete that is owed there already is kept as long.
+pub async fn enqueue_late(
+    conn: &mut PgConnection,
+    mount: &str,
+    path: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO pending_vault_deletes AS p (mount, path, prefix, late_until) \
+         VALUES ($1, $2, FALSE, now() + make_interval(secs => $3)) \
+         ON CONFLICT (mount, path, prefix) DO UPDATE \
+         SET late_until = GREATEST(p.late_until, EXCLUDED.late_until)",
+    )
+    .bind(mount)
+    .bind(path)
+    .bind(LATE_WRITE.as_secs_f64())
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -144,6 +169,7 @@ impl VaultDeleteQueue for PgVaultDeleteQueue {
                 path: r.get("path"),
                 prefix: r.get("prefix"),
                 attempts: r.get("attempts"),
+                late_until: r.get("late_until"),
             })
             .collect())
     }
@@ -165,12 +191,13 @@ impl VaultDeleteQueue for PgVaultDeleteQueue {
         Ok(renewed.rows_affected() == 1)
     }
 
-    async fn complete(&self, id: Uuid) -> anyhow::Result<()> {
-        sqlx::query(COMPLETE_SQL)
+    async fn complete(&self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        let removed = sqlx::query(COMPLETE_SQL)
             .bind(id)
+            .bind(now)
             .execute(&self.pool)
             .await?;
-        Ok(())
+        Ok(removed.rows_affected() == 1)
     }
 
     async fn retry_later(&self, id: Uuid, error: &str, next: DateTime<Utc>) -> anyhow::Result<()> {

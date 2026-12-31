@@ -714,7 +714,8 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
     async fn delete(&self, id: &CredentialBindingId) -> anyhow::Result<()> {
         // credential_grants rows cascade-delete via ON DELETE CASCADE. The
         // binding's secret is owed in the same transaction (migration 077):
-        // the row is never gone while its secret is not.
+        // the row is never gone while its secret is not. A replacement of the
+        // secret can be under way, so its path is looked at again.
         let failed =
             |e: sqlx::Error| anyhow::anyhow!("Failed to delete credential binding {id}: {e}");
         let mut tx = self.pool.begin().await.map_err(failed)?;
@@ -731,14 +732,10 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
             let tenant = TenantId::from_string(&tenant)
                 .map_err(|e| anyhow::anyhow!("credential binding {id} has tenant {tenant}: {e}"))?;
             let at = SecretPath::for_tenant(tenant, "kv", path);
-            super::postgres_vault_delete_queue::enqueue(
-                &mut tx,
-                &at.effective_mount(),
-                at.path(),
-                false,
-            )
-            .await
-            .map_err(failed)?;
+            let mount = at.effective_mount();
+            super::postgres_vault_delete_queue::enqueue_late(&mut tx, &mount, at.path())
+                .await
+                .map_err(failed)?;
         }
         tx.commit().await.map_err(failed)?;
         Ok(())
@@ -1004,14 +1001,9 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
                 return Ok(false);
             }
         }
-        super::postgres_vault_delete_queue::enqueue(
-            &mut tx,
-            &at.effective_mount(),
-            at.path(),
-            false,
-        )
-        .await
-        .map_err(failed)?;
+        super::postgres_vault_delete_queue::enqueue_late(&mut tx, &at.effective_mount(), at.path())
+            .await
+            .map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(true)
     }

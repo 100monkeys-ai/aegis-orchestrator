@@ -559,6 +559,9 @@ enum Meanwhile {
     NotAnswered,
     /// No row can be written.
     NotSaved,
+    /// The choice made after the first save of its replacement cannot be ended
+    /// at once.
+    NotEnded,
 }
 
 /// The store as that call sees it.
@@ -614,6 +617,10 @@ impl CredentialBindingRepository for Changing {
             let always = self.always.lock().unwrap().take();
             if let Some((choices, always)) = always {
                 choices.insert_policy(&always).await.unwrap();
+                let fails = self.what == Meanwhile::NotEnded;
+                choices
+                    .next_revoke_fails
+                    .store(fails, std::sync::atomic::Ordering::SeqCst);
             }
         }
         anyhow::ensure!(
@@ -963,6 +970,36 @@ async fn a_replacement_without_an_answer_ends_the_standing_choices_too() {
     let kept = vault.bindings.find_by_id(&stored.id).await.unwrap().unwrap();
     assert_eq!(kept.metadata.app.unwrap().installation_id, "33");
     assert!(changing.always.lock().unwrap().is_none(), "none was made");
+    let standing = choices.list_active_policies(&tenant(), USER).await.unwrap();
+    assert!(standing.is_empty(), "{standing:?}");
+}
+
+/// The connection is moved, and an "always" for where it was still stands. The
+/// person reads a failure and gives the same key again.
+#[tokio::test]
+async fn a_second_try_ends_the_standing_choices_that_the_first_could_not() {
+    let mut vault = Shared::new().member("http://127.0.0.1:1");
+    let changing = Changing::put(&mut vault, Meanwhile::NotEnded);
+    let choices = Arc::new(InMemoryToolApprovalRepository::new());
+    assert!(vault.service.set_approval_policies(choices.clone()));
+    let stored = store(&vault, "The App", "11", "22").await.unwrap();
+    *changing.always.lock().unwrap() = Some((choices.clone(), an_always(stored.id)));
+    vault
+        .service
+        .replace_app_connection(USER, &tenant(), &stored.id, the_key("11", "33"))
+        .await
+        .expect_err("the choices could not be ended");
+    let kept = vault.bindings.find_by_id(&stored.id).await.unwrap().unwrap();
+    assert_eq!(kept.metadata.app.unwrap().installation_id, "33");
+    let standing = choices.list_active_policies(&tenant(), USER).await.unwrap();
+    assert_eq!(standing.len(), 1, "{standing:?}");
+
+    vault
+        .service
+        .replace_app_connection(USER, &tenant(), &stored.id, the_key("11", "33"))
+        .await
+        .unwrap()
+        .expect("it is still there");
     let standing = choices.list_active_policies(&tenant(), USER).await.unwrap();
     assert!(standing.is_empty(), "{standing:?}");
 }

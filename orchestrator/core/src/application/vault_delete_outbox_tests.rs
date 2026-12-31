@@ -40,12 +40,19 @@ impl Queue {
                 path: path.into(),
                 prefix,
                 attempts: 0,
+                late_until: None,
             },
             next_attempt_at: now,
             claimed_by: None,
             claimed_until: None,
             last_error: None,
         });
+    }
+    /// A write may still come at each path that is owed, until `until`.
+    fn late(&self, until: DateTime<Utc>) {
+        for row in self.rows.lock().unwrap().iter_mut() {
+            row.pending.late_until = Some(until);
+        }
     }
     fn len(&self) -> usize {
         self.rows.lock().unwrap().len()
@@ -93,9 +100,11 @@ impl VaultDeleteQueue for Queue {
         row.claimed_until = Some(now + chrono::Duration::from_std(lease).unwrap());
         Ok(true)
     }
-    async fn complete(&self, id: Uuid) -> anyhow::Result<()> {
-        self.rows.lock().unwrap().retain(|r| r.pending.id != id);
-        Ok(())
+    async fn complete(&self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        let mut rows = self.rows.lock().unwrap();
+        let before = rows.len();
+        rows.retain(|r| r.pending.id != id || r.pending.late_until.is_some_and(|until| until > now));
+        Ok(rows.len() < before)
     }
     async fn retry_later(&self, id: Uuid, error: &str, next: DateTime<Utc>) -> anyhow::Result<()> {
         for row in self.rows.lock().unwrap().iter_mut() {
@@ -289,6 +298,67 @@ async fn a_vault_outage_keeps_the_row_and_retries_it_after_its_backoff() {
     assert_eq!(due.completed, 1);
     assert!(!present(&vault, path).await);
     assert_eq!(queue.len(), 0);
+}
+
+/// A write that was under way can reach the vault after the delete, so the
+/// path is looked at again until none can come any more, and what came is
+/// deleted too.
+#[tokio::test]
+async fn a_value_written_after_its_delete_is_deleted_too() {
+    let vault = Arc::new(Vault::default());
+    let queue = Arc::new(Queue::default());
+    let path = "users/u-1/sub-1/credentials/late";
+    put(&vault, path).await;
+    let t0 = Utc::now();
+    let until = t0 + chrono::Duration::from_std(LATE_WRITE).unwrap();
+    queue.enqueue(REALM, path, false, t0);
+    queue.late(until);
+    let drain = VaultDeleteDrain::new(vault.clone(), queue.clone(), "node-a");
+
+    let first = drain.drain_once(t0).await.unwrap();
+    assert_eq!((first.completed, first.waiting, first.retried), (0, 1, 0));
+    assert!(!present(&vault, path).await);
+
+    // It comes late, and is gone by the next look.
+    put(&vault, path).await;
+    let step = chrono::Duration::from_std(DRAIN_INTERVAL).unwrap();
+    let mut now = t0;
+    while now + step < until {
+        now += step;
+        drain.drain_once(now).await.unwrap();
+        assert_eq!(queue.len(), 1, "it was given up while a write may come");
+    }
+    assert!(!present(&vault, path).await);
+
+    // One that is there at the last look is deleted, and looked for again.
+    put(&vault, path).await;
+    let last = drain.drain_once(until).await.unwrap();
+    assert_eq!((last.completed, last.waiting), (0, 1));
+    assert!(!present(&vault, path).await);
+    let done = drain.drain_once(until + step).await.unwrap();
+    assert_eq!((done.completed, done.waiting), (1, 0));
+    assert_eq!(queue.len(), 0);
+}
+
+/// That a write may still come can be learned while the delete is under way.
+#[tokio::test]
+async fn a_delete_that_becomes_late_while_it_is_done_stays_owed() {
+    let vault = Arc::new(Vault::default());
+    let queue = Arc::new(Queue::default());
+    let path = "users/u-1/sub-1/credentials/late";
+    put(&vault, path).await;
+    let now = Utc::now();
+    queue.enqueue(REALM, path, false, now);
+    let elsewhere = queue.clone();
+    *vault.during.lock().unwrap() = Some(Box::new(move || {
+        elsewhere.late(now + chrono::Duration::minutes(1));
+    }));
+    let report = VaultDeleteDrain::new(vault.clone(), queue.clone(), "node-a")
+        .drain_once(now)
+        .await
+        .unwrap();
+    assert_eq!((report.completed, report.waiting), (0, 1));
+    assert_eq!(queue.len(), 1);
 }
 
 /// Two nodes draining the same queue at once each take rows the other did
