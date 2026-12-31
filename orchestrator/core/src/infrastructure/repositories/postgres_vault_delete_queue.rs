@@ -28,6 +28,12 @@ pub const CLAIM_SQL: &str = "UPDATE pending_vault_deletes p \
      WHERE p.id = due.id \
      RETURNING p.id, p.mount, p.path, p.prefix, p.attempts - 1 AS attempts";
 
+/// This node's claim on one row, for the lease again. No row when another
+/// node has claimed it since, or it is done.
+pub const RENEW_SQL: &str = "UPDATE pending_vault_deletes \
+     SET claimed_until = $3 + make_interval(secs => $4) \
+     WHERE id = $1 AND claimed_by = $2";
+
 pub const COMPLETE_SQL: &str = "DELETE FROM pending_vault_deletes WHERE id = $1";
 
 pub const RETRY_LATER_SQL: &str = "UPDATE pending_vault_deletes \
@@ -48,6 +54,59 @@ pub async fn enqueue(
         .bind(prefix)
         .execute(conn)
         .await?;
+    Ok(())
+}
+
+/// Owe the delete of the one entry at `path` in `mount` from `due` on, in
+/// the caller's transaction. `false` when a delete there is already owed.
+pub async fn enqueue_from(
+    conn: &mut PgConnection,
+    mount: &str,
+    path: &str,
+    due: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let owed = sqlx::query(
+        "INSERT INTO pending_vault_deletes (mount, path, prefix, next_attempt_at) \
+         VALUES ($1, $2, FALSE, $3) ON CONFLICT (mount, path, prefix) DO NOTHING",
+    )
+    .bind(mount)
+    .bind(path)
+    .bind(due)
+    .execute(conn)
+    .await?;
+    Ok(owed.rows_affected() == 1)
+}
+
+/// Take back the delete owed at `path` in `mount`, in the caller's
+/// transaction. `false` when none is owed or a drain has claimed it: the
+/// entry may then be gone.
+pub async fn take_back(
+    conn: &mut PgConnection,
+    mount: &str,
+    path: &str,
+) -> Result<bool, sqlx::Error> {
+    let taken = sqlx::query(
+        "DELETE FROM pending_vault_deletes \
+         WHERE mount = $1 AND path = $2 AND NOT prefix AND attempts = 0",
+    )
+    .bind(mount)
+    .bind(path)
+    .execute(conn)
+    .await?;
+    Ok(taken.rows_affected() == 1)
+}
+
+/// The delete owed at `path` in `mount`, if no drain has tried it, is due
+/// now.
+pub async fn due_now(conn: &mut PgConnection, mount: &str, path: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE pending_vault_deletes SET next_attempt_at = now() \
+         WHERE mount = $1 AND path = $2 AND NOT prefix AND attempts = 0",
+    )
+    .bind(mount)
+    .bind(path)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -87,6 +146,23 @@ impl VaultDeleteQueue for PgVaultDeleteQueue {
                 attempts: r.get("attempts"),
             })
             .collect())
+    }
+
+    async fn renew(
+        &self,
+        id: Uuid,
+        node: &str,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let renewed = sqlx::query(RENEW_SQL)
+            .bind(id)
+            .bind(node)
+            .bind(now)
+            .bind(lease.as_secs_f64())
+            .execute(&self.pool)
+            .await?;
+        Ok(renewed.rows_affected() == 1)
     }
 
     async fn complete(&self, id: Uuid) -> anyhow::Result<()> {

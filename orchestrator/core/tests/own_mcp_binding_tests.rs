@@ -11,7 +11,7 @@ use aegis_orchestrator_core::application::credential_service::{
 };
 use aegis_orchestrator_core::domain::credential::{
     CredentialBindingId, CredentialBindingRepository, CredentialGrant, CredentialProvider,
-    CredentialScope, OAuthPendingState, UserCredentialBinding,
+    CredentialScope, MoveAnswer, MoveRight, OAuthPendingState, UserCredentialBinding,
 };
 use aegis_orchestrator_core::domain::own_mcp::{
     duplicate_name_refusal, own_family, short_id, short_id_clash_refusal, CredentialTemplate,
@@ -19,7 +19,7 @@ use aegis_orchestrator_core::domain::own_mcp::{
     FORBIDDEN, URL_REFUSAL,
 };
 use aegis_orchestrator_core::domain::repository::RepositoryError;
-use aegis_orchestrator_core::domain::secrets::{AccessContext, SensitiveString};
+use aegis_orchestrator_core::domain::secrets::{AccessContext, SecretPath, SensitiveString};
 use aegis_orchestrator_core::domain::team::{
     Membership, MembershipRepository, MembershipRole, MembershipStatus, Team, TeamId,
     TeamRepository, TeamSlug, TeamStatus,
@@ -30,7 +30,7 @@ use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
 use async_trait::async_trait;
 use chrono::Utc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 
@@ -38,13 +38,61 @@ const ALICE: &str = "own-mcp-alice";
 const BOB: &str = "own-mcp-bob";
 const URL: &str = "https://mcp.example.com/mcp";
 
-struct Bindings(RwLock<Vec<UserCredentialBinding>>);
+/// The bindings, and the moves between tenants as PostgreSQL keeps them.
+struct Bindings(RwLock<Vec<UserCredentialBinding>>, Moves);
+
+#[derive(Default)]
+struct Moves {
+    /// The paths whose secret's delete is owed.
+    owed: Mutex<Vec<String>>,
+    /// No row can be written.
+    fail: AtomicBool,
+    /// The teams that are suspended.
+    suspended: Mutex<Vec<TeamId>>,
+    /// The memberships a move is held to; none are read when unset.
+    members: Mutex<Option<Arc<Members>>>,
+    /// What happens elsewhere while the next move copies its secret.
+    during_copy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// What happens elsewhere just before the next change is stored.
+    before_update: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Moves {
+    fn suspends(&self, teams: &[uuid::Uuid]) -> bool {
+        let suspended = self.suspended.lock().unwrap();
+        suspended.iter().any(|team| teams.contains(&team.0))
+    }
+
+    fn right_stands(&self, right: &MoveRight) -> bool {
+        if self.suspends(&right.teams) {
+            return false;
+        }
+        let members = self.members.lock().unwrap();
+        let (Some(person), Some(members)) = (&right.manager, members.as_ref()) else {
+            return true;
+        };
+        let rows = members.rows.lock().unwrap();
+        right.teams.iter().all(|team| {
+            rows.iter().any(|row| {
+                row.team_id.0 == *team
+                    && &row.user_id == person
+                    && row.status == MembershipStatus::Active
+                    && row.role.can_manage_membership()
+            })
+        })
+    }
+}
 
 #[async_trait]
 impl CredentialBindingRepository for Bindings {
     async fn save(&self, binding: &UserCredentialBinding) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.1.fail.load(Ordering::SeqCst), "no database");
         let mut rows = self.0.write().await;
         if let Some(have) = rows.iter_mut().find(|have| have.id == binding.id) {
+            anyhow::ensure!(
+                have.tenant_id == binding.tenant_id,
+                "the binding is another tenant's"
+            );
             *have = binding.clone();
         } else {
             rows.push(binding.clone());
@@ -110,6 +158,84 @@ impl CredentialBindingRepository for Bindings {
         self.0.write().await.retain(|b| &b.id != id);
         Ok(())
     }
+    async fn update(
+        &self,
+        changed: &UserCredentialBinding,
+        as_read: chrono::DateTime<Utc>,
+        right: &MoveRight,
+    ) -> anyhow::Result<MoveAnswer> {
+        anyhow::ensure!(!self.1.fail.load(Ordering::SeqCst), "no database");
+        let before = self.1.before_update.lock().unwrap().take();
+        if let Some(act) = before {
+            act();
+        }
+        if !self.1.right_stands(right) {
+            return Ok(MoveAnswer::RightEnded);
+        }
+        let mut rows = self.0.write().await;
+        let Some(row) = rows.iter_mut().find(|row| {
+            row.id == changed.id && row.tenant_id == changed.tenant_id && row.updated_at == as_read
+        }) else {
+            return Ok(MoveAnswer::Changed);
+        };
+        *row = changed.clone();
+        Ok(MoveAnswer::Moved)
+    }
+    async fn prepare_move(
+        &self,
+        _: &UserCredentialBinding,
+        to: &SecretPath,
+        _: chrono::DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let mut owed = self.1.owed.lock().unwrap();
+        if owed.iter().any(|path| path == to.path()) {
+            return Ok(false);
+        }
+        owed.push(to.path().to_string());
+        let during = self.1.during_copy.lock().unwrap().take();
+        if let Some(act) = during {
+            act();
+        }
+        Ok(true)
+    }
+    async fn move_binding(
+        &self,
+        from: &UserCredentialBinding,
+        moved: &UserCredentialBinding,
+        right: &MoveRight,
+    ) -> anyhow::Result<MoveAnswer> {
+        anyhow::ensure!(!self.1.fail.load(Ordering::SeqCst), "no database");
+        if !self.1.right_stands(right) {
+            return Ok(MoveAnswer::RightEnded);
+        }
+        let mut rows = self.0.write().await;
+        let Some(row) = rows.iter_mut().find(|row| {
+            row.id == from.id
+                && row.tenant_id == from.tenant_id
+                && row.updated_at == from.updated_at
+        }) else {
+            return Ok(MoveAnswer::Changed);
+        };
+        *row = moved.clone();
+        let mut owed = self.1.owed.lock().unwrap();
+        owed.retain(|path| path != moved.secret_path.path());
+        owed.push(from.secret_path.path().to_string());
+        Ok(MoveAnswer::Moved)
+    }
+    async fn any_team_suspended(&self, teams: &[uuid::Uuid]) -> anyhow::Result<bool> {
+        Ok(self.1.suspends(teams))
+    }
+    async fn owe_unnamed(&self, id: &CredentialBindingId, at: &SecretPath) -> anyhow::Result<bool> {
+        let rows = self.0.read().await;
+        if rows
+            .iter()
+            .any(|row| &row.id == id && row.secret_path.path() == at.path())
+        {
+            return Ok(false);
+        }
+        self.1.owed.lock().unwrap().push(at.path().to_string());
+        Ok(true)
+    }
     async fn save_oauth_state(
         &self,
         _: &str,
@@ -135,6 +261,8 @@ struct Listing {
     answer: Mutex<Result<Vec<OwnMcpTool>, OwnMcpListFailure>>,
     /// The headers of every listing, in order.
     seen: Mutex<Vec<Vec<(String, String)>>>,
+    /// What happens elsewhere while the next listing is under way.
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 fn tools(count: u32) -> Vec<OwnMcpTool> {
@@ -152,6 +280,7 @@ impl Listing {
             calls: AtomicUsize::new(0),
             answer: Mutex::new(Ok(tools(count))),
             seen: Mutex::new(Vec::new()),
+            during: Mutex::new(None),
         }
     }
 }
@@ -163,6 +292,10 @@ impl OwnMcpListing for Listing {
         request: &OwnMcpListRequest,
     ) -> Result<Vec<OwnMcpTool>, OwnMcpListFailure> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let during = self.during.lock().expect("during").take();
+        if let Some(act) = during {
+            act();
+        }
         self.seen
             .lock()
             .expect("seen")
@@ -179,7 +312,26 @@ impl OwnMcpListing for Listing {
 }
 
 struct Members {
-    rows: Vec<Membership>,
+    rows: Mutex<Vec<Membership>>,
+}
+
+impl Members {
+    fn of(rows: Vec<Membership>) -> Arc<Self> {
+        Arc::new(Self {
+            rows: Mutex::new(rows),
+        })
+    }
+
+    /// `user_id` is a plain member of `team` from now on.
+    fn demote(&self, team: TeamId, user_id: &str) {
+        let mut rows = self.rows.lock().unwrap();
+        rows.retain(|row| !(row.team_id == team && row.user_id == user_id));
+        rows.push(Membership::new_active(
+            team,
+            user_id.to_string(),
+            MembershipRole::Member,
+        ));
+    }
 }
 
 #[async_trait]
@@ -190,6 +342,8 @@ impl MembershipRepository for Members {
     async fn find_by_team(&self, team_id: &TeamId) -> Result<Vec<Membership>, RepositoryError> {
         Ok(self
             .rows
+            .lock()
+            .unwrap()
             .iter()
             .filter(|row| &row.team_id == team_id)
             .cloned()
@@ -198,6 +352,8 @@ impl MembershipRepository for Members {
     async fn find_by_user(&self, user_id: &str) -> Result<Vec<Membership>, RepositoryError> {
         Ok(self
             .rows
+            .lock()
+            .unwrap()
             .iter()
             .filter(|row| row.user_id == user_id)
             .cloned()
@@ -220,7 +376,7 @@ impl MembershipRepository for Members {
         user_id: &str,
         team_id: &TeamId,
     ) -> Result<bool, RepositoryError> {
-        Ok(self.rows.iter().any(|row| {
+        Ok(self.rows.lock().unwrap().iter().any(|row| {
             &row.team_id == team_id
                 && row.user_id == user_id
                 && row.status == MembershipStatus::Active
@@ -269,7 +425,7 @@ struct Vault {
 }
 
 fn vault() -> Vault {
-    let bindings = Arc::new(Bindings(RwLock::new(Vec::new())));
+    let bindings = Arc::new(Bindings(RwLock::new(Vec::new()), Moves::default()));
     let event_bus = Arc::new(EventBus::new(64));
     let secrets = Arc::new(SecretsManager::from_store(
         Arc::new(TestSecretStore::default()),
@@ -472,12 +628,10 @@ async fn a_team_or_tenant_server_is_stored_only_by_an_owner_or_admin() {
         updated_at: Utc::now(),
         domain_events: Vec::new(),
     };
-    let members = Arc::new(Members {
-        rows: vec![
-            Membership::new_active(team_id, ALICE.to_string(), MembershipRole::Admin),
-            Membership::new_active(team_id, BOB.to_string(), MembershipRole::Member),
-        ],
-    });
+    let members = Members::of(vec![
+        Membership::new_active(team_id, ALICE.to_string(), MembershipRole::Admin),
+        Membership::new_active(team_id, BOB.to_string(), MembershipRole::Member),
+    ]);
     let vault = vault();
     let service = vault
         .service
@@ -1113,6 +1267,777 @@ async fn a_label_edit_changes_no_family_and_dials_nothing() {
     assert_eq!(edited.metadata.label, "Stripe (live account)");
     assert_eq!(edited.provider, binding.provider);
     assert_eq!(vault.listing.calls.load(Ordering::SeqCst), dialled);
+}
+
+// ------------------------------------------------------------------------
+// A server's scope decides the workspace it is stored in, also when the
+// scope is changed later (aegis-architecture ITEM-588).
+
+const CAROL: &str = "own-mcp-carol";
+
+fn team_tenant(team: TeamId) -> TenantId {
+    TenantId::new(format!("t-{team}")).expect("a team's tenant")
+}
+
+fn person_in(user_id: &str, tenant_id: TenantId) -> CredentialActor {
+    CredentialActor::User {
+        user_id: user_id.to_string(),
+        tenant_id,
+    }
+}
+
+/// A vault with one team: alice and carol administer it, bob is a member.
+fn team_vault(team: TeamId) -> Vault {
+    vault_of(team, None).0
+}
+
+/// [`team_vault`], and `other`, which alice and carol administer too.
+fn vault_of(team: TeamId, other: Option<TeamId>) -> (Vault, Arc<Members>) {
+    let Vault {
+        service,
+        bindings,
+        secrets,
+        listing,
+    } = vault();
+    let mut rows = vec![Membership::new_active(
+        team,
+        BOB.to_string(),
+        MembershipRole::Member,
+    )];
+    for team in std::iter::once(team).chain(other) {
+        for admin in [ALICE, CAROL] {
+            rows.push(Membership::new_active(
+                team,
+                admin.to_string(),
+                MembershipRole::Admin,
+            ));
+        }
+    }
+    let members = Members::of(rows);
+    *bindings.1.members.lock().unwrap() = Some(members.clone());
+    let vault = Vault {
+        service: service.with_membership_repo(members.clone()),
+        bindings,
+        secrets,
+        listing,
+    };
+    (vault, members)
+}
+
+async fn stored_for_the_team(vault: &Vault, team: TeamId) -> UserCredentialBinding {
+    vault
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            tenant_id: team_tenant(team),
+            scope: CredentialScope::Team { team_id: team.0 },
+            ..personal(ALICE, "acme", Some("sekret"))
+        })
+        .await
+        .expect("an admin stores the team's server")
+}
+
+fn to_scope(scope: CredentialScope) -> UpdateOwnMcpServer {
+    UpdateOwnMcpServer {
+        scope: Some(scope),
+        ..Default::default()
+    }
+}
+
+async fn listed(vault: &Vault, tenant: &TenantId, user_id: &str) -> Vec<CredentialBindingId> {
+    vault
+        .service
+        .list_bindings(tenant, user_id)
+        .await
+        .expect("the vault lists")
+        .into_iter()
+        .map(|binding| binding.id)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_team_server_made_personal_is_listed_in_its_owners_workspace_and_not_in_the_teams() {
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let stored = stored_for_the_team(&vault, team).await;
+
+    let moved = vault
+        .service
+        .update_own_mcp_server(
+            &person_in(ALICE, team_tenant(team)),
+            &stored.id,
+            to_scope(CredentialScope::Personal),
+        )
+        .await
+        .expect("its owner makes it personal");
+
+    assert_eq!(moved.id, stored.id, "the server got another id");
+    assert_eq!(
+        listed(&vault, &tenant_of(ALICE), ALICE).await,
+        vec![stored.id],
+        "it is missing in its owner's own workspace"
+    );
+    assert!(
+        listed(&vault, &team_tenant(team), ALICE).await.is_empty(),
+        "it is still in the team's workspace"
+    );
+    assert_eq!(stored_value(&vault, stored.id).await, "sekret");
+    let handover = vault
+        .service
+        .own_mcp_handover(&tenant_of(ALICE), ALICE, &family(ALICE, "acme"), None)
+        .await
+        .unwrap()
+        .expect("its owner may call it in their own workspace");
+    assert_eq!(
+        handover.headers,
+        vec![("Authorization".to_string(), "Bearer sekret".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn a_personal_server_shared_with_a_team_is_listed_for_another_member() {
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let stored = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("stored");
+
+    vault
+        .service
+        .update_own_mcp_server(
+            &alice(),
+            &stored.id,
+            to_scope(CredentialScope::Team { team_id: team.0 }),
+        )
+        .await
+        .expect("an admin shares it with the team");
+
+    assert_eq!(
+        listed(&vault, &team_tenant(team), BOB).await,
+        vec![stored.id],
+        "another member of the team does not see it"
+    );
+    assert!(listed(&vault, &tenant_of(ALICE), ALICE).await.is_empty());
+    let handover = vault
+        .service
+        .own_mcp_handover(
+            &team_tenant(team),
+            BOB,
+            &family(&format!("t-{team}"), "acme"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(handover.is_some(), "another member may not call it");
+}
+
+/// The old secret's delete is owed and not done here: a call that has read
+/// the old row still finds it. The copy is of what the store holds, also
+/// when another node replaced it since this one last read it.
+#[tokio::test]
+async fn a_move_copies_the_stored_secret_and_owes_the_old_ones_delete() {
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let stored = stored_for_the_team(&vault, team).await;
+    let old = &stored.secret_path;
+    assert_eq!(stored_value(&vault, stored.id).await, "sekret");
+    vault
+        .secrets
+        .secret_store()
+        .write(
+            &old.effective_mount(),
+            old.path(),
+            std::collections::HashMap::from([(
+                "value".to_string(),
+                SensitiveString::new("replaced-elsewhere"),
+            )]),
+        )
+        .await
+        .expect("another node replaces the token");
+
+    let moved = vault
+        .service
+        .update_own_mcp_server(
+            &person_in(ALICE, team_tenant(team)),
+            &stored.id,
+            to_scope(CredentialScope::Personal),
+        )
+        .await
+        .expect("moved");
+
+    assert_ne!(moved.secret_path.path(), old.path());
+    assert_eq!(stored_value(&vault, stored.id).await, "replaced-elsewhere");
+    assert_eq!(
+        *vault.bindings.1.owed.lock().unwrap(),
+        vec![old.path().to_string()],
+        "the old secret alone is owed a delete"
+    );
+    assert!(vault
+        .secrets
+        .secret_store()
+        .read(&old.effective_mount(), old.path())
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn a_move_that_fails_leaves_the_server_working_where_it_was() {
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let stored = stored_for_the_team(&vault, team).await;
+    vault.bindings.1.fail.store(true, Ordering::SeqCst);
+
+    let refused = vault
+        .service
+        .update_own_mcp_server(
+            &person_in(ALICE, team_tenant(team)),
+            &stored.id,
+            to_scope(CredentialScope::Personal),
+        )
+        .await
+        .expect_err("the row was not written");
+
+    assert!(
+        matches!(refused, OwnMcpRefusal::Unavailable),
+        "{refused:?}"
+    );
+    let kept = vault
+        .bindings
+        .find_by_id(&stored.id)
+        .await
+        .unwrap()
+        .expect("kept");
+    assert_eq!(kept.scope, stored.scope);
+    assert_eq!(kept.tenant_id, stored.tenant_id);
+    assert_eq!(stored_value(&vault, stored.id).await, "sekret");
+    let handover = vault
+        .service
+        .own_mcp_handover(
+            &team_tenant(team),
+            BOB,
+            &family(&format!("t-{team}"), "acme"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(handover.is_some(), "the team can no longer call it");
+    // Only the copy that was not used is owed a delete.
+    let owed = vault.bindings.1.owed.lock().unwrap().clone();
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    assert_ne!(owed[0], stored.secret_path.path());
+}
+
+/// Personal is the workspace of the person who added the server, so nobody
+/// else puts it there: it would leave the team, and its credential with it.
+#[tokio::test]
+async fn a_team_server_is_made_personal_only_by_the_person_who_added_it() {
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let stored = stored_for_the_team(&vault, team).await;
+
+    let refused = vault
+        .service
+        .update_own_mcp_server(
+            &person_in(CAROL, team_tenant(team)),
+            &stored.id,
+            to_scope(CredentialScope::Personal),
+        )
+        .await
+        .expect_err("another admin moved it into its owner's workspace");
+
+    assert!(
+        matches!(refused, OwnMcpRefusal::Unprocessable(_)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        listed(&vault, &team_tenant(team), BOB).await,
+        vec![stored.id],
+        "the team lost it"
+    );
+}
+
+const NOT_YOURS_TO_MOVE: &str = "Only the person who added this server can move it out of the team, and only while they administer that team.";
+
+/// `user_id`, in the team's workspace, is refused `scope` for `stored`, and
+/// the server and its secret are where they were.
+async fn assert_stays(
+    vault: &Vault,
+    team: TeamId,
+    user_id: &str,
+    stored: &UserCredentialBinding,
+    scope: CredentialScope,
+) {
+    let refused = vault
+        .service
+        .update_own_mcp_server(
+            &person_in(user_id, team_tenant(team)),
+            &stored.id,
+            to_scope(scope),
+        )
+        .await
+        .expect_err("the server left the team");
+    assert_eq!(refused.sentence(), NOT_YOURS_TO_MOVE);
+    let kept = vault
+        .bindings
+        .find_by_id(&stored.id)
+        .await
+        .unwrap()
+        .expect("kept");
+    assert_eq!(kept.scope, stored.scope);
+    assert_eq!(kept.tenant_id, stored.tenant_id);
+    assert_eq!(kept.secret_path.path(), stored.secret_path.path());
+    assert_eq!(kept.updated_at, stored.updated_at);
+}
+
+#[tokio::test]
+async fn another_administrator_does_not_move_a_teams_server_to_their_other_team() {
+    let (team, other) = (TeamId::new(), TeamId::new());
+    let (vault, _) = vault_of(team, Some(other));
+    let stored = stored_for_the_team(&vault, team).await;
+
+    let scope = CredentialScope::Team { team_id: other.0 };
+    assert_stays(&vault, team, CAROL, &stored, scope).await;
+    assert_eq!(
+        listed(&vault, &team_tenant(team), BOB).await,
+        vec![stored.id],
+        "the team lost it"
+    );
+}
+
+/// A team's server whose scope was changed before a change moved it lies in
+/// its owner's own workspace; it is the team's all the same.
+#[tokio::test]
+async fn another_administrator_does_not_take_a_teams_server_that_lies_elsewhere() {
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let stored = vault
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            scope: CredentialScope::Team { team_id: team.0 },
+            ..personal(ALICE, "acme", Some("sekret"))
+        })
+        .await
+        .expect("stored in alice's own workspace for the team");
+
+    assert_stays(&vault, team, CAROL, &stored, CredentialScope::Personal).await;
+}
+
+#[tokio::test]
+async fn who_added_a_server_and_no_longer_administers_the_team_does_not_move_it_out() {
+    let (team, other) = (TeamId::new(), TeamId::new());
+    let (vault, members) = vault_of(team, Some(other));
+    let stored = stored_for_the_team(&vault, team).await;
+    members.demote(team, ALICE);
+
+    for scope in [
+        CredentialScope::Personal,
+        CredentialScope::Team { team_id: other.0 },
+    ] {
+        assert_stays(&vault, team, ALICE, &stored, scope).await;
+    }
+}
+
+/// Listing the server's tools takes as long as the server does; the right is
+/// asked again after it.
+#[tokio::test]
+async fn a_right_that_ends_while_the_server_is_listed_moves_nothing() {
+    let team = TeamId::new();
+    let (vault, members) = vault_of(team, None);
+    let stored = stored_for_the_team(&vault, team).await;
+    *vault.listing.during.lock().unwrap() = Some(Box::new(move || members.demote(team, ALICE)));
+
+    assert_stays(&vault, team, ALICE, &stored, CredentialScope::Personal).await;
+    assert!(
+        vault.bindings.1.owed.lock().unwrap().is_empty(),
+        "a move was begun"
+    );
+}
+
+#[tokio::test]
+async fn who_added_a_server_and_administers_both_teams_moves_it_from_one_to_the_other() {
+    let (team, other) = (TeamId::new(), TeamId::new());
+    let (vault, _) = vault_of(team, Some(other));
+    let stored = stored_for_the_team(&vault, team).await;
+
+    vault
+        .service
+        .update_own_mcp_server(
+            &person_in(ALICE, team_tenant(team)),
+            &stored.id,
+            to_scope(CredentialScope::Team { team_id: other.0 }),
+        )
+        .await
+        .expect("moved");
+
+    assert_eq!(
+        listed(&vault, &team_tenant(other), CAROL).await,
+        vec![stored.id]
+    );
+    assert!(listed(&vault, &team_tenant(team), BOB).await.is_empty());
+    assert_eq!(stored_value(&vault, stored.id).await, "sekret");
+}
+
+/// The row was moved between reading it and writing the new token, so the
+/// token lies at a path that no row names.
+#[tokio::test]
+async fn a_token_replaced_during_a_move_is_owed_a_delete_where_no_row_names_it() {
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let stored = stored_for_the_team(&vault, team).await;
+    let (bindings, id) = (vault.bindings.clone(), stored.id);
+    *vault.listing.during.lock().unwrap() = Some(Box::new(move || {
+        let mut rows = bindings.0.try_write().expect("nobody holds the rows");
+        let row = rows.iter_mut().find(|row| row.id == id).expect("stored");
+        let own = tenant_of(ALICE);
+        row.secret_path = SecretPath::for_tenant(
+            own.clone(),
+            "kv",
+            format!("users/{}/{ALICE}/credentials/{}", own.as_str(), id.0),
+        );
+        row.tenant_id = own;
+        row.scope = CredentialScope::Personal;
+        row.updated_at = Utc::now();
+    }));
+
+    vault
+        .service
+        .rotate_credential(
+            &person_in(ALICE, team_tenant(team)),
+            &stored.id,
+            SensitiveString::new("fresh"),
+        )
+        .await
+        .expect_err("the row is no longer this workspace's");
+
+    assert_eq!(
+        *vault.bindings.1.owed.lock().unwrap(),
+        vec![stored.secret_path.path().to_string()],
+        "the token stays where no row names it"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_token_whose_row_cannot_be_written_is_kept_where_the_row_names_it() {
+    let vault = vault();
+    let stored = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("stored");
+    vault.bindings.1.fail.store(true, Ordering::SeqCst);
+
+    vault
+        .service
+        .rotate_credential(&alice(), &stored.id, SensitiveString::new("fresh"))
+        .await
+        .expect_err("the row was not written");
+
+    assert!(vault.bindings.1.owed.lock().unwrap().is_empty());
+    assert_eq!(stored_value(&vault, stored.id).await, "fresh");
+}
+
+const THE_TEAMS_TO_CHANGE: &str =
+    "Only an owner or admin of the team can change what is shared with it.";
+
+/// The name, the address and the template of a team's server are its
+/// administrators' to change, whoever added it.
+#[tokio::test]
+async fn a_teams_servers_settings_are_changed_by_who_administers_the_team() {
+    let team = TeamId::new();
+    let (vault, members) = vault_of(team, None);
+    let stored = stored_for_the_team(&vault, team).await;
+    members.demote(team, ALICE);
+    let listed = vault.listing.calls.load(Ordering::SeqCst);
+    let to_address = || UpdateOwnMcpServer {
+        url: Some("https://other.example.com/mcp".to_string()),
+        ..Default::default()
+    };
+    let template: CredentialTemplate = serde_json::from_value(serde_json::json!({
+        "apply": [{"header": "X-Api-Key", "value": "{{token}}"}]
+    }))
+    .unwrap();
+
+    for edit in [
+        to_address(),
+        UpdateOwnMcpServer {
+            name: Some("acme-two".to_string()),
+            ..Default::default()
+        },
+        UpdateOwnMcpServer {
+            template: Some(template),
+            ..Default::default()
+        },
+    ] {
+        let refused = vault
+            .service
+            .update_own_mcp_server(&person_in(ALICE, team_tenant(team)), &stored.id, edit)
+            .await
+            .expect_err("a plain member changed the team's server");
+        assert_eq!(refused.sentence(), THE_TEAMS_TO_CHANGE);
+    }
+    assert_eq!(vault.listing.calls.load(Ordering::SeqCst), listed);
+    let kept = vault
+        .bindings
+        .find_by_id(&stored.id)
+        .await
+        .unwrap()
+        .expect("kept");
+    assert_eq!(kept.updated_at, stored.updated_at);
+    assert_eq!(kept.metadata.service_url.as_deref(), Some(URL));
+
+    let edited = vault
+        .service
+        .update_own_mcp_server(
+            &person_in(CAROL, team_tenant(team)),
+            &stored.id,
+            to_address(),
+        )
+        .await
+        .expect("an admin who did not add it changes its address");
+    assert_eq!(
+        edited.metadata.service_url.as_deref(),
+        Some("https://other.example.com/mcp")
+    );
+}
+
+/// So are its credential and its grants.
+#[tokio::test]
+async fn a_teams_credential_and_grants_are_changed_by_who_administers_the_team() {
+    use aegis_orchestrator_core::domain::credential::GrantTarget;
+    let team = TeamId::new();
+    let (vault, members) = vault_of(team, None);
+    let stored = stored_for_the_team(&vault, team).await;
+    let alice = person_in(ALICE, team_tenant(team));
+    let grant = vault
+        .service
+        .add_grant(&alice, &stored.id, GrantTarget::AllAgents, ALICE.into())
+        .await
+        .expect("an admin grants it");
+    members.demote(team, ALICE);
+    let listed = vault.listing.calls.load(Ordering::SeqCst);
+
+    let replaced = vault
+        .service
+        .rotate_credential(&alice, &stored.id, SensitiveString::new("fresh"))
+        .await
+        .expect_err("a plain member replaced the team's token");
+    assert_eq!(replaced.to_string(), THE_TEAMS_TO_CHANGE);
+    let granted = vault
+        .service
+        .add_grant(&alice, &stored.id, GrantTarget::AllAgents, ALICE.into())
+        .await
+        .expect_err("a plain member granted the team's server");
+    assert_eq!(granted.to_string(), THE_TEAMS_TO_CHANGE);
+    let revoked = vault
+        .service
+        .revoke_grant(&alice, &stored.id, &grant)
+        .await
+        .expect_err("a plain member revoked the team's grant");
+    assert_eq!(revoked.to_string(), THE_TEAMS_TO_CHANGE);
+
+    assert_eq!(vault.listing.calls.load(Ordering::SeqCst), listed);
+    assert_eq!(stored_value(&vault, stored.id).await, "sekret");
+    let kept = vault
+        .bindings
+        .find_by_id(&stored.id)
+        .await
+        .unwrap()
+        .expect("kept");
+    assert_eq!(kept.grants.len(), 1);
+    assert_eq!(kept.grants[0].id, grant);
+}
+
+/// The right is asked with the row's change, not only before the copy.
+#[tokio::test]
+async fn a_right_that_ends_while_the_secret_is_copied_moves_nothing() {
+    let team = TeamId::new();
+    let (vault, members) = vault_of(team, None);
+    let stored = stored_for_the_team(&vault, team).await;
+    *vault.bindings.1.during_copy.lock().unwrap() =
+        Some(Box::new(move || members.demote(team, ALICE)));
+
+    assert_stays(&vault, team, ALICE, &stored, CredentialScope::Personal).await;
+    // Only the copy that was not used is owed a delete.
+    let owed = vault.bindings.1.owed.lock().unwrap().clone();
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    assert_ne!(owed[0], stored.secret_path.path());
+}
+
+/// Also when the server already lies in the workspace of its new scope, so
+/// that no secret is copied.
+#[tokio::test]
+async fn a_right_that_ends_as_a_scope_is_changed_in_place_changes_nothing() {
+    let team = TeamId::new();
+    let (vault, members) = vault_of(team, None);
+    let stored = vault
+        .service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            scope: CredentialScope::Team { team_id: team.0 },
+            ..personal(ALICE, "acme", Some("sekret"))
+        })
+        .await
+        .expect("stored in alice's own workspace for the team");
+    *vault.bindings.1.before_update.lock().unwrap() =
+        Some(Box::new(move || members.demote(team, ALICE)));
+
+    assert_stays(&vault, team, ALICE, &stored, CredentialScope::Personal).await;
+}
+
+#[tokio::test]
+async fn a_server_is_moved_neither_into_nor_out_of_a_suspended_team() {
+    const SUSPENDED: &str =
+        "This team is suspended; a server is moved into or out of it once it is active again.";
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let shared = stored_for_the_team(&vault, team).await;
+    let own = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "notes", Some("sekret")))
+        .await
+        .expect("stored");
+    vault.bindings.1.suspended.lock().unwrap().push(team);
+    let listed = vault.listing.calls.load(Ordering::SeqCst);
+
+    for (stored, scope) in [
+        (&shared, CredentialScope::Personal),
+        (&own, CredentialScope::Team { team_id: team.0 }),
+    ] {
+        let refused = vault
+            .service
+            .update_own_mcp_server(&alice(), &stored.id, to_scope(scope))
+            .await
+            .expect_err("a server was moved");
+        assert_eq!(refused.sentence(), SUSPENDED);
+        let kept = vault
+            .bindings
+            .find_by_id(&stored.id)
+            .await
+            .unwrap()
+            .expect("kept");
+        assert_eq!(kept.tenant_id, stored.tenant_id);
+        assert_eq!(kept.updated_at, stored.updated_at);
+    }
+    assert_eq!(vault.listing.calls.load(Ordering::SeqCst), listed);
+}
+
+// ------------------------------------------------------------------------
+// A binding is stored only over the row as it was read (aegis-architecture
+// ITEM-588): listing a server's tools takes as long as the server does.
+
+/// While the server's tools are listed next, `act` changes the stored rows.
+fn while_listed(
+    vault: &Vault,
+    act: impl FnOnce(&mut Vec<UserCredentialBinding>) + Send + 'static,
+) {
+    let bindings = vault.bindings.clone();
+    *vault.listing.during.lock().unwrap() = Some(Box::new(move || {
+        let mut rows = bindings.0.try_write().expect("nobody holds the rows");
+        act(&mut rows);
+    }));
+}
+
+#[tokio::test]
+async fn a_change_made_while_a_servers_tools_are_listed_stands() {
+    const NEW_URL: &str = "https://new.example.com/mcp";
+    let vault = vault();
+    let stored = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("stored");
+    let id = stored.id;
+    while_listed(&vault, move |rows| {
+        let row = rows.iter_mut().find(|row| row.id == id).expect("stored");
+        row.metadata.service_url = Some(NEW_URL.to_string());
+        row.updated_at += chrono::Duration::milliseconds(1);
+    });
+
+    vault
+        .service
+        .introspect_binding(&alice(), &id)
+        .await
+        .expect_err("the row is no longer the one that was listed");
+
+    let kept = vault
+        .bindings
+        .find_by_id(&id)
+        .await
+        .unwrap()
+        .expect("the row is kept");
+    assert_eq!(kept.metadata.service_url.as_deref(), Some(NEW_URL));
+}
+
+#[tokio::test]
+async fn a_server_deleted_while_its_tools_are_listed_stays_deleted() {
+    let vault = vault();
+    let stored = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("stored");
+    let id = stored.id;
+    while_listed(&vault, move |rows| rows.retain(|row| row.id != id));
+
+    vault
+        .service
+        .introspect_binding(&alice(), &id)
+        .await
+        .expect_err("the row is gone");
+
+    assert!(
+        vault.bindings.find_by_id(&id).await.unwrap().is_none(),
+        "the deleted server came back"
+    );
+}
+
+#[tokio::test]
+async fn a_token_is_written_only_while_the_right_to_replace_it_holds() {
+    let team = TeamId::new();
+    let (vault, members) = vault_of(team, None);
+    let stored = stored_for_the_team(&vault, team).await;
+    *vault.listing.during.lock().unwrap() = Some(Box::new(move || members.demote(team, ALICE)));
+
+    let refused = vault
+        .service
+        .rotate_credential(
+            &person_in(ALICE, team_tenant(team)),
+            &stored.id,
+            SensitiveString::new("fresh"),
+        )
+        .await
+        .expect_err("the right ended before the token was written");
+
+    assert_eq!(refused.to_string(), THE_TEAMS_TO_CHANGE);
+    assert_eq!(stored_value(&vault, stored.id).await, "sekret");
+}
+
+/// Listing the tools again records what they are and is no change of the
+/// server, so it never refuses an edit that is under way.
+#[tokio::test]
+async fn listing_a_servers_tools_again_is_no_change_of_the_server() {
+    let vault = vault();
+    let stored = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("stored");
+    *vault.listing.answer.lock().unwrap() = Ok(tools(5));
+
+    vault
+        .service
+        .introspect_binding(&alice(), &stored.id)
+        .await
+        .expect("listed");
+
+    let kept = vault
+        .bindings
+        .find_by_id(&stored.id)
+        .await
+        .unwrap()
+        .expect("kept");
+    assert_eq!(kept.metadata.reach.and_then(|r| r.tool_count), Some(5));
+    assert_eq!(kept.updated_at, stored.updated_at);
 }
 
 // ------------------------------------------------------------------------

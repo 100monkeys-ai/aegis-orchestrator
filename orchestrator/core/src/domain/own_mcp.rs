@@ -140,6 +140,16 @@ pub const UNAVAILABLE: &str = "The vault could not be read right now. Try again 
 pub const NOT_AN_OWN_SERVER: &str =
     "This credential is not an MCP server of your own; only an MCP server's settings are edited here.";
 
+/// A team's server moved out of the team, with its credential, by someone
+/// other than the person who added it, or by that person once they no longer
+/// administer the team.
+pub const ONLY_ITS_OWNER_MOVES_IT_OUT: &str =
+    "Only the person who added this server can move it out of the team, and only while they administer that team.";
+
+/// A server moved into or out of a team that is suspended.
+pub const TEAM_SUSPENDED: &str =
+    "This team is suspended; a server is moved into or out of it once it is active again.";
+
 /// A template put on a server whose stored credential is a token, with no
 /// secret JSON sent beside it.
 pub const TEMPLATE_NEEDS_SECRET: &str =

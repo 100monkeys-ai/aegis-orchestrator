@@ -25,6 +25,7 @@ struct Queue {
 struct Row {
     pending: PendingVaultDelete,
     next_attempt_at: DateTime<Utc>,
+    claimed_by: Option<String>,
     claimed_until: Option<DateTime<Utc>>,
     last_error: Option<String>,
 }
@@ -41,6 +42,7 @@ impl Queue {
                 attempts: 0,
             },
             next_attempt_at: now,
+            claimed_by: None,
             claimed_until: None,
             last_error: None,
         });
@@ -54,7 +56,7 @@ impl Queue {
 impl VaultDeleteQueue for Queue {
     async fn claim(
         &self,
-        _node: &str,
+        node: &str,
         limit: i64,
         lease: Duration,
         now: DateTime<Utc>,
@@ -66,12 +68,30 @@ impl VaultDeleteQueue for Queue {
                 break;
             }
             if row.next_attempt_at <= now && row.claimed_until.is_none_or(|until| until < now) {
+                row.claimed_by = Some(node.to_string());
                 row.claimed_until = Some(now + chrono::Duration::from_std(lease).unwrap());
                 out.push(row.pending.clone());
                 row.pending.attempts += 1;
             }
         }
         Ok(out)
+    }
+    async fn renew(
+        &self,
+        id: Uuid,
+        node: &str,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let mut rows = self.rows.lock().unwrap();
+        let Some(row) = rows
+            .iter_mut()
+            .find(|row| row.pending.id == id && row.claimed_by.as_deref() == Some(node))
+        else {
+            return Ok(false);
+        };
+        row.claimed_until = Some(now + chrono::Duration::from_std(lease).unwrap());
+        Ok(true)
     }
     async fn complete(&self, id: Uuid) -> anyhow::Result<()> {
         self.rows.lock().unwrap().retain(|r| r.pending.id != id);
@@ -80,6 +100,7 @@ impl VaultDeleteQueue for Queue {
     async fn retry_later(&self, id: Uuid, error: &str, next: DateTime<Utc>) -> anyhow::Result<()> {
         for row in self.rows.lock().unwrap().iter_mut() {
             if row.pending.id == id {
+                row.claimed_by = None;
                 row.claimed_until = None;
                 row.next_attempt_at = next;
                 row.last_error = Some(error.to_string());
@@ -96,6 +117,8 @@ struct Vault {
     inner: TestSecretStore,
     down: AtomicBool,
     deleted: Mutex<Vec<String>>,
+    /// What happens elsewhere while the next delete is under way.
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[async_trait]
@@ -158,6 +181,10 @@ impl SecretStore for Vault {
         self.inner.transit_decrypt(key_name, ciphertext).await
     }
     async fn delete(&self, engine: &str, path: &str) -> Result<(), SecretsError> {
+        let during = self.during.lock().unwrap().take();
+        if let Some(act) = during {
+            act();
+        }
         if self.down.load(Ordering::SeqCst) {
             return Err(SecretsError::ConfigError("503 the vault is sealed".into()));
         }
@@ -314,6 +341,37 @@ async fn a_claim_held_by_a_dead_node_lapses_after_its_lease() {
         t0 + chrono::Duration::from_std(CLAIM_LEASE).unwrap() + chrono::Duration::seconds(1);
     assert_eq!(b.drain_once(after).await.unwrap().completed, 1);
     assert!(!present(&vault, path).await);
+}
+
+/// A node so slow that its claim lapsed: another node did the second delete
+/// meanwhile, and a secret is in use at that path again.
+#[tokio::test]
+async fn a_delete_whose_claim_was_lost_during_the_drain_is_not_done() {
+    let vault = Arc::new(Vault::default());
+    let queue = Arc::new(Queue::default());
+    let now = Utc::now();
+    let (first, second) = (
+        "users/u-1/sub-1/credentials/1",
+        "users/u-1/sub-1/credentials/2",
+    );
+    for path in [first, second] {
+        put(&vault, path).await;
+        queue.enqueue(REALM, path, false, now);
+    }
+    let elsewhere = queue.clone();
+    *vault.during.lock().unwrap() = Some(Box::new(move || {
+        let mut rows = elsewhere.rows.lock().unwrap();
+        rows.retain(|row| row.pending.path != second);
+    }));
+
+    VaultDeleteDrain::new(vault.clone(), queue.clone(), "node-a")
+        .drain_once(now)
+        .await
+        .unwrap();
+
+    assert!(!present(&vault, first).await);
+    assert!(present(&vault, second).await, "a secret in use was deleted");
+    assert_eq!(queue.len(), 0);
 }
 
 /// A team's or a tenant's whole tree: every entry under the prefix, and

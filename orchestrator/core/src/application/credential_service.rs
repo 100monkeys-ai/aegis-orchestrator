@@ -29,8 +29,8 @@ use crate::domain::agent::AgentId;
 use crate::domain::credential::{
     BindingReach, CalendarSettings, CredentialBindingId, CredentialBindingRepository,
     CredentialGrantId, CredentialMetadata, CredentialProvider, CredentialScope, CredentialStatus,
-    CredentialType, GrantTarget, MailboxSettings, OAuthPendingState, ReachKind,
-    UserCredentialBinding,
+    CredentialType, GrantTarget, MailboxSettings, MoveAnswer, MoveRight, OAuthPendingState,
+    ReachKind, UserCredentialBinding,
 };
 use crate::domain::events::CredentialEvent;
 use crate::domain::execution_token::ExecutionToken;
@@ -434,6 +434,14 @@ pub enum CredentialError {
     /// (ADR-158 R14). Nothing was stored.
     #[error("Only an owner or admin of a team may share a credential with it.")]
     ScopeNotHeld,
+    /// A change of a credential shared with a team by someone who does not
+    /// manage that team (ADR-158 R14). Nothing was changed.
+    #[error("Only an owner or admin of the team can change what is shared with it.")]
+    TeamNotManaged,
+    /// The binding was changed or deleted between reading it and storing a
+    /// change of it. The row keeps what it holds.
+    #[error("This credential was changed or deleted meanwhile. Look at it again before you change it.")]
+    ChangedMeanwhile,
 }
 
 /// What a person's tier lets them hold (ADR-078 SD5). `None` is unlimited.
@@ -827,7 +835,9 @@ pub trait CredentialManagementService: Send + Sync {
     /// may not store at that scope (R14). A change of what the gateway dials
     /// (the name, the address or the template) lists the server's tools with
     /// the stored credential first (R7), and nothing is saved when the
-    /// listing is refused.
+    /// listing is refused. A scope that belongs to another tenant moves the
+    /// server there under its id, with its secret; only the person who added
+    /// a team's server, or an operator, makes it personal.
     async fn update_own_mcp_server(
         &self,
         actor: &CredentialActor,
@@ -2549,6 +2559,73 @@ fn user_credential_path(
     )
 }
 
+/// How long after it is prepared a move's copy of a secret is deleted when
+/// the move was not made: far longer than a move takes.
+const UNUSED_COPY_KEPT_MINUTES: i64 = 10;
+
+/// The right of a change that rests on no team's rows.
+const NO_TEAMS: MoveRight = MoveRight {
+    manager: None,
+    teams: Vec::new(),
+};
+
+/// The tenant a binding of `owner_user_id` is stored in at `scope`, when it
+/// is stored in `current` now (Zaru ADR-0085 S1): a team's binding in that
+/// team's tenant, and a personal one that lies in a team's tenant in its
+/// owner's own. Any other stays where it is.
+fn tenant_of_scope(
+    scope: &CredentialScope,
+    owner_user_id: &str,
+    current: &TenantId,
+) -> anyhow::Result<TenantId> {
+    Ok(match scope {
+        CredentialScope::Team { .. } => TenantId::new(crate::domain::own_mcp::scope_owner_id(
+            scope,
+            owner_user_id,
+            current,
+        ))?,
+        CredentialScope::Personal if current.is_team() => {
+            TenantId::for_consumer_user(owner_user_id)?
+        }
+        CredentialScope::Personal | CredentialScope::Tenant => current.clone(),
+    })
+}
+
+/// Whether `from`, given `scope` in the tenant `to`, leaves who has it now:
+/// a team's leaves the team at any scope but its tenant's, wherever its row
+/// lies; any other leaves when it changes tenant.
+fn leaves_its_holders(
+    from: &UserCredentialBinding,
+    scope: &CredentialScope,
+    to: &TenantId,
+) -> bool {
+    match from.scope {
+        CredentialScope::Team { .. } => *scope != CredentialScope::Tenant,
+        CredentialScope::Personal | CredentialScope::Tenant => *to != from.tenant_id,
+    }
+}
+
+/// The teams `from` leaves and enters when it is given `scope` in the tenant
+/// `to`, each once.
+fn teams_of_change(
+    from: &UserCredentialBinding,
+    scope: &CredentialScope,
+    to: &TenantId,
+) -> Vec<uuid::Uuid> {
+    let mut teams = Vec::new();
+    if let CredentialScope::Team { team_id } = &from.scope {
+        if leaves_its_holders(from, scope, to) {
+            teams.push(*team_id);
+        }
+    }
+    if let CredentialScope::Team { team_id } = scope {
+        if !teams.contains(team_id) {
+            teams.push(*team_id);
+        }
+    }
+    teams
+}
+
 /// The fields an execution token is kept under (AEGIS ADR-147 Update
 /// `execution-token-2026-10-17` X3).
 const EXECUTION_TOKEN_SECRET_FIELD: &str = "token";
@@ -2905,6 +2982,118 @@ impl StandardCredentialManagementService {
             .await
     }
 
+    /// Store `moved`, which is `from` changed and with another tenant, in
+    /// that tenant: its secret is copied to the new tenant's path, and then
+    /// the row changes and the old secret's delete is owed in one
+    /// transaction. Until that transaction stands, `from` and its secret are
+    /// untouched and work; a copy that is not used is deleted by the drain.
+    /// Answers the binding as it is stored, or `None` when `right` had ended
+    /// by the time the row was to change.
+    ///
+    /// It takes a binding of any type. Who may move it, the tier and what
+    /// else names the binding are the caller's to check first.
+    async fn move_to_tenant(
+        &self,
+        from: &UserCredentialBinding,
+        mut moved: UserCredentialBinding,
+        right: &MoveRight,
+    ) -> anyhow::Result<Option<UserCredentialBinding>> {
+        moved.secret_path = user_credential_path(&moved.tenant_id, &moved.owner_user_id, &moved.id);
+        let to = &moved.secret_path;
+        let due = Utc::now() + chrono::Duration::minutes(UNUSED_COPY_KEPT_MINUTES);
+        anyhow::ensure!(
+            self.repo.prepare_move(from, to, due).await?,
+            "credential binding {} was changed meanwhile, or its last move is still being cleaned up",
+            from.id
+        );
+        let made = match self.copy_secret(&from.secret_path, to).await {
+            Ok(()) => self.repo.move_binding(from, &moved, right).await,
+            Err(e) => Err(e),
+        };
+        let refused = match made {
+            Ok(MoveAnswer::Moved) => return Ok(Some(moved)),
+            Ok(MoveAnswer::RightEnded) => None,
+            Ok(MoveAnswer::Changed) => Some(anyhow!(
+                "credential binding {} was changed meanwhile",
+                from.id
+            )),
+            Err(e) => Some(e),
+        };
+        // Never delete the copy here: after a lost answer the move may stand,
+        // and then the copy is the secret. What is owed says which it is.
+        if let Err(e) = self.repo.abandon_move(to).await {
+            tracing::warn!(
+                binding = %from.id.0,
+                error = %e,
+                "a prepared move could not be given up; its copy is deleted when it falls due"
+            );
+        }
+        match refused {
+            Some(e) => Err(e),
+            None => Ok(None),
+        }
+    }
+
+    /// Copy every field of the secret at `from` to `to`, read from the store
+    /// itself: another node may have replaced it since this one cached it.
+    async fn copy_secret(&self, from: &SecretPath, to: &SecretPath) -> anyhow::Result<()> {
+        let context = AccessContext::system("aegis-credential-service");
+        let secret = self
+            .secrets
+            .read_secret_live(&from.effective_mount(), from.path(), &context)
+            .await?;
+        self.secrets
+            .write_secret(&to.effective_mount(), to.path(), secret, &context)
+            .await?;
+        Ok(())
+    }
+
+    /// Store `changed`, a binding that was last changed at `as_read` when it
+    /// was read, unless its row was changed or deleted since
+    /// ([`CredentialError::ChangedMeanwhile`]).
+    async fn save_change(
+        &self,
+        changed: &UserCredentialBinding,
+        as_read: chrono::DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        match self.repo.update(changed, as_read, &NO_TEAMS).await? {
+            MoveAnswer::Moved => Ok(()),
+            MoveAnswer::Changed | MoveAnswer::RightEnded => {
+                Err(CredentialError::ChangedMeanwhile.into())
+            }
+        }
+    }
+
+    /// [`Self::save_change`] of `binding`, whose value was just written at its
+    /// secret path. When that is refused because the row was moved or deleted
+    /// meanwhile, no row names that value any more, so its delete is owed.
+    async fn save_replaced(
+        &self,
+        binding: &UserCredentialBinding,
+        as_read: chrono::DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        let Err(refused) = self.save_change(binding, as_read).await else {
+            return Ok(());
+        };
+        match self
+            .repo
+            .owe_unnamed(&binding.id, &binding.secret_path)
+            .await
+        {
+            Ok(true) => tracing::warn!(
+                binding = %binding.id.0,
+                "a credential was moved or deleted while its value was replaced; the value written is deleted"
+            ),
+            Ok(false) => {}
+            Err(e) => tracing::error!(
+                binding = %binding.id.0,
+                error = %e,
+                "a replaced value could not be saved, and whether a row still names it is not known"
+            ),
+        }
+        Err(refused)
+    }
+
     /// AEGIS ADR-137 R10 (own-servers-antifragile (e)): the standing
     /// choices made on `binding`'s tools under its former name `from` now
     /// name its tools under its new name. A failure is the operator's to
@@ -3106,8 +3295,9 @@ impl StandardCredentialManagementService {
             tool_count: Some(tool_count),
             grounded_at: now,
         });
-        binding.updated_at = now;
-        self.repo.save(&binding).await?;
+        // No change of the server, so `updated_at` stays: an edit that is
+        // under way is not refused for it.
+        self.save_change(&binding, binding.updated_at).await?;
         Ok(binding)
     }
 
@@ -3221,6 +3411,66 @@ impl StandardCredentialManagementService {
         } else {
             Err(OwnMcpRefusal::Forbidden)
         }
+    }
+
+    /// Whether `actor` may give `from` the scope `scope`, which stores it in
+    /// the tenant `to`: they may hold the new scope, and a server that leaves
+    /// a team is taken out only by the person who added it, while they may
+    /// still hold the scope it has. Otherwise another administrator, or one
+    /// who was removed, leaves with a credential the team may have replaced.
+    /// Nobody moves a server into or out of a suspended team.
+    async fn may_change_scope(
+        &self,
+        actor: &CredentialActor,
+        from: &UserCredentialBinding,
+        scope: &CredentialScope,
+        to: &TenantId,
+    ) -> Result<(), crate::domain::own_mcp::OwnMcpRefusal> {
+        use crate::domain::own_mcp::{OwnMcpRefusal, ONLY_ITS_OWNER_MOVES_IT_OUT, TEAM_SUSPENDED};
+        self.may_hold_scope(actor, scope, &from.tenant_id).await?;
+        if leaves_its_holders(from, scope, to) {
+            let added_it = match actor {
+                CredentialActor::Operator { .. } => true,
+                CredentialActor::User { user_id, .. } => *user_id == from.owner_user_id,
+            };
+            if !added_it
+                || self
+                    .may_hold_scope(actor, &from.scope, &from.tenant_id)
+                    .await
+                    .is_err()
+            {
+                return Err(OwnMcpRefusal::Unprocessable(
+                    ONLY_ITS_OWNER_MOVES_IT_OUT.to_string(),
+                ));
+            }
+        }
+        let teams = teams_of_change(from, scope, to);
+        if !teams.is_empty()
+            && self
+                .repo
+                .any_team_suspended(&teams)
+                .await
+                .map_err(|_| OwnMcpRefusal::Unavailable)?
+        {
+            return Err(OwnMcpRefusal::Unprocessable(TEAM_SUSPENDED.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Whether `actor` may change how `binding` is used and with what: for
+    /// one shared with a team, who may hold that scope (ADR-158 R14), whoever
+    /// stored it. Any other binding is decided by [`Self::load_for`] alone.
+    async fn may_change_shared(
+        &self,
+        actor: &CredentialActor,
+        binding: &UserCredentialBinding,
+    ) -> Result<(), CredentialError> {
+        if !matches!(binding.scope, CredentialScope::Team { .. }) {
+            return Ok(());
+        }
+        self.may_hold_scope(actor, &binding.scope, &binding.tenant_id)
+            .await
+            .map_err(|_| CredentialError::TeamNotManaged)
     }
 
     /// List an own server's tools through the gateway (ADR-137 R6, R7):
@@ -3751,10 +4001,21 @@ impl StandardCredentialManagementService {
     }
 
     /// Mark `binding` `Expired` and publish [`CredentialEvent::CredentialExpired`].
+    /// One that was changed or deleted since it was read is left as it is.
     async fn expire(&self, mut binding: UserCredentialBinding) -> anyhow::Result<()> {
+        let as_read = binding.updated_at;
         binding.status = CredentialStatus::Expired;
         binding.updated_at = Utc::now();
-        self.repo.save(&binding).await?;
+        if let Err(e) = self.save_change(&binding, as_read).await {
+            if matches!(e.downcast_ref(), Some(CredentialError::ChangedMeanwhile)) {
+                tracing::info!(
+                    binding_id = %binding.id,
+                    "a binding was changed while its token was refreshed; it is not set Expired"
+                );
+                return Ok(());
+            }
+            return Err(e);
+        }
         tracing::warn!(
             binding_id = %binding.id,
             provider = %binding.provider,
@@ -4118,6 +4379,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         if !self.is_own_server(&binding) {
             return Err(OwnMcpRefusal::Unprocessable(NOT_AN_OWN_SERVER.to_string()));
         }
+        let from = binding.clone();
         let stored_url = binding.metadata.service_url.clone().unwrap_or_default();
         let name = cmd
             .name
@@ -4129,31 +4391,47 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .template
             .or_else(|| binding.metadata.credential_template.clone());
 
+        // The scope decides the tenant (Zaru ADR-0085 S1). Only a change of
+        // scope moves a server; any other edit leaves it where it is.
+        let mut tenant = binding.tenant_id.clone();
         if scope != binding.scope {
-            self.may_hold_scope(actor, &scope, &binding.tenant_id)
+            tenant = tenant_of_scope(&scope, &binding.owner_user_id, &binding.tenant_id)
+                .map_err(|_| OwnMcpRefusal::Unavailable)?;
+            self.may_change_scope(actor, &binding, &scope, &tenant)
                 .await?;
-            // Into a team, or out of one, the binding is counted anew. Between
-            // personal and tenant its person's count already holds it, and
-            // only a Free person's sharing is refused.
-            let held =
-                if shared_with_a_team(&binding) || matches!(scope, CredentialScope::Team { .. }) {
-                    self.hold_scope_to_tier(&binding.owner_user_id, &binding.tenant_id, &scope)
-                        .await
-                } else {
-                    self.refuse_sharing_on_free(&binding.tenant_id, &scope)
-                        .await
-                };
-            held.map_err(own_server_tier_refusal)?;
+            let moves = tenant != binding.tenant_id;
+            // A Free person shares nothing out of their own tenant.
+            self.refuse_sharing_on_free(&binding.tenant_id, &scope)
+                .await
+                .map_err(own_server_tier_refusal)?;
+            // Into a team, out of one, or into another tenant, the binding is
+            // counted anew, where it is going. Between personal and tenant in
+            // one tenant its person's count already holds it.
+            if moves
+                || shared_with_a_team(&binding)
+                || matches!(scope, CredentialScope::Team { .. })
+            {
+                self.hold_scope_to_tier(&binding.owner_user_id, &tenant, &scope)
+                    .await
+                    .map_err(own_server_tier_refusal)?;
+            }
+        }
+
+        // The name, the address and the template of a team's server are the
+        // team's; asked before the server is dialled with its credential.
+        let edits_settings = name != crate::domain::own_mcp::binding_own_name(&binding)
+            || url != stored_url
+            || template != binding.metadata.credential_template;
+        if edits_settings {
+            self.may_change_shared(actor, &from)
+                .await
+                .map_err(|e| OwnMcpRefusal::Unprocessable(e.to_string()))?;
         }
 
         let reserved = self.reserved_own_names();
         // N1 to N3: a new name or scope is a new family, checked as a store
         // checks it. A label alone changes no family and dials nothing (N5).
-        let owner = crate::domain::own_mcp::scope_owner_id(
-            &scope,
-            &binding.owner_user_id,
-            &binding.tenant_id,
-        );
+        let owner = crate::domain::own_mcp::scope_owner_id(&scope, &binding.owner_user_id, &tenant);
         let mut family =
             crate::domain::own_mcp::own_family(&name, &crate::domain::own_mcp::short_id(&owner));
         if family != binding.provider.as_str() {
@@ -4171,7 +4449,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
                     &name,
                     &scope,
                     &binding.owner_user_id,
-                    &binding.tenant_id,
+                    &tenant,
                     Some(&binding.id),
                 )
                 .await?;
@@ -4222,10 +4500,56 @@ impl CredentialManagementService for StandardCredentialManagementService {
         binding.metadata.reach = reach;
         binding.scope = scope;
         binding.updated_at = Utc::now();
-        self.repo
-            .save(&binding)
-            .await
-            .map_err(|_| OwnMcpRefusal::Unavailable)?;
+        // Listing the tools took as long as the server did; the right may
+        // have ended meanwhile.
+        if binding.scope != from.scope {
+            self.may_change_scope(actor, &from, &binding.scope, &tenant)
+                .await?;
+        }
+        if edits_settings {
+            self.may_change_shared(actor, &from)
+                .await
+                .map_err(|e| OwnMcpRefusal::Unprocessable(e.to_string()))?;
+        }
+        // A change of scope reads its right once more with the row's change,
+        // whether or not it changes the tenant.
+        let scope = binding.scope.clone();
+        let right = if scope == from.scope {
+            NO_TEAMS
+        } else {
+            MoveRight {
+                manager: match actor {
+                    CredentialActor::Operator { .. } => None,
+                    CredentialActor::User { user_id, .. } => Some(user_id.clone()),
+                },
+                teams: teams_of_change(&from, &scope, &tenant),
+            }
+        };
+        let stored = if tenant == binding.tenant_id {
+            let answer = self.repo.update(&binding, from.updated_at, &right).await;
+            match answer {
+                Ok(MoveAnswer::Moved) => Ok(Some(binding)),
+                Ok(MoveAnswer::RightEnded) => Ok(None),
+                Ok(MoveAnswer::Changed) => Err(CredentialError::ChangedMeanwhile.into()),
+                Err(e) => Err(e),
+            }
+        } else {
+            binding.tenant_id = tenant.clone();
+            self.move_to_tenant(&from, binding, &right).await
+        };
+        let stored = stored.map_err(|e| {
+            tracing::warn!(
+                binding = %from.id.0,
+                error = %e,
+                "a change of an own server could not be stored"
+            );
+            OwnMcpRefusal::Unavailable
+        })?;
+        let Some(binding) = stored else {
+            // Asked again, for the sentence that says which right ended.
+            self.may_change_scope(actor, &from, &scope, &tenant).await?;
+            return Err(OwnMcpRefusal::Unavailable);
+        };
         if let Some(from) = renamed_from {
             self.carry_standing_choices(&binding, &from).await;
         }
@@ -4883,11 +5207,12 @@ impl CredentialManagementService for StandardCredentialManagementService {
             )
             .await?;
 
+        let as_read = binding.updated_at;
         binding.secret_path = secret_path;
         binding.status = CredentialStatus::Active;
         binding.updated_at = Utc::now();
 
-        self.repo.save(&binding).await?;
+        self.save_replaced(&binding, as_read).await?;
         self.repo.delete_oauth_state(state).await?;
 
         self.event_bus
@@ -4916,6 +5241,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .load_for(actor, binding_id, BindingAccess::Manage)
             .await?;
 
+        self.may_change_shared(actor, &binding).await?;
+
         // An own MCP server's new token, or new secret JSON, lists the
         // server's tools before it is written, by the same rule as a store
         // (ADR-137 R7, ADR-158 R15); the stored value is kept on a refusal.
@@ -4934,6 +5261,9 @@ impl CredentialManagementService for StandardCredentialManagementService {
                     &[],
                 )
                 .await?;
+            // Listing the tools took as long as the server did; the right may
+            // have ended meanwhile.
+            self.may_change_shared(actor, &binding).await?;
             let reach = Self::server_reach(prepared.host, tools.len() as u32);
             let mut secret_data = HashMap::new();
             secret_data.insert("value".to_string(), new_value);
@@ -4945,9 +5275,10 @@ impl CredentialManagementService for StandardCredentialManagementService {
                     &AccessContext::system("aegis-credential-service"),
                 )
                 .await?;
+            let as_read = binding.updated_at;
             binding.metadata.reach = Some(reach);
             binding.updated_at = Utc::now();
-            self.repo.save(&binding).await?;
+            self.save_replaced(&binding, as_read).await?;
             self.event_bus
                 .publish_credential_event(CredentialEvent::CredentialRotated {
                     binding_id: *binding_id,
@@ -4967,6 +5298,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 &new_value,
             )
             .await?;
+        // Asked again: grounding the token took as long as the server did.
+        self.may_change_shared(actor, &binding).await?;
 
         let mut secret_data = HashMap::new();
         secret_data.insert("value".to_string(), new_value);
@@ -4979,9 +5312,10 @@ impl CredentialManagementService for StandardCredentialManagementService {
             )
             .await?;
         if reach.is_some() {
+            let as_read = binding.updated_at;
             binding.metadata.reach = reach;
             binding.updated_at = Utc::now();
-            self.repo.save(&binding).await?;
+            self.save_replaced(&binding, as_read).await?;
         }
 
         self.event_bus
@@ -5008,6 +5342,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .load_for(actor, binding_id, BindingAccess::Manage)
             .await?;
 
+        self.may_change_shared(actor, &binding).await?;
+
         if let CredentialScope::Team { team_id } = &binding.scope {
             // Shared with a team: the team's tier, whoever stored it.
             if self.tier_of_shared(*team_id).await? == Some(ZaruTier::Free) {
@@ -5023,8 +5359,9 @@ impl CredentialManagementService for StandardCredentialManagementService {
             )?;
         }
 
+        let as_read = binding.updated_at;
         let grant_id = binding.add_grant(target.clone(), granted_by.clone());
-        self.repo.save(&binding).await?;
+        self.save_change(&binding, as_read).await?;
 
         self.event_bus
             .publish_credential_event(CredentialEvent::CredentialGranted {
@@ -5051,11 +5388,14 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .load_for(actor, binding_id, BindingAccess::Manage)
             .await?;
 
+        self.may_change_shared(actor, &binding).await?;
+
+        let as_read = binding.updated_at;
         if !binding.revoke_grant(grant_id) {
             return Err(anyhow!("Grant not found: {}", grant_id));
         }
 
-        self.repo.save(&binding).await?;
+        self.save_change(&binding, as_read).await?;
 
         self.event_bus
             .publish_credential_event(CredentialEvent::CredentialGrantRevoked {
@@ -5081,9 +5421,10 @@ impl CredentialManagementService for StandardCredentialManagementService {
         let mut binding = self
             .load_for(actor, binding_id, BindingAccess::Manage)
             .await?;
+        let as_read = binding.updated_at;
         binding.metadata.label = label;
         binding.updated_at = Utc::now();
-        self.repo.save(&binding).await?;
+        self.save_change(&binding, as_read).await?;
         Ok(binding)
     }
 
@@ -5098,8 +5439,14 @@ impl CredentialManagementService for StandardCredentialManagementService {
 
         let tenant_id = binding.tenant_id.clone();
 
+        let as_read = binding.updated_at;
         binding.revoke();
-        self.repo.save(&binding).await?;
+        // A change made meanwhile does not keep the binding: the delete below
+        // takes the row whatever it holds, while it is still the actor's.
+        if self.repo.update(&binding, as_read, &NO_TEAMS).await? != MoveAnswer::Moved {
+            self.load_for(actor, binding_id, BindingAccess::Manage)
+                .await?;
+        }
 
         // Deleting the binding owes its secret's delete in the same
         // transaction (ADR-164, Update of 2026-12-10); a drain on any node
@@ -5280,8 +5627,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
             )
             .await?;
         binding.metadata.reach = reach;
-        binding.updated_at = Utc::now();
-        self.repo.save(&binding).await?;
+        // No change of the binding, so `updated_at` stays.
+        self.save_change(&binding, binding.updated_at).await?;
         Ok(binding)
     }
 }
@@ -6015,6 +6362,48 @@ mod tier_limit_tests {
             "not the tier refusal: {refused:?}"
         );
         assert_eq!(bindings.0.lock().unwrap().len(), 3, "the fourth was stored");
+    }
+
+    /// A team's server made personal is its person's own from then on, so
+    /// it is held to their tier (aegis-architecture ITEM-588).
+    #[tokio::test]
+    async fn a_team_server_made_personal_counts_as_its_persons_own_credential() {
+        let bindings = Arc::new(Bindings::default());
+        let service = free_person_at_the_cap(bindings.clone()).await;
+        let team_tenant = TenantId::new(format!("t-{TEAM}")).expect("a team's tenant");
+        let shared = {
+            let mut all = bindings.0.lock().unwrap();
+            let mut server = all[0].clone();
+            server.id = CredentialBindingId::new();
+            server.tenant_id = team_tenant.clone();
+            server.scope = CredentialScope::Team { team_id: TEAM };
+            server.provider = CredentialProvider::new("my-server-00000000");
+            server.metadata.service_url = Some("https://mcp.example.test/mcp".to_string());
+            all.push(server.clone());
+            server
+        };
+        let refused = service
+            .update_own_mcp_server(
+                &CredentialActor::User {
+                    user_id: PERSON.to_string(),
+                    tenant_id: team_tenant.clone(),
+                },
+                &shared.id,
+                UpdateOwnMcpServer {
+                    scope: Some(CredentialScope::Personal),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("a fourth credential on Free was made personal");
+        assert!(
+            matches!(refused, OwnMcpRefusal::TierLimit(_)),
+            "not the tier refusal: {refused:?}"
+        );
+        let kept = bindings.0.lock().unwrap();
+        let kept = kept.iter().find(|b| b.id == shared.id).expect("kept");
+        assert_eq!(kept.tenant_id, team_tenant);
+        assert_eq!(kept.scope, shared.scope);
     }
 
     #[tokio::test]

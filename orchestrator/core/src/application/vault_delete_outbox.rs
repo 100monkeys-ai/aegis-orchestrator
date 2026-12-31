@@ -8,9 +8,11 @@
 //! transaction (migration 077). [`VaultDeleteDrain`] runs on every node: it
 //! claims due rows (a claim is exclusive and leased, so two nodes never take
 //! the same row and a node that dies mid-way loses its claim when the lease
-//! runs out), deletes each in the vault, where an entry already gone is
-//! done, and removes the row only then. A failure keeps the row and retries
-//! it after a backoff that doubles up to [`MAX_BACKOFF`].
+//! runs out), renews its claim on each row directly before that row's delete,
+//! since a path can be in use again once another node has done it, deletes it
+//! in the vault, where an entry already gone is done, and removes the row only
+//! then. A failure keeps the row and retries it after a backoff that doubles
+//! up to [`MAX_BACKOFF`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +58,15 @@ pub trait VaultDeleteQueue: Send + Sync {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Vec<PendingVaultDelete>>;
+    /// Hold `node`'s claim on `id` for `lease` from `now` on. `false` when
+    /// the claim is lost: another node took the row, or it is done.
+    async fn renew(
+        &self,
+        id: Uuid,
+        node: &str,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<bool>;
     /// The vault confirmed: the row is removed.
     async fn complete(&self, id: Uuid) -> anyhow::Result<()>;
     /// Not done: kept, released, and due again at `next`.
@@ -128,7 +139,22 @@ impl VaultDeleteDrain {
             claimed: claimed.len(),
             ..Default::default()
         };
+        let started = std::time::Instant::now();
         for pending in claimed {
+            let at = now
+                + chrono::Duration::from_std(started.elapsed())
+                    .unwrap_or_else(|_| chrono::Duration::zero());
+            if !self
+                .queue
+                .renew(pending.id, &self.node, CLAIM_LEASE, at)
+                .await?
+            {
+                tracing::info!(
+                    id = %pending.id,
+                    "a claim on a vault delete was lost before the delete; it is left to the node that has it"
+                );
+                continue;
+            }
             match self.delete(&pending).await {
                 Ok(()) => {
                     self.queue.complete(pending.id).await?;

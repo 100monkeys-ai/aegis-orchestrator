@@ -185,6 +185,15 @@ impl VaultAuditRow {
         }
     }
 
+    /// The act also moved the binding here from the tenant `tenant_id`:
+    /// `after_state` names it as `moved_from_tenant_id`.
+    pub fn moved_from(mut self, tenant_id: &str) -> Self {
+        if let Some(state) = self.after_state.as_object_mut() {
+            state.insert("moved_from_tenant_id".to_string(), tenant_id.into());
+        }
+        self
+    }
+
     /// A row about the platform secret path `engine/path`.
     pub fn secret_path(
         actor_id: impl Into<String>,

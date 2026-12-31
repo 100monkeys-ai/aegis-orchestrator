@@ -22,10 +22,12 @@ use aegis_orchestrator_core::application::vault_delete_outbox::{
     VaultDeleteDrain, VaultDeleteQueue,
 };
 use aegis_orchestrator_core::domain::credential::{
-    CredentialBindingId, CredentialBindingRepository,
+    CredentialBindingId, CredentialBindingRepository, CredentialMetadata, CredentialProvider,
+    CredentialScope, CredentialStatus, CredentialType, GrantTarget, MoveAnswer, MoveRight,
+    UserCredentialBinding,
 };
 use aegis_orchestrator_core::domain::repository::TenantRepository;
-use aegis_orchestrator_core::domain::secrets::{SecretStore, SensitiveString};
+use aegis_orchestrator_core::domain::secrets::{SecretPath, SecretStore, SensitiveString};
 use aegis_orchestrator_core::domain::team::{TeamId, TeamRepository};
 use aegis_orchestrator_core::domain::tenancy::TenantStatus;
 use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -203,6 +205,408 @@ async fn deleting_an_owning_record_owes_its_secret_in_the_same_transaction() {
         .await
         .contains(&("tenant-acme/kv".into(), String::new(), true)));
 
+    db.remove().await;
+}
+
+const TEAM_TENANT: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+
+fn path_in(tenant: &TenantId, id: Uuid) -> SecretPath {
+    SecretPath::for_tenant(
+        tenant.clone(),
+        "kv",
+        format!("users/{}/sub-1/credentials/{id}", tenant.as_str()),
+    )
+}
+
+/// A team's own server with one grant, stored and read back.
+async fn a_teams_server(repo: &PostgresCredentialBindingRepository) -> UserCredentialBinding {
+    let tenant = TenantId::from_string(TEAM_TENANT).unwrap();
+    let id = Uuid::new_v4();
+    let mut binding = UserCredentialBinding {
+        id: CredentialBindingId(id),
+        owner_user_id: "sub-1".to_string(),
+        tenant_id: tenant.clone(),
+        credential_type: CredentialType::Secret,
+        provider: CredentialProvider::new("acme-465fa94f"),
+        secret_path: path_in(&tenant, id),
+        scope: CredentialScope::Team {
+            team_id: Uuid::parse_str(TEAM_TENANT.trim_start_matches("t-")).unwrap(),
+        },
+        status: CredentialStatus::Active,
+        metadata: CredentialMetadata {
+            label: "Acme".to_string(),
+            tags: None,
+            service_url: Some("https://mcp.example.test/mcp".to_string()),
+            external_account_id: None,
+            oauth_scopes: None,
+            mailbox: None,
+            reach: None,
+            calendar: None,
+            credential_template: None,
+        },
+        grants: Vec::new(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    binding.add_grant(GrantTarget::AllAgents, "sub-1".to_string());
+    repo.save(&binding).await.expect("store the team's server");
+    repo.find_by_id(&binding.id).await.unwrap().expect("stored")
+}
+
+/// A move that rests on no team's rows.
+const ANY: MoveRight = MoveRight {
+    manager: None,
+    teams: Vec::new(),
+};
+
+/// `from` as its owner's own, in their own tenant.
+fn made_personal(from: &UserCredentialBinding) -> UserCredentialBinding {
+    let tenant = TenantId::from_string(PERSON).unwrap();
+    let mut moved = from.clone();
+    moved.secret_path = path_in(&tenant, from.id.0);
+    moved.tenant_id = tenant;
+    moved.scope = CredentialScope::Personal;
+    moved.provider = CredentialProvider::new("acme-5b0d1c2e");
+    moved.updated_at = from.updated_at + chrono::Duration::seconds(1);
+    moved
+}
+
+/// aegis-architecture ITEM-588: the row changes tenant and path and the old
+/// secret's delete is owed in one transaction; until then the delete owed is
+/// the unused copy's.
+#[tokio::test]
+async fn a_moved_binding_owes_its_old_secret_and_keeps_its_id_and_grants() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let from = a_teams_server(&repo).await;
+    let moved = made_personal(&from);
+    let to = &moved.secret_path;
+    let due = Utc::now() + chrono::Duration::minutes(10);
+
+    assert!(repo.prepare_move(&from, to, due).await.unwrap());
+    assert_eq!(
+        db.owed().await,
+        vec![(REALM.into(), to.path().to_string(), false)]
+    );
+    let queue = PgVaultDeleteQueue::new(db.pool.clone());
+    let lease = Duration::from_secs(300);
+    assert!(
+        queue
+            .claim("node-a", 10, lease, Utc::now())
+            .await
+            .unwrap()
+            .is_empty(),
+        "a drain takes the copy while the move is under way"
+    );
+    // A second move to the same place waits for the first.
+    assert!(!repo.prepare_move(&from, to, due).await.unwrap());
+
+    assert_eq!(
+        repo.move_binding(&from, &moved, &ANY).await.unwrap(),
+        MoveAnswer::Moved
+    );
+    assert_eq!(
+        db.owed().await,
+        vec![(REALM.into(), from.secret_path.path().to_string(), false)]
+    );
+    let stored = repo.find_by_id(&from.id).await.unwrap().expect("kept");
+    assert_eq!(stored.tenant_id, moved.tenant_id);
+    assert_eq!(stored.scope, CredentialScope::Personal);
+    assert_eq!(stored.provider, moved.provider);
+    assert_eq!(stored.secret_path.path(), to.path());
+    assert_eq!(stored.created_at, from.created_at);
+    assert_eq!(stored.grants.len(), 1);
+    assert_eq!(stored.grants[0].id, from.grants[0].id);
+
+    // Who read the row before the move changes nothing, and owes no delete
+    // of the secret now in use.
+    assert!(!repo.prepare_move(&from, to, due).await.unwrap());
+    assert_eq!(
+        repo.move_binding(&from, &moved, &ANY).await.unwrap(),
+        MoveAnswer::Changed
+    );
+    assert_eq!(db.owed().await.len(), 1);
+    db.remove().await;
+}
+
+/// A change is stored, with its grants, only over the row as it was read: a
+/// row that was changed meanwhile keeps what it holds, and a deleted one stays
+/// gone.
+#[tokio::test]
+async fn a_change_is_stored_only_over_the_row_as_it_was_read() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let read = a_teams_server(&repo).await;
+    let mut first = read.clone();
+    first.metadata.service_url = Some("https://new.example.test/mcp".to_string());
+    first.grants.clear();
+    first.updated_at = read.updated_at + chrono::Duration::seconds(1);
+    let mut late = read.clone();
+    late.metadata.label = "Late".to_string();
+    late.updated_at = read.updated_at + chrono::Duration::seconds(2);
+    let mut elsewhere = late.clone();
+    elsewhere.tenant_id = TenantId::from_string(PERSON).unwrap();
+
+    assert_eq!(
+        repo.update(&first, read.updated_at, &ANY).await.unwrap(),
+        MoveAnswer::Moved
+    );
+    assert_eq!(
+        repo.update(&late, read.updated_at, &ANY).await.unwrap(),
+        MoveAnswer::Changed
+    );
+    assert_eq!(
+        repo.update(&elsewhere, first.updated_at, &ANY)
+            .await
+            .unwrap(),
+        MoveAnswer::Changed,
+        "stored over another tenant's row"
+    );
+    let kept = repo.find_by_id(&read.id).await.unwrap().expect("kept");
+    assert_eq!(kept.metadata.service_url, first.metadata.service_url);
+    assert_eq!(kept.metadata.label, read.metadata.label);
+    assert_eq!(kept.tenant_id, read.tenant_id);
+    assert_eq!(kept.updated_at, first.updated_at);
+    assert!(kept.grants.is_empty(), "the late copy's grants came back");
+
+    repo.delete(&read.id).await.unwrap();
+    assert_eq!(
+        repo.update(&late, first.updated_at, &ANY).await.unwrap(),
+        MoveAnswer::Changed
+    );
+    assert!(repo.find_by_id(&read.id).await.unwrap().is_none());
+    db.remove().await;
+}
+
+/// The right is read in the transaction of the move, and of a change within
+/// one tenant: once a role or a membership has ended, or the team is
+/// suspended, nothing changes.
+#[tokio::test]
+async fn a_move_is_made_only_while_its_right_holds() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let from = a_teams_server(&repo).await;
+    let moved = made_personal(&from);
+    let team = Uuid::parse_str(TEAM_TENANT.trim_start_matches("t-")).unwrap();
+    sqlx::query(
+        "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+         VALUES ($1, 'Team', 'zaru-consumer', 'tenant-zaru-consumer')",
+    )
+    .bind(TEAM_TENANT)
+    .execute(&db.pool)
+    .await
+    .expect("insert the team's tenant");
+    sqlx::query(
+        "INSERT INTO teams (id, slug, display_name, owner_user_id, tier, tenant_id) \
+         VALUES ($1, $2, 'Infra', 'sub-1', 'business', $2)",
+    )
+    .bind(team)
+    .bind(TEAM_TENANT)
+    .execute(&db.pool)
+    .await
+    .expect("insert the team");
+    sqlx::query(
+        "INSERT INTO team_memberships (team_id, user_id, role, status) \
+         VALUES ($1, 'sub-1', 'admin', 'active')",
+    )
+    .bind(team)
+    .execute(&db.pool)
+    .await
+    .expect("insert the membership");
+    let right = MoveRight {
+        manager: Some("sub-1".to_string()),
+        teams: vec![team],
+    };
+    let due = Utc::now() + chrono::Duration::minutes(10);
+    assert!(repo
+        .prepare_move(&from, &moved.secret_path, due)
+        .await
+        .unwrap());
+
+    let mut in_place = from.clone();
+    in_place.scope = CredentialScope::Personal;
+    in_place.updated_at = from.updated_at + chrono::Duration::seconds(1);
+
+    for (role, membership, status) in [
+        ("member", "active", "active"),
+        ("admin", "revoked", "active"),
+        ("admin", "active", "suspended"),
+    ] {
+        let case = format!("{role} {membership} in a team that is {status}");
+        sqlx::query("UPDATE team_memberships SET role = $2, status = $3 WHERE team_id = $1")
+            .bind(team)
+            .bind(role)
+            .bind(membership)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE teams SET status = $2 WHERE id = $1")
+            .bind(team)
+            .bind(status)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.move_binding(&from, &moved, &right).await.unwrap(),
+            MoveAnswer::RightEnded,
+            "{case}"
+        );
+        assert_eq!(
+            repo.update(&in_place, from.updated_at, &right)
+                .await
+                .unwrap(),
+            MoveAnswer::RightEnded,
+            "in place: {case}"
+        );
+        assert_eq!(
+            repo.any_team_suspended(&[team]).await.unwrap(),
+            status == "suspended",
+            "{case}"
+        );
+        let kept = repo.find_by_id(&from.id).await.unwrap().expect("kept");
+        assert_eq!(kept.tenant_id, from.tenant_id, "{case}");
+        assert_eq!(
+            db.owed().await,
+            vec![(REALM.into(), moved.secret_path.path().to_string(), false)],
+            "{case}"
+        );
+    }
+
+    sqlx::query("UPDATE teams SET status = 'active' WHERE id = $1")
+        .bind(team)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.move_binding(&from, &moved, &right).await.unwrap(),
+        MoveAnswer::Moved
+    );
+    db.remove().await;
+}
+
+#[tokio::test]
+async fn a_move_that_is_not_made_leaves_the_row_and_deletes_only_the_copy() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let from = a_teams_server(&repo).await;
+    let moved = made_personal(&from);
+    let to = &moved.secret_path;
+    let due = Utc::now() + chrono::Duration::minutes(10);
+
+    // Not prepared: nothing holds the place, so nothing moves.
+    assert_eq!(
+        repo.move_binding(&from, &moved, &ANY).await.unwrap(),
+        MoveAnswer::Changed
+    );
+    assert!(db.owed().await.is_empty());
+
+    // Given up: the copy is due at once, and no longer moved to.
+    assert!(repo.prepare_move(&from, to, due).await.unwrap());
+    repo.abandon_move(to).await.unwrap();
+    let queue = PgVaultDeleteQueue::new(db.pool.clone());
+    let claimed = queue
+        .claim(
+            "node-a",
+            10,
+            Duration::from_secs(300),
+            Utc::now() + chrono::Duration::seconds(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].path, to.path());
+    assert_eq!(
+        repo.move_binding(&from, &moved, &ANY).await.unwrap(),
+        MoveAnswer::Changed,
+        "moved onto a copy that a drain is deleting"
+    );
+
+    let kept = repo.find_by_id(&from.id).await.unwrap().expect("kept");
+    assert_eq!(kept.tenant_id, from.tenant_id);
+    assert_eq!(kept.scope, from.scope);
+    assert_eq!(kept.secret_path.path(), from.secret_path.path());
+    db.remove().await;
+}
+
+/// A value written for a binding whose row was moved meanwhile lies where no
+/// row names it: its delete is owed. One that the row names is kept.
+#[tokio::test]
+async fn a_value_that_no_row_names_is_owed_a_delete() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let from = a_teams_server(&repo).await;
+    let old = &from.secret_path;
+    assert!(!repo.owe_unnamed(&from.id, old).await.unwrap());
+    assert!(db.owed().await.is_empty());
+
+    let moved = made_personal(&from);
+    let due = Utc::now() + chrono::Duration::minutes(10);
+    assert!(repo
+        .prepare_move(&from, &moved.secret_path, due)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.move_binding(&from, &moved, &ANY).await.unwrap(),
+        MoveAnswer::Moved
+    );
+    // The old secret's delete is done before the value is written there.
+    sqlx::query("DELETE FROM pending_vault_deletes")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let owed = vec![(REALM.to_string(), old.path().to_string(), false)];
+    assert!(repo.owe_unnamed(&from.id, old).await.unwrap());
+    assert_eq!(db.owed().await, owed);
+    assert!(!repo
+        .owe_unnamed(&from.id, &moved.secret_path)
+        .await
+        .unwrap());
+    assert_eq!(db.owed().await, owed);
+    db.remove().await;
+}
+
+#[tokio::test]
+async fn a_claim_is_renewed_only_by_the_node_that_still_has_it() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    sqlx::query("INSERT INTO pending_vault_deletes (mount, path) VALUES ($1, 'users/x')")
+        .bind(REALM)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let queue = PgVaultDeleteQueue::new(db.pool.clone());
+    let lease = Duration::from_secs(300);
+    let now = Utc::now() + chrono::Duration::seconds(5);
+    let id = queue.claim("node-a", 1, lease, now).await.unwrap()[0].id;
+
+    // Renewed, it holds past the first lease.
+    let later = now + chrono::Duration::seconds(200);
+    assert!(queue.renew(id, "node-a", lease, later).await.unwrap());
+    let first_lease_over = now + chrono::Duration::seconds(301);
+    let taken = queue.claim("node-b", 1, lease, first_lease_over).await;
+    assert!(taken.unwrap().is_empty());
+
+    // Lapsed and taken by another node, it is lost.
+    let lapsed = later + chrono::Duration::seconds(301);
+    let taken = queue.claim("node-b", 1, lease, lapsed).await.unwrap();
+    assert_eq!(taken.len(), 1);
+    assert!(!queue.renew(id, "node-a", lease, lapsed).await.unwrap());
+    assert!(queue.renew(id, "node-b", lease, lapsed).await.unwrap());
+
+    queue.complete(id).await.unwrap();
+    assert!(!queue.renew(id, "node-b", lease, lapsed).await.unwrap());
     db.remove().await;
 }
 

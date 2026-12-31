@@ -190,8 +190,10 @@ fn credential_actor(
 /// gateway could not be reached; 422 `not_a_remote_server_binding` for an
 /// introspection of a binding that is not to a remote server; 403
 /// `tier_limit` for a credential or connection the person's tier does not
-/// allow (ADR-078 SD5); 403 `scope_not_held` for one shared with a team the
-/// person does not manage (ADR-158 R14).
+/// allow (ADR-078 SD5); 403 `scope_not_held` for one to be shared, or shared
+/// already, with a team the person does not manage (ADR-158 R14); 409
+/// `changed_meanwhile` for a change of a binding that was changed or deleted
+/// since it was read.
 fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
     if let Some(refusal) =
         e.downcast_ref::<aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal>()
@@ -225,9 +227,13 @@ fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
             StatusCode::FORBIDDEN,
             json!({"error": "tier_limit", "message": message}),
         ),
-        CredentialError::ScopeNotHeld => (
+        CredentialError::ScopeNotHeld | CredentialError::TeamNotManaged => (
             StatusCode::FORBIDDEN,
             json!({"error": "scope_not_held", "message": message}),
+        ),
+        CredentialError::ChangedMeanwhile => (
+            StatusCode::CONFLICT,
+            json!({"error": "changed_meanwhile", "message": message}),
         ),
         _ => return None,
     };
@@ -1121,6 +1127,19 @@ pub(crate) async fn update_own_mcp_server_handler(
         && scope.is_none()
         && payload.credential_template.is_none();
     let new_label = payload.label.clone();
+    // A changed scope can move the server; the row then names both tenants,
+    // so nothing is changed while the one it is in cannot be read.
+    let before = match scope {
+        Some(_) => match svc.get_binding(&actor, &binding_id).await {
+            Ok(before) => before,
+            Err(_) => {
+                return own_mcp_refusal_answer(
+                    &aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal::Unavailable,
+                )
+            }
+        },
+        None => None,
+    };
     match svc
         .update_own_mcp_server(
             &actor,
@@ -1136,16 +1155,16 @@ pub(crate) async fn update_own_mcp_server_handler(
         .await
     {
         Ok(binding) => {
-            append_after_act(
-                state.audit.as_ref(),
-                VaultAuditRow::binding(
-                    sub,
-                    VaultAction::BindingStored,
-                    binding.id,
-                    &lifecycle_state(actor_caller(&actor), Some(&binding)),
-                ),
-            )
-            .await;
+            let mut row = VaultAuditRow::binding(
+                sub,
+                VaultAction::BindingStored,
+                binding.id,
+                &lifecycle_state(actor_caller(&actor), Some(&binding)),
+            );
+            if let Some(before) = before.filter(|b| b.tenant_id != binding.tenant_id) {
+                row = row.moved_from(before.tenant_id.as_str());
+            }
+            append_after_act(state.audit.as_ref(), row).await;
             (StatusCode::OK, Json(own_mcp_binding_body(&binding))).into_response()
         }
         Err(aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal::Unprocessable(sentence))
@@ -1282,6 +1301,11 @@ fn own_mcp_binding_body(
     if let Some(team_id) = team_id {
         body.insert("team_id".to_string(), serde_json::Value::String(team_id));
     }
+    // The workspace the server is in now (Zaru ADR-0085 S4).
+    body.insert(
+        "tenant_id".to_string(),
+        serde_json::Value::String(binding.tenant_id.as_str().to_string()),
+    );
     body.insert("metadata".to_string(), serde_json::Value::Object(metadata));
     serde_json::Value::Object(body)
 }
@@ -2733,11 +2757,30 @@ mod tests {
 
     #[derive(Default)]
     pub(super) struct InMemoryBindings {
+        /// The next read by id fails.
+        pub(super) unreadable: std::sync::atomic::AtomicBool,
         rows: RwLock<HashMap<CredentialBindingId, UserCredentialBinding>>,
     }
 
     #[async_trait::async_trait]
     impl CredentialBindingRepository for InMemoryBindings {
+        async fn prepare_move(
+            &self,
+            _from: &UserCredentialBinding,
+            _to: &aegis_orchestrator_core::domain::secrets::SecretPath,
+            _due: DateTime<Utc>,
+        ) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn move_binding(
+            &self,
+            _from: &UserCredentialBinding,
+            moved: &UserCredentialBinding,
+            _right: &aegis_orchestrator_core::domain::credential::MoveRight,
+        ) -> anyhow::Result<aegis_orchestrator_core::domain::credential::MoveAnswer> {
+            self.rows.write().await.insert(moved.id, moved.clone());
+            Ok(aegis_orchestrator_core::domain::credential::MoveAnswer::Moved)
+        }
         async fn save(&self, binding: &UserCredentialBinding) -> anyhow::Result<()> {
             self.rows.write().await.insert(binding.id, binding.clone());
             Ok(())
@@ -2746,6 +2789,10 @@ mod tests {
             &self,
             id: &CredentialBindingId,
         ) -> anyhow::Result<Option<UserCredentialBinding>> {
+            let unreadable = self
+                .unreadable
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            anyhow::ensure!(!unreadable, "no database");
             Ok(self.rows.read().await.get(id).cloned())
         }
         async fn find_by_owner(
@@ -5579,6 +5626,7 @@ mod own_mcp_route_tests {
         /// Holds the listing the service keeps only weakly.
         _listing: Arc<dyn OwnMcpListing>,
         team: Team,
+        audit: Arc<InMemoryVaultAuditSink>,
     }
 
     /// One team, `ADMIN` its admin and `MEMBER` a member; `OUTSIDER`
@@ -5626,7 +5674,7 @@ mod own_mcp_route_tests {
         })
         .merge(credentials_api_keys_router(CredentialsApiKeysState {
             credential_service: Some(dyn_service),
-            audit,
+            audit: audit.clone(),
         }));
         let rows = vec![
             ("admin-token", consumer(ADMIN), SCOPES),
@@ -5647,6 +5695,7 @@ mod own_mcp_route_tests {
             listing,
             _listing: listing_dyn,
             team,
+            audit,
         }
     }
 
@@ -5915,6 +5964,102 @@ mod own_mcp_route_tests {
         assert_eq!(status, 200, "{answer}");
         assert_eq!(answer["scope"], "tenant");
         assert_eq!(row(&vault, &admins).await.scope, CredentialScope::Tenant);
+    }
+
+    /// aegis-architecture ITEM-588: a changed scope moves the server, and
+    /// the row of that edit names both workspaces.
+    #[tokio::test]
+    async fn a_moved_servers_audit_row_names_the_workspace_it_came_from() {
+        let vault = vault().await;
+        let id = added(&vault, "admin-token", None, "acme").await;
+        let path = format!("/v1/credentials/{id}");
+        let own = TenantId::for_consumer_user(ADMIN).unwrap();
+
+        let edits = [
+            (json!({"label": "Renamed"}), &own, None),
+            (
+                json!({"scope": "team", "team_id": vault.team.id.0}),
+                &vault.team.tenant_id,
+                Some(own.as_str()),
+            ),
+        ];
+        for (body, tenant, moved_from) in edits {
+            let (status, answer) = call(
+                &vault,
+                Method::PATCH,
+                &path,
+                Some(body.clone()),
+                "admin-token",
+                None,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}: {answer}");
+            assert_eq!(&row(&vault, &id).await.tenant_id, tenant, "{body}");
+            let rows = vault.audit.rows().await;
+            let state = &rows.last().expect("an audit row").after_state;
+            assert_eq!(state["tenant_id"], tenant.as_str(), "{body}");
+            assert_eq!(
+                state.get("moved_from_tenant_id").and_then(Value::as_str),
+                moved_from,
+                "{body}"
+            );
+        }
+    }
+
+    /// The answer says where the server is, so that a client need not infer
+    /// it from what it sent.
+    #[tokio::test]
+    async fn an_edit_answers_the_workspace_the_server_is_in() {
+        let vault = vault().await;
+        let id = added(&vault, "admin-token", None, "acme").await;
+        let own = TenantId::for_consumer_user(ADMIN).unwrap();
+        for (body, tenant) in [
+            (json!({"label": "Renamed"}), &own),
+            (
+                json!({"scope": "team", "team_id": vault.team.id.0}),
+                &vault.team.tenant_id,
+            ),
+        ] {
+            let (status, answer) = call(
+                &vault,
+                Method::PATCH,
+                &format!("/v1/credentials/{id}"),
+                Some(body.clone()),
+                "admin-token",
+                None,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}: {answer}");
+            assert_eq!(answer["tenant_id"], tenant.as_str(), "{body}");
+        }
+    }
+
+    /// A change of scope whose audit row could not say where the server came
+    /// from is not begun.
+    #[tokio::test]
+    async fn a_scope_is_not_changed_while_the_servers_workspace_cannot_be_read() {
+        let vault = vault().await;
+        let id = added(&vault, "admin-token", None, "acme").await;
+        let own = TenantId::for_consumer_user(ADMIN).unwrap();
+        let rows = vault.audit.rows().await.len();
+        vault
+            .bindings
+            .unreadable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let (status, answer) = call(
+            &vault,
+            Method::PATCH,
+            &format!("/v1/credentials/{id}"),
+            Some(json!({"scope": "team", "team_id": vault.team.id.0})),
+            "admin-token",
+            None,
+        )
+        .await;
+
+        assert_eq!(status, 503, "{answer}");
+        assert_eq!(row(&vault, &id).await.tenant_id, own);
+        assert_eq!(vault.audit.rows().await.len(), rows);
     }
 
     #[tokio::test]

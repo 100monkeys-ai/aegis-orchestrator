@@ -502,6 +502,32 @@ impl UserCredentialBinding {
     }
 }
 
+/// What must hold when a binding's move or other change is written, read in
+/// that write's own transaction: a right that was asked before the secret was
+/// copied, or before a server was dialled, may have ended since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveRight {
+    /// Who must be an active owner or admin of each of `teams`; `None` for
+    /// an operator, who manages any binding (ADR-073).
+    pub manager: Option<String>,
+    /// The teams the binding leaves and enters, each once. Each must be
+    /// active.
+    pub teams: Vec<Uuid>,
+}
+
+/// The answer of [`CredentialBindingRepository::move_binding`] and of
+/// [`CredentialBindingRepository::update`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveAnswer {
+    /// The binding is stored as given; a moved one in its new tenant.
+    Moved,
+    /// Nothing changed: the binding is no longer stored as it was read, or
+    /// the delete at the new path has begun.
+    Changed,
+    /// Nothing changed: the [`MoveRight`] no longer holds.
+    RightEnded,
+}
+
 // ============================================================================
 // Repository Trait
 // ============================================================================
@@ -513,7 +539,34 @@ impl UserCredentialBinding {
 #[async_trait]
 pub trait CredentialBindingRepository: Send + Sync {
     /// Upsert a [`UserCredentialBinding`] (insert or update by primary key).
+    /// It writes over whatever the row holds, so it is for a binding that is
+    /// new; a change of one that was read is [`Self::update`].
     async fn save(&self, binding: &UserCredentialBinding) -> anyhow::Result<()>;
+
+    /// Store `changed`, with its grants, over the row of its id and tenant as
+    /// it was read, when it was last changed at `as_read`. A row that was
+    /// changed since keeps what it holds, and one that was deleted stays
+    /// gone: both are [`MoveAnswer::Changed`]. `right` is read in the same
+    /// transaction.
+    ///
+    /// The default compares and saves in two steps and reads no `right`,
+    /// which is enough for an in-memory repository that nobody else writes.
+    async fn update(
+        &self,
+        changed: &UserCredentialBinding,
+        as_read: DateTime<Utc>,
+        _right: &MoveRight,
+    ) -> anyhow::Result<MoveAnswer> {
+        let stands = self
+            .find_by_id(&changed.id)
+            .await?
+            .is_some_and(|row| row.tenant_id == changed.tenant_id && row.updated_at == as_read);
+        if !stands {
+            return Ok(MoveAnswer::Changed);
+        }
+        self.save(changed).await?;
+        Ok(MoveAnswer::Moved)
+    }
 
     /// Load a binding by its aggregate id, or `None` if not found.
     async fn find_by_id(
@@ -568,6 +621,61 @@ pub trait CredentialBindingRepository: Send + Sync {
 
     /// Permanently delete a binding and all its grants.
     async fn delete(&self, id: &CredentialBindingId) -> anyhow::Result<()>;
+
+    /// Before `from`'s secret is copied to `to`: owe the delete of `to`, due
+    /// at `due`, so a copy that is written and never used is deleted.
+    /// `false`, with nothing written, when `from` is no longer stored as it
+    /// was read, or when a delete at `to` is already owed and could still
+    /// take the copy.
+    ///
+    /// The default refuses, so an in-memory repository that has not grown
+    /// the move moves nothing.
+    async fn prepare_move(
+        &self,
+        _from: &UserCredentialBinding,
+        _to: &SecretPath,
+        _due: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("this repository moves no credential binding")
+    }
+
+    /// Store `moved`, which is `from` under the same id in another tenant and
+    /// at the secret path given to [`Self::prepare_move`]. In one
+    /// transaction `right` is read, the row changes, the delete owed at the
+    /// new path is taken back and the delete of `from`'s secret is owed. The
+    /// grants stay.
+    async fn move_binding(
+        &self,
+        _from: &UserCredentialBinding,
+        _moved: &UserCredentialBinding,
+        _right: &MoveRight,
+    ) -> anyhow::Result<MoveAnswer> {
+        anyhow::bail!("this repository moves no credential binding")
+    }
+
+    /// Whether any of `teams` is suspended. The default is none, for an
+    /// in-memory repository that knows no teams.
+    async fn any_team_suspended(&self, _teams: &[Uuid]) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// The move prepared to `to` was not made: the delete owed there, if it
+    /// is still owed, is due now.
+    async fn abandon_move(&self, _to: &SecretPath) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Owe the delete of the secret at `at`, written for the binding `id`,
+    /// unless that binding's row names it: the row was moved or deleted
+    /// between reading it and writing the secret. Whether a delete is owed
+    /// there now.
+    async fn owe_unnamed(
+        &self,
+        _id: &CredentialBindingId,
+        _at: &SecretPath,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("this repository owes no vault delete")
+    }
 
     // -----------------------------------------------------------------------
     // OAuth pending state management

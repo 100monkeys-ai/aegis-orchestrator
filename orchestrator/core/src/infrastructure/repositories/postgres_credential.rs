@@ -21,13 +21,14 @@
 use crate::domain::credential::{
     CredentialBindingId, CredentialBindingRepository, CredentialGrant, CredentialGrantId,
     CredentialMetadata, CredentialProvider, CredentialScope, CredentialStatus, CredentialType,
-    GrantTarget, OAuthPendingState, UserCredentialBinding,
+    GrantTarget, MoveAnswer, MoveRight, OAuthPendingState, UserCredentialBinding,
 };
 use crate::domain::secrets::SecretPath;
 use crate::domain::shared_kernel::{AgentId, TenantId};
+use crate::domain::team::MembershipRole;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::postgres::PgPool;
+use sqlx::postgres::{PgConnection, PgPool};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -113,6 +114,15 @@ impl PostgresCredentialBindingRepository {
 // ============================================================================
 // Mapping helpers
 // ============================================================================
+
+/// A scope as the columns `scope` and `scope_team_id` hold it.
+fn scope_to_db(scope: &CredentialScope) -> (&'static str, Option<Uuid>) {
+    match scope {
+        CredentialScope::Personal => ("personal", None),
+        CredentialScope::Team { team_id } => ("team", Some(*team_id)),
+        CredentialScope::Tenant => ("tenant", None),
+    }
+}
 
 fn credential_type_to_str(ct: &CredentialType) -> &'static str {
     match ct {
@@ -322,6 +332,89 @@ fn hydrate_grant(row: &sqlx::postgres::PgRow) -> anyhow::Result<CredentialGrant>
     })
 }
 
+/// `value` as the JSON column `column` holds it.
+fn to_json<T: serde::Serialize>(
+    column: &str,
+    value: Option<&T>,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    value
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("Failed to encode {column}: {e}"))
+}
+
+/// Replace the stored grants of `binding` by the ones it has.
+async fn replace_grants(
+    conn: &mut PgConnection,
+    binding: &UserCredentialBinding,
+) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM credential_grants WHERE binding_id = $1")
+        .bind(binding.id.0)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to delete grants for binding {}: {e}", binding.id))?;
+    for grant in &binding.grants {
+        let (target_type, target_value) = grant_target_to_db(&grant.target);
+        sqlx::query(
+            r#"
+            INSERT INTO credential_grants (id, binding_id, target_type, target_value, granted_at, granted_by)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            "#,
+        )
+        .bind(grant.id.0)
+        .bind(binding.id.0)
+        .bind(&target_type)
+        .bind(&target_value)
+        .bind(grant.granted_at)
+        .bind(&grant.granted_by)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to insert grant {} for binding {}: {e}",
+                grant.id,
+                binding.id
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Whether `right` holds, its rows locked until the caller's transaction
+/// ends: a team that is being suspended, or a role that is being taken away,
+/// waits for the move or is seen by it.
+async fn right_stands(conn: &mut PgConnection, right: &MoveRight) -> Result<bool, sqlx::Error> {
+    if right.teams.is_empty() {
+        return Ok(true);
+    }
+    let active = sqlx::query(
+        "SELECT id FROM teams WHERE id = ANY($1) AND status = 'active' ORDER BY id FOR SHARE",
+    )
+    .bind(&right.teams)
+    .fetch_all(&mut *conn)
+    .await?;
+    if active.len() != right.teams.len() {
+        return Ok(false);
+    }
+    let Some(person) = &right.manager else {
+        return Ok(true);
+    };
+    let roles: Vec<String> = sqlx::query_scalar(
+        "SELECT role FROM team_memberships \
+         WHERE team_id = ANY($1) AND user_id = $2 AND status = 'active' \
+         ORDER BY team_id FOR SHARE",
+    )
+    .bind(&right.teams)
+    .bind(person)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(roles.len() == right.teams.len()
+        && roles.iter().all(|role| {
+            role.parse::<MembershipRole>()
+                .is_ok_and(|role| role.can_manage_membership())
+        }))
+}
+
 // ============================================================================
 // Repository implementation
 // ============================================================================
@@ -333,11 +426,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
     // -----------------------------------------------------------------------
 
     async fn save(&self, binding: &UserCredentialBinding) -> anyhow::Result<()> {
-        let (scope_str, scope_team_id): (&str, Option<Uuid>) = match &binding.scope {
-            CredentialScope::Personal => ("personal", None),
-            CredentialScope::Team { team_id } => ("team", Some(*team_id)),
-            CredentialScope::Tenant => ("tenant", None),
-        };
+        let (scope_str, scope_team_id) = scope_to_db(&binding.scope);
         let mailbox_settings: Option<serde_json::Value> = binding
             .metadata
             .mailbox
@@ -430,39 +519,10 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
             binding.tenant_id.as_str()
         );
 
-        // Replace grants: DELETE existing rows then INSERT the current set.
-        sqlx::query("DELETE FROM credential_grants WHERE binding_id = $1")
-            .bind(binding.id.0)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("Failed to delete grants for binding {}: {e}", binding.id)
-            })?;
-
-        for grant in &binding.grants {
-            let (target_type, target_value) = grant_target_to_db(&grant.target);
-            sqlx::query(
-                r#"
-                INSERT INTO credential_grants (id, binding_id, target_type, target_value, granted_at, granted_by)
-                VALUES ($1, $2, $3, $4, $5, $6)
-                "#,
-            )
-            .bind(grant.id.0)
-            .bind(binding.id.0)
-            .bind(&target_type)
-            .bind(&target_value)
-            .bind(grant.granted_at)
-            .bind(&grant.granted_by)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to insert grant {} for binding {}: {e}",
-                    grant.id,
-                    binding.id
-                )
-            })?;
-        }
+        let mut conn = self.pool.acquire().await.map_err(|e| {
+            anyhow::anyhow!("Failed to save the grants of binding {}: {e}", binding.id)
+        })?;
+        replace_grants(&mut conn, binding).await?;
 
         Ok(())
     }
@@ -657,6 +717,273 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         }
         tx.commit().await.map_err(failed)?;
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // update (aegis-architecture ITEM-588)
+    // -----------------------------------------------------------------------
+
+    async fn update(
+        &self,
+        changed: &UserCredentialBinding,
+        as_read: DateTime<Utc>,
+        right: &MoveRight,
+    ) -> anyhow::Result<MoveAnswer> {
+        let id = changed.id;
+        let failed =
+            |e: sqlx::Error| anyhow::anyhow!("Failed to update credential binding {id}: {e}");
+        let (scope, scope_team_id) = scope_to_db(&changed.scope);
+        let metadata = &changed.metadata;
+        let mailbox_settings = to_json("mailbox_settings", metadata.mailbox.as_ref())?;
+        let reach = to_json("reach", metadata.reach.as_ref())?;
+        let calendar_settings = to_json("calendar_settings", metadata.calendar.as_ref())?;
+        let credential_template =
+            to_json("credential_template", metadata.credential_template.as_ref())?;
+
+        // A transaction that is not committed below is rolled back on drop.
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        if !right_stands(&mut tx, right).await.map_err(failed)? {
+            return Ok(MoveAnswer::RightEnded);
+        }
+        let row = sqlx::query(
+            r#"
+            UPDATE credential_bindings SET
+                credential_type     = $4,
+                provider            = $5,
+                label               = $6,
+                secret_path         = $7,
+                scope               = $8,
+                scope_team_id       = $9,
+                status              = $10,
+                oauth_scopes        = $11,
+                external_account_id = $12,
+                service_url         = $13,
+                tags                = $14,
+                updated_at          = $15,
+                mailbox_settings    = $16,
+                reach               = $17,
+                calendar_settings   = $18,
+                credential_template = $19
+            WHERE id = $1 AND tenant_id = $2 AND updated_at = $3
+            "#,
+        )
+        .bind(id.0)
+        .bind(changed.tenant_id.as_str())
+        .bind(as_read)
+        .bind(credential_type_to_str(&changed.credential_type))
+        .bind(provider_to_str(&changed.provider))
+        .bind(&metadata.label)
+        .bind(changed.secret_path.path())
+        .bind(scope)
+        .bind(scope_team_id)
+        .bind(status_to_str(&changed.status))
+        .bind(metadata.oauth_scopes.as_deref())
+        .bind(metadata.external_account_id.as_deref())
+        .bind(metadata.service_url.as_deref())
+        .bind(&metadata.tags)
+        .bind(changed.updated_at)
+        .bind(&mailbox_settings)
+        .bind(&reach)
+        .bind(&calendar_settings)
+        .bind(&credential_template)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if row.rows_affected() != 1 {
+            return Ok(MoveAnswer::Changed);
+        }
+        replace_grants(&mut tx, changed).await?;
+        tx.commit().await.map_err(failed)?;
+        Ok(MoveAnswer::Moved)
+    }
+
+    // -----------------------------------------------------------------------
+    // move to another tenant (aegis-architecture ITEM-588)
+    // -----------------------------------------------------------------------
+
+    async fn prepare_move(
+        &self,
+        from: &UserCredentialBinding,
+        to: &SecretPath,
+        due: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let id = from.id;
+        let failed =
+            |e: sqlx::Error| anyhow::anyhow!("Failed to prepare the move of binding {id}: {e}");
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // Locked, so a move that is being committed is seen: its new path is
+        // this one, and a delete owed there would take a secret in use.
+        let as_read = sqlx::query(
+            "SELECT id FROM credential_bindings \
+             WHERE id = $1 AND tenant_id = $2 AND updated_at = $3 FOR UPDATE",
+        )
+        .bind(id.0)
+        .bind(from.tenant_id.as_str())
+        .bind(from.updated_at)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if as_read.is_none() {
+            return Ok(false);
+        }
+        let owed = super::postgres_vault_delete_queue::enqueue_from(
+            &mut tx,
+            &to.effective_mount(),
+            to.path(),
+            due,
+        )
+        .await
+        .map_err(failed)?;
+        if owed {
+            tx.commit().await.map_err(failed)?;
+        }
+        Ok(owed)
+    }
+
+    async fn move_binding(
+        &self,
+        from: &UserCredentialBinding,
+        moved: &UserCredentialBinding,
+        right: &MoveRight,
+    ) -> anyhow::Result<MoveAnswer> {
+        let id = from.id;
+        let failed =
+            |e: sqlx::Error| anyhow::anyhow!("Failed to move credential binding {id}: {e}");
+        anyhow::ensure!(
+            moved.id == id,
+            "credential binding {id} cannot be moved to the id {}",
+            moved.id
+        );
+        let (scope, scope_team_id) = scope_to_db(&moved.scope);
+        let reach = moved
+            .metadata
+            .reach
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("Failed to encode reach: {e}"))?;
+        let credential_template = moved
+            .metadata
+            .credential_template
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("Failed to encode credential_template: {e}"))?;
+
+        // A transaction that is not committed below is rolled back on drop.
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        if !right_stands(&mut tx, right).await.map_err(failed)? {
+            return Ok(MoveAnswer::RightEnded);
+        }
+        let row = sqlx::query(
+            r#"
+            UPDATE credential_bindings SET
+                tenant_id           = $4,
+                secret_path         = $5,
+                scope               = $6,
+                scope_team_id       = $7,
+                provider            = $8,
+                label               = $9,
+                service_url         = $10,
+                reach               = $11,
+                credential_template = $12,
+                updated_at          = $13
+            WHERE id = $1 AND tenant_id = $2 AND updated_at = $3
+            "#,
+        )
+        .bind(id.0)
+        .bind(from.tenant_id.as_str())
+        .bind(from.updated_at)
+        .bind(moved.tenant_id.as_str())
+        .bind(moved.secret_path.path())
+        .bind(scope)
+        .bind(scope_team_id)
+        .bind(provider_to_str(&moved.provider))
+        .bind(&moved.metadata.label)
+        .bind(moved.metadata.service_url.as_deref())
+        .bind(&reach)
+        .bind(&credential_template)
+        .bind(moved.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if row.rows_affected() != 1 {
+            return Ok(MoveAnswer::Changed);
+        }
+        let to = &moved.secret_path;
+        let kept = super::postgres_vault_delete_queue::take_back(
+            &mut tx,
+            &to.effective_mount(),
+            to.path(),
+        )
+        .await
+        .map_err(failed)?;
+        if !kept {
+            return Ok(MoveAnswer::Changed);
+        }
+        super::postgres_vault_delete_queue::enqueue(
+            &mut tx,
+            &from.secret_path.effective_mount(),
+            from.secret_path.path(),
+            false,
+        )
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(MoveAnswer::Moved)
+    }
+
+    async fn any_team_suspended(&self, teams: &[Uuid]) -> anyhow::Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM teams WHERE id = ANY($1) AND status = 'suspended')",
+        )
+        .bind(teams)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to read whether a team is suspended: {e}"))
+    }
+
+    async fn abandon_move(&self, to: &SecretPath) -> anyhow::Result<()> {
+        let failed = |e: sqlx::Error| anyhow::anyhow!("Failed to give up a prepared move: {e}");
+        let mut conn = self.pool.acquire().await.map_err(failed)?;
+        super::postgres_vault_delete_queue::due_now(&mut conn, &to.effective_mount(), to.path())
+            .await
+            .map_err(failed)
+    }
+
+    async fn owe_unnamed(&self, id: &CredentialBindingId, at: &SecretPath) -> anyhow::Result<bool> {
+        let failed = |e: sqlx::Error| {
+            anyhow::anyhow!("Failed to owe the delete of a value written for binding {id}: {e}")
+        };
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // Locked, so a move that is being committed is seen.
+        let row = sqlx::query(
+            "SELECT tenant_id, secret_path FROM credential_bindings WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if let Some(row) = row {
+            let tenant: String = row.try_get("tenant_id").map_err(failed)?;
+            let path: String = row.try_get("secret_path").map_err(failed)?;
+            let tenant = TenantId::from_string(&tenant)
+                .map_err(|e| anyhow::anyhow!("credential binding {id} has tenant {tenant}: {e}"))?;
+            let named = SecretPath::for_tenant(tenant, "kv", path);
+            if named.effective_mount() == at.effective_mount() && named.path() == at.path() {
+                return Ok(false);
+            }
+        }
+        super::postgres_vault_delete_queue::enqueue(
+            &mut tx,
+            &at.effective_mount(),
+            at.path(),
+            false,
+        )
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
     }
 
     // -----------------------------------------------------------------------
