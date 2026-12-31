@@ -1,10 +1,11 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! # The room servers have for steps, in PostgreSQL (migrations 128 and 146)
+//! # The room servers have for steps, in PostgreSQL (migrations 128, 146, 196)
 //!
 //! What each node lends (`step_room_lent`), what is taken of it
-//! (`step_room`) and who was given room when (`step_room_turn`), for AEGIS
-//! ADR-152, Update `steps-by-size-2026-12-23`. Asks are answered one at a
+//! (`step_room`) and which customer and which run was given room when
+//! (`step_room_turn`, `step_room_run_turn`), for AEGIS ADR-152, Updates
+//! `steps-by-size-2026-12-23` and `step-order-2026-12-31`. Asks are answered one at a
 //! time under one advisory lock of their transaction,
 //! so two members never give the same room away; it works through PgBouncer
 //! in transaction pooling mode. All times are the database's.
@@ -89,8 +90,8 @@ RETURNING node_id, EXTRACT(EPOCH FROM now() - asked_at)::float8 AS waited
 "#;
 
 /// This state and the ones of unfinished runs that wait and asked again a
-/// moment ago, the oldest first, each with what its customer holds and when
-/// that customer was last given room. A team's workspace counts for the
+/// moment ago, the oldest first, each with what its customer and its run hold
+/// and when each of the two was last given room. A team's workspace counts for the
 /// person who owns the team, under the slug of that person's own workspace
 /// (`TenantId::for_consumer_user`).
 pub const LINE_SQL: &str = r#"
@@ -117,6 +118,13 @@ WITH live AS (
     FROM live
     WHERE node_id IS NOT NULL
     GROUP BY customer
+), run_held AS (
+    SELECT execution_id,
+           sum(cpu_millis)::bigint   AS cpu_millis,
+           sum(memory_bytes)::bigint AS memory_bytes
+    FROM live
+    WHERE node_id IS NOT NULL
+    GROUP BY execution_id
 )
 SELECT live.customer, live.mine,
        live.cpu_millis, live.memory_bytes, live.only_node_id,
@@ -124,10 +132,15 @@ SELECT live.customer, live.mine,
        COALESCE(held.cpu_millis, 0)                          AS held_cpu_millis,
        COALESCE(held.memory_bytes, 0)                        AS held_memory_bytes,
        EXTRACT(EPOCH FROM now() - turn.given_at)::float8     AS given,
-       EXTRACT(EPOCH FROM now() - turn.early_at)::float8     AS early
+       EXTRACT(EPOCH FROM now() - turn.early_at)::float8     AS early,
+       COALESCE(run_held.cpu_millis, 0)                      AS run_held_cpu_millis,
+       COALESCE(run_held.memory_bytes, 0)                    AS run_held_memory_bytes,
+       EXTRACT(EPOCH FROM now() - run_turn.given_at)::float8 AS run_given
 FROM live
 LEFT JOIN held ON held.customer = live.customer
 LEFT JOIN step_room_turn turn ON turn.customer = live.customer
+LEFT JOIN run_held ON run_held.execution_id = live.execution_id
+LEFT JOIN step_room_run_turn run_turn ON run_turn.execution_id = live.execution_id
 WHERE live.node_id IS NULL
   AND (live.mine OR live.last_asked_at > now() - interval '2 minutes')
 ORDER BY live.asked_at, live.execution_id, live.state_name
@@ -147,9 +160,29 @@ pub const FORGET_SQL: &str = r#"
 DELETE FROM step_room_turn WHERE given_at < now() - interval '1 day'
 "#;
 
-/// The state has its room on `$3`, or none.
+/// The run was given room now.
+pub const RUN_TURN_SQL: &str = r#"
+INSERT INTO step_room_run_turn (execution_id, given_at)
+VALUES ($1, now())
+ON CONFLICT (execution_id) DO UPDATE SET given_at = EXCLUDED.given_at
+"#;
+
+/// A run that has ended takes no more turns, and one that was given no room
+/// for a day is as one that never was. So the table holds unfinished runs
+/// alone, and does not grow with all that ever ran.
+pub const FORGET_RUNS_SQL: &str = r#"
+DELETE FROM step_room_run_turn t
+WHERE t.given_at < now() - interval '1 day'
+   OR EXISTS (
+       SELECT 1 FROM workflow_executions w
+       WHERE w.id = t.execution_id
+         AND w.status NOT IN ('pending', 'running')
+   )
+"#;
+
+/// The state has its room on `$3`, or none and `$4` states before it.
 pub const SETTLE_SQL: &str = r#"
-UPDATE step_room SET node_id = $3
+UPDATE step_room SET node_id = $3::uuid, ahead = $4::bigint
 WHERE execution_id = $1 AND state_name = $2
 "#;
 
@@ -178,14 +211,15 @@ ORDER BY r.execution_id, r.state_name
 
 /// The states of a run that have no room yet.
 pub const WAITING_SQL: &str = r#"
-SELECT state_name, cpu_millis, memory_bytes, asked_at
+SELECT state_name, cpu_millis, memory_bytes, asked_at, ahead,
+       EXTRACT(EPOCH FROM now() - asked_at)::float8 AS waited
 FROM step_room
 WHERE execution_id = $1 AND tenant_id = $2 AND node_id IS NULL
 ORDER BY asked_at, state_name
 "#;
 
 /// Every statement of this module, for the `pg_strict` regression test.
-pub const STATEMENTS: [(&str, &str); 11] = [
+pub const STATEMENTS: [(&str, &str); 13] = [
     ("lock", LOCK_SQL),
     ("lend", LEND_SQL),
     ("members", MEMBERS_SQL),
@@ -194,6 +228,8 @@ pub const STATEMENTS: [(&str, &str); 11] = [
     ("settle", SETTLE_SQL),
     ("turn", TURN_SQL),
     ("forget", FORGET_SQL),
+    ("run_turn", RUN_TURN_SQL),
+    ("forget_runs", FORGET_RUNS_SQL),
     ("give_back", GIVE_BACK_SQL),
     ("taken_on", TAKEN_ON_SQL),
     ("waiting", WAITING_SQL),
@@ -233,6 +269,7 @@ async fn read_line(
         let only: Option<Uuid> = row.try_get("only_node_id")?;
         let given: Option<f64> = row.try_get("given")?;
         let early: Option<f64> = row.try_get("early")?;
+        let run_given: Option<f64> = row.try_get("run_given")?;
         line.push(InLine {
             customer: row.try_get("customer")?,
             ask: room(row.try_get("cpu_millis")?, row.try_get("memory_bytes")?),
@@ -244,6 +281,11 @@ async fn read_line(
             ),
             given: given.map(seconds),
             early: early.map(seconds),
+            run_holds: room(
+                row.try_get("run_held_cpu_millis")?,
+                row.try_get("run_held_memory_bytes")?,
+            ),
+            run_given: run_given.map(seconds),
         });
     }
     let Some(place) = place else {
@@ -343,6 +385,7 @@ impl StepRoomRepository for PgStepRoomRepository {
                 .bind(ask.run)
                 .bind(&ask.state)
                 .bind(None::<Uuid>)
+                .bind(None::<i64>)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -350,19 +393,29 @@ impl StepRoomRepository for PgStepRoomRepository {
         let turn = servers.turn(&line, place);
         servers.ahead = turn.ahead;
         let choice = servers.choose(&ask.room, ask.only);
-        if let Choice::On(node) = choice {
-            sqlx::query(SETTLE_SQL)
-                .bind(ask.run)
-                .bind(&ask.state)
-                .bind(node.0)
-                .execute(&mut *tx)
-                .await?;
+        let (node, ahead) = match choice {
+            Choice::On(node) => (Some(node.0), None),
+            _ => (None, Some(stored(servers.ahead.len() as u64))),
+        };
+        sqlx::query(SETTLE_SQL)
+            .bind(ask.run)
+            .bind(&ask.state)
+            .bind(node)
+            .bind(ahead)
+            .execute(&mut *tx)
+            .await?;
+        if node.is_some() {
             sqlx::query(TURN_SQL)
                 .bind(&line[place].customer)
                 .bind(turn.early)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query(RUN_TURN_SQL)
+                .bind(ask.run)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query(FORGET_SQL).execute(&mut *tx).await?;
+            sqlx::query(FORGET_RUNS_SQL).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(Found { choice, waited })
@@ -420,10 +473,13 @@ impl StepRoomRepository for PgStepRoomRepository {
             .await?;
         rows.into_iter()
             .map(|row| {
+                let ahead: Option<i64> = row.try_get("ahead")?;
                 Ok(Waiting {
                     state: row.try_get("state_name")?,
                     room: room(row.try_get("cpu_millis")?, row.try_get("memory_bytes")?),
                     since: row.try_get("asked_at")?,
+                    waited: seconds(row.try_get("waited")?),
+                    ahead: ahead.map(|n| n.max(0) as u64),
                 })
             })
             .collect()

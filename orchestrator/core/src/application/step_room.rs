@@ -648,6 +648,8 @@ spec:
                     memory_bytes: GIB,
                 },
                 since: chrono::DateTime::UNIX_EPOCH,
+                waited: Duration::from_secs(90),
+                ahead: Some(2),
             }])
         }
     }
@@ -869,6 +871,8 @@ spec:
                     memory_bytes: GIB,
                 },
                 since: chrono::DateTime::UNIX_EPOCH,
+                waited: Duration::from_secs(90),
+                ahead: Some(2),
             }]
         );
 

@@ -60,6 +60,7 @@ fn every_step_room_statement_and_migration_passes_pg_strict() {
     for (name, sql) in STATEMENTS.into_iter().chain([
         ("migration 128", migration(128)),
         ("migration 146", migration(146)),
+        ("migration 196", migration(196)),
     ]) {
         assert!(unbounded_writes(sql).is_empty(), "{name}: {sql}");
     }
@@ -286,6 +287,105 @@ async fn freed_room_goes_to_the_customer_that_holds_the_least_however_many_runs_
 }
 
 #[tokio::test]
+async fn a_small_run_does_not_wait_behind_the_many_steps_of_a_large_one() {
+    let Some(db) = Db::new().await else { return };
+    let only = db.member(Some(gib(8, 4))).await;
+    let rooms = db.rooms();
+    let large = db.run().await;
+    for state in ["A", "B", "C", "D"] {
+        let taken = rooms.take(&ask(large, state, gib(2, 1))).await.unwrap();
+        assert_eq!(taken.choice, Choice::On(only), "one run may use it all");
+    }
+    let more = ["E", "F"].map(|state| ask(large, state, gib(2, 1)));
+    for next in &more {
+        assert!(waits(&rooms, next).await);
+    }
+    let small = ask(db.run().await, "PACKAGE", gib(2, 1));
+    assert!(waits(&rooms, &small).await);
+    db.waited(large, "E", 5).await;
+    let waiting = rooms.waiting(&tenant(), large).await.unwrap();
+    let told: Vec<_> = waiting
+        .iter()
+        .map(|w| (w.state.as_str(), w.ahead))
+        .collect();
+    assert_eq!(
+        told,
+        [("E", Some(0)), ("F", Some(1))],
+        "as each was told when it last asked"
+    );
+    assert_eq!(waiting[0].waited.as_secs() / 60, 5);
+
+    rooms.give_back(&tenant(), large, "A").await.unwrap();
+    for next in &more {
+        assert!(waits(&rooms, next).await, "the room is the small run's");
+    }
+    assert_eq!(rooms.take(&small).await.unwrap().choice, Choice::On(only));
+
+    rooms.give_back(&tenant(), large, "B").await.unwrap();
+    assert!(waits(&rooms, &more[1]).await, "within a run the oldest");
+    assert_eq!(rooms.take(&more[0]).await.unwrap().choice, Choice::On(only));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn of_two_runs_that_hold_nothing_the_one_served_longest_ago_goes_first() {
+    let Some(db) = Db::new().await else { return };
+    let only = db.member(Some(gib(2, 1))).await;
+    let rooms = db.rooms();
+    let (first, second) = (db.run().await, db.run().await);
+    for run in [first, second] {
+        let one = ask(run, "ONE", gib(2, 1));
+        assert_eq!(rooms.take(&one).await.unwrap().choice, Choice::On(only));
+        if run == first {
+            rooms.give_back(&tenant(), first, "ONE").await.unwrap();
+        }
+    }
+    let younger = ask(first, "TWO", gib(2, 1));
+    let older = ask(second, "TWO", gib(2, 1));
+    assert!(waits(&rooms, &older).await);
+    assert!(waits(&rooms, &younger).await);
+
+    rooms.give_back(&tenant(), second, "ONE").await.unwrap();
+    assert!(waits(&rooms, &older).await, "its run had room last");
+    assert_eq!(rooms.take(&younger).await.unwrap().choice, Choice::On(only));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn small_steps_use_room_a_large_one_cannot_until_it_has_waited_long() {
+    let Some(db) = Db::new().await else { return };
+    let only = db.member(Some(gib(8, 4))).await;
+    let rooms = db.rooms();
+    let busy = db.run().await;
+    let large = ask_of(OTHER, db.run_of(OTHER).await, "LARGE", gib(8, 4));
+    let long = ask(busy, "LONG", gib(5, 1));
+    assert_eq!(rooms.take(&long).await.unwrap().choice, Choice::On(only));
+    assert!(waits(&rooms, &large).await);
+    for state in ["S1", "S2"] {
+        let took = rooms.take(&ask(busy, state, gib(1, 1))).await.unwrap();
+        assert_eq!(
+            took.choice,
+            Choice::On(only),
+            "the large step has no use for what is free"
+        );
+    }
+
+    db.waited(large.run, "LARGE", 11).await;
+    let small = ["S3", "S4", "S5"].map(|state| ask(busy, state, gib(1, 1)));
+    for ended in ["S1", "S2", "LONG"] {
+        for next in &small {
+            assert!(waits(&rooms, next).await, "the room is kept from now on");
+        }
+        rooms.give_back(&tenant(), busy, ended).await.unwrap();
+    }
+    for next in &small {
+        assert!(waits(&rooms, next).await);
+    }
+    assert_eq!(rooms.take(&large).await.unwrap().choice, Choice::On(only));
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn a_person_and_the_teams_they_own_are_one_customer() {
     let Some(db) = Db::new().await else { return };
     let only = db.member(Some(gib(8, 4))).await;
@@ -353,7 +453,7 @@ async fn a_large_step_that_waited_long_has_its_turn_and_its_customer_no_second_o
 #[tokio::test]
 async fn a_large_step_goes_to_the_large_server_or_waits_and_never_to_a_small_one() {
     let Some(db) = Db::new().await else { return };
-    let small = db.member(Some(gib(3, 1))).await;
+    db.member(Some(gib(3, 1))).await;
     let large = db.member(Some(gib(20, 6))).await;
     let rooms = db.rooms();
     let (first, second) = (db.run().await, db.run().await);
@@ -381,8 +481,8 @@ async fn a_large_step_goes_to_the_large_server_or_waits_and_never_to_a_small_one
             .await
             .unwrap()
             .choice,
-        Choice::On(small),
-        "the large server's 4 GiB are left for the step that waits"
+        Choice::On(large),
+        "the step that waits has no use for the large server's 4 GiB"
     );
 
     rooms.give_back(&tenant(), first, "CHECK").await.unwrap();

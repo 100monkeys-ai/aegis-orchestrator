@@ -9,16 +9,17 @@
 //! one that only finds the members busy waits.
 //!
 //! Of the states that wait, the next is one of the customer whose states hold
-//! the least room now, so that one customer's many steps never keep the
-//! others out. A state that waited long goes first all the same
-//! ([`Servers::turn`]).
+//! the least room now, and of that customer's runs, one of the run that holds
+//! the least, so that the many steps of one never keep the others out. A state
+//! that waited long goes first all the same ([`Servers::turn`]), and room is
+//! kept free until it has enough ([`Servers::choose`]).
 //!
 //! What a member lends and what is taken of it are kept in one place, the
 //! [`StepRoomRepository`]; anything that wants to know how much room a
 //! server has for steps reads it there.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -226,11 +227,24 @@ pub struct InLine {
     pub given: Option<Duration>,
     /// How long ago a state of the customer last went ahead for a long wait.
     pub early: Option<Duration>,
+    /// What the states of its run have on all servers together.
+    pub run_holds: Room,
+    /// How long ago its run was last given room, if it is known.
+    pub run_given: Option<Duration>,
+}
+
+impl InLine {
+    /// Whether its customer's oldest state, which this is, goes ahead of all
+    /// ordinary turns now.
+    fn goes_early(&self) -> bool {
+        self.waited >= WAITED_LONG && self.early.is_none_or(|ago| ago >= WAITED_LONG)
+    }
 }
 
 /// What comes before one state that waits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
+    /// The one whose turn is first comes first.
     pub ahead: Vec<Ahead>,
     /// Whether it goes ahead of others because it waited long.
     pub early: bool,
@@ -241,12 +255,16 @@ pub struct Turn {
 pub struct Ahead {
     pub ask: Room,
     pub only: Option<NodeId>,
+    /// Whether it goes ahead because it waited long. Room is then kept free
+    /// for it until there is enough.
+    pub early: bool,
 }
 
 /// Every server and every state whose turn comes first, read together.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Servers {
     pub members: Vec<Member>,
+    /// The one whose turn is first comes first.
     pub ahead: Vec<Ahead>,
     /// Whether a live member has not said what it lends yet, as while the
     /// members of a cluster are updated one after another. Nothing is then
@@ -274,11 +292,27 @@ fn by_room(room: &Room) -> (u64, u64) {
     (room.memory_bytes, room.cpu_millis)
 }
 
+fn admits(only: Option<NodeId>, member: &Member) -> bool {
+    only.is_none_or(|node| node == member.node_id)
+}
+
+/// Of the servers that take steps and have room for `ask` in what is `free`
+/// there, the one with the most memory left, by its place.
+fn roomiest(free: &[(&Member, Room)], ask: &Room, only: Option<NodeId>) -> Option<usize> {
+    free.iter()
+        .enumerate()
+        .filter(|(_, (m, free))| m.takes_steps && admits(only, m) && free.holds(ask))
+        .max_by(|(_, (a, x)), (_, (b, y))| {
+            by_room(x)
+                .cmp(&by_room(y))
+                .then(b.node_id.0.cmp(&a.node_id.0))
+        })
+        .map(|(at, _)| at)
+}
+
 impl Servers {
     fn admitted(&self, only: Option<NodeId>) -> impl Iterator<Item = &Member> {
-        self.members
-            .iter()
-            .filter(move |m| only.is_none_or(|node| node == m.node_id))
+        self.members.iter().filter(move |m| admits(only, m))
     }
 
     /// The most one server lends, when none could hold `ask`.
@@ -296,79 +330,106 @@ impl Servers {
     ///
     /// The customer that holds the smallest part of what the servers lend
     /// goes first; of two that hold the same, the one that was given room
-    /// longest ago; then the oldest state. Before all of these goes, for each
-    /// customer, its oldest state once it has waited [`WAITED_LONG`], unless
-    /// the customer had such a turn within that time: a large state is
-    /// reached although others keep asking for little.
+    /// longest ago; then the oldest state. The runs of one customer take
+    /// turns in the same way, for the places its states have in the line, so
+    /// that their order changes nothing for other customers.
+    ///
+    /// Before all of these goes, for each customer, its oldest state once it
+    /// has waited [`WAITED_LONG`], unless the customer had such a turn within
+    /// that time: a large state is reached although others keep asking for
+    /// little. Of such states the oldest goes first, and only the states that
+    /// were there before it can be older, so each has its turn.
     pub fn turn(&self, line: &[InLine], place: usize) -> Turn {
         let lent = self
             .members
             .iter()
             .fold(Room::default(), |sum, m| sum.plus(m.lends));
-        let mut customers = HashSet::new();
-        let turns: Vec<_> = line
-            .iter()
-            .enumerate()
-            .map(|(at, state)| {
-                let oldest = customers.insert(state.customer.as_str());
-                let early = oldest
-                    && state.waited >= WAITED_LONG
-                    && state.early.is_none_or(|ago| ago >= WAITED_LONG);
-                if early {
-                    (false, 0, Reverse(Duration::MAX), at)
-                } else {
-                    let given = state.given.unwrap_or(Duration::MAX);
-                    (true, lent.share(&state.holds), Reverse(given), at)
-                }
-            })
+        // The places of each customer's states, the oldest first.
+        let mut customers: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, state) in line.iter().enumerate() {
+            customers.entry(&state.customer).or_default().push(at);
+        }
+        let since = |given: Option<Duration>| Reverse(given.unwrap_or(Duration::MAX));
+        // Whether a state has an ordinary turn, then what orders those.
+        let mut turns = vec![(true, 0, since(None), 0); line.len()];
+        for places in customers.values() {
+            let mut places = places.as_slice();
+            if line[places[0]].goes_early() {
+                turns[places[0]] = (false, 0, since(None), places[0]);
+                places = &places[1..];
+            }
+            let mut by_run = places.to_vec();
+            by_run.sort_by_key(|at| {
+                let state = &line[*at];
+                (lent.share(&state.run_holds), since(state.run_given), *at)
+            });
+            for (at, place) in by_run.into_iter().zip(places) {
+                let state = &line[at];
+                turns[at] = (true, lent.share(&state.holds), since(state.given), *place);
+            }
+        }
+        let mut ahead: Vec<usize> = (0..line.len())
+            .filter(|at| turns[*at] < turns[place])
             .collect();
+        ahead.sort_by_key(|at| turns[*at]);
         Turn {
-            ahead: line
-                .iter()
-                .zip(&turns)
-                .filter(|(_, turn)| **turn < turns[place])
-                .map(|(state, _)| Ahead {
-                    ask: state.ask,
-                    only: state.only,
+            ahead: ahead
+                .into_iter()
+                .map(|at| Ahead {
+                    ask: line[at].ask,
+                    only: line[at].only,
+                    early: !turns[at].0,
                 })
                 .collect(),
             early: !turns[place].0,
         }
     }
 
-    /// The server `ask` goes to: of those with room for it, the one with the
-    /// most memory left. Room a state ahead could take is not given to
-    /// this one, so that small states never keep a large one waiting.
+    /// What each server has free once the states ahead have theirs. A state
+    /// ahead that fits somewhere now will be given its room when it next
+    /// asks, so that much is left for it. One that fits nowhere now leaves
+    /// the room to others, unless it waited long: then every server that
+    /// could hold it keeps what gets free, until it is enough. So room stands
+    /// empty only for a state that waited long, and small states never keep a
+    /// large one out.
+    fn free_after_those_ahead(&self) -> Vec<(&Member, Room)> {
+        let mut free: Vec<(&Member, Room)> = self
+            .members
+            .iter()
+            .map(|m| (m, m.lends.less(m.taken)))
+            .collect();
+        for ahead in &self.ahead {
+            if let Some(at) = roomiest(&free, &ahead.ask, ahead.only) {
+                free[at].1 = free[at].1.less(ahead.ask);
+            } else if ahead.early {
+                for (member, left) in &mut free {
+                    if admits(ahead.only, member) && member.lends.holds(&ahead.ask) {
+                        *left = left.less(ahead.ask);
+                    }
+                }
+            }
+        }
+        free
+    }
+
+    /// The server `ask` goes to: of those with room for it beside what is
+    /// kept for the states ahead, the one with the most memory left.
     pub fn choose(&self, ask: &Room, only: Option<NodeId>) -> Choice {
         if let Some(too_large) = self.too_large(ask, only) {
             return too_large;
         }
-        let free = |member: &Member| {
-            let left = member.lends.less(member.taken);
-            self.ahead
-                .iter()
-                .filter(|a| a.only.is_none_or(|node| node == member.node_id))
-                .filter(|a| member.lends.holds(&a.ask))
-                .fold(left, |left, a| left.less(a.ask))
-        };
-        let open: Vec<(NodeId, Room)> = self
-            .admitted(only)
-            .filter(|m| m.takes_steps)
-            .map(|m| (m.node_id, free(m)))
-            .collect();
-        open.iter()
-            .filter(|(_, free)| free.holds(ask))
-            .max_by(|(a, x), (b, y)| by_room(x).cmp(&by_room(y)).then(b.0.cmp(&a.0)))
-            .map_or_else(
-                || Choice::Full {
-                    most_free: open
-                        .iter()
-                        .map(|(_, free)| *free)
-                        .max_by_key(by_room)
-                        .unwrap_or_default(),
-                },
-                |(node, _)| Choice::On(*node),
-            )
+        let free = self.free_after_those_ahead();
+        match roomiest(&free, ask, only) {
+            Some(at) => Choice::On(free[at].0.node_id),
+            None => Choice::Full {
+                most_free: free
+                    .iter()
+                    .filter(|(m, _)| m.takes_steps && admits(only, m))
+                    .map(|(_, free)| *free)
+                    .max_by_key(by_room)
+                    .unwrap_or_default(),
+            },
+        }
     }
 }
 
@@ -391,10 +452,22 @@ pub fn full_sentence(state: &str, ask: &Room, services: usize, most_free: Room) 
     )
 }
 
-/// A state that waits, as its run's status tells it.
+/// A state that waits, as its run's status tells it. The room it waits for
+/// comes last: Zaru adds since when to the end of the sentence.
 pub fn waiting_sentence(waiting: &Waiting) -> String {
+    let place = match waiting.ahead {
+        None => String::new(),
+        Some(0) => ", the next in line,".to_string(),
+        Some(1) => ", with 1 step before it,".to_string(),
+        Some(n) => format!(", with {n} steps before it,"),
+    };
+    let waited = match waiting.waited.as_secs() / 60 {
+        0 => "less than a minute".to_string(),
+        1 => "1 minute".to_string(),
+        n => format!("{n} minutes"),
+    };
     format!(
-        "Step {} waits for a server with {} free.",
+        "Step {}{place} has waited {waited} for a server with {} free.",
         waiting.state, waiting.room
     )
 }
@@ -547,6 +620,10 @@ pub struct Waiting {
     pub room: Room,
     /// When it first asked.
     pub since: chrono::DateTime<chrono::Utc>,
+    /// How long ago that is, by the store's clock.
+    pub waited: Duration,
+    /// How many states went before it when it last asked, if it is known.
+    pub ahead: Option<u64>,
 }
 
 /// What each member lends and what is taken of it.
@@ -707,13 +784,50 @@ mod tests {
     }
 
     #[test]
-    fn small_steps_leave_the_room_an_earlier_large_one_waits_for() {
+    fn room_a_step_ahead_cannot_use_goes_to_one_that_fits() {
         let small = member(1, room(3, 2), NOTHING);
         let large = member(2, room(20, 8), room(8, 2));
         let here = Servers {
             ahead: vec![Ahead {
                 ask: room(16, 4),
                 only: None,
+                early: false,
+            }],
+            ..servers(vec![small, large])
+        };
+        assert_eq!(here.choose(&room(4, 1), None), Choice::On(large.node_id));
+    }
+
+    #[test]
+    fn a_step_ahead_that_fits_keeps_its_room_on_the_one_server_it_goes_to() {
+        let first = member(1, room(8, 4), NOTHING);
+        let second = member(2, room(6, 4), NOTHING);
+        let here = Servers {
+            ahead: vec![Ahead {
+                ask: room(5, 2),
+                only: None,
+                early: false,
+            }],
+            ..servers(vec![first, second])
+        };
+        assert_eq!(here.choose(&room(6, 4), None), Choice::On(second.node_id));
+        assert_eq!(
+            here.choose(&room(7, 1), None),
+            Choice::Full {
+                most_free: room(6, 4)
+            }
+        );
+    }
+
+    #[test]
+    fn small_steps_leave_the_room_a_large_one_that_waited_long_waits_for() {
+        let small = member(1, room(3, 2), NOTHING);
+        let large = member(2, room(20, 8), room(8, 2));
+        let here = Servers {
+            ahead: vec![Ahead {
+                ask: room(16, 4),
+                only: None,
+                early: true,
             }],
             ..servers(vec![small, large])
         };
@@ -721,6 +835,35 @@ mod tests {
         assert!(
             matches!(here.choose(&room(4, 1), None), Choice::Full { .. }),
             "the large server's free room is the earlier step's"
+        );
+    }
+
+    #[test]
+    fn a_waiting_step_says_how_long_it_has_waited_and_how_many_go_before_it() {
+        let waiting = |waited, ahead| {
+            waiting_sentence(&Waiting {
+                state: "CHECK".to_string(),
+                room: room(8, 4),
+                since: chrono::DateTime::UNIX_EPOCH,
+                waited: Duration::from_secs(waited),
+                ahead,
+            })
+        };
+        assert_eq!(
+            waiting(750, Some(3)),
+            "Step CHECK, with 3 steps before it, has waited 12 minutes for a server with 8 GiB and 4 CPUs free."
+        );
+        assert_eq!(
+            waiting(60, Some(1)),
+            "Step CHECK, with 1 step before it, has waited 1 minute for a server with 8 GiB and 4 CPUs free."
+        );
+        assert_eq!(
+            waiting(59, Some(0)),
+            "Step CHECK, the next in line, has waited less than a minute for a server with 8 GiB and 4 CPUs free."
+        );
+        assert_eq!(
+            waiting(7_200, None),
+            "Step CHECK has waited 120 minutes for a server with 8 GiB and 4 CPUs free."
         );
     }
 
@@ -733,6 +876,17 @@ mod tests {
             holds,
             given: None,
             early: None,
+            run_holds: NOTHING,
+            run_given: None,
+        }
+    }
+
+    /// `state`, of a run that holds `holds` and had room `given` seconds ago.
+    fn of_run(state: InLine, holds: Room, given: Option<u64>) -> InLine {
+        InLine {
+            run_holds: holds,
+            run_given: given.map(Duration::from_secs),
+            ..state
         }
     }
 
@@ -750,7 +904,41 @@ mod tests {
         ];
         assert!(asks(&here.turn(&line, 2)).is_empty());
         assert_eq!(asks(&here.turn(&line, 0)), [room(3, 1)]);
-        assert_eq!(asks(&here.turn(&line, 1)), [room(1, 1), room(3, 1)]);
+        assert_eq!(asks(&here.turn(&line, 1)), [room(3, 1), room(1, 1)]);
+    }
+
+    #[test]
+    fn the_runs_of_a_customer_take_turns_as_customers_do() {
+        let here = servers(vec![member(1, room(16, 8), room(8, 4))]);
+        let step = |gib, waited| in_line("one", room(gib, 1), waited, room(8, 4));
+        let line = [
+            of_run(step(1, 300), room(8, 4), Some(100)),
+            of_run(step(2, 200), NOTHING, Some(5)),
+            of_run(step(3, 100), NOTHING, Some(50)),
+            of_run(step(4, 50), NOTHING, Some(50)),
+            of_run(step(5, 0), NOTHING, None),
+        ];
+        assert!(asks(&here.turn(&line, 4)).is_empty(), "it never had room");
+        assert_eq!(asks(&here.turn(&line, 2)), [room(5, 1)]);
+        assert_eq!(asks(&here.turn(&line, 3)), [room(5, 1), room(3, 1)]);
+        assert_eq!(
+            asks(&here.turn(&line, 0)),
+            [room(5, 1), room(3, 1), room(4, 1), room(2, 1)],
+            "the run that holds the most goes last, however old its step"
+        );
+    }
+
+    #[test]
+    fn the_turns_of_a_customers_runs_change_nothing_for_other_customers() {
+        let here = servers(vec![member(1, room(16, 8), room(8, 4))]);
+        let line = [
+            of_run(in_line("a", room(1, 1), 300, room(4, 2)), room(4, 2), None),
+            of_run(in_line("b", room(2, 1), 200, room(4, 2)), room(4, 2), None),
+            of_run(in_line("a", room(3, 1), 100, room(4, 2)), NOTHING, None),
+        ];
+        assert!(asks(&here.turn(&line, 2)).is_empty());
+        assert_eq!(asks(&here.turn(&line, 1)), [room(3, 1)]);
+        assert_eq!(asks(&here.turn(&line, 0)), [room(3, 1), room(2, 1)]);
     }
 
     #[test]
@@ -776,7 +964,7 @@ mod tests {
         line[1].given = Some(Duration::from_secs(50));
         assert!(asks(&here.turn(&line, 2)).is_empty());
         assert_eq!(asks(&here.turn(&line, 1)), [room(3, 1)]);
-        assert_eq!(asks(&here.turn(&line, 0)), [room(2, 1), room(3, 1)]);
+        assert_eq!(asks(&here.turn(&line, 0)), [room(3, 1), room(2, 1)]);
     }
 
     #[test]
@@ -791,7 +979,9 @@ mod tests {
         assert!(first.early);
         assert!(asks(&first).is_empty());
         assert!(!here.turn(&line, 1).early, "its customer's oldest alone");
-        assert_eq!(asks(&here.turn(&line, 2)), [room(8, 4)]);
+        let after = here.turn(&line, 2);
+        assert_eq!(asks(&after), [room(8, 4)]);
+        assert!(after.ahead[0].early, "its room is kept for it");
 
         line[0].early = Some(Duration::from_secs(599));
         let again = here.turn(&line, 0);
