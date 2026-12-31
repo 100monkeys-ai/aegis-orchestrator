@@ -1557,33 +1557,35 @@ async fn a_lane_whose_conflicts_are_not_listed_refuses_before_any_token_is_minte
 
 #[tokio::test]
 async fn a_start_naming_a_lane_that_is_not_open_refuses_before_any_token_is_minted() {
-    let started = start_on_lane(|answers| {
-        let mut landed = lane_open();
-        landed["status"] = json!("landed");
-        landed["landable"] = json!(false);
-        answers.insert("lanes.get".to_string(), Answer::Result(landed));
-    })
-    .await;
-    let Err(refusal) = &started.answer else {
-        panic!("AEGIS ADR-149 C2: a run started on a landed lane");
-    };
-    let text = refusal.to_string();
-    assert!(
-        text.contains(LANE) && text.contains("landed"),
-        "AEGIS ADR-149 C2: the refusal does not name the lane and its status: {text}"
-    );
-    let tools: Vec<String> = calls_of(&started.calls)
-        .into_iter()
-        .map(|(t, _)| t)
-        .collect();
-    assert!(
-        !tools.iter().any(|t| t == "tokens.mint_execution"),
-        "X2: a token was minted for a lane no run may start on: {tools:?}"
-    );
-    assert!(
-        started.temporal.is_empty(),
-        "a refused start reached Temporal"
-    );
+    for status in ["landed", "merged", "abandoned"] {
+        let started = start_on_lane(|answers| {
+            let mut closed = lane_open();
+            closed["status"] = json!(status);
+            closed["landable"] = json!(false);
+            answers.insert("lanes.get".to_string(), Answer::Result(closed));
+        })
+        .await;
+        let Err(refusal) = &started.answer else {
+            panic!("AEGIS ADR-149 C2: a run started on a lane that is {status}");
+        };
+        let text = refusal.to_string();
+        assert!(
+            text.contains(LANE) && text.contains(status),
+            "AEGIS ADR-149 C2: the refusal does not name the lane and its status: {text}"
+        );
+        let tools: Vec<String> = calls_of(&started.calls)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            !tools.iter().any(|t| t == "tokens.mint_execution"),
+            "X2: a token was minted for a lane that is {status}: {tools:?}"
+        );
+        assert!(
+            started.temporal.is_empty(),
+            "a refused start on a lane that is {status} reached Temporal"
+        );
+    }
 }
 
 #[tokio::test]
