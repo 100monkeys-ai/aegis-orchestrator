@@ -34,10 +34,13 @@
 //!   URL git is given and used as the credential, so no command line,
 //!   `.git/config` or message of git's holds it. Text from git is redacted
 //!   (`redact_git_output`) before it is stored or shown.
-//! - Sparse checkout — applied post-clone by writing
-//!   `.git/info/sparse-checkout` and re-running `checkout_head`.
+//! - Sparse checkout — libgit2 knows none, so after every checkout in
+//!   process [`SparseCone`] takes the files outside the sparse paths out of
+//!   the tree and marks them in the index as not checked out.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -2297,7 +2300,7 @@ impl GitCloneExecutor {
         let host_keys = host_keys_for(&repo_url, &binding.ssh_host_keys)
             .map_err(|m| CloneError::Git(m).of_remote(&binding.repo_url))?;
         let target_dir: PathBuf = target_dir.to_path_buf();
-        let sparse_paths = binding.sparse_paths.clone();
+        let sparse = SparseCone::of(binding.sparse_paths.as_deref());
 
         info!(
             target = %target_dir.display(),
@@ -2311,7 +2314,7 @@ impl GitCloneExecutor {
                 &target_dir,
                 credential,
                 shallow,
-                sparse_paths,
+                &sparse,
                 host_keys,
             )
         })
@@ -2506,9 +2509,17 @@ impl GitCloneExecutor {
         let secrets = remote_secrets(&repo_url, credential.as_ref());
         let host_keys = host_keys_for(&repo_url, &binding.ssh_host_keys)
             .map_err(|m| CloneError::Git(m).of_remote(&binding.repo_url))?;
+        let sparse = SparseCone::of(binding.sparse_paths.as_deref());
 
         tokio::task::spawn_blocking(move || -> Result<Reached<String>, CloneError> {
-            blocking_fetch_and_checkout(&repo_url, &target_dir, &git_ref, credential, host_keys)
+            blocking_fetch_and_checkout(
+                &repo_url,
+                &target_dir,
+                &git_ref,
+                &sparse,
+                credential,
+                host_keys,
+            )
         })
         .await
         .map_err(|e| CloneError::Io(format!("fetch task panicked: {e}")))?
@@ -2554,40 +2565,135 @@ fn configure_credentials<'cb>(
     }
 }
 
-/// Apply the binding's sparse-checkout paths to an open repository.
+/// The part of its repository that a binding's tree holds: with sparse paths
+/// what git's cone mode keeps for them, a sparse path `keep` with all under
+/// it and the files directly in the root and in each folder above a sparse
+/// path; without any, everything (ADR-081 SD5).
 ///
-/// We set the standard sparse-checkout config and write
-/// `.git/info/sparse-checkout` as `git sparse-checkout set --cone` writes it
-/// ([`sparse_cone_patterns`]), so that a `git` CLI invocation inside the
-/// volume reads the same folders from it. libgit2 itself does **not**
-/// interpret the sparse-checkout file during `checkout_head` — that is a
-/// feature of the git CLI's checkout, not libgit2. To actually prune the
-/// working tree we walk it and delete any path not covered by a sparse
-/// prefix. Paths are compared in "cone mode" semantics: a sparse entry
-/// `keep` matches `keep/**`, and the files directly in the root and in each
-/// folder above a sparse entry stay. The `.git` directory is always preserved.
-fn apply_sparse_checkout(repo: &Repository, paths: &[String]) -> Result<(), CloneError> {
-    let mut cfg = repo.config()?;
-    cfg.set_bool("core.sparseCheckout", true)?;
-    cfg.set_bool("core.sparseCheckoutCone", true)?;
+/// libgit2 has no sparse checkout. Its checkout writes every file, and its
+/// status, diff and `add_all` take a file that is missing for a deleted one
+/// even where the index marks it as not checked out. So each checkout in
+/// process ends with [`Self::narrow`], and whoever reads or stages a tree in
+/// process asks [`Self::holds`].
+#[derive(Debug, Clone)]
+pub(crate) struct SparseCone(Option<Vec<String>>);
 
-    let prefixes = sparse_prefixes(paths);
-    let info_dir = repo.path().join("info");
-    std::fs::create_dir_all(&info_dir)?;
-    std::fs::write(
-        info_dir.join("sparse-checkout"),
-        sparse_cone_patterns(&prefixes),
-    )?;
+impl SparseCone {
+    /// The cone of a binding's `sparse_paths`; an empty list is none.
+    pub(crate) fn of(sparse_paths: Option<&[String]>) -> Self {
+        Self(
+            sparse_paths
+                .filter(|paths| !paths.is_empty())
+                .map(sparse_prefixes),
+        )
+    }
 
-    repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))?;
+    /// Whether the file at `path`, from the repository's root, is one the
+    /// tree holds.
+    pub(crate) fn holds(&self, path: &[u8]) -> bool {
+        match &self.0 {
+            Some(prefixes) => sparse_file_is_kept(&String::from_utf8_lossy(path), prefixes),
+            None => true,
+        }
+    }
 
-    // Workdir is the repo root; `repo.path()` is `.git/`. Prune anything
-    // outside the sparse prefixes from the workdir.
-    let workdir = repo
-        .workdir()
-        .ok_or_else(|| CloneError::Git("bare repo has no workdir to prune".to_string()))?
-        .to_path_buf();
-    prune_dir_recursive(&workdir, &workdir, &prefixes)
+    /// Set git's sparse-checkout settings and write
+    /// `.git/info/sparse-checkout` as `git sparse-checkout set --cone` writes
+    /// it ([`sparse_cone_patterns`]), so that a `git` run in the tree keeps to
+    /// the same folders. For a tree just cloned only: in one that somebody
+    /// has worked in, that path can be a link to a file outside the tree.
+    fn record(&self, repo: &Repository) -> Result<(), CloneError> {
+        let Some(prefixes) = &self.0 else {
+            return Ok(());
+        };
+        let mut cfg = repo.config()?;
+        cfg.set_bool("core.sparseCheckout", true)?;
+        cfg.set_bool("core.sparseCheckoutCone", true)?;
+        let info_dir = repo.path().join("info");
+        std::fs::create_dir_all(&info_dir)?;
+        std::fs::write(
+            info_dir.join("sparse-checkout"),
+            sparse_cone_patterns(prefixes),
+        )?;
+        Ok(())
+    }
+
+    /// Take the files of HEAD outside the cone out of the tree, with the
+    /// folders that leaves empty, and mark them in the index as not checked
+    /// out (skip-worktree), as git's own sparse checkout does. To be called
+    /// right after a forced checkout of HEAD. That has put back every file
+    /// taken out here and made every folder above one a real folder, so
+    /// nothing is removed through a link; and a file HEAD does not name,
+    /// somebody's own, stays.
+    pub(crate) fn narrow(&self, repo: &Repository) -> Result<(), CloneError> {
+        if self.0.is_none() {
+            return Ok(());
+        }
+        let workdir = repo
+            .workdir()
+            .ok_or_else(|| CloneError::Git("bare repo has no workdir to narrow".to_string()))?;
+        let mut outside = Vec::new();
+        self.collect_outside(repo, &repo.head()?.peel_to_tree()?, b"", &mut outside)?;
+
+        let mut index = repo.index()?;
+        for path in &outside {
+            let path = Path::new(OsStr::from_bytes(path));
+            remove_with_empty_folders(workdir, path)?;
+            if let Some(mut entry) = index.get_path(path, 0) {
+                entry.flags_extended |= git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits();
+                index.add(&entry)?;
+            }
+        }
+        index.write()?;
+        Ok(())
+    }
+
+    /// Add to `outside` the path of each file outside the cone in `tree`,
+    /// the folder `folder` of a commit (empty, or ending in `/`).
+    fn collect_outside(
+        &self,
+        repo: &Repository,
+        tree: &git2::Tree<'_>,
+        folder: &[u8],
+        outside: &mut Vec<Vec<u8>>,
+    ) -> Result<(), git2::Error> {
+        for entry in tree.iter() {
+            let mut path = folder.to_vec();
+            path.extend_from_slice(entry.name_bytes());
+            if entry.kind() == Some(git2::ObjectType::Tree) {
+                path.push(b'/');
+                self.collect_outside(repo, &repo.find_tree(entry.id())?, &path, outside)?;
+            } else if !self.holds(&path) {
+                outside.push(path);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Remove the file at `path` in `root`, then each folder above it that is
+/// left empty. A submodule's folder goes only when it is empty; a file that
+/// is not there is no error.
+fn remove_with_empty_folders(root: &Path, path: &Path) -> std::io::Result<()> {
+    let full = root.join(path);
+    match std::fs::symlink_metadata(&full) {
+        Ok(found) if found.is_dir() => {
+            if std::fs::remove_dir(&full).is_err() {
+                return Ok(());
+            }
+        }
+        Ok(_) => std::fs::remove_file(&full)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    for folder in path.ancestors().skip(1) {
+        // The last ancestor is the root itself; a folder that still holds
+        // something is not removed, and none above it is empty.
+        if folder.as_os_str().is_empty() || std::fs::remove_dir(root.join(folder)).is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// The binding's sparse paths without a leading `./` or `/` and a trailing
@@ -2646,49 +2752,6 @@ fn escape_sparse_pattern(path: &str) -> String {
     escaped
 }
 
-
-/// Remove every path under `dir`, a folder of the tree at `root`, that cone
-/// mode does not keep for the sparse `prefixes`. The `.git` directory is
-/// always preserved. Empty directories left behind by pruning are also
-/// removed.
-fn prune_dir_recursive(root: &Path, dir: &Path, prefixes: &[String]) -> Result<(), CloneError> {
-    let entries = std::fs::read_dir(dir)?;
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-
-        // Never touch `.git/`.
-        if path == root.join(".git") {
-            continue;
-        }
-
-        let rel = path
-            .strip_prefix(root)
-            .map_err(|_| CloneError::Git("sparse prune: strip_prefix failed".to_string()))?
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        let ty = entry.file_type()?;
-        if ty.is_dir() {
-            if sparse_dir_is_kept(&rel, prefixes) {
-                prune_dir_recursive(root, &path, prefixes)?;
-                // If the directory is now empty and not itself a
-                // sparse-root, drop it. We keep named sparse roots even
-                // when empty — they represent the caller's intent.
-                if std::fs::read_dir(&path)?.next().is_none() && !prefixes.iter().any(|p| p == &rel)
-                {
-                    std::fs::remove_dir(&path)?;
-                }
-            } else {
-                std::fs::remove_dir_all(&path)?;
-            }
-        } else if !sparse_file_is_kept(&rel, prefixes) {
-            std::fs::remove_file(&path)?;
-        }
-    }
-    Ok(())
-}
-
 /// A file at `rel` is kept as git's cone mode keeps it: it is a sparse path
 /// or under one, or it sits directly in the repository's root or in a folder
 /// above a sparse path.
@@ -2699,15 +2762,6 @@ fn sparse_file_is_kept(rel: &str, prefixes: &[String]) -> bool {
     prefixes.iter().any(|p| {
         rel == p || rel.starts_with(&format!("{p}/")) || p.starts_with(&format!("{folder}/"))
     })
-}
-
-/// A directory at `rel` is worth descending into if any prefix either
-/// equals it, starts with `rel/` (the dir is an ancestor of a sparse
-/// root), or `rel` is already under a sparse root.
-fn sparse_dir_is_kept(rel: &str, prefixes: &[String]) -> bool {
-    prefixes
-        .iter()
-        .any(|p| rel == p || rel.starts_with(&format!("{p}/")) || p.starts_with(&format!("{rel}/")))
 }
 
 /// Return `true` if `repo_url` resolves to libgit2's local transport.
@@ -2755,7 +2809,7 @@ fn blocking_clone(
     target_dir: &Path,
     credential: Option<ResolvedCredential>,
     shallow: bool,
-    sparse_paths: Option<Vec<String>>,
+    sparse: &SparseCone,
     host_keys: Option<Vec<SshHostKey>>,
 ) -> Result<Reached<String>, CloneError> {
     // Ensure parent exists.
@@ -2790,11 +2844,8 @@ fn blocking_clone(
     let repo: Repository = builder.clone(repo_url, target_dir)?;
     let remote_used = address_used(&repo.find_remote("origin")?);
 
-    if let Some(paths) = sparse_paths.as_ref() {
-        if !paths.is_empty() {
-            apply_sparse_checkout(&repo, paths)?;
-        }
-    }
+    sparse.record(&repo)?;
+    sparse.narrow(&repo)?;
 
     let head = repo.head()?;
     let commit_sha = head
@@ -2849,6 +2900,7 @@ fn blocking_fetch_and_checkout(
     repo_url: &str,
     target_dir: &Path,
     git_ref: &GitRef,
+    sparse: &SparseCone,
     credential: Option<ResolvedCredential>,
     host_keys: Option<Vec<SshHostKey>>,
 ) -> Result<Reached<String>, CloneError> {
@@ -2862,6 +2914,7 @@ fn blocking_fetch_and_checkout(
     point_origin_at(&repo, repo_url)?;
     repo.set_head_detached(target_oid)?;
     repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))?;
+    sparse.narrow(&repo)?;
 
     Ok(Reached {
         answer: target_oid.to_string(),
@@ -3186,18 +3239,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Regression: sparse-checkout pruning must physically remove files
-    // outside the include prefixes.
-    //
-    // libgit2 does not interpret `.git/info/sparse-checkout` during
-    // `checkout_head`; that is a git CLI feature. The original
-    // `apply_sparse_checkout` only wrote the sparse file and relied on
-    // libgit2 to prune the working tree — it didn't. The integration
-    // test `sparse_checkout_prunes_working_tree` in
-    // `tests/git_clone_executor_tests.rs` caught this: `prune/b.txt`
-    // remained after the clone despite the sparse config. These unit
-    // tests pin the keep / prune predicates so a future regression on
-    // the matcher is caught without needing the full clone harness.
+    // Which files a sparse tree holds. That a clone, a refresh and a work
+    // branch keep to them, and a commit too, is tested on whole trees:
+    // `sparse_checkout_prunes_working_tree` in
+    // `tests/git_clone_executor_tests.rs` and the sparse tests of
+    // `tests/run_repositories_tests.rs`.
     // -----------------------------------------------------------------
 
     #[test]
@@ -3231,31 +3277,12 @@ mod tests {
         assert!(!sparse_file_is_kept("docs/x.txt", &prefixes));
     }
 
+    /// No sparse paths, and an empty list of them, are the whole tree.
     #[test]
-    fn sparse_dir_kept_when_prefix_exact() {
-        let prefixes = vec!["keep".to_string()];
-        assert!(sparse_dir_is_kept("keep", &prefixes));
-    }
-
-    #[test]
-    fn sparse_dir_kept_when_ancestor_of_prefix() {
-        // Sparse entry `src/app` means we must descend into `src`.
-        let prefixes = vec!["src/app".to_string()];
-        assert!(sparse_dir_is_kept("src", &prefixes));
-        assert!(sparse_dir_is_kept("src/app", &prefixes));
-    }
-
-    #[test]
-    fn sparse_dir_kept_when_under_prefix() {
-        let prefixes = vec!["keep".to_string()];
-        assert!(sparse_dir_is_kept("keep/nested", &prefixes));
-    }
-
-    #[test]
-    fn sparse_dir_not_kept_when_outside() {
-        let prefixes = vec!["keep".to_string()];
-        assert!(!sparse_dir_is_kept("prune", &prefixes));
-        assert!(!sparse_dir_is_kept("keepsake", &prefixes));
+    fn a_tree_without_sparse_paths_holds_every_file() {
+        assert!(SparseCone::of(None).holds(b"docs/x.txt"));
+        assert!(SparseCone::of(Some(&[])).holds(b"docs/x.txt"));
+        assert!(!SparseCone::of(Some(&["src".to_string()])).holds(b"docs/x.txt"));
     }
 
     #[test]
@@ -3273,28 +3300,20 @@ mod tests {
         assert_eq!(patterns(&["odd[1]"]), "/*\n!/*/\n/odd\\[1]/\n");
     }
 
+    /// A file goes with the folders it leaves empty, and no other.
     #[test]
-    fn pruning_drops_excluded_and_preserves_included() {
+    fn a_removed_file_takes_only_its_empty_folders_along() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::write(root.join("a/b/c/x.txt"), b"x").unwrap();
+        std::fs::write(root.join("a/own.txt"), b"own").unwrap();
 
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::write(root.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
-        std::fs::create_dir_all(root.join("keep")).unwrap();
-        std::fs::create_dir_all(root.join("prune")).unwrap();
-        std::fs::write(root.join("keep/a.txt"), b"k").unwrap();
-        std::fs::write(root.join("prune/b.txt"), b"p").unwrap();
-        std::fs::write(root.join("top.txt"), b"t").unwrap();
-
-        prune_dir_recursive(root, root, &["keep".to_string()]).unwrap();
-
-        assert!(root.join(".git/HEAD").exists(), ".git must be preserved");
-        assert!(root.join("keep/a.txt").exists(), "included path kept");
-        assert!(!root.join("prune").exists(), "excluded dir removed");
-        assert!(
-            root.join("top.txt").exists(),
-            "a top-level file is kept, as cone mode keeps it"
-        );
+        remove_with_empty_folders(root, Path::new("a/b/c/x.txt")).unwrap();
+        assert!(!root.join("a/b").exists(), "an empty folder stayed");
+        assert!(root.join("a/own.txt").exists(), "another file was removed");
+        remove_with_empty_folders(root, Path::new("a/b/c/x.txt"))
+            .expect("a file that is not there is no error");
     }
 }
 

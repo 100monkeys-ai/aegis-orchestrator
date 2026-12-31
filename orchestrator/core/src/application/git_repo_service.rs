@@ -33,6 +33,7 @@
 //! / [`GitRepoService::refresh_repo`], passes them to [`GitCloneExecutor`],
 //! and drops them immediately after the git operation returns.
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -51,8 +52,8 @@ use crate::application::credential_service::{CredentialError, CredentialManageme
 use crate::application::git_clone_executor::{
     address_used, clone_credential, commit_line, redact_git_output, remote_secrets, said_of_remote,
     server_of, strip_remote_user_info, CloneError, CommitsToPush, GitCloneExecutor, Reached,
-    ResolvedCredential, VolumeLanding, WorkBranchCheckout, COMMITS_SHOWN, GIT_STEP_KILL_AFTER,
-    GIT_STEP_TIMEOUT, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
+    ResolvedCredential, SparseCone, VolumeLanding, WorkBranchCheckout, COMMITS_SHOWN,
+    GIT_STEP_KILL_AFTER, GIT_STEP_TIMEOUT, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
 };
 use crate::application::git_own_repository::{only_for, OwnRepository};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key};
@@ -1571,8 +1572,9 @@ impl GitRepoService {
     /// - Verifies tenant + ownership via [`Self::get_binding`].
     /// - Refuses if the binding is not in [`GitRepoStatus::Ready`] — a
     ///   concurrent refresh/clone could leave the index inconsistent.
-    /// - Stages all workdir changes (`index.add_all(["*"], …)`), writes
-    ///   the tree, and commits against the current `HEAD` parent.
+    /// - Stages all workdir changes (`index.add_all(["*"], …)`), of a
+    ///   binding with sparse paths only those inside them, writes the tree,
+    ///   and commits against the current `HEAD` parent.
     /// - Returns the commit SHA as a 40-char hex string.
     /// - Returns [`GitRepoError::NothingToCommit`] when the tree has no
     ///   changes relative to HEAD.
@@ -1658,11 +1660,12 @@ impl GitRepoService {
                 let message = message.to_string();
                 let author_name = author_name.to_string();
                 let author_email = author_email.to_string();
+                let sparse = SparseCone::of(binding.sparse_paths.as_deref());
 
                 // libgit2 is blocking — off-load to the pool so we never stall
                 // the tokio reactor.
                 tokio::task::spawn_blocking(move || -> Result<String, GitRepoError> {
-                    blocking_commit(&target_dir, &message, &author_name, &author_email)
+                    blocking_commit(&target_dir, &sparse, &message, &author_name, &author_email)
                 })
                 .await
                 .map_err(|e| GitRepoError::GitFailed(format!("commit task panicked: {e}")))??
@@ -1958,7 +1961,8 @@ impl GitRepoService {
         self.refuse_if_held(&binding, Some(run)).await?;
         let (clean, head) = match self.resolve_tree(&binding).await? {
             Tree::Host(target_dir) => {
-                tokio::task::spawn_blocking(move || blocking_head_and_status(&target_dir))
+                let sparse = SparseCone::of(binding.sparse_paths.as_deref());
+                tokio::task::spawn_blocking(move || blocking_head_and_status(&target_dir, &sparse))
                     .await
                     .map_err(|e| GitRepoError::GitFailed(format!("status task panicked: {e}")))??
             }
@@ -2081,8 +2085,9 @@ impl GitRepoService {
 
         let diff_text = match self.resolve_tree(&binding).await? {
             Tree::Host(target_dir) => {
+                let sparse = SparseCone::of(binding.sparse_paths.as_deref());
                 tokio::task::spawn_blocking(move || -> Result<String, GitRepoError> {
-                    blocking_diff(&target_dir, staged)
+                    blocking_diff(&target_dir, &sparse, staged)
                 })
                 .await
                 .map_err(|e| GitRepoError::GitFailed(format!("diff task panicked: {e}")))??
@@ -2832,6 +2837,7 @@ impl GitRepoService {
                 let git_ref = binding.git_ref.clone();
                 let ssh_host_keys = binding.ssh_host_keys.clone();
                 let branch = branch.to_string();
+                let sparse = SparseCone::of(binding.sparse_paths.as_deref());
                 let tree = tree.clone();
                 tokio::task::spawn_blocking(move || {
                     work_branch_in_dir(
@@ -2839,6 +2845,7 @@ impl GitRepoService {
                         &repo_url,
                         &git_ref,
                         &branch,
+                        &sparse,
                         &tree,
                         credential,
                         &ssh_host_keys,
@@ -3777,13 +3784,16 @@ fn attach_credential(
 /// `origin` pointed at it; the remote's copy of `branch` checked out when the remote lists it, else
 /// `branch` created from the ref; then, in the same pass, the tree reset as
 /// `tree` says and its tracked test files listed, as the volume's git step
-/// does (AEGIS ADR-141's Update of 2026-10-14, R1 and R5). An error's text
-/// holds no part of the credential.
+/// does (AEGIS ADR-141's Update of 2026-10-14, R1 and R5). Of a binding with
+/// sparse paths only what `sparse` holds is in the tree afterwards. An
+/// error's text holds no part of the credential.
+#[allow(clippy::too_many_arguments)]
 fn work_branch_in_dir(
     target_dir: &std::path::Path,
     repo_url: &SensitiveUrl,
     git_ref: &GitRef,
     branch: &str,
+    sparse: &SparseCone,
     tree: &RunTreePreparation,
     credential: Option<ResolvedCredential>,
     ssh_host_keys: &[crate::domain::git_host_keys::SshHostKey],
@@ -3876,6 +3886,17 @@ fn work_branch_in_dir(
     repo.set_head(&branch_ref).map_err(git)?;
     repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
         .map_err(git)?;
+    if tree.tree_reset == TreeReset::Hard {
+        // `reset --hard <start>`; its `clean -ffdx` follows below.
+        repo.reset(
+            start.as_object(),
+            git2::ResetType::Hard,
+            Some(git2::build::CheckoutBuilder::new().force()),
+        )
+        .map_err(git)?;
+    }
+    // After the last checkout: each writes the whole commit.
+    sparse.narrow(&repo).map_err(|e| failed(&e.to_string()))?;
 
     let mut removed = Vec::new();
     match tree.tree_reset {
@@ -3883,13 +3904,7 @@ fn work_branch_in_dir(
             clean_in_dir(&repo, target_dir, false, &[], &mut removed)?;
         }
         TreeReset::Hard => {
-            // `reset --hard <start>`, then `clean -ffdx`.
-            repo.reset(
-                start.as_object(),
-                git2::ResetType::Hard,
-                Some(git2::build::CheckoutBuilder::new().force()),
-            )
-            .map_err(git)?;
+            // `clean -ffdx`.
             clean_in_dir(&repo, target_dir, true, &[], &mut removed)?;
         }
         TreeReset::List => {
@@ -4282,12 +4297,13 @@ fn capped_subject(subject: &str) -> &str {
 
 /// Blocking libgit2 commit against `target_dir`.
 ///
-/// Stages every change in the workdir, writes the tree, and commits on
-/// `HEAD` against the existing parent. Returns the 40-char hex SHA.
-/// Returns [`GitRepoError::NothingToCommit`] when the staged tree is
+/// Stages every change in the workdir that `sparse` holds, writes the tree,
+/// and commits on `HEAD` against the existing parent. Returns the 40-char hex
+/// SHA. Returns [`GitRepoError::NothingToCommit`] when the staged tree is
 /// identical to HEAD's.
 fn blocking_commit(
     target_dir: &std::path::Path,
+    sparse: &SparseCone,
     message: &str,
     author_name: &str,
     author_email: &str,
@@ -4296,12 +4312,21 @@ fn blocking_commit(
 
     let repo = Repository::open(target_dir).map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
 
-    // Stage everything under the workdir.
+    // Stage everything under the workdir. A file outside the sparse paths is
+    // passed over (an answer above 0): it is not in the tree, and libgit2
+    // would stage it as deleted.
     let mut index = repo
         .index()
         .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+    let mut pass_over = |path: &std::path::Path, _pathspec: &[u8]| -> i32 {
+        i32::from(!sparse.holds(path.as_os_str().as_bytes()))
+    };
     index
-        .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+        .add_all(
+            ["*"].iter(),
+            IndexAddOption::DEFAULT,
+            Some(&mut pass_over as &mut git2::IndexMatchedPath),
+        )
         .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
     index
         .write()
@@ -4666,7 +4691,11 @@ pub(crate) fn land_to_remote(
 
 /// Whether the tree at `target_dir` is clean (no change, staged or not, and
 /// no untracked file that is not ignored), and its HEAD (AEGIS ADR-136 G7c).
-fn blocking_head_and_status(target_dir: &std::path::Path) -> Result<(bool, String), GitRepoError> {
+/// A file outside the sparse paths that is not there is no change.
+fn blocking_head_and_status(
+    target_dir: &std::path::Path,
+    sparse: &SparseCone,
+) -> Result<(bool, String), GitRepoError> {
     let repo =
         git2::Repository::open(target_dir).map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
     let mut options = git2::StatusOptions::new();
@@ -4674,7 +4703,10 @@ fn blocking_head_and_status(target_dir: &std::path::Path) -> Result<(bool, Strin
     let clean = repo
         .statuses(Some(&mut options))
         .map_err(|e| GitRepoError::GitFailed(e.to_string()))?
-        .is_empty();
+        .iter()
+        .all(|entry| {
+            entry.status() == git2::Status::WT_DELETED && !sparse.holds(entry.path_bytes())
+        });
     let head = repo
         .head()
         .map_err(|e| GitRepoError::GitFailed(e.to_string()))?
@@ -4819,10 +4851,15 @@ pub(crate) fn blocking_commits_to_push(
 /// Blocking libgit2 diff against `target_dir`.
 ///
 /// - `staged == true`  → HEAD tree vs index (what would be committed).
-/// - `staged == false` → index vs workdir (what has been edited).
+/// - `staged == false` → index vs workdir (what has been edited). A file
+///   outside the sparse paths that is not there is no edit.
 ///
 /// Emits a unified patch text.
-fn blocking_diff(target_dir: &std::path::Path, staged: bool) -> Result<String, GitRepoError> {
+fn blocking_diff(
+    target_dir: &std::path::Path,
+    sparse: &SparseCone,
+    staged: bool,
+) -> Result<String, GitRepoError> {
     use git2::{DiffFormat, Repository};
 
     let repo = Repository::open(target_dir).map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
@@ -4841,7 +4878,16 @@ fn blocking_diff(target_dir: &std::path::Path, staged: bool) -> Result<String, G
     };
 
     let mut output = String::new();
-    diff.print(DiffFormat::Patch, |_delta, _hunk, line| {
+    diff.print(DiffFormat::Patch, |delta, _hunk, line| {
+        let not_checked_out = !staged
+            && delta.status() == git2::Delta::Deleted
+            && delta
+                .old_file()
+                .path_bytes()
+                .is_some_and(|path| !sparse.holds(path));
+        if not_checked_out {
+            return true;
+        }
         let origin = line.origin();
         // Hunk-header / file-header lines arrive with origins outside the
         // '+' / '-' / ' ' set; libgit2's own print routine already
@@ -5249,6 +5295,7 @@ mod tests {
         // Nothing listens on port 1.
         let url = SensitiveUrl::new("http://localhost:1/x@host.example/o/r.git");
         let main = GitRef::Branch("main".to_string());
+        let whole = SparseCone::of(None);
         let tree = RunTreePreparation::default();
         let pushed = push_to_remote(
             workdir,
@@ -5260,7 +5307,7 @@ mod tests {
             &[],
         );
         let landed = land_to_remote(workdir, &url, "main", "other", None, None, &[]);
-        let branched = work_branch_in_dir(workdir, &url, &main, "work", &tree, None, &[]);
+        let branched = work_branch_in_dir(workdir, &url, &main, "work", &whole, &tree, None, &[]);
         for (act, error) in [
             ("push", pushed.err()),
             ("landing", landed.err()),
@@ -5284,7 +5331,7 @@ mod tests {
             &[],
         );
         let landed = land_to_remote(workdir, &url, "main", "other", None, None, &[]);
-        let branched = work_branch_in_dir(workdir, &url, &main, "work", &tree, None, &[]);
+        let branched = work_branch_in_dir(workdir, &url, &main, "work", &whole, &tree, None, &[]);
         for (act, error) in [
             ("push", pushed.err()),
             ("landing", landed.err()),
@@ -5319,7 +5366,9 @@ mod tests {
         }
         std::fs::write(workdir.join("CHANGE.md"), b"a change\n").unwrap();
         let message = run_commit_message(message).expect("a message with a subject commits");
-        let sha = blocking_commit(workdir, &message, "Tester", "test@aegis.test").expect("commit");
+        let whole = SparseCone::of(None);
+        let sha = blocking_commit(workdir, &whole, &message, "Tester", "test@aegis.test")
+            .expect("commit");
         let oid = git2::Oid::from_str(&sha).unwrap();
         let stored = repo
             .find_commit(oid)

@@ -35,6 +35,9 @@
 //! | Host directory, tree reset `hard` (ADR-141 R1, R5) | `a_hard_tree_reset_on_a_host_directory_removes_ignored_and_untracked_paths` |
 //! | Host directory, tree reset `list` (ADR-141 R1) | `a_list_tree_reset_on_a_host_directory_removes_what_the_purge_patterns_match` |
 //! | Host directory, tree reset `none` (ADR-141 R1) | `no_tree_reset_on_a_host_directory_keeps_ignored_paths` |
+//! | Host directory, sparse paths: status, diff and commit (ADR-081 SD5) | `a_commit_on_a_sparse_host_tree_holds_only_what_was_changed` |
+//! | Host directory, sparse paths: a refresh (ADR-081 SD5) | `a_refresh_of_a_sparse_host_tree_writes_nothing_outside_its_paths` |
+//! | Host directory, sparse paths: a work branch (ADR-081 SD5) | `a_work_branch_on_a_sparse_host_tree_writes_nothing_outside_its_paths` |
 //! | An unknown tree reset (ADR-141 R1) | `an_unknown_tree_reset_is_refused_with_the_sentence` |
 //! | A purge pattern outside the repository (ADR-141 R1) | `a_purge_pattern_outside_the_repository_is_refused_before_anything_is_held` |
 
@@ -2069,6 +2072,242 @@ async fn no_tree_reset_on_a_host_directory_keeps_ignored_paths() {
     );
     assert!(!tree.join("test/old.py").exists());
     assert_eq!(prepared.removed, vec!["test/old.py".to_string()]);
+}
+
+// ===========================================================================
+// Sparse paths on a host directory (ADR-081 SD5)
+// ===========================================================================
+
+/// What a tree with the sparse path `src/app` holds of the files
+/// [`sparse_host_binding`] pushes: git's cone mode keeps the files directly
+/// in the root and in each folder above a sparse path.
+const SPARSE_TREE: [&str; 3] = ["README.md", "src/app/main.txt", "src/mod.txt"];
+
+/// Push a commit to the remote's `main` that writes `files`.
+fn push_files(fx: &Fixture, files: &[(&str, &str)]) {
+    let pusher = fx
+        .dirs
+        .path()
+        .join(format!("pusher-{}", uuid::Uuid::new_v4()));
+    git(
+        fx.dirs.path(),
+        &[
+            "clone",
+            "--quiet",
+            fx.bare.to_str().unwrap(),
+            pusher.to_str().unwrap(),
+        ],
+    );
+    for (path, body) in files {
+        let full = pusher.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, body).unwrap();
+        git(&pusher, &["add", path]);
+    }
+    git(&pusher, &["commit", "-m", "files"]);
+    git(&pusher, &["push", "origin", "main"]);
+}
+
+/// A binding of a host directory with the sparse path `src/app`, cloned in
+/// process from a remote that also holds `docs/guide.txt`, `src/mod.txt` and
+/// `src/other/x.txt`.
+async fn sparse_host_binding(fx: &Fixture) -> (GitRepoBindingId, PathBuf) {
+    push_files(
+        fx,
+        &[
+            ("docs/guide.txt", "guide\n"),
+            ("src/app/main.txt", "main\n"),
+            ("src/mod.txt", "mod\n"),
+            ("src/other/x.txt", "other\n"),
+        ],
+    );
+    let tree = fx.dirs.path().join("sparse-tree");
+    let volume = Volume::new(
+        "git-sparse".to_string(),
+        fx.tenant.clone(),
+        StorageClass::persistent(),
+        VolumeBackend::HostPath { path: tree.clone() },
+        64 * 1024 * 1024,
+        VolumeOwnership::persistent(OWNER),
+    )
+    .unwrap();
+    fx.volume_repo.save(&volume).await.unwrap();
+    let mut binding = fx.binding("sparse", &volume);
+    binding.sparse_paths = Some(vec!["src/app".to_string()]);
+    fx.bindings.save(&binding).await.unwrap();
+    fx.service
+        .clone_repo(&binding.id)
+        .await
+        .expect("the in-process clone of the bare repository");
+    (binding.id, tree)
+}
+
+/// The path of every file under `tree` but those of its `.git`, in order.
+fn files_of(tree: &Path) -> Vec<String> {
+    fn collect(root: &Path, dir: &Path, files: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path == root.join(".git") {
+                continue;
+            }
+            if path.is_dir() {
+                collect(root, &path, files);
+            } else {
+                files.push(path.strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(tree, tree, &mut files);
+    files.sort();
+    files
+}
+
+/// What `git` prints when run on `tree`, leaving no file of its own there.
+fn git_on(fx: &Fixture, tree: &Path, args: &[&str]) -> String {
+    let mut all = vec!["-C", tree.to_str().unwrap()];
+    all.extend(args);
+    git(fx.dirs.path(), &all)
+}
+
+/// The files the last commit of `tree` changed, each with git's letter for
+/// how.
+fn last_commit(fx: &Fixture, tree: &Path) -> String {
+    git_on(fx, tree, &["show", "--format=", "--name-status", "HEAD"])
+}
+
+/// The files outside the sparse paths are not there, and nobody deleted
+/// them: no status, diff or commit says so. A file put outside the paths
+/// stays where it is and out of the commit.
+#[tokio::test]
+async fn a_commit_on_a_sparse_host_tree_holds_only_what_was_changed() {
+    let fx = fixture().await;
+    let (id, tree) = sparse_host_binding(&fx).await;
+    assert_eq!(files_of(&tree), SPARSE_TREE);
+    assert_eq!(
+        git_on(&fx, &tree, &["status", "--porcelain"]),
+        "",
+        "git reads a fresh sparse clone as changed"
+    );
+    let diff = fx.service.diff(&id, &fx.tenant, OWNER, false).await;
+    assert_eq!(diff.unwrap(), "", "the diff of a fresh sparse clone");
+
+    let commit = || {
+        fx.service
+            .commit(&id, &fx.tenant, OWNER, "a change", "A", "a@example.invalid")
+    };
+    let nothing = commit().await;
+    assert!(
+        matches!(nothing, Err(GitRepoError::NothingToCommit)),
+        "a fresh sparse clone had something to commit: {nothing:?}"
+    );
+
+    std::fs::write(tree.join("src/app/main.txt"), "main, changed\n").unwrap();
+    let sha = commit().await.expect("the change is committed");
+    assert_eq!(git_on(&fx, &tree, &["rev-parse", "HEAD"]), sha);
+    assert_eq!(last_commit(&fx, &tree), "M\tsrc/app/main.txt");
+
+    std::fs::create_dir_all(tree.join("docs")).unwrap();
+    std::fs::write(tree.join("docs/note.txt"), "a note\n").unwrap();
+    let outside = commit().await;
+    assert!(
+        matches!(outside, Err(GitRepoError::NothingToCommit)),
+        "a file outside the sparse paths was committed: {outside:?}"
+    );
+    assert!(tree.join("docs/note.txt").exists());
+}
+
+/// A refresh brings what changed inside the sparse paths and nothing else,
+/// and a file somebody put outside them stays.
+#[tokio::test]
+async fn a_refresh_of_a_sparse_host_tree_writes_nothing_outside_its_paths() {
+    let fx = fixture().await;
+    let (id, tree) = sparse_host_binding(&fx).await;
+    std::fs::create_dir_all(tree.join("docs")).unwrap();
+    std::fs::write(tree.join("docs/note.txt"), "a note\n").unwrap();
+    push_files(
+        &fx,
+        &[
+            ("docs/later.txt", "later\n"),
+            ("src/app/later.txt", "later\n"),
+        ],
+    );
+
+    fx.service
+        .refresh_repo(&id, &fx.tenant, OWNER)
+        .await
+        .expect("the refresh");
+    assert_eq!(
+        files_of(&tree),
+        [
+            "README.md",
+            "docs/note.txt",
+            "src/app/later.txt",
+            "src/app/main.txt",
+            "src/mod.txt",
+        ]
+    );
+
+    std::fs::write(tree.join("src/app/main.txt"), "main, changed\n").unwrap();
+    fx.service
+        .commit(&id, &fx.tenant, OWNER, "a change", "A", "a@example.invalid")
+        .await
+        .expect("the change is committed");
+    assert_eq!(last_commit(&fx, &tree), "M\tsrc/app/main.txt");
+}
+
+/// A run's work branch on a sparse tree, with each reset that checks the
+/// tree out: only the sparse paths are there, the run reads the tree as
+/// clean, and its commit holds only its change.
+#[tokio::test]
+async fn a_work_branch_on_a_sparse_host_tree_writes_nothing_outside_its_paths() {
+    for tree_reset in [TreeReset::None, TreeReset::Hard] {
+        let fx = fixture().await;
+        let (id, tree) = sparse_host_binding(&fx).await;
+        let run = uuid::Uuid::new_v4();
+        let given = RunRepository {
+            tree_reset: Some(tree_reset),
+            ..entry(id, None)
+        };
+        fx.service
+            .prepare_for_run(&fx.tenant, Some(OWNER), run, &[given])
+            .await
+            .unwrap_or_else(|e| panic!("{tree_reset:?}: the run was not prepared: {e}"));
+        assert_eq!(files_of(&tree), SPARSE_TREE, "{tree_reset:?}");
+
+        let status = fx
+            .service
+            .status_for_run(run, &id, &fx.tenant, OWNER)
+            .await
+            .unwrap_or_else(|e| panic!("{tree_reset:?}: the status: {e}"));
+        assert!(status.clean, "{tree_reset:?}: the tree reads as changed");
+        assert_eq!(status.head, fx.main_sha(), "{tree_reset:?}");
+
+        std::fs::write(tree.join("src/app/main.txt"), "main, changed\n").unwrap();
+        let changed = fx
+            .service
+            .status_for_run(run, &id, &fx.tenant, OWNER)
+            .await
+            .unwrap_or_else(|e| panic!("{tree_reset:?}: the status: {e}"));
+        assert!(!changed.clean, "{tree_reset:?}: a change reads as none");
+        fx.service
+            .commit_for_run(
+                run,
+                &id,
+                &fx.tenant,
+                OWNER,
+                "a change",
+                "A",
+                "a@example.invalid",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{tree_reset:?}: the commit: {e}"));
+        assert_eq!(
+            last_commit(&fx, &tree),
+            "M\tsrc/app/main.txt",
+            "{tree_reset:?}"
+        );
+    }
 }
 
 #[tokio::test]
