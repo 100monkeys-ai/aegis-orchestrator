@@ -48,7 +48,7 @@ use git2::{Cred, FetchOptions, Oid, RemoteCallbacks, Repository};
 use thiserror::Error;
 use tracing::{debug, info, instrument, warn};
 
-use crate::application::git_own_repository::{only_for, open_tree, OwnRepository};
+use crate::application::git_own_repository::{clone_tree, only_for, open_tree, OwnRepository};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key, SshKeyTempFile};
 use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
 use crate::domain::execution::ExecutionId;
@@ -2867,11 +2867,8 @@ fn blocking_clone(
         fetch_opts.depth(1);
     }
 
-    let mut builder = git2::build::RepoBuilder::new();
-    builder.fetch_options(fetch_opts);
-
     // The caller logs a failure, once its text is fit to show.
-    let repo: Repository = builder.clone(repo_url, target_dir)?;
+    let repo = clone_tree(repo_url, target_dir, fetch_opts)?;
     let remote_used = address_used(&repo.find_remote("origin")?);
 
     sparse.record(&repo)?;
