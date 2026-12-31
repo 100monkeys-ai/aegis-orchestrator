@@ -2526,6 +2526,11 @@ pub struct TreesConfig {
     pub files_at_once: Option<std::num::NonZeroUsize>,
 }
 
+/// The one private platform server (AEGIS DEC-132 clause 13), which the SEAL
+/// gateway reaches on the platform's own network. Its entry names the one
+/// tenant whose people may bind it.
+pub const PRIVATE_REMOTE_SERVER: &str = "openbao";
+
 /// One remote server as `seal_gateway.remote_servers` names it (AEGIS
 /// ADR-136 G14): its name and, if it has one, the tool a person's token is
 /// grounded with.
@@ -2548,6 +2553,10 @@ pub struct RemoteServer {
     /// have not connected Carbon Forge". `None`: its `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// The one tenant, by its slug, whose people may bind the server.
+    /// `None`: every tenant's. [`PRIVATE_REMOTE_SERVER`] must name one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
 }
 
 impl RemoteServer {
@@ -2558,6 +2567,7 @@ impl RemoteServer {
             grounding_tool: None,
             former_names: Vec::new(),
             display_name: None,
+            tenant: None,
         }
     }
 
@@ -2568,6 +2578,7 @@ impl RemoteServer {
             grounding_tool: Some(tool.into()),
             former_names: Vec::new(),
             display_name: None,
+            tenant: None,
         }
     }
 
@@ -2598,6 +2609,15 @@ impl RemoteServer {
     pub fn is_named(&self, name: &str) -> bool {
         self.name == name || self.former_names.iter().any(|former| former == name)
     }
+
+    /// Whether the people of `tenant` may bind this server and use a binding
+    /// to it. The private platform server with no tenant named admits none.
+    pub fn admits_tenant(&self, tenant: &str) -> bool {
+        match &self.tenant {
+            Some(only) => only == tenant,
+            None => !self.is_named(PRIVATE_REMOTE_SERVER),
+        }
+    }
 }
 
 /// An entry of `seal_gateway.remote_servers` as written: a bare name or
@@ -2620,6 +2640,7 @@ pub struct RemoteServers {
     grounding_tools: Vec<Option<String>>,
     former_names: Vec<Vec<String>>,
     display_names: Vec<Option<String>>,
+    tenants: Vec<Option<String>>,
 }
 
 impl RemoteServers {
@@ -2636,12 +2657,14 @@ impl RemoteServers {
             .zip(&self.grounding_tools)
             .zip(&self.former_names)
             .zip(&self.display_names)
+            .zip(&self.tenants)
             .map(
-                |(((name, tool), former_names), display_name)| RemoteServer {
+                |((((name, tool), former_names), display_name), tenant)| RemoteServer {
                     name: name.clone(),
                     grounding_tool: tool.clone(),
                     former_names: former_names.clone(),
                     display_name: display_name.clone(),
+                    tenant: tenant.clone(),
                 },
             )
             .collect()
@@ -2677,6 +2700,7 @@ impl FromIterator<RemoteServer> for RemoteServers {
             servers.grounding_tools.push(server.grounding_tool);
             servers.former_names.push(server.former_names);
             servers.display_names.push(server.display_name);
+            servers.tenants.push(server.tenant);
         }
         servers
     }
@@ -2696,11 +2720,12 @@ impl<'de> Deserialize<'de> for RemoteServers {
         // that is also a name in use would make one name mean two servers;
         // the configuration is refused as it loads.
         check_former_names(&servers.entries()).map_err(serde::de::Error::custom)?;
+        check_tenants(&servers.entries()).map_err(serde::de::Error::custom)?;
         Ok(servers)
     }
 }
 
-/// A server with no grounding tool, no former name and no display name is
+/// A server with no grounding tool, former name, display name or tenant is
 /// written as its bare name.
 impl Serialize for RemoteServers {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -2710,6 +2735,7 @@ impl Serialize for RemoteServers {
             if server.grounding_tool.is_none()
                 && server.former_names.is_empty()
                 && server.display_name.is_none()
+                && server.tenant.is_none()
             {
                 seq.serialize_element(&server.name)?;
             } else {
@@ -2727,6 +2753,30 @@ fn is_gateway_server_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// AEGIS DEC-132 clause 13: the private platform server names the one tenant
+/// whose people may bind it, and a tenant that is named is not blank.
+fn check_tenants(servers: &[RemoteServer]) -> Result<(), String> {
+    for server in servers {
+        match server.tenant.as_deref().map(str::trim) {
+            Some("") => {
+                return Err(format!(
+                    "seal_gateway.remote_servers: '{}' names an empty tenant",
+                    server.name
+                ));
+            }
+            None if server.is_named(PRIVATE_REMOTE_SERVER) => {
+                return Err(format!(
+                    "seal_gateway.remote_servers: '{}' must name the one tenant whose people may \
+                     bind it",
+                    server.name
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Carbon Forge ADR-0198, Update of 2026-10-21, R2: each former name is a
@@ -5615,6 +5665,37 @@ goals:
                 "notes-3"
             ])
         );
+    }
+
+    /// AEGIS DEC-132 clause 13: the OpenBao MCP server is bound by one
+    /// tenant's people alone, so an entry that names it and no tenant is
+    /// refused as the configuration loads.
+    #[test]
+    fn the_private_remote_server_names_the_one_tenant_that_may_bind_it() {
+        let read = |entries: &str| {
+            serde_yaml::from_str::<SealGatewayConfig>(&format!(
+                "url: https://aegis-seal-gateway:50055\nremote_servers:\n{entries}"
+            ))
+        };
+        for refused in [
+            "  - openbao\n",
+            "  - name: openbao\n",
+            "  - name: openbao\n    tenant: ''\n",
+            "  - name: vault\n    former_names: [openbao]\n",
+        ] {
+            let error = read(refused).expect_err(refused).to_string();
+            assert!(error.contains("tenant"), "{error}");
+        }
+        let config = read("  - name: openbao\n    tenant: t-platform\n").expect("read");
+        let entry = config.remote_server_entries().unwrap().remove(0);
+        assert!(entry.admits_tenant("t-platform"));
+        assert!(!entry.admits_tenant("t-other"));
+        assert_eq!(
+            serde_json::to_value(&config.remote_servers).unwrap(),
+            serde_json::json!([{"name": "openbao", "tenant": "t-platform"}])
+        );
+        assert!(RemoteServer::named("notes").admits_tenant("t-other"));
+        assert!(!RemoteServer::named("openbao").admits_tenant("t-platform"));
     }
 
     /// AEGIS ADR-136 G14a: an entry's unknown key, a grounding tool its rule

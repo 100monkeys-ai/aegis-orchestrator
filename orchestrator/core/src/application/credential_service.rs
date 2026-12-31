@@ -35,7 +35,9 @@ use crate::domain::credential::{
 use crate::domain::events::CredentialEvent;
 use crate::domain::execution_token::ExecutionToken;
 use crate::domain::iam::ZaruTier;
-use crate::domain::node_config::{resolve_env_value, OAuthProviderEntry, RemoteServer};
+use crate::domain::node_config::{
+    resolve_env_value, OAuthProviderEntry, RemoteServer, PRIVATE_REMOTE_SERVER,
+};
 use crate::domain::secrets::{AccessContext, SecretPath, SensitiveString, SensitiveUrl};
 use crate::domain::team::{MembershipRepository, MembershipStatus, TeamId};
 use crate::domain::tenant::TenantId;
@@ -458,6 +460,10 @@ pub enum CredentialError {
     /// installation it is for could not be stored with it.
     #[error("The new key is in the vault, but the App and the installation it is for could not be stored with it. Look at the connection, then replace its key again.")]
     KeyWithoutItsApp,
+    /// A binding for the platform's private server from a tenant that is not
+    /// its own (AEGIS DEC-132 clause 13). Nothing was stored or started.
+    #[error("'{server}' is a server of this platform. Only the platform's team can connect it.")]
+    TenantMayNotBind { server: String },
 }
 
 /// What a person's tier lets them hold (ADR-078 SD5). `None` is unlimited.
@@ -1770,10 +1776,7 @@ impl ToolCredentialSource for StandardCredentialManagementService {
             .own_bindings_in(tenant_id, user_id)
             .await?
             .into_iter()
-            .filter(|binding| {
-                self.same_server(&binding.provider, &provider)
-                    && binding.status == CredentialStatus::Active
-            })
+            .filter(|binding| self.serves(binding, &provider, tenant_id))
             .collect();
         own.sort_by_key(|binding| std::cmp::Reverse((binding.created_at, binding.id.0)));
         match own.into_iter().next() {
@@ -2226,10 +2229,7 @@ impl StandardCredentialManagementService {
             .own_bindings_in(tenant_id, user_id)
             .await?
             .into_iter()
-            .filter(|binding| {
-                self.same_server(&binding.provider, provider)
-                    && binding.status == CredentialStatus::Active
-            })
+            .filter(|binding| self.serves(binding, provider, tenant_id))
             .collect();
         Ok(Self::named_contexts(&mut active))
     }
@@ -2349,8 +2349,7 @@ impl StandardCredentialManagementService {
         let provider = CredentialProvider::new(server);
         Ok(self.repo.find_by_id(id).await?.filter(|binding| {
             Self::is_own_in(binding, actor.tenant_id, actor.user_id)
-                && self.same_server(&binding.provider, &provider)
-                && binding.status == CredentialStatus::Active
+                && self.serves(binding, &provider, actor.tenant_id)
         }))
     }
 
@@ -2382,8 +2381,7 @@ impl StandardCredentialManagementService {
                 match self.repo.find_by_id(&id).await? {
                     Some(binding)
                         if Self::is_own_in(&binding, actor.tenant_id, actor.user_id)
-                            && self.same_server(&binding.provider, &provider)
-                            && binding.status == CredentialStatus::Active =>
+                            && self.serves(&binding, &provider, actor.tenant_id) =>
                     {
                         Some(binding)
                     }
@@ -3360,6 +3358,45 @@ impl StandardCredentialManagementService {
                 .iter()
                 .find(|s| s.is_named(provider.as_str()))
         })
+    }
+
+    /// Whether `tenant_id`'s people may bind the server `provider` names, and
+    /// use a binding to it (AEGIS DEC-132 clause 13). The private platform
+    /// server is bound by nobody on a node that does not name it.
+    fn may_bind(&self, provider: &CredentialProvider, tenant_id: &TenantId) -> bool {
+        match self.remote_server(provider) {
+            Some(server) => server.admits_tenant(tenant_id.as_str()),
+            None => provider.as_str() != PRIVATE_REMOTE_SERVER,
+        }
+    }
+
+    fn require_may_bind(
+        &self,
+        provider: &CredentialProvider,
+        tenant_id: &TenantId,
+    ) -> Result<(), CredentialError> {
+        if self.may_bind(provider, tenant_id) {
+            return Ok(());
+        }
+        Err(CredentialError::TenantMayNotBind {
+            server: provider.to_string(),
+        })
+    }
+
+    /// Whether a call to the server `provider`, acting in `tenant_id`, may
+    /// carry `binding`: it is active and to that server, which may be bound
+    /// both in that tenant and in the one that holds the binding. Whose it
+    /// is, [`Self::is_own_in`] decides.
+    fn serves(
+        &self,
+        binding: &UserCredentialBinding,
+        provider: &CredentialProvider,
+        tenant_id: &TenantId,
+    ) -> bool {
+        binding.status == CredentialStatus::Active
+            && self.same_server(&binding.provider, provider)
+            && self.may_bind(provider, tenant_id)
+            && self.may_bind(provider, &binding.tenant_id)
     }
 
     /// `provider` by its remote server's own name when it names a former
@@ -4350,6 +4387,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1: a binding
         // stored for a former name is stored for its server.
         let provider = self.current_provider(provider);
+        self.require_may_bind(&provider, &tenant_id)?;
         // Before anything is grounded: an App's key goes to no server.
         if credential_type == CredentialType::App
             || provider.as_str() == crate::domain::provider_api::APP_CONNECTION
@@ -5053,6 +5091,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         provider: CredentialProvider,
         redirect_uri: String,
     ) -> anyhow::Result<OAuthInitiation> {
+        self.require_may_bind(&provider, tenant_id)?;
         // Resolve the provider's configuration up front. Refuse to start the
         // flow if the provider is unconfigured — this is the fix for
         // security audit 002 §4.11 (no more `oauth.placeholder` host).
@@ -6950,5 +6989,166 @@ mod tier_limit_tests {
             .await
             .expect("Pro connects a second provider");
         assert_eq!(bindings.0.lock().unwrap().len(), 2);
+    }
+
+    /// AEGIS DEC-132 clause 13: a binding for the platform's private server,
+    /// `openbao`, is taken from its one tenant's people and nobody else, and
+    /// one held anywhere else is never read.
+    mod private_server {
+        use super::*;
+        use crate::domain::execution::ContextChoice;
+
+        const SERVER: &str = "openbao";
+        // Neither is a team's workspace: there, a call also needs an active
+        // member, and a read that found nothing would not show this rule.
+        const PLATFORM: &str = "the-platform";
+        const OTHER: &str = "another-tenant";
+
+        struct NoGrounding;
+
+        #[async_trait]
+        impl RemoteServerGrounding for NoGrounding {
+            async fn ground_token(
+                &self,
+                _: &TenantId,
+                _: &str,
+                server: &str,
+                _: &str,
+                _: &SensitiveString,
+            ) -> Result<serde_json::Value, GroundingRefusal> {
+                panic!("'{server}' has no grounding tool")
+            }
+        }
+
+        fn named(slug: &str) -> TenantId {
+            TenantId::new(slug).expect("a tenant")
+        }
+
+        /// The service of a node whose configuration names `servers`.
+        fn node(bindings: Arc<Bindings>, servers: &str) -> StandardCredentialManagementService {
+            let service = service(ZaruTier::Pro, bindings);
+            let gateway: crate::domain::node_config::SealGatewayConfig = serde_yaml::from_str(
+                &format!("url: https://aegis-seal-gateway:50055\nremote_servers:\n{servers}"),
+            )
+            .expect("configuration");
+            let grounding: std::sync::Weak<dyn RemoteServerGrounding> =
+                std::sync::Weak::<NoGrounding>::new();
+            let entries = gateway.remote_server_entries().expect("entries");
+            assert!(service.set_remote_grounding(grounding, entries));
+            service
+        }
+
+        fn platform_node(bindings: Arc<Bindings>) -> StandardCredentialManagementService {
+            node(
+                bindings,
+                &format!("  - name: {SERVER}\n    tenant: {PLATFORM}\n  - notes\n"),
+            )
+        }
+
+        async fn bind(
+            service: &StandardCredentialManagementService,
+            tenant_id: &TenantId,
+            server: &str,
+        ) -> anyhow::Result<CredentialBindingId> {
+            service
+                .store_api_key(StoreApiKeyCommand {
+                    owner_user_id: PERSON.to_string(),
+                    tenant_id: tenant_id.clone(),
+                    provider: CredentialProvider::new(server),
+                    label: "a token".to_string(),
+                    scope: CredentialScope::Personal,
+                    api_key_value: SensitiveString::new("a-made-up-token"),
+                    credential_type: CredentialType::Secret,
+                })
+                .await
+        }
+
+        /// The names offered, and whether a value is given to a call with the
+        /// chosen binding, to a revocation with it, and to a call that takes
+        /// the person's newest.
+        async fn reads(
+            service: &StandardCredentialManagementService,
+            tenant_id: &TenantId,
+            id: CredentialBindingId,
+        ) -> (usize, [bool; 3]) {
+            let actor = ToolCallActor {
+                tenant_id,
+                user_id: PERSON,
+                agent_id: AgentId::new(),
+                workflow_id: None,
+                context: ContextChoice::Binding(id),
+            };
+            let offered = service.context_bindings(tenant_id, PERSON, SERVER).await;
+            let chosen = service.tool_server_credential(&actor, SERVER).await;
+            let to_revoke = service
+                .credential_to_revoke_with(&actor, SERVER, uuid::Uuid::new_v4())
+                .await;
+            let newest = service
+                .own_server_credential(tenant_id, PERSON, SERVER)
+                .await;
+            (
+                offered.expect("read").len(),
+                [chosen, to_revoke, newest].map(|value| value.expect("read").is_some()),
+            )
+        }
+
+        #[tokio::test]
+        async fn its_own_tenants_people_bind_and_use_it() {
+            let bindings = Arc::new(Bindings::default());
+            let service = platform_node(bindings.clone());
+            let id = bind(&service, &named(PLATFORM), SERVER)
+                .await
+                .expect("the platform's own people bind it");
+            assert_eq!(
+                reads(&service, &named(PLATFORM), id).await,
+                (1, [true; 3])
+            );
+        }
+
+        #[tokio::test]
+        async fn a_binding_from_any_other_tenant_is_refused_and_nothing_is_stored() {
+            let bindings = Arc::new(Bindings::default());
+            let service = platform_node(bindings.clone());
+            for other in [tenant(), named(OTHER), TenantId::consumer()] {
+                let refused = bind(&service, &other, SERVER).await.expect_err("refused");
+                assert!(
+                    matches!(
+                        refused.downcast_ref::<CredentialError>(),
+                        Some(CredentialError::TenantMayNotBind { .. })
+                    ),
+                    "{other}: {refused}"
+                );
+            }
+            assert!(bindings.0.lock().unwrap().is_empty());
+            bind(&service, &named(OTHER), "notes")
+                .await
+                .expect("any other server is bound as before");
+        }
+
+        #[tokio::test]
+        async fn a_node_that_does_not_name_it_takes_no_binding_for_it() {
+            let bindings = Arc::new(Bindings::default());
+            let service = node(bindings.clone(), "  - notes\n");
+            assert!(bind(&service, &named(PLATFORM), SERVER).await.is_err());
+            assert!(bindings.0.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_binding_held_in_another_tenant_is_never_read() {
+            let bindings = Arc::new(Bindings::default());
+            let service = platform_node(bindings.clone());
+            let id = bind(&service, &named(PLATFORM), SERVER)
+                .await
+                .expect("stored");
+            // As a binding stored before the rule would be: the person's own.
+            bindings.0.lock().unwrap()[0].tenant_id = tenant();
+            for acting in [tenant(), named(PLATFORM), named(OTHER)] {
+                assert_eq!(
+                    reads(&service, &acting, id).await,
+                    (0, [false; 3]),
+                    "{acting}"
+                );
+            }
+        }
     }
 }

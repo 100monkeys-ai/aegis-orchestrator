@@ -194,7 +194,9 @@ fn credential_actor(
 /// gateway could not be reached; 422 `not_a_remote_server_binding` for an
 /// introspection of a binding that is not to a remote server; 403
 /// `tier_limit` for a credential or connection the person's tier does not
-/// allow (ADR-078 SD5); 403 `scope_not_held` for one to be shared, or shared
+/// allow (ADR-078 SD5); 403 `server_not_bindable` for a binding to the
+/// platform's private server from another tenant (AEGIS DEC-132 clause 13);
+/// 403 `scope_not_held` for one to be shared, or shared
 /// already, with a team the person does not manage (ADR-158 R14); 409
 /// `changed_meanwhile` for a change of a binding that was changed or deleted
 /// since it was read, and for an App's key that was written without its App.
@@ -230,6 +232,10 @@ fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
         CredentialError::TierLimit(_) => (
             StatusCode::FORBIDDEN,
             json!({"error": "tier_limit", "message": message}),
+        ),
+        CredentialError::TenantMayNotBind { .. } => (
+            StatusCode::FORBIDDEN,
+            json!({"error": "server_not_bindable", "message": message}),
         ),
         CredentialError::ScopeNotHeld | CredentialError::TeamNotManaged => (
             StatusCode::FORBIDDEN,
