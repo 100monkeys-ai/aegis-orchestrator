@@ -7821,6 +7821,240 @@ async fn a_profile_narrows_an_own_servers_tools_one_by_one() {
     }
 }
 
+/// Two own servers of `USER`'s, both of the family `acme` (one name in two
+/// workspaces, Zaru ADR-0085 S5): the one stored first answers at
+/// `https://mcp.example.com/mcp` with `X-Own: older`, the newest at
+/// `https://newer.example.com/mcp` with `X-Own: newer`. Each has its
+/// person's standing allow for `acme.search`.
+struct TwoServers {
+    stub: StubGateway,
+    h: Harness,
+    older: UserCredentialBinding,
+    newer: UserCredentialBinding,
+    token: String,
+    _tls: Tls,
+}
+
+async fn two_servers_of_one_name() -> TwoServers {
+    use crate::domain::own_mcp::OwnMcpListing;
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, shutdown) = serve_tls(stub.clone()).await;
+    std::mem::forget(shutdown);
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    std::mem::forget(listing);
+    let (approvals, policies) = approval_store();
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        approvals: Some(approvals),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    h.service.admit_own_servers(CONTEXT);
+    let older = store_acme(&vault, &h.tenant, USER, "older").await;
+    let mut newer = store_acme(&vault, &h.tenant, USER, "newer").await;
+    newer.created_at = older.created_at + chrono::Duration::seconds(1);
+    newer.metadata.service_url = Some("https://newer.example.com/mcp".to_string());
+    vault
+        .bindings
+        .save(&newer)
+        .await
+        .expect("the newer server's address is kept");
+    for server in [&older, &newer] {
+        always_allow(&policies, &h.tenant, "acme.search", &server.id).await;
+    }
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
+        .await;
+    std::mem::forget(vault);
+    TwoServers {
+        stub,
+        h,
+        older,
+        newer,
+        token,
+        _tls: tls,
+    }
+}
+
+impl TwoServers {
+    /// Call `acme.search` with `args`, the conversation's `_meta` being
+    /// `meta`.
+    async fn call(&self, args: Value, meta: Value) -> Result<(), SealSessionError> {
+        self.h
+            .service
+            .invoke_tool_with_meta(
+                &RouteEnvelope {
+                    token: self.token.clone().into(),
+                    tool: "acme.search".to_string(),
+                    args,
+                    nonce: uuid::Uuid::new_v4().to_string(),
+                },
+                Some(&meta),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// The address and the `X-Own` header of every call dialled.
+    fn dialled(&self) -> Vec<(String, String)> {
+        self.stub
+            .received
+            .lock()
+            .unwrap()
+            .tools
+            .iter()
+            .map(|call| {
+                let own = call
+                    .credential_headers
+                    .iter()
+                    .find(|header| header.name == "X-Own")
+                    .map(|header| header.value.clone())
+                    .unwrap_or_default();
+                (call.server_url.clone(), own)
+            })
+            .collect()
+    }
+}
+
+/// AEGIS ADR-137 R8: a person's two servers of one name are both usable;
+/// the one the conversation chose is called, by its address and its
+/// credential, whichever was added last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_goes_to_the_chosen_one_of_two_servers_of_one_name() {
+    let two = two_servers_of_one_name().await;
+    for (chosen, address, own) in [
+        (&two.older, "https://mcp.example.com/mcp", "older"),
+        (&two.newer, "https://newer.example.com/mcp", "newer"),
+    ] {
+        two.stub.received.lock().unwrap().tools.clear();
+        let answered = two
+            .call(
+                json!({ "query": "q" }),
+                json!({ "contexts": { "acme": chosen.id.0.to_string() } }),
+            )
+            .await;
+        assert!(
+            answered.is_ok(),
+            "the chosen server was refused: {answered:?}"
+        );
+        assert_eq!(
+            two.dialled(),
+            vec![(address.to_string(), own.to_string())],
+            "the call did not go to the chosen server '{own}'"
+        );
+    }
+}
+
+/// A choice that is not usable refuses the call: it is not made on another
+/// server of the same name. So does a choice of none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_choice_that_is_not_usable_is_refused_and_no_other_server_is_called() {
+    let two = two_servers_of_one_name().await;
+    for choice in [json!(uuid::Uuid::new_v4().to_string()), Value::Null] {
+        let refused = two
+            .call(
+                json!({ "query": "q" }),
+                json!({ "contexts": { "acme": choice } }),
+            )
+            .await
+            .expect_err("a call whose choice is not usable was made");
+        assert_eq!(refused.refusal().code, "CREDENTIAL_BINDING_REQUIRED");
+    }
+    assert_eq!(two.dialled(), Vec::new(), "a server was called");
+}
+
+/// With both chosen, the call says which in `_context`, as for a registered
+/// server (AEGIS ADR-132 S11e); without it nothing is called, and
+/// `_context` never leaves the orchestrator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_with_two_servers_of_one_name_chosen_says_which() {
+    let two = two_servers_of_one_name().await;
+    let meta = json!({
+        "contexts": { "acme": [two.older.id.0.to_string(), two.newer.id.0.to_string()] }
+    });
+    let refused = two
+        .call(json!({ "query": "q" }), meta.clone())
+        .await
+        .expect_err("a call that does not say which server was made");
+    assert_eq!(refused.refusal().code, "CREDENTIAL_BINDING_REQUIRED");
+    assert_eq!(two.dialled(), Vec::new(), "a server was called");
+
+    let name = format!(
+        "{USER}'s Acme ({})",
+        crate::application::credential_service::binding_digits(&two.older.id)
+    );
+    let answered = two
+        .call(json!({ "query": "q", "_context": name }), meta)
+        .await;
+    assert!(answered.is_ok(), "the named server: {answered:?}");
+    assert_eq!(
+        two.dialled(),
+        vec![(
+            "https://mcp.example.com/mcp".to_string(),
+            "older".to_string()
+        )]
+    );
+    assert!(!two.stub.received.lock().unwrap().tools[0]
+        .arguments_json
+        .contains("_context"));
+}
+
+/// A profile that admits `acme.*` and holds no connection of it now.
+struct AcmeWithoutConnection;
+
+#[async_trait::async_trait]
+impl crate::application::profile_service::RunProfiles for AcmeWithoutConnection {
+    async fn contexts_of(
+        &self,
+        _: &TenantId,
+        _: Option<&str>,
+        _: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, crate::application::profile_service::ProfileError>
+    {
+        Ok(serde_json::Map::new())
+    }
+
+    async fn admission_of(
+        &self,
+        _: &TenantId,
+        _: Option<&str>,
+        _: uuid::Uuid,
+    ) -> Result<
+        crate::application::profile_service::ProfileAdmission,
+        crate::application::profile_service::ProfileError,
+    > {
+        Ok(crate::application::profile_service::ProfileAdmission {
+            tools: crate::domain::profile::ToolAllowList(vec![
+                crate::domain::profile::ToolPattern::parse("acme.*").unwrap(),
+            ]),
+            families: vec!["acme".to_string()],
+        })
+    }
+}
+
+/// AEGIS ADR-140 D6: a call on a profile uses the profile's connections. One
+/// that holds none of the server is not given another of its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_with_no_connection_of_the_server_calls_none_of_its_name() {
+    let mut two = two_servers_of_one_name().await;
+    two.h.service = two
+        .h
+        .service
+        .with_profiles(Arc::new(AcmeWithoutConnection));
+    let refused = two
+        .call(
+            json!({ "query": "q" }),
+            json!({ "profile": uuid::Uuid::new_v4().to_string() }),
+        )
+        .await
+        .expect_err("a server the profile does not hold was called");
+    assert_eq!(refused.refusal().code, "CREDENTIAL_BINDING_REQUIRED");
+    assert_eq!(two.dialled(), Vec::new(), "a server was called");
+}
+
 /// `USER`'s two profiles over the remote server `SERVER`: "Fundraising"
 /// holds no binding of it, "100monkeys" holds `binding` and lists
 /// `SERVER.*`.

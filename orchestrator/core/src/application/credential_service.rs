@@ -3116,8 +3116,10 @@ impl StandardCredentialManagementService {
     /// provider is no remote server of this node.
     /// The tool family `name` takes in `scope` (AEGIS ADR-137 Update
     /// 2026-12-05 N1), refused when another scope's servers carry the same
-    /// short id (N2) or this scope already has a server of that name (N3),
-    /// `except` the binding being edited.
+    /// short id (N2) or this scope already has a server of that name in
+    /// `tenant_id` (N3), `except` the binding being edited. A person's own
+    /// server has one short id in every workspace, and the same name in
+    /// another workspace is another server (Zaru ADR-0085 S5).
     async fn own_family_for(
         &self,
         name: &str,
@@ -3153,7 +3155,7 @@ impl StandardCredentialManagementService {
             if other_owner != owner {
                 return Err(OwnMcpRefusal::Unprocessable(short_id_clash_refusal(&short)));
             }
-            if other.provider.as_str() == family {
+            if &other.tenant_id == tenant_id && other.provider.as_str() == family {
                 return Err(OwnMcpRefusal::Unprocessable(duplicate_name_refusal(
                     name,
                     &other.metadata.label,

@@ -905,6 +905,104 @@ async fn a_duplicate_name_in_one_scope_is_refused_at_add() {
     );
 }
 
+/// Alice's own server `name`, for herself alone, in the workspace of
+/// `team_tenant`.
+fn personal_in(team_tenant: &TenantId, name: &str) -> StoreOwnMcpServer {
+    StoreOwnMcpServer {
+        tenant_id: team_tenant.clone(),
+        label: "In the team".to_string(),
+        ..personal(ALICE, name, Some("team-sekret"))
+    }
+}
+
+fn a_teams_tenant() -> TenantId {
+    TeamSlug::new(TeamId::new())
+        .to_tenant_id()
+        .expect("a team's tenant")
+}
+
+/// Zaru ADR-0085: a connection is added in each workspace it is to work in,
+/// so a person keeps a server of one name in their own workspace and, for
+/// themselves alone, in a team's. Each is called with its own secret.
+#[tokio::test]
+async fn one_name_is_free_in_each_workspace_of_a_person() {
+    let vault = vault();
+    let team = a_teams_tenant();
+    let own = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "stripe", Some("sekret")))
+        .await
+        .expect("stored in alice's own workspace");
+    let in_team = vault
+        .service
+        .store_own_mcp_server(personal_in(&team, "stripe"))
+        .await
+        .expect("the same name was refused in a team's workspace");
+    assert_eq!(in_team.tenant_id, team);
+    assert_eq!(own.provider, in_team.provider);
+    for (tenant, id, sent) in [
+        (tenant_of(ALICE), own.id, "Bearer sekret"),
+        (team, in_team.id, "Bearer team-sekret"),
+    ] {
+        let handover = vault
+            .service
+            .own_mcp_handover(&tenant, ALICE, &family(ALICE, "stripe"), Some(id))
+            .await
+            .unwrap()
+            .expect("its owner may call it where it was added");
+        assert_eq!(
+            handover.headers,
+            vec![("Authorization".to_string(), sent.to_string())]
+        );
+    }
+}
+
+/// N3 holds in a team's workspace as in a person's own: a second server of
+/// one name there is refused, naming the first, at add and at rename.
+#[tokio::test]
+async fn a_duplicate_name_in_a_teams_workspace_is_refused() {
+    let vault = vault();
+    let team = a_teams_tenant();
+    vault
+        .service
+        .store_own_mcp_server(personal_in(&team, "stripe"))
+        .await
+        .expect("the first is stored");
+    let err = vault
+        .service
+        .store_own_mcp_server(personal_in(&team, "stripe"))
+        .await
+        .expect_err("a second 'stripe' of alice's in the team was stored");
+    assert_eq!(
+        err.sentence(),
+        duplicate_name_refusal("stripe", "In the team")
+    );
+    let notes = vault
+        .service
+        .store_own_mcp_server(personal_in(&team, "notes"))
+        .await
+        .expect("another name is free");
+    let err = vault
+        .service
+        .update_own_mcp_server(
+            &CredentialActor::User {
+                user_id: ALICE.to_string(),
+                tenant_id: team,
+            },
+            &notes.id,
+            UpdateOwnMcpServer {
+                name: Some("stripe".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("the rename onto 'stripe' was kept");
+    assert_eq!(
+        err.sentence(),
+        duplicate_name_refusal("stripe", "In the team")
+    );
+}
+
 /// N3: a rename onto another server's name in the same scope is refused,
 /// naming it, and the renamed server is unchanged.
 #[tokio::test]

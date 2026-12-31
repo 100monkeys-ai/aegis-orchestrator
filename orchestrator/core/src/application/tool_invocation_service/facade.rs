@@ -436,6 +436,45 @@ impl ToolInvocationService {
         admitted.permits_tool_name(tool_name)
     }
 
+    /// Which binding of the own server `family` a call uses (AEGIS ADR-137
+    /// R8): the one `contexts` chose; of several, the one its `_context`
+    /// names, which is taken out of `args` (ADR-132 Update (13) S11e).
+    /// `Ok(None)` when nothing was chosen, which leaves it to the person's
+    /// newest; never `on_profile`, since a profile's call uses the profile's
+    /// connections only (ADR-140 D6). A choice of none is refused.
+    async fn chosen_own_server(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        family: &str,
+        contexts: &crate::domain::execution::ExecutionContexts,
+        on_profile: bool,
+        args: &mut Value,
+    ) -> Result<Option<crate::domain::credential::CredentialBindingId>, SealSessionError> {
+        use crate::domain::execution::{ContextChoice, ServerChoice};
+        let picked = match contexts.server(family) {
+            ServerChoice::NotGiven if !on_profile => return Ok(None),
+            ServerChoice::NotGiven | ServerChoice::None => ContextChoice::None,
+            ServerChoice::Bindings(chosen) => {
+                let which = if chosen.len() > 1 {
+                    args.as_object_mut()
+                        .and_then(|map| map.remove(super::gateway::CONTEXT_ARGUMENT))
+                } else {
+                    None
+                };
+                self.pick_binding(tenant_id, user_id, family, &chosen, which.as_ref())
+                    .await?
+            }
+        };
+        match picked {
+            ContextChoice::Binding(id) => Ok(Some(id)),
+            ContextChoice::None | ContextChoice::NotGiven => Err(super::gateway::binding_required(
+                crate::domain::own_mcp::binding_required_sentence(family),
+                None,
+            )),
+        }
+    }
+
     /// The handover for an own-server call this context admits, or `Ok(None)`
     /// when the tool is not one. No binding is the R8 refusal.
     async fn own_mcp_call(
@@ -2622,8 +2661,28 @@ impl ToolInvocationService {
             let user_id = caller_identity.map(|id| id.sub.as_str());
             match (user_id, self.tool_credentials.as_ref()) {
                 (Some(user_id), Some(source)) => {
+                    let family = own_family.unwrap_or("");
+                    let acting = self
+                        .gateway_acting(
+                            *agent_id,
+                            execution_id,
+                            tenant_id,
+                            caller_identity,
+                            call_contexts,
+                        )
+                        .await;
+                    let chosen = self
+                        .chosen_own_server(
+                            tenant_id,
+                            user_id,
+                            family,
+                            &acting.contexts,
+                            !run_chain.is_empty() || key_profile.is_some(),
+                            &mut args,
+                        )
+                        .await?;
                     match source
-                        .own_mcp_handover(tenant_id, user_id, own_family.unwrap_or(""), None)
+                        .own_mcp_handover(tenant_id, user_id, family, chosen)
                         .await
                     {
                         Ok(None) => {
