@@ -46,6 +46,8 @@ pub(crate) struct AppState {
     /// where the exchange is.
     pub(crate) workload_attestor:
         Option<Arc<aegis_orchestrator_core::application::workload_attest::WorkloadAttestor>>,
+    /// The places for large request bodies (`spec.request_bodies`).
+    pub(crate) body_places: Arc<crate::daemon::body_places::BodyPlaces>,
     /// `spec.workload_identity.trusted_proxies`.
     pub(crate) trusted_proxies: Arc<Vec<aegis_orchestrator_core::domain::client_address::Cidr>>,
     pub(crate) agent_service: Arc<StandardAgentLifecycleService>,

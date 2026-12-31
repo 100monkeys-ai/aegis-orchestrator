@@ -26,6 +26,7 @@ use tracing::warn;
 
 pub(crate) mod api_key_identity;
 pub mod billing_service;
+pub(crate) mod body_places;
 mod bounded_output;
 pub mod client;
 pub(crate) mod cluster_helpers;

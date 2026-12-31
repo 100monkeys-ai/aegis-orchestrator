@@ -206,6 +206,10 @@ pub struct NodeConfigSpec {
     #[serde(default)]
     pub event_bus: EventBusConfig,
 
+    /// How the bodies of HTTP requests arrive. Absent: its defaults.
+    #[serde(default)]
+    pub request_bodies: RequestBodyLimits,
+
     /// Limits on the pipelines this node runs (AEGIS ADR-050, Update of
     /// 2026-12-21, E7 item 7). Absent: the defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3325,6 +3329,90 @@ impl EventBusConfig {
     }
 }
 
+/// `spec.request_bodies`: how the bodies of HTTP requests arrive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RequestBodyLimits {
+    /// The most a body may have without a place. Default 65536.
+    pub without_place_bytes: u64,
+    /// Places for larger bodies from outside while they arrive. Default 64.
+    pub places_outside: usize,
+    /// Places for larger bodies from private addresses, our own services
+    /// among them. Default 64.
+    pub places_inside: usize,
+    /// Of `places_outside`, the most one address has at a time. Default 8.
+    pub places_per_address: usize,
+    /// Of `places_inside`, the most one address has at a time. Default 32.
+    pub places_per_inside_address: usize,
+    /// Places for larger bodies from runs, each known by the token it was
+    /// launched with. Default 64.
+    pub places_for_runs: usize,
+    /// Of `places_for_runs`, the most one customer's runs have at a time.
+    /// Default 16.
+    pub places_per_customer: usize,
+    /// How long a body waits for a place before it is refused. Default 5.
+    pub place_wait_secs: u64,
+    /// How long a body may take to arrive, the wait not counted. Default 30.
+    pub complete_within_secs: u64,
+}
+
+impl Default for RequestBodyLimits {
+    fn default() -> Self {
+        Self {
+            without_place_bytes: 64 * 1024,
+            places_outside: 64,
+            places_inside: 64,
+            places_per_address: 8,
+            places_per_inside_address: 32,
+            places_for_runs: 64,
+            places_per_customer: 16,
+            place_wait_secs: 5,
+            complete_within_secs: 30,
+        }
+    }
+}
+
+impl RequestBodyLimits {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (name, for_one, places) in [
+            (
+                "places_per_address",
+                self.places_per_address,
+                self.places_outside,
+            ),
+            (
+                "places_per_inside_address",
+                self.places_per_inside_address,
+                self.places_inside,
+            ),
+            (
+                "places_per_customer",
+                self.places_per_customer,
+                self.places_for_runs,
+            ),
+        ] {
+            if !(1..=places).contains(&for_one) {
+                anyhow::bail!(
+                    "spec.request_bodies.{name} must be between 1 and the {places} places there are, got {for_one}"
+                );
+            }
+        }
+        if !(1..=600).contains(&self.complete_within_secs) {
+            anyhow::bail!(
+                "spec.request_bodies.complete_within_secs must be between 1 and 600, got {}",
+                self.complete_within_secs
+            );
+        }
+        if self.place_wait_secs > 60 {
+            anyhow::bail!(
+                "spec.request_bodies.place_wait_secs must be at most 60, got {}",
+                self.place_wait_secs
+            );
+        }
+        Ok(())
+    }
+}
+
 /// `spec.ci` (AEGIS ADR-050, Update of 2026-12-21).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3373,6 +3461,7 @@ impl Default for NodeConfigSpec {
             security_contexts: None,
             network_layer: None,
             event_bus: EventBusConfig::default(),
+            request_bodies: RequestBodyLimits::default(),
             ci: None,
             harness: None,
             iam: None,
@@ -3805,6 +3894,7 @@ impl NodeConfigManifest {
         self.spec.goals.validate()?;
         self.spec.http_connections.validate()?;
         self.spec.event_bus.validate()?;
+        self.spec.request_bodies.validate()?;
 
         // AEGIS ADR-164 W1: the API origin a trusted issuer's audience names.
         if let Some(origin) = &self.spec.workload_identity.api_origin {
@@ -4207,6 +4297,7 @@ mod tests {
                 security_contexts: None,
                 network_layer: None,
                 event_bus: EventBusConfig::default(),
+                request_bodies: RequestBodyLimits::default(),
                 ci: None,
                 harness: None,
                 registry_credentials: vec![],
@@ -5403,6 +5494,34 @@ goals:
                 "{capacity}"
             );
         }
+    }
+
+    #[test]
+    fn a_node_can_change_how_it_takes_request_bodies_but_not_turn_it_off() {
+        let absent: RequestBodyLimits = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(NodeConfigSpec::default().request_bodies, absent);
+        absent.validate().unwrap();
+        let more: RequestBodyLimits = serde_yaml::from_str("places_outside: 128").unwrap();
+        assert_eq!(more.places_outside, 128);
+        assert_eq!(more.places_inside, absent.places_inside);
+        more.validate().unwrap();
+        for wrong in [
+            "places_outside: 0",
+            "places_inside: 0",
+            "places_per_address: 0",
+            "places_per_address: 65",
+            "places_per_inside_address: 65",
+            "places_for_runs: 0",
+            "places_per_customer: 0",
+            "places_per_customer: 65",
+            "complete_within_secs: 0",
+            "complete_within_secs: 601",
+            "place_wait_secs: 61",
+        ] {
+            let limits: RequestBodyLimits = serde_yaml::from_str(wrong).unwrap();
+            assert!(limits.validate().is_err(), "{wrong}");
+        }
+        assert!(serde_yaml::from_str::<RequestBodyLimits>("places: 9").is_err());
     }
 
     /// A threshold outside 0.0 to 1.0, or a lifetime of zero, is refused.

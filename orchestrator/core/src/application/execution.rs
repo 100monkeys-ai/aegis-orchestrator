@@ -14175,7 +14175,7 @@ impl StandardExecutionService {
         // the supervising task below ends (dispatch_capability).
         let dispatch_grant =
             crate::application::dispatch_capability::DispatchCapabilities::global()
-                .mint(execution_id);
+                .mint(execution_id, tenant_id.clone());
         env.insert(
             crate::application::dispatch_capability::DISPATCH_TOKEN_ENV.to_string(),
             dispatch_grant.token().to_string(),
@@ -15419,7 +15419,7 @@ impl ExecutionService for StandardExecutionService {
         );
         let dispatch_grant =
             crate::application::dispatch_capability::DispatchCapabilities::global()
-                .mint(child_execution_id);
+                .mint(child_execution_id, tenant_id.clone());
         env.insert(
             crate::application::dispatch_capability::DISPATCH_TOKEN_ENV.to_string(),
             dispatch_grant.token().to_string(),

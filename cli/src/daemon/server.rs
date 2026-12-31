@@ -5085,6 +5085,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         token_exchange,
         workload_attestor,
         machine_read,
+        body_places: Arc::new(crate::daemon::body_places::BodyPlaces::new(
+            config.spec.request_bodies.clone(),
+            trusted_proxies.clone(),
+        )),
         trusted_proxies,
         stimulus_router,
         seal_issuer: seal_issuer.clone(),

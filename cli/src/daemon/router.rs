@@ -673,6 +673,14 @@ pub(crate) fn create_router(
         app_state.mcp_connections.clone(),
     );
 
+    // Outside the authentication stack: some routes read a body before they
+    // know its sender, and a refused body is answered here, whatever its
+    // handler made of it.
+    let router = router.layer(middleware::from_fn_with_state(
+        app_state.body_places.clone(),
+        crate::daemon::body_places::hold_large_bodies,
+    ));
+
     // AEGIS ADR-058: count and time every request under its route template.
     // Applied last, so it is outermost on every route and on the fallback:
     // requests the authentication stack refuses, and requests no route
@@ -1046,6 +1054,24 @@ mod tests {
             metrics > auth,
             "the HTTP metrics layer sits inside the authentication stack, so a refused request is not counted"
         );
+    }
+
+    /// Some routes read a body before they know its sender, so the limit on
+    /// bodies sits outside the authentication stack; it sits inside the
+    /// metrics, so a refusal is counted as what the sender was told.
+    #[test]
+    fn every_request_body_is_limited_before_the_sender_is_known() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let start = src.find("pub(crate) fn create_router(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body = &src[start..end];
+        let auth = body.rfind("apply_request_auth_layers(").unwrap();
+        let bodies = body
+            .rfind("hold_large_bodies")
+            .expect("create_router limits no request body");
+        let metrics = body.rfind("metrics_middleware").unwrap();
+        assert!(auth < bodies && bodies < metrics);
     }
 
     /// A person signed in with a token whose `zaru_tier` claim says Free,

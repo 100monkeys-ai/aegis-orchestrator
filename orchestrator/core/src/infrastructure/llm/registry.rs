@@ -2557,6 +2557,7 @@ mod tests {
                 security_contexts: None,
                 network_layer: None,
                 event_bus: Default::default(),
+                request_bodies: Default::default(),
                 ci: None,
                 harness: None,
                 database: None,

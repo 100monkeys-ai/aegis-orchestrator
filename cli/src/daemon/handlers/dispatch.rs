@@ -540,8 +540,9 @@ mod tests {
         let registry: &'static DispatchCapabilities = Box::leak(Box::default());
         let a = ExecutionId::new();
         let b = ExecutionId::new();
-        let grant_a = registry.mint(a);
-        let grant_b = registry.mint(b);
+        let customer = aegis_orchestrator_core::domain::shared_kernel::TenantId::consumer();
+        let grant_a = registry.mint(a, customer.clone());
+        let grant_b = registry.mint(b, customer);
         let named_a = generate(&a.0.to_string());
 
         assert!(dispatch_refusal(&with_token(grant_a.token()), &named_a, registry).is_none());

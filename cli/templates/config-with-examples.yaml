@@ -664,6 +664,28 @@ spec:
     # whatever this is.
     capacity: 1000
 
+  # How the bodies of HTTP requests arrive. A body larger than
+  # without_place_bytes needs a place while it arrives; one that gets none in
+  # time is answered 429, and one that is not complete in time 408. The
+  # uploads of files have limits of their own. Omit the block for these
+  # defaults.
+  request_bodies:
+    without_place_bytes: 65536
+    # Places for senders from outside, and the most one address has.
+    places_outside: 64
+    places_per_address: 8
+    # Places for private addresses, and the most one address has.
+    places_inside: 64
+    places_per_inside_address: 32
+    # Places for runs, which may all call from one address: a run is known by
+    # the token it was launched with. And the most one customer's runs have.
+    places_for_runs: 64
+    places_per_customer: 16
+    # Seconds a body waits for a place.
+    place_wait_secs: 5
+    # Seconds a body may take to arrive, the wait not counted.
+    complete_within_secs: 30
+
   # Goals (AEGIS ADR-131): a user's request held by the orchestrator, judged
   # after every execution turn by the built-in judge agent goal-judge. These
   # bounds are node configuration, never a manifest or a prompt (D7). Omit
