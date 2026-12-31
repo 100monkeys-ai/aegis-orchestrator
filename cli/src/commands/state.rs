@@ -546,6 +546,55 @@ mod tests {
         command: StateCommand,
     }
 
+    /// zaru ITEM-2333: the subcommands of `aegis host-state` and `aegis
+    /// provider-state` are held to the one list of abilities
+    /// (`domain/state_abilities.json` in core). A subcommand the list does
+    /// not name fails here, and so does one the list names that does not
+    /// exist.
+    #[test]
+    fn every_state_command_is_on_the_list_of_abilities_and_the_list_names_no_other() {
+        use aegis_orchestrator_core::domain::state_abilities::abilities;
+        use clap::CommandFactory;
+        use std::collections::BTreeSet;
+
+        let cli = Cli::command();
+        let mut typed = BTreeSet::new();
+        for family in [Family::Host, Family::Provider] {
+            let words = family.command().trim_start_matches("aegis ");
+            for sub in cli.get_subcommands() {
+                let name = sub.get_name();
+                let nested: Vec<&str> = sub
+                    .get_subcommands()
+                    .map(|inner| inner.get_name())
+                    .filter(|inner| *inner != "help")
+                    .collect();
+                if name == "help" {
+                    continue;
+                }
+                if nested.is_empty() {
+                    typed.insert(format!("{words} {name}"));
+                } else if family == Family::Provider {
+                    // `provider` is `aegis provider-state`'s alone: under
+                    // `aegis host-state` it refuses and sends nothing.
+                    for inner in nested {
+                        typed.insert(format!("{words} {name} {inner}"));
+                    }
+                }
+            }
+        }
+        let listed: BTreeSet<String> = abilities()
+            .expect("state_abilities.json is read as the list")
+            .iter()
+            .filter_map(|a| a.command.at.clone())
+            .collect();
+        assert_eq!(
+            listed, typed,
+            "the list's commands (left) are not the commands that exist (right): name the new \
+             command in orchestrator/core/src/domain/state_abilities.json with its tool and its \
+             request in Zaru, or the reason it has none"
+        );
+    }
+
     /// How the fake answers a plan or apply.
     #[derive(Clone, Copy, Default, PartialEq)]
     enum Gate {

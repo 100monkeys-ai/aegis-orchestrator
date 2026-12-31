@@ -5093,6 +5093,7 @@ mod agent_create_action;
 pub(super) mod edge_hub_tools;
 mod provider_reads;
 mod provider_state_tools;
+mod state_abilities;
 mod registration_card_conversation;
 mod registration_consent;
 
