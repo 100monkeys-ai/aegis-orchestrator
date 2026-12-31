@@ -100,6 +100,9 @@ pub(crate) struct AppState {
     pub(crate) network_grants_store: Option<
         Arc<dyn crate::daemon::handlers::network_grants::AnyPublicHostGrantStore>,
     >,
+    /// The plans operators give teams by hand (AEGIS ADR-111, Update
+    /// `plan-by-hand-2026-12-23`); `None` on a node with no database.
+    pub(crate) team_plan_grants: Option<crate::daemon::handlers::team_plans::TeamPlanGrants>,
     pub(crate) rate_limit_override_repo: Option<
         Arc<aegis_orchestrator_core::infrastructure::rate_limit::RateLimitOverrideRepository>,
     >,

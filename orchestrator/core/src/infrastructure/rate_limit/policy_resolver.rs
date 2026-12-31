@@ -141,8 +141,9 @@ impl ConsumerTierSource for EffectiveTierSource {
 /// are held to (`quota_tier`). A person's own tenant (`u-{hex}`) is held
 /// to its person's tier (the highest of their own subscription and their
 /// active, non-suspended teams', [`crate::application::person_tier`]); a
-/// team's to its owner's own active Business or Enterprise subscription, or
-/// the team's own where that is higher, else Free; any other tenant to its
+/// team's to the highest of its owner's own active Business or Enterprise
+/// subscription, the team's own and the plan an operator gave it, else Free;
+/// any other tenant to its
 /// own active subscription's, else Free; the platform's own tenants to
 /// Enterprise.
 pub struct QuotaTierSource {

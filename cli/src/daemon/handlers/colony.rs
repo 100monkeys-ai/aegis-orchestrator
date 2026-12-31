@@ -153,6 +153,11 @@ pub(crate) struct SubscriptionResponse {
     pub status: Option<String>,
     pub current_period_end: Option<String>,
     pub is_team: bool,
+    /// The plan the platform gave the team, `{tier, until, ends_soon}`, while
+    /// it holds (ADR-111, Update `plan-by-hand-2026-12-23`, G6).
+    pub given_plan: Option<serde_json::Value>,
+    /// A team's tier from what is paid for it, given plan aside.
+    pub paid_tier: Option<String>,
 }
 
 // ── Small helpers ─────────────────────────────────────────────────────────────
@@ -1322,17 +1327,17 @@ pub(crate) async fn get_subscription(
     // column on the tenants row anymore. A missing/canceled subscription
     // collapses to Free.
     // A team's is the one its limits are held to, its owner's subscription
-    // included (ADR-111).
-    let effective_tier: TenantTier = match (state.billing_repo.as_ref(), &state.person_tiers) {
+    // and a plan given by hand included (ADR-111).
+    let team_tier = match (state.billing_repo.as_ref(), &state.person_tiers) {
         (Some(br), Some(tiers)) if kind == TenantKind::Team => {
-            match aegis_orchestrator_core::application::tenant_quota::quota_tier(
+            match aegis_orchestrator_core::application::tenant_quota::team_tier(
                 tiers.as_ref(),
                 br.as_ref(),
                 &tenant_id,
             )
             .await
             {
-                Ok(tier) => tier,
+                Ok(tier) => Some(tier),
                 Err(e) => {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1342,7 +1347,11 @@ pub(crate) async fn get_subscription(
                 }
             }
         }
-        (Some(br), _) => match br.get_subscription(&tenant_id).await {
+        _ => None,
+    };
+    let effective_tier: TenantTier = match (&team_tier, state.billing_repo.as_ref()) {
+        (Some(tier), _) => tier.held(),
+        (None, Some(br)) => match br.get_subscription(&tenant_id).await {
             Ok(Some(sub))
                 if matches!(
                     sub.status,
@@ -1354,7 +1363,7 @@ pub(crate) async fn get_subscription(
             }
             _ => TenantTier::Free,
         },
-        (None, _) => TenantTier::Free,
+        (None, None) => TenantTier::Free,
     };
 
     let members_limit: u32 = match &effective_tier {
@@ -1429,6 +1438,11 @@ pub(crate) async fn get_subscription(
         status,
         current_period_end: period_end,
         is_team,
+        given_plan: team_tier
+            .as_ref()
+            .and_then(|tier| tier.given.as_ref())
+            .map(|plan| plan.for_the_team(chrono::Utc::now().date_naive())),
+        paid_tier: team_tier.map(|tier| tier_str(&tier.paid).to_string()),
     };
     (StatusCode::OK, Json(serde_json::json!(resp))).into_response()
 }

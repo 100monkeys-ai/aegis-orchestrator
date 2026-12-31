@@ -4294,6 +4294,11 @@ async fn handle_subscription_ended(
 /// - In either case, recompute all member effective tiers so the shared
 ///   ceiling tracks the new colony state immediately.
 ///
+/// A plan an operator gave the team counts as `tier` does where it is higher,
+/// so such a team is not suspended (ADR-111, Update
+/// `plan-by-hand-2026-12-23`, G5). When that plan cannot be read, the team is
+/// left as it is and the event is not finished.
+///
 /// No-op for non-team tenants, and tolerant of the team_repo /
 /// effective_tier_service being unconfigured (degraded mode).
 async fn reconcile_team_suspension(
@@ -4306,6 +4311,15 @@ async fn reconcile_team_suspension(
         state.effective_tier_service.as_ref(),
     ) else {
         return Ok(());
+    };
+    if !tenant_id.is_team() {
+        return Ok(());
+    }
+    let tier = match &state.billing_repo {
+        Some(repo) => paid_or_given(repo.as_ref(), tenant_id, tier)
+            .await
+            .map_err(Unfinished::at("reading a team's given plan"))?,
+        None => *tier,
     };
     // Look up the cached customer id (for the orphan event); fine to pass
     // empty string if we can't resolve it — the drift event only requires
@@ -4324,10 +4338,21 @@ async fn reconcile_team_suspension(
         team_repo.as_ref(),
         service.as_ref(),
         tenant_id,
-        tier,
+        &tier,
         Some((&state.event_bus, &cached_customer)),
     )
     .await
+}
+
+/// The higher of `paid` and the plan an operator gave the team, while it
+/// holds.
+pub(crate) async fn paid_or_given(
+    billing_repo: &dyn BillingRepository,
+    tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+    paid: &TenantTier,
+) -> Result<TenantTier, aegis_orchestrator_core::domain::repository::RepositoryError> {
+    let given = billing_repo.given_plan(tenant_id).await?;
+    Ok(given.map_or(*paid, |plan| plan.tier.max(*paid)))
 }
 
 /// Publish what `team`, now saved, recorded: every node then forgets the
@@ -4347,7 +4372,7 @@ fn announce_team_events(
 /// Core suspension reconciliation — parameterised by the collaborators so
 /// unit tests can exercise the full state transition without constructing an
 /// [`AppState`].
-async fn reconcile_team_suspension_with(
+pub(crate) async fn reconcile_team_suspension_with(
     team_repo: &dyn aegis_orchestrator_core::domain::team::TeamRepository,
     service: &dyn aegis_orchestrator_core::application::effective_tier_service::EffectiveTierService,
     tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,

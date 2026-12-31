@@ -29,6 +29,7 @@ use crate::domain::iam::ZaruTier;
 use crate::domain::repository::{
     AgentRepository, ExecutionRepository, RepositoryError, TenantRepository,
 };
+use crate::domain::team_plan_grant::GivenPlan;
 use crate::domain::tenancy::{TenantQuotaKind, TenantQuotas, TenantTier};
 use crate::domain::tenant::TenantId;
 use crate::infrastructure::event_bus::EventBus;
@@ -87,9 +88,9 @@ fn tenant_tier_of(tier: ZaruTier) -> TenantTier {
 
 /// `TenantQuotaService::resolve_tier`: the platform's own tenants are held
 /// to [`TenantTier::System`], which has no cap; a person's own tenant to its
-/// person's tier; a team's to its owner's own Business or Enterprise
-/// subscription (ADR-111; aegis-architecture Q-3), or to the team's own where
-/// that is higher; any other to its own subscription's.
+/// person's tier; a team's to the highest of what is paid for it and the
+/// plan an operator gave it ([`team_tier`]); any other to its own
+/// subscription's.
 ///
 /// `aegis-system` and the consumer pool `zaru-consumer` (seeded by migration
 /// 001; no request defaults to it) are the platform's tenants, not
@@ -109,18 +110,50 @@ pub async fn quota_tier(
         .map_err(|e| QuotaError::Repository(e.to_string()))?
     {
         Some(tier) => Ok(tenant_tier_of(tier)),
-        None => {
-            let own = resolve_tier_from_subscription(billing_repo, tenant_id).await?;
-            if !tenant_id.is_team() {
-                return Ok(own);
-            }
-            let owners = person_tiers
-                .tier_from_team_owner(tenant_id)
-                .await
-                .map_err(|e| QuotaError::Repository(e.to_string()))?;
-            Ok(owners.map_or(own, |owners| owners.max(own)))
-        }
+        None if tenant_id.is_team() => team_tier(person_tiers, billing_repo, tenant_id)
+            .await
+            .map(|tier| tier.held()),
+        None => resolve_tier_from_subscription(billing_repo, tenant_id).await,
     }
+}
+
+/// What a team's tier is made of (ADR-111, Update `plan-by-hand-2026-12-23`,
+/// G4).
+#[derive(Debug, Clone)]
+pub struct TeamTier {
+    /// The higher of its owner's own active Business or Enterprise
+    /// subscription (aegis-architecture Q-3) and the team's own; Free when
+    /// nobody pays.
+    pub paid: TenantTier,
+    /// The plan an operator gave it, while it holds.
+    pub given: Option<GivenPlan>,
+}
+
+impl TeamTier {
+    /// The tier the team is held to: the highest of the three.
+    pub fn held(&self) -> TenantTier {
+        self.given
+            .as_ref()
+            .map_or(self.paid, |plan| plan.tier.max(self.paid))
+    }
+}
+
+/// The tier of the team `tenant_id`, read now. An error when any part of it
+/// cannot be read: a tier is never guessed.
+pub async fn team_tier(
+    person_tiers: &dyn PersonTiers,
+    billing_repo: &dyn BillingRepository,
+    tenant_id: &TenantId,
+) -> Result<TeamTier, QuotaError> {
+    let own = resolve_tier_from_subscription(billing_repo, tenant_id).await?;
+    let owners = person_tiers
+        .tier_from_team_owner(tenant_id)
+        .await
+        .map_err(|e| QuotaError::Repository(e.to_string()))?;
+    Ok(TeamTier {
+        paid: owners.map_or(own, |owners| owners.max(own)),
+        given: billing_repo.given_plan(tenant_id).await?,
+    })
 }
 
 pub struct TenantQuotaService {

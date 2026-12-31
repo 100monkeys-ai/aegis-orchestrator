@@ -11,6 +11,7 @@ use sqlx::Row;
 
 use crate::domain::billing::{SubscriptionStatus, SubscriptionTerms, TenantSubscription};
 use crate::domain::repository::RepositoryError;
+use crate::domain::team_plan_grant::GivenPlan;
 use crate::domain::tenancy::TenantTier;
 use crate::domain::tenant::TenantId;
 
@@ -110,6 +111,15 @@ pub trait BillingRepository: Send + Sync {
         stripe_customer_id: &str,
         seat_count: u32,
     ) -> Result<(), RepositoryError>;
+
+    /// The plan an operator gave `team` by hand, while it holds
+    /// (ADR-111, Update `plan-by-hand-2026-12-23`). It is read here, beside
+    /// what is paid for, so that whoever reads one can read the other; no
+    /// method of this trait writes it. `None` from a store that keeps no
+    /// given plans (a test's table).
+    async fn given_plan(&self, _team: &TenantId) -> Result<Option<GivenPlan>, RepositoryError> {
+        Ok(None)
+    }
 }
 
 pub struct PostgresBillingRepository {
@@ -165,6 +175,10 @@ fn row_to_subscription(row: &sqlx::postgres::PgRow) -> Result<TenantSubscription
 
 #[async_trait]
 impl BillingRepository for PostgresBillingRepository {
+    async fn given_plan(&self, team: &TenantId) -> Result<Option<GivenPlan>, RepositoryError> {
+        super::postgres_team_plan_grant::plan_held(&self.pool, team).await
+    }
+
     async fn upsert_subscription(&self, sub: &TenantSubscription) -> Result<(), RepositoryError> {
         sqlx::query(
             r#"

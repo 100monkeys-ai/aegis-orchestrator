@@ -386,6 +386,10 @@ pub(crate) fn create_router(
         event_bus: app_state.event_bus.clone(),
     }));
 
+    // AEGIS ADR-111, Update `plan-by-hand-2026-12-23`: an operator gives a
+    // team its plan by hand.
+    let router = router.merge(crate::daemon::handlers::team_plans::routes(&app_state));
+
     // Admin rate-limit override management (ADR-072, ADR-073 §9). Mounted as
     // its own sub-router over the narrow `RateLimitOverrideStore` port so the
     // operator-only gate in `handlers::admin` is exercised through the real
@@ -941,6 +945,18 @@ mod tests {
         assert!(
             !src.contains("\"/v1/storage/git"),
             "a repository route is routed beside git_repos_router"
+        );
+    }
+
+    /// AEGIS ADR-111, Update `plan-by-hand-2026-12-23`: the daemon routes the
+    /// plans operators give teams.
+    #[test]
+    fn operators_give_teams_a_plan() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            src.contains("team_plans::routes("),
+            "the plans given by hand are not routed"
         );
     }
 

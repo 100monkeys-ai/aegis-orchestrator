@@ -11,7 +11,9 @@
 //! The rule is ADR-111 Phase 3's effective tier: the highest of the person's
 //! own subscription (their `u-{hex}` tenant's, when Active or Trialing) and
 //! the tier of every active team they are an active member of. So a limit
-//! set by a Business team reaches its members' personal workspaces.
+//! set by a Business team reaches its members' personal workspaces. A plan an
+//! operator gave the team counts for its members as a paid one does (ADR-111,
+//! Update `plan-by-hand-2026-12-23`, G5).
 //! Jeshua, 2026-12-12: "I think all limits should trickle down from business
 //! to personal accounts." and "We may tighten this in the future, but for
 //! now it makes it coherent."
@@ -79,8 +81,8 @@ pub trait PersonTiers: Send + Sync {
         Ok(None)
     }
 
-    /// The team's own tier, which what its members share is held to
-    /// (ADR-078 SD5). `None` for no such team, and from a source that knows
+    /// The team's own tier, or the plan an operator gave it where that is
+    /// higher, which what its members share is held to (ADR-078 SD5). `None` for no such team, and from a source that knows
     /// no teams.
     async fn tier_of_team(&self, _team: uuid::Uuid) -> Result<Option<ZaruTier>, PersonTierError> {
         Ok(None)
@@ -150,8 +152,12 @@ impl PersonTiers for RepositoryPersonTiers {
     }
 
     async fn tier_of_team(&self, team: uuid::Uuid) -> Result<Option<ZaruTier>, PersonTierError> {
-        let team = self.team_repo.find_by_id(&TeamId(team)).await?;
-        Ok(team.map(|team| zaru_tier_of(team.tier)))
+        let Some(team) = self.team_repo.find_by_id(&TeamId(team)).await? else {
+            return Ok(None);
+        };
+        let given = self.billing_repo.given_plan(&team.tenant_id).await?;
+        let tier = given.map_or(team.tier, |plan| plan.tier.max(team.tier));
+        Ok(Some(zaru_tier_of(tier)))
     }
 
     async fn tier_from_team_owner(
@@ -178,7 +184,8 @@ impl PersonTiers for RepositoryPersonTiers {
 }
 
 /// The rule (ADR-111 Phase 3): the person's own subscription tier, raised
-/// to the tier of each active team they are an active member of. Shared by
+/// to the tier of each active team they are an active member of, or to the
+/// plan an operator gave that team where it is higher. Shared by
 /// [`RepositoryPersonTiers`] and the Keycloak claim's recompute, so the claim
 /// and every limit follow one rule.
 pub(crate) async fn effective_tier(
@@ -197,8 +204,12 @@ pub(crate) async fn effective_tier(
         let Some(team) = team_repo.find_by_id(&membership.team_id).await? else {
             continue; // a dangling membership
         };
-        if team.status == TeamStatus::Active && team.tier > effective {
-            effective = team.tier;
+        if team.status != TeamStatus::Active {
+            continue;
+        }
+        effective = effective.max(team.tier);
+        if let Some(given) = billing_repo.given_plan(&team.tenant_id).await? {
+            effective = effective.max(given.tier);
         }
     }
     Ok(effective)

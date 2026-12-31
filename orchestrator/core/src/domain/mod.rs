@@ -135,6 +135,7 @@ pub mod stimulus;
 pub mod storage;
 pub mod supervisor;
 pub mod team;
+pub mod team_plan_grant;
 pub mod template_shape;
 pub mod tenancy;
 pub mod tenant;

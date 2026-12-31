@@ -5111,6 +5111,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 pool.clone(),
             )) as Arc<dyn crate::daemon::handlers::network_grants::AnyPublicHostGrantStore>
         }),
+        team_plan_grants: db_pool
+            .as_ref()
+            .map(crate::daemon::handlers::team_plans::grants_in),
         rate_limit_override_repo: db_pool.as_ref().map(|pool| {
             Arc::new(aegis_orchestrator_core::infrastructure::rate_limit::RateLimitOverrideRepository::new(pool.clone()))
         }),

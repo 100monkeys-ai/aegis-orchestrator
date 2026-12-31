@@ -42,6 +42,7 @@ pub(crate) mod stimulus;
 #[cfg(test)]
 pub(crate) mod stripe_stand_in;
 pub(crate) mod swarms;
+pub(crate) mod team_plans;
 #[cfg(test)]
 pub(crate) mod test_key_workspaces;
 #[cfg(test)]
