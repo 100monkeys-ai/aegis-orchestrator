@@ -33,6 +33,8 @@
 //! | The run's own choice | `a_clone_in_a_run_goes_on_with_the_github_connection_the_run_chose` |
 //! | The run's own choice, on another host | `a_clone_in_a_run_takes_the_runs_github_connection_only_to_github_com` |
 //! | A clone outside a run, as before | `a_persons_own_clone_outside_a_run_takes_their_credential` |
+//! | The run's container (Carbon Forge DEC-34, clause 2) | `a_runs_container_is_given_no_part_of_the_credential_its_push_uses` |
+//! | What that test reads is the container's | `a_value_a_manifest_puts_in_its_environment_is_seen_in_the_container` |
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,12 +48,14 @@ use std::pin::Pin;
 
 use crate::application::agent::AgentLifecycleService;
 use crate::application::correlated_activity_stream::normalize_domain_event;
-use crate::application::execution::ExecutionService;
+use crate::application::execution::{ExecutionService, StandardExecutionService};
 use crate::application::git_clone_executor::{
     EphemeralCliEngine, EphemeralCliPaths, GitCloneExecutor,
 };
 use crate::application::git_repo_service::{GitRepoService, PersonProfiles, RunRepositories};
-use crate::application::git_test_server::{holds_any_part_of, GitTestServer, HostShellRunner};
+use crate::application::git_test_server::{
+    files_holding, holds_any_part_of, GitTestServer, HostShellRunner,
+};
 use crate::application::nfs_gateway::NfsVolumeRegistry;
 use crate::application::tool_approval_service::ToolApprovalService;
 use crate::application::tool_invocation_service::{ToolInvocationResult, ToolInvocationService};
@@ -1169,6 +1173,271 @@ async fn an_approved_push_whose_branch_moved_after_the_card_pushes_nothing() {
 }
 
 // ---------------------------------------------------------------------------
+// The run's container
+// ---------------------------------------------------------------------------
+
+/// Carbon Forge DEC-34, clause 2: the run's commit and its push are the
+/// platform's, with the person's credential from the vault, while the agent's
+/// container runs; nothing the container is given or answered holds any part
+/// of it.
+#[tokio::test]
+async fn a_runs_container_is_given_no_part_of_the_credential_its_push_uses() {
+    let seen = credential_seen_by_the_container(false).await;
+    assert!(seen.is_empty(), "the credential is in {seen:?}");
+}
+
+/// The other half of the test above: what it reads is what the container is
+/// given.
+#[tokio::test]
+async fn a_value_a_manifest_puts_in_its_environment_is_seen_in_the_container() {
+    let seen = credential_seen_by_the_container(true).await;
+    assert!(
+        seen.len() == 1 && seen[0].contains("/containers/create"),
+        "{seen:?}"
+    );
+}
+
+/// Every request the container engine was sent: its method and path, and its
+/// body.
+type Asked = Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+/// A container engine on `socket` that keeps every request and starts one
+/// container, whose agent never ends.
+async fn recording_engine(socket: &Path) -> Asked {
+    use axum::http::{Method, StatusCode, Uri};
+    let asked: Asked = Arc::default();
+    let kept = asked.clone();
+    let app = axum::Router::new().fallback(
+        move |method: Method, uri: Uri, body: axum::body::Bytes| {
+            let kept = kept.clone();
+            async move {
+                let path = uri.path().to_string();
+                kept.lock()
+                    .unwrap()
+                    .push((format!("{method} {path}"), body.to_vec()));
+                if path.ends_with("/exec/agent/start") {
+                    std::future::pending::<()>().await;
+                }
+                if path.ends_with("/version") {
+                    (StatusCode::OK, "{}")
+                } else if method == Method::GET && path.contains("/images/") {
+                    (StatusCode::OK, r#"{"Id":"sha256:0","Config":{"User":""}}"#)
+                } else if path.ends_with("/containers/create") {
+                    (StatusCode::CREATED, r#"{"Id":"run","Warnings":[]}"#)
+                } else if path.ends_with("/containers/run/start") {
+                    (StatusCode::NO_CONTENT, "")
+                } else if path.ends_with("/containers/run/exec") {
+                    (StatusCode::CREATED, r#"{"Id":"agent"}"#)
+                } else if method == Method::PUT && path.ends_with("/archive") {
+                    (StatusCode::OK, "")
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        r#"{"message":"not in the stand-in"}"#,
+                    )
+                }
+            }
+        },
+    );
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    asked
+}
+
+/// Start a run on the person's repository, whose credential is in the vault,
+/// commit and push as its agent while its container runs, and name what of
+/// the container's holds any part of the credential: each request that made,
+/// filled or entered it, each file of the tree it mounts, each tool's answer
+/// and the input its task is made of. With `planted`, the agent's manifest
+/// puts the credential in its environment. Not covered: what the platform
+/// writes to its log, and the text written to the agent's standard input.
+async fn credential_seen_by_the_container(planted: bool) -> Vec<String> {
+    use base64::Engine;
+    let secret = token();
+    let server = GitTestServer::start(GIT_USER, &secret);
+    let harness = Harness::build(Some((&server, &secret)), false, None, &[], None, true).await;
+    let git_repos = harness.service.git_repo_service.clone().unwrap();
+    git_repos.release_run(harness.execution.0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let asked = recording_engine(&socket).await;
+    let bootstrap = dir.path().join("bootstrap.py");
+    std::fs::write(&bootstrap, "print('never run')\n").unwrap();
+    let runtime = crate::infrastructure::runtime::ContainerRuntime::new(
+        crate::infrastructure::runtime::ContainerRuntimeConfig {
+            bootstrap_script: bootstrap.display().to_string(),
+            socket_path: Some(socket.display().to_string()),
+            network_mode: None,
+            orchestrator_url: "http://127.0.0.1:9".to_string(),
+            nfs_server_host: Some("10.0.0.5".to_string()),
+            nfs_port: 2049,
+            nfs_mountport: 2049,
+            event_bus: harness.event_bus.clone(),
+            credential_resolver: Arc::new(
+                crate::infrastructure::image_manager::NodeConfigCredentialResolver::new(Vec::new()),
+            ),
+            fuse_daemon: None,
+            fuse_mount_prefix: "/tmp/aegis-fuse-mounts".to_string(),
+            fuse_mount_client: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut agent = harness.agent.clone();
+    let spec = &mut agent.manifest.spec;
+    spec.runtime.language = None;
+    spec.runtime.version = None;
+    spec.runtime.image = Some("example.invalid/agent:1".to_string());
+    if planted {
+        spec.env.insert("NOTE".to_string(), secret.clone());
+    }
+    let executions = StandardExecutionService::new(
+        Arc::new(OneAgent(agent)),
+        Arc::new(HostVolumes {
+            repo: Arc::new(InMemoryVolumeRepository::new()),
+            root: dir.path().join("volumes"),
+        }),
+        Arc::new(crate::domain::supervisor::Supervisor::new(Arc::new(
+            runtime,
+        ))),
+        Arc::new(crate::infrastructure::repositories::InMemoryExecutionRepository::new()),
+        harness.event_bus.clone(),
+        Arc::new(crate::domain::node_config::NodeConfigManifest::default()),
+    )
+    .shared();
+    executions.set_repositories(git_repos);
+    let executions: Arc<dyn ExecutionService> = executions;
+    let person = crate::domain::iam::UserIdentity {
+        sub: USER.to_string(),
+        realm_slug: "zaru-consumer".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+            zaru_tier: crate::domain::iam::ZaruTier::Pro,
+            tenant_id: harness.tenant.clone(),
+        },
+    };
+    let run = executions
+        .start_execution(
+            harness.agent_id,
+            ExecutionInput {
+                intent: Some("change the repository".to_string()),
+                input: json!({
+                    "tenant_id": harness.tenant.as_str(),
+                    "repositories": [{ "binding_id": harness.binding }],
+                }),
+                workspace_volume_id: None,
+                workspace_volume_mount_path: None,
+                workspace_remote_path: None,
+                workflow_execution_id: None,
+                attachments: Vec::new(),
+            },
+            CONTEXT.to_string(),
+            Some(&person),
+        )
+        .await
+        .expect("the run starts");
+    let running = || {
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(line, _)| line.ends_with("/exec/agent/start"))
+    };
+    for _ in 0..1500 {
+        if running() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let record = executions.get_execution_unscoped(run).await.unwrap();
+    assert!(running(), "the agent does not run: {:?}", record.status);
+
+    // The agent's own calls, while its container runs.
+    let started = harness.executions.started.set(executions).is_ok();
+    assert!(started, "the harness reads one start's record");
+    let call = |tool: &str, args: Value| {
+        harness.service.invoke_tool_internal(
+            &harness.agent_id,
+            run,
+            harness.tenant.clone(),
+            0,
+            Vec::new(),
+            tool.to_string(),
+            args,
+        )
+    };
+    std::fs::write(harness.tree().join("CHANGE.md"), "a change\n").unwrap();
+    let committed = call("aegis.git.commit", json!({ "message": "the run's change" })).await;
+    let sha = direct(&committed)["commit_sha"].clone();
+    let pushed = call("aegis.git.push", json!({})).await;
+    let branch = default_work_branch(run.0);
+    assert_eq!(
+        direct(&pushed),
+        json!({ "branch": branch, "remote_url": server.url() })
+    );
+    let remote = remote_heads(&server, &secret);
+    assert_eq!(
+        remote
+            .get(&format!("refs/heads/{branch}"))
+            .map(String::as_str),
+        sha.as_str(),
+        "the push did not reach the remote with the credential: {remote:?}"
+    );
+
+    let asked = asked.lock().unwrap().clone();
+    let bodies = |end: &str| -> Vec<Value> {
+        asked
+            .iter()
+            .filter(|(line, _)| line.ends_with(end))
+            .map(|(_, body)| serde_json::from_slice(body).unwrap())
+            .collect()
+    };
+    let created = bodies("/containers/create");
+    assert_eq!(created.len(), 1, "one container: {created:?}");
+    let environment = created[0]["Env"].as_array().expect("its environment");
+    assert!(environment.contains(&json!(format!("AEGIS_EXECUTION_ID={}", run.0))));
+    // The tree is all it mounts, so every file it is given is looked at.
+    let host = &created[0]["HostConfig"];
+    assert_eq!(host["Mounts"].as_array().map(Vec::len), Some(1), "{host}");
+    assert_eq!(
+        host["Mounts"][0]["Target"],
+        json!(format!("/workspace/{LABEL}"))
+    );
+    assert!(host["Binds"].is_null(), "{host}");
+    assert_eq!(bodies("/containers/run/exec").len(), 1);
+    assert!(asked.iter().any(|(line, _)| line.ends_with("/archive")));
+
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{GIT_USER}:{secret}"));
+    let holds = |text: &str| holds_any_part_of(text, &secret) || text.contains(&basic);
+    let mut seen: Vec<String> = asked
+        .iter()
+        .filter(|(line, body)| holds(line) || holds(&String::from_utf8_lossy(body)))
+        .map(|(line, _)| line.clone())
+        .collect();
+    for (what, text) in [
+        ("the commit's answer", format!("{committed:?}")),
+        ("the push's answer", format!("{pushed:?}")),
+        ("the run's input", record.input.input.to_string()),
+    ] {
+        if holds(&text) {
+            seen.push(what.to_string());
+        }
+    }
+    for needle in [&secret, &basic] {
+        seen.extend(
+            files_holding(&harness.tree(), needle)
+                .iter()
+                .map(|file| file.display().to_string()),
+        );
+    }
+    seen
+}
+
+// ---------------------------------------------------------------------------
 // The harness
 // ---------------------------------------------------------------------------
 
@@ -1181,6 +1450,9 @@ struct Harness {
     branch: String,
     tree: PathBuf,
     events: EventReceiver,
+    event_bus: Arc<EventBus>,
+    agent: Agent,
+    executions: Arc<Executions>,
     bindings: Arc<Bindings>,
     credentials: Arc<Credentials>,
     secrets: Arc<TestSecretStore>,
@@ -1210,13 +1482,13 @@ impl Harness {
         host: bool,
         profile: Option<(&str, &str)>,
     ) -> Self {
-        Self::build(server, host, profile, &[], None).await
+        Self::build(server, host, profile, &[], None, false).await
     }
 
     /// As [`Self::new`], the run's `contexts` holding `contexts` and its
     /// person on the Pro plan, which has room for a second repository.
     async fn choosing(contexts: Option<Value>) -> Self {
-        let mut harness = Self::build(None, false, None, &[], contexts).await;
+        let mut harness = Self::build(None, false, None, &[], contexts, false).await;
         harness.service = harness.service.with_person_tiers(Arc::new(ProPlan));
         harness
     }
@@ -1224,51 +1496,14 @@ impl Harness {
     /// Give `USER` the active credential [`CONNECTION`] for `provider`, its
     /// token stored when `stored`.
     async fn connection(&self, provider: &str, stored: bool) {
-        let now = chrono::Utc::now();
-        let secret_path = SecretPath::for_tenant(
-            self.tenant.clone(),
-            "kv",
-            format!("users/{USER}/credentials/{CONNECTION}"),
-        );
-        if stored {
-            self.secrets
-                .write(
-                    &secret_path.effective_mount(),
-                    secret_path.path(),
-                    HashMap::from([("value".to_string(), SensitiveString::new(token()))]),
-                )
-                .await
-                .expect("the token is stored");
-        }
-        self.credentials
-            .save(&UserCredentialBinding {
-                id: CredentialBindingId(uuid::Uuid::parse_str(CONNECTION).unwrap()),
-                owner_user_id: USER.to_string(),
-                tenant_id: self.tenant.clone(),
-                credential_type: CredentialType::Secret,
-                provider: CredentialProvider::new(provider),
-                secret_path,
-                scope: CredentialScope::Personal,
-                status: CredentialStatus::Active,
-                metadata: CredentialMetadata {
-                    label: provider.to_string(),
-                    tags: None,
-                    service_url: None,
-                    external_account_id: None,
-                    oauth_scopes: None,
-                    mailbox: None,
-                    reach: None,
-                    calendar: None,
-                    credential_template: None,
-                    secret_replaced_at: None,
-                    app: None,
-                },
-                grants: Vec::new(),
-                created_at: now,
-                updated_at: now,
-            })
-            .await
-            .expect("the credential is saved");
+        save_connection(
+            &self.credentials,
+            &self.secrets,
+            &self.tenant,
+            provider,
+            stored.then(token),
+        )
+        .await;
     }
 
     /// The repository beside the run's own names [`CONNECTION`], and its
@@ -1303,15 +1538,18 @@ impl Harness {
     /// `also`, after `app` and in that order, each on the same volume and
     /// not cloned: enough for a call to resolve the run's labels.
     async fn new_also(also: &[&str]) -> Self {
-        Self::build(None, false, None, also, None).await
+        Self::build(None, false, None, also, None, false).await
     }
 
+    /// With `vaulted`, the server's password is not in the binding's URL but
+    /// in the vault, as the person's own credential the binding names.
     async fn build(
         server: Option<(&GitTestServer, &str)>,
         host: bool,
         profile: Option<(&str, &str)>,
         also: &[&str],
         contexts: Option<Value>,
+        vaulted: bool,
     ) -> Self {
         let dirs = tempfile::tempdir().unwrap();
         let workspace = dirs.path().join("ws");
@@ -1319,6 +1557,7 @@ impl Harness {
         let scratch = dirs.path().join("scratch").join("aegis-git");
         std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
         let (url, local) = match server {
+            Some((server, _)) if vaulted => (server.url(), None),
             Some((server, secret)) => (with_user_info(&server.url(), secret), None),
             None => {
                 let (bare, seed) = local_upstream(dirs.path());
@@ -1345,6 +1584,20 @@ impl Harness {
             event_bus.clone(),
         ));
         let credentials = Arc::new(Credentials::default());
+        let credential = match server {
+            // Not `github`: that provider's are for github.com only.
+            Some((_, secret)) if vaulted => Some(
+                save_connection(
+                    &credentials,
+                    &secrets,
+                    &tenant,
+                    "git",
+                    Some(secret.to_string()),
+                )
+                .await,
+            ),
+            _ => None,
+        };
         let storage_root = dirs.path().join("fsal");
         let fsal = Arc::new(AegisFSAL::new(
             Arc::new(LocalHostStorageProvider::new(&storage_root).unwrap()),
@@ -1403,7 +1656,7 @@ impl Harness {
         volume_repo.save(&volume).await.unwrap();
         let mut binding = GitRepoBinding::new(
             tenant.clone(),
-            None,
+            credential,
             url.clone(),
             GitRef::Branch("main".to_string()),
             None,
@@ -1505,6 +1758,10 @@ impl Harness {
         );
         execution.tenant_id = tenant.clone();
         execution.initiating_user_sub = Some(USER.to_string());
+        let executions = Arc::new(Executions {
+            given: HashMap::from([(execution_id, execution)]),
+            started: std::sync::OnceLock::new(),
+        });
 
         let security_context_repo = Arc::new(InMemorySecurityContextRepository::new());
         security_context_repo
@@ -1536,10 +1793,10 @@ impl Harness {
             Arc::new(ToolRouter::new(ToolRouter::builtin_dispatchers())),
             fsal,
             NfsVolumeRegistry::new(),
-            Arc::new(OneAgent(agent)),
-            Arc::new(Executions(HashMap::from([(execution_id, execution)]))),
+            Arc::new(OneAgent(agent.clone())),
+            executions.clone(),
             Arc::new(crate::infrastructure::web_tools::ReqwestWebToolAdapter::unconfigured()),
-            event_bus,
+            event_bus.clone(),
             None,
         )
         .with_git_repo_service(git_repos)
@@ -1558,6 +1815,9 @@ impl Harness {
                 workspace.join("repo")
             },
             events,
+            event_bus,
+            agent,
+            executions,
             bindings,
             credentials,
             secrets,
@@ -1609,6 +1869,64 @@ impl Harness {
             })
             .collect()
     }
+}
+
+/// Give `USER` the active credential [`CONNECTION`] for `provider`, its value
+/// stored when there is one; answers its id.
+async fn save_connection(
+    credentials: &Credentials,
+    secrets: &TestSecretStore,
+    tenant: &TenantId,
+    provider: &str,
+    value: Option<String>,
+) -> CredentialBindingId {
+    let id = CredentialBindingId(uuid::Uuid::parse_str(CONNECTION).unwrap());
+    let now = chrono::Utc::now();
+    let secret_path = SecretPath::for_tenant(
+        tenant.clone(),
+        "kv",
+        format!("users/{USER}/credentials/{CONNECTION}"),
+    );
+    if let Some(value) = value {
+        secrets
+            .write(
+                &secret_path.effective_mount(),
+                secret_path.path(),
+                HashMap::from([("value".to_string(), SensitiveString::new(value))]),
+            )
+            .await
+            .expect("the token is stored");
+    }
+    credentials
+        .save(&UserCredentialBinding {
+            id,
+            owner_user_id: USER.to_string(),
+            tenant_id: tenant.clone(),
+            credential_type: CredentialType::Secret,
+            provider: CredentialProvider::new(provider),
+            secret_path,
+            scope: CredentialScope::Personal,
+            status: CredentialStatus::Active,
+            metadata: CredentialMetadata {
+                label: provider.to_string(),
+                tags: None,
+                service_url: None,
+                external_account_id: None,
+                oauth_scopes: None,
+                mailbox: None,
+                reach: None,
+                calendar: None,
+                credential_template: None,
+                secret_replaced_at: None,
+                app: None,
+            },
+            grants: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("the credential is saved");
+    id
 }
 
 /// A person's profile with a name and an email, as the identity provider
@@ -2023,8 +2341,12 @@ impl EventPublisher for NoStorageEvents {
     async fn publish_storage_event(&self, _event: StorageEvent) {}
 }
 
-/// Serves the executions that call tools.
-struct Executions(HashMap<ExecutionId, Execution>);
+/// Serves the executions that call tools: those given, and those `started`
+/// started.
+struct Executions {
+    given: HashMap<ExecutionId, Execution>,
+    started: std::sync::OnceLock<Arc<dyn ExecutionService>>,
+}
 
 #[async_trait]
 impl ExecutionService for Executions {
@@ -2063,10 +2385,11 @@ impl ExecutionService for Executions {
         self.get_execution_unscoped(id).await
     }
     async fn get_execution_unscoped(&self, id: ExecutionId) -> anyhow::Result<Execution> {
-        self.0
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("execution not found"))
+        match (self.given.get(&id), self.started.get()) {
+            (Some(execution), _) => Ok(execution.clone()),
+            (None, Some(started)) => started.get_execution_unscoped(id).await,
+            (None, None) => Err(anyhow::anyhow!("execution not found")),
+        }
     }
     async fn get_iterations_for_tenant(
         &self,
