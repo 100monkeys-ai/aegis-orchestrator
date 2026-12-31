@@ -1000,6 +1000,9 @@ async fn terminate_session_wrong_tenant_returns_not_found() {
 /// `terminate_persists_state_when_volume_delete_fails` regression test.
 struct FailingDeleteVolumeService {
     inner: Arc<RecordingVolumeService>,
+    /// Whether the failed delete leaves the volume in `Deleting`, for the
+    /// clean-up to finish.
+    leaves_deleting: bool,
 }
 
 #[async_trait]
@@ -1046,7 +1049,11 @@ impl VolumeService for FailingDeleteVolumeService {
     ) -> anyhow::Result<()> {
         self.inner.detach_volume(volume_id, instance_id).await
     }
-    async fn delete_volume(&self, _volume_id: VolumeId) -> anyhow::Result<()> {
+    async fn delete_volume(&self, volume_id: VolumeId) -> anyhow::Result<()> {
+        if self.leaves_deleting {
+            let mut volumes = self.inner.volumes.write().unwrap();
+            volumes.get_mut(&volume_id).unwrap().status = VolumeStatus::Deleting;
+        }
         Err(anyhow::anyhow!("simulated storage backend outage"))
     }
     async fn get_volume_usage(&self, volume_id: VolumeId) -> anyhow::Result<u64> {
@@ -1102,6 +1109,7 @@ async fn terminate_persists_state_when_volume_delete_fails() {
     let inner_volumes = Arc::new(RecordingVolumeService::default());
     let failing = Arc::new(FailingDeleteVolumeService {
         inner: inner_volumes.clone(),
+        leaves_deleting: false,
     });
     let sessions = InMemoryCanvasRepo::over(&inner_volumes);
     let git_repos = InMemoryGitRepoRepo::default();
@@ -1182,6 +1190,60 @@ async fn terminate_persists_state_when_volume_delete_fails() {
         saw_orphan,
         "WorkspaceVolumeOrphaned event must be published with the orphaned volume id"
     );
+}
+
+/// A session whose volume is still being deleted has ended: no error, each
+/// time it is asked, and no orphaned volume is reported, since the clean-up
+/// finishes it.
+#[tokio::test]
+async fn terminate_is_no_error_while_the_volume_is_being_deleted() {
+    let volumes = Arc::new(RecordingVolumeService::default());
+    let sessions = InMemoryCanvasRepo::over(&volumes);
+    let event_bus = Arc::new(EventBus::new(128));
+    let service = StandardCanvasService::new(
+        Arc::new(sessions.clone()),
+        Arc::new(FailingDeleteVolumeService {
+            inner: volumes,
+            leaves_deleting: true,
+        }) as Arc<dyn VolumeService>,
+        Arc::new(InMemoryGitRepoRepo::default()),
+        event_bus.clone(),
+    );
+    let tenant = TenantId::consumer();
+    let session = service
+        .create_session(CreateCanvasSessionCommand {
+            tenant_id: tenant.clone(),
+            owner: "user-1".to_string(),
+            tier: ZaruTier::Free,
+            conversation_id: ConversationId::new(),
+            workspace_mode: WorkspaceMode::Ephemeral,
+            name: None,
+        })
+        .await
+        .unwrap();
+    let mut receiver = event_bus.subscribe();
+
+    for request in ["the first end", "a further end"] {
+        let res = service
+            .terminate_session(&session.id, &tenant, "user-1")
+            .await;
+        assert!(res.is_ok(), "{request}: {res:?}");
+    }
+
+    let row = sessions.find_by_id(&session.id).await.unwrap().unwrap();
+    assert_eq!(row.status, CanvasSessionStatus::Terminated);
+    // Every event is in the bus by the time `terminate_session` answers.
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(Duration::from_millis(100), receiver.recv()).await
+    {
+        assert!(
+            !matches!(
+                event,
+                DomainEvent::Canvas(CanvasEvent::WorkspaceVolumeOrphaned { .. })
+            ),
+            "a volume the clean-up finishes is reported as orphaned"
+        );
+    }
 }
 
 // ============================================================================

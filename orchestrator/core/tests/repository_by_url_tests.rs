@@ -31,6 +31,9 @@
 //! | Interrupted again after its retry: Failed, with the reason | `a_clone_interrupted_again_after_its_retry_is_failed_with_the_reason` |
 //! | A refresh its process died in is retried | `a_refresh_its_process_died_in_is_retried_and_becomes_ready` |
 //! | A clone inside its step timeout is its process's | `a_clone_inside_its_step_timeout_is_left_to_the_process_running_it` |
+//! | A removal while a clone or refresh runs is refused | `a_repository_is_not_removed_while_a_clone_or_refresh_of_it_runs` |
+//! | So is a delete of its volume | `a_repositorys_volume_is_not_deleted_while_a_clone_or_refresh_of_it_runs` |
+//! | A volume in deletion is neither cloned nor refreshed onto | `a_clone_or_refresh_does_not_start_on_a_volume_in_deletion` |
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -45,6 +48,7 @@ use serde_json::{json, Value};
 use aegis_orchestrator_core::application::git_clone_executor::{
     EphemeralCliEngine, EphemeralCliPaths, GitCloneExecutor,
 };
+use aegis_orchestrator_core::application::git_repo_service::GitRepoError;
 use aegis_orchestrator_core::application::git_repo_service::{
     GitRepoService, PreparedRepository, RunMount, RunRepositories, RunRepositoryError,
 };
@@ -55,8 +59,8 @@ use aegis_orchestrator_core::application::start_workflow_execution::{
     StartWorkflowExecutionUseCase,
 };
 use aegis_orchestrator_core::application::temporal_mapper::TemporalWorkflowDefinition;
-use aegis_orchestrator_core::application::user_volume_service::UserVolumeService;
-use aegis_orchestrator_core::application::volume_manager::VolumeService;
+use aegis_orchestrator_core::application::user_volume_service::{UserVolumeError, UserVolumeService};
+use aegis_orchestrator_core::application::volume_manager::{VolumeDeletion, VolumeService};
 use aegis_orchestrator_core::domain::credential::{
     CredentialBindingId, CredentialBindingRepository, CredentialGrant, CredentialMetadata,
     CredentialProvider, CredentialScope, CredentialStatus, CredentialType, GrantTarget,
@@ -628,6 +632,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 struct Fixture {
     service: Arc<GitRepoService>,
+    people: Arc<UserVolumeService>,
     bindings: Arc<Bindings>,
     credentials: Arc<Credentials>,
     store: Arc<TestSecretStore>,
@@ -670,14 +675,18 @@ async fn fixture_in(
 
     let event_bus = Arc::new(EventBus::new(64));
     let volume_repo = Arc::new(InMemoryVolumeRepository::new());
-    let user_volume_service = Arc::new(UserVolumeService::new(
-        volume_repo.clone() as Arc<dyn VolumeRepository>,
-        Arc::new(SeaweedVolumes {
-            repo: volume_repo.clone(),
-        }) as Arc<dyn VolumeService>,
-        event_bus.clone(),
-        aegis_orchestrator_core::domain::volume::StorageTierLimits::default(),
-    ));
+    let bindings = Arc::new(Bindings::default());
+    let people = Arc::new(
+        UserVolumeService::new(
+            volume_repo.clone() as Arc<dyn VolumeRepository>,
+            Arc::new(SeaweedVolumes {
+                repo: volume_repo.clone(),
+            }) as Arc<dyn VolumeService>,
+            event_bus.clone(),
+            aegis_orchestrator_core::domain::volume::StorageTierLimits::default(),
+        )
+        .with_git_bindings(bindings.clone()),
+    );
     let store = Arc::new(TestSecretStore::new());
     let secrets_manager = Arc::new(SecretsManager::from_store(store.clone(), event_bus.clone()));
     let fsal = Arc::new(AegisFSAL::new(
@@ -700,11 +709,10 @@ async fn fixture_in(
         fsal,
         Some(Arc::new(engine)),
     ));
-    let bindings = Arc::new(Bindings::default());
     let credentials = Arc::new(Credentials::default());
     let service = GitRepoService::new(
         bindings.clone() as Arc<dyn GitRepoBindingRepository>,
-        user_volume_service,
+        people.clone(),
         clone_executor,
         secrets_manager,
         event_bus,
@@ -713,6 +721,7 @@ async fn fixture_in(
     let service = wire(service).shared();
     Fixture {
         service,
+        people,
         bindings,
         credentials,
         store,
@@ -1541,6 +1550,173 @@ async fn a_clone_inside_its_step_timeout_is_left_to_the_process_running_it() {
         "a clone another process may still be running was taken from it"
     );
     assert_eq!(fx.runner.steps(), 0, "a step ran");
+}
+
+/// A removal asked for while a clone or a refresh runs is answered busy and
+/// changes nothing; asked for again once that has ended, it removes the
+/// binding and its volume.
+#[tokio::test]
+async fn a_repository_is_not_removed_while_a_clone_or_refresh_of_it_runs() {
+    for refreshing in [false, true] {
+        let fx = fixture().await;
+        let github = fx.credential("github", CredentialStatus::Active).await;
+        let entries = fx
+            .resolve(
+                json!([{ "url": URL }]),
+                ServerChoice::Bindings(vec![github]),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the URL was refused: {e:?}"));
+        let id = entries[0].binding_id;
+        let volume_id = fx.bindings.get(&id).volume_id;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        fx.runner
+            .set_mode(StepMode::Gated(started.clone(), release.clone()));
+        let service = fx.service.clone();
+        let tenant = fx.tenant.clone();
+        let step = tokio::spawn(async move {
+            if refreshing {
+                service.refresh_repo(&id, &tenant, PERSON).await
+            } else {
+                service.clone_repo(&id).await
+            }
+        });
+        started.notified().await;
+
+        let answer = fx.service.delete_binding(&id, &fx.tenant, PERSON).await;
+        assert!(
+            matches!(answer, Err(GitRepoError::BindingBusy(_))),
+            "refreshing {refreshing}: {answer:?}"
+        );
+        let volume = fx.volume_repo.find_by_id(volume_id).await.unwrap();
+        assert_eq!(
+            volume.map(|v| v.status),
+            Some(VolumeStatus::Available),
+            "refreshing {refreshing}"
+        );
+
+        release.add_permits(8);
+        step.await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("refreshing {refreshing}: {e:?}"));
+        assert_eq!(fx.bindings.get(&id).status, GitRepoStatus::Ready);
+        fx.service
+            .delete_binding(&id, &fx.tenant, PERSON)
+            .await
+            .unwrap_or_else(|e| panic!("refreshing {refreshing}: {e:?}"));
+        assert!(fx.bindings.all().is_empty());
+        let volume = fx.volume_repo.find_by_id(volume_id).await.unwrap();
+        assert!(volume.is_none(), "refreshing {refreshing}: {volume:?}");
+    }
+}
+
+/// A delete of a repository's volume, asked for while a clone or a refresh
+/// runs, is answered busy in the words of a removal and changes nothing;
+/// asked for again once that has ended, it deletes the volume.
+#[tokio::test]
+async fn a_repositorys_volume_is_not_deleted_while_a_clone_or_refresh_of_it_runs() {
+    for refreshing in [false, true] {
+        let fx = fixture().await;
+        let github = fx.credential("github", CredentialStatus::Active).await;
+        let entries = fx
+            .resolve(
+                json!([{ "url": URL }]),
+                ServerChoice::Bindings(vec![github]),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the URL was refused: {e:?}"));
+        let id = entries[0].binding_id;
+        let volume_id = fx.bindings.get(&id).volume_id;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        fx.runner
+            .set_mode(StepMode::Gated(started.clone(), release.clone()));
+        let service = fx.service.clone();
+        let tenant = fx.tenant.clone();
+        let step = tokio::spawn(async move {
+            if refreshing {
+                service.refresh_repo(&id, &tenant, PERSON).await
+            } else {
+                service.clone_repo(&id).await
+            }
+        });
+        started.notified().await;
+
+        let others = fx.people.delete_volume(&volume_id, "another-person").await;
+        assert!(
+            matches!(others, Err(UserVolumeError::Unauthorized)),
+            "refreshing {refreshing}: {others:?}"
+        );
+        let volumes = fx.people.delete_volume(&volume_id, PERSON).await;
+        let removal = fx.service.delete_binding(&id, &fx.tenant, PERSON).await;
+        assert!(
+            matches!(volumes, Err(UserVolumeError::RepositoryBusy(_))),
+            "refreshing {refreshing}: {volumes:?}"
+        );
+        assert_eq!(
+            volumes.unwrap_err().to_string(),
+            removal.unwrap_err().to_string(),
+            "refreshing {refreshing}"
+        );
+        let volume = fx.volume_repo.find_by_id(volume_id).await.unwrap();
+        assert_eq!(
+            volume.map(|v| v.status),
+            Some(VolumeStatus::Available),
+            "refreshing {refreshing}"
+        );
+
+        release.add_permits(8);
+        step.await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("refreshing {refreshing}: {e:?}"));
+        assert_eq!(fx.bindings.get(&id).status, GitRepoStatus::Ready);
+        let deletion = fx
+            .people
+            .delete_volume(&volume_id, PERSON)
+            .await
+            .unwrap_or_else(|e| panic!("refreshing {refreshing}: {e:?}"));
+        assert_eq!(deletion, VolumeDeletion::Deleted);
+        let volume = fx.volume_repo.find_by_id(volume_id).await.unwrap();
+        assert!(volume.is_none(), "refreshing {refreshing}: {volume:?}");
+    }
+}
+
+/// A clone or a refresh that finds its volume in deletion, or deleted, runs
+/// no git step and leaves the binding Failed.
+#[tokio::test]
+async fn a_clone_or_refresh_does_not_start_on_a_volume_in_deletion() {
+    for refreshing in [false, true] {
+        for status in [VolumeStatus::Deleting, VolumeStatus::Deleted] {
+            let fx = fixture().await;
+            let id = interrupted_binding(&fx, refreshing).await;
+            let volume_id = fx.bindings.get(&id).volume_id;
+            let mut volume = fx
+                .volume_repo
+                .find_by_id(volume_id)
+                .await
+                .unwrap()
+                .expect("the volume");
+            volume.status = status;
+            fx.volume_repo.save(&volume).await.unwrap();
+
+            fx.service
+                .reconcile_interrupted()
+                .await
+                .unwrap_or_else(|e| panic!("the reconciliation failed: {e:?}"));
+
+            let case = format!("refreshing {refreshing}, {status:?}");
+            assert_eq!(fx.runner.steps(), 0, "{case}: a step ran");
+            let binding = fx.bindings.get(&id);
+            assert!(
+                matches!(binding.status, GitRepoStatus::Failed { .. }),
+                "{case}: {:?}",
+                binding.status
+            );
+        }
+    }
 }
 
 // ===========================================================================

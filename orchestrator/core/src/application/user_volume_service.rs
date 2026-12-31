@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 
-use crate::application::volume_manager::{CreateUserVolumeCommand, VolumeService};
+use crate::application::volume_manager::{CreateUserVolumeCommand, VolumeDeletion, VolumeService};
 use crate::domain::events::VolumeEvent;
+use crate::domain::git_repo::{GitRepoBindingRepository, RemovalStart};
 use crate::domain::git_repo_tier_limits::GitRepoTierLimits;
 use crate::domain::iam::ZaruTier;
 use crate::domain::repository::{RepositoryError, VolumeRepository};
@@ -38,6 +39,11 @@ pub enum UserVolumeError {
     DuplicateName(String),
     #[error("volume is currently attached and cannot be deleted")]
     VolumeAttached,
+    /// A clone or a refresh of the git repository on the volume runs, in this
+    /// status. The sentence is
+    /// [`crate::application::git_repo_service::GitRepoError::BindingBusy`]'s.
+    #[error("binding is busy (status: {0}); retry when Ready")]
+    RepositoryBusy(String),
     #[error("unknown tier")]
     UnknownTier,
     #[error("repository error: {0}")]
@@ -160,6 +166,7 @@ pub struct UserVolumeService {
     pub volume_service: Arc<dyn VolumeService>,
     pub event_bus: Arc<EventBus>,
     pub tier_limits: StorageTierLimits,
+    git_bindings: Option<Arc<dyn GitRepoBindingRepository>>,
 }
 
 impl UserVolumeService {
@@ -174,7 +181,15 @@ impl UserVolumeService {
             volume_service,
             event_bus,
             tier_limits,
+            git_bindings: None,
         }
+    }
+
+    /// Wire the git repository bindings: a volume that has one is deleted only
+    /// while no clone or refresh of it runs.
+    pub fn with_git_bindings(mut self, bindings: Arc<dyn GitRepoBindingRepository>) -> Self {
+        self.git_bindings = Some(bindings);
+        self
     }
 
     pub async fn create_volume(
@@ -341,6 +356,28 @@ impl UserVolumeService {
         Ok(())
     }
 
+    /// The person's volume `id` in `tenant_id`, whatever its status, so also
+    /// one in deletion, which [`Self::list_volumes`] leaves out. One of
+    /// another tenant or of another person is not found.
+    pub async fn owned_volume(
+        &self,
+        tenant_id: &TenantId,
+        owner: &str,
+        id: &VolumeId,
+    ) -> Result<Volume, UserVolumeError> {
+        self.volume_repo
+            .find_by_id(*id)
+            .await?
+            .filter(|volume| {
+                &volume.tenant_id == tenant_id
+                    && matches!(
+                        &volume.ownership,
+                        VolumeOwnership::Persistent { owner: vol_owner } if vol_owner == owner
+                    )
+            })
+            .ok_or(UserVolumeError::NotFound(*id))
+    }
+
     pub async fn list_volumes(
         &self,
         tenant_id: &TenantId,
@@ -399,6 +436,12 @@ impl UserVolumeService {
             VolumeOwnership::Persistent { owner: vol_owner } if vol_owner == owner => {}
             _ => return Err(UserVolumeError::Unauthorized),
         }
+        if matches!(
+            volume.status,
+            VolumeStatus::Deleting | VolumeStatus::Deleted
+        ) {
+            return Err(UserVolumeError::NotFound(*id));
+        }
 
         // Name uniqueness within owner namespace
         let existing = self
@@ -411,7 +454,10 @@ impl UserVolumeService {
 
         let old_label = volume.name.clone();
         volume.name = new_name.to_string();
-        self.volume_repo.save(&volume).await?;
+        self.volume_repo.save(&volume).await.map_err(|e| match e {
+            RepositoryError::NotFound(_) => UserVolumeError::NotFound(*id),
+            e => e.into(),
+        })?;
 
         self.event_bus
             .publish_volume_event(VolumeEvent::UserVolumeRenamed {
@@ -424,7 +470,13 @@ impl UserVolumeService {
         Ok(())
     }
 
-    pub async fn delete_volume(&self, id: &VolumeId, owner: &str) -> Result<(), UserVolumeError> {
+    /// The person's volume, if it may be deleted: one already in deletion may,
+    /// an attached one may not, and one already deleted is not found.
+    async fn deletable_volume(
+        &self,
+        id: &VolumeId,
+        owner: &str,
+    ) -> Result<Volume, UserVolumeError> {
         let volume = self
             .volume_repo
             .find_by_id(*id)
@@ -441,22 +493,95 @@ impl UserVolumeService {
         if volume.status == VolumeStatus::Attached {
             return Err(UserVolumeError::VolumeAttached);
         }
+        if volume.status == VolumeStatus::Deleted {
+            return Err(UserVolumeError::NotFound(*id));
+        }
+        Ok(volume)
+    }
 
-        let owner_id = owner.to_string();
+    /// Delete the person's volume, and say whether its files are removed or
+    /// still owed. Asked again while they are owed, it tries once more; a
+    /// volume already deleted is not found. It is refused as
+    /// [`Self::start_deletion`] is.
+    pub async fn delete_volume(
+        &self,
+        id: &VolumeId,
+        owner: &str,
+    ) -> Result<VolumeDeletion, UserVolumeError> {
+        self.start_deletion(id, owner).await?;
+        Ok(self.finish_deletion(id, owner).await)
+    }
 
-        self.volume_service
-            .delete_volume(*id)
-            .await
+    /// Take the person's volume into deletion and leave its files: they are
+    /// owed from here on, to [`Self::finish_deletion`] or the clean-up. A
+    /// volume already in deletion stays in it; one already deleted is not
+    /// found. While a clone or a refresh of the git repository on it runs it
+    /// is [`UserVolumeError::RepositoryBusy`], and nothing changes.
+    pub async fn start_deletion(&self, id: &VolumeId, owner: &str) -> Result<(), UserVolumeError> {
+        let mut volume = self.deletable_volume(id, owner).await?;
+        if volume.status == VolumeStatus::Deleting {
+            return Ok(());
+        }
+        if self.begin_at_its_binding(&volume).await? {
+            // Read again: the volume may be in deletion now.
+            volume = self.deletable_volume(id, owner).await?;
+            if volume.status == VolumeStatus::Deleting {
+                return Ok(());
+            }
+        }
+        volume
+            .mark_deleting()
             .map_err(|e| UserVolumeError::VolumeService(e.to_string()))?;
+        self.volume_repo.save(&volume).await.map_err(|e| match e {
+            RepositoryError::NotFound(_) => UserVolumeError::NotFound(*id),
+            e => e.into(),
+        })
+    }
 
-        self.event_bus
-            .publish_volume_event(VolumeEvent::UserVolumeDeleted {
-                volume_id: *id,
-                owner_user_id: owner_id,
-                deleted_at: Utc::now(),
-            });
+    /// Begin the deletion of `volume` where its git repository binding is
+    /// stored, as the removal of the repository does
+    /// ([`GitRepoBindingRepository::begin_removal`]), and say whether it has a
+    /// binding. The binding itself stays; the clean-up removes it.
+    async fn begin_at_its_binding(&self, volume: &Volume) -> Result<bool, UserVolumeError> {
+        let Some(bindings) = &self.git_bindings else {
+            return Ok(false);
+        };
+        let binding = bindings.find_by_volume_id(&volume.id).await?;
+        let Some(binding) = binding.filter(|b| b.tenant_id == volume.tenant_id) else {
+            return Ok(false);
+        };
+        match bindings.begin_removal(&binding.id).await? {
+            RemovalStart::Busy(status) => {
+                Err(UserVolumeError::RepositoryBusy(format!("{status:?}")))
+            }
+            RemovalStart::Begun | RemovalStart::NotThere => Ok(true),
+        }
+    }
 
-        Ok(())
+    /// Remove the files of the person's volume that [`Self::start_deletion`]
+    /// took into deletion, and say whether they are removed or still owed. A
+    /// failure is logged and leaves them owed.
+    pub async fn finish_deletion(&self, id: &VolumeId, owner: &str) -> VolumeDeletion {
+        let deletion = match self.volume_service.finish_volume_deletion(*id).await {
+            Ok(deletion) => deletion,
+            Err(e) => {
+                tracing::warn!(volume_id = %id, error = %e, "a volume's files are still owed");
+                VolumeDeletion::Owed
+            }
+        };
+        self.publish_if_deleted(deletion, id, owner);
+        deletion
+    }
+
+    fn publish_if_deleted(&self, deletion: VolumeDeletion, id: &VolumeId, owner: &str) {
+        if deletion == VolumeDeletion::Deleted {
+            self.event_bus
+                .publish_volume_event(VolumeEvent::UserVolumeDeleted {
+                    volume_id: *id,
+                    owner_user_id: owner.to_string(),
+                    deleted_at: Utc::now(),
+                });
+        }
     }
 
     /// The quota usage, the sum over the volumes whose usage could be read.
@@ -559,6 +684,9 @@ mod tests {
         usage_overrides: Mutex<HashMap<VolumeId, u64>>,
         /// Volumes whose usage probe fails, as a filer error would.
         usage_failures: Mutex<std::collections::HashSet<VolumeId>>,
+        /// While set, a delete leaves the volume in `Deleting` and errs, as
+        /// with a storage that does not remove the files.
+        refuse_removal: std::sync::atomic::AtomicBool,
     }
 
     impl MockVolumeService {
@@ -647,6 +775,15 @@ mod tests {
         }
 
         async fn delete_volume(&self, volume_id: VolumeId) -> anyhow::Result<()> {
+            if self
+                .refuse_removal
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let mut volume = self.get_volume(volume_id).await?;
+                volume.mark_deleting()?;
+                self.repo.save(&volume).await?;
+                anyhow::bail!("the storage is down");
+            }
             self.repo.delete(volume_id).await?;
             self.event_bus
                 .publish_volume_event(VolumeEvent::VolumeDeleted {
@@ -713,6 +850,7 @@ mod tests {
             event_bus: event_bus.clone(),
             usage_overrides: Mutex::new(HashMap::new()),
             usage_failures: Mutex::new(std::collections::HashSet::new()),
+            refuse_removal: std::sync::atomic::AtomicBool::new(false),
         });
         let svc = UserVolumeService::new(
             repo.clone() as Arc<dyn VolumeRepository>,
@@ -888,6 +1026,100 @@ mod tests {
             "Expected VolumeAttached, got: {:?}",
             res
         );
+    }
+
+    /// While the storage keeps the files, the first delete and each further
+    /// one are taken, and the volume stays in `Deleting`.
+    #[tokio::test]
+    async fn a_delete_whose_files_are_not_removed_yet_is_taken_each_time() {
+        let (svc, repo, mock) = make_svc_with_mock();
+        let vol = svc
+            .create_volume(CreateUserVolumeCommand {
+                tenant_id: TenantId::consumer(),
+                owner_user_id: "user-372".to_string(),
+                label: "owed-vol".to_string(),
+                size_limit_bytes: 1024 * 1024,
+                zaru_tier: ZaruTier::Free,
+            })
+            .await
+            .unwrap();
+        mock.refuse_removal
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        for request in ["the first delete", "a further delete"] {
+            let answer = svc.delete_volume(&vol.id, "user-372").await;
+            assert!(
+                matches!(answer, Ok(VolumeDeletion::Owed)),
+                "{request}: {answer:?}"
+            );
+            let stored = repo.find_by_id(vol.id).await.unwrap().unwrap();
+            assert_eq!(stored.status, VolumeStatus::Deleting, "{request}");
+            // What the route asks before a further delete.
+            let found = svc
+                .owned_volume(&TenantId::consumer(), "user-372", &vol.id)
+                .await;
+            assert!(found.is_ok(), "{request}: {found:?}");
+        }
+        let elsewhere = TenantId::from_string("tenant-other").unwrap();
+        for (tenant, person) in [
+            (&TenantId::consumer(), "user-other"),
+            (&elsewhere, "user-372"),
+        ] {
+            let found = svc.owned_volume(tenant, person, &vol.id).await;
+            assert!(
+                matches!(found, Err(UserVolumeError::NotFound(_))),
+                "{tenant:?} {person}: {found:?}"
+            );
+        }
+
+        let other = svc.delete_volume(&vol.id, "user-other").await;
+        assert!(
+            matches!(other, Err(UserVolumeError::Unauthorized)),
+            "another person is told of the deletion: {other:?}"
+        );
+
+        let mut stored = repo.find_by_id(vol.id).await.unwrap().unwrap();
+        stored.mark_deleted().unwrap();
+        repo.save(&stored).await.unwrap();
+        let after = svc.delete_volume(&vol.id, "user-372").await;
+        assert!(
+            matches!(after, Err(UserVolumeError::NotFound(_))),
+            "once it is deleted: {after:?}"
+        );
+    }
+
+    /// A volume being deleted, or deleted, is not found by its owner's
+    /// rename and keeps its name.
+    #[tokio::test]
+    async fn a_volume_in_deletion_is_not_found_by_a_rename() {
+        for status in [VolumeStatus::Deleting, VolumeStatus::Deleted] {
+            let (svc, repo) = make_svc();
+            let mut vol = svc
+                .create_volume(CreateUserVolumeCommand {
+                    tenant_id: TenantId::consumer(),
+                    owner_user_id: "user-372".to_string(),
+                    label: "first".to_string(),
+                    size_limit_bytes: 1024 * 1024,
+                    zaru_tier: ZaruTier::Free,
+                })
+                .await
+                .unwrap();
+            vol.status = status;
+            repo.save(&vol).await.unwrap();
+
+            let owners = svc.rename_volume(&vol.id, "user-372", "second").await;
+            assert!(
+                matches!(owners, Err(UserVolumeError::NotFound(_))),
+                "{status:?}: {owners:?}"
+            );
+            let others = svc.rename_volume(&vol.id, "user-other", "second").await;
+            assert!(
+                matches!(others, Err(UserVolumeError::Unauthorized)),
+                "{status:?}: {others:?}"
+            );
+            let stored = repo.find_by_id(vol.id).await.unwrap().unwrap();
+            assert_eq!(stored.name, "first", "{status:?}");
+        }
     }
 
     /// Regression (ADR-079): `list_volumes` MUST exclude `VolumeStatus::Deleted`.

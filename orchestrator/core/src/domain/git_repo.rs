@@ -107,6 +107,13 @@ pub enum GitRepoStatus {
     Deleted,
 }
 
+impl GitRepoStatus {
+    /// Whether a clone or a refresh is running, which writes to the volume.
+    pub fn is_git_step(&self) -> bool {
+        matches!(self, Self::Cloning | Self::Refreshing)
+    }
+}
+
 // ============================================================================
 // Value Object — CloneStrategy
 // ============================================================================
@@ -471,6 +478,17 @@ impl GitRepoBinding {
 // Repository Trait
 // ============================================================================
 
+/// What [`GitRepoBindingRepository::begin_removal`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemovalStart {
+    /// The binding may be removed.
+    Begun,
+    /// A clone or a refresh of it runs, in this status; nothing changed.
+    Busy(GitRepoStatus),
+    /// The binding is gone.
+    NotThere,
+}
+
 /// Persistence interface for the [`GitRepoBinding`] aggregate root (ADR-081
 /// §Repository Trait).
 ///
@@ -531,9 +549,33 @@ pub trait GitRepoBindingRepository: Send + Sync {
         owner: &str,
     ) -> Result<u32, RepositoryError>;
 
-    /// Permanently delete a binding. The associated volume is cascaded via
-    /// the `ON DELETE CASCADE` on the `volume_id` foreign key.
+    /// Permanently delete a binding; its volume is left as it is. The Studio
+    /// sessions opened on it end with it and are kept, on a volume named as
+    /// the binding was.
     async fn delete(&self, id: &GitRepoBindingId) -> Result<(), RepositoryError>;
+
+    /// [`Self::delete`], answering whether this call removed the binding:
+    /// `false` when it was gone already.
+    async fn delete_if_there(&self, id: &GitRepoBindingId) -> Result<bool, RepositoryError> {
+        let there = self.find_by_id(id).await?.is_some();
+        self.delete(id).await?;
+        Ok(there)
+    }
+
+    /// Begin the removal of binding `id`, or the deletion of its volume alone,
+    /// unless a clone or a refresh of it runs.
+    ///
+    /// Where bindings and volumes are stored together, its volume is taken
+    /// into deletion in the same transaction, an attached one excepted. A
+    /// clone or refresh stores its status before it reads the volume, so of
+    /// the two that come at the same moment one always sees the other.
+    async fn begin_removal(&self, id: &GitRepoBindingId) -> Result<RemovalStart, RepositoryError> {
+        Ok(match self.find_by_id(id).await? {
+            None => RemovalStart::NotThere,
+            Some(b) if b.status.is_git_step() => RemovalStart::Busy(b.status),
+            Some(_) => RemovalStart::Begun,
+        })
+    }
 
     /// Every tenant's bindings left `Cloning` or `Refreshing` whose last
     /// change is before `changed_before`. Every git step ends within its
@@ -561,6 +603,23 @@ pub trait GitRepoBindingRepository: Send + Sync {
     /// for interrupted ([`GitRepoBindingRepository::find_interrupted`]) while
     /// the process running it lives. Answers whether it was in progress.
     async fn renew_lease(&self, id: &GitRepoBindingId) -> Result<bool, RepositoryError>;
+}
+
+/// The bindings whose volume is deleted or in deletion, of all tenants, as
+/// the clean-up removes them. A volume says so itself, by its id and within
+/// the binding's tenant; one that cannot be read does not say it. A binding
+/// whose clone or refresh runs is not one of them until that has ended.
+#[async_trait]
+pub trait BindingsOfDeletedVolumes: Send + Sync {
+    /// At most `limit` of them, in no fixed order.
+    async fn find(&self, limit: i64) -> Result<Vec<GitRepoBindingId>, RepositoryError>;
+
+    /// Remove the binding `id` as [`GitRepoBindingRepository::delete`] does,
+    /// if its volume is deleted or in deletion at that moment, and answer the
+    /// volume. `None`: it is not, or the binding is gone, and nothing changed.
+    /// An error: the volume cannot be read or is another tenant's, and the
+    /// binding stays.
+    async fn remove(&self, id: &GitRepoBindingId) -> Result<Option<VolumeId>, RepositoryError>;
 }
 
 // ============================================================================

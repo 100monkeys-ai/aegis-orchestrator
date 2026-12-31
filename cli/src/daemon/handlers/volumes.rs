@@ -24,7 +24,7 @@ use aegis_orchestrator_core::application::user_volume_service::{
     QuotaReading, UserVolumeError, UserVolumeService, VolumeWithUsage,
     CHAT_ATTACHMENTS_VOLUME_NAME,
 };
-use aegis_orchestrator_core::application::volume_manager::CreateUserVolumeCommand;
+use aegis_orchestrator_core::application::volume_manager::{CreateUserVolumeCommand, VolumeDeletion};
 use aegis_orchestrator_core::domain::fsal::FsalError;
 use aegis_orchestrator_core::domain::iam::{UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::storage::USAGE_UNREADABLE;
@@ -125,7 +125,9 @@ fn user_volume_error_response(e: UserVolumeError) -> (StatusCode, Json<serde_jso
             (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
         }
         UserVolumeError::DuplicateName(_) => (StatusCode::CONFLICT, e.to_string()),
-        UserVolumeError::VolumeAttached => (StatusCode::CONFLICT, e.to_string()),
+        UserVolumeError::VolumeAttached | UserVolumeError::RepositoryBusy(_) => {
+            (StatusCode::CONFLICT, e.to_string())
+        }
         _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     (status, Json(serde_json::json!({"error": message})))
@@ -240,12 +242,24 @@ async fn own_volume(
         .map_err(user_volume_error_response)?
         .into_iter()
         .find(|v| v.id == id)
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "volume not found"})),
-            )
-        })
+        .ok_or_else(volume_not_found)
+}
+
+fn volume_not_found() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({"error": "volume not found"})),
+    )
+}
+
+/// The answer to a delete: 200 once the volume's files are removed, 202 while
+/// their removal is owed.
+fn deletion_response(deletion: VolumeDeletion) -> (StatusCode, Json<serde_json::Value>) {
+    let status = match deletion {
+        VolumeDeletion::Deleted => StatusCode::OK,
+        VolumeDeletion::Owed => StatusCode::ACCEPTED,
+    };
+    (status, Json(deletion.answer()))
 }
 
 // ============================================================================
@@ -394,13 +408,22 @@ pub(crate) async fn delete_volume(
     let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let vol_id = VolumeId(id);
-    own_volume(&state, &tenant_id, &owner, vol_id).await?;
+    // By its id and not from the list, which leaves out a volume whose files
+    // are still owed: a further delete tries them again.
+    state
+        .user_volume_service
+        .owned_volume(&tenant_id, &owner, &vol_id)
+        .await
+        .map_err(|e| match e {
+            UserVolumeError::NotFound(_) => volume_not_found(),
+            e => user_volume_error_response(e),
+        })?;
 
     state
         .user_volume_service
         .delete_volume(&vol_id, &owner)
         .await
-        .map(|_| Json(serde_json::json!({"success": true})))
+        .map(deletion_response)
         .map_err(user_volume_error_response)
 }
 
@@ -1155,6 +1178,39 @@ mod volume_workspace_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A volume whose files are not removed yet answers 202 and says so; one
+    /// whose files are gone answers 200.
+    #[test]
+    fn a_delete_answers_202_while_the_files_are_not_removed() {
+        let (status, Json(body)) = deletion_response(VolumeDeletion::Owed);
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "success": true,
+                "status": "deleting",
+                "message": "The volume is being deleted.",
+            })
+        );
+
+        let (status, Json(body)) = deletion_response(VolumeDeletion::Deleted);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"success": true}));
+    }
+
+    /// A delete refused because a clone or a refresh runs answers 409, in the
+    /// words the removal of the repository is refused with.
+    #[test]
+    fn a_delete_beside_a_clone_or_refresh_answers_409() {
+        use aegis_orchestrator_core::application::git_repo_service::GitRepoError;
+
+        let busy = UserVolumeError::RepositoryBusy("Cloning".to_string());
+        let (status, Json(body)) = user_volume_error_response(busy);
+        assert_eq!(status, StatusCode::CONFLICT);
+        let removal = GitRepoError::BindingBusy("Cloning".to_string()).to_string();
+        assert_eq!(body, serde_json::json!({ "error": removal }));
+    }
 
     /// Regression test for ADR-113 path-safety: the upload handler MUST reject
     /// `..` path segments before any FSAL call. Without this, a malicious

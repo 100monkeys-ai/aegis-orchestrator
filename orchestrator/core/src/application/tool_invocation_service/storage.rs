@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 
 use crate::application::file_operations_service::FileOperationsError;
 use crate::application::git_repo_service::{
-    GitRepoError, RepositoryActionAnswer, RepositoryActionError, RunRepositoryError,
-    LAND_IS_THE_WORKFLOWS, RUN_HOLDS_NO_REPOSITORY,
+    repository_deletion_answer, GitRepoError, RepositoryActionAnswer, RepositoryActionError,
+    RunRepositoryError, LAND_IS_THE_WORKFLOWS, RUN_HOLDS_NO_REPOSITORY,
 };
 use crate::application::script_service::ScriptServiceError;
 use crate::application::tool_invocation_service::ToolInvocationResult;
@@ -160,7 +160,9 @@ impl IntoRefusal for UserVolumeError {
             UserVolumeError::VolumeCountQuotaExceeded | UserVolumeError::StorageQuotaExceeded => {
                 CallerAnswer::QuotaExceeded(format!("Quota exceeded: {self}."))
             }
-            UserVolumeError::DuplicateName(_) | UserVolumeError::VolumeAttached => {
+            UserVolumeError::DuplicateName(_)
+            | UserVolumeError::VolumeAttached
+            | UserVolumeError::RepositoryBusy(_) => {
                 CallerAnswer::Conflict(format!("Conflict: {self}."))
             }
             UserVolumeError::UnknownTier
@@ -195,6 +197,7 @@ impl IntoRefusal for GitRepoError {
             GitRepoError::NotUsableNow => CallerAnswer::Conflict(self.to_string()),
             // AEGIS ADR-136 G4a: a binding a run holds, in the run's words.
             GitRepoError::HeldByRun { .. } => CallerAnswer::Conflict(self.to_string()),
+            GitRepoError::VolumeAttached => CallerAnswer::Conflict(self.to_string()),
             // AEGIS ADR-136 G7c, G8a: a clean tree and a push the remote
             // refused as not a fast-forward, each in its own sentence alone.
             GitRepoError::NothingToCommit | GitRepoError::RemoteAhead { .. } => {
@@ -474,11 +477,12 @@ impl ToolInvocationService {
         let owner = user_sub(caller);
         let vid = parse_volume_id(volume_id)?;
 
-        svc.delete_volume(&vid, &owner)
+        let deletion = svc
+            .delete_volume(&vid, &owner)
             .await
             .map_err(IntoRefusal::into_refusal)?;
 
-        ok_direct(json!({"success": true}))
+        ok_direct(deletion.answer())
     }
 
     pub(super) async fn invoke_aegis_volume_quota(
@@ -730,11 +734,12 @@ impl ToolInvocationService {
         let owner = user_sub(caller);
         let bid = parse_binding_id(binding_id)?;
 
-        svc.delete_binding(&bid, &tenant_id, &owner)
+        let deletion = svc
+            .delete_binding(&bid, &tenant_id, &owner)
             .await
             .map_err(IntoRefusal::into_refusal)?;
 
-        ok_direct(json!({"success": true}))
+        ok_direct(repository_deletion_answer(deletion))
     }
 
     pub(super) async fn invoke_aegis_git_commit(

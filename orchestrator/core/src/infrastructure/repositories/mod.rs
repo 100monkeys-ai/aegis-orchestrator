@@ -1642,6 +1642,15 @@ impl Default for InMemoryVolumeRepository {
 impl crate::domain::repository::VolumeRepository for InMemoryVolumeRepository {
     async fn save(&self, volume: &crate::domain::volume::Volume) -> Result<(), RepositoryError> {
         let mut volumes = self.volumes.write().unwrap();
+        if volumes
+            .get(&volume.id)
+            .is_some_and(|stored| !stored.status.may_be_saved_as(volume.status))
+        {
+            return Err(RepositoryError::NotFound(format!(
+                "volume {} is being deleted or is deleted; nothing was saved",
+                volume.id
+            )));
+        }
         volumes.insert(volume.id, volume.clone());
         Ok(())
     }
@@ -1807,6 +1816,45 @@ mod tests {
     // production `impl` blocks live in sibling files where the trait is
     // imported directly.
     use crate::domain::repository::WorkflowExecutionRepository;
+
+    /// `VolumeStatus::may_be_saved_as`, held by the store in memory.
+    #[tokio::test]
+    async fn the_status_of_a_volume_in_deletion_only_moves_on() {
+        use crate::domain::repository::VolumeRepository;
+        use crate::domain::volume::{
+            StorageClass, Volume, VolumeBackend, VolumeOwnership, VolumeStatus,
+        };
+
+        let repo = InMemoryVolumeRepository::new();
+        let mut volume = Volume::new(
+            "first".to_string(),
+            TenantId::consumer(),
+            StorageClass::persistent(),
+            VolumeBackend::HostPath {
+                path: "/aegis/volumes/local/first".into(),
+            },
+            1024,
+            VolumeOwnership::persistent("user-372"),
+        )
+        .unwrap();
+        volume.mark_available().unwrap();
+        repo.save(&volume).await.unwrap();
+        let available = volume.clone();
+
+        volume.mark_deleting().unwrap();
+        repo.save(&volume).await.unwrap();
+        let deleting = volume.clone();
+        assert!(repo.save(&available).await.is_err());
+        let stored = repo.find_by_id(volume.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, VolumeStatus::Deleting);
+
+        volume.mark_deleted().unwrap();
+        repo.save(&volume).await.unwrap();
+        assert!(repo.save(&available).await.is_err());
+        assert!(repo.save(&deleting).await.is_err());
+        let stored = repo.find_by_id(volume.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, VolumeStatus::Deleted);
+    }
 
     #[tokio::test]
     async fn test_in_memory_agent_repository_basic() {

@@ -73,7 +73,23 @@ impl StorageProvider for LocalHostStorageProvider {
 
     async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
         let fs_path = self.resolve_path(path)?;
-        if !fs_path.exists() {
+        let is_there = |p: &std::path::Path| {
+            p.try_exists()
+                .map_err(|e| StorageError::IoError(format!("Delete dir failed: {e}")))
+        };
+        if !is_there(&fs_path)? {
+            let volumes = self.mount_point.join("aegis/volumes");
+            let root = if fs_path.starts_with(&volumes) {
+                &volumes
+            } else {
+                &self.mount_point
+            };
+            if !is_there(root)? {
+                return Err(StorageError::IoError(format!(
+                    "Delete dir failed: the storage root {} is not there",
+                    root.display()
+                )));
+            }
             return Err(StorageError::NotFound(path.to_string()));
         }
         std::fs::remove_dir_all(&fs_path)
@@ -344,6 +360,32 @@ mod tests {
 
         provider.truncate("/f", 5).await.expect("truncate to 5");
         assert_eq!(std::fs::read(root.path().join("f")).unwrap(), b"012\0\0");
+    }
+
+    /// `delete_directory` answers `NotFound` for a directory that is not
+    /// under the volumes' root, and an I/O error while there is no root.
+    #[tokio::test]
+    async fn delete_directory_answers_by_the_volumes_root() {
+        let scratch = tempfile::tempdir().expect("scratch root");
+        let provider = LocalHostStorageProvider::new(scratch.path()).expect("provider");
+        let path = "/aegis/volumes/tenant/volume";
+        provider.create_directory(path).await.expect("create");
+        let (root, away) = (scratch.path().join("aegis"), scratch.path().join("away"));
+
+        std::fs::rename(&root, &away).unwrap();
+        let answer = provider.delete_directory(path).await;
+        assert!(
+            matches!(answer, Err(StorageError::IoError(_))),
+            "without the root: {answer:?}"
+        );
+
+        std::fs::rename(&away, &root).unwrap();
+        provider.delete_directory(path).await.expect("delete");
+        let answer = provider.delete_directory(path).await;
+        assert!(
+            matches!(answer, Err(StorageError::NotFound(_))),
+            "once it is deleted: {answer:?}"
+        );
     }
 
     /// ITEM-1516: a path that would leave the provider's root, by a `..`

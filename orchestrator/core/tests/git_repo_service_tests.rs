@@ -31,7 +31,7 @@ use aegis_orchestrator_core::application::git_repo_service::{
 };
 use aegis_orchestrator_core::application::person_tier::{PersonTierError, PersonTiers};
 use aegis_orchestrator_core::application::user_volume_service::UserVolumeService;
-use aegis_orchestrator_core::application::volume_manager::VolumeService;
+use aegis_orchestrator_core::application::volume_manager::{VolumeDeletion, VolumeService};
 use aegis_orchestrator_core::domain::credential::{
     CredentialBindingId, CredentialBindingRepository, CredentialGrant, CredentialMetadata,
     CredentialProvider, CredentialScope, CredentialStatus, CredentialType, GrantTarget,
@@ -67,6 +67,8 @@ struct InMemoryGitRepoBindingRepository {
     bindings: RwLock<HashMap<GitRepoBindingId, GitRepoBinding>>,
     /// Whether a look-up by a webhook's secret fails.
     lookup_fails: std::sync::atomic::AtomicBool,
+    /// While set, a delete errs and the binding stays.
+    refuse_delete: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -157,6 +159,9 @@ impl GitRepoBindingRepository for InMemoryGitRepoBindingRepository {
         Ok(false)
     }
     async fn delete(&self, id: &GitRepoBindingId) -> Result<(), RepositoryError> {
+        if self.refuse_delete.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(RepositoryError::Database("not reachable".to_string()));
+        }
         self.bindings.write().unwrap().remove(id);
         Ok(())
     }
@@ -173,6 +178,9 @@ struct MockVolumeService {
     /// dedicated subdir — lets clone tests resolve a real on-disk
     /// target.
     root: std::path::PathBuf,
+    /// While set, a delete leaves the volume in `Deleting` and errs, as
+    /// with a storage that does not remove the files.
+    refuse_removal: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -238,6 +246,15 @@ impl VolumeService for MockVolumeService {
         unimplemented!()
     }
     async fn delete_volume(&self, volume_id: VolumeId) -> anyhow::Result<()> {
+        if self
+            .refuse_removal
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let mut volume = self.get_volume(volume_id).await?;
+            volume.status = VolumeStatus::Deleting;
+            self.repo.save(&volume).await?;
+            anyhow::bail!("the storage is down");
+        }
         self.repo.delete(volume_id).await?;
         self.event_bus
             .publish_volume_event(VolumeEvent::VolumeDeleted {
@@ -296,7 +313,8 @@ struct Fixture {
     service: Arc<GitRepoService>,
     event_bus: Arc<EventBus>,
     volume_repo: Arc<InMemoryVolumeRepository>,
-    repo: Arc<dyn GitRepoBindingRepository>,
+    volumes: Arc<MockVolumeService>,
+    repo: Arc<InMemoryGitRepoBindingRepository>,
     /// `repo`, as the store it is.
     bindings: Arc<InMemoryGitRepoBindingRepository>,
     _tmp: tempfile::TempDir,
@@ -397,11 +415,12 @@ fn build_fixture_with_teams(
         repo: volume_repo.clone(),
         event_bus: event_bus.clone(),
         root: tmp.path().to_path_buf(),
+        refuse_removal: std::sync::atomic::AtomicBool::new(false),
     });
 
     let user_volume_service = Arc::new(UserVolumeService::new(
         volume_repo.clone() as Arc<dyn VolumeRepository>,
-        mock_volume_service as Arc<dyn VolumeService>,
+        mock_volume_service.clone() as Arc<dyn VolumeService>,
         event_bus.clone(),
         aegis_orchestrator_core::domain::volume::StorageTierLimits::default(),
     ));
@@ -422,10 +441,10 @@ fn build_fixture_with_teams(
     ));
 
     let bindings = Arc::new(InMemoryGitRepoBindingRepository::default());
-    let repo = bindings.clone() as Arc<dyn GitRepoBindingRepository>;
+    let repo = bindings.clone();
 
     let mut service = GitRepoService::new(
-        repo.clone(),
+        repo.clone() as Arc<dyn GitRepoBindingRepository>,
         user_volume_service,
         clone_executor,
         secrets_manager,
@@ -449,6 +468,7 @@ fn build_fixture_with_teams(
         service: service.shared(),
         event_bus,
         volume_repo,
+        volumes: mock_volume_service,
         repo,
         bindings,
         _tmp: tmp,
@@ -743,6 +763,187 @@ async fn delete_binding_refuses_non_owner() {
         matches!(res, Err(GitRepoError::BindingNotFound)),
         "non-owner must see NotFound, got {res:?}"
     );
+}
+
+/// A binding whose volume is not deleted, nor being deleted, is kept.
+#[tokio::test]
+async fn delete_binding_keeps_the_binding_of_a_volume_that_stays() {
+    let fx = build_fixture();
+    let t = TenantId::consumer();
+    let binding = fx
+        .service
+        .create_binding(CreateGitRepoCommand::new(
+            t.clone(),
+            "alice",
+            ZaruTier::Pro,
+            "https://github.com/a/one.git",
+            "alice-one",
+        ))
+        .await
+        .unwrap();
+    let mut volume = fx
+        .volume_repo
+        .find_by_id(binding.volume_id)
+        .await
+        .unwrap()
+        .unwrap();
+    volume.status = VolumeStatus::Attached;
+    fx.volume_repo.save(&volume).await.unwrap();
+
+    let res = fx.service.delete_binding(&binding.id, &t, "alice").await;
+    assert_eq!(
+        res.unwrap_err().to_string(),
+        "the repository's volume is attached to work that is still running; try again when it has ended"
+    );
+    assert!(fx.repo.find_by_id(&binding.id).await.unwrap().is_some());
+}
+
+/// The binding goes before its files, and `BindingDeleted` is published once
+/// it is gone: a removal that stops at the binding has removed no file, and
+/// asked for again it finishes.
+#[tokio::test]
+async fn delete_binding_removes_the_binding_before_its_files() {
+    let fx = build_fixture();
+    let t = TenantId::consumer();
+    let binding = fx
+        .service
+        .create_binding(CreateGitRepoCommand::new(
+            t.clone(),
+            "alice",
+            ZaruTier::Pro,
+            "https://github.com/a/one.git",
+            "alice-one",
+        ))
+        .await
+        .unwrap();
+    let mut events = fx.event_bus.subscribe();
+    let mut deleted_events = || {
+        let mut count = 0;
+        while let Ok(event) = events.try_recv() {
+            if matches!(
+                event,
+                DomainEvent::GitRepo(
+                    aegis_orchestrator_core::domain::events::GitRepoEvent::BindingDeleted { .. }
+                )
+            ) {
+                count += 1;
+            }
+        }
+        count
+    };
+
+    fx.repo
+        .refuse_delete
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let res = fx.service.delete_binding(&binding.id, &t, "alice").await;
+    assert!(res.is_err(), "{res:?}");
+    assert_eq!(deleted_events(), 0);
+    let volume = fx.volume_repo.find_by_id(binding.volume_id).await.unwrap();
+    assert_eq!(
+        volume.map(|v| v.status),
+        Some(VolumeStatus::Deleting),
+        "its files are owed, not removed"
+    );
+
+    fx.repo
+        .refuse_delete
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let deletion = fx
+        .service
+        .delete_binding(&binding.id, &t, "alice")
+        .await
+        .unwrap();
+    assert_eq!(deletion, VolumeDeletion::Deleted);
+    assert_eq!(deleted_events(), 1);
+    assert!(fx.repo.find_by_id(&binding.id).await.unwrap().is_none());
+}
+
+/// A removal asked for again, with the volume already being deleted or
+/// deleted and the binding still there, removes the binding; anybody else is
+/// told it does not exist.
+#[tokio::test]
+async fn delete_binding_removes_the_binding_of_a_volume_in_deletion() {
+    for status in [VolumeStatus::Deleting, VolumeStatus::Deleted] {
+        let fx = build_fixture();
+        let t = TenantId::consumer();
+        let binding = fx
+            .service
+            .create_binding(CreateGitRepoCommand::new(
+                t.clone(),
+                "alice",
+                ZaruTier::Pro,
+                "https://github.com/a/one.git",
+                "alice-one",
+            ))
+            .await
+            .unwrap();
+        let mut volume = fx
+            .volume_repo
+            .find_by_id(binding.volume_id)
+            .await
+            .unwrap()
+            .unwrap();
+        volume.status = status;
+        fx.volume_repo.save(&volume).await.unwrap();
+
+        let elsewhere = TenantId::for_consumer_user("alice").unwrap();
+        for (tenant, person) in [(&t, "mallory"), (&elsewhere, "alice")] {
+            let res = fx.service.delete_binding(&binding.id, tenant, person).await;
+            assert!(
+                matches!(res, Err(GitRepoError::BindingNotFound)),
+                "{status:?}, {person} in {tenant:?}: {res:?}"
+            );
+        }
+        assert!(
+            fx.repo.find_by_id(&binding.id).await.unwrap().is_some(),
+            "{status:?}: somebody else removed the binding"
+        );
+
+        let res = fx.service.delete_binding(&binding.id, &t, "alice").await;
+        assert!(res.is_ok(), "{status:?}: {res:?}");
+        assert!(
+            fx.repo.find_by_id(&binding.id).await.unwrap().is_none(),
+            "{status:?}: the binding is still there"
+        );
+    }
+}
+
+/// A removal says whether the volume's files are deleted or still owed, and
+/// removes the binding in both cases.
+#[tokio::test]
+async fn delete_binding_says_whether_the_files_are_still_owed() {
+    for (refuse, expected) in [
+        (true, VolumeDeletion::Owed),
+        (false, VolumeDeletion::Deleted),
+    ] {
+        let fx = build_fixture();
+        let t = TenantId::consumer();
+        let binding = fx
+            .service
+            .create_binding(CreateGitRepoCommand::new(
+                t.clone(),
+                "alice",
+                ZaruTier::Pro,
+                "https://github.com/a/one.git",
+                "alice-one",
+            ))
+            .await
+            .unwrap();
+        fx.volumes
+            .refuse_removal
+            .store(refuse, std::sync::atomic::Ordering::SeqCst);
+
+        let deletion = fx
+            .service
+            .delete_binding(&binding.id, &t, "alice")
+            .await
+            .unwrap();
+        assert_eq!(deletion, expected);
+        assert!(
+            fx.repo.find_by_id(&binding.id).await.unwrap().is_none(),
+            "{expected:?}: the binding is still there"
+        );
+    }
 }
 
 #[tokio::test]

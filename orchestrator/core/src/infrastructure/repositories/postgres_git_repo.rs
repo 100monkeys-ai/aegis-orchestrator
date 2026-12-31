@@ -21,10 +21,11 @@
 //! `webhook_lookup_hash` (deterministic SHA-256 lookup index) pair via
 //! migration 031.
 
+use super::postgres_volume::parse_volume_row;
 use crate::domain::credential::CredentialBindingId;
 use crate::domain::git_repo::{
-    CloneStrategy, GitRef, GitRepoBinding, GitRepoBindingId, GitRepoBindingRepository,
-    GitRepoStatus,
+    BindingsOfDeletedVolumes, CloneStrategy, GitRef, GitRepoBinding, GitRepoBindingId,
+    GitRepoBindingRepository, GitRepoStatus, RemovalStart,
 };
 use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::{TenantId, VolumeId};
@@ -503,7 +504,7 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
             WHERE b.tenant_id = $1
               AND v.tenant_id = $1
               AND v.owner_user_id = $2
-              AND v.status #>> '{}' <> 'deleted'
+              AND v.status #>> '{}' NOT IN ('deleting', 'deleted')
             "#,
         )
         .bind(tenant_id.as_str())
@@ -523,14 +524,164 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         Ok(count as u32)
     }
 
-    async fn delete(&self, id: &GitRepoBindingId) -> Result<(), RepositoryError> {
-        sqlx::query("DELETE FROM git_repo_bindings WHERE id = $1")
-            .bind(id.0)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| {
-                RepositoryError::Database(format!("Failed to delete git_repo_binding {id}: {e}"))
-            })?;
-        Ok(())
+    async fn begin_removal(&self, id: &GitRepoBindingId) -> Result<RemovalStart, RepositoryError> {
+        let failed = |e: sqlx::Error| {
+            RepositoryError::Database(format!(
+                "Failed to begin the removal of git_repo_binding {id}: {e}"
+            ))
+        };
+        // An early return drops the transaction, which rolls it back.
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // The binding's lock keeps out a clone or refresh, which writes it.
+        let row: Option<(String, Option<String>, Uuid)> = sqlx::query_as(
+            "SELECT b.status, b.status_error, v.id \
+             FROM git_repo_bindings b \
+             JOIN volumes v ON v.id = b.volume_id AND v.tenant_id = b.tenant_id \
+             WHERE b.id = $1 \
+             FOR NO KEY UPDATE OF b, v",
+        )
+        .bind(id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let Some((status, status_error, volume)) = row else {
+            return Ok(RemovalStart::NotThere);
+        };
+        let status = db_to_status(&status, status_error)?;
+        if status.is_git_step() {
+            return Ok(RemovalStart::Busy(status));
+        }
+        sqlx::query(
+            "UPDATE volumes SET status = '\"deleting\"'::jsonb \
+             WHERE id = $1 AND status #>> '{}' NOT IN ('attached', 'deleting', 'deleted')",
+        )
+        .bind(volume)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(RemovalStart::Begun)
     }
+
+    async fn delete(&self, id: &GitRepoBindingId) -> Result<(), RepositoryError> {
+        self.delete_if_there(id).await.map(|_| ())
+    }
+
+    async fn delete_if_there(&self, id: &GitRepoBindingId) -> Result<bool, RepositoryError> {
+        let failed = |e: sqlx::Error| {
+            RepositoryError::Database(format!("Failed to delete git_repo_binding {id}: {e}"))
+        };
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // The row's lock keeps out a new session, which references it.
+        let label: Option<String> =
+            sqlx::query_scalar("SELECT label FROM git_repo_bindings WHERE id = $1 FOR UPDATE")
+                .bind(id.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(failed)?;
+        let Some(label) = label else {
+            return Ok(false);
+        };
+        end_sessions_and_delete(&mut tx, id, &label)
+            .await
+            .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
+    }
+}
+
+#[async_trait]
+impl BindingsOfDeletedVolumes for PostgresGitRepoBindingRepository {
+    async fn find(&self, limit: i64) -> Result<Vec<GitRepoBindingId>, RepositoryError> {
+        // In no fixed order, so that bindings that cannot be removed do not
+        // hold up the ones behind them. One whose volume is another tenant's
+        // is among them, for `remove` to refuse with an error.
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT b.id FROM git_repo_bindings b \
+             JOIN volumes v ON v.id = b.volume_id \
+             WHERE v.status #>> '{}' IN ('deleting', 'deleted') \
+               AND b.status NOT IN ('Cloning', 'Refreshing') \
+             ORDER BY random() LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            RepositoryError::Database(format!(
+                "Failed to list the git_repo_bindings of deleted volumes: {e}"
+            ))
+        })?;
+        Ok(ids.into_iter().map(GitRepoBindingId).collect())
+    }
+
+    async fn remove(&self, id: &GitRepoBindingId) -> Result<Option<VolumeId>, RepositoryError> {
+        let failed = |e: sqlx::Error| {
+            RepositoryError::Database(format!("Failed to remove git_repo_binding {id}: {e}"))
+        };
+        // An early return drops the transaction, which rolls it back.
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // The volume's row is not deleted, so its lock lets through whoever
+        // only refers to it.
+        let row = sqlx::query(
+            "SELECT b.label, b.tenant_id AS binding_tenant_id, \
+                    v.id, v.name, v.tenant_id, v.storage_class, v.backend, \
+                    v.size_limit_bytes, v.status, v.ownership, \
+                    v.created_at, v.attached_at, v.detached_at, v.expires_at \
+             FROM git_repo_bindings b \
+             JOIN volumes v ON v.id = b.volume_id \
+             WHERE b.id = $1 AND v.status #>> '{}' IN ('deleting', 'deleted') \
+               AND b.status NOT IN ('Cloning', 'Refreshing') \
+             FOR UPDATE OF b FOR NO KEY UPDATE OF v",
+        )
+        .bind(id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let label: String = row.try_get("label").map_err(failed)?;
+        let tenant: String = row.try_get("binding_tenant_id").map_err(failed)?;
+        let volume = parse_volume_row(row)?;
+        if volume.tenant_id.as_str() != tenant {
+            return Err(RepositoryError::NotFound(format!(
+                "volume {} of git_repo_binding {id} is not tenant {tenant}'s",
+                volume.id
+            )));
+        }
+        end_sessions_and_delete(&mut tx, id, &label)
+            .await
+            .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(Some(volume.id))
+    }
+}
+
+/// End the Studio sessions opened on the binding `id`, whose row the caller
+/// has locked, and delete it. A session is kept. A `GitLinked` one cannot be
+/// read without its binding, so it becomes one on a volume named as the
+/// binding was; `Persistent`, because ending it again then deletes nothing.
+async fn end_sessions_and_delete(
+    conn: &mut sqlx::PgConnection,
+    id: &GitRepoBindingId,
+    label: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE canvas_sessions \
+         SET last_active_at = CASE WHEN status = 'Terminated' \
+                                   THEN last_active_at ELSE now() END, \
+             status = 'Terminated', \
+             git_binding_id = NULL, workspace_mode_kind = 'Persistent', \
+             workspace_mode_label = $2 \
+         WHERE git_binding_id = $1",
+    )
+    .bind(id.0)
+    .bind(label)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM git_repo_bindings WHERE id = $1")
+        .bind(id.0)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }

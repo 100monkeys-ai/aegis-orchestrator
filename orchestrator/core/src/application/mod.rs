@@ -91,6 +91,7 @@ pub mod container_step_metrics;
 pub mod execution_event_persister;
 pub mod execution_events;
 pub mod file_operations_service;
+pub mod git_binding_clean_up;
 pub mod git_clone_executor;
 pub mod git_own_repository;
 pub mod git_repo_service;

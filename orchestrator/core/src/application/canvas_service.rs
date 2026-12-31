@@ -438,7 +438,12 @@ impl CanvasService for StandardCanvasService {
         let mut events = session.take_events();
 
         if is_ephemeral {
-            match self.volume_service.delete_volume(workspace_volume_id).await {
+            match self
+                .volume_service
+                .delete_volume_or_owe(workspace_volume_id)
+                .await
+            {
+                // Removed, or still owed: the volume clean-up finishes it.
                 Ok(_) => {}
                 Err(e) => {
                     // Don't fail the terminate. The session is already

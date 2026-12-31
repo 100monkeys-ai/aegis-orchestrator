@@ -58,7 +58,7 @@ use crate::application::person_tier::PersonTiers;
 use crate::application::user_volume_service::{
     clone_volume_size_for_tier, UserVolumeError, UserVolumeService, CLONE_VOLUME_NAME_PREFIX,
 };
-use crate::application::volume_manager::CreateUserVolumeCommand;
+use crate::application::volume_manager::{CreateUserVolumeCommand, VolumeDeletion};
 use crate::domain::credential::{
     CredentialBindingId, CredentialBindingRepository, CredentialStatus, CredentialType,
     UserCredentialBinding,
@@ -68,15 +68,17 @@ use crate::domain::git_host_keys::{host_keys_for, ssh_remote, SshHostKey};
 use crate::domain::git_repo::{
     check_purge_pattern, default_work_branch, is_mountable_label, repository_name, same_repository,
     validate_repo_url, CloneStrategy, GitRef, GitRepoBinding, GitRepoBindingId,
-    GitRepoBindingRepository, GitRepoEvent, GitRepoStatus, RepositoryByUrl, RequestedRepository,
-    RunAuthor, RunRepository, RunTreePreparation, TreeReset,
+    GitRepoBindingRepository, GitRepoEvent, GitRepoStatus, RemovalStart, RepositoryByUrl,
+    RequestedRepository, RunAuthor, RunRepository, RunTreePreparation, TreeReset,
 };
 use crate::domain::git_repo_tier_limits::GitRepoTierLimits;
 use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use crate::domain::repository::RepositoryError;
 use crate::domain::secrets::{AccessContext, SensitiveString, SensitiveUrl};
 use crate::domain::shared_kernel::TenantId;
-use crate::domain::volume::{AccessMode, Volume, VolumeBackend, VolumeMount, VolumeOwnership};
+use crate::domain::volume::{
+    AccessMode, Volume, VolumeBackend, VolumeMount, VolumeOwnership, VolumeStatus,
+};
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::secrets_manager::SecretsManager;
 
@@ -300,6 +302,11 @@ pub enum GitRepoError {
     #[error("repository '{label}' is in use by a run; try again when it has ended")]
     HeldByRun { label: String },
 
+    /// The binding's volume is attached, so the binding is not removed. Maps
+    /// to HTTP `409 Conflict` and the tool path's Conflict.
+    #[error("the repository's volume is attached to work that is still running; try again when it has ended")]
+    VolumeAttached,
+
     /// The remote refused a push as not a fast-forward: its branch has
     /// commits the tree does not (AEGIS ADR-136 G8, G8a). Nothing was
     /// pushed. Maps to HTTP `409 Conflict` and the tool path's Conflict.
@@ -324,6 +331,23 @@ pub enum GitRepoError {
 impl From<UserVolumeError> for GitRepoError {
     fn from(e: UserVolumeError) -> Self {
         Self::VolumeProvisioningFailed(e.to_string())
+    }
+}
+
+// ============================================================================
+// The answer to a removal
+// ============================================================================
+
+/// The body the REST route and the tool answer the removal of a repository
+/// with: `deletion` is what became of its volume.
+pub fn repository_deletion_answer(deletion: VolumeDeletion) -> serde_json::Value {
+    match deletion {
+        VolumeDeletion::Deleted => serde_json::json!({"success": true}),
+        VolumeDeletion::Owed => serde_json::json!({
+            "success": true,
+            "status": "deleting",
+            "message": "The cloned files are being deleted, with any work in them that was not pushed.",
+        }),
     }
 }
 
@@ -819,6 +843,12 @@ impl GitRepoService {
             }
         };
 
+        // Read after the status was stored: see `begin_removal`.
+        if in_deletion(&volume) {
+            self.fail(&mut binding, BEING_DELETED.to_string()).await;
+            return Err(GitRepoError::BindingNotFound);
+        }
+
         let credential = match self
             .resolve_credential(&binding, volume_owner(&volume))
             .await
@@ -934,6 +964,12 @@ impl GitRepoService {
                 return Err(GitRepoError::VolumeProvisioningFailed(msg));
             }
         };
+
+        // As in `clone_repo`.
+        if in_deletion(&volume) {
+            self.fail_refresh(binding, BEING_DELETED.to_string()).await;
+            return Err(GitRepoError::BindingNotFound);
+        }
 
         let credential = match self
             .resolve_credential(binding, volume_owner(&volume))
@@ -1327,21 +1363,87 @@ impl GitRepoService {
     // delete_binding
     // -----------------------------------------------------------------------
 
+    /// Remove the owner's binding with its volume, and say whether the
+    /// volume's files are deleted or still owed.
+    ///
+    /// The volume is taken into deletion first, then the binding goes, then
+    /// the files. A removal that stops on the way is finished by the clean-up
+    /// or by asking again. While a clone or a refresh runs it is
+    /// [`GitRepoError::BindingBusy`], and nothing changes. Of several at once,
+    /// the one that removes the binding publishes it.
     #[instrument(skip(self), fields(binding_id = %id))]
     pub async fn delete_binding(
         &self,
         id: &GitRepoBindingId,
         tenant_id: &TenantId,
         owner: &str,
-    ) -> Result<(), GitRepoError> {
-        let mut binding = self.get_binding(id, tenant_id, owner).await?;
+    ) -> Result<VolumeDeletion, GitRepoError> {
+        let mut binding = self.owned_binding_to_delete(id, tenant_id, owner).await?;
         self.refuse_if_held(&binding, None)?;
+        match self.repo.begin_removal(&binding.id).await? {
+            RemovalStart::Begun => {}
+            RemovalStart::Busy(status) => {
+                return Err(GitRepoError::BindingBusy(format!("{status:?}")))
+            }
+            RemovalStart::NotThere => return Err(GitRepoError::BindingNotFound),
+        }
         let volume_id = binding.volume_id;
-        let _ = self.volume_service.delete_volume(&volume_id, owner).await;
-        binding.mark_deleted();
-        self.drain_and_publish(&mut binding);
-        self.repo.delete(&binding.id).await?;
-        Ok(())
+        // The entry goes once the volume is deleted or its deletion is owed.
+        let owed = match self.volume_service.start_deletion(&volume_id, owner).await {
+            Ok(()) => true,
+            Err(UserVolumeError::NotFound(_)) => false,
+            Err(UserVolumeError::VolumeAttached) => return Err(GitRepoError::VolumeAttached),
+            Err(UserVolumeError::RepositoryBusy(status)) => {
+                return Err(GitRepoError::BindingBusy(status))
+            }
+            Err(e) => {
+                return Err(GitRepoError::Internal(format!(
+                    "the repository's volume was not deleted: {e}"
+                )))
+            }
+        };
+        if self.repo.delete_if_there(&binding.id).await? {
+            binding.mark_deleted();
+            self.drain_and_publish(&mut binding);
+        }
+        if !owed {
+            return Ok(VolumeDeletion::Deleted);
+        }
+        Ok(self.volume_service.finish_deletion(&volume_id, owner).await)
+    }
+
+    /// The owner's binding, whatever the status of its volume. The owner is
+    /// read from the volume itself: [`Self::get_binding`] goes by the list of
+    /// volumes, which leaves out one being deleted, and a removal asked for
+    /// again has to reach its binding. Another person's binding is
+    /// [`GitRepoError::BindingNotFound`], and so is one whose volume cannot be
+    /// read: whose it is, is not known.
+    async fn owned_binding_to_delete(
+        &self,
+        id: &GitRepoBindingId,
+        tenant_id: &TenantId,
+        owner: &str,
+    ) -> Result<GitRepoBinding, GitRepoError> {
+        let binding = self
+            .repo
+            .find_by_id(id)
+            .await?
+            .filter(|b| &b.tenant_id == tenant_id)
+            .ok_or(GitRepoError::BindingNotFound)?;
+        self.volume_service
+            .volume_repo
+            .find_by_id(binding.volume_id)
+            .await
+            .or_else(|e| match e {
+                RepositoryError::Serialization(reason) => {
+                    error!(volume_id = %binding.volume_id, %reason, "a repository's volume cannot be read");
+                    Ok(None)
+                }
+                e => Err(e),
+            })?
+            .filter(|v| &v.tenant_id == tenant_id && volume_owner(v) == Some(owner))
+            .ok_or(GitRepoError::BindingNotFound)?;
+        Ok(binding)
     }
 
     // -----------------------------------------------------------------------
@@ -3567,6 +3669,17 @@ fn step_error(e: CloneError) -> GitRepoError {
         CloneError::NotYetImplemented(m) => GitRepoError::NotYetImplemented(m),
         CloneError::RemoteAhead(branch) => GitRepoError::RemoteAhead { branch },
     }
+}
+
+/// Why a clone or a refresh of a repository that is being removed did not run.
+const BEING_DELETED: &str = "the repository is being deleted";
+
+/// Whether `volume` is deleted or in deletion: no git step writes to it.
+fn in_deletion(volume: &Volume) -> bool {
+    matches!(
+        volume.status,
+        VolumeStatus::Deleting | VolumeStatus::Deleted
+    )
 }
 
 /// Resolve the on-disk clone target for a HostPath-backed volume.

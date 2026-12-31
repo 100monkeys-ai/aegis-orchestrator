@@ -450,6 +450,17 @@ impl VolumeStatus {
     pub fn can_delete(&self) -> bool {
         !matches!(self, Self::Deleting | Self::Deleted)
     }
+
+    /// Whether a volume stored in this status may be saved in `next`: a
+    /// deletion only moves on, to `Deleted`, and that is final. Every
+    /// `VolumeRepository` holds a save to it.
+    pub fn may_be_saved_as(&self, next: Self) -> bool {
+        match self {
+            Self::Deleting => matches!(next, Self::Deleting | Self::Deleted),
+            Self::Deleted => next == Self::Deleted,
+            _ => true,
+        }
+    }
 }
 
 // ============================================================================

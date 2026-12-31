@@ -1616,7 +1616,21 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // TTL cleanup of ephemeral volumes, every 5 minutes: the
     // `volume-ttl-cleanup` cluster duty (ADR-152 D2). Deleting an expired
     // volume twice deletes nothing the second time, so it carries no fence.
+    // The git repository bindings whose volume is deleted go in the same duty,
+    // first; neither clean-up's failure stops the other.
     {
+        let binding_cleanup = db_pool.as_ref().map(|pool| {
+            Arc::new(
+                aegis_orchestrator_core::application::git_binding_clean_up::GitBindingCleanUp::new(
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::repositories::PostgresGitRepoBindingRepository::new(
+                            pool.clone(),
+                        ),
+                    ),
+                    event_bus.clone(),
+                ),
+            )
+        });
         let volume_service_cleanup = volume_service.clone();
         duty_runner.register(
             aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::VOLUME_TTL_CLEANUP,
@@ -1624,9 +1638,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 std::time::Duration::from_secs(300),
             ),
             move |_fence| {
+                let binding_cleanup = binding_cleanup.clone();
                 let volume_service_cleanup = volume_service_cleanup.clone();
                 async move {
                     use aegis_orchestrator_core::application::volume_manager::VolumeService as _;
+                    if let Some(bindings) = binding_cleanup {
+                        bindings.run().await;
+                    }
                     match volume_service_cleanup.cleanup_expired_volumes().await {
                         Ok(0) => {}
                         Ok(count) => {
@@ -3281,14 +3299,21 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // Initialize user volume service (Gap 079); built before the tool
     // service so the mail tools save attachments to the same
     // `chat-attachments` volume uploads provision.
-    let user_volume_service = Arc::new(
+    let user_volumes =
         aegis_orchestrator_core::application::user_volume_service::UserVolumeService::new(
             volume_repo.clone(),
             volume_service.clone(),
             event_bus.clone(),
             aegis_orchestrator_core::domain::volume::StorageTierLimits::default(),
-        ),
-    );
+        );
+    let user_volume_service = Arc::new(match db_pool.as_ref() {
+        Some(pool) => user_volumes.with_git_bindings(Arc::new(
+            aegis_orchestrator_core::infrastructure::repositories::PostgresGitRepoBindingRepository::new(
+                pool.clone(),
+            ),
+        )),
+        None => user_volumes,
+    });
 
     // The files a run made for a person are copied into that volume too, and
     // so outlive the run's own (AEGIS ADR-005 I8).
@@ -7499,6 +7524,22 @@ models:
             1,
             "ADR-0222 D5: the tool invocation service is not given the SEAL key once"
         );
+    }
+
+    /// The daemon gives the service that deletes a person's volumes the git
+    /// repository bindings (aegis-architecture ITEM-372). Read from its own
+    /// source, as the wiring above is; what the service does with them is
+    /// proved in core by
+    /// `a_repositorys_volume_is_not_deleted_while_a_clone_or_refresh_of_it_runs`.
+    #[test]
+    fn the_daemon_gives_the_user_volume_service_the_git_bindings() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        assert_eq!(body.matches(".with_git_bindings(").count(), 1);
     }
 
     /// AEGIS ADR-174 D1: a node whose configuration sets spec.image_builds

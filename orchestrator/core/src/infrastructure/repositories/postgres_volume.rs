@@ -72,6 +72,10 @@ impl VolumeRepository for PostgresVolumeRepository {
                 owner_user_id = EXCLUDED.owner_user_id,
                 host_node_id = EXCLUDED.host_node_id
             WHERE volumes.tenant_id = EXCLUDED.tenant_id
+              -- `VolumeStatus::may_be_saved_as`
+              AND (volumes.status #>> '{}' NOT IN ('deleting', 'deleted')
+                   OR EXCLUDED.status #>> '{}' = 'deleted'
+                   OR EXCLUDED.status = volumes.status)
             -- Note: name and tenant_id are NOT unique - multiple executions can use same logical name
             -- remote_path is unique and includes volume_id, ensuring true isolation
             "#
@@ -94,8 +98,22 @@ impl VolumeRepository for PostgresVolumeRepository {
         .await
         .map_err(|e| RepositoryError::Database(format!("Failed to save volume: {e}")))?;
         // Only the saving tenant's own row is updated (ADR-056;
-        // aegis-architecture ITEM-476).
+        // aegis-architecture ITEM-476), and a deletion only moves on.
         if saved.rows_affected() == 0 {
+            let own: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM volumes WHERE id = $1 AND tenant_id = $2)",
+            )
+            .bind(volume.id.0)
+            .bind(volume.tenant_id.as_str())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+            if own {
+                return Err(RepositoryError::NotFound(format!(
+                    "volume {} is being deleted or is deleted; nothing was saved",
+                    volume.id
+                )));
+            }
             return Err(RepositoryError::NotFound(format!(
                 "volume {} is not tenant {}'s; nothing was saved",
                 volume.id,
@@ -173,11 +191,7 @@ impl VolumeRepository for PostgresVolumeRepository {
         .await
         .map_err(|e| RepositoryError::Database(e.to_string()))?;
 
-        let mut volumes = Vec::new();
-        for row in rows {
-            volumes.push(parse_volume_row(row)?);
-        }
-        Ok(volumes)
+        Ok(readable_volumes(rows))
     }
 
     async fn find_owned_by_people(&self) -> Result<Vec<Volume>, RepositoryError> {
@@ -374,7 +388,7 @@ fn readable_volumes(rows: Vec<sqlx::postgres::PgRow>) -> Vec<Volume> {
 }
 
 /// Parse a volume from a database row
-fn parse_volume_row(row: sqlx::postgres::PgRow) -> Result<Volume, RepositoryError> {
+pub(super) fn parse_volume_row(row: sqlx::postgres::PgRow) -> Result<Volume, RepositoryError> {
     let id: uuid::Uuid = row.get("id");
     let name: String = row.get("name");
     let tenant_id: String = row.get("tenant_id");
@@ -535,6 +549,156 @@ mod tests {
         repository.save(&deleting).await.unwrap();
         let found = repository.find_owned_by_people().await.unwrap();
         assert!(!ids(found).contains(&volume.id), "it is being deleted");
+        db.drop().await;
+    }
+
+    /// A person's volume `name`, `Available`, as it is before it is stored.
+    fn persons_volume(name: &str) -> Volume {
+        let mut volume = Volume::new(
+            name.to_string(),
+            TenantId::default(),
+            StorageClass::persistent(),
+            VolumeBackend::HostPath {
+                path: format!("/aegis/volumes/local/{name}").into(),
+            },
+            1024 * 1024,
+            VolumeOwnership::persistent("user-372"),
+        )
+        .unwrap();
+        volume.mark_available().unwrap();
+        volume
+    }
+
+    /// `VolumeStatus::may_be_saved_as`, held by the store: a save that would
+    /// not move the status on is an error with a sentence of its own.
+    #[tokio::test]
+    async fn the_status_of_a_volume_in_deletion_only_moves_on() {
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let repository = PostgresVolumeRepository::new(db.pool.clone());
+        let available = persons_volume("first");
+        repository.save(&available).await.unwrap();
+
+        let mut other = db.pool.begin().await.unwrap();
+        sqlx::query("UPDATE volumes SET status = '\"deleting\"'::jsonb WHERE id = $1")
+            .bind(available.id.0)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        other.commit().await.unwrap();
+        let refused = repository.save(&available).await.unwrap_err().to_string();
+        assert!(refused.contains("is being deleted"), "{refused}");
+        let deleting = repository.find_by_id(available.id).await.unwrap().unwrap();
+        assert_eq!(deleting.status, VolumeStatus::Deleting);
+
+        let mut deleted = deleting.clone();
+        deleted.mark_deleted().unwrap();
+        repository.save(&deleted).await.unwrap();
+        for earlier in [&available, &deleting] {
+            assert!(repository.save(earlier).await.is_err(), "{earlier:?}");
+            let stored = repository.find_by_id(earlier.id).await.unwrap().unwrap();
+            assert_eq!(stored.status, VolumeStatus::Deleted);
+        }
+        db.drop().await;
+    }
+
+    /// A rename whose save waits for a transaction that sets the volume to
+    /// `deleting` answers that there is no such volume.
+    #[tokio::test]
+    async fn a_rename_beside_a_deletion_finds_no_volume() {
+        use crate::application::user_volume_service::{UserVolumeError, UserVolumeService};
+        use crate::application::volume_manager::StandardVolumeService;
+        use crate::domain::volume::StorageTierLimits;
+        use crate::infrastructure::event_bus::EventBus;
+        use crate::infrastructure::storage::TestStorageProvider;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let repository = Arc::new(PostgresVolumeRepository::new(db.pool.clone()));
+        let event_bus = Arc::new(EventBus::with_default_capacity());
+        let volumes = StandardVolumeService::new(
+            repository.clone(),
+            Arc::new(TestStorageProvider::new()),
+            event_bus.clone(),
+            "http://localhost:8888".to_string(),
+            "seaweedfs",
+        )
+        .unwrap();
+        let people = UserVolumeService::new(
+            repository.clone(),
+            Arc::new(volumes),
+            event_bus,
+            StorageTierLimits::default(),
+        );
+        let volume = persons_volume("first");
+        let id = volume.id;
+        repository.save(&volume).await.unwrap();
+
+        let mut other = db.pool.begin().await.unwrap();
+        sqlx::query("UPDATE volumes SET status = '\"deleting\"'::jsonb WHERE id = $1")
+            .bind(id.0)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let rename =
+            tokio::spawn(async move { people.rename_volume(&id, "user-372", "second").await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+                if waiting > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the rename's save waits for the other transaction");
+        other.commit().await.unwrap();
+
+        let answer = rename.await.unwrap();
+        assert!(
+            matches!(answer, Err(UserVolumeError::NotFound(_))),
+            "{answer:?}"
+        );
+        let volume = repository.find_by_id(id).await.unwrap().unwrap();
+        assert_eq!(volume.status, VolumeStatus::Deleting);
+        assert_eq!(volume.name, "first");
+        db.drop().await;
+    }
+
+    /// An expired volume whose row cannot be read is left out, and the others
+    /// are found.
+    #[tokio::test]
+    async fn find_expired_leaves_out_a_row_it_cannot_read() {
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let repository = PostgresVolumeRepository::new(db.pool.clone());
+        let expired = |name: &str| Volume {
+            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            ..persons_volume(name)
+        };
+        let (unreadable, good) = (expired("unreadable"), expired("good"));
+        repository.save(&unreadable).await.unwrap();
+        repository.save(&good).await.unwrap();
+        sqlx::query("UPDATE volumes SET backend = '{\"type\": \"unknown\"}'::jsonb WHERE id = $1")
+            .bind(unreadable.id.0)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        let found = repository.find_expired().await.unwrap();
+        assert_eq!(found.iter().map(|v| v.id).collect::<Vec<_>>(), [good.id]);
         db.drop().await;
     }
 

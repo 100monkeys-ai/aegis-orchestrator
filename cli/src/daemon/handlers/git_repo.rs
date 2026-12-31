@@ -40,8 +40,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use aegis_orchestrator_core::application::git_repo_service::{
-    CreateGitRepoCommand, GitRepoError, GitRepoService, WebhookAuth, WebhookProvider,
+    repository_deletion_answer, CreateGitRepoCommand, GitRepoError, GitRepoService, WebhookAuth,
+    WebhookProvider,
 };
+use aegis_orchestrator_core::application::volume_manager::VolumeDeletion;
 use aegis_orchestrator_core::domain::credential::CredentialBindingId;
 use aegis_orchestrator_core::domain::git_repo::{GitRef, GitRepoBinding, GitRepoBindingId};
 use aegis_orchestrator_core::domain::iam::UserIdentity;
@@ -175,6 +177,7 @@ fn git_repo_error_response(e: GitRepoError) -> (StatusCode, Json<serde_json::Val
         GitRepoError::NoHeadBranch => (StatusCode::BAD_REQUEST, e.to_string()),
         // AEGIS ADR-136 G4a: a binding a run holds.
         GitRepoError::HeldByRun { .. } => (StatusCode::CONFLICT, e.to_string()),
+        GitRepoError::VolumeAttached => (StatusCode::CONFLICT, e.to_string()),
         // AEGIS ADR-136 G8a: the remote refused the push as not a fast-forward.
         GitRepoError::RemoteAhead { .. } => (StatusCode::CONFLICT, e.to_string()),
         // AEGIS ADR-141 F8: a landing's ref moved, or is not a branch.
@@ -408,6 +411,16 @@ pub(crate) async fn get_git_repo(
     Ok(Json(redacted_binding(&binding)))
 }
 
+/// The answer to a removal: 200 once the cloned files are deleted, 202 while
+/// their deletion is owed.
+fn deletion_response(deletion: VolumeDeletion) -> (StatusCode, Json<serde_json::Value>) {
+    let status = match deletion {
+        VolumeDeletion::Deleted => StatusCode::OK,
+        VolumeDeletion::Owed => StatusCode::ACCEPTED,
+    };
+    (status, Json(repository_deletion_answer(deletion)))
+}
+
 /// `DELETE /v1/storage/git/:id` — cascade delete.
 pub(crate) async fn delete_git_repo(
     State(state): State<GitReposState>,
@@ -424,9 +437,8 @@ pub(crate) async fn delete_git_repo(
 
     svc.delete_binding(&GitRepoBindingId(id), &tenant_id, &owner)
         .await
-        .map_err(git_repo_error_response)?;
-
-    Ok(Json(json!({ "success": true })))
+        .map(deletion_response)
+        .map_err(git_repo_error_response)
 }
 
 /// `POST /v1/storage/git/:id/refresh` — fetch + checkout the binding's
@@ -782,6 +794,38 @@ mod request_tests {
         let view = redacted_binding(&binding_labelled("my site"));
         assert_eq!(view["mountable"], serde_json::json!(false), "{view}");
         assert_eq!(view["note"], serde_json::Value::Null, "{view}");
+    }
+
+    /// A removal whose cloned files are not deleted yet answers 202 and says
+    /// so; one whose files are gone answers 200.
+    #[test]
+    fn a_removal_answers_202_while_the_cloned_files_are_not_deleted() {
+        let (status, Json(body)) = deletion_response(VolumeDeletion::Owed);
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "success": true,
+                "status": "deleting",
+                "message": "The cloned files are being deleted, with any work in them that was not pushed.",
+            })
+        );
+
+        let (status, Json(body)) = deletion_response(VolumeDeletion::Deleted);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"success": true}));
+    }
+
+    /// The removal of a repository whose volume is attached answers 409 and
+    /// the sentence.
+    #[test]
+    fn a_removal_answers_409_while_the_volume_is_attached() {
+        let (status, Json(body)) = git_repo_error_response(GitRepoError::VolumeAttached);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("try again"),
+            "{body}"
+        );
     }
 
     /// A label that cannot be mounted is refused at create with 422 and
