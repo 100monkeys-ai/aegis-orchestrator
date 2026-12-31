@@ -13,6 +13,8 @@
 //!   losing nothing else;
 //! - an enrolment token issued to the team before the delete, and redeemed
 //!   after it, enrols nothing: no edge is written under a deleted tenant;
+//! - the token a host of the team holds connects and renews nothing after the
+//!   delete;
 //! - another tenant's edges are untouched;
 //! - a node id stays with the key of a machine that runs builds until it is
 //!   revoked, and a group's pin with the machine that was pinned.
@@ -21,21 +23,41 @@
 //! skipped and pass.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use aegis_orchestrator_core::application::cluster::NodeTokenIssuer;
+use aegis_orchestrator_core::application::edge::enroll_edge::EnrollEdgeService;
+use aegis_orchestrator_core::application::edge::issue_enrollment_token::IssueEnrollmentToken;
+use aegis_orchestrator_core::application::edge::rotate_edge_key::RotateEdgeKeyService;
 use aegis_orchestrator_core::domain::cluster::NodePeerStatus;
 use aegis_orchestrator_core::domain::edge::{
     EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeGroup,
     EdgeGroupId, EdgeGroupRepository, EdgeSelector, EdgeStatus,
 };
-use aegis_orchestrator_core::domain::edge_enrollment::TokenIssuedBy;
+use aegis_orchestrator_core::domain::edge_enrollment::{MachineChoice, TokenIssuedBy};
+use aegis_orchestrator_core::domain::secrets::{
+    DomainDynamicSecret, SecretStore, SecretsError, SensitiveString,
+};
 use aegis_orchestrator_core::domain::shared_kernel::{NodeId, TenantId};
 use aegis_orchestrator_core::domain::team::{TeamId, TeamRepository};
+use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
+    RotateEdgeKeyInner, RotateEdgeKeyRequest, SealNodeEnvelope,
+};
+use aegis_orchestrator_core::infrastructure::cluster::node_envelope::{node_token_id, seal};
+use aegis_orchestrator_core::infrastructure::cluster::{
+    EdgeDaemonKeys, EnvelopeError, NodeEnvelopeVerifier,
+};
 use aegis_orchestrator_core::infrastructure::edge::{
-    PgEdgeDaemonRepository, PgEdgeGroupRepository,
+    PgEdgeDaemonRepository, PgEdgeGroupRepository, PgEnrollmentTokenRepository,
 };
 use aegis_orchestrator_core::infrastructure::repositories::postgres_team::PgTeamRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository;
+use async_trait::async_trait;
+use base64::Engine;
 use chrono::{DateTime, Utc};
+use ed25519_dalek::{Signer, SigningKey};
+use prost::Message;
+use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use uuid::Uuid;
@@ -246,6 +268,242 @@ async fn an_enrolment_redeemed_after_its_team_was_deleted_enrols_nothing() {
         "no edge may be enrolled under a deleted tenant"
     );
     assert!(edges.get(&late.node_id).await.unwrap().is_none());
+
+    db.remove().await;
+}
+
+const NODE_TOKEN_KEY: &str = "node-token-key";
+const ISSUER: &str = "https://controller.example";
+
+/// A Transit stand-in: signs with a keyed digest and verifies only its own
+/// signatures.
+struct Transit;
+
+#[async_trait]
+impl SecretStore for Transit {
+    async fn read(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
+        unimplemented!()
+    }
+    async fn write(
+        &self,
+        _: &str,
+        _: &str,
+        _: HashMap<String, SensitiveString>,
+    ) -> Result<(), SecretsError> {
+        unimplemented!()
+    }
+    async fn generate_dynamic(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<DomainDynamicSecret, SecretsError> {
+        unimplemented!()
+    }
+    async fn renew_lease(
+        &self,
+        _: &str,
+        _: std::time::Duration,
+    ) -> Result<std::time::Duration, SecretsError> {
+        unimplemented!()
+    }
+    async fn revoke_lease(&self, _: &str) -> Result<(), SecretsError> {
+        unimplemented!()
+    }
+    async fn transit_sign(&self, key: &str, data: &[u8]) -> Result<String, SecretsError> {
+        let mac = Sha256::new()
+            .chain_update(key.as_bytes())
+            .chain_update(data)
+            .finalize();
+        Ok(format!(
+            "vault:v1:{}",
+            base64::engine::general_purpose::STANDARD.encode(mac)
+        ))
+    }
+    async fn transit_verify(
+        &self,
+        key: &str,
+        data: &[u8],
+        signature: &str,
+    ) -> Result<bool, SecretsError> {
+        Ok(signature == self.transit_sign(key, data).await?)
+    }
+    async fn transit_encrypt(&self, _: &str, _: &[u8]) -> Result<String, SecretsError> {
+        unimplemented!()
+    }
+    async fn transit_decrypt(&self, _: &str, _: &str) -> Result<Vec<u8>, SecretsError> {
+        unimplemented!()
+    }
+}
+
+/// An enrolled host as it stands: its node, its key, and the token the
+/// controller issued to it for its tenant.
+struct Host {
+    node: NodeId,
+    key: SigningKey,
+    token: String,
+}
+
+impl Host {
+    async fn enrol(service: &EnrollEdgeService, enrolment: &str, tenant: &str, seed: u8) -> Self {
+        let node = NodeId::new();
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        service
+            .enroll(
+                enrolment,
+                node,
+                key.verifying_key().to_bytes().to_vec(),
+                EdgeCapabilities::default(),
+            )
+            .await
+            .expect("enrol a host under a live team");
+        let now = Utc::now().timestamp();
+        let token = NodeTokenIssuer::new(Arc::new(Transit), NODE_TOKEN_KEY.to_string())
+            .issue(&serde_json::json!({
+                "sub": node.0.to_string(), "role": "edge", "cap_hash": "",
+                "iat": now, "exp": now + 3600, "tid": tenant,
+            }))
+            .await
+            .expect("issue the host's token");
+        Self { node, key, token }
+    }
+
+    /// The envelope the host opens its connection with.
+    fn hello(&self) -> SealNodeEnvelope {
+        seal(&self.key, self.token.clone(), b"hello".to_vec())
+    }
+
+    /// The request the host renews its token with, its key kept.
+    fn renewal(&self) -> RotateEdgeKeyRequest {
+        let public_key = self.key.verifying_key().to_bytes().to_vec();
+        let nonce = vec![7u8; 32];
+        let payload = RotateEdgeKeyInner {
+            node_id: self.node.0.to_string(),
+            new_public_key: public_key.clone(),
+            nonce: nonce.clone(),
+        }
+        .encode_to_vec();
+        let challenge = RotateEdgeKeyService::rotation_challenge(&self.node, &public_key, &nonce);
+        RotateEdgeKeyRequest {
+            current_envelope: Some(SealNodeEnvelope {
+                node_security_token: self.token.clone(),
+                signature: self.key.sign(&payload).to_bytes().to_vec(),
+                payload,
+                issued_at_ms: 0,
+                nonce: Vec::new(),
+            }),
+            new_public_key: public_key,
+            signature_with_new_key: self.key.sign(&challenge).to_bytes().to_vec(),
+        }
+    }
+}
+
+/// DEC-111 clause 8 (CLAUSE-1046): once a team is deleted, the token each of
+/// its hosts holds opens no connection and renews nothing, and an enrolment
+/// token issued to the team enrols neither a new host nor the same one again.
+/// Another team's host keeps connecting and renewing.
+#[tokio::test]
+async fn a_deleted_teams_tokens_connect_renew_and_enrol_nothing() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let gone_tenant = "t-2d4f6a81-93b5-4c7e-8f10-a1b2c3d4e5f6";
+    let kept_tenant = "t-6f5e4d3c-2b1a-4f0e-9d8c-7b6a59483726";
+    let gone = team(&db.pool, gone_tenant, "infra").await;
+    let _kept = team(&db.pool, kept_tenant, "ops").await;
+
+    let edges = Arc::new(PgEdgeDaemonRepository::new(db.pool.clone()));
+    let enrolment = EnrollEdgeService::new(
+        edges.clone(),
+        Arc::new(PgEnrollmentTokenRepository::new(db.pool.clone())),
+        Arc::new(Transit),
+        NODE_TOKEN_KEY.to_string(),
+        ISSUER.to_string(),
+    );
+    let rotation = RotateEdgeKeyService::with_default_ttl(
+        edges.clone(),
+        Arc::new(Transit),
+        NODE_TOKEN_KEY.to_string(),
+    );
+    let verifier = NodeEnvelopeVerifier::new(Arc::new(Transit), NODE_TOKEN_KEY.to_string());
+    let keys = EdgeDaemonKeys(edges.clone());
+    let issuer = IssueEnrollmentToken::new(
+        Arc::new(Transit),
+        ISSUER.to_string(),
+        "controller.example:443".to_string(),
+        NODE_TOKEN_KEY.to_string(),
+    );
+    let mut tokens = Vec::new();
+    for tenant in [gone_tenant, kept_tenant, gone_tenant, gone_tenant] {
+        let tenant = TenantId::new(tenant.to_string()).unwrap();
+        let issued = issuer
+            .issue(&tenant, "a host", None, &MachineChoice::default())
+            .await
+            .expect("issue an enrolment token");
+        tokens.push(issued.token.expose().to_string());
+    }
+
+    let theirs = Host::enrol(&enrolment, &tokens[0], gone_tenant, 3).await;
+    let other = Host::enrol(&enrolment, &tokens[1], kept_tenant, 5).await;
+    for host in [&theirs, &other] {
+        verifier
+            .open(&host.hello(), &keys)
+            .await
+            .expect("an enrolled host connects");
+    }
+
+    PgTeamRepository::new(db.pool.clone())
+        .delete(&gone)
+        .await
+        .expect("delete the team");
+
+    // The token itself is blacklisted, and the host's next connection and
+    // renewal are refused.
+    assert!(edges
+        .is_token_blacklisted(&theirs.node, &node_token_id(&theirs.token))
+        .await
+        .unwrap());
+    assert!(matches!(
+        verifier.open(&theirs.hello(), &keys).await,
+        Err(EnvelopeError::UnknownNode)
+    ));
+    assert!(rotation.rotate(theirs.renewal()).await.is_err());
+
+    // The team's unused enrolment tokens enrol nothing: not a new host, and
+    // not the one that was there.
+    let new_node = NodeId::new();
+    let late = [(&tokens[2], new_node), (&tokens[3], theirs.node)];
+    for (enrolment_token, node) in late {
+        let public_key = theirs.key.verifying_key().to_bytes().to_vec();
+        let enrolled = enrolment
+            .enroll(
+                enrolment_token,
+                node,
+                public_key,
+                EdgeCapabilities::default(),
+            )
+            .await;
+        assert!(enrolled.is_err(), "a deleted team enrols no host");
+    }
+    assert!(edges.edge_status(&new_node).await.unwrap().is_none());
+    assert!(revoked(&edges, &theirs.node).await);
+
+    // Another team's host connects and renews as before.
+    assert!(!edges
+        .is_token_blacklisted(&other.node, &node_token_id(&other.token))
+        .await
+        .unwrap());
+    verifier
+        .open(&other.hello(), &keys)
+        .await
+        .expect("another team's host still connects");
+    rotation
+        .rotate(other.renewal())
+        .await
+        .expect("another team's host still renews its token");
 
     db.remove().await;
 }
