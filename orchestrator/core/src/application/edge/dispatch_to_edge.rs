@@ -10,7 +10,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::domain::edge::{EdgeDaemonRepository, EdgeRouterError, EdgeSupport, Enrolment};
-use crate::domain::edge_secrets::{record_before_sending, EdgeSecretLog};
+use crate::domain::edge_secrets::{record_before_sending, EdgeSecretLog, NotRecorded};
+use crate::domain::edge_spoke::SSH_HOST_RUN;
 use crate::domain::shared_kernel::{NodeId, TenantId};
 use crate::domain::workspace_secrets::{fit_one_command, SecretRef, EDGE_STEP_SECRETS_ARG};
 use crate::infrastructure::aegis_cluster_proto::{
@@ -119,11 +120,43 @@ impl Drop for Unanswered {
 }
 
 impl DispatchRequest {
-    /// The secrets that a `cmd.run` is given.
+    /// The tool that runs on the host, and its arguments: those that
+    /// `ssh.host.run` carries for a spoke, or the call's own.
+    fn on_the_host(&self) -> (&str, Option<&Struct>) {
+        if self.tool_name != SSH_HOST_RUN {
+            return (&self.tool_name, Some(&self.args));
+        }
+        let carried = |key: &str| self.args.fields.get(key).and_then(|v| v.kind.as_ref());
+        let tool = match carried("tool") {
+            Some(Kind::StringValue(tool)) => tool.as_str(),
+            _ => "",
+        };
+        let args = match carried("args") {
+            Some(Kind::StructValue(args)) => Some(args),
+            _ => None,
+        };
+        (tool, args)
+    }
+
+    /// The secrets that a `cmd.run` is given, on its host's own edge or
+    /// through a hub.
     fn secrets(&self) -> Option<&Struct> {
-        let sent = self.args.fields.get(EDGE_STEP_SECRETS_ARG);
-        match &sent.filter(|_| self.tool_name == "cmd.run")?.kind {
+        let (tool, args) = self.on_the_host();
+        let sent = args?.fields.get(EDGE_STEP_SECRETS_ARG);
+        match &sent.filter(|_| tool == "cmd.run")?.kind {
             Some(Kind::StructValue(sent)) => Some(sent),
+            _ => None,
+        }
+    }
+
+    /// The edge of the host that an `ssh.host.run` runs on, where its spoke
+    /// names one.
+    fn host_through_hub(&self) -> Option<NodeId> {
+        let Some(Kind::StructValue(spoke)) = self.args.fields.get("spoke")?.kind.as_ref() else {
+            return None;
+        };
+        match spoke.fields.get("daemon")?.kind.as_ref()? {
+            Kind::StringValue(id) => Uuid::parse_str(id).ok().map(NodeId),
             _ => None,
         }
     }
@@ -216,6 +249,19 @@ impl DispatchToEdgeService {
         self.dispatch_from(req, true, None).await
     }
 
+    /// The enrolment of the host that `req`, an `ssh.host.run`, runs on: an
+    /// edge of the same tenant. Without one there is nothing to record its
+    /// secrets for, and they are not sent.
+    async fn host_through_hub(&self, req: &DispatchRequest) -> Result<Enrolment, NotRecorded> {
+        let Some(host) = req.host_through_hub() else {
+            return Err(NotRecorded(req.node_id));
+        };
+        match self.edge_repo.get(&host).await {
+            Ok(Some(edge)) if edge.tenant_id == req.tenant_id => Ok(edge.enrolment()),
+            _ => Err(NotRecorded(host)),
+        }
+    }
+
     async fn dispatch_from(
         &self,
         req: DispatchRequest,
@@ -262,6 +308,12 @@ impl DispatchToEdgeService {
             let secrets = req.secret_names();
             let log = self.secret_log.get();
             record_before_sending(log, &edge.enrolment(), req.attested_run(), &secrets).await?;
+            // ADR-157 clause 29: what goes through a hub reaches the host
+            // too, so it is on the host's record as well as on the hub's.
+            if req.tool_name == SSH_HOST_RUN && !secrets.is_empty() {
+                let host = self.host_through_hub(&req).await?;
+                record_before_sending(log, &host, req.attested_run(), &secrets).await?;
+            }
         }
 
         // zaru ITEM-1480, ITEM-1864 (Q-79): the core a call starts in seals the

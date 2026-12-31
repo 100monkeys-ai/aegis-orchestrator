@@ -48,6 +48,9 @@ pub mod edge_facts;
 mod edge_facts_tests;
 pub mod edge_host;
 mod edge_host_report;
+pub mod edge_host_run;
+#[cfg(test)]
+mod edge_host_run_tests;
 pub mod edge_hub;
 pub mod edge_lifecycle;
 pub(crate) mod edge_pod;

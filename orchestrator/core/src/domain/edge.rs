@@ -361,11 +361,18 @@ pub enum EdgeSupport {
     CommandEnv,
     /// A `host.checkout` in parts.
     CheckoutParts,
+    /// `ssh.host.run`: a command or a checkout on a spoke, from its hub
+    /// (ADR-157 clause 29).
+    HostRun,
 }
 
 impl EdgeSupport {
     /// Everything a daemon of this build supports.
-    pub const ALL: [EdgeSupport; 2] = [EdgeSupport::CommandEnv, EdgeSupport::CheckoutParts];
+    pub const ALL: [EdgeSupport; 3] = [
+        EdgeSupport::CommandEnv,
+        EdgeSupport::CheckoutParts,
+        EdgeSupport::HostRun,
+    ];
 
     /// A version whose daemon supports all of [`Self::ALL`]: this build's.
     pub const VERSION: &'static str = env!("CARGO_PKG_VERSION");
@@ -375,6 +382,7 @@ impl EdgeSupport {
         match self {
             EdgeSupport::CommandEnv => "cmd.run/env",
             EdgeSupport::CheckoutParts => "host.checkout/parts",
+            EdgeSupport::HostRun => crate::domain::edge_spoke::SSH_HOST_RUN,
         }
     }
 
@@ -382,6 +390,7 @@ impl EdgeSupport {
         match self {
             EdgeSupport::CommandEnv => "a cmd.run's env_additions",
             EdgeSupport::CheckoutParts => "a host.checkout sent in parts",
+            EdgeSupport::HostRun => "a command or a checkout on a spoke (ssh.host.run)",
         }
     }
 
@@ -393,6 +402,7 @@ impl EdgeSupport {
                 Some(EdgeSupport::CommandEnv)
             }
             "host.checkout" if gives("part") => Some(EdgeSupport::CheckoutParts),
+            crate::domain::edge_spoke::SSH_HOST_RUN => Some(EdgeSupport::HostRun),
             _ => None,
         }
     }

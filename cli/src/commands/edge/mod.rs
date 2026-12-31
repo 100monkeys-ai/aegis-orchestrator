@@ -18,6 +18,7 @@ pub mod handshake;
 pub mod host_apply;
 pub mod host_detection;
 pub mod host_facts;
+pub mod host_run;
 pub mod install_host;
 pub mod keys;
 pub mod logout;
@@ -82,6 +83,10 @@ pub enum EdgeCommand {
     /// Read this host's facts (run on a spoke by its hub).
     #[command(hide = true)]
     HostFacts(host_facts::HostFactsArgs),
+    /// Run one command or one checkout from standard input (run on a spoke
+    /// by its hub).
+    #[command(hide = true)]
+    HostRun(host_run::HostRunArgs),
     /// Install this executable as a managed host's edge daemon (run on a
     /// spoke by its hub).
     #[command(hide = true)]
@@ -114,6 +119,7 @@ pub async fn run(
         EdgeCommand::Spoke(c) => spoke::run(c, api_host, api_port, output).await,
         EdgeCommand::HostApply(a) => host_apply::run(a).await,
         EdgeCommand::HostFacts(a) => host_facts::run(a).await,
+        EdgeCommand::HostRun(a) => host_run::run(a).await,
         EdgeCommand::InstallHost(a) => install_host::run(a).await,
     }
 }

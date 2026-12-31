@@ -296,6 +296,8 @@ pub struct HostStateService {
 
 mod left_out;
 mod one_apply;
+mod through_hub;
+pub use through_hub::ThroughHub;
 
 /// The tenant's own store for host state secrets: `host-states/<path>` in
 /// the tenant's OpenBao namespace, under `users/<tenant>/` for a person's
@@ -2077,6 +2079,9 @@ impl HostStateService {
     /// Run `tool` with `args` on the edges `target` names, under `context`,
     /// one at a time (stopping at the first failure) or in parallel, for
     /// `principal`. Each edge's structured result comes back as its report.
+    /// A command or a checkout on a host whose own edge is away goes through
+    /// the host's live hub, after the others and one host at a time, and its
+    /// record names the hub (ADR-157 clause 29).
     #[allow(clippy::too_many_arguments)]
     pub async fn invoke_fleet(
         &self,
@@ -2088,29 +2093,44 @@ impl HostStateService {
         mode: FleetMode,
         principal: &HostStatePrincipal,
     ) -> Result<FleetRun, HostStateError> {
-        let resolved = self
+        let reach = self
             .resolver
-            .resolve(tenant, target)
+            .reach(tenant, target, tool)
             .await
             .map_err(|e| HostStateError::NoTargets(e.to_string()))?;
-        if resolved.is_empty() {
+        if reach.own.is_empty() && reach.through.is_empty() {
             return Err(HostStateError::NoTargets(format!("{target:?}")));
         }
-        let left_out = self
-            .resolver
-            .left_out(tenant, target, &resolved)
-            .await
-            .map_err(|e| HostStateError::NoTargets(e.to_string()))?;
         let secrets = errors_told::step_secrets(&args);
-        let mut run = self
-            .dispatch_fleet(tenant, resolved, tool, args, context, mode, principal)
-            .await?;
-        let left_out = left_out.into_iter().map(|(id, why)| (id.to_string(), why));
-        run.skipped.extend(left_out);
+        let mut run = if reach.own.is_empty() {
+            FleetRun {
+                fleet_command_id: FleetCommandId::new(),
+                hosts: Vec::new(),
+                skipped: Vec::new(),
+            }
+        } else {
+            let args = args.clone();
+            self.dispatch_fleet(tenant, reach.own, tool, args, context, mode, principal)
+                .await?
+        };
         for host in &mut run.hosts {
             let error = host.error.take();
             host.error = error.map(|e| errors_told::without_step_secrets(&e, &secrets));
         }
+        for spoke in &reach.through {
+            if run.hosts.iter().any(|host| !host.ok) {
+                let host = spoke.daemon.unwrap_or(spoke.id).to_string();
+                let why = "not run: a host before it failed";
+                run.skipped.push((host, why.to_string()));
+                continue;
+            }
+            let ran = self
+                .run_through_hub(tenant, spoke, tool, &args, context, APPLY_DEADLINE, principal)
+                .await;
+            run.hosts.push(ran.run);
+        }
+        let left_out = reach.left_out.into_iter();
+        run.skipped.extend(left_out.map(|(id, why)| (id.to_string(), why)));
         Ok(run)
     }
 
@@ -3120,6 +3140,119 @@ mod tests {
         assert_eq!(run.skipped.len(), 1, "{run:?}");
         assert_eq!(run.skipped[0].0, away.node_id.to_string());
         assert!(run.skipped[0].1.contains("own edge is away"), "{run:?}");
+    }
+
+    /// ADR-157 clause 29: a workflow step's command on a host whose own edge
+    /// is away goes through its live hub, and the step's record names it. A
+    /// long session record of a hub is not told.
+    #[tokio::test]
+    async fn a_steps_command_goes_through_the_live_hub_of_a_host_whose_edge_is_away() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let short: fn(&str, &Value) -> Value =
+            |_, _| serde_json::json!({ "all": "left out", "ssh_session": { "spoke": "kept" } });
+        let long: fn(&str, &Value) -> Value =
+            |_, _| serde_json::json!({ "ssh_session": "x".repeat(1024 * 1024) });
+        for (reply, kept) in [(short, true), (long, false)] {
+            let w = world();
+            let hub = hub_edge(
+                &tenant,
+                &[
+                    crate::domain::edge_spoke::SSH_HUB_CAPABILITY,
+                    "ssh.host.run",
+                ],
+            );
+            let member = hub_edge(&tenant, &[]);
+            for edge in [&hub, &member] {
+                w.edges.upsert(edge).await.unwrap();
+            }
+            let spoke = register_spoke(&w, &tenant, hub.node_id).await;
+            w.spokes
+                .set_daemon(&tenant, &spoke.id, &member.node_id)
+                .await
+                .unwrap();
+            w.service
+                .put_secret(
+                    &tenant,
+                    "ssh/appliance-1",
+                    [("private_key".to_string(), KEY_MARKER.to_string())].into(),
+                )
+                .await
+                .unwrap();
+            let (guard, seen) = fake_hub(&w, hub.node_id, reply);
+            let run = w
+                .service
+                .invoke_fleet(
+                    &tenant,
+                    &crate::domain::edge::EdgeTarget::Node(member.node_id),
+                    "cmd.run",
+                    serde_json::json!({ "command": "make" }),
+                    "host-admin",
+                    FleetMode::Sequential,
+                    &principal(),
+                )
+                .await
+                .unwrap();
+            drop(guard);
+            let seen = seen.await.unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].0, "ssh.host.run");
+            assert_eq!(seen[0].1["args"]["command"], "make");
+            let host = &run.hosts[0];
+            assert!(host.ok, "{host:?}");
+            assert_eq!(host.node_id, member.node_id.to_string());
+            let route = host.route.as_deref().expect("the record names the route");
+            assert!(route.contains(&hub.node_id.to_string()), "{route}");
+            let told = format!("{run:?}");
+            assert_eq!(told.contains("kept"), kept);
+            assert!(!told.contains("left out"), "{told}");
+            assert!(told.len() < 16 * 1024, "{} bytes", told.len());
+        }
+    }
+
+    /// A hub that was enrolled again since the spoke was registered is sent
+    /// no command for it, and the host's record says why.
+    #[tokio::test]
+    async fn a_hub_enrolled_again_is_sent_no_command_for_its_spoke() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let mut hub = hub_edge(
+            &tenant,
+            &[
+                crate::domain::edge_spoke::SSH_HUB_CAPABILITY,
+                "ssh.host.run",
+            ],
+        );
+        let member = hub_edge(&tenant, &[]);
+        for edge in [&hub, &member] {
+            w.edges.upsert(edge).await.unwrap();
+        }
+        let spoke = register_spoke(&w, &tenant, hub.node_id).await;
+        w.spokes
+            .set_daemon(&tenant, &spoke.id, &member.node_id)
+            .await
+            .unwrap();
+        hub.public_key = vec![1; 32];
+        hub.enrolled_at = chrono::Utc::now() + chrono::Duration::seconds(1);
+        w.edges.upsert(&hub).await.unwrap();
+        let (guard, seen) = fake_hub(&w, hub.node_id, |_, _| serde_json::json!({}));
+        let run = w
+            .service
+            .invoke_fleet(
+                &tenant,
+                &crate::domain::edge::EdgeTarget::Node(member.node_id),
+                "cmd.run",
+                serde_json::json!({ "command": "make" }),
+                "host-admin",
+                FleetMode::Sequential,
+                &principal(),
+            )
+            .await
+            .unwrap();
+        drop(guard);
+        assert!(seen.await.unwrap().is_empty(), "the hub was asked");
+        assert!(!run.hosts[0].ok);
+        let why = run.hosts[0].error.as_deref().unwrap();
+        assert!(why.contains("enrolled again"), "{why}");
     }
 
     /// A host state named for a host by its daemon's id is applied through

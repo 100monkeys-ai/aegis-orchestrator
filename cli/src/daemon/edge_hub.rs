@@ -27,6 +27,11 @@
 //!   each command with its exit status. Standard input (the state, which may
 //!   carry secrets) is never recorded. The orchestrator keeps the result in
 //!   the run's sealed record.
+//!
+//! For `ssh.host.run` (ADR-157 clause 29) the same session runs `aegis edge
+//! host-run` with a command or a checkout on standard input, and holds that
+//! input open while it runs: its end tells the spoke that the caller went
+//! away. See [`run_on_spoke`].
 
 use std::path::Path;
 use std::sync::Arc;
@@ -36,7 +41,7 @@ use russh::client;
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::ChannelMsg;
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::time::Instant;
 
 use aegis_orchestrator_core::domain::secrets::SensitiveString;
@@ -60,6 +65,9 @@ const FACTS_REMOVAL: Duration = Duration::from_secs(10);
 // The orchestrator waits 60 seconds for a read. A hub still busy with it then
 // would let reads pile up.
 const _: () = assert!(FACTS_DEADLINE.as_secs() + FACTS_REMOVAL.as_secs() < 60);
+/// How much sooner than its session a command on a spoke must end, so that
+/// its answer is read before the session's time is over.
+const RUN_ANSWER: Duration = Duration::from_secs(5);
 
 /// How a hub reaches one spoke, from the `spoke` argument the orchestrator
 /// sends. Prints without its key.
@@ -262,6 +270,67 @@ async fn exec(
     result
 }
 
+/// [`exec`] for a command that reads `stdin` and then runs for as long as
+/// its standard input stays open: the input is ended only when `gone` says
+/// that the caller went away, and the command is then waited for.
+async fn exec_until(
+    handle: &client::Handle<Pinned>,
+    session: &mut Session,
+    command: &str,
+    stdin: &[u8],
+    gone: &watch::Receiver<()>,
+) -> Result<Output, String> {
+    let who = format!("spoke {}", session.spoke_name);
+    let mut gone = gone.clone();
+    let run = async {
+        let mut channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("open a channel: {e}"))?;
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|e| format!("exec: {e}"))?;
+        channel
+            .data(stdin)
+            .await
+            .map_err(|e| format!("send standard input: {e}"))?;
+        let (mut stdout, mut stderr) = (Whole::default(), LastLines::default());
+        let mut ended = None;
+        let mut told = false;
+        loop {
+            tokio::select! {
+                msg = channel.wait() => match msg {
+                    Some(ChannelMsg::Data { data }) => stdout.take(&data),
+                    Some(ChannelMsg::ExtendedData { data, .. }) => stderr.take(&data),
+                    Some(ChannelMsg::ExitStatus { exit_status }) => ended = Some(exit_status),
+                    Some(_) => {}
+                    None => break,
+                },
+                // The sender is only ever dropped: that is the word.
+                _ = gone.changed(), if !told => {
+                    told = true;
+                    let _ = channel.eof().await;
+                }
+            }
+        }
+        Ok::<_, String>(Output {
+            exit_status: ended,
+            stdout: stdout.finish(&who),
+            stderr: stderr.finish(),
+        })
+    };
+    let time = session.left();
+    let result = tokio::time::timeout(time, run)
+        .await
+        .unwrap_or_else(|_| Err(format!("{command:?} exceeded the {time:.0?} it had")));
+    session.commands.push(CommandRecord {
+        command: command.to_string(),
+        exit_status: result.as_ref().ok().and_then(|o| o.exit_status),
+    });
+    result
+}
+
 fn ok_status(o: &Output) -> bool {
     o.exit_status == Some(0)
 }
@@ -350,6 +419,13 @@ enum Operation<'a> {
         token: Option<&'a SensitiveString>,
         ssh_hub: bool,
     },
+    /// A command or a checkout: `aegis edge host-run`, what is asked on
+    /// standard input, which stays open until `gone` says that the caller
+    /// went away.
+    Run {
+        asked: &'a Value,
+        gone: &'a watch::Receiver<()>,
+    },
 }
 
 /// The architecture an ELF executable was built for, as `uname -m` names
@@ -433,6 +509,87 @@ pub async fn install_on_spoke(
         ssh_hub,
     };
     on_spoke(hub, spoke, release, op).await
+}
+
+/// Run what `asked` names, a command or a checkout with its arguments, on
+/// `spoke` from hub `hub`, shipping `payload` (the hub's own executable) for
+/// it and removing it after, all within `time`. Answers what the spoke
+/// printed last, or why there is no answer, and the session's record.
+///
+/// The session runs beside its caller. When the caller is dropped before the
+/// answer, as a cancelled command's is, the spoke is told by the end of the
+/// command's standard input, and what was shipped is still removed.
+pub async fn run_on_spoke(
+    hub: &str,
+    spoke: SpokeAccess,
+    payload: &Path,
+    asked: Value,
+    time: Duration,
+) -> (Result<Value, String>, Value) {
+    let bytes = match tokio::fs::read(payload).await {
+        Ok(b) => b,
+        Err(e) => {
+            let why = format!("read this hub's executable {}: {e}", payload.display());
+            return (Err(why), Value::Null);
+        }
+    };
+    let hub = hub.to_string();
+    // Dropped with this call, which is how the session learns of it.
+    let (here, gone) = watch::channel(());
+    let session = tokio::spawn(async move {
+        let op = Operation::Run {
+            asked: &asked,
+            gone: &gone,
+        };
+        session_on_spoke(&hub, &spoke, &bytes, op, time).await
+    });
+    let answered = session.await;
+    drop(here);
+    answered.unwrap_or_else(|e| {
+        let why = format!("the session with the spoke broke off: {e}");
+        (Err(why), Value::Null)
+    })
+}
+
+/// One session for `op` on `spoke`, all of it up to the answer within `time`
+/// less the time removing the copy may take. Answers what the operation
+/// answered and the session's record.
+async fn session_on_spoke(
+    hub: &str,
+    spoke: &SpokeAccess,
+    payload: &[u8],
+    op: Operation<'_>,
+    time: Duration,
+) -> (Result<Value, String>, Value) {
+    let presented = Arc::new(Mutex::new(None));
+    let mut session = Session {
+        hub: hub.to_string(),
+        spoke_name: spoke.name.clone(),
+        spoke_id: spoke.id.clone(),
+        address: spoke.address.clone(),
+        user: spoke.user.clone(),
+        presented_host_key: presented.clone(),
+        commands: Vec::new(),
+        until: Some(Instant::now() + time.saturating_sub(FACTS_REMOVAL)),
+    };
+    let connected = tokio::time::timeout(session.left(), connect(spoke, presented))
+        .await
+        .unwrap_or_else(|_| Err(format!("{}:{} did not answer", spoke.address, spoke.port)));
+    let handle = match connected {
+        Ok(h) => h,
+        Err(e) => {
+            let record = session.record(Some(&e)).await;
+            return (Err(e), record);
+        }
+    };
+    let result = run_on(&handle, &mut session, spoke, payload, &op).await;
+    let _ = tokio::time::timeout(
+        session.left(),
+        handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+    )
+    .await;
+    let record = session.record(result.as_ref().err().map(String::as_str)).await;
+    (result, record)
 }
 
 async fn on_spoke(hub: &str, spoke: &SpokeAccess, payload: &[u8], op: Operation<'_>) -> Value {
@@ -658,6 +815,43 @@ async fn ship_and_run(
                 }],
                 "install": install,
             }))
+        }
+        Operation::Run { asked, gone } => {
+            let Some(limit) = session
+                .left()
+                .checked_sub(RUN_ANSWER)
+                .map(|left| left.as_secs())
+                .filter(|secs| *secs > 0)
+            else {
+                return Err(format!(
+                    "no time was left to run it on spoke {}: nothing was run there",
+                    spoke.name
+                ));
+            };
+            let mut asked = match asked {
+                Value::Object(asked) => asked.clone(),
+                _ => return Err("what is asked of the spoke is not an object".to_string()),
+            };
+            asked.insert("deadline_secs".to_string(), limit.into());
+            // One line: what follows it on standard input is only its end.
+            let mut input = serde_json::to_vec(&asked).map_err(|e| e.to_string())?;
+            input.push(b'\n');
+            let ran = exec_until(
+                handle,
+                session,
+                &format!("{sudo}{dir}/aegis --log-level error edge host-run"),
+                &input,
+                gone,
+            )
+            .await?;
+            last_json(answer_of("host-run", &ran)?).ok_or_else(|| {
+                format!(
+                    "host-run on spoke {} answered nothing (exit {:?}), and what it did is not known: {}",
+                    spoke.name,
+                    ran.exit_status,
+                    tail(&ran.stderr)
+                )
+            })
         }
     }
 }
@@ -980,6 +1174,95 @@ mod tests {
         let removed = commands[4]["command"].as_str().unwrap();
         let tmp = removed.strip_prefix("rm -rf ").unwrap();
         assert!(!Path::new(tmp).exists(), "{tmp} was left on the spoke");
+    }
+
+    /// `script` as the hub's executable.
+    fn executable(dir: &Path, script: &str) -> std::path::PathBuf {
+        let path = dir.join("aegis-payload");
+        std::fs::write(&path, script).unwrap();
+        path
+    }
+
+    /// ADR-157 clause 29: a command for a spoke, its secrets with it, is asked
+    /// on standard input; the session's record holds none of it.
+    #[tokio::test]
+    async fn a_hub_runs_a_command_on_a_spoke_and_leaves_nothing_there() {
+        let (host, client) = (key(1), key(2));
+        let (port, ran) = test_spoke::start(host.clone(), client.public_key().clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let payload = executable(
+            dir.path(),
+            "#!/bin/sh\n[ \"$*\" = \"--log-level error edge host-run\" ] || exit 9\n\
+             read -r asked\nprintf '{\"asked\":%s}\\n' \"$asked\"\n",
+        );
+        let spoke = access(port, &public_line(&host), &client);
+        let asked = json!({
+            "tool": "cmd.run",
+            "args": { "command": "make", "secrets": { "a/b#c": "canary-363" } },
+        });
+
+        let (answer, session) =
+            run_on_spoke("hub-1", spoke, &payload, asked.clone(), Duration::from_secs(60)).await;
+
+        let answer = answer.unwrap();
+        assert_eq!(answer["asked"]["tool"], "cmd.run");
+        assert_eq!(answer["asked"]["args"], asked["args"]);
+        let limit = answer["asked"]["deadline_secs"].as_u64().unwrap();
+        assert!(limit < 60, "the command ends before the session: {limit}");
+        assert_eq!(session["hub"], "hub-1");
+        assert!(!session.to_string().contains("canary-363"), "{session}");
+        assert!(!format!("{:?}", ran.lock().await).contains("canary-363"));
+        let commands = session["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 5, "{commands:?}");
+        let removed = commands[4]["command"].as_str().unwrap();
+        let tmp = removed.strip_prefix("rm -rf ").unwrap();
+        assert!(!Path::new(tmp).exists(), "{tmp} was left on the spoke");
+    }
+
+    /// A command whose caller goes away is told so by the end of its standard
+    /// input, and what was shipped for it is removed.
+    #[tokio::test]
+    async fn a_command_that_is_cancelled_is_stopped_on_the_spoke_and_cleaned_up() {
+        let (host, client) = (key(1), key(2));
+        let (port, _ran) = test_spoke::start(host.clone(), client.public_key().clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (began, stopped) = (dir.path().join("began"), dir.path().join("stopped"));
+        let payload = executable(
+            dir.path(),
+            &format!(
+                "#!/bin/sh\nread -r asked\ndirname \"$0\" > {}\ncat > /dev/null\n\
+                 touch {}\necho '{{}}'\n",
+                began.display(),
+                stopped.display()
+            ),
+        );
+        let spoke = access(port, &public_line(&host), &client);
+        let asked = json!({ "tool": "cmd.run", "args": { "command": "sleep" } });
+        let running = tokio::spawn(async move {
+            run_on_spoke("hub-1", spoke, &payload, asked, Duration::from_secs(60)).await
+        });
+        let shipped = loop {
+            match std::fs::read_to_string(&began) {
+                Ok(dir) if dir.ends_with('\n') => break dir.trim().to_string(),
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        assert!(Path::new(&shipped).exists());
+        assert!(!stopped.exists(), "it was stopped before it was cancelled");
+
+        running.abort();
+
+        for _ in 0..500 {
+            if stopped.exists() && !Path::new(&shipped).exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "stopped: {}, removed: {}",
+            stopped.exists(),
+            !Path::new(&shipped).exists()
+        );
     }
 
     /// A spoke's answer is read as a whole or not at all: one that is too long

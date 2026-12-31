@@ -15,7 +15,8 @@
 //!       * dispatch to local builtin (`cmd.run` runs locally via `tokio::process`);
 //!       * stream `CommandProgress`, terminate with `CommandResult`.
 //!   * On `Cancel`, under the controller's seal as `InvokeTool` is: stop the
-//!     `cmd.run` it names, or drop it if it has not started. Commands run one
+//!     `cmd.run` it names, on this host or on a spoke, or drop it if it has
+//!     not started. Commands run one
 //!     at a time, in the order they came, beside the loop that reads the
 //!     stream, so a cancel is read while one runs.
 //!   * On `Drain`: stop accepting new InvokeTool commands.
@@ -53,6 +54,7 @@ use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
 use aegis_orchestrator_core::infrastructure::edge::command_seal::{
     ReplayGuard, USED_COMMANDS_FILE,
 };
+use aegis_orchestrator_core::domain::edge_spoke::SSH_HOST_RUN;
 use aegis_orchestrator_core::infrastructure::edge::runs_orders::EDGE_RUN_TOOL;
 
 /// Tool-name prefixes that are routed to a local builtin on the edge daemon
@@ -404,9 +406,10 @@ async fn cancelled(cancel: &mut watch::Receiver<bool>) {
 /// an image, and a stop or a run's end waits for nothing. They are heard while
 /// the host drains too, for those two.
 ///
-/// Only `cmd.run` is stopped midway. A host state or a checkout is finished
-/// once started, because half of one is worse than all of it, and its own
-/// result is the answer.
+/// Only `cmd.run` is stopped midway, on this host or on a spoke
+/// ([`stops_midway`]). A host state or a checkout is finished once started,
+/// because half of one is worse than all of it, and its own result is the
+/// answer.
 async fn serve_commands<S>(
     session: &EdgeSession<'_>,
     tx: &mpsc::Sender<EdgeEvent>,
@@ -506,7 +509,7 @@ async fn serve_commands<S>(
             // step and what it started.
             tokio::select! {
                 result = handle_invoke_tool(session, tx, node_id_str, stream_id, &inv, draining) => result,
-                _ = cancelled(&mut cancel), if inv.tool_name == "cmd.run" => stopped(),
+                _ = cancelled(&mut cancel), if stops_midway(&inv) => stopped(),
             }
         };
         open.close(&inv.command_id);
@@ -528,6 +531,24 @@ async fn serve_commands<S>(
     let at_once = futures::FutureExt::boxed(at_once);
 
     tokio::join!(receive, in_turn(work_rx), at_once);
+}
+
+/// Whether a cancel stops `inv` midway: a `cmd.run`, on this host or, through
+/// `ssh.host.run`, on a spoke. Dropping the call kills the one, and ends the
+/// standard input of the other, which stops it there.
+fn stops_midway(inv: &InvokeToolCommand) -> bool {
+    use prost_types::value::Kind;
+    match inv.tool_name.as_str() {
+        "cmd.run" => true,
+        SSH_HOST_RUN => {
+            let runs = inv.args.as_ref().and_then(|args| args.fields.get("tool"));
+            matches!(
+                runs.and_then(|tool| tool.kind.as_ref()),
+                Some(Kind::StringValue(tool)) if tool == "cmd.run"
+            )
+        }
+        _ => false,
+    }
 }
 
 /// A tool result carried as structured data (ADR-157 D2: per-resource
@@ -935,6 +956,10 @@ async fn handle_invoke_tool(
     if inv.tool_name == "ssh.edge.install" {
         return ssh_edge_install(cfg.ssh_hub, node_id_str, &args_json).await;
     }
+    if inv.tool_name == SSH_HOST_RUN {
+        let deadline = inv.deadline.as_ref();
+        return ssh_host_run(cfg.ssh_hub, node_id_str, context, deadline, &args_json).await;
+    }
     // ADR-157 D4 (zaru ITEM-729 v14): files of a run's tree, sent by the
     // orchestrator inside this sealed command; the host reads no source.
     if inv.tool_name == aegis_orchestrator_core::domain::run_tree::HOST_CHECKOUT_TOOL {
@@ -1045,6 +1070,92 @@ async fn ssh_host_facts(is_hub: bool, hub: &str, mut args: serde_json::Value) ->
     let read = crate::daemon::edge_hub::facts_on_spoke(hub, &spoke, &payload, &args).await;
     let ok = read.get("failed").is_none();
     structured(read, ok)
+}
+
+/// The longest a command or a checkout on a spoke may take, all of its
+/// session included, when the orchestrator names no time.
+const SPOKE_RUN_TIME: Duration = Duration::from_secs(600);
+/// How much sooner than the orchestrator stops waiting the session ends, so
+/// that its answer, or its refusal, still arrives.
+const SPOKE_RUN_ANSWER: Duration = Duration::from_secs(5);
+
+/// ADR-157 clause 29: run a command or a checkout on a spoke, from this hub,
+/// over SSH: `tool`, `cmd.run` or `host.checkout`, its `args` as the host's
+/// own edge takes them, and the `spoke`. Refused unless this daemon's
+/// configuration declares `ssh-hub`, for any other tool, and unless
+/// `context`, the security context the call came under, allows that tool
+/// with those arguments on this hub itself: a hub runs on a spoke nothing it
+/// may not run at home. All of it ends within `deadline`.
+async fn ssh_host_run(
+    is_hub: bool,
+    hub: &str,
+    context: &SecurityContext,
+    deadline: Option<&prost_types::Duration>,
+    args: &serde_json::Value,
+) -> EdgeResult {
+    use crate::daemon::edge_host_run::{runs, Ran};
+    if !is_hub {
+        return error_result(
+            "not_a_hub",
+            "ssh.host.run: this edge's configuration does not declare the ssh-hub capability",
+        );
+    }
+    let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or_default();
+    if !runs(tool) {
+        return error_result(
+            "tool_not_found",
+            format!(
+                "ssh.host.run: tool '{tool}' is not run on a spoke; cmd.run and host.checkout are"
+            ),
+        );
+    }
+    let inner = args
+        .get("args")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Err(violation) = context.evaluate(tool, &inner) {
+        return error_result("policy_violation", format!("{violation:?}"));
+    }
+    let spoke = match args
+        .get("spoke")
+        .ok_or_else(|| "missing required arg 'spoke'".to_string())
+        .and_then(crate::daemon::edge_hub::SpokeAccess::from_args)
+    {
+        Ok(s) => s,
+        Err(e) => return error_result("envelope_invalid", format!("ssh.host.run: {e}")),
+    };
+    let payload = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            return error_result(
+                "hub_unavailable",
+                format!("ssh.host.run: this hub cannot find its own executable: {e}"),
+            )
+        }
+    };
+    let time = deadline
+        .and_then(|d| u64::try_from(d.seconds).ok())
+        .filter(|secs| *secs > 0)
+        .map_or(SPOKE_RUN_TIME, Duration::from_secs)
+        .saturating_sub(SPOKE_RUN_ANSWER);
+    let asked = serde_json::json!({ "tool": tool, "args": inner });
+    let (answer, session) =
+        crate::daemon::edge_hub::run_on_spoke(hub, spoke, &payload, asked, time).await;
+    let ran = answer.and_then(|answer| {
+        serde_json::from_value::<Ran>(answer)
+            .map_err(|e| format!("the spoke's answer is not that of a command: {e}"))
+    });
+    match ran {
+        Ok(ran) => ran.into_result(session),
+        Err(e) => EdgeResult {
+            structured_result:
+                aegis_orchestrator_core::application::edge::json_value_to_prost_struct(
+                    serde_json::json!({ "ssh_session": session }),
+                )
+                .ok(),
+            ..error_result("ssh_failed", format!("ssh.host.run: {e}"))
+        },
+    }
 }
 
 /// ADR-157 D10: install a release as a spoke's edge daemon from this hub,
@@ -2584,6 +2695,72 @@ mod tests {
         .await;
         assert!(!r.ok);
         assert_eq!(r.error_kind, "not_a_hub");
+    }
+
+    /// ADR-157 clause 29: a hub asks its security context for the tool it
+    /// runs on the spoke, with that tool's arguments, and not only for its
+    /// own.
+    #[tokio::test]
+    async fn a_hub_runs_on_a_spoke_only_what_its_context_allows() {
+        let context = build_test_security_context("probe");
+        let asked = |tool: &str, args: serde_json::Value| serde_json::json!({ "tool": tool, "args": args, "spoke": {} });
+        let echo = || serde_json::json!({ "command": "echo" });
+        for (is_hub, args, refused) in [
+            (false, asked("cmd.run", echo()), "not_a_hub"),
+            (
+                true,
+                asked("cmd.run", serde_json::json!({ "command": "rm" })),
+                "policy_violation",
+            ),
+            (
+                true,
+                asked(
+                    "cmd.run",
+                    serde_json::json!({ "command": "echo", "env_additions": { "LD_PRELOAD": "x" } }),
+                ),
+                "policy_violation",
+            ),
+            (
+                true,
+                asked("host.checkout", serde_json::json!({})),
+                "policy_violation",
+            ),
+            (
+                true,
+                asked("host.apply", serde_json::json!({})),
+                "tool_not_found",
+            ),
+            // Allowed, and then its spoke is read, which is none here.
+            (true, asked("cmd.run", echo()), "envelope_invalid"),
+        ] {
+            let r = ssh_host_run(is_hub, "node-hub", &context, None, &args).await;
+            assert!(!r.ok);
+            assert_eq!(r.error_kind, refused, "{}", r.error_message);
+        }
+    }
+
+    /// A command is stopped midway on a spoke as on the host itself, and a
+    /// checkout is finished on both.
+    #[test]
+    fn a_command_is_stopped_midway_and_a_checkout_is_not() {
+        for (tool, runs, stops) in [
+            ("cmd.run", None, true),
+            ("ssh.host.run", Some("cmd.run"), true),
+            ("ssh.host.run", Some("host.checkout"), false),
+            ("ssh.host.run", None, false),
+            ("host.checkout", None, false),
+            ("host.apply", Some("cmd.run"), false),
+        ] {
+            let mut inv = probe_command("36300000-0000-0000-0000-000000000001", None);
+            inv.tool_name = tool.into();
+            inv.args =
+                aegis_orchestrator_core::application::edge::json_value_to_prost_struct(match runs {
+                    Some(runs) => serde_json::json!({ "tool": runs }),
+                    None => serde_json::json!({}),
+                })
+                .ok();
+            assert_eq!(stops_midway(&inv), stops, "{tool} {runs:?}");
+        }
     }
 
     #[test]

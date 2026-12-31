@@ -14,6 +14,7 @@ use crate::domain::edge::{
 };
 use crate::domain::edge_ring::{effective_hub, HubRingRepository, RingState};
 use crate::domain::edge_spoke::{Spoke, SpokeRepository, SSH_HUB_CAPABILITY};
+use crate::domain::run_tree::HOST_CHECKOUT_TOOL;
 use crate::domain::shared_kernel::{NodeId, TenantId};
 use crate::infrastructure::edge::EdgeConnectionRegistry;
 
@@ -65,6 +66,52 @@ impl ResolvedHost {
 fn host_of(spoke: &Spoke) -> NodeId {
     spoke.daemon.unwrap_or(spoke.id)
 }
+
+/// How the hosts a target names are reached for one tool (ADR-157 clause 29).
+#[derive(Debug, Clone, Default)]
+pub struct FleetReach {
+    /// The hosts reached over their own edges' streams.
+    pub own: Vec<NodeId>,
+    /// The hosts whose own edges are away, each by the spoke entry of the
+    /// live hub that reaches it now. Only a command and a checkout go this
+    /// way.
+    pub through: Vec<Spoke>,
+    /// The edges the target names that nothing reaches, each with the words
+    /// for the run's record.
+    pub left_out: Vec<(NodeId, String)>,
+}
+
+/// Why a target reaches no host, and, where its one host is away, what that
+/// means for the tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreached {
+    pub error: EdgeRouterError,
+    pub why: Option<String>,
+}
+
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.why {
+            Some(why) => write!(f, "{}; {why}", self.error),
+            None => write!(f, "{}", self.error),
+        }
+    }
+}
+
+impl From<EdgeRouterError> for Unreached {
+    fn from(error: EdgeRouterError) -> Self {
+        Self { error, why: None }
+    }
+}
+
+/// Whether `tool` runs through a host's hub while the host's own edge is
+/// away: a command and a checkout do, and no other tool.
+pub fn goes_through_a_hub(tool: &str) -> bool {
+    tool == "cmd.run" || tool == HOST_CHECKOUT_TOOL
+}
+
+/// The words for a host that a command or a checkout does not reach.
+const NO_LIVE_HUB: &str = "not reached: its own edge is away, and no live hub holds a spoke for it";
 
 /// One host a target names, reached now or not.
 #[derive(Debug, Clone)]
@@ -450,6 +497,84 @@ impl EdgeFleetResolver {
                 (id, why.to_string())
             })
             .collect())
+    }
+
+    /// How `tool` reaches the hosts `target` names in `tenant` (ADR-157
+    /// clause 29). A command or a checkout on a host whose own edge is away
+    /// goes through the host's live hub; any other tool runs only on a
+    /// host's own edge. An edge that nothing reaches is named, with why. A
+    /// target that names one host and does not reach it is refused, with
+    /// why.
+    pub async fn reach(
+        &self,
+        tenant: &TenantId,
+        target: &EdgeTarget,
+        tool: &str,
+    ) -> Result<FleetReach, Unreached> {
+        let through_a_hub = goes_through_a_hub(tool);
+        if let EdgeTarget::Node(id) = target {
+            let error = match self.resolve(tenant, target).await {
+                Ok(own) => {
+                    return Ok(FleetReach {
+                        own,
+                        ..FleetReach::default()
+                    })
+                }
+                Err(e @ EdgeRouterError::EdgeUnavailable { .. }) => e,
+                Err(e) => return Err(e.into()),
+            };
+            let refused = |why: String| Unreached {
+                error: error.clone(),
+                why: Some(why),
+            };
+            if !through_a_hub {
+                let why = "its own edge is away, and this tool runs only there";
+                return Err(refused(why.to_string()));
+            }
+            let route = self.route_for_daemon(tenant, id).await?;
+            let live = self.live_hubs(tenant).await?;
+            return match route {
+                Some(route) if live.contains(&route.hub) => Ok(FleetReach {
+                    through: vec![route],
+                    ..FleetReach::default()
+                }),
+                Some(route) => Err(refused(format!(
+                    "its own edge is away, and so is hub {}, which holds a spoke for it",
+                    route.hub
+                ))),
+                None => {
+                    let why = "its own edge is away, and no hub holds a spoke for it";
+                    Err(refused(why.to_string()))
+                }
+            };
+        }
+
+        if !through_a_hub {
+            let own = self.resolve(tenant, target).await?;
+            let left_out = self.left_out(tenant, target, &own).await?;
+            return Ok(FleetReach {
+                own,
+                through: Vec::new(),
+                left_out,
+            });
+        }
+        let hosts = self.resolve_hosts(tenant, target).await?;
+        let away = self.unreached(tenant, target, &hosts).await?;
+        let mut reach = FleetReach::default();
+        for host in hosts {
+            match host {
+                ResolvedHost::Daemon(id) => reach.own.push(id),
+                // A spoke that runs no edge is no host of an edge call.
+                ResolvedHost::Spoke(spoke) if spoke.daemon.is_some() => reach.through.push(*spoke),
+                ResolvedHost::Spoke(_) => {}
+            }
+        }
+        if reach.own.is_empty() && reach.through.is_empty() {
+            return Err(EdgeRouterError::NoMatchingEdges.into());
+        }
+        let away = away.into_iter();
+        reach.left_out = away.map(|id| (id, NO_LIVE_HUB.to_string())).collect();
+        Ok(reach)
     }
 
     /// The name a person knows each host of `tenant` by, by the ids a run

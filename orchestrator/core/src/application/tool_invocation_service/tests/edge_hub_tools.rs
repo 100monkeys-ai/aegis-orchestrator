@@ -4202,6 +4202,176 @@ async fn a_fleet_call_names_the_host_whose_edge_is_away() {
     assert!(why.contains("its own edge is away"), "{run}");
 }
 
+/// A host of Alice's whose own edge is away, and its spoke entry `name` on
+/// `hub`.
+async fn away_behind(w: &World, hub: NodeId, name: &str) -> NodeId {
+    let away = edge(&tenant(ALICE), &["cmd.run"]);
+    w.edges.upsert(&away).await.unwrap();
+    let mut entry = registration(name, hub);
+    entry["daemon"] = json!(away.node_id.to_string());
+    let registered = call(w, ALICE, "aegis.edge.spoke.register", entry).await;
+    assert!(registered.get("error").is_none(), "{registered}");
+    store_key(w, ALICE, name).await;
+    away.node_id
+}
+
+/// ADR-157 clause 29: a command and a checkout on a host whose own edge is
+/// away go through its live hub, under the caller's own context and
+/// attestation, and the record names the hub and holds no key.
+#[tokio::test]
+async fn a_command_and_a_checkout_go_through_the_live_hub_of_a_host_whose_edge_is_away() {
+    for (tool, args) in [
+        ("cmd.run", json!({ "command": "uname" })),
+        ("host.checkout", json!({ "dest": "/srv/cut-1" })),
+    ] {
+        let w = world();
+        let hub_a = edge(&tenant(ALICE), &[SSH_HUB_CAPABILITY, "ssh.host.run"]);
+        w.edges.upsert(&hub_a).await.unwrap();
+        let away = away_behind(&w, hub_a.node_id, "member-1").await;
+        let (guard, calls) = hub(&w, hub_a.node_id, |_, args| {
+            json!({
+                "ok": true,
+                "ssh_session": { "spoke": args["spoke"]["name"], "echo": args["spoke"]["private_key"] },
+            })
+        });
+
+        let run = fleet(
+            &w,
+            ALICE,
+            json!({ "target": { "Node": away.to_string() }, "tool_name": tool, "args": args }),
+        )
+        .await;
+
+        drop(guard);
+        let calls = calls.await.unwrap();
+        assert_eq!(calls.len(), 1, "{run}");
+        let (sent, context, sent_args) = &calls[0];
+        assert_eq!(sent, "ssh.host.run");
+        assert_eq!(context, "zaru-pro");
+        assert_eq!(sent_args["tool"], tool);
+        assert_eq!(sent_args["args"], args);
+        assert_eq!(sent_args["spoke"]["name"], "member-1");
+        assert_eq!(sent_args["spoke"]["host_key"], HOST_KEY);
+        assert_eq!(sent_args["spoke"]["private_key"], KEY_MARKER);
+        assert_attests(&w.inner.lock()[0], ALICE);
+
+        let host = &run["hosts"][0];
+        assert_eq!(host["node_id"], away.to_string(), "{run}");
+        assert_eq!(host["ok"], true, "{run}");
+        assert_eq!(host["hub"], hub_a.node_id.to_string(), "{run}");
+        let route = host["route"].as_str().expect("the record names the route");
+        assert!(route.contains(&hub_a.node_id.to_string()), "{route}");
+        assert!(run.to_string().contains("\"spoke\":\"member-1\""), "{run}");
+        assert!(!run.to_string().contains(KEY_MARKER), "{run}");
+        assert_eq!(run["skipped"], json!([]), "{run}");
+    }
+}
+
+/// ADR-157 clause 29: a call over every host runs on those reached by their
+/// own edges and by a live hub, and names the one that nothing reaches.
+#[tokio::test]
+async fn a_command_over_every_host_names_the_one_that_nothing_reaches() {
+    let w = world();
+    let hub_a = edge(&tenant(ALICE), &[SSH_HUB_CAPABILITY, "ssh.host.run"]);
+    let gone_hub = edge(&tenant(ALICE), &[SSH_HUB_CAPABILITY, "ssh.host.run"]);
+    for enrolled in [&hub_a, &gone_hub] {
+        w.edges.upsert(enrolled).await.unwrap();
+    }
+    let away = away_behind(&w, hub_a.node_id, "member-1").await;
+    let lost = away_behind(&w, gone_hub.node_id, "member-2").await;
+    let (guard, calls) = hub(&w, hub_a.node_id, |_, _| json!({}));
+
+    let run = fleet(
+        &w,
+        ALICE,
+        json!({ "target": "All", "tool_name": "cmd.run", "args": { "command": "uname" } }),
+    )
+    .await;
+
+    drop(guard);
+    let tools: Vec<String> = calls.await.unwrap().into_iter().map(|c| c.0).collect();
+    assert_eq!(tools, ["cmd.run", "ssh.host.run"]);
+    let ran: Vec<&str> = run["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["node_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ran, [hub_a.node_id.to_string(), away.to_string()]);
+    assert!(run["hosts"][0].get("route").is_none(), "{run}");
+    let skipped: Vec<&str> = run["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["node_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(skipped.len(), 2, "{run}");
+    for id in [lost, gone_hub.node_id] {
+        assert!(skipped.contains(&id.to_string().as_str()), "{run}");
+    }
+}
+
+/// ADR-157 clause 29: a hub whose daemon has no such tool is sent nothing,
+/// and is refused by name with what would help.
+#[tokio::test]
+async fn a_hub_too_old_for_a_command_is_refused_by_name() {
+    let w = world();
+    let old = edge(&tenant(ALICE), &[SSH_HUB_CAPABILITY]);
+    w.edges.upsert(&old).await.unwrap();
+    let away = away_behind(&w, old.node_id, "member-1").await;
+    let (guard, calls) = hub(&w, old.node_id, |_, _| json!({}));
+
+    let run = fleet(
+        &w,
+        ALICE,
+        json!({ "target": { "Node": away.to_string() }, "tool_name": "cmd.run",
+                "args": { "command": "uname" } }),
+    )
+    .await;
+
+    drop(guard);
+    assert!(calls.await.unwrap().is_empty(), "the hub was asked");
+    assert_eq!(run["failed_hosts"], 1, "{run}");
+    let why = run["hosts"][0]["error"].as_str().unwrap();
+    assert!(why.contains(&old.node_id.to_string()), "{why}");
+    assert!(why.contains("update it"), "{why}");
+    assert!(why.contains(env!("CARGO_PKG_VERSION")), "{why}");
+}
+
+/// ADR-157 clause 29: any other tool runs only on the host's own edge, and
+/// its refusal says so; so does that of a command nothing can carry.
+#[tokio::test]
+async fn a_call_that_reaches_no_host_says_why_for_each() {
+    let w = world();
+    let hub_a = edge(&tenant(ALICE), &[SSH_HUB_CAPABILITY, "ssh.host.run"]);
+    w.edges.upsert(&hub_a).await.unwrap();
+    let away = away_behind(&w, hub_a.node_id, "member-1").await;
+    let alone = edge(&tenant(ALICE), &[]);
+    w.edges.upsert(&alone).await.unwrap();
+    let (guard, calls) = hub(&w, hub_a.node_id, |_, _| json!({}));
+    let id = identity(ALICE);
+    for (host, tool, words) in [
+        (away, "host.apply", "this tool runs only there"),
+        (alone.node_id, "cmd.run", "no hub holds a spoke for it"),
+    ] {
+        let refused = w
+            .service
+            .invoke_aegis_edge_fleet_invoke_tool(
+                &json!({ "target": { "Node": host.to_string() }, "tool_name": tool }),
+                ExecutionId::new(),
+                Some(&id),
+                &operator_context(),
+                &scope(ALICE),
+            )
+            .await;
+        let why = format!("{:?}", refused.expect_err("the call was not refused"));
+        assert!(why.contains(words), "{why}");
+        assert!(why.contains(&host.to_string()), "{why}");
+    }
+    drop(guard);
+    assert!(calls.await.unwrap().is_empty(), "the hub was asked");
+}
+
 /// zaru ITEM-821: an answer carries the beginning and the end of a long
 /// output, whatever its host sent, and says how much is missing.
 #[tokio::test]

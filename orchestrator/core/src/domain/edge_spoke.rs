@@ -39,6 +39,10 @@ pub const SSH_HOST_APPLY: &str = "ssh.host.apply";
 /// The hub's tool that reads a spoke's facts, as `host.facts` answers them.
 pub const SSH_HOST_FACTS: &str = "ssh.host.facts";
 
+/// The hub's tool that runs a command or a checkout on a spoke, as `cmd.run`
+/// and `host.checkout` run on a host's own edge (ADR-157 clause 29).
+pub const SSH_HOST_RUN: &str = "ssh.host.run";
+
 /// A host reached over SSH through a hub edge of the same tenant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spoke {

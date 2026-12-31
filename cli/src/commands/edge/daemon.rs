@@ -563,7 +563,13 @@ mod tests {
             serde_yaml::from_str("local_tools: [shell, cmd.run/env]\nssh_hub: false\n").unwrap();
         assert_eq!(
             declared_tools(&caps),
-            ["shell", "cmd.run/env", "host.checkout/parts"].map(String::from)
+            [
+                "shell",
+                "cmd.run/env",
+                "host.checkout/parts",
+                "ssh.host.run"
+            ]
+            .map(String::from)
         );
     }
 

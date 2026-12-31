@@ -5683,18 +5683,29 @@ impl ToolInvocationService {
                 .map_err(|e| SealSessionError::MalformedPayload(format!("policy: {e}")))?;
         let inner_args = args.get("args").cloned().unwrap_or(serde_json::json!({}));
         let args_struct: prost_types::Struct =
-            crate::application::edge::json_value_to_prost_struct(inner_args)
+            crate::application::edge::json_value_to_prost_struct(inner_args.clone())
                 .map_err(|e| SealSessionError::MalformedPayload(format!("args: {e}")))?;
 
         let tenant = &tenant_scope.authenticated_tenant;
-        let resolved = resolver
-            .resolve(tenant, &target)
+        // ADR-157 clause 29: a command or a checkout on a host whose own edge
+        // is away goes through the host's live hub; any other tool runs only
+        // on a host's own edge.
+        let reach = resolver
+            .reach(tenant, &target, &tool_name)
             .await
-            .map_err(|e| edge_refusal("resolve", e))?;
-        let left_out = resolver
-            .left_out(tenant, &target, &resolved)
-            .await
-            .map_err(|e| edge_refusal("resolve", e))?;
+            .map_err(unreached_refusal)?;
+        let host_states = self.host_state_service.as_ref();
+        if host_states.is_none() && !reach.through.is_empty() {
+            return Err(SealSessionError::InternalError(
+                "a host behind a hub is not reached from this orchestrator".to_string(),
+            )
+            .answered(crate::domain::seal_session::CallerAnswer::Internal(
+                crate::domain::seal_session::InternalFailure::Unavailable,
+            )));
+        }
+        let behind_hubs = reach.through.iter().map(|s| s.daemon.unwrap_or(s.id));
+        let resolved: Vec<crate::domain::shared_kernel::NodeId> =
+            reach.own.iter().copied().chain(behind_hubs).collect();
         let answered = AnsweredOutput::new(
             &tool_name,
             args.get("args").unwrap_or(&Value::Null),
@@ -5716,10 +5727,12 @@ impl ToolInvocationService {
                     )
                 })?,
         };
+        let policy = crate::domain::cluster::FleetDispatchPolicy::from_choice(&choice)
+            .map_err(SealSessionError::InvalidArguments)?;
         let inv = crate::application::edge::fleet::dispatcher::FleetInvocation {
             fleet_command_id,
             tenant_id: tenant.clone(),
-            tool_name,
+            tool_name: tool_name.clone(),
             args: args_struct,
             security_context_name: security_context.name.clone(),
             user_seal_envelope: caller_envelope(
@@ -5728,17 +5741,22 @@ impl ToolInvocationService {
                 tenant,
                 &security_context.name,
             ),
-            resolved: resolved.clone(),
-            policy: crate::domain::cluster::FleetDispatchPolicy::from_choice(&choice)
-                .map_err(SealSessionError::InvalidArguments)?,
+            resolved: reach.own.clone(),
+            policy: policy.clone(),
         };
         let fleet_id = inv.fleet_command_id.0.to_string();
         // The run is answered once it ends, as the REST route streams it.
-        let mut events = dispatcher.clone().try_spawn(inv).await.ok_or_else(|| {
-            SealSessionError::InvalidArguments(format!(
-                "a fleet run {fleet_id} is already in flight"
-            ))
-        })?;
+        // None is started where every host is behind a hub: its events end
+        // at once.
+        let mut events = if reach.own.is_empty() {
+            tokio::sync::mpsc::channel(1).1
+        } else {
+            dispatcher.clone().try_spawn(inv).await.ok_or_else(|| {
+                SealSessionError::InvalidArguments(format!(
+                    "a fleet run {fleet_id} is already in flight"
+                ))
+            })?
+        };
         let mut hosts = Vec::new();
         let mut skipped = Vec::new();
         let mut cancelled = None;
@@ -5789,7 +5807,77 @@ impl ToolInvocationService {
                 _ => {}
             }
         }
-        skipped.extend(left_out.into_iter().map(
+        // The hosts behind hubs, after the others and one at a time, under
+        // the same context, attestation, deadline and failure policy. Each
+        // record names its hub.
+        let stops = |failed: usize| match &policy.failure_policy {
+            crate::domain::edge_fleet::FailurePolicy::FailFast => failed > 0,
+            crate::domain::edge_fleet::FailurePolicy::ContinueOnError => false,
+            crate::domain::edge_fleet::FailurePolicy::StopAfter(most) => failed >= *most,
+        };
+        let principal = crate::application::host_state_service::HostStatePrincipal::Attested {
+            principal: caller_identity
+                .map(|identity| identity.sub.clone())
+                .unwrap_or_else(|| format!("execution:{execution_id}")),
+            via: "seal_session",
+            reference: execution_id.to_string(),
+        };
+        for spoke in &reach.through {
+            let Some(host_states) = host_states else {
+                break;
+            };
+            let failed = hosts.iter().filter(|h| h["ok"] != true).count();
+            if cancelled.is_some() || stops(failed) {
+                let node = spoke.daemon.unwrap_or(spoke.id).to_string();
+                let reason = "not run: the run stopped before this host";
+                skipped.push(serde_json::json!({ "node_id": node, "reason": reason }));
+                continue;
+            }
+            let ran = host_states
+                .run_through_hub(
+                    tenant,
+                    spoke,
+                    &tool_name,
+                    &inner_args,
+                    &security_context.name,
+                    policy.per_target_deadline,
+                    &principal,
+                )
+                .await;
+            let ok = ran.run.ok;
+            let mut host = serde_json::json!({
+                "node_id": ran.run.node_id,
+                "ok": ok,
+                "exit_code": ran.exit_code,
+                "hub": ran.hub.to_string(),
+            });
+            if let Some(route) = ran.run.route {
+                host["route"] = serde_json::json!(route);
+            }
+            let mut report = ran.run.report;
+            let told = report.as_mut().and_then(Value::as_object_mut);
+            if let Some(session) = told.and_then(|told| told.remove("ssh_session")) {
+                host["ssh_session"] = session;
+            }
+            let any = |report: &Value| report.as_object().is_some_and(|r| !r.is_empty());
+            let result = report.filter(|r| answered.may_be_structured() && any(r));
+            let whole = result.is_some();
+            if let Some(result) = result {
+                host["result"] = result;
+            }
+            for (name, text) in [("stdout", ran.stdout), ("stderr", ran.stderr)] {
+                if whole && !text.is_empty() {
+                    host[name] = serde_json::json!(text);
+                } else if !text.is_empty() {
+                    host[name] = serde_json::json!(answered.stream(&text));
+                }
+            }
+            if let Some(why) = ran.run.error.filter(|_| !ok) {
+                host["error"] = serde_json::json!(answered.error(&why));
+            }
+            hosts.push(host);
+        }
+        skipped.extend(reach.left_out.iter().map(
             |(node, why)| serde_json::json!({ "node_id": node.to_string(), "reason": why }),
         ));
         let failed = hosts.iter().filter(|h| h["ok"] != true).count();
@@ -5900,6 +5988,18 @@ fn edge_refusal(context: &str, e: crate::domain::edge::EdgeRouterError) -> SealS
         }
     };
     SealSessionError::InternalError(format!("{context}: {e}")).answered(answer)
+}
+
+/// The refusal of a call whose target reaches no host: an edge's own, or,
+/// where its one host is away, with what that means for the tool.
+fn unreached_refusal(e: crate::application::edge::fleet::resolver::Unreached) -> SealSessionError {
+    let Some(why) = e.why else {
+        return edge_refusal("resolve", e.error);
+    };
+    let error = e.error;
+    let answer = format!("Your edge did not answer: {error}; {why}.");
+    SealSessionError::InternalError(format!("resolve: {error}; {why}"))
+        .answered(crate::domain::seal_session::CallerAnswer::EdgeUnavailable(answer))
 }
 
 /// An image generation call's request, its refusals answered.

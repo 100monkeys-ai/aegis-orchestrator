@@ -83,7 +83,10 @@ fn dispatcher(registry: EdgeConnectionRegistry) -> DispatchToEdgeService {
         tenant_id: tenant(),
         public_key: vec![],
         capabilities: EdgeCapabilities {
-            local_tools: vec![EdgeSupport::CommandEnv.declared_as().into()],
+            local_tools: vec![
+                EdgeSupport::CommandEnv.declared_as().into(),
+                "ssh.host.run".into(),
+            ],
             ..EdgeCapabilities::default()
         },
         status: NodePeerStatus::Active,
@@ -294,6 +297,46 @@ async fn a_step_whose_secrets_cannot_be_recorded_is_not_sent() {
         );
         assert!(relay.0.lock().unwrap().is_empty());
         core.dispatch(call(b"")).await.unwrap();
+    }
+}
+
+/// The command of [`step_with_secrets`] for the host of the edge `daemon`,
+/// through its hub.
+fn step_through_a_hub(daemon: NodeId) -> DispatchRequest {
+    let step = step_with_secrets();
+    let args = serde_json::json!({
+        "tool": "cmd.run",
+        "args": crate::application::edge::prost_struct_to_json(&step.args),
+        "spoke": { "name": "member-1", "daemon": daemon.to_string() },
+    });
+    DispatchRequest {
+        tool_name: "ssh.host.run".into(),
+        args: crate::application::edge::json_value_to_prost_struct(args).unwrap(),
+        ..step
+    }
+}
+
+/// ADR-157 clause 29: the secrets of a command that goes through a hub are
+/// recorded for the hub and for the host, and it is not sent when the host's
+/// record cannot be made.
+#[tokio::test]
+async fn the_secrets_of_a_command_through_a_hub_are_recorded_for_both() {
+    let stranger = NodeId(Uuid::from_u128(8));
+    for (host, sent) in [(node(), true), (stranger, false)] {
+        let core = dispatcher(EdgeConnectionRegistry::new());
+        let log = Arc::new(SecretLog::default());
+        let relay = Arc::new(Forwarded::default());
+        core.set_command_signer(signer());
+        core.set_secret_log(log.clone());
+        core.set_remote(relay.clone());
+        let answer = core.dispatch(step_through_a_hub(host)).await;
+        assert_eq!(answer.is_ok(), sent);
+        assert_eq!(relay.0.lock().unwrap().len(), usize::from(sent));
+        let kept = log.kept.lock().unwrap();
+        let names = ["deploy/key#pem", "registry/push#token"].map(String::from);
+        let record = (node(), Some("run-1".to_string()), names.to_vec());
+        // The one edge of this test is the hub and the host.
+        assert_eq!(*kept, vec![record; if sent { 2 } else { 1 }]);
     }
 }
 
