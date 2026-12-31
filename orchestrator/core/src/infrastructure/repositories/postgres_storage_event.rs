@@ -719,38 +719,35 @@ impl StorageEventRepository for PostgresStorageEventRepository {
         Ok(events)
     }
 
-    async fn find_violations(
+    async fn find_recent_violations(
         &self,
-        execution_id: Option<ExecutionId>,
+        per_owner: usize,
+        limit: usize,
     ) -> Result<Vec<StorageEvent>, RepositoryError> {
-        let rows = if let Some(exec_id) = execution_id {
-            sqlx::query(
-                r#"
-                SELECT event_type, execution_id, workflow_execution_id, volume_id, path, operation_details, timestamp
-                FROM storage_events
-                WHERE execution_id = $1
-                  AND event_type IN ('PathTraversalBlocked', 'FilesystemPolicyViolation', 'QuotaExceeded', 'UnauthorizedVolumeAccess')
-                ORDER BY timestamp DESC
-                "#,
-            )
-            .bind(exec_id.0)
-            .fetch_all(&self.pool)
-            .await
-        } else {
-            sqlx::query(
-                r#"
-                SELECT event_type, execution_id, workflow_execution_id, volume_id, path, operation_details, timestamp
+        // An event has exactly one owner (the CHECK of migrations 082, 111
+        // and 112), so the five owner columns together name it.
+        let rows = sqlx::query(
+            r#"
+            SELECT event_type, execution_id, workflow_execution_id, volume_id, path, operation_details, timestamp
+            FROM (
+                SELECT event_type, execution_id, workflow_execution_id, volume_id, path, operation_details, timestamp,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY execution_id, workflow_execution_id, git_step_id, user_id, harness_execution_id
+                           ORDER BY timestamp DESC
+                       ) AS place_of_owner
                 FROM storage_events
                 WHERE event_type IN ('PathTraversalBlocked', 'FilesystemPolicyViolation', 'QuotaExceeded', 'UnauthorizedVolumeAccess')
-                ORDER BY timestamp DESC
-                LIMIT 100
-                "#,
-            )
-            .fetch_all(&self.pool)
-            .await
-        };
-
-        let rows = rows.map_err(|e| RepositoryError::Database(e.to_string()))?;
+            ) AS placed
+            WHERE place_of_owner <= $1
+            ORDER BY timestamp DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(i64::try_from(per_owner).unwrap_or(i64::MAX))
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
 
         // Deserialize each violation event
         let mut events = Vec::new();
@@ -765,6 +762,20 @@ impl StorageEventRepository for PostgresStorageEventRepository {
 
         debug!("Deserialized {} violation events", events.len());
         Ok(events)
+    }
+
+    async fn count_violations(&self) -> Result<u64, RepositoryError> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM storage_events
+            WHERE event_type IN ('PathTraversalBlocked', 'FilesystemPolicyViolation', 'QuotaExceeded', 'UnauthorizedVolumeAccess')
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(u64::try_from(count).unwrap_or_default())
     }
 }
 

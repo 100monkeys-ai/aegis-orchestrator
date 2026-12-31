@@ -2121,11 +2121,18 @@ pub trait StorageEventRepository: Send + Sync {
         limit: Option<usize>,
     ) -> Result<Vec<crate::domain::events::StorageEvent>, RepositoryError>;
 
-    /// Find security violation events (forensic analysis)
-    async fn find_violations(
+    /// The newest refused operations of every owner (a run, a git step, a
+    /// harness child or a person), newest first: at most `per_owner` of any
+    /// one owner and `limit` in all, so that each owner with a refusal has a
+    /// place among them.
+    async fn find_recent_violations(
         &self,
-        execution_id: Option<ExecutionId>,
+        per_owner: usize,
+        limit: usize,
     ) -> Result<Vec<crate::domain::events::StorageEvent>, RepositoryError>;
+
+    /// How many refused operations the audit log holds.
+    async fn count_violations(&self) -> Result<u64, RepositoryError>;
 }
 
 /// Repository interface for Tenant aggregates (ADR-056)

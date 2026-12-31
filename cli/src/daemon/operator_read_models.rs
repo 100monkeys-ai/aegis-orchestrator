@@ -10,6 +10,7 @@ use tokio::sync::RwLock;
 use aegis_orchestrator_core::domain::events::{
     PolicyEvent, SealEvent, StimulusEvent, StorageEvent,
 };
+use aegis_orchestrator_core::domain::repository::{RepositoryError, StorageEventRepository};
 use aegis_orchestrator_core::domain::stimulus::StimulusId;
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus, EventBusError};
 
@@ -128,6 +129,22 @@ impl OperatorReadModelStore {
     }
 }
 
+/// How many refused storage operations of any one run or person the
+/// operators' page shows, so that each of them has a place on it.
+pub const STORAGE_VIOLATIONS_PER_OWNER: usize = 5;
+
+/// The operators' page of refused storage operations: the newest of every run
+/// and person, newest first, `limit` at most.
+pub async fn storage_violation_views(
+    repository: &dyn StorageEventRepository,
+    limit: usize,
+) -> Result<Vec<StorageViolationView>, RepositoryError> {
+    let events = repository
+        .find_recent_violations(STORAGE_VIOLATIONS_PER_OWNER, limit)
+        .await?;
+    Ok(events.iter().map(storage_violation_event_view).collect())
+}
+
 /// Build a `StorageViolationView` from a `StorageEvent` that represents a storage *violation*.
 ///
 /// Only the four true-violation variants of `StorageEvent` are handled:
@@ -135,8 +152,8 @@ impl OperatorReadModelStore {
 /// `UnauthorizedVolumeAccess`. Benign audit variants (`FileOpened`, `FileRead`,
 /// `FileWritten`, etc.) must never be passed; doing so will panic at runtime.
 /// Callers must ensure only these violation variants are passed (for example,
-/// by using `StorageEventRepository::find_violations`, which already filters to
-/// these four variants).
+/// by using `StorageEventRepository::find_recent_violations`, which already
+/// filters to these four variants).
 pub fn storage_violation_event_view(event: &StorageEvent) -> StorageViolationView {
     match event {
         StorageEvent::PathTraversalBlocked {
@@ -406,6 +423,46 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, capacity: usize) {
 mod tests {
     use super::*;
     use aegis_orchestrator_core::domain::agent::AgentId;
+    use aegis_orchestrator_core::domain::execution::ExecutionId;
+    use aegis_orchestrator_core::domain::volume::VolumeId;
+    use aegis_orchestrator_core::infrastructure::repositories::InMemoryStorageEventRepository;
+
+    fn refused(run: ExecutionId) -> StorageEvent {
+        StorageEvent::QuotaExceeded {
+            execution_id: Some(run),
+            workflow_execution_id: None,
+            user_id: None,
+            volume_id: VolumeId::new(),
+            requested_bytes: 1001,
+            available_bytes: 1000,
+            exceeded_at: Utc::now(),
+            caller_node_id: None,
+            host_node_id: None,
+            transport: None,
+        }
+    }
+
+    /// The operators' page shows a few refused operations of each run: one
+    /// run's 200 leave another run's one on the page.
+    #[tokio::test]
+    async fn the_page_of_refused_operations_shows_every_run() {
+        let repository = InMemoryStorageEventRepository::new();
+        let quiet = ExecutionId::new();
+        let busy = ExecutionId::new();
+        repository.save(&refused(quiet)).await.unwrap();
+        for _ in 0..200 {
+            repository.save(&refused(busy)).await.unwrap();
+        }
+
+        let views = storage_violation_views(&repository, 100).await.unwrap();
+        let of = |run: ExecutionId| {
+            let run = run.0.to_string();
+            views.iter().filter(|view| view.execution_id == run).count()
+        };
+        assert_eq!(of(busy), STORAGE_VIOLATIONS_PER_OWNER);
+        assert_eq!(of(quiet), 1);
+        assert_eq!(views.len(), STORAGE_VIOLATIONS_PER_OWNER + 1);
+    }
 
     fn session_revoked(session_id: &str) -> SealEvent {
         SealEvent::SessionRevoked {

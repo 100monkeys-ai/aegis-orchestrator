@@ -17,7 +17,7 @@ use crate::daemon::handlers::{bounded_limit, is_operator, LimitQuery};
 use crate::daemon::state::AppState;
 
 use super::super::operator_read_models::{
-    storage_violation_event_view, SecurityIncidentView, StimulusView, StorageViolationView,
+    storage_violation_views, SecurityIncidentView, StimulusView, StorageViolationView,
 };
 use crate::daemon::cluster_helpers::ClusterStatusView;
 
@@ -111,24 +111,15 @@ pub(crate) async fn list_storage_violations_handler(
     if !is_operator(identity.as_ref().map(|e| &e.0)) {
         return operator_required_response("Storage violations");
     }
-    let violations = match state.storage_event_repo.find_violations(None).await {
-        Ok(events) => events
-            .into_iter()
-            .map(|event| storage_violation_event_view(&event))
-            .collect::<Vec<StorageViolationView>>(),
-        Err(e) => {
-            return Json(serde_json::json!({
-                "error": e.to_string(),
-                "items": Vec::<StorageViolationView>::new(),
-            }))
-            .into_response();
-        }
-    };
-    let limit = bounded_limit(query.limit, violations.len().max(1), 500);
-    Json(serde_json::json!({
-        "items": violations.into_iter().take(limit).collect::<Vec<StorageViolationView>>(),
-    }))
-    .into_response()
+    let limit = bounded_limit(query.limit, 100, 500);
+    match storage_violation_views(&*state.storage_event_repo, limit).await {
+        Ok(items) => Json(serde_json::json!({ "items": items })).into_response(),
+        Err(e) => Json(serde_json::json!({
+            "error": e.to_string(),
+            "items": Vec::<StorageViolationView>::new(),
+        }))
+        .into_response(),
+    }
 }
 
 /// Operator-only cross-tenant observability dashboard.
@@ -137,7 +128,7 @@ pub(crate) async fn list_storage_violations_handler(
 /// tenants — recent executions, workflow executions, swarms, stimuli,
 /// security incidents — via the unscoped repository methods
 /// (`list_recent_all_paginated`, `list_paginated_all`,
-/// `list_swarms_unscoped`, `find_violations(None)`). It does NOT use
+/// `list_swarms_unscoped`, `count_violations`). It does NOT use
 /// `TenantId::system()` — that is a misleading sentinel that returns
 /// only the system tenant's rows, not aggregated cross-tenant data.
 ///
@@ -171,10 +162,13 @@ pub(crate) async fn dashboard_summary_handler(
     let stimuli = state.operator_read_model.list_stimuli().await;
     let security_incidents = state.operator_read_model.list_security_incidents().await;
 
-    let storage_violation_count = match state.storage_event_repo.find_violations(None).await {
-        Ok(events) => events.len(),
-        Err(_) => 0,
-    };
+    // Counted in the store: the number it holds, not the length of a page.
+    let storage_violation_count = state
+        .storage_event_repo
+        .count_violations()
+        .await
+        .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
+        .unwrap_or_default();
     use aegis_orchestrator_core::domain::repository::{ExecutionsOf, WorkflowRunsOf};
     // Cross-tenant aggregation via the unscoped repo methods (ADR-097).
     // The previous `find_recent_for_tenant(&TenantId::system())` /

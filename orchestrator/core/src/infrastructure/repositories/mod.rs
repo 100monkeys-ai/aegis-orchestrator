@@ -1618,6 +1618,42 @@ impl InMemoryStorageEventRepository {
             events: Arc::new(RwLock::new(Vec::new())),
         }
     }
+
+    /// The owner of a refused operation, a run or a person; `None` for an
+    /// event that is no refusal.
+    fn refusal_owner(
+        event: &crate::domain::events::StorageEvent,
+    ) -> Option<(Option<uuid::Uuid>, Option<uuid::Uuid>, Option<String>)> {
+        use crate::domain::events::StorageEvent;
+        match event {
+            StorageEvent::PathTraversalBlocked {
+                execution_id,
+                workflow_execution_id,
+                ..
+            }
+            | StorageEvent::FilesystemPolicyViolation {
+                execution_id,
+                workflow_execution_id,
+                ..
+            }
+            | StorageEvent::UnauthorizedVolumeAccess {
+                execution_id,
+                workflow_execution_id,
+                ..
+            } => Some((execution_id.map(|id| id.0), *workflow_execution_id, None)),
+            StorageEvent::QuotaExceeded {
+                execution_id,
+                workflow_execution_id,
+                user_id,
+                ..
+            } => Some((
+                execution_id.map(|id| id.0),
+                *workflow_execution_id,
+                user_id.clone(),
+            )),
+            _ => None,
+        }
+    }
 }
 
 impl Default for InMemoryStorageEventRepository {
@@ -1734,56 +1770,37 @@ impl StorageEventRepository for InMemoryStorageEventRepository {
         Ok(results)
     }
 
-    async fn find_violations(
+    async fn find_recent_violations(
         &self,
-        execution_id: Option<ExecutionId>,
+        per_owner: usize,
+        limit: usize,
     ) -> Result<Vec<crate::domain::events::StorageEvent>, RepositoryError> {
         let events = self.events.read().unwrap();
-        let violations: Vec<_> = events
-            .iter()
-            .filter(|e| {
-                use crate::domain::events::StorageEvent;
-                let is_violation = matches!(
-                    e,
-                    StorageEvent::PathTraversalBlocked { .. }
-                        | StorageEvent::FilesystemPolicyViolation { .. }
-                        | StorageEvent::QuotaExceeded { .. }
-                        | StorageEvent::UnauthorizedVolumeAccess { .. }
-                );
-
-                if !is_violation {
-                    return false;
-                }
-
-                // If execution_id filter is specified, only include matching events
-                if let Some(eid) = execution_id {
-                    match e {
-                        StorageEvent::PathTraversalBlocked {
-                            execution_id: e_eid,
-                            ..
-                        } => *e_eid == Some(eid),
-                        StorageEvent::FilesystemPolicyViolation {
-                            execution_id: e_eid,
-                            ..
-                        } => *e_eid == Some(eid),
-                        StorageEvent::QuotaExceeded {
-                            execution_id: e_eid,
-                            ..
-                        } => *e_eid == Some(eid),
-                        StorageEvent::UnauthorizedVolumeAccess {
-                            execution_id: e_eid,
-                            ..
-                        } => *e_eid == Some(eid),
-                        _ => false,
-                    }
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect();
-
+        let mut shown = HashMap::new();
+        let mut violations = Vec::new();
+        // Stored oldest first: the newest is the last.
+        for event in events.iter().rev() {
+            if violations.len() >= limit {
+                break;
+            }
+            let Some(owner) = Self::refusal_owner(event) else {
+                continue;
+            };
+            let of_owner: &mut usize = shown.entry(owner).or_insert(0);
+            if *of_owner < per_owner {
+                *of_owner += 1;
+                violations.push(event.clone());
+            }
+        }
         Ok(violations)
+    }
+
+    async fn count_violations(&self) -> Result<u64, RepositoryError> {
+        let events = self.events.read().unwrap();
+        Ok(events
+            .iter()
+            .filter(|event| Self::refusal_owner(event).is_some())
+            .count() as u64)
     }
 }
 

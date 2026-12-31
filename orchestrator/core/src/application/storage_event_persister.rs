@@ -250,14 +250,20 @@ mod tests {
         > {
             Ok(vec![])
         }
-        async fn find_violations(
+        async fn find_recent_violations(
             &self,
-            _: Option<ExecutionId>,
+            _: usize,
+            _: usize,
         ) -> Result<
             Vec<crate::domain::events::StorageEvent>,
             crate::domain::repository::RepositoryError,
         > {
             Ok(vec![])
+        }
+        async fn count_violations(
+            &self,
+        ) -> Result<u64, crate::domain::repository::RepositoryError> {
+            Ok(0)
         }
     }
 
