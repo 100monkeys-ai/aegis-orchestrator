@@ -708,13 +708,29 @@ fn resolve_max_file_size_bytes(tier: &ZaruTier) -> Option<u64> {
 /// rejected because its running byte count exceeded the per-tier cap. We emit
 /// this from the streaming path the *moment* the cap is crossed — the
 /// half-buffered prefix is immediately dropped.
-fn payload_too_large_response(cap: u64) -> (StatusCode, Json<serde_json::Value>) {
+///
+/// The message names the cap and the upload's own size (Zaru ADR-0025 D3).
+/// Zaru Web reads the cap back out of "cap of N bytes".
+fn payload_too_large_response(cap: u64, size: UploadSize) -> (StatusCode, Json<serde_json::Value>) {
+    let size = match size {
+        UploadSize::Declared(bytes) => format!("the upload is {bytes} bytes"),
+        UploadSize::ReceivedSoFar(bytes) => format!("at least {bytes} bytes were received"),
+    };
     (
         StatusCode::PAYLOAD_TOO_LARGE,
         Json(serde_json::json!({
-            "error": format!("upload exceeds tier cap of {} bytes", cap)
+            "error": format!("upload exceeds tier cap of {cap} bytes: {size}")
         })),
     )
+}
+
+/// What is known of a refused upload's size.
+#[derive(Clone, Copy)]
+enum UploadSize {
+    /// The caller's `Content-Length`; no body frame was read.
+    Declared(u64),
+    /// The running count when it crossed the cap; the rest was never read.
+    ReceivedSoFar(u64),
 }
 
 /// Stream a raw HTTP request body into a `Vec<u8>`, enforcing a tier cap on
@@ -744,7 +760,10 @@ pub(crate) async fn read_body_capped(
         total = total.saturating_add(chunk.len() as u64);
         if total > cap {
             drop(buf);
-            return Err(payload_too_large_response(cap));
+            return Err(payload_too_large_response(
+                cap,
+                UploadSize::ReceivedSoFar(total),
+            ));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -756,13 +775,13 @@ pub(crate) async fn read_body_capped(
 /// and may be omitted entirely, so the streaming size check below is the
 /// authoritative gate. The fast-fail path saves us from accepting any body
 /// frames when the caller has already declared they will exceed the cap.
-fn content_length_exceeds_cap(headers: &axum::http::HeaderMap, cap: u64) -> bool {
+/// Answers the advertised length when it is over the cap.
+fn content_length_exceeds_cap(headers: &axum::http::HeaderMap, cap: u64) -> Option<u64> {
     headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
-        .map(|len| len > cap)
-        .unwrap_or(false)
+        .filter(|len| *len > cap)
 }
 
 /// POST /v1/volumes/:id/files/upload (ADR-079, ADR-113)
@@ -821,8 +840,11 @@ pub(crate) async fn upload_file(
     // exceeds the cap, so we never even start reading the body. The
     // streaming check below remains the authoritative gate because
     // Content-Length is spoofable / optional.
-    if content_length_exceeds_cap(request.headers(), max_file_size) {
-        return Err(payload_too_large_response(max_file_size));
+    if let Some(declared) = content_length_exceeds_cap(request.headers(), max_file_size) {
+        return Err(payload_too_large_response(
+            max_file_size,
+            UploadSize::Declared(declared),
+        ));
     }
 
     let is_multipart = request
@@ -883,7 +905,10 @@ pub(crate) async fn upload_file(
                     Ok(Some(chunk)) => {
                         total_bytes = total_bytes.saturating_add(chunk.len() as u64);
                         if total_bytes > max_file_size {
-                            return Err(payload_too_large_response(max_file_size));
+                            return Err(payload_too_large_response(
+                                max_file_size,
+                                UploadSize::ReceivedSoFar(total_bytes),
+                            ));
                         }
                         if found.is_none() {
                             buf.extend_from_slice(&chunk);
@@ -1417,7 +1442,17 @@ mod tests {
             axum::http::HeaderValue::from_static("104857601"), // 100 MiB + 1
         );
         // Cap is exactly 100 MiB.
-        assert!(content_length_exceeds_cap(&headers, 100 * 1024 * 1024));
+        let cap = 100 * 1024 * 1024;
+        let declared = content_length_exceeds_cap(&headers, cap).expect("over the cap");
+        assert_eq!(declared, 104_857_601);
+
+        // Zaru ADR-0025 D3: the refusal names the limit and the actual value.
+        let (status, Json(body)) = payload_too_large_response(cap, UploadSize::Declared(declared));
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            body["error"],
+            "upload exceeds tier cap of 104857600 bytes: the upload is 104857601 bytes"
+        );
     }
 
     #[test]
@@ -1427,7 +1462,7 @@ mod tests {
             axum::http::header::CONTENT_LENGTH,
             axum::http::HeaderValue::from_static("1024"),
         );
-        assert!(!content_length_exceeds_cap(&headers, 4096));
+        assert_eq!(content_length_exceeds_cap(&headers, 4096), None);
     }
 
     #[test]
@@ -1435,7 +1470,7 @@ mod tests {
         // Missing Content-Length is fine — the streaming check is the
         // authoritative gate.
         let headers = axum::http::HeaderMap::new();
-        assert!(!content_length_exceeds_cap(&headers, 1024));
+        assert_eq!(content_length_exceeds_cap(&headers, 1024), None);
     }
 
     /// Regression for §4.20: a body whose mid-stream running count exceeds
@@ -1454,8 +1489,14 @@ mod tests {
 
         let cap: u64 = 1024;
         let result = read_body_capped(body, cap).await;
-        let (status, _json) = result.expect_err("must reject oversize body");
+        let (status, Json(body)) = result.expect_err("must reject oversize body");
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        // Zaru ADR-0025 D3: a refusal names the limit and the actual value.
+        // The rest of the body is never read, so what arrived is a minimum.
+        assert_eq!(
+            body["error"],
+            "upload exceeds tier cap of 1024 bytes: at least 1280 bytes were received"
+        );
     }
 
     /// The cap-exceeded error must be raised *before* the entire body is
