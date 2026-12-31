@@ -87,7 +87,9 @@ use crate::daemon::handlers::seal::{
 };
 use crate::daemon::handlers::stimulus::{ingest_stimulus_handler, webhook_handler};
 use crate::daemon::handlers::swarms::{get_swarm_handler, list_swarms_handler};
-use crate::daemon::handlers::tool_approvals::{tool_approvals_router, ToolApprovalsState};
+use crate::daemon::handlers::tool_approvals::{
+    tool_approvals_router, RunningCalls, ToolApprovalsState,
+};
 use crate::daemon::handlers::vault_client_secrets::{
     vault_client_secrets_router, VaultClientSecretsState,
 };
@@ -463,6 +465,7 @@ pub(crate) fn create_router(
     let router = router.merge(tool_approvals_router(ToolApprovalsState {
         service: app_state.tool_invocation_service.tool_approvals(),
         runner: app_state.tool_invocation_service.clone(),
+        running: RunningCalls::of_this_process(),
         provider_states: app_state.tool_invocation_service.provider_states(),
         web_client_id: web_client_id.clone(),
     }));

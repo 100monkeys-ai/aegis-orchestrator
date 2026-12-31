@@ -6609,9 +6609,23 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         shutdown_signal(),
         stop_time,
         |share| async move {
-            if let Some(joined) = joined {
-                joined.membership.start_drain();
-                executions.drain(share).await;
+            // An approved call runs in a task of its own, which no open
+            // request holds once its caller has gone: it gets the stop time
+            // too, beside the runs.
+            let approved_calls =
+                crate::daemon::handlers::tool_approvals::RunningCalls::of_this_process();
+            let approved = tokio::time::timeout(share, approved_calls.ended());
+            let runs = async {
+                if let Some(joined) = joined {
+                    joined.membership.start_drain();
+                    executions.drain(share).await;
+                }
+            };
+            let (approved, ()) = tokio::join!(approved, runs);
+            if approved.is_err() {
+                tracing::warn!(
+                    "An approved call was still running when the stop time was up; it is cut off"
+                );
             }
         },
     )

@@ -50,6 +50,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tracing::Instrument;
 
 use crate::daemon::handlers::tenant_id_from_identity;
 
@@ -62,11 +63,59 @@ pub(crate) struct ToolApprovalsState {
     pub(crate) service: Option<Arc<ToolApprovalService>>,
     /// Runs an approved call: the tool invocation service.
     pub(crate) runner: Arc<dyn ApprovedCallRunner>,
+    /// The approved calls that run now, which a stop waits for.
+    pub(crate) running: RunningCalls,
     /// Keeps the provider reads each person confirmed; `None` on a node
     /// without provider states, whose routes then answer 503.
     pub(crate) provider_states: Option<Arc<ProviderStateService>>,
     /// `spec.zaru.web_client_id`: the client of a session on Zaru Web.
     pub(crate) web_client_id: String,
+}
+
+/// The approved calls that run on this node, counted so that a stopping
+/// daemon gives them its stop time (ADR-152 D5.9). Each runs in a task of
+/// its own, which no open request holds once its caller has gone.
+#[derive(Clone)]
+pub(crate) struct RunningCalls {
+    count: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+impl Default for RunningCalls {
+    fn default() -> Self {
+        Self {
+            count: Arc::new(tokio::sync::watch::channel(0).0),
+        }
+    }
+}
+
+impl RunningCalls {
+    /// The count the daemon's router and its stop share.
+    pub(crate) fn of_this_process() -> Self {
+        static RUNNING: std::sync::OnceLock<RunningCalls> = std::sync::OnceLock::new();
+        RUNNING.get_or_init(Self::default).clone()
+    }
+
+    /// Count one call until what this returns is dropped.
+    fn begin(&self) -> RunningCall {
+        self.count.send_modify(|running| *running += 1);
+        RunningCall(self.clone())
+    }
+
+    /// Wait until no approved call runs.
+    pub(crate) async fn ended(&self) {
+        let mut running = self.count.subscribe();
+        let _ = running.wait_for(|running| *running == 0).await;
+    }
+}
+
+/// One counted call. Dropping it, at the call's end or with its task, takes
+/// it out of the count.
+struct RunningCall(RunningCalls);
+
+impl Drop for RunningCall {
+    fn drop(&mut self) {
+        self.0.count.send_modify(|running| *running -= 1);
+    }
 }
 
 /// The `/v1/tool-approvals*` and `/v1/tool-approval-policies*` routes,
@@ -419,22 +468,39 @@ pub(crate) async fn decide_tool_approval_handler(
 ) -> Result<Json<Value>, Refusal> {
     scope_guard.require("tool_approval:decide")?;
     let (tenant_id, sub) = user(caller(identity.as_deref(), tenant.as_deref())?)?;
-    let service = service(&state)?;
+    let service = service(&state)?.clone();
     let id = ToolApprovalId::from_string(&id)
         .map_err(|_| refusal(StatusCode::NOT_FOUND, "Not found"))?;
     let on_the_web =
         claims.as_deref().and_then(|c| c.str_claim("azp")) == Some(state.web_client_id.as_str());
-    let decided = service
-        .decide_signed_in(
-            id,
-            &tenant_id,
-            &sub,
-            body.decision,
-            body.acknowledged_warning,
-            on_the_web,
-            state.runner.as_ref(),
-        )
+    // In a task of its own: a caller that goes away (a closed page, a proxy's
+    // time limit) drops this handler, and with it a call that runs in it.
+    let runner = state.runner.clone();
+    let running = state.running.begin();
+    let deciding = async move {
+        // Counted until the call has ended and its result is written.
+        let _running = running;
+        service
+            .decide_signed_in(
+                id,
+                &tenant_id,
+                &sub,
+                body.decision,
+                body.acknowledged_warning,
+                on_the_web,
+                runner.as_ref(),
+            )
+            .await
+    };
+    let decided = tokio::spawn(deciding.in_current_span())
         .await
+        .map_err(|e| {
+            tracing::error!(approval_id = %id, error = %e, "An answered approval ended without an outcome");
+            refusal(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The approved call stopped before it answered",
+            )
+        })?
         .map_err(from_service_error)?;
     Ok(Json(json!({ "request": request_view(&decided) })))
 }
@@ -546,7 +612,7 @@ mod tests {
     //! real service over the in-memory store, with a runner that records the
     //! calls it is asked to run.
 
-    use super::{tool_approvals_router, ToolApprovalsState};
+    use super::{tool_approvals_router, RunningCalls, ToolApprovalsState};
     use crate::daemon::handlers::test_support::{
         consumer, identity_provider, operator, send, send_with_headers, serve, service_account,
         tenant_user,
@@ -594,6 +660,72 @@ mod tests {
         }
     }
 
+    /// A call that ends only when it is let go.
+    struct SlowRunner {
+        started: tokio::sync::Notify,
+        go: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ApprovedCallRunner for SlowRunner {
+        async fn run_approved_call(&self, _: &ToolApprovalRequest) -> Result<Value, String> {
+            self.started.notify_one();
+            self.go.notified().await;
+            Ok(json!({"sent": true}))
+        }
+    }
+
+    /// The person closes the page, or the proxy in front gives up, while the
+    /// call they approved runs: it runs to its end and its result is written,
+    /// and a stopping daemon waits until then.
+    #[tokio::test]
+    async fn an_approved_call_runs_to_its_end_after_its_caller_has_gone() {
+        let service = Arc::new(ToolApprovalService::new(
+            Arc::new(InMemoryToolApprovalRepository::new()),
+            Arc::new(EventBus::new(64)),
+        ));
+        let slow = Arc::new(SlowRunner {
+            started: tokio::sync::Notify::new(),
+            go: tokio::sync::Notify::new(),
+        });
+        let running = RunningCalls::default();
+        let state = ToolApprovalsState {
+            service: Some(service.clone()),
+            runner: slow.clone(),
+            running: running.clone(),
+            provider_states: None,
+            web_client_id: "web".into(),
+        };
+        let known = identity_provider(&[("owner", owner(), SCOPES)]);
+        let base = serve(tool_approvals_router(state), Some(known), None).await;
+        let id = pending(&service, json!({"mailbox": "b-1"})).await;
+        let caller = tokio::spawn(
+            reqwest::Client::new()
+                .post(format!("{base}/v1/tool-approvals/{id}/decision"))
+                .bearer_auth("owner")
+                .json(&json!({"decision": "once"}))
+                .send(),
+        );
+        slow.started.notified().await;
+        caller.abort();
+        let _ = caller.await;
+        // Long enough for the server to see the connection close.
+        let moment = std::time::Duration::from_millis(300);
+        let waited = tokio::time::timeout(moment, running.ended()).await;
+        assert!(waited.is_err(), "a stop would not wait for the call");
+
+        slow.go.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), running.ended())
+            .await
+            .expect("the call has ended, and a stop still waits for it");
+        let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
+        let request = service
+            .get_for_user(id, &tenant, "owner-sub")
+            .await
+            .unwrap();
+        assert_eq!(request.result, Some(json!({"sent": true})));
+    }
+
     struct Fixture {
         service: Arc<ToolApprovalService>,
         runner: Arc<RecordingRunner>,
@@ -612,6 +744,7 @@ mod tests {
             tool_approvals_router(ToolApprovalsState {
                 service: Some(service.clone()),
                 runner: runner.clone(),
+                running: RunningCalls::default(),
                 provider_states: None,
                 web_client_id: aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID.to_string(),
             }),
@@ -1219,6 +1352,7 @@ mod tests {
             tool_approvals_router(ToolApprovalsState {
                 service: Some(service.clone()),
                 runner: runner.clone(),
+                running: RunningCalls::default(),
                 provider_states: None,
                 web_client_id: aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID.to_string(),
             }),
@@ -1770,6 +1904,7 @@ mod tests {
             tool_approvals_router(ToolApprovalsState {
                 service: Some(service.clone()),
                 runner: runner.clone(),
+                running: RunningCalls::default(),
                 provider_states: None,
                 web_client_id: "web-two".into(),
             }),
@@ -1889,6 +2024,7 @@ mod tests {
             tool_approvals_router(ToolApprovalsState {
                 service: None,
                 runner: Arc::new(RecordingRunner::default()),
+                running: RunningCalls::default(),
                 provider_states: Some(states.clone()),
                 web_client_id: aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID.to_string(),
             }),
