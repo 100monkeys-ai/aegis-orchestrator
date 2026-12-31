@@ -3,19 +3,34 @@
 //! The write-back queue (ADR-036 Updates, storage step 4) against two
 //! SeaweedFS 4.55 filers on one PostgreSQL store, as the deployment runs
 //! them: what one filer's queue writes, the other filer serves whole, and
-//! an entry stamped with a newer epoch refuses the older one's write.
+//! an entry stamped with a newer epoch refuses the older one's write. And a
+//! volume's usage as a filer lists it: the bytes a person wrote.
 //!
 //! Run with `AEGIS_SEAWEEDFS_WRITE_BACK_E2E=1` and the filers at
 //! `AEGIS_SEAWEEDFS_FILER_A` / `AEGIS_SEAWEEDFS_FILER_B`; CI starts them.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aegis_orchestrator_core::application::file_operations_service::FileOperationsService;
+use aegis_orchestrator_core::application::user_volume_service::UserVolumeService;
+use aegis_orchestrator_core::application::volume_manager::{
+    CreateUserVolumeCommand, StandardVolumeService,
+};
+use aegis_orchestrator_core::domain::events::StorageEvent;
+use aegis_orchestrator_core::domain::fsal::{AegisFSAL, EventPublisher};
+use aegis_orchestrator_core::domain::iam::ZaruTier;
 use aegis_orchestrator_core::domain::storage::{FileType, OpenMode, StorageProvider};
-use aegis_orchestrator_core::domain::volume::VolumeId;
+use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::domain::volume::{StorageTierLimits, VolumeId};
 use aegis_orchestrator_core::domain::volume_lease::{Fence, LeaseEpoch, WriteBackLease, WriteMode};
 use aegis_orchestrator_core::domain::write_back::{
     Applied, Content, FilerBatchPort, Mutation, WriteBack, CHUNK_SIZE,
+};
+use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+use aegis_orchestrator_core::infrastructure::repositories::{
+    InMemoryAgentRepository, InMemoryExecutionRepository, InMemoryVolumeRepository,
 };
 use aegis_orchestrator_core::infrastructure::storage::SeaweedFSAdapter;
 
@@ -127,6 +142,86 @@ async fn a_file_made_of_pieces_is_served_whole_by_the_other_filer() {
     let stat = reader.stat(&path).await.unwrap();
     assert_eq!((stat.size, stat.mode), (bytes.len() as u64, 0o644));
     assert!(read_all(&reader, &path, bytes.len()).await == bytes);
+}
+
+struct NoEvents;
+
+#[async_trait::async_trait]
+impl EventPublisher for NoEvents {
+    async fn publish_storage_event(&self, _: StorageEvent) {}
+}
+
+/// A volume made and written as the volume API does it is listed with the
+/// bytes written, a nested file's included, and the quota sums the same
+/// (AEGIS ADR-079).
+#[tokio::test]
+async fn the_bytes_a_person_writes_are_the_volumes_used_bytes() {
+    const OWNER: &str = "u-usage-e2e";
+    let Some((a, _)) = filers() else { return };
+    let tenant = TenantId::for_consumer_user(OWNER).unwrap();
+    let storage = Arc::new(SeaweedFSAdapter::new(&a));
+    let records = Arc::new(InMemoryVolumeRepository::new());
+    let events = Arc::new(EventBus::with_default_capacity());
+    let service = StandardVolumeService::new(
+        records.clone(),
+        storage.clone(),
+        events.clone(),
+        a,
+        "seaweedfs",
+    )
+    .unwrap();
+    let volumes = UserVolumeService::new(
+        records.clone(),
+        Arc::new(service),
+        events,
+        StorageTierLimits::default(),
+    );
+    let files = FileOperationsService::new(
+        Arc::new(AegisFSAL::new(
+            storage,
+            records,
+            Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            Arc::new(NoEvents),
+        )),
+        Arc::new(InMemoryExecutionRepository::new()),
+        Arc::new(InMemoryAgentRepository::new()),
+    );
+
+    let volume = volumes
+        .create_volume(CreateUserVolumeCommand {
+            tenant_id: tenant.clone(),
+            owner_user_id: OWNER.to_string(),
+            label: "usage".to_string(),
+            size_limit_bytes: 1024 * 1024,
+            zaru_tier: ZaruTier::Free,
+        })
+        .await
+        .unwrap();
+    let listed = volumes
+        .list_volumes_with_usage(&tenant, OWNER)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].used_bytes, Some(0), "nothing is written yet");
+
+    for (path, size) in [("/notes.txt", 3_000), ("/deep/more.bin", 12_345)] {
+        files
+            .write_file(&volume.id, &tenant, OWNER, path, &vec![7u8; size], 65_536)
+            .await
+            .unwrap();
+    }
+
+    let listed = volumes
+        .list_volumes_with_usage(&tenant, OWNER)
+        .await
+        .unwrap();
+    assert_eq!(listed[0].used_bytes, Some(15_345));
+    let quota = volumes
+        .get_quota_reading(&tenant, OWNER, &ZaruTier::Free)
+        .await
+        .unwrap();
+    assert_eq!(quota.usage.total_bytes_used, 15_345);
+    assert!(!quota.usage_incomplete);
 }
 
 #[tokio::test]
