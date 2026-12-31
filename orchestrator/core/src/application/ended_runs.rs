@@ -89,6 +89,9 @@ pub struct EndedRuns {
     records: Arc<TemporalEventListener>,
     /// The runs that were gone in the last pass.
     gone: Mutex<HashSet<Uuid>>,
+    /// The runs whose end answered an error. It may have been written, and
+    /// such a run is unfinished no more: the next pass tells its end.
+    untold: Mutex<HashSet<Uuid>>,
 }
 
 impl EndedRuns {
@@ -102,10 +105,18 @@ impl EndedRuns {
             engine,
             records,
             gone: Mutex::default(),
+            untold: Mutex::default(),
         }
     }
 
     pub async fn sweep(&self) {
+        let untold = std::mem::take(&mut *self.untold.lock());
+        for run in untold {
+            if let Err(e) = self.records.tell_end_again(ExecutionId(run)).await {
+                tracing::warn!(execution_id = %run, error = %e, "whether the end of this run was written could not be read");
+                self.untold.lock().insert(run);
+            }
+        }
         let runs = match self.runs.unfinished().await {
             Ok(runs) => runs,
             Err(e) => {
@@ -147,6 +158,7 @@ impl EndedRuns {
                 Err(e) => {
                     tracing::error!(execution_id = %run, error = %e, "a run the workflow engine no longer runs could not be ended");
                     gone.insert(run);
+                    self.untold.lock().insert(run);
                 }
             }
         }

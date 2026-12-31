@@ -17,6 +17,7 @@ use aegis_orchestrator_core::{
         StandardCompleteWorkflowExecutionUseCase,
     },
     application::ended_runs::{EngineClose, EngineEnd, EngineRun, EngineRuns},
+    domain::events::WorkflowEvent,
     domain::execution::{ExecutionId, ExecutionStatus},
     domain::node_config::NodeConfigManifest,
     domain::repository::WorkflowExecutionRepository,
@@ -373,10 +374,15 @@ pub(crate) async fn cancel_workflow_run(
         execution.status,
         ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
     ) {
-        // Its end was told once, and is not told again; an agent that could
-        // not be cancelled then is tried again here. In a task of its own, so
-        // a caller that goes away leaves none untried.
+        // The cancel that wrote this end may have failed before it told it,
+        // and nothing else would: it is told again, which does no harm. An
+        // agent that could not be cancelled then is tried again here. In a
+        // task of its own, so a caller that goes away leaves none untried.
         if execution.status == ExecutionStatus::Cancelled {
+            event_bus.publish_workflow_event(WorkflowEvent::WorkflowExecutionCancelled {
+                execution_id,
+                cancelled_at: execution.last_transition_at,
+            });
             let run_agents = run_agents.clone();
             tokio::spawn(async move { run_agents.cancel_agents_of(execution_id).await }).await?;
         }
@@ -564,7 +570,6 @@ impl aegis_orchestrator_core::application::ports::AgentActivityPort for DaemonAg
 pub(crate) mod tests {
     use super::*;
     use aegis_orchestrator_core::application::ended_runs::{EngineClose, EngineEnd};
-    use aegis_orchestrator_core::domain::events::WorkflowEvent;
     use aegis_orchestrator_core::domain::workflow::{
         StateKind, StateName, Workflow, WorkflowExecution, WorkflowMetadata, WorkflowSpec,
         WorkflowState,
@@ -806,10 +811,11 @@ pub(crate) mod tests {
     }
 
     /// A cancel of a run that already reads cancelled tries its agents again:
-    /// one may have been left at work. A run that ended in another way is left
-    /// as it is, and so are its agents.
+    /// one may have been left at work. It tells the end again too, for the
+    /// first cancel may have written it and failed before it told it. A run
+    /// that ended in another way is left as it is, and so are its agents.
     #[tokio::test]
-    async fn cancelling_a_cancelled_run_again_tries_its_agents_again() {
+    async fn cancelling_a_cancelled_run_again_tries_its_agents_and_tells_its_end_again() {
         let tenant_id = TenantId::consumer();
         let event_bus = Arc::new(EventBus::new(16));
         let mut receiver = event_bus.subscribe();
@@ -838,8 +844,17 @@ pub(crate) mod tests {
             assert_eq!(outcome, CancelOutcome::Ended);
             let expected: Vec<_> = tried.then_some(execution_id).into_iter().collect();
             assert_eq!(*asked.0.lock().unwrap(), expected, "{status:?}");
+            let told: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
+                .map(|event| match event {
+                    DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionCancelled {
+                        execution_id,
+                        ..
+                    }) => execution_id,
+                    other => panic!("expected WorkflowExecutionCancelled, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(told, expected, "{status:?}");
         }
-        assert!(receiver.try_recv().is_err(), "no second end is told");
     }
 
     /// zaru ITEM-2062: a run Temporal closed is told apart from one it does

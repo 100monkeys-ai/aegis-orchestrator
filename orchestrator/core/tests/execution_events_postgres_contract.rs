@@ -323,6 +323,47 @@ async fn an_event_half_applied_stands_once_when_it_is_sent_again() {
     db.drop().await;
 }
 
+/// PostgreSQL refuses a NUL character in a text and in a JSON value: an event
+/// that brings one is kept with it replaced, and so is the run's record.
+#[tokio::test]
+async fn an_event_with_a_nul_character_is_kept() {
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let (tenant, execution, repo, intake) = a_recorded_run(&db.pool).await;
+    let run = execution.id;
+    let events = [
+        payload(
+            run,
+            1,
+            "WorkflowStateExited",
+            serde_json::json!({"state_name": "DEPLOY", "output": {"stdout": "a\u{0}b"}}),
+        ),
+        payload(
+            run,
+            2,
+            "WorkflowExecutionFailed",
+            serde_json::json!({"error": "no\u{0}", "final_blackboard": {"DEPLOY": "a\u{0}b"}}),
+        ),
+    ];
+    for event in events {
+        assert_eq!(
+            intake.publish(tenant.as_str(), event).await,
+            Ok(Applied::First)
+        );
+    }
+    let listed = repo.find_events_by_execution(run, 100, 0).await.unwrap();
+    assert_eq!(listed[0].payload["output"]["stdout"], "a\u{FFFD}b");
+    let ended = repo.find_by_id_for_tenant(&tenant, run).await.unwrap();
+    let ended = ended.unwrap();
+    assert_eq!(ended.status, ExecutionStatus::Failed);
+    assert_eq!(
+        ended.blackboard.get("DEPLOY"),
+        Some(&serde_json::json!("a\u{FFFD}b"))
+    );
+    db.drop().await;
+}
+
 /// A run waiting for its concurrency group, then superseded: both stand in
 /// the run's event list, the cancellation with the run that superseded it
 /// (ADR-050 Update E4), each once although the worker sent each twice.

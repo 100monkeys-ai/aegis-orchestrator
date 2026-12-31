@@ -164,6 +164,58 @@ fn invalid(why: anyhow::Error) -> anyhow::Error {
     InvalidEvent(why).into()
 }
 
+/// Whether an event of this type ends its run: each kind that
+/// [`TemporalEventMapper`] maps to the run's completion, failure or
+/// cancellation.
+fn ends_run(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "WorkflowExecutionCompleted"
+            | "WorkflowExecutionFailed"
+            | "WorkflowExecutionCancelled"
+            | "WorkflowStateVisitLimitExceeded"
+    )
+}
+
+/// How a run ended that `event` tells the end of.
+fn end_told_by(event: &WorkflowEvent) -> Option<ExecutionStatus> {
+    match event {
+        WorkflowEvent::WorkflowExecutionCompleted { .. } => Some(ExecutionStatus::Completed),
+        WorkflowEvent::WorkflowExecutionFailed { .. } => Some(ExecutionStatus::Failed),
+        WorkflowEvent::WorkflowExecutionCancelled { .. } => Some(ExecutionStatus::Cancelled),
+        _ => None,
+    }
+}
+
+/// `payload` with each NUL character in it replaced by U+FFFD, as the step log
+/// does. PostgreSQL holds none, in a text or in a JSON value, and a step's
+/// output can bring one: the event would be refused each time it is sent.
+fn without_nul(payload: TemporalEventPayload) -> Result<TemporalEventPayload> {
+    fn replaced(value: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => Value::String(text.replace('\0', "\u{FFFD}")),
+            Value::Array(items) => Value::Array(items.into_iter().map(replaced).collect()),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(name, value)| (name.replace('\0', "\u{FFFD}"), replaced(value)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
+    // JSON writes a NUL only so. A text that spells these six characters out
+    // is found too, and nothing in it is replaced.
+    let text = serde_json::to_string(&payload).context("Failed to serialize the event")?;
+    if !text.contains("\\u0000") {
+        return Ok(payload);
+    }
+    let value = serde_json::to_value(&payload).context("Failed to serialize the event")?;
+    serde_json::from_value(replaced(value)).context("Failed to read the event again")
+}
+
 /// External event payload from Temporal worker
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct TemporalEventPayload {
@@ -311,17 +363,9 @@ pub struct TemporalEventPayload {
 }
 
 impl TemporalEventPayload {
-    /// Whether this event ends its run: each kind that
-    /// [`TemporalEventMapper`] maps to the run's completion, failure or
-    /// cancellation.
+    /// Whether this event ends its run.
     pub fn ends_run(&self) -> bool {
-        matches!(
-            self.event_type.as_str(),
-            "WorkflowExecutionCompleted"
-                | "WorkflowExecutionFailed"
-                | "WorkflowExecutionCancelled"
-                | "WorkflowStateVisitLimitExceeded"
-        )
+        ends_run(&self.event_type)
     }
 }
 
@@ -893,6 +937,82 @@ impl TemporalEventListener {
         Ok(true)
     }
 
+    /// Tell the end of `execution_id` that stands on its record, as the event
+    /// that ended it says it. For an end whose writer was answered an error
+    /// after it was written, and that nobody sends again. A run that goes on
+    /// has no end to tell, and an end with no event of its own was told by
+    /// the cancel that made it.
+    pub async fn tell_end_again(&self, execution_id: ExecutionId) -> Result<()> {
+        let runs = &self.execution_repository;
+        let Some(tenant_id) = runs
+            .find_tenant_id_by_execution(execution_id)
+            .await
+            .context("Failed to resolve workflow execution tenant")?
+        else {
+            return Ok(());
+        };
+        let Some(current) = runs
+            .find_by_id_for_tenant(&tenant_id, execution_id)
+            .await
+            .context("Failed to load workflow execution")?
+        else {
+            return Ok(());
+        };
+        for end in self.stored_ends(execution_id).await?.into_iter().rev() {
+            // The end of a run that never started is stored in another form.
+            let Ok(payload) = serde_json::from_value::<TemporalEventPayload>(end.payload) else {
+                continue;
+            };
+            let event = TemporalEventMapper::to_domain_event(&payload)?;
+            if end_told_by(&event).as_ref() == Some(&current.status) {
+                self.event_bus.publish_workflow_event(event);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// The stored events of a run that end it, in sequence order.
+    async fn stored_ends(
+        &self,
+        execution_id: ExecutionId,
+    ) -> Result<Vec<crate::domain::workflow::WorkflowExecutionEventRecord>> {
+        const PAGE: usize = 500;
+        let mut ends = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .execution_repository
+                .find_events_by_execution(execution_id, PAGE, offset)
+                .await
+                .context("Failed to read the run's events")?;
+            let read = page.len();
+            ends.extend(page.into_iter().filter(|event| ends_run(&event.event_type)));
+            if read < PAGE {
+                return Ok(ends);
+            }
+            offset += read;
+        }
+    }
+
+    /// Whether another event than `payload` ended the run and was applied to
+    /// the end, so that it was told. One that `payload` names as missing was
+    /// stored and not applied to the end.
+    async fn ended_by_another(
+        &self,
+        execution_id: ExecutionId,
+        payload: &TemporalEventPayload,
+    ) -> Result<bool> {
+        let ends = self.stored_ends(execution_id).await?;
+        Ok(ends.iter().any(|end| {
+            end.sequence != payload.temporal_sequence_number
+                && !payload
+                    .missing_events
+                    .iter()
+                    .any(|gap| (gap.first..=gap.last).contains(&end.sequence))
+        }))
+    }
+
     async fn reconcile_terminal_workflow_event(
         &self,
         execution_id: ExecutionId,
@@ -909,7 +1029,7 @@ impl TemporalEventListener {
         // A run ends once: after WorkflowStateVisitLimitExceeded the worker of
         // `temporal-visit-limit-terminal` also sends WorkflowExecutionFailed,
         // and a cancel may have ended the record first. A terminal event for an
-        // execution already terminal changes nothing.
+        // execution already terminal changes nothing on the record.
         let current = self
             .execution_repository
             .find_by_id_for_tenant(&tenant_id, execution_id)
@@ -956,11 +1076,21 @@ impl TemporalEventListener {
             current.status,
             ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
         ) {
+            // An event applied to the end is not handled again. So where the
+            // record ends as this event says and no other event ended it, this
+            // one did, in a call that failed after the write and before the
+            // end was told: it is told now. The metrics leave such a run out.
+            let untold = end_told_by(domain_event).as_ref() == Some(&current.status)
+                && !self.ended_by_another(execution_id, payload).await?;
+            if untold {
+                self.event_bus.publish_workflow_event(domain_event.clone());
+            }
             tracing::info!(
                 execution_id = %execution_id.0,
                 status = ?current.status,
                 event_type = %payload.event_type,
-                "Workflow execution already terminal; terminal event changes nothing"
+                told = untold,
+                "Workflow execution already terminal; its record is left as it is"
             );
             return Ok(());
         }
@@ -1123,7 +1253,8 @@ impl TemporalEventListener {
     /// fails the request instead of holding the worker's publish to its
     /// activity's limit. Ending it part-way is safe: the worker sends the
     /// event again, the append ignores a sequence already stored, and a
-    /// terminal event for a run already terminal changes nothing.
+    /// terminal event for a run already terminal leaves its record alone and
+    /// tells the end that was not told.
     pub async fn handle_event_within(
         &self,
         payload: TemporalEventPayload,
@@ -1160,7 +1291,8 @@ impl TemporalEventListener {
     ///   it is applied once: the append ignores a sequence already stored, what
     ///   the run's record holds is set and not added to, and the bus is told
     ///   last.
-    pub async fn handle_event(&self, mut payload: TemporalEventPayload) -> Result<String> {
+    pub async fn handle_event(&self, payload: TemporalEventPayload) -> Result<String> {
+        let mut payload = without_nul(payload)?;
         payload.network_presets = match payload.event_type.as_str() {
             "WorkflowExecutionStarted" => self.presets_of(&payload.execution_id).await?,
             _ => Vec::new(),

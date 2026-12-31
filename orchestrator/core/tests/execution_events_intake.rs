@@ -94,17 +94,19 @@ fn workflow() -> Workflow {
     .unwrap()
 }
 
-/// A store that loses its connection once, at the call named in `fails_at`.
+/// A store that loses its connection once at each call named in `fails_at`, in
+/// that order. An end is written before `save_end` fails: only its answer is
+/// lost.
 struct FailsOnce {
     inner: Arc<InMemoryWorkflowExecutionRepository>,
-    fails_at: Mutex<Option<&'static str>>,
+    fails_at: Mutex<Vec<&'static str>>,
 }
 
 impl FailsOnce {
     fn reach(&self, call: &'static str) -> Result<(), RepositoryError> {
         let mut fails_at = self.fails_at.lock().unwrap();
-        if *fails_at == Some(call) {
-            *fails_at = None;
+        if fails_at.first() == Some(&call) {
+            fails_at.remove(0);
             return Err(RepositoryError::Database("connection reset".to_string()));
         }
         Ok(())
@@ -128,6 +130,16 @@ impl WorkflowExecutionRepository for FailsOnce {
     ) -> Result<bool, RepositoryError> {
         self.reach("save_unfinished")?;
         self.inner.save_unfinished(tenant_id, execution).await
+    }
+
+    async fn save_end(
+        &self,
+        tenant_id: &TenantId,
+        execution: &WorkflowExecution,
+    ) -> Result<bool, RepositoryError> {
+        let wrote = self.save_unfinished(tenant_id, execution).await?;
+        self.reach("save_end")?;
+        Ok(wrote)
     }
 
     async fn add_running_state(
@@ -273,10 +285,10 @@ struct Run {
 }
 
 async fn a_run() -> Run {
-    a_run_whose_store_fails_once_at(None).await
+    a_run_whose_store_fails_once_at(&[]).await
 }
 
-async fn a_run_whose_store_fails_once_at(call: Option<&'static str>) -> Run {
+async fn a_run_whose_store_fails_once_at(calls: &[&'static str]) -> Run {
     let tenant = TenantId::from_string("tenant-acme").unwrap();
     let workflow = workflow();
     let execution_id = ExecutionId::new();
@@ -291,7 +303,7 @@ async fn a_run_whose_store_fails_once_at(call: Option<&'static str>) -> Run {
     let bus = Arc::new(EventBus::new(64));
     let store = Arc::new(FailsOnce {
         inner: repo.clone(),
-        fails_at: Mutex::new(call),
+        fails_at: Mutex::new(calls.to_vec()),
     });
     let listener = Arc::new(TemporalEventListener::new(bus.clone(), store.clone()));
     let intake = ExecutionEventIntake::new(
@@ -384,29 +396,29 @@ async fn an_event_is_applied_once_per_execution_and_sequence() {
     assert_eq!(running(&run).await, vec!["BUILD"]);
 }
 
-/// Send `sent` to a run whose store fails once at `call`, then again, then
-/// once more. Answers the run and how often its bus was told of `told`.
+/// Send `sent` to a run whose store fails once at each of `calls`, then again,
+/// then once more. Answers the run and how often its bus was told of `told`.
 async fn sent_again_after_the_store_failed(
-    call: &'static str,
+    calls: &[&'static str],
     sent: impl Fn(&Run) -> TemporalEventPayload,
     told: &str,
 ) -> (Run, usize) {
-    let run = a_run_whose_store_fails_once_at(Some(call)).await;
+    let run = a_run_whose_store_fails_once_at(calls).await;
     let mut receiver = run.bus.subscribe();
     let failed = run.intake.publish("tenant-acme", sent(&run)).await;
     assert!(
         matches!(&failed, Err(IntakeError::Store(why)) if why.contains("connection reset")),
-        "{call}: {failed:?}"
+        "{calls:?}: {failed:?}"
     );
     assert_eq!(
         run.intake.publish("tenant-acme", sent(&run)).await,
         Ok(Applied::First),
-        "{call}"
+        "{calls:?}"
     );
     assert_eq!(
         run.intake.publish("tenant-acme", sent(&run)).await,
         Ok(Applied::Repeated),
-        "{call}"
+        "{calls:?}"
     );
     let times = published(&mut receiver)
         .into_iter()
@@ -435,7 +447,7 @@ async fn an_event_the_store_failed_on_is_sent_again_and_counts_once() {
             )
         };
         let (run, times) =
-            sent_again_after_the_store_failed(call, entered, "WorkflowStateEntered").await;
+            sent_again_after_the_store_failed(&[call], entered, "WorkflowStateEntered").await;
         assert_eq!(times, 1, "{call}");
         assert_eq!(trail(&run).await.len(), 1, "{call}");
         assert_eq!(running(&run).await, vec!["LINT"], "{call}");
@@ -447,11 +459,82 @@ async fn an_event_the_store_failed_on_is_sent_again_and_counts_once() {
 async fn an_end_the_store_failed_on_is_sent_again_and_ends_the_run_once() {
     for call in ["append_event", "find_by_id_for_tenant", "save_unfinished"] {
         let (run, times) =
-            sent_again_after_the_store_failed(call, failed, "WorkflowExecutionFailed").await;
+            sent_again_after_the_store_failed(&[call], failed, "WorkflowExecutionFailed").await;
         assert_eq!(times, 1, "{call}");
         assert_eq!(trail(&run).await.len(), 1, "{call}");
         assert_eq!(recorded(&run).await.status, ExecutionStatus::Failed);
     }
+}
+
+/// ITEM-695: the end was written and only the answer to that was lost. The
+/// record says so, and the end is told in the same call.
+#[tokio::test]
+async fn an_end_that_was_written_is_told_although_its_answer_was_lost() {
+    let run = a_run_whose_store_fails_once_at(&["save_end"]).await;
+    let mut receiver = run.bus.subscribe();
+    assert_eq!(
+        run.intake.publish("tenant-acme", failed(&run)).await,
+        Ok(Applied::First)
+    );
+    assert_eq!(
+        run.intake.publish("tenant-acme", failed(&run)).await,
+        Ok(Applied::Repeated)
+    );
+    let told = published(&mut receiver);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(format!("{told:?}").contains("WorkflowExecutionFailed"));
+    assert_eq!(recorded(&run).await.status, ExecutionStatus::Failed);
+}
+
+/// ITEM-695: the record could not be read back either, as when core stops
+/// after the write. The worker sends the end again, and it is told then.
+#[tokio::test]
+async fn an_end_that_was_written_and_not_told_is_told_when_it_is_sent_again() {
+    let calls = ["save_end", "find_by_id_for_tenant"];
+    let (run, times) =
+        sent_again_after_the_store_failed(&calls, failed, "WorkflowExecutionFailed").await;
+    assert_eq!(times, 1);
+    assert_eq!(trail(&run).await.len(), 1);
+    assert_eq!(recorded(&run).await.status, ExecutionStatus::Failed);
+}
+
+/// PostgreSQL holds no NUL character, and a step can print one: it is
+/// replaced where the event comes in, in values and in names.
+#[tokio::test]
+async fn a_nul_character_in_an_event_is_replaced_before_the_event_is_kept() {
+    let run = a_run().await;
+    let mut receiver = run.bus.subscribe();
+    for sent in [
+        event(
+            &run,
+            1,
+            "WorkflowStateExited",
+            json!({"state_name": "BUILD", "output": {"stdout": "a\0b", "tries": ["\0"]}}),
+        ),
+        event(
+            &run,
+            2,
+            "WorkflowExecutionFailed",
+            json!({"error": "no\0", "final_blackboard": {"k\0": "v\0"}}),
+        ),
+    ] {
+        assert_eq!(
+            run.intake.publish("tenant-acme", sent).await,
+            Ok(Applied::First)
+        );
+    }
+    let trail = trail(&run).await;
+    assert_eq!(
+        trail[0].1["output"],
+        json!({"stdout": "a\u{FFFD}b", "tries": ["\u{FFFD}"]})
+    );
+    assert_eq!(trail[1].1["error"], "no\u{FFFD}");
+    assert_eq!(
+        recorded(&run).await.blackboard.get("k\u{FFFD}"),
+        Some(&json!("v\u{FFFD}"))
+    );
+    let told = serde_json::to_string(&published(&mut receiver)).unwrap();
+    assert!(!told.contains("\\u0000"), "{told}");
 }
 
 /// Sent again, such an event would be wrong again: it is refused for good,

@@ -18,7 +18,9 @@
 //! 2. Update status to completed/failed
 //! 3. Write the end to the repository, only when the record has none yet:
 //!    the first end of a run stays
-//! 4. Publish the run's end, when this call wrote it
+//! 4. Publish the run's end, when this call wrote it. A write that answers an
+//!    error may have been kept all the same: the record is read back, and an
+//!    end that stands there is published
 //! 5. If had refinements: trigger Cortex pattern learning
 //!
 //! # Architecture
@@ -75,7 +77,8 @@ pub struct CompletedWorkflowExecution {
 pub trait CompleteWorkflowExecutionUseCase: Send + Sync {
     /// End a workflow execution of `tenant_id`. A run ends once: when its
     /// record already has an end, that end stays, nothing is published or
-    /// counted, and the answer names the end that stands.
+    /// counted, and the answer names the end that stands. On an error the end
+    /// may stand and not be told: whoever asks again sees to that.
     async fn complete_execution_for_tenant(
         &self,
         tenant_id: &TenantId,
@@ -120,6 +123,20 @@ impl StandardCompleteWorkflowExecutionUseCase {
             execution_repository,
             event_bus,
         }
+    }
+
+    /// Whether the run's record can be read and has ended as `status`.
+    async fn stands(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        status: &ExecutionStatus,
+    ) -> bool {
+        let record = self
+            .execution_repository
+            .find_by_id_for_tenant(tenant_id, execution_id)
+            .await;
+        matches!(record, Ok(Some(run)) if run.status == *status)
     }
 }
 
@@ -191,11 +208,25 @@ impl CompleteWorkflowExecutionUseCase for StandardCompleteWorkflowExecutionUseCa
         // Step 5: Write the end, unless the record has one already. Another
         // writer may have ended the run since step 2 read it, on this server
         // or on another, so the store decides in the write itself.
-        let wrote = self
+        let wrote = match self
             .execution_repository
             .save_end(tenant_id, &execution)
             .await
-            .context("Failed to persist execution to repository")?;
+        {
+            Ok(wrote) => wrote,
+            // The store may have kept the end and lost only its answer. Where
+            // another writer ended the run the same way meanwhile, the end is
+            // told twice, which does no harm; one never told would.
+            Err(error) => {
+                if !self
+                    .stands(tenant_id, execution_id, &execution.status)
+                    .await
+                {
+                    return Err(error).context("Failed to persist execution to repository");
+                }
+                true
+            }
+        };
         if !wrote {
             let Some(standing) = self
                 .execution_repository
@@ -671,9 +702,30 @@ pub(crate) mod tests {
     /// A store in which another writer ends the run just after this one has
     /// read it as still going: the time between a writer's look at the record
     /// and its write, in which a run's token is withdrawn over the network.
+    ///
+    /// It loses its connection once at each call named in `fails_at`, in that
+    /// order. An end is written before `save_end` fails: only its answer is
+    /// lost.
     pub(crate) struct EndedAfterTheRead {
         pub(crate) inner: InMemoryWorkflowExecutionRepository,
         pub(crate) other_end: std::sync::Mutex<Option<ExecutionStatus>>,
+        pub(crate) fails_at: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    impl EndedAfterTheRead {
+        fn reach(
+            &self,
+            call: &'static str,
+        ) -> Result<(), crate::domain::repository::RepositoryError> {
+            let mut fails_at = self.fails_at.lock().unwrap();
+            if fails_at.first() == Some(&call) {
+                fails_at.remove(0);
+                return Err(crate::domain::repository::RepositoryError::Database(
+                    "connection reset".to_string(),
+                ));
+            }
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -700,6 +752,16 @@ pub(crate) mod tests {
             execution: &WorkflowExecution,
         ) -> Result<bool, crate::domain::repository::RepositoryError> {
             self.inner.save_unfinished(tenant_id, execution).await
+        }
+
+        async fn save_end(
+            &self,
+            tenant_id: &TenantId,
+            execution: &WorkflowExecution,
+        ) -> Result<bool, crate::domain::repository::RepositoryError> {
+            let wrote = self.inner.save_end(tenant_id, execution).await?;
+            self.reach("save_end")?;
+            Ok(wrote)
         }
 
         async fn add_running_state(
@@ -736,6 +798,7 @@ pub(crate) mod tests {
             tenant_id: &TenantId,
             id: ExecutionId,
         ) -> Result<Option<WorkflowExecution>, crate::domain::repository::RepositoryError> {
+            self.reach("find_by_id_for_tenant")?;
             let read = self.inner.find_by_id_for_tenant(tenant_id, id).await?;
             let other_end = self.other_end.lock().unwrap().take();
             if let (Some(run), Some(status)) = (&read, other_end) {
@@ -855,6 +918,7 @@ pub(crate) mod tests {
         let repo = Arc::new(EndedAfterTheRead {
             inner: InMemoryWorkflowExecutionRepository::new(),
             other_end: std::sync::Mutex::new(Some(first)),
+            fails_at: std::sync::Mutex::default(),
         });
         let tenant_id = TenantId::consumer();
         let execution_id = seed_execution(&repo.inner, &tenant_id, "two-ends").await;

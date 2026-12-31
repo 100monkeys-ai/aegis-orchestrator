@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use uuid::Uuid;
 
+use super::complete_workflow_execution::tests::{seed_execution, EndedAfterTheRead};
 use super::ended_runs::{EndedRuns, EngineClose, EngineEnd, EngineRun, EngineRuns, UnfinishedRuns};
 use crate::domain::events::WorkflowEvent;
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
@@ -293,6 +294,73 @@ async fn a_run_the_engine_completed_is_completed_on_record_with_what_it_ended_wi
     world.ended.sweep().await;
     world.ended.sweep().await;
     assert!(events.try_recv().is_err(), "it ends once");
+}
+
+/// The run, as long as its record has no end.
+struct WhileUnfinished {
+    records: Arc<EndedAfterTheRead>,
+    tenant: TenantId,
+    run: ExecutionId,
+}
+
+#[async_trait]
+impl UnfinishedRuns for WhileUnfinished {
+    async fn unfinished(&self) -> anyhow::Result<Vec<Uuid>> {
+        let records = &self.records.inner;
+        let record = records
+            .find_by_id_for_tenant(&self.tenant, self.run)
+            .await?;
+        let goes_on = record.is_some_and(|run| run.status == ExecutionStatus::Running);
+        Ok(goes_on.then_some(self.run.0).into_iter().collect())
+    }
+}
+
+/// ITEM-695: the end of such a run was written, the answer to that was lost
+/// and the record could not be read back. The run is not unfinished any more,
+/// and nobody sends its end again: the next pass tells it, once.
+#[tokio::test]
+async fn an_end_that_was_written_and_not_told_is_told_in_the_next_pass() {
+    let tenant = TenantId::from_string("tenant-blue").unwrap();
+    let records = Arc::new(EndedAfterTheRead {
+        inner: InMemoryWorkflowExecutionRepository::new(),
+        other_end: std::sync::Mutex::default(),
+        fails_at: std::sync::Mutex::new(vec!["save_end", "find_by_id_for_tenant"]),
+    });
+    let run = seed_execution(&records.inner, &tenant, "lost-answer").await;
+    let bus = Arc::new(EventBus::new(16));
+    let mut events = bus.subscribe();
+    let engine = Arc::new(Engine::default());
+    engine.says(run, closed(EngineClose::Failed, Some("it did not pass")));
+    let ended = EndedRuns::new(
+        Arc::new(WhileUnfinished {
+            records: records.clone(),
+            tenant: tenant.clone(),
+            run,
+        }),
+        engine,
+        Arc::new(TemporalEventListener::new(bus.clone(), records.clone())),
+    );
+
+    ended.sweep().await;
+    ended.sweep().await;
+    let record = records.inner.find_by_id_for_tenant(&tenant, run).await;
+    assert_eq!(record.unwrap().unwrap().status, ExecutionStatus::Failed);
+    assert!(events.try_recv().is_err(), "its writer was told of an error");
+
+    ended.sweep().await;
+    match events.try_recv() {
+        Ok(DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionFailed {
+            execution_id,
+            reason,
+            ..
+        })) => {
+            assert_eq!(execution_id, run);
+            assert_eq!(reason, "it did not pass");
+        }
+        other => panic!("expected WorkflowExecutionFailed, got {other:?}"),
+    }
+    ended.sweep().await;
+    assert!(events.try_recv().is_err(), "it is told once");
 }
 
 /// What a reader is told of a run that was stopped from outside it.

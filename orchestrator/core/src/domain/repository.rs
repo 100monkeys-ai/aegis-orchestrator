@@ -1610,8 +1610,11 @@ pub trait WorkflowExecutionRepository: Send + Sync {
     /// Write the end of `execution` (completed, failed or cancelled), only
     /// when its record has none yet. `true` when this call wrote it; `false`
     /// when the record had already ended, which it leaves as it is. An end of
-    /// a workflow run is written here, and only the caller answered `true`
-    /// publishes it and counts it, so a run has one end and it is told once.
+    /// a workflow run is written here, and the caller answered `true`
+    /// publishes it and counts it, so a run has one end. On an error the end
+    /// may have been written: it is told when the record says so, by the
+    /// same call or by whoever asks again, so an end is told at least once
+    /// and a listener may hear it twice.
     /// The condition is part of the write itself, as in
     /// [`Self::save_unfinished`], which this is by default: several servers
     /// write, and a look at the record before the write does not hold them

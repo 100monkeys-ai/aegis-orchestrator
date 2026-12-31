@@ -292,6 +292,7 @@ mod tests {
         let runs = EndedAfterTheRead {
             inner: InMemoryWorkflowExecutionRepository::new(),
             other_end: Mutex::new(Some(ExecutionStatus::Cancelled)),
+            fails_at: Mutex::default(),
         };
         let tenant_id = TenantId::consumer();
         let run = seed_execution(&runs.inner, &tenant_id, "start-fails-late").await;
