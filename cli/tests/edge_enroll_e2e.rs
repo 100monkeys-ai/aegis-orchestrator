@@ -1080,6 +1080,95 @@ async fn a_refused_new_enrollment_leaves_the_host_enrolled_as_it_was() {
     );
 }
 
+/// Enroll the host at `state_dir` in `tenant` with `--force`: the controller
+/// issues a token for it, or gives `refusal`.
+async fn enroll_in(
+    stub: &ScriptedStub,
+    endpoint: &str,
+    state_dir: &Path,
+    tenant: &str,
+    refusal: Option<Status>,
+) -> anyhow::Result<()> {
+    stub.script_attest(Ok(AttestNodeResponse {
+        challenge_nonce: vec![8u8; 32],
+        challenge_id: Uuid::new_v4().to_string(),
+    }));
+    stub.script_challenge(match refusal {
+        Some(refusal) => Err(refusal),
+        None => Ok(ChallengeNodeResponse {
+            node_security_token: make_node_security_token(&Uuid::new_v4().to_string(), tenant),
+            expires_at: None,
+        }),
+    });
+    let token = make_enrollment_jwt("BEASTLY1", tenant, endpoint);
+    let mut args = enroll_args(token, state_dir);
+    args.flags.force = true;
+    enroll_run(args, OutputFormat::Text).await
+}
+
+/// A host that enrolls in another tenant shows a node id and a key that no
+/// tenant has seen. Until the controller has answered it keeps what it is
+/// enrolled with, so a refusal leaves it as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_enrollment_in_another_tenant_leaves_the_host_as_it_was() {
+    let stub = ScriptedStub::default();
+    let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    const HELD: [&str; 3] = ["node.key", "node.token", "aegis-config.yaml"];
+    let held = || HELD.map(|file| std::fs::read(dir.join(file)).expect(file));
+
+    try_to_enroll(&stub, &endpoint, dir, false, None)
+        .await
+        .expect("the first enrollment");
+    let before = held();
+    let (node_id, key) = (read_persisted_node_id(dir), held_key(dir));
+
+    let refusal = Status::failed_precondition("not here");
+    let refused = enroll_in(&stub, &endpoint, dir, "tenant-b", Some(refusal)).await;
+    let refused = format!("{:#}", refused.expect_err("a refusal"));
+    assert!(refused.contains("not here"), "{refused}");
+    assert!(held() == before, "the host changed");
+    let shown_id = stub.snapshot().last_attest_node_id.expect("a node id");
+    assert_ne!(shown_id, node_id, "the node id of the other tenant");
+    assert_ne!(shown_key(&stub), key, "the key of the other tenant");
+
+    enroll_in(&stub, &endpoint, dir, "tenant-b", None)
+        .await
+        .expect("the next try");
+    assert_ne!(read_persisted_node_id(dir), node_id);
+    assert_ne!(held_key(dir), key);
+    assert_eq!(shown_key(&stub), held_key(dir));
+    assert_eq!(read_persisted_tenant_id(dir).as_deref(), Some("tenant-b"));
+}
+
+/// The key of a rotation that was not confirmed belongs to the tenant the host
+/// was enrolled in. The host does not show it to another tenant, and does not
+/// keep it once it is enrolled there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_enrolls_in_another_tenant_leaves_its_unconfirmed_key_behind() {
+    let stub = ScriptedStub::default();
+    let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+
+    try_to_enroll(&stub, &endpoint, dir, false, None)
+        .await
+        .expect("the first enrollment");
+    let key = held_key(dir);
+    let next = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    std::fs::write(dir.join("node.key.next"), next.to_bytes()).expect("node.key.next");
+
+    enroll_in(&stub, &endpoint, dir, "tenant-b", None)
+        .await
+        .expect("the enrollment");
+    let shown = shown_key(&stub);
+    assert_ne!(shown, next.verifying_key().to_bytes().to_vec());
+    assert_ne!(shown, key);
+    assert_eq!(held_key(dir), shown);
+    assert!(!dir.join("node.key.next").exists());
+}
+
 /// Enroll the host at `state_dir` once: the controller issues a token, or
 /// gives `refusal`.
 async fn try_to_enroll(
@@ -1532,10 +1621,12 @@ async fn enroll_replaces_tenant_id_on_reenroll_idempotently() {
         Some("tenant-a")
     );
 
-    // Run 2 — same state-dir, --force, tenant-b. The minted node_id must
-    // survive (covered by enroll_persisted_node_id_survives_reenroll) AND
-    // the persisted tenant_id must now be tenant-b — not tenant-a, not
-    // appended-as-list, not null.
+    let node_id_1 = read_persisted_node_id(tmp.path());
+    let key_1 = held_key(tmp.path());
+
+    // Run 2: the same state directory, `--force`, tenant-b. A node id and a
+    // key belong to one tenant, so the host enrolls there as a new node, and
+    // the persisted tenant_id is tenant-b: not tenant-a, not a list, not null.
     let issued_2 = make_node_security_token(&Uuid::new_v4().to_string(), "tenant-b");
     stub.script_attest(Ok(AttestNodeResponse {
         challenge_nonce: vec![22u8; 32],
@@ -1557,6 +1648,16 @@ async fn enroll_replaces_tenant_id_on_reenroll_idempotently() {
         Some("tenant-b"),
         "re-enroll must replace tenant_id with the new tid"
     );
+    let node_id_2 = read_persisted_node_id(tmp.path());
+    assert_ne!(node_id_2, node_id_1, "another tenant, another node id");
+    let wire = stub.snapshot();
+    assert_eq!(wire.last_attest_node_id.as_deref(), Some(node_id_2.as_str()));
+    assert_eq!(
+        wire.last_challenge_node_id.as_deref(),
+        Some(node_id_2.as_str())
+    );
+    assert_ne!(held_key(tmp.path()), key_1, "another tenant, another key");
+    assert_eq!(shown_key(&stub), held_key(tmp.path()));
 
     // Sanity: the YAML must remain parseable (no append-as-text or
     // duplicate-key corruption).

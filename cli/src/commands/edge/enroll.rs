@@ -34,7 +34,8 @@ pub struct EnrollArgs {
     #[arg(long)]
     pub non_interactive: bool,
     /// Enroll again: write a new config, and keep the node id and the key. A
-    /// key that cannot be used is replaced.
+    /// key that cannot be used is replaced. With a token of another tenant the
+    /// host enrolls there as a new node, with a new node id and a new key.
     #[arg(long)]
     pub force: bool,
     /// Assume Reuse for every conflict (errors if a Reuse decision is unsafe).
@@ -151,7 +152,7 @@ pub async fn enroll_with(
         Some(super::keys::hold(&resolved_state_dir).await?)
     };
 
-    run_bootstrap(plan, &policy, bootstrap_output, enrollment_jwt).await?;
+    let new_node = run_bootstrap(plan, &policy, bootstrap_output, enrollment_jwt).await?;
 
     // --dry-run terminates before the wire flow per BootstrapPolicy contract.
     if policy.dry_run {
@@ -198,10 +199,20 @@ pub async fn enroll_with(
     // Steps 2-4 (wire): AttestNode → ChallengeNode → persist NodeSecurityToken.
     // A host that is enrolled already (`--force`) stores its new config once
     // the answer has passed every check: until then it stays as it was.
-    let replaces = node_token_path.exists();
-    let held_key =
-        grpc::load_signing_key(&resolved_state_dir).context("load node.key after bootstrap")?;
-    let next_key = super::keys::next_key(&resolved_state_dir)?;
+    // So does a host that enrolls in another tenant, with its new node id and
+    // its new key.
+    let replaces = node_token_path.exists() || new_node.is_some();
+    let (new_node_id, held_key, next_key) = match new_node {
+        // No tenant has seen this key or this node id. The key of a rotation
+        // that was not confirmed belongs to the tenant the host was enrolled
+        // in, so it is not shown; it is removed below with every other.
+        Some(new) => (Some(new.node_id), new.key, None),
+        None => (
+            None,
+            grpc::load_signing_key(&resolved_state_dir).context("load node.key after bootstrap")?,
+            super::keys::next_key(&resolved_state_dir)?,
+        ),
+    };
 
     // The cep claim of the enrollment JWT pins which controller to dial.
     // The bootstrap step already validated the JWT is well-formed; we
@@ -213,10 +224,13 @@ pub async fn enroll_with(
     // persisted in `aegis-config.yaml` (`spec.node.id`). It is decoupled
     // from the enrollment JWT's `sub` claim (which is operator display
     // metadata, e.g. "BEASTLY1"). Loading from config also pins the
-    // persistence contract: a re-enroll on the same host re-uses the same
-    // node_id rather than minting a new one.
-    let node_id = grpc::load_node_id_from_config(&resolved_state_dir)
-        .context("read minted node_id from aegis-config.yaml after bootstrap")?;
+    // persistence contract: a re-enroll on the same host, in the same tenant,
+    // re-uses the same node_id rather than minting a new one.
+    let node_id = match new_node_id {
+        Some(node_id) => node_id,
+        None => grpc::load_node_id_from_config(&resolved_state_dir)
+            .context("read minted node_id from aegis-config.yaml after bootstrap")?,
+    };
 
     // A rotation may not be confirmed yet: then the controller may know this
     // host by either key. The newer one is shown first, so that a key that was

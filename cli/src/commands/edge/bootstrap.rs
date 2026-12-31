@@ -177,12 +177,23 @@ pub(crate) fn resolve_conflict(
     }
 }
 
+/// What a host enrolls with as a new node: its config names another tenant
+/// than its token is for, and a node id and a key belong to one tenant.
+/// Neither is stored before the controller's answer has passed every check;
+/// until then the host keeps the key, the token and the config it has.
+pub struct NewNode {
+    pub node_id: String,
+    pub key: ed25519_dalek::SigningKey,
+}
+
+/// Prepare the local state for the handshake. `Some`: the host enrolls as a
+/// new node, with what the answer holds and not with what is on disk.
 pub async fn run_bootstrap(
     plan: BootstrapPlan,
     policy: &BootstrapPolicy,
     output: OutputFormat,
     token: &str,
-) -> Result<()> {
+) -> Result<Option<NewNode>> {
     if policy.dry_run {
         match output {
             OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&plan)?),
@@ -195,12 +206,43 @@ pub async fn run_bootstrap(
                 }
             }
         }
-        return Ok(());
+        return Ok(None);
+    }
+
+    // A node id and a key belong to one tenant. A host whose config names
+    // another tenant than the token is for enrolls there as a new node, and
+    // only when `--force` says so. Asked before anything is written.
+    let cfg_path = plan.state_dir.join("aegis-config.yaml");
+    let moves = moves_to_another_tenant(&cfg_path, token);
+    if let Some((from, to)) = &moves {
+        anyhow::ensure!(
+            policy.force && !policy.keep_existing,
+            "this host's aegis-config.yaml names tenant '{from}', and the enrollment token is \
+             for tenant '{to}'; pass --force, without --keep-existing, to enroll it there as a \
+             new node, with a new node id and a new key"
+        );
     }
 
     fs::create_dir_all(&plan.state_dir)
         .with_context(|| format!("create state dir {}", plan.state_dir.display()))?;
     set_dir_perms(&plan.state_dir, 0o700)?;
+
+    if let Some((from, to)) = moves {
+        // The host keeps its key, its token and its config until the
+        // controller has answered (`enroll_with`), so a refusal leaves it as
+        // it was. Only the enrollment token is stored, as at every try.
+        let token_path = plan.state_dir.join("enrollment.jwt");
+        super::grpc::atomic_write_secret(&token_path, token.as_bytes())?;
+        eprintln!(
+            "aegis edge: this host's config names tenant '{from}'. It enrolls in tenant '{to}' \
+             as a new node, with a new node id and a new key."
+        );
+        say_bootstrapped(&plan, output);
+        return Ok(Some(NewNode {
+            node_id: uuid::Uuid::new_v4().to_string(),
+            key: super::grpc::generate_signing_key(),
+        }));
+    }
 
     // Without a node.token this host is not enrolled: a key or a config here
     // was left by a try that did not finish, and this one goes on with it.
@@ -241,9 +283,9 @@ pub async fn run_bootstrap(
     // here at first enrollment and persisted in `aegis-config.yaml`
     // `spec.node.id`. On re-enroll (config exists + reuse path) we read the
     // existing UUID back so the daemon keeps the same identity across
-    // re-enrollments. The enrollment JWT's `sub` claim is operator display
+    // re-enrollments in one tenant; a host that enrolls in another tenant
+    // has left above. The enrollment JWT's `sub` claim is operator display
     // metadata and is NEVER used as `node_id`.
-    let cfg_path = plan.state_dir.join("aegis-config.yaml");
     let existing_node_id = if cfg_path.exists() {
         read_node_id_from_config(&cfg_path).unwrap_or_default()
     } else {
@@ -301,6 +343,12 @@ pub async fn run_bootstrap(
         )?;
     }
 
+    say_bootstrapped(&plan, output);
+    Ok(None)
+}
+
+/// Say that the local state is ready for the handshake.
+fn say_bootstrapped(plan: &BootstrapPlan, output: OutputFormat) {
     match output {
         OutputFormat::Json => {
             println!(
@@ -318,7 +366,6 @@ pub async fn run_bootstrap(
             println!("  controller_endpoint: {}", plan.controller_endpoint);
         }
     }
-    Ok(())
 }
 
 /// Write a config from the template, for `node_id` at the controller
@@ -419,6 +466,44 @@ fn read_node_id_from_config(cfg_path: &Path) -> Option<String> {
     }
     uuid::Uuid::parse_str(&id).ok()?;
     Some(id)
+}
+
+/// The tenant the config at `cfg_path` names and the one `token` is for, when
+/// both are known and they differ. A config that names none, as one written
+/// before the first handshake, and a token without a `tid` claim count as no
+/// change: the controller then decides, as it does for every enrollment.
+fn moves_to_another_tenant(cfg_path: &Path, token: &str) -> Option<(String, String)> {
+    let from = read_tenant_id_from_config(cfg_path)?;
+    let to = extract_tid_claim(token)?;
+    (from != to).then_some((from, to))
+}
+
+/// `spec.cluster.edge.tenant_id` of the config at `cfg_path`, which the last
+/// handshake that passed wrote there.
+fn read_tenant_id_from_config(cfg_path: &Path) -> Option<String> {
+    let body = fs::read_to_string(cfg_path).ok()?;
+    let doc: serde_yaml::Value = serde_yaml::from_str(&body).ok()?;
+    let tenant = doc
+        .get("spec")?
+        .get("cluster")?
+        .get("edge")?
+        .get("tenant_id")?
+        .as_str()?
+        .trim()
+        .to_string();
+    (!tenant.is_empty()).then_some(tenant)
+}
+
+/// The `tid` claim of an enrollment token, if it has one. The handshake is
+/// where a token without it is refused.
+fn extract_tid_claim(token: &str) -> Option<String> {
+    let claims = token.split('.').nth(1)?;
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(claims)
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&claims).ok()?;
+    let tenant = claims.get("tid")?.as_str()?.trim().to_string();
+    (!tenant.is_empty()).then_some(tenant)
 }
 
 /// Render a list of strings as a YAML flow-sequence (e.g. `["a", "b"]`).
@@ -528,7 +613,7 @@ mod policy_tests {
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(run_bootstrap(plan, &policy, OutputFormat::Text, token))
+        rt.block_on(run_bootstrap(plan, &policy, OutputFormat::Text, token)).map(|_| ())
     }
 
     #[test]
@@ -630,6 +715,99 @@ mod policy_tests {
             msg.contains("does not") && msg.contains("match") && msg.contains("endpoint"),
             "error must name the endpoint mismatch: {msg}"
         );
+    }
+
+    /// A token for `tenant` at the controller `cep`.
+    fn make_token_for_tenant(cep: &str, tenant: &str) -> String {
+        let encode = |part: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(part);
+        let claims = format!("{{\"cep\":\"{cep}\",\"tid\":\"{tenant}\"}}");
+        format!(
+            "{}.{}.{}",
+            encode(b"{}"),
+            encode(claims.as_bytes()),
+            encode(b"sig")
+        )
+    }
+
+    const CONTROLLER: &str = "controller.example:443";
+    const PRIOR_NODE_ID: &str = "7f1c2b9e-52f4-4b54-9d0c-1f6a3e1f0a11";
+
+    /// A host with a key and the node id [`PRIOR_NODE_ID`], whose config names
+    /// `tenant`. With `enrolled` it has a node token too.
+    fn write_host_of_tenant(dir: &Path, tenant: &str, enrolled: bool) {
+        write_existing_key(dir, &[7u8; 32]);
+        let body = format!(
+            "spec:\n  node:\n    id: \"{PRIOR_NODE_ID}\"\n  cluster:\n    controller:\n      endpoint: \"{CONTROLLER}\"\n    edge:\n      tenant_id: \"{tenant}\"\n"
+        );
+        fs::write(dir.join("aegis-config.yaml"), body).unwrap();
+        if enrolled {
+            fs::write(dir.join("node.token"), "token").unwrap();
+        }
+    }
+
+    /// A node id and a key belong to one tenant, so a host is not kept as it
+    /// is for a token of another tenant.
+    #[test]
+    fn keep_existing_errors_when_the_token_names_another_tenant() {
+        for enrolled in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            write_host_of_tenant(dir, "tenant-a", enrolled);
+            let before = fs::read(dir.join("aegis-config.yaml")).unwrap();
+            let policy = BootstrapPolicy {
+                keep_existing: true,
+                ..Default::default()
+            };
+            let token = make_token_for_tenant(CONTROLLER, "tenant-b");
+            let err = run_with_policy(dir, policy, &token).expect_err("another tenant");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("tenant-a") && msg.contains("tenant-b") && msg.contains("--force"),
+                "{msg}"
+            );
+            assert_eq!(fs::read(dir.join("aegis-config.yaml")).unwrap(), before);
+            assert_eq!(fs::read(dir.join("node.key")).unwrap(), [7u8; 32]);
+            assert!(!dir.join("enrollment.jwt").exists(), "the token was stored");
+        }
+    }
+
+    #[test]
+    fn keep_existing_keeps_a_host_for_a_token_of_its_own_tenant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_host_of_tenant(dir, "tenant-a", true);
+        let before = fs::read(dir.join("aegis-config.yaml")).unwrap();
+        let policy = BootstrapPolicy {
+            keep_existing: true,
+            ..Default::default()
+        };
+        let token = make_token_for_tenant(CONTROLLER, "tenant-a");
+        run_with_policy(dir, policy, &token).expect("its own tenant");
+        assert_eq!(fs::read(dir.join("aegis-config.yaml")).unwrap(), before);
+    }
+
+    /// `--force` enrolls the host in the other tenant. Until the controller has
+    /// answered, the host keeps the key and the config it has.
+    #[test]
+    fn force_into_another_tenant_replaces_nothing_before_the_controller_answers() {
+        for enrolled in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            write_host_of_tenant(dir, "tenant-a", enrolled);
+            let before = fs::read(dir.join("aegis-config.yaml")).unwrap();
+            let policy = BootstrapPolicy {
+                force: true,
+                ..Default::default()
+            };
+            let token = make_token_for_tenant(CONTROLLER, "tenant-b");
+            run_with_policy(dir, policy, &token).expect("--force enrolls it there");
+            assert_eq!(fs::read(dir.join("aegis-config.yaml")).unwrap(), before);
+            assert_eq!(fs::read(dir.join("node.key")).unwrap(), [7u8; 32]);
+            assert_eq!(
+                fs::read_to_string(dir.join("enrollment.jwt")).unwrap(),
+                token
+            );
+        }
     }
 
     #[test]
