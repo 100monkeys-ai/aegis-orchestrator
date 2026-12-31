@@ -547,6 +547,90 @@ fn the_deploy_job_waits_for_no_model_image() {
     assert!(seen.len() > 2, "the deploy job needs nothing: {seen:?}");
 }
 
+fn pipeline() -> serde_yaml::Value {
+    serde_yaml::from_str(
+        &std::fs::read_to_string(repo_root().join(".github/workflows/pipeline.yml")).unwrap(),
+    )
+    .unwrap()
+}
+
+/// The jobs whose steps push an image built from `dockerfile`.
+fn publishers_of(pipeline: &serde_yaml::Value, dockerfile: &str) -> Vec<String> {
+    let mut jobs = Vec::new();
+    for (name, job) in pipeline["jobs"].as_mapping().unwrap() {
+        for step in job["steps"].as_sequence().into_iter().flatten() {
+            let run = step["run"].as_str().unwrap_or_default();
+            if run.contains(dockerfile) && run.contains("podman push") {
+                jobs.push(name.as_str().unwrap().to_string());
+            }
+        }
+    }
+    jobs
+}
+
+/// PgBouncer's image is named by digest where it is used, so a deploy of the
+/// core never uses the one its own run pushes and does not wait for it (zaru
+/// ITEM-1893). The document renderer's and the git step's are named by their
+/// version's tag, so a core that names a new version is deployed only once
+/// that image is there.
+#[test]
+fn the_deploy_job_waits_for_the_images_named_by_tag_and_no_other() {
+    let pipeline = pipeline();
+    let needs = pipeline["jobs"]["deploy"]["needs"].as_sequence().unwrap();
+    let waits_for = |jobs: &[String]| {
+        assert_eq!(jobs.len(), 1, "published once: {jobs:?}");
+        needs
+            .iter()
+            .any(|need| need.as_str() == Some(jobs[0].as_str()))
+    };
+    for (dockerfile, waits) in [
+        ("docker/Dockerfile.pgbouncer", false),
+        ("docker/Dockerfile.document-renderer", true),
+        ("docker/Dockerfile.git", true),
+    ] {
+        let jobs = publishers_of(&pipeline, dockerfile);
+        assert_eq!(waits_for(&jobs), waits, "{dockerfile}, pushed by {jobs:?}");
+    }
+}
+
+/// The Test job's services start beside the build of the tests, which takes
+/// ten minutes, and are waited for before a test runs (zaru ITEM-1893).
+#[test]
+fn the_test_jobs_services_start_while_the_tests_compile() {
+    let pipeline = pipeline();
+    let steps = pipeline["jobs"]["test"]["steps"].as_sequence().unwrap();
+    let position = |name: &str| {
+        steps
+            .iter()
+            .position(|step| step["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("the Test job has no step {name:?}"))
+    };
+    let build = position("Build the tests");
+    let mut waited: Vec<String> = Vec::new();
+    for (step, name) in [
+        ("Start Keycloak", "keycloak"),
+        ("Start PgBouncer", "pgbouncer"),
+        ("Start SeaweedFS", "seaweedfs"),
+    ] {
+        let at = position(step);
+        assert!(at < build, "{step} comes after the build");
+        let shell = steps[at]["shell"].as_str().unwrap_or_default();
+        let wanted = format!("scripts/ci/in-background.sh start {name} {{0}}");
+        assert!(
+            shell.ends_with(&wanted),
+            "{step} holds up the build: shell {shell:?}"
+        );
+        waited.push(name.to_string());
+    }
+    let wait = position("Wait for the services");
+    assert!(build < wait && wait < position("Run tests"));
+    let wanted = format!("scripts/ci/in-background.sh wait {}", waited.join(" "));
+    assert_eq!(
+        steps[wait]["run"].as_str().map(str::trim),
+        Some(wanted.as_str())
+    );
+}
+
 /// G1, M4: the whisper image is a CPU build whose base is pinned by digest and
 /// whose engine source and weights are checked by `sha256sum -c`.
 #[test]

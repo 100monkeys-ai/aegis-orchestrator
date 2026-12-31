@@ -31,6 +31,14 @@
 //! - **Layer:** Interface / Presentation Layer
 //! - **Purpose:** Implements internal responsibilities for main
 
+use aegis_orchestrator::commands::auth::AuthCommand;
+use aegis_orchestrator::commands::{
+    AgentCommand, ConfigCommand, CredentialCommand, DaemonCommand, DownArgs, FuseDaemonCommand,
+    InitArgs, NodeCommand, RestartArgs, SecretCommand, StatusArgs, TaskCommand, UninstallArgs,
+    UpArgs, WorkflowCommand,
+};
+use aegis_orchestrator::output::{structured_output_unsupported, OutputFormat};
+use aegis_orchestrator::{auth, commands, daemon};
 use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -40,21 +48,8 @@ use std::path::PathBuf;
 use tracing::{info, warn};
 use tracing_subscriber::{filter::FilterExt, layer::SubscriberExt, util::SubscriberInitExt, Layer};
 
-mod auth;
-mod commands;
-mod daemon;
 mod log_export;
 mod low_ports;
-mod output;
-mod util;
-
-use commands::auth::AuthCommand;
-use commands::{
-    AgentCommand, ConfigCommand, CredentialCommand, DaemonCommand, DownArgs, FuseDaemonCommand,
-    InitArgs, NodeCommand, RestartArgs, SecretCommand, StatusArgs, TaskCommand, UninstallArgs,
-    UpArgs, WorkflowCommand,
-};
-use output::{structured_output_unsupported, OutputFormat};
 
 /// AEGIS Agent Host - Enable autonomous agent execution
 #[derive(Parser)]
@@ -500,13 +495,44 @@ async fn run() -> Result<()> {
     res
 }
 
+/// `filter` with this package's modules held to the level it gave them while
+/// they were compiled into the binary, as `aegis::…`. They are the library's
+/// now, `aegis_orchestrator::…`, and a filter written for the core's crates,
+/// as the deployment's `info,aegis_orchestrator=debug` is, matches by prefix
+/// and would turn them to debug too. A longer name in the filter still wins.
+fn with_own_modules_level(filter: &str) -> String {
+    use tracing::level_filters::LevelFilter;
+
+    if filter.trim().is_empty() {
+        return "error".to_string();
+    }
+    let mut default = "error";
+    let mut own = None;
+    for directive in filter.split(',').map(str::trim) {
+        match directive.split_once('=') {
+            Some(("aegis", level)) => own = Some(level),
+            None if directive == "aegis" => own = Some("trace"),
+            None if directive.parse::<LevelFilter>().is_ok() => default = directive,
+            _ => {}
+        }
+    }
+    format!("{filter},aegis_orchestrator::={}", own.unwrap_or(default))
+}
+
 /// Initialize tracing subscriber for logging
 fn init_logging(level: &str, node: &NodeConfigManifest) -> Result<Option<SdkLoggerProvider>> {
     // Each layer carries its own filter, so the database timing layer sees
     // sqlx's TRACE timings that the log output and its export leave out.
     let log_filter = || {
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .or_else(|_| tracing_subscriber::EnvFilter::try_new(level))
+        std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV)
+            .ok()
+            .and_then(|filter| {
+                tracing_subscriber::EnvFilter::try_new(with_own_modules_level(&filter)).ok()
+            })
+            .map_or_else(
+                || tracing_subscriber::EnvFilter::try_new(with_own_modules_level(level)),
+                Ok,
+            )
             .context("Failed to create log filter")
     };
 
@@ -547,6 +573,73 @@ fn init_logging(level: &str, node: &NodeConfigManifest) -> Result<Option<SdkLogg
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    /// The deployment's filter turns the core to debug and leaves the daemon's
+    /// own modules at info, as it did while they were the binary's; `aegis=`
+    /// and a module's full name still reach them.
+    #[test]
+    fn a_filter_for_the_core_leaves_the_daemons_level_as_it_was() {
+        assert_eq!(
+            with_own_modules_level("info,aegis_orchestrator=debug"),
+            "info,aegis_orchestrator=debug,aegis_orchestrator::=info"
+        );
+        assert_eq!(
+            with_own_modules_level("warn,aegis=trace"),
+            "warn,aegis=trace,aegis_orchestrator::=trace"
+        );
+        assert_eq!(
+            with_own_modules_level("debug"),
+            "debug,aegis_orchestrator::=debug"
+        );
+        assert_eq!(with_own_modules_level(""), "error");
+
+        let enabled = |filter: &str| {
+            let filter =
+                tracing_subscriber::EnvFilter::try_new(with_own_modules_level(filter)).unwrap();
+            let subscriber = tracing_subscriber::registry().with(filter);
+            tracing::subscriber::with_default(subscriber, || {
+                use tracing::{enabled, Level};
+                [
+                    enabled!(target: "aegis_orchestrator_core::domain", Level::DEBUG),
+                    enabled!(target: "aegis_orchestrator::daemon::server", Level::DEBUG),
+                    enabled!(target: "aegis_orchestrator::daemon::server", Level::INFO),
+                ]
+            })
+        };
+        assert_eq!(
+            enabled("info,aegis_orchestrator=debug"),
+            [true, false, true]
+        );
+        assert_eq!(
+            enabled("info,aegis_orchestrator::daemon=debug"),
+            [false, true, true]
+        );
+    }
+
+    /// The library's modules are used from the library. Declared here as well,
+    /// they were compiled a second time into this binary, and their thousand
+    /// tests ran a second time, on every pipeline run (zaru ITEM-1893).
+    #[test]
+    fn the_binary_declares_no_module_of_the_library() {
+        let modules = |source: &'static str| -> Vec<&'static str> {
+            source
+                .lines()
+                .filter_map(|line| {
+                    line.strip_prefix("pub ")
+                        .unwrap_or(line)
+                        .strip_prefix("mod ")?
+                        .strip_suffix(';')
+                })
+                .collect()
+        };
+        let library = modules(include_str!("lib.rs"));
+        assert!(library.contains(&"daemon"), "lib.rs declares {library:?}");
+        let twice: Vec<_> = modules(include_str!("main.rs"))
+            .into_iter()
+            .filter(|module| library.contains(module))
+            .collect();
+        assert!(twice.is_empty(), "compiled twice: {twice:?}");
+    }
 
     /// A spoke's SSH port is `--ssh-port`, never the global `--port` (the
     /// API's port): `--port 22` once sent the CLI to the API on port 22.

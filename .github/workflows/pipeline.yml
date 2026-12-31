@@ -168,7 +168,10 @@ jobs:
           du -sh aegis-orchestrator/target ~/.cargo ~/.rustup 2>/dev/null || true
           docker system df 2>/dev/null || true
 
+      # In the background, as PgBouncer and SeaweedFS below: they start while
+      # the tests compile, and `Wait for the services` waits for them.
       - name: Start Keycloak
+        shell: bash aegis-orchestrator/scripts/ci/in-background.sh start keycloak {0}
         run: |
           docker run -d --name aegis-test-keycloak -p 127.0.0.1:18080:8080 \
             -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
@@ -193,6 +196,7 @@ jobs:
       # tests (cli/src/daemon/pool_round_trips_tests.rs) connect to that
       # first address only.
       - name: Start PgBouncer
+        shell: bash aegis-orchestrator/scripts/ci/in-background.sh start pgbouncer {0}
         run: |
           docker build -q -t aegis-pgbouncer -f aegis-orchestrator/docker/Dockerfile.pgbouncer aegis-orchestrator/docker
           docker run -d --name aegis-test-pgbouncer --network host \
@@ -205,6 +209,14 @@ jobs:
           done
           docker logs --tail 50 aegis-test-pgbouncer
           exit 1
+
+      # SeaweedFS 4.55 as the deployment runs it, two filers on one
+      # PostgreSQL store, for the write-back queue's live tests (ADR-036
+      # Updates, storage step 4).
+      - name: Start SeaweedFS
+        working-directory: aegis-orchestrator
+        shell: bash scripts/ci/in-background.sh start seaweedfs {0}
+        run: scripts/ci/start-seaweedfs.sh docker 127.0.0.1 5432
 
       # The git step's image (docker/Dockerfile.git), built here under the
       # reference the core names (EphemeralCliEngine::DEFAULT_IMAGE), so the
@@ -245,12 +257,10 @@ jobs:
             echo "::error::$((free_kb / 1024 / 1024))G free after building the tests; at least 20G must remain"
             exit 1
           fi
-      # SeaweedFS 4.55 as the deployment runs it, two filers on one
-      # PostgreSQL store, for the write-back queue's live tests (ADR-036
-      # Updates, storage step 4).
-      - name: Start SeaweedFS
+
+      - name: Wait for the services
         working-directory: aegis-orchestrator
-        run: scripts/ci/start-seaweedfs.sh docker 127.0.0.1 5432
+        run: scripts/ci/in-background.sh wait keycloak pgbouncer seaweedfs
 
       # Rootless Podman's Docker-compatible API, for the network layer's
       # runtime isolation tests (AEGIS ADR-169 D8), which run on Docker and
@@ -424,7 +434,18 @@ jobs:
           # reports when it serves itself as an edge daemon release
           # (GET /v1/edge/daemon-releases/self; ADR-157 D10).
           AEGIS_BUILD_COMMIT: ${{ github.sha }}
-        run: scripts/ci/say-why.sh compiler "Build release binary" cargo build --release --bin aegis --locked
+        # --timings: what each crate took, kept with the run. The log names
+        # only when a crate started.
+        run: scripts/ci/say-why.sh compiler "Build release binary" cargo build --release --bin aegis --locked --timings
+
+      - name: Upload the build's timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aegis-release-timings
+          path: aegis-orchestrator/target/cargo-timings/cargo-timing.html
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload release binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -539,28 +560,6 @@ jobs:
           podman push "${RENDERER_IMAGE}:${version_tag}"
           podman push "${RENDERER_IMAGE}:sha-${GITHUB_SHA::7}"
 
-      # PgBouncer (docker/Dockerfile.pgbouncer), the image the deployment's
-      # database pod runs in place of Docker Hub's edoburu/pgbouncer. Its
-      # version tag is read from the Dockerfile's PGBOUNCER_VERSION; the pod
-      # names the digest this push gives.
-      - name: Build and push PgBouncer image
-        env:
-          PGBOUNCER_IMAGE: ${{ env.REGISTRY }}/100monkeys-ai/aegis-pgbouncer
-        run: |
-          dockerfile=aegis-orchestrator/docker/Dockerfile.pgbouncer
-          version="$(sed -n 's/^ARG PGBOUNCER_VERSION=//p' "$dockerfile")"
-          if [ -z "$version" ]; then
-            echo "::error::$dockerfile names no PGBOUNCER_VERSION"
-            exit 1
-          fi
-          podman build \
-            -f "$dockerfile" \
-            -t "${PGBOUNCER_IMAGE}:pgbouncer-${version}" \
-            -t "${PGBOUNCER_IMAGE}:sha-${GITHUB_SHA::7}" \
-            aegis-orchestrator/docker
-          podman push "${PGBOUNCER_IMAGE}:pgbouncer-${version}"
-          podman push "${PGBOUNCER_IMAGE}:sha-${GITHUB_SHA::7}"
-
       # The git step's image (docker/Dockerfile.git), in place of Docker
       # Hub's alpine/git. Its version tag is read from the Dockerfile's
       # GIT_VERSION; the core's EphemeralCliEngine::DEFAULT_IMAGE names the
@@ -597,10 +596,11 @@ jobs:
           podman push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$MINOR
           podman push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$MAJOR
 
-  # The model images, apart from Build & Publish: the core's deploy uses none of
-  # them (the runtime registry names each by digest), and their weights come
-  # from another host, so a failed transfer there turns this job red and holds
-  # up no deploy.
+  # The images the core's deploy uses none of, apart from Build & Publish:
+  # whatever uses PgBouncer's or a model's names it by digest. So the deploy
+  # waits for none of them, and the model images' weights, which come from
+  # another host, hold up no deploy when a transfer fails; that turns this job
+  # red. They are last, so that PgBouncer's is pushed whatever they do.
   model-images:
     name: Model images
     needs: [fmt, clippy, test, doc, shell, build]
@@ -626,6 +626,28 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # PgBouncer (docker/Dockerfile.pgbouncer), the image the deployment's
+      # database pod runs in place of Docker Hub's edoburu/pgbouncer. Its
+      # version tag is read from the Dockerfile's PGBOUNCER_VERSION; the pod
+      # names the digest this push gives.
+      - name: Build and push PgBouncer image
+        env:
+          PGBOUNCER_IMAGE: ${{ env.REGISTRY }}/100monkeys-ai/aegis-pgbouncer
+        run: |
+          dockerfile=aegis-orchestrator/docker/Dockerfile.pgbouncer
+          version="$(sed -n 's/^ARG PGBOUNCER_VERSION=//p' "$dockerfile")"
+          if [ -z "$version" ]; then
+            echo "::error::$dockerfile names no PGBOUNCER_VERSION"
+            exit 1
+          fi
+          podman build \
+            -f "$dockerfile" \
+            -t "${PGBOUNCER_IMAGE}:pgbouncer-${version}" \
+            -t "${PGBOUNCER_IMAGE}:sha-${GITHUB_SHA::7}" \
+            aegis-orchestrator/docker
+          podman push "${PGBOUNCER_IMAGE}:pgbouncer-${version}"
+          podman push "${PGBOUNCER_IMAGE}:sha-${GITHUB_SHA::7}"
 
       # The speech-to-text model image (docker/Dockerfile.model-whisper), the
       # image a model step naming "model:speech-to-text/whisper-base" runs. Its
@@ -742,17 +764,17 @@ jobs:
           gh workflow run deploy-pod.yml --repo "$DEPLOY_REPO" --ref main \
             -f pod="$POD" -f image="$IMAGE" -f sha="$SOURCE_SHA"
           id=""
-          for _ in $(seq 1 30); do
+          for _ in $(seq 1 100); do
             id="$(gh run list --repo "$DEPLOY_REPO" --workflow deploy-pod.yml \
               --event workflow_dispatch --created ">=${started}" --limit 50 \
               --json databaseId,displayTitle \
               --jq "map(select(.displayTitle == \"${title}\")) | max_by(.databaseId) | .databaseId // empty")"
             [ -n "$id" ] && break
-            sleep 10
+            sleep 3
           done
           if [ -z "$id" ]; then
             echo "::error::no deploy-pod run named '${title}' appeared in ${DEPLOY_REPO} within 300 s"
             exit 1
           fi
           echo "deploy-pod run ${id}: https://github.com/${DEPLOY_REPO}/actions/runs/${id}"
-          gh run watch "$id" --repo "$DEPLOY_REPO" --exit-status --interval 15
+          gh run watch "$id" --repo "$DEPLOY_REPO" --exit-status --interval 5
