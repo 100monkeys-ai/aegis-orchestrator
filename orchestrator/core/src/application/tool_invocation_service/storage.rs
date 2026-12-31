@@ -616,10 +616,12 @@ impl ToolInvocationService {
             Some(named) => Some(match self.execution_record(execution_id).await? {
                 None => named,
                 Some(execution) => {
-                    let github = self
-                        .remote_tool_former_names
-                        .execution_contexts(execution.input.contexts())
-                        .server(crate::application::git_repo_service::GITHUB_PROVIDER);
+                    let github = super::facade::as_held_at_answer(
+                        execution_id,
+                        self.remote_tool_former_names
+                            .execution_contexts(execution.input.contexts()),
+                    )
+                    .server(crate::application::git_repo_service::GITHUB_PROVIDER);
                     svc.credential_for_run_clone(named, &tenant_id, &owner, &github)
                         .await
                         .map_err(|e| match e {

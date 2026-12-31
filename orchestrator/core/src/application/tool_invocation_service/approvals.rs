@@ -111,6 +111,11 @@ impl ApprovedCallRunner for ToolInvocationService {
                 }
             }
         }
+        // AEGIS ADR-140 D7: the profiles of the call's run are asked again
+        // now, for the tool and for the connections they hold.
+        let held_now = self
+            .profiles_at_answer(&request.tenant_id, request.execution_id, &request.tool_name)
+            .await?;
         let invocation_id = ToolInvocationId::new();
         let started_at = Instant::now();
         self.publish_invocation_requested(
@@ -209,24 +214,22 @@ impl ApprovedCallRunner for ToolInvocationService {
                 return outcome;
             }
         }
-        match self
-            .dispatch_after_gate(
-                &request.agent_id,
-                request.execution_id,
-                &tenant_scope,
-                &security_context,
-                request.tool_name.clone(),
-                request.arguments.clone(),
-                0,
-                Vec::new(),
-                Some(&identity),
-                invocation_id,
-                started_at,
-                call_contexts.as_ref(),
-                &chain,
-            )
-            .await
-        {
+        let dispatch = self.dispatch_after_gate(
+            &request.agent_id,
+            request.execution_id,
+            &tenant_scope,
+            &security_context,
+            request.tool_name.clone(),
+            request.arguments.clone(),
+            0,
+            Vec::new(),
+            Some(&identity),
+            invocation_id,
+            started_at,
+            call_contexts.as_ref(),
+            &chain,
+        );
+        match super::facade::at_answer(request.execution_id, held_now, dispatch).await {
             Ok(ToolInvocationResult::Direct(value)) => Ok(value),
             // A tool that runs inside the agent's container (cmd.run) needs
             // the live container, which ended with its iteration.

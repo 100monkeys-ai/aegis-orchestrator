@@ -12,6 +12,43 @@ tokio::task_local! {
     >;
 }
 
+tokio::task_local! {
+    /// For a call made on its person's answer: the call's execution and the
+    /// connections every profile of its run holds, read when the answer came
+    /// (AEGIS ADR-140 D7).
+    static HELD_AT_ANSWER: (
+        crate::domain::execution::ExecutionId,
+        crate::domain::execution::ExecutionContexts,
+    );
+}
+
+/// `chosen`, the recorded choices of `execution_id`, as a call carries them:
+/// in a call made on its person's answer, only what the profiles of that run
+/// held when the answer came ([`at_answer`]); in any other call, whole.
+pub(super) fn as_held_at_answer(
+    execution_id: crate::domain::execution::ExecutionId,
+    chosen: crate::domain::execution::ExecutionContexts,
+) -> crate::domain::execution::ExecutionContexts {
+    let kept = HELD_AT_ANSWER
+        .try_with(|(answered, held)| (*answered == execution_id).then(|| chosen.held_to(held)))
+        .ok()
+        .flatten();
+    kept.unwrap_or(chosen)
+}
+
+/// Run `call`, made on its person's answer for `execution_id`, with `held`
+/// as what the profiles of its run hold now; with `None`, as it is.
+pub(super) async fn at_answer<F: std::future::Future>(
+    execution_id: crate::domain::execution::ExecutionId,
+    held: Option<crate::domain::execution::ExecutionContexts>,
+    call: F,
+) -> F::Output {
+    match held {
+        Some(held) => HELD_AT_ANSWER.scope((execution_id, held), call).await,
+        None => call.await,
+    }
+}
+
 /// The tools that start an execution from a call (AEGIS ADR-126, Update of
 /// 2026-10-07 (2), clause 3).
 const STARTING_TOOLS: [&str; 5] = [
@@ -3914,6 +3951,69 @@ impl ToolInvocationService {
                 "reading the call's profile failed: {e}"
             ))),
         }
+    }
+
+    /// AEGIS ADR-140 D7, for a call made on its person's answer: every
+    /// profile of the call's run, its own and those that bound it, is asked
+    /// for `tool_name` again, and the connections every one of them holds
+    /// are read again. `Ok(None)` when the execution has no record or its
+    /// run carries no profile; else what the profiles hold, for
+    /// [`at_answer`]. `Err` carries the refusal's sentence: a profile that
+    /// no longer lets the tool through, a record or a profile that cannot be
+    /// read, or a tool whose connections the run chose and of which the
+    /// profiles hold none now. The run's tree server takes the run's own
+    /// token and is not asked for a connection.
+    pub(super) async fn profiles_at_answer(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: crate::domain::execution::ExecutionId,
+        tool_name: &str,
+    ) -> Result<Option<crate::domain::execution::ExecutionContexts>, String> {
+        use crate::application::credential_service::{connection_key, no_profile_names_sentence};
+        let execution = match self.execution_record(execution_id).await {
+            Ok(Some(execution)) => execution,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                tracing::warn!(
+                    execution_id = %execution_id.0,
+                    error = %e,
+                    "The record of an answered call's run could not be read"
+                );
+                return Err(EXECUTION_RECORD_UNREADABLE.to_string());
+            }
+        };
+        let chain = execution.input.profile_chain();
+        if chain.is_empty() {
+            return Ok(None);
+        }
+        let person = execution.initiating_user_sub.as_deref();
+        for profile in chain.all() {
+            if let Err(refused) = self
+                .admit_by_profile(tenant_id, person, profile, tool_name, execution_id, None)
+                .await
+            {
+                return Err(refused.sentence(true));
+            }
+        }
+        let chosen = self
+            .remote_tool_former_names
+            .execution_contexts(execution.input.contexts());
+        let tool = self.remote_tool_former_names.tool(tool_name);
+        let key = connection_key(&tool, &self.remote_tool_servers)
+            .filter(|key| chosen.is_filled(key) && self.run_tree_server() != Some(*key));
+        let held = match self.chain_contexts(tenant_id, person, &chain).await {
+            Ok(held) => held,
+            Err(e) if key.is_some() => return Err(e.to_string()),
+            // No connection of the tool's is at stake: the run is held to
+            // none of its connections.
+            Err(_) => Default::default(),
+        };
+        if let Some(key) = key {
+            if !chosen.held_to(&held).is_filled(key) {
+                return Err(no_profile_names_sentence(self.server_display_name(key)));
+            }
+        }
+        Ok(Some(held))
     }
 
     /// AEGIS ADR-140 D2, D7: whether the run's profile lets `tool_name`

@@ -692,6 +692,40 @@ impl ExecutionContexts {
         }
     }
 
+    /// These choices as a call made on its person's answer carries them
+    /// (AEGIS ADR-140 D7): a server's bindings keep those `held` names for
+    /// it. A server left with none, or that `held` names no binding of, is
+    /// `None`, never `NotGiven`, so nothing else stands in for it. A server
+    /// these choices do not name stays as it was.
+    pub fn held_to(&self, held: &ExecutionContexts) -> ExecutionContexts {
+        let choices = self
+            .choices
+            .iter()
+            .map(|(server, choice)| {
+                let kept = match (choice, held.server(server)) {
+                    (ServerChoice::Bindings(chosen), ServerChoice::Bindings(allowed)) => {
+                        let kept: Vec<_> = chosen
+                            .iter()
+                            .filter(|binding| allowed.contains(binding))
+                            .copied()
+                            .collect();
+                        if kept.is_empty() {
+                            ServerChoice::None
+                        } else {
+                            ServerChoice::Bindings(kept)
+                        }
+                    }
+                    _ => ServerChoice::None,
+                };
+                (server.clone(), kept)
+            })
+            .collect();
+        ExecutionContexts {
+            choices,
+            named_only: self.named_only,
+        }
+    }
+
     /// The bindings these choices name that `bound` does not choose for
     /// the same server, as `(server, binding id)`, in order (AEGIS ADR-140
     /// D10, relaxed by the Updates, 2026-12-13): what a call naming its own
@@ -1882,6 +1916,37 @@ mod tests {
             }
         }
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
+    /// AEGIS ADR-140 D7: choices held to what a run's profiles hold keep the
+    /// bindings both name; a server left with none, or that the profiles do
+    /// not name, is none and never not given; a server not chosen stays so.
+    #[test]
+    fn choices_held_to_what_profiles_hold_never_read_as_not_given() {
+        const KEPT: &str = "4f6b1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e";
+        const LEFT: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+        let id = |id: &str| {
+            crate::domain::credential::CredentialBindingId(uuid::Uuid::parse_str(id).unwrap())
+        };
+        let chosen = ExecutionContexts::from_value(Some(&serde_json::json!({
+            "github": [KEPT, LEFT],
+            "imap": LEFT,
+            "caldav": KEPT,
+            "notion": null,
+        })));
+        let held = ExecutionContexts::from_value(Some(&serde_json::json!({
+            "github": [KEPT],
+            "imap": KEPT,
+            "slack": KEPT,
+        })));
+        let kept = chosen.held_to(&held);
+        assert_eq!(kept.server("github"), ServerChoice::Bindings(vec![id(KEPT)]));
+        assert_eq!(kept.server("imap"), ServerChoice::None);
+        assert_eq!(kept.server("caldav"), ServerChoice::None);
+        assert_eq!(kept.server("notion"), ServerChoice::None);
+        assert_eq!(kept.server("slack"), ServerChoice::NotGiven);
+        let nothing_held = chosen.held_to(&ExecutionContexts::default());
+        assert_eq!(nothing_held.server("github"), ServerChoice::None);
     }
 
     const CHAIN_A: &str = "2b7e4c1a-9d3f-4e5a-8b6c-7d8e9f0a1b2c";

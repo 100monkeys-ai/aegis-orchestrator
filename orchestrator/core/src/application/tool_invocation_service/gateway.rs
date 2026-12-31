@@ -1553,9 +1553,14 @@ impl ToolInvocationService {
             .find_execution_unscoped(execution_id)
             .await
         {
+            // A call made on its person's answer carries of them what the
+            // run's profiles still hold (AEGIS ADR-140 D7).
             Ok(Some(execution)) => (
-                self.remote_tool_former_names
-                    .execution_contexts(execution.input.contexts()),
+                super::facade::as_held_at_answer(
+                    execution_id,
+                    self.remote_tool_former_names
+                        .execution_contexts(execution.input.contexts()),
+                ),
                 true,
             ),
             Ok(None) => (call_contexts.cloned().unwrap_or_default(), false),

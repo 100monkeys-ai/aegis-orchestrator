@@ -12,6 +12,8 @@ use crate::domain::tool_approval::{
 };
 use crate::domain::workflow::{StateName, WorkflowExecution, WorkflowExecutionEventRecord};
 
+#[path = "answered_agent_call_tests.rs"]
+mod answered_agent_call_tests;
 #[path = "step_profile_tests.rs"]
 mod step_profile_tests;
 
