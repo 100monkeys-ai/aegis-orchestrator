@@ -48,7 +48,7 @@ use git2::{Cred, FetchOptions, Oid, RemoteCallbacks, Repository};
 use thiserror::Error;
 use tracing::{debug, info, instrument, warn};
 
-use crate::application::git_own_repository::{only_for, OwnRepository};
+use crate::application::git_own_repository::{only_for, open_tree, OwnRepository};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key, SshKeyTempFile};
 use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
 use crate::domain::execution::ExecutionId;
@@ -2910,7 +2910,7 @@ fn blocking_fetch_and_checkout(
     } = fetch_from_own(repo_url, target_dir, git_ref, credential, host_keys)?;
 
     // The credential is gone: the tree and its settings from here on.
-    let repo = Repository::open(target_dir)?;
+    let repo = open_tree(target_dir)?;
     point_origin_at(&repo, repo_url)?;
     repo.set_head_detached(target_oid)?;
     repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))?;

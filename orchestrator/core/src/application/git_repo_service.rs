@@ -55,7 +55,7 @@ use crate::application::git_clone_executor::{
     ResolvedCredential, SparseCone, VolumeLanding, WorkBranchCheckout, COMMITS_SHOWN,
     GIT_STEP_KILL_AFTER, GIT_STEP_TIMEOUT, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
 };
-use crate::application::git_own_repository::{only_for, OwnRepository};
+use crate::application::git_own_repository::{only_for, open_tree, OwnRepository};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key};
 use crate::application::person_tier::PersonTiers;
 use crate::application::user_volume_service::{
@@ -3855,7 +3855,7 @@ fn work_branch_in_dir(
     let remote_used = address_used(&remote);
 
     // Nothing reaches the remote from here on: the tree and its settings.
-    let repo = git2::Repository::open(target_dir).map_err(git)?;
+    let repo = open_tree(target_dir).map_err(git)?;
     if repo.find_remote("origin").is_ok() {
         repo.remote_set_url("origin", &url).map_err(git)?;
     } else {
@@ -4308,9 +4308,9 @@ fn blocking_commit(
     author_name: &str,
     author_email: &str,
 ) -> Result<String, GitRepoError> {
-    use git2::{IndexAddOption, Repository};
+    use git2::IndexAddOption;
 
-    let repo = Repository::open(target_dir).map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+    let repo = open_tree(target_dir).map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
 
     // Stage everything under the workdir. A file outside the sparse paths is
     // passed over (an answer above 0): it is not in the tree, and libgit2
@@ -4426,8 +4426,7 @@ pub(crate) fn push_to_remote(
 
 /// Take user info off the URL of the tree's `origin`, once a push is over.
 fn forget_remote_user_info(target_dir: &std::path::Path) {
-    let stripped =
-        git2::Repository::open(target_dir).and_then(|repo| strip_remote_user_info(&repo, "origin"));
+    let stripped = open_tree(target_dir).and_then(|repo| strip_remote_user_info(&repo, "origin"));
     if let Err(e) = stripped {
         warn!(error = %e.message(), "the tree's remote could not be rewritten");
     }
@@ -4696,8 +4695,7 @@ fn blocking_head_and_status(
     target_dir: &std::path::Path,
     sparse: &SparseCone,
 ) -> Result<(bool, String), GitRepoError> {
-    let repo =
-        git2::Repository::open(target_dir).map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+    let repo = open_tree(target_dir).map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
     let mut options = git2::StatusOptions::new();
     options.include_untracked(true).include_ignored(false);
     let clean = repo
@@ -4860,9 +4858,9 @@ fn blocking_diff(
     sparse: &SparseCone,
     staged: bool,
 ) -> Result<String, GitRepoError> {
-    use git2::{DiffFormat, Repository};
+    use git2::DiffFormat;
 
-    let repo = Repository::open(target_dir).map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
+    let repo = open_tree(target_dir).map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
 
     let diff = if staged {
         let head_tree = repo
@@ -5339,6 +5337,112 @@ mod tests {
         ] {
             let error = error.expect(act).to_string();
             assert!(!error.contains("mark-1"), "{act}: {error}");
+        }
+    }
+
+    /// Every file under `root` with its bytes.
+    fn files_under(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    files.insert(path, bytes);
+                }
+            }
+        }
+        files
+    }
+
+    /// A work-branch checkout, a commit, a status and a diff in this process
+    /// keep to the tree's own folder: a tree of which a part is in another
+    /// folder is refused, and that folder stays as it was.
+    #[test]
+    fn an_in_process_act_refuses_a_tree_with_a_part_in_another_folder() {
+        use std::os::unix::fs::symlink;
+
+        const NOT_ITS_OWN: &str = "holds no repository of its own";
+        for (part, refusal) in [
+            ("files", "name another folder"),
+            ("common", NOT_ITS_OWN),
+            ("config", NOT_ITS_OWN),
+            ("index", NOT_ITS_OWN),
+            ("logs", NOT_ITS_OWN),
+            ("refs/heads", NOT_ITS_OWN),
+        ] {
+            let dirs = tempfile::tempdir().unwrap();
+            let root = dirs.path().canonicalize().unwrap();
+            let (origin, workdir, other) =
+                (root.join("origin"), root.join("tree"), root.join("other"));
+            let made = git2::Repository::init_opts(
+                &origin,
+                git2::RepositoryInitOptions::new().initial_head("main"),
+            )
+            .unwrap();
+            std::fs::write(origin.join("README.md"), "one\n").unwrap();
+            let mut index = made.index().unwrap();
+            index.add_path(std::path::Path::new("README.md")).unwrap();
+            let files = made.find_tree(index.write_tree().unwrap()).unwrap();
+            let sig = git2::Signature::now("Tester", "test@aegis.test").unwrap();
+            made.commit(Some("HEAD"), &sig, &sig, "initial", &files, &[])
+                .unwrap();
+            let address = format!("file://{}", origin.display());
+            let tree = git2::build::RepoBuilder::new()
+                .clone(&address, &workdir)
+                .unwrap();
+
+            std::fs::create_dir(&other).unwrap();
+            std::fs::write(other.join("README.md"), "not the tree's\n").unwrap();
+            let git = workdir.join(".git");
+            match part {
+                "files" => tree
+                    .config()
+                    .unwrap()
+                    .set_str("core.worktree", other.to_str().unwrap())
+                    .unwrap(),
+                "common" => {
+                    let shared = origin.join(".git");
+                    std::fs::write(git.join("commondir"), shared.to_str().unwrap()).unwrap();
+                }
+                moved => {
+                    let to = other.join("moved");
+                    std::fs::rename(git.join(moved), &to).unwrap();
+                    symlink(&to, git.join(moved)).unwrap();
+                }
+            }
+            drop(tree);
+            std::fs::write(workdir.join("README.md"), "two\n").unwrap();
+            let before = (files_under(&other), files_under(&origin));
+
+            let whole = SparseCone::of(None);
+            let branched = work_branch_in_dir(
+                &workdir,
+                &SensitiveUrl::new(address),
+                &GitRef::Branch("main".to_string()),
+                "work",
+                &whole,
+                &RunTreePreparation::default(),
+                None,
+                &[],
+            );
+            let committed = blocking_commit(&workdir, &whole, "two", "Tester", "test@aegis.test");
+            let status = blocking_head_and_status(&workdir, &whole);
+            let diff = blocking_diff(&workdir, &whole, false);
+            let after = (files_under(&other), files_under(&origin));
+            assert!(after == before, "{part}: another folder was written to");
+            for (act, answer) in [
+                ("work branch", branched.map(|_| ())),
+                ("commit", committed.map(|_| ())),
+                ("status", status.map(|_| ())),
+                ("diff", diff.map(|_| ())),
+            ] {
+                let error = answer.expect_err(act).to_string();
+                assert!(error.contains(refusal), "{part}, {act}: {error}");
+            }
         }
     }
 

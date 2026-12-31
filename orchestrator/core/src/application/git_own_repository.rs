@@ -1,4 +1,5 @@
-//! The repository an in-process (libgit2) git call to a remote runs from.
+//! The repositories in-process (libgit2) git calls work on: a tree's own,
+//! opened by [`open_tree`] alone, and the one a call to a remote runs from.
 //!
 //! A fetch or a push of a working tree needs that tree's objects and refs,
 //! and nothing else of it. `OwnRepository` is a bare repository in a
@@ -31,39 +32,91 @@ fn kind(path: &Path) -> io::Result<Option<std::fs::FileType>> {
     }
 }
 
+/// Whether `path` is a link or a folder with one in it, at any depth.
+fn holds_link(path: &Path) -> io::Result<bool> {
+    match kind(path)? {
+        Some(k) if k.is_symlink() => return Ok(true),
+        Some(k) if k.is_dir() => {}
+        _ => return Ok(false),
+    }
+    for entry in std::fs::read_dir(path)? {
+        if holds_link(&entry?.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The `.git` of the tree at `tree`, by its real path. A tree whose
+/// repository is not all its own (a `.git`, or a part of it libgit2 reads or
+/// writes, that is a link or a file naming another place) is refused, and so
+/// is one that takes objects from another repository.
+fn own_git(tree: &Path) -> io::Result<PathBuf> {
+    let git = tree.canonicalize()?.join(".git");
+    let objects = git.join("objects");
+    let mut whole = kind(&git.join("HEAD"))?.is_some_and(|k| k.is_file());
+    for directory in [&git, &objects, &git.join("refs")] {
+        whole &= kind(directory)?.is_some_and(|k| k.is_dir());
+    }
+    for file in [
+        "config",
+        "config.worktree",
+        "index",
+        "packed-refs",
+        "shallow",
+    ] {
+        whole &= kind(&git.join(file))?.is_none_or(|k| k.is_file());
+    }
+    // A repository with this file has its refs, objects and settings in the
+    // one the file names.
+    whole &= kind(&git.join("commondir"))?.is_none();
+    for folder in ["refs", "logs", "info"] {
+        whole = whole && !holds_link(&git.join(folder))?;
+    }
+    if !whole {
+        return Err(io::Error::other("the tree holds no repository of its own"));
+    }
+
+    let mut borrows = false;
+    for entry in std::fs::read_dir(&objects)? {
+        borrows |= entry?.file_type()?.is_symlink();
+    }
+    for part in ["info", "pack"] {
+        borrows |= holds_link(&objects.join(part))?;
+    }
+    for file in ["alternates", "http-alternates"] {
+        borrows |= kind(&objects.join("info").join(file))?.is_some();
+    }
+    if borrows {
+        return Err(io::Error::other(
+            "the tree takes objects from another place",
+        ));
+    }
+    Ok(git)
+}
+
+/// Open the repository of the working tree at `tree`, for a call that reads
+/// or writes its files, index or settings. Refused when a part of it is
+/// somewhere else ([`own_git`]), and when its settings give its files another
+/// folder than `tree`, or none: nothing here writes such a setting.
+pub(crate) fn open_tree(tree: &Path) -> Result<Repository, git2::Error> {
+    let git = own_git(tree).map_err(|e| git2::Error::from_str(&e.to_string()))?;
+    let repo = Repository::open(&git)?;
+    // Asked of the opened repository, which has read its settings by now and
+    // keeps the folder it took from them.
+    if repo.path() != git || repo.workdir() != git.parent() {
+        return Err(git2::Error::from_str(
+            "the tree's settings name another folder for its files",
+        ));
+    }
+    Ok(repo)
+}
+
 impl OwnRepository {
     /// One sharing the objects and refs of the tree at `tree`, whose `origin`
-    /// is `url`, a URL without user info. A tree whose repository is not all
-    /// its own (a `.git`, or a part of it, that is a link or a file naming
-    /// another place) is refused, and so is one that takes objects from
-    /// another repository.
+    /// is `url`, a URL without user info. Refused as [`own_git`] refuses.
     pub(crate) fn beside(tree: &Path, url: &str) -> io::Result<Self> {
-        let git = tree.canonicalize()?.join(".git");
-        let directories = [git.clone(), git.join("objects"), git.join("refs")];
-        let mut whole = kind(&git.join("HEAD"))?.is_some_and(|k| k.is_file());
-        for directory in &directories {
-            whole &= kind(directory)?.is_some_and(|k| k.is_dir());
-        }
-        for file in ["packed-refs", "shallow"] {
-            whole &= kind(&git.join(file))?.is_none_or(|k| k.is_file());
-        }
-        if !whole {
-            return Err(io::Error::other("the tree holds no repository of its own"));
-        }
-        let objects = git.join("objects");
-        let mut borrows = false;
-        for part in ["info", "pack"] {
-            borrows |= kind(&objects.join(part))?.is_some_and(|k| k.is_symlink());
-        }
-        for file in ["alternates", "http-alternates"] {
-            borrows |= kind(&objects.join("info").join(file))?.is_some();
-        }
-        if borrows {
-            return Err(io::Error::other(
-                "the tree takes objects from another place",
-            ));
-        }
-
+        let git = own_git(tree)?;
         let dir = std::env::temp_dir().join(format!("aegis-git-own-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let own = Self {

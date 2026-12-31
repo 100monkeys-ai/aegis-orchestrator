@@ -571,6 +571,39 @@ async fn fetch_and_checkout_rewrites_a_stale_origin_url() {
     );
 }
 
+/// A refresh keeps to the tree's own folder: a tree whose settings name
+/// another folder for its files is refused, and that folder stays as it was.
+#[tokio::test]
+async fn fetch_and_checkout_refuses_a_tree_whose_files_are_in_another_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = build_bare_fixture(tmp.path());
+    let target = tmp.path().join("cloned");
+    let executor = test_executor();
+    let binding = test_binding(&url);
+    executor
+        .clone_libgit2(&binding, &target, None, true)
+        .await
+        .expect("initial clone");
+
+    let other = tmp.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("README.md"), "not the tree's\n").unwrap();
+    git2::Repository::open(&target)
+        .unwrap()
+        .config()
+        .unwrap()
+        .set_str("core.worktree", other.to_str().unwrap())
+        .unwrap();
+
+    let refreshed = executor.fetch_and_checkout(&binding, &target, None).await;
+    assert_eq!(
+        std::fs::read_to_string(other.join("README.md")).unwrap(),
+        "not the tree's\n"
+    );
+    let error = refreshed.map(|_| ()).expect_err("a refusal").to_string();
+    assert!(error.contains("name another folder"), "{error}");
+}
+
 /// A checkout with no `origin` at all must have one created. Watches the
 /// `Err(_) => repo.remote(..)` arm, which nothing previously reached.
 #[tokio::test]
