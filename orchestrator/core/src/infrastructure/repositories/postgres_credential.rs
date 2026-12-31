@@ -591,6 +591,120 @@ impl PostgresCredentialBindingRepository {
 
         replace_grants(conn, binding).await
     }
+
+    /// Write the new `binding` and take back the delete that was owed at its
+    /// secret path before the secret was written, in the caller's transaction.
+    async fn write_new(
+        conn: &mut PgConnection,
+        binding: &UserCredentialBinding,
+    ) -> anyhow::Result<()> {
+        Self::write_binding(conn, binding).await?;
+        anyhow::ensure!(
+            take_secret(conn, binding).await?,
+            "the secret of the new credential binding {} is not held for it any more; nothing was stored",
+            binding.id
+        );
+        Ok(())
+    }
+
+    /// Store `changed` over its row as it was read, in the caller's
+    /// transaction, which is to be committed only on [`MoveAnswer::Moved`].
+    async fn write_change(
+        conn: &mut PgConnection,
+        changed: &UserCredentialBinding,
+        as_read: DateTime<Utc>,
+        right: &MoveRight,
+    ) -> anyhow::Result<MoveAnswer> {
+        let id = changed.id;
+        let failed =
+            |e: sqlx::Error| anyhow::anyhow!("Failed to update credential binding {id}: {e}");
+        let (scope, scope_team_id) = scope_to_db(&changed.scope);
+        let metadata = &changed.metadata;
+        let mailbox_settings = to_json("mailbox_settings", metadata.mailbox.as_ref())?;
+        let reach = to_json("reach", metadata.reach.as_ref())?;
+        let calendar_settings = to_json("calendar_settings", metadata.calendar.as_ref())?;
+        let app_settings = to_json("app_settings", metadata.app.as_ref())?;
+        let credential_template =
+            to_json("credential_template", metadata.credential_template.as_ref())?;
+
+        if !right_stands(conn, right).await.map_err(failed)? {
+            return Ok(MoveAnswer::RightEnded);
+        }
+        if let Some(name) = &right.name {
+            hold_name(conn, name).await?;
+        }
+        let row = sqlx::query(
+            r#"
+            UPDATE credential_bindings SET
+                credential_type     = $4,
+                provider            = $5,
+                label               = $6,
+                secret_path         = $7,
+                scope               = $8,
+                scope_team_id       = $9,
+                status              = $10,
+                oauth_scopes        = $11,
+                external_account_id = $12,
+                service_url         = $13,
+                tags                = $14,
+                updated_at          = $15,
+                mailbox_settings    = $16,
+                reach               = $17,
+                calendar_settings   = $18,
+                credential_template = $19,
+                secret_replaced_at  = GREATEST(credential_bindings.secret_replaced_at, $20),
+                app_settings        = $21
+            WHERE id = $1 AND tenant_id = $2 AND updated_at = $3
+            "#,
+        )
+        .bind(id.0)
+        .bind(changed.tenant_id.as_str())
+        .bind(as_read)
+        .bind(credential_type_to_str(&changed.credential_type))
+        .bind(provider_to_str(&changed.provider))
+        .bind(&metadata.label)
+        .bind(changed.secret_path.path())
+        .bind(scope)
+        .bind(scope_team_id)
+        .bind(status_to_str(&changed.status))
+        .bind(metadata.oauth_scopes.as_deref())
+        .bind(metadata.external_account_id.as_deref())
+        .bind(metadata.service_url.as_deref())
+        .bind(&metadata.tags)
+        .bind(changed.updated_at)
+        .bind(&mailbox_settings)
+        .bind(&reach)
+        .bind(&calendar_settings)
+        .bind(&credential_template)
+        .bind(metadata.secret_replaced_at)
+        .bind(&app_settings)
+        .execute(&mut *conn)
+        .await
+        .map_err(failed)?;
+        if row.rows_affected() != 1 {
+            return Ok(MoveAnswer::Changed);
+        }
+        replace_grants(conn, changed).await?;
+        Ok(MoveAnswer::Moved)
+    }
+}
+
+/// Take back the delete owed at `binding`'s secret path, in the transaction
+/// that stores the row naming it. `false` when none is owed or a drain has
+/// begun it: the secret may then be gone.
+async fn take_secret(
+    conn: &mut PgConnection,
+    binding: &UserCredentialBinding,
+) -> anyhow::Result<bool> {
+    let at = &binding.secret_path;
+    super::postgres_vault_delete_queue::take_back(conn, &at.effective_mount(), at.path())
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to keep the secret of credential binding {}: {e}",
+                binding.id
+            )
+        })
 }
 
 // ============================================================================
@@ -610,6 +724,69 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         Self::write_binding(&mut conn, binding).await
     }
 
+    // -----------------------------------------------------------------------
+    // a new secret and its row (aegis-architecture ITEM-690)
+    // -----------------------------------------------------------------------
+
+    async fn prepare_secret(&self, at: &SecretPath, due: DateTime<Utc>) -> anyhow::Result<bool> {
+        let failed = |e: sqlx::Error| anyhow::anyhow!("Failed to prepare a new secret: {e}");
+        let mut conn = self.pool.acquire().await.map_err(failed)?;
+        super::postgres_vault_delete_queue::enqueue_from(
+            &mut conn,
+            &at.effective_mount(),
+            at.path(),
+            due,
+        )
+        .await
+        .map_err(failed)
+    }
+
+    async fn add(&self, binding: &UserCredentialBinding) -> anyhow::Result<()> {
+        let id = binding.id;
+        let failed =
+            |e: sqlx::Error| anyhow::anyhow!("Failed to add the new credential binding {id}: {e}");
+        // A transaction that is not committed below is rolled back on drop.
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        Self::write_new(&mut tx, binding).await?;
+        tx.commit().await.map_err(failed)
+    }
+
+    async fn prepare_connection(
+        &self,
+        pending: &UserCredentialBinding,
+        at: &SecretPath,
+        due: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        // The same look at the row, and the same delete, as before a move.
+        self.prepare_move(pending, at, due).await
+    }
+
+    async fn connect(
+        &self,
+        connected: &UserCredentialBinding,
+        as_read: DateTime<Utc>,
+    ) -> anyhow::Result<MoveAnswer> {
+        let id = connected.id;
+        let failed =
+            |e: sqlx::Error| anyhow::anyhow!("Failed to connect credential binding {id}: {e}");
+        let no_right = MoveRight {
+            manager: None,
+            teams: Vec::new(),
+            name: None,
+        };
+        // A transaction that is not committed below is rolled back on drop.
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let answer = Self::write_change(&mut tx, connected, as_read, &no_right).await?;
+        if answer != MoveAnswer::Moved {
+            return Ok(answer);
+        }
+        if !take_secret(&mut tx, connected).await? {
+            return Ok(MoveAnswer::Changed);
+        }
+        tx.commit().await.map_err(failed)?;
+        Ok(MoveAnswer::Moved)
+    }
+
     async fn add_own_server(
         &self,
         binding: &UserCredentialBinding,
@@ -620,7 +797,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         // A transaction that is not committed below is rolled back on drop.
         let mut tx = self.pool.begin().await.map_err(failed)?;
         hold_name(&mut tx, name).await?;
-        Self::write_binding(&mut tx, binding).await?;
+        Self::write_new(&mut tx, binding).await?;
         tx.commit().await.map_err(failed)
     }
 
@@ -822,77 +999,13 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         let id = changed.id;
         let failed =
             |e: sqlx::Error| anyhow::anyhow!("Failed to update credential binding {id}: {e}");
-        let (scope, scope_team_id) = scope_to_db(&changed.scope);
-        let metadata = &changed.metadata;
-        let mailbox_settings = to_json("mailbox_settings", metadata.mailbox.as_ref())?;
-        let reach = to_json("reach", metadata.reach.as_ref())?;
-        let calendar_settings = to_json("calendar_settings", metadata.calendar.as_ref())?;
-        let app_settings = to_json("app_settings", metadata.app.as_ref())?;
-        let credential_template =
-            to_json("credential_template", metadata.credential_template.as_ref())?;
-
         // A transaction that is not committed below is rolled back on drop.
         let mut tx = self.pool.begin().await.map_err(failed)?;
-        if !right_stands(&mut tx, right).await.map_err(failed)? {
-            return Ok(MoveAnswer::RightEnded);
+        let answer = Self::write_change(&mut tx, changed, as_read, right).await?;
+        if answer == MoveAnswer::Moved {
+            tx.commit().await.map_err(failed)?;
         }
-        if let Some(name) = &right.name {
-            hold_name(&mut tx, name).await?;
-        }
-        let row = sqlx::query(
-            r#"
-            UPDATE credential_bindings SET
-                credential_type     = $4,
-                provider            = $5,
-                label               = $6,
-                secret_path         = $7,
-                scope               = $8,
-                scope_team_id       = $9,
-                status              = $10,
-                oauth_scopes        = $11,
-                external_account_id = $12,
-                service_url         = $13,
-                tags                = $14,
-                updated_at          = $15,
-                mailbox_settings    = $16,
-                reach               = $17,
-                calendar_settings   = $18,
-                credential_template = $19,
-                secret_replaced_at  = GREATEST(credential_bindings.secret_replaced_at, $20),
-                app_settings        = $21
-            WHERE id = $1 AND tenant_id = $2 AND updated_at = $3
-            "#,
-        )
-        .bind(id.0)
-        .bind(changed.tenant_id.as_str())
-        .bind(as_read)
-        .bind(credential_type_to_str(&changed.credential_type))
-        .bind(provider_to_str(&changed.provider))
-        .bind(&metadata.label)
-        .bind(changed.secret_path.path())
-        .bind(scope)
-        .bind(scope_team_id)
-        .bind(status_to_str(&changed.status))
-        .bind(metadata.oauth_scopes.as_deref())
-        .bind(metadata.external_account_id.as_deref())
-        .bind(metadata.service_url.as_deref())
-        .bind(&metadata.tags)
-        .bind(changed.updated_at)
-        .bind(&mailbox_settings)
-        .bind(&reach)
-        .bind(&calendar_settings)
-        .bind(&credential_template)
-        .bind(metadata.secret_replaced_at)
-        .bind(&app_settings)
-        .execute(&mut *tx)
-        .await
-        .map_err(failed)?;
-        if row.rows_affected() != 1 {
-            return Ok(MoveAnswer::Changed);
-        }
-        replace_grants(&mut tx, changed).await?;
-        tx.commit().await.map_err(failed)?;
-        Ok(MoveAnswer::Moved)
+        Ok(answer)
     }
 
     // -----------------------------------------------------------------------
@@ -1044,10 +1157,10 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         .map_err(|e| anyhow::anyhow!("Failed to read whether a team is suspended: {e}"))
     }
 
-    async fn abandon_move(&self, to: &SecretPath) -> anyhow::Result<()> {
-        let failed = |e: sqlx::Error| anyhow::anyhow!("Failed to give up a prepared move: {e}");
+    async fn give_up_secret(&self, at: &SecretPath) -> anyhow::Result<()> {
+        let failed = |e: sqlx::Error| anyhow::anyhow!("Failed to give up a prepared secret: {e}");
         let mut conn = self.pool.acquire().await.map_err(failed)?;
-        super::postgres_vault_delete_queue::due_now(&mut conn, &to.effective_mount(), to.path())
+        super::postgres_vault_delete_queue::due_now(&mut conn, &at.effective_mount(), at.path())
             .await
             .map_err(failed)
     }

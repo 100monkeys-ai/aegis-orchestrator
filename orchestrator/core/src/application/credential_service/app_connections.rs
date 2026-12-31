@@ -365,18 +365,8 @@ impl StandardCredentialManagementService {
             created_at: now,
             updated_at: now,
         };
-        // A write without an answer may have been made all the same.
-        let stored = match self
-            .write_app_key(&binding.secret_path, key.private_key)
-            .await
-        {
-            Ok(()) => self.repo.save(&binding).await,
-            Err(e) => Err(e),
-        };
-        if let Err(refused) = stored {
-            self.owe_if_unnamed(&binding).await;
-            return Err(refused);
-        }
+        let fields = HashMap::from([(KEY_FIELD.to_string(), key.private_key)]);
+        self.store_new(&binding, fields, None).await?;
         self.event_bus
             .publish_credential_event(CredentialEvent::CredentialCreated {
                 binding_id: id,

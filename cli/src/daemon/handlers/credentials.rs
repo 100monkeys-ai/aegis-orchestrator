@@ -3009,6 +3009,20 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CredentialBindingRepository for InMemoryBindings {
+        async fn prepare_secret(
+            &self,
+            at: &aegis_orchestrator_core::domain::secrets::SecretPath,
+            _due: DateTime<Utc>,
+        ) -> anyhow::Result<bool> {
+            self.owed.write().await.push(at.path().to_string());
+            Ok(true)
+        }
+        async fn add(&self, binding: &UserCredentialBinding) -> anyhow::Result<()> {
+            self.save(binding).await?;
+            let mut owed = self.owed.write().await;
+            owed.retain(|path| path != binding.secret_path.path());
+            Ok(())
+        }
         async fn owe_unnamed(
             &self,
             id: &CredentialBindingId,

@@ -672,6 +672,20 @@ impl CredentialBindingRepository for Changing {
         }
         Ok(found)
     }
+    async fn prepare_secret(
+        &self,
+        at: &SecretPath,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        self.owed.lock().unwrap().push(at.path().to_string());
+        Ok(true)
+    }
+    async fn add(&self, binding: &UserCredentialBinding) -> anyhow::Result<()> {
+        self.save(binding).await?;
+        let mut owed = self.owed.lock().unwrap();
+        owed.retain(|path| path != binding.secret_path.path());
+        Ok(())
+    }
     async fn owe_unnamed(&self, id: &CredentialBindingId, at: &SecretPath) -> anyhow::Result<bool> {
         let row = self.all.find_by_id(id).await?;
         let named = row.is_some_and(|row| row.secret_path.path() == at.path());

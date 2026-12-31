@@ -105,15 +105,21 @@ pub async fn take_back(
     Ok(taken.rows_affected() == 1)
 }
 
-/// The delete owed at `path` in `mount`, if no drain has tried it, is due
-/// now.
+/// The delete owed at `path` in `mount` is due now, if no drain has tried it,
+/// and is kept for a write that was under way, which may still come for
+/// [`LATE_WRITE`]. It only changes a delete that is owed and never owes one:
+/// where a transaction is taking it back, this waits for that one and then
+/// finds nothing.
 pub async fn due_now(conn: &mut PgConnection, mount: &str, path: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE pending_vault_deletes SET next_attempt_at = now() \
-         WHERE mount = $1 AND path = $2 AND NOT prefix AND attempts = 0",
+        "UPDATE pending_vault_deletes \
+         SET next_attempt_at = CASE WHEN attempts = 0 THEN now() ELSE next_attempt_at END, \
+             late_until = GREATEST(late_until, now() + make_interval(secs => $3)) \
+         WHERE mount = $1 AND path = $2 AND NOT prefix",
     )
     .bind(mount)
     .bind(path)
+    .bind(LATE_WRITE.as_secs_f64())
     .execute(conn)
     .await?;
     Ok(())

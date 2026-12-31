@@ -2723,9 +2723,15 @@ fn user_credential_path(
     )
 }
 
-/// How long after it is prepared a move's copy of a secret is deleted when
-/// the move was not made: far longer than a move takes.
-const UNUSED_COPY_KEPT_MINUTES: i64 = 10;
+/// How long after it is prepared a new secret, or a move's copy of one, is
+/// deleted when no row took it: far longer than the write of the secret and
+/// the save of its row take. One that took longer all the same is not stored.
+const UNUSED_SECRET_KEPT_MINUTES: i64 = 10;
+
+/// When the delete of a secret that is prepared now falls due.
+fn unused_secret_due() -> chrono::DateTime<Utc> {
+    Utc::now() + chrono::Duration::minutes(UNUSED_SECRET_KEPT_MINUTES)
+}
 
 /// The right of a change that rests on no team's rows.
 const NO_TEAMS: MoveRight = MoveRight {
@@ -3170,7 +3176,7 @@ impl StandardCredentialManagementService {
     ) -> anyhow::Result<Option<UserCredentialBinding>> {
         moved.secret_path = user_credential_path(&moved.tenant_id, &moved.owner_user_id, &moved.id);
         let to = &moved.secret_path;
-        let due = Utc::now() + chrono::Duration::minutes(UNUSED_COPY_KEPT_MINUTES);
+        let due = unused_secret_due();
         if !self.repo.prepare_move(from, to, due).await? {
             let as_read = self.repo.find_by_id(&from.id).await?.is_some_and(|row| {
                 row.tenant_id == from.tenant_id && row.updated_at == from.updated_at
@@ -3195,13 +3201,7 @@ impl StandardCredentialManagementService {
         };
         // Never delete the copy here: after a lost answer the move may stand,
         // and then the copy is the secret. What is owed says which it is.
-        if let Err(e) = self.repo.abandon_move(to).await {
-            tracing::warn!(
-                binding = %from.id.0,
-                error = %e,
-                "a prepared move could not be given up; its copy is deleted when it falls due"
-            );
-        }
+        self.give_up_secret(&from.id, to).await;
         match refused {
             Some(e) => Err(e),
             None => Ok(None),
@@ -3220,6 +3220,57 @@ impl StandardCredentialManagementService {
             .write_secret(&to.effective_mount(), to.path(), secret, &context)
             .await?;
         Ok(())
+    }
+
+    /// Write `fields` as the secret of the new `binding`, and then store its
+    /// row, under `name` where it is an own server. The secret's delete is
+    /// owed before it is written and taken back in the transaction that
+    /// stores the row: whatever fails in between, the database included, no
+    /// secret stays without a row.
+    async fn store_new(
+        &self,
+        binding: &UserCredentialBinding,
+        fields: HashMap<String, SensitiveString>,
+        name: Option<&crate::domain::own_mcp::OwnServerName>,
+    ) -> anyhow::Result<()> {
+        let at = &binding.secret_path;
+        anyhow::ensure!(
+            self.repo.prepare_secret(at, unused_secret_due()).await?,
+            "a delete is already owed where the secret of the new credential binding {} would lie",
+            binding.id
+        );
+        let written = self
+            .secrets
+            .write_secret(
+                &at.effective_mount(),
+                at.path(),
+                fields,
+                &AccessContext::system(CREDENTIAL_SERVICE),
+            )
+            .await;
+        let stored = match (written, name) {
+            (Err(e), _) => Err(e.into()),
+            (Ok(_), Some(name)) => self.repo.add_own_server(binding, name).await,
+            (Ok(_), None) => self.repo.add(binding).await,
+        };
+        if stored.is_err() {
+            self.give_up_secret(&binding.id, at).await;
+        }
+        stored
+    }
+
+    /// The secret prepared at `at` for the binding `id` is not used, as far
+    /// as is known here: after a lost answer its row may stand, and then no
+    /// delete is owed and this changes nothing. The caller has its own
+    /// refusal to answer, so a failure here is only logged.
+    async fn give_up_secret(&self, id: &CredentialBindingId, at: &SecretPath) {
+        if let Err(e) = self.repo.give_up_secret(at).await {
+            tracing::warn!(
+                binding = %id.0,
+                error = %e,
+                "a prepared secret could not be given up; it is deleted when it falls due"
+            );
+        }
     }
 
     /// Store `changed`, a binding that was last changed at `as_read` when it
@@ -4409,18 +4460,6 @@ impl CredentialManagementService for StandardCredentialManagementService {
         let binding_id = CredentialBindingId::new();
         let secret_path = user_credential_path(&tenant_id, &owner_user_id, &binding_id);
 
-        // Write the raw API key to OpenBao under the binding's path.
-        let mut secret_data = HashMap::new();
-        secret_data.insert("value".to_string(), api_key_value);
-        self.secrets
-            .write_secret(
-                &secret_path.effective_mount(),
-                secret_path.path(),
-                secret_data,
-                &AccessContext::system("aegis-credential-service"),
-            )
-            .await?;
-
         let now = Utc::now();
         let binding = UserCredentialBinding {
             id: binding_id,
@@ -4449,7 +4488,9 @@ impl CredentialManagementService for StandardCredentialManagementService {
             updated_at: now,
         };
 
-        self.repo.save(&binding).await?;
+        // The raw API key goes to OpenBao under the binding's path.
+        let secret_data = HashMap::from([("value".to_string(), api_key_value)]);
+        self.store_new(&binding, secret_data, None).await?;
 
         self.event_bus
             .publish_credential_event(CredentialEvent::CredentialCreated {
@@ -4525,18 +4566,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
 
         let binding_id = CredentialBindingId::new();
         let secret_path = user_credential_path(&tenant_id, &owner_user_id, &binding_id);
-        let mut secret_data = HashMap::new();
-        secret_data.insert("value".to_string(), prepared.secret_value);
-        self.secrets
-            .write_secret(
-                &secret_path.effective_mount(),
-                secret_path.path(),
-                secret_data,
-                &AccessContext::system("aegis-credential-service"),
-            )
-            .await
-            .map_err(|_| OwnMcpRefusal::GatewayUnreachable(OwnMcpStage::Store))?;
-
+        let secret_data = HashMap::from([("value".to_string(), prepared.secret_value)]);
         let now = Utc::now();
         let provider = CredentialProvider::new(family);
         let binding = UserCredentialBinding {
@@ -4574,15 +4604,14 @@ impl CredentialManagementService for StandardCredentialManagementService {
             created_at: now,
             updated_at: now,
         };
-        if let Err(e) = self.repo.add_own_server(&binding, &wanted).await {
-            let Ok(taken) = e.downcast::<OwnMcpRefusal>() else {
-                return Err(OwnMcpRefusal::GatewayUnreachable(OwnMcpStage::Store));
-            };
-            // Another server took the name while this one was dialled; the
-            // secret that was just written is no server's.
-            self.owe_if_unnamed(&binding).await;
-            return Err(taken);
-        }
+        // Another server may have taken the name while this one was dialled;
+        // that refusal says so.
+        self.store_new(&binding, secret_data, Some(&wanted))
+            .await
+            .map_err(|e| {
+                e.downcast::<OwnMcpRefusal>()
+                    .unwrap_or(OwnMcpRefusal::GatewayUnreachable(OwnMcpStage::Store))
+            })?;
         self.event_bus
             .publish_credential_event(CredentialEvent::CredentialCreated {
                 binding_id,
@@ -4871,17 +4900,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
 
         let binding_id = CredentialBindingId::new();
         let secret_path = user_credential_path(&tenant_id, &owner_user_id, &binding_id);
-        let mut secret_data = HashMap::new();
-        secret_data.insert("password".to_string(), password);
-        self.secrets
-            .write_secret(
-                &secret_path.effective_mount(),
-                secret_path.path(),
-                secret_data,
-                &AccessContext::system("aegis-credential-service"),
-            )
-            .await?;
-
+        let secret_data = HashMap::from([("password".to_string(), password)]);
         let now = Utc::now();
         let binding = UserCredentialBinding {
             id: binding_id,
@@ -4912,7 +4931,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
             created_at: now,
             updated_at: now,
         };
-        self.repo.save(&binding).await?;
+        self.store_new(&binding, secret_data, None).await?;
 
         tracing::info!(
             binding_id = %binding_id,
@@ -4994,18 +5013,10 @@ impl CredentialManagementService for StandardCredentialManagementService {
 
         let binding_id = CredentialBindingId::new();
         let secret_path = user_credential_path(&tenant_id, &owner_user_id, &binding_id);
-        let mut secret_data = HashMap::new();
-        secret_data.insert("username".to_string(), SensitiveString::new(username));
-        secret_data.insert("password".to_string(), password);
-        self.secrets
-            .write_secret(
-                &secret_path.effective_mount(),
-                secret_path.path(),
-                secret_data,
-                &AccessContext::system("aegis-credential-service"),
-            )
-            .await?;
-
+        let secret_data = HashMap::from([
+            ("username".to_string(), SensitiveString::new(username)),
+            ("password".to_string(), password),
+        ]);
         let now = Utc::now();
         let binding = UserCredentialBinding {
             id: binding_id,
@@ -5040,7 +5051,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
             created_at: now,
             updated_at: now,
         };
-        self.repo.save(&binding).await?;
+        self.store_new(&binding, secret_data, None).await?;
 
         tracing::info!(
             binding_id = %binding_id,
@@ -5473,21 +5484,46 @@ impl CredentialManagementService for StandardCredentialManagementService {
             secret_data.insert("scope".to_string(), SensitiveString::new(scope));
         }
 
-        self.secrets
+        // As for any new credential (`store_new`), the tokens' delete is owed
+        // until the row names them. Only one completion of a pending binding
+        // gets past here.
+        if !self
+            .repo
+            .prepare_connection(&binding, &secret_path, unused_secret_due())
+            .await?
+        {
+            return Err(CredentialError::ChangedMeanwhile.into());
+        }
+        let written = self
+            .secrets
             .write_secret(
                 &secret_path.effective_mount(),
                 secret_path.path(),
                 secret_data,
-                &AccessContext::system("aegis-credential-service"),
+                &AccessContext::system(CREDENTIAL_SERVICE),
             )
-            .await?;
+            .await;
 
         let as_read = binding.updated_at;
         binding.secret_path = secret_path;
         binding.status = CredentialStatus::Active;
         binding.updated_at = Utc::now();
 
-        self.save_replaced(&binding, as_read).await?;
+        let connected = match written {
+            Ok(_) => self.repo.connect(&binding, as_read).await,
+            Err(e) => Err(e.into()),
+        };
+        let refused = match connected {
+            Ok(MoveAnswer::Moved) => None,
+            Ok(MoveAnswer::Changed | MoveAnswer::RightEnded) => {
+                Some(CredentialError::ChangedMeanwhile.into())
+            }
+            Err(e) => Some(e),
+        };
+        if let Some(refused) = refused {
+            self.give_up_secret(&binding.id, &binding.secret_path).await;
+            return Err(refused);
+        }
         self.repo.delete_oauth_state(state).await?;
 
         self.event_bus

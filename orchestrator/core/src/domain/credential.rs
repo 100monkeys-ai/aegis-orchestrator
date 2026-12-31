@@ -563,13 +563,67 @@ pub enum MoveAnswer {
 pub trait CredentialBindingRepository: Send + Sync {
     /// Upsert a [`UserCredentialBinding`] (insert or update by primary key).
     /// It writes over whatever the row holds, so it is for a binding that is
-    /// new; a change of one that was read is [`Self::update`].
+    /// new and holds no secret yet; one whose secret was written is stored by
+    /// [`Self::add`], and a change of one that was read is [`Self::update`].
     async fn save(&self, binding: &UserCredentialBinding) -> anyhow::Result<()>;
 
+    /// Before the secret of a new binding is written at `at`: owe its delete,
+    /// due at `due`, so that a secret which no row takes is deleted, whatever
+    /// becomes of its writer or of the database. `false`, with nothing
+    /// written, when a delete there is already owed and could still take the
+    /// secret.
+    ///
+    /// The default owes nothing, for an in-memory repository that keeps no
+    /// vault deletes.
+    async fn prepare_secret(&self, _at: &SecretPath, _due: DateTime<Utc>) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    /// Store the new `binding`, whose secret was written at the path given to
+    /// [`Self::prepare_secret`]. In one transaction the row is written and
+    /// the delete owed there is taken back. When it cannot be, because a
+    /// drain has begun it, nothing is stored and that is an error.
+    ///
+    /// The default saves, as [`Self::prepare_secret`]'s owes nothing.
+    async fn add(&self, binding: &UserCredentialBinding) -> anyhow::Result<()> {
+        self.save(binding).await
+    }
+
+    /// [`Self::prepare_secret`] for `pending`, whose connection is being
+    /// completed: also `false` when it is no longer stored as it was read.
+    /// Its row may by then name `at`, and a delete owed there would take a
+    /// secret in use.
+    async fn prepare_connection(
+        &self,
+        _pending: &UserCredentialBinding,
+        at: &SecretPath,
+        due: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        self.prepare_secret(at, due).await
+    }
+
+    /// [`Self::update`] of a binding that was pending when it was last changed
+    /// at `as_read`, and whose secret was written at the path given to
+    /// [`Self::prepare_connection`]. The delete owed there is taken back in
+    /// the same transaction; when a drain has begun it, nothing changes and
+    /// the answer is [`MoveAnswer::Changed`].
+    async fn connect(
+        &self,
+        connected: &UserCredentialBinding,
+        as_read: DateTime<Utc>,
+    ) -> anyhow::Result<MoveAnswer> {
+        let no_right = MoveRight {
+            manager: None,
+            teams: Vec::new(),
+            name: None,
+        };
+        self.update(connected, as_read, &no_right).await
+    }
+
     /// Store `binding`, a new own server that takes `name`, if the name is
-    /// free. The look and the write are one: of two servers that take one
-    /// name at the same moment, one is stored. Taken, nothing is stored and
-    /// the error is the
+    /// free, as [`Self::add`] stores it. The look and the write are one: of
+    /// two servers that take one name at the same moment, one is stored.
+    /// Taken, nothing is stored and the error is the
     /// [`OwnMcpRefusal`](crate::domain::own_mcp::OwnMcpRefusal) that says so.
     ///
     /// The default looks and saves in two steps, which is enough for an
@@ -580,7 +634,7 @@ pub trait CredentialBindingRepository: Send + Sync {
         name: &OwnServerName,
     ) -> anyhow::Result<()> {
         name.check(&self.find_by_provider_suffix(&name.suffix()).await?)?;
-        self.save(binding).await
+        self.add(binding).await
     }
 
     /// Store `changed`, with its grants, over the row of its id and tenant as
@@ -699,9 +753,12 @@ pub trait CredentialBindingRepository: Send + Sync {
         Ok(false)
     }
 
-    /// The move prepared to `to` was not made: the delete owed there, if it
-    /// is still owed, is due now.
-    async fn abandon_move(&self, _to: &SecretPath) -> anyhow::Result<()> {
+    /// The secret prepared at `at`, a new one or a move's copy, is not used:
+    /// the delete owed there, if it is still owed, is due now, and is kept
+    /// until no write under way can come any more. Where a row took the
+    /// secret after all and only the answer was lost, none is owed and
+    /// nothing happens.
+    async fn give_up_secret(&self, _at: &SecretPath) -> anyhow::Result<()> {
         Ok(())
     }
 

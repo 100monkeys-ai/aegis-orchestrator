@@ -730,7 +730,9 @@ async fn a_move_that_is_not_made_leaves_the_row_and_deletes_only_the_copy() {
 
     // Given up: the copy is due at once, and no longer moved to.
     assert!(repo.prepare_move(&from, to, due).await.unwrap());
-    repo.abandon_move(to).await.unwrap();
+    repo.give_up_secret(to).await.unwrap();
+    // The copy's write may not have been answered, and be made later.
+    assert_eq!(db.late().await, 1);
     let queue = PgVaultDeleteQueue::new(db.pool.clone());
     let claimed = queue
         .claim(
@@ -753,6 +755,80 @@ async fn a_move_that_is_not_made_leaves_the_row_and_deletes_only_the_copy() {
     assert_eq!(kept.tenant_id, from.tenant_id);
     assert_eq!(kept.scope, from.scope);
     assert_eq!(kept.secret_path.path(), from.secret_path.path());
+    db.remove().await;
+}
+
+/// A new binding takes its secret back from the delete owed there in the
+/// transaction that stores it, and is not stored where none is owed.
+#[tokio::test]
+async fn a_new_binding_is_stored_only_with_the_secret_prepared_for_it() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let mut new = a_teams_server(&repo).await;
+    let id = Uuid::new_v4();
+    new.id = CredentialBindingId(id);
+    new.secret_path = path_in(&new.tenant_id, id);
+    new.grants.clear();
+    let at = &new.secret_path;
+    let due = Utc::now() + chrono::Duration::minutes(10);
+
+    repo.add(&new)
+        .await
+        .expect_err("nothing holds its secret for it");
+    assert!(repo.find_by_id(&new.id).await.unwrap().is_none());
+
+    assert!(repo.prepare_secret(at, due).await.unwrap());
+    assert!(!repo.prepare_secret(at, due).await.unwrap());
+    assert_eq!(
+        db.owed().await,
+        vec![(REALM.into(), at.path().to_string(), false)]
+    );
+    repo.add(&new).await.unwrap();
+    assert!(repo.find_by_id(&new.id).await.unwrap().is_some());
+    assert!(db.owed().await.is_empty());
+    // Given up by a writer whose answer was lost, it is still the row's.
+    repo.give_up_secret(at).await.unwrap();
+    assert!(db.owed().await.is_empty());
+    db.remove().await;
+}
+
+/// Of two completions of one pending binding, one gets to write its secret,
+/// and one that read the row before that owes no delete of the secret in use.
+#[tokio::test]
+async fn a_pending_binding_is_connected_once() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let pending = a_teams_server(&repo).await;
+    let mut connected = pending.clone();
+    connected.secret_path = path_in(&pending.tenant_id, Uuid::new_v4());
+    connected.updated_at = pending.updated_at + chrono::Duration::seconds(1);
+    let at = &connected.secret_path;
+    let due = Utc::now() + chrono::Duration::minutes(10);
+
+    // Not prepared: nothing holds the secret, so nothing changes.
+    assert_eq!(
+        repo.connect(&connected, pending.updated_at).await.unwrap(),
+        MoveAnswer::Changed
+    );
+    let kept = repo.find_by_id(&pending.id).await.unwrap().expect("kept");
+    assert_eq!(kept.secret_path.path(), pending.secret_path.path());
+
+    assert!(repo.prepare_connection(&pending, at, due).await.unwrap());
+    assert!(!repo.prepare_connection(&pending, at, due).await.unwrap());
+    assert_eq!(
+        repo.connect(&connected, pending.updated_at).await.unwrap(),
+        MoveAnswer::Moved
+    );
+    assert!(db.owed().await.is_empty());
+    let kept = repo.find_by_id(&pending.id).await.unwrap().expect("kept");
+    assert_eq!(kept.secret_path.path(), at.path());
+
+    assert!(!repo.prepare_connection(&pending, at, due).await.unwrap());
+    assert!(db.owed().await.is_empty());
     db.remove().await;
 }
 
