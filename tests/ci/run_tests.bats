@@ -95,5 +95,6 @@ teardown() {
 }
 
 @test "the pipeline runs its tests with it" {
-  grep -q '^        run: scripts/ci/run-tests.sh$' "$root/.github/workflows/pipeline.yml"
+  grep -q '^        run: scripts/ci/say-why.sh tests "Run tests" scripts/ci/run-tests.sh$' \
+    "$root/.github/workflows/pipeline.yml"
 }

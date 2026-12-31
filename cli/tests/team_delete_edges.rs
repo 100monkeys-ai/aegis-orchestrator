@@ -30,7 +30,9 @@ use aegis_orchestrator_core::domain::edge::{
 use aegis_orchestrator_core::domain::edge_enrollment::TokenIssuedBy;
 use aegis_orchestrator_core::domain::shared_kernel::{NodeId, TenantId};
 use aegis_orchestrator_core::domain::team::{TeamId, TeamRepository};
-use aegis_orchestrator_core::infrastructure::edge::{PgEdgeDaemonRepository, PgEdgeGroupRepository};
+use aegis_orchestrator_core::infrastructure::edge::{
+    PgEdgeDaemonRepository, PgEdgeGroupRepository,
+};
 use aegis_orchestrator_core::infrastructure::repositories::postgres_team::PgTeamRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository;
 use chrono::{DateTime, Utc};

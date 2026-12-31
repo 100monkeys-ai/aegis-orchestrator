@@ -55,7 +55,9 @@ jobs:
 
       - name: Check formatting
         working-directory: aegis-orchestrator
-        run: cargo fmt --all -- --check
+        # say-why.sh, here and below: a failed step's errors also stand as
+        # annotations of its job.
+        run: scripts/ci/say-why.sh formatter "Check formatting" cargo fmt --all -- --check
 
   clippy:
     name: Clippy
@@ -87,7 +89,7 @@ jobs:
 
       - name: Clippy
         working-directory: aegis-orchestrator
-        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+        run: scripts/ci/say-why.sh compiler "Clippy" cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
   test:
     name: Test
@@ -220,7 +222,7 @@ jobs:
           # linkers side by side took more memory than the runner has, and it
           # died without a word (run 51880481155).
           CARGO_BUILD_JOBS: '2'
-        run: cargo build --workspace --tests --locked --keep-going
+        run: scripts/ci/say-why.sh compiler "Build the tests" cargo build --workspace --tests --locked --keep-going
 
       # The workspace's test binaries each link the whole workspace: with full
       # debug info they took 80G of target/debug/deps and left 2.5G of the
@@ -281,7 +283,7 @@ jobs:
         # Every test binary, some side by side, and every one even after
         # another fails, so a red run reports every failing test. It fails
         # when a binary was not run exactly once.
-        run: scripts/ci/run-tests.sh
+        run: scripts/ci/say-why.sh tests "Run tests" scripts/ci/run-tests.sh
 
       # Who still holds the tests' PostgreSQL once they have ended: a server
       # with none left to give fails the tests that ask next, and they say only
@@ -331,7 +333,7 @@ jobs:
       - name: Build documentation
         working-directory: aegis-orchestrator
         run: |
-          cargo doc \
+          scripts/ci/say-why.sh compiler "Build documentation" cargo doc \
             --workspace \
             --locked \
             --no-deps \
@@ -415,7 +417,7 @@ jobs:
           # reports when it serves itself as an edge daemon release
           # (GET /v1/edge/daemon-releases/self; ADR-157 D10).
           AEGIS_BUILD_COMMIT: ${{ github.sha }}
-        run: cargo build --release --bin aegis --locked
+        run: scripts/ci/say-why.sh compiler "Build release binary" cargo build --release --bin aegis --locked
 
       - name: Upload release binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
