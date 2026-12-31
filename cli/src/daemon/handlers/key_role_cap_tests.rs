@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
 
-use super::{checked_key_grant, list_answer, SCOPES_REFUSAL};
+use super::{checked_key_grant, key_grant, list_answer, SCOPES_REFUSAL, SCOPE_CATALOG};
 use crate::daemon::handlers::test_key_workspaces::{Keys, MEMBER};
 use crate::daemon::handlers::test_support::consumer;
 
@@ -104,6 +104,35 @@ fn a_non_admins_key_carries_no_scope_outside_the_catalog() {
             assert_eq!(body["scopes"], json!([scope]), "{scope}: {body}");
         }
     }
+}
+
+/// Every scope a tool asks of a key is one a person may put on a key: a
+/// scope missing here would close its tools to every person's key.
+#[test]
+fn every_scope_a_tool_asks_for_may_be_put_on_a_persons_key() {
+    use aegis_orchestrator_core::domain::api_scope::{ApiScope, ToolScope};
+    use aegis_orchestrator_core::infrastructure::tool_router::ToolRouter;
+
+    let granted = key_grant(&consumer(MEMBER));
+    let mut asked = 0;
+    for tool in ToolRouter::builtin_dispatchers() {
+        let ToolScope::Needs(needs) = ApiScope::of_tool(&tool.name) else {
+            continue;
+        };
+        for scope in needs {
+            asked += 1;
+            let scope = scope.as_str();
+            assert!(SCOPE_CATALOG.contains(&scope), "{}: {scope}", tool.name);
+            assert!(
+                granted["scopes"]
+                    .as_array()
+                    .is_some_and(|list| list.contains(&json!(scope))),
+                "{}: {scope} is not granted: {granted}",
+                tool.name
+            );
+        }
+    }
+    assert!(asked > 0);
 }
 
 /// `GET /v1/api-keys` answers `key_grant`: the scopes the caller may put on

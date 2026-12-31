@@ -2,6 +2,56 @@
 // SPDX-License-Identifier: AGPL-3.0
 use std::fmt;
 
+/// What a tool asks of an API key ([`ApiScope::of_tool`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolScope {
+    /// Every one of these scopes.
+    Needs(&'static [ApiScope]),
+    /// No key may call it, whatever it holds.
+    NoKey,
+    /// Nothing: its area is written in [`LEFT_OUT`].
+    LeftOut,
+    /// Nothing says.
+    Unmapped,
+}
+
+/// The areas AEGIS DEC-93 SD8's catalog names no scope for, which a key's
+/// context and profile govern. An entry ending in `*` is an area; any other
+/// is one tool of an area that otherwise asks for scopes.
+const LEFT_OUT: &[&str] = &[
+    // Machines, and the states declared for hosts and providers.
+    "aegis.edge.*",
+    "aegis.host_state.*",
+    "aegis.provider_state.*",
+    "cmd.*",
+    // Code and what is released from it.
+    "aegis.git.*",
+    "aegis.tree.*",
+    "aegis.archive.*",
+    "aegis.environment.*",
+    "aegis.publish.*",
+    // Workload identities, each change of which its approver answers.
+    "aegis.identity.*",
+    // Files.
+    "aegis.file.*",
+    "aegis.volume.*",
+    "aegis.attachment.*",
+    "fs.*",
+    // Scripts.
+    "aegis.script.*",
+    // Connected apps, and the web.
+    "mail.*",
+    "calendar.*",
+    "web.*",
+    // What a caller reads to use the rest.
+    "aegis.goal.status",
+    "aegis.approval.status",
+    "aegis.tools.*",
+    "aegis.schema.*",
+    "aegis.runtime.*",
+    "aegis.system.*",
+];
+
 /// Fine-grained resource:action scopes for API key authorization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ApiScope {
@@ -238,6 +288,126 @@ impl ApiScope {
         }
     }
 
+    /// What a call of `tool` asks of the API key that makes it (AEGIS DEC-93
+    /// SD8, clause 7). Reads of a workflow's runs and of schedules ask what
+    /// their REST routes ask. A schedule starts an agent or a workflow later,
+    /// so what sets one going asks for the scopes of starting both besides
+    /// its own; a goal's end stops both. What starts a run or spends on a
+    /// provider asks for what starting an agent asks.
+    pub fn of_tool(tool: &str) -> ToolScope {
+        let needs: &'static [Self] = match tool {
+            "aegis.agent.list" | "aegis.agent.search" => &[Self::AgentList],
+            "aegis.agent.export" | "aegis.agent.versions" => &[Self::AgentRead],
+            "aegis.agent.logs" => &[Self::AgentLogs],
+            "aegis.agent.generate" => &[Self::AgentGenerate],
+            "aegis.agent.create"
+            | "aegis.agent.update"
+            | "aegis.agent.promote"
+            | "aegis.agent.demote" => &[Self::AgentDeploy],
+            "aegis.agent.archive" | "aegis.agent.unarchive" => &[Self::AgentDelete],
+
+            "aegis.workflow.list" | "aegis.workflow.search" | "aegis.workflow.executions.list" => {
+                &[Self::WorkflowList]
+            }
+            "aegis.workflow.export"
+            | "aegis.workflow.versions"
+            | "aegis.workflow.status"
+            | "aegis.workflow.wait"
+            | "aegis.workflow.executions.get" => &[Self::WorkflowRead],
+            "aegis.workflow.logs" => &[Self::WorkflowLogs],
+            "aegis.workflow.validate" => &[Self::WorkflowValidate],
+            "aegis.workflow.generate" => &[Self::WorkflowGenerate],
+            "aegis.workflow.create"
+            | "aegis.workflow.update"
+            | "aegis.workflow.promote"
+            | "aegis.workflow.demote" => &[Self::WorkflowDeploy],
+            "aegis.workflow.run" => &[Self::WorkflowRun],
+            "aegis.workflow.signal" => &[Self::WorkflowSignal],
+            "aegis.workflow.cancel" => &[Self::WorkflowCancel],
+            "aegis.workflow.archive" | "aegis.workflow.unarchive" | "aegis.workflow.remove" => {
+                &[Self::WorkflowDelete]
+            }
+
+            "aegis.task.execute" | "aegis.execute.intent" => &[Self::AgentExecute],
+            "aegis.agent.wait"
+            | "aegis.task.status"
+            | "aegis.task.wait"
+            | "aegis.execute.status"
+            | "aegis.execute.wait"
+            | "aegis.execution.file" => &[Self::ExecutionRead],
+            "aegis.task.list" => &[Self::ExecutionList],
+            "aegis.task.logs" => &[Self::ExecutionLogs],
+            "aegis.task.cancel" => &[Self::ExecutionCancel],
+            "aegis.task.remove" => &[Self::ExecutionRemove],
+
+            "aegis.schedule.list" | "aegis.schedule.get" | "aegis.schedule.runs" => {
+                &[Self::ScheduleRead]
+            }
+            "aegis.schedule.pause" | "aegis.schedule.delete" => &[Self::ScheduleWrite],
+            "aegis.schedule.create"
+            | "aegis.schedule.update"
+            | "aegis.schedule.resume"
+            | "aegis.schedule.run_now" => {
+                &[Self::ScheduleWrite, Self::AgentExecute, Self::WorkflowRun]
+            }
+
+            "aegis.goal.create"
+            | "aegis.goal.evaluate"
+            | "aegis.document.render"
+            | "aegis.image.generate" => &[Self::AgentExecute],
+            "aegis.goal.cancel" => &[Self::ExecutionCancel, Self::WorkflowCancel],
+
+            "aegis.secret.list" => &[Self::SecretList],
+            "aegis.secret.reveal" => &[Self::SecretRead],
+            "aegis.secret.write" => &[Self::SecretWrite],
+            "aegis.secret.delete" => &[Self::SecretDelete],
+
+            // Answers a live enrollment token, and waits for no person.
+            "aegis.edge.enrollment.issue" => return ToolScope::NoKey,
+
+            _ if LEFT_OUT.iter().any(|area| match area.strip_suffix('*') {
+                Some(prefix) => tool.starts_with(prefix),
+                None => tool == *area,
+            }) =>
+            {
+                return ToolScope::LeftOut
+            }
+            _ => return ToolScope::Unmapped,
+        };
+        ToolScope::Needs(needs)
+    }
+
+    /// Whether a key holding `held` may call `tool`, else the sentence its
+    /// holder reads. A tool of ours that nothing maps is refused for every
+    /// key; another server's tool is its connection's to govern.
+    pub fn key_may_call(held: &[String], tool: &str) -> Result<(), String> {
+        let missing: Vec<&str> = match Self::of_tool(tool) {
+            ToolScope::Needs(needs) => needs
+                .iter()
+                .map(Self::as_str)
+                .filter(|needed| !held.iter().any(|scope| scope == needed))
+                .collect(),
+            ToolScope::NoKey => {
+                return Err(format!(
+                    "No API key may call {tool}. Sign in as yourself to use it."
+                ))
+            }
+            ToolScope::Unmapped if tool.starts_with("aegis.") => {
+                return Err(format!(
+                    "{tool} has no API key scope yet, so no API key may call it."
+                ))
+            }
+            ToolScope::LeftOut | ToolScope::Unmapped => Vec::new(),
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "This API key does not hold the scope {}, which {tool} needs. You can make a new key that holds it on the API keys page.",
+            missing.join(" and "),
+        ))
+    }
+
     pub fn preset_readonly() -> Vec<Self> {
         vec![
             Self::AgentRead,
@@ -385,7 +555,166 @@ impl fmt::Display for ApiScope {
 
 #[cfg(test)]
 mod tests {
-    use super::ApiScope;
+    use super::{ApiScope, ToolScope};
+
+    fn held(preset: Vec<ApiScope>) -> Vec<String> {
+        preset.iter().map(|s| s.as_str().to_string()).collect()
+    }
+
+    /// AEGIS DEC-93 clause 7: what each preset's key may and may not call.
+    #[test]
+    fn each_preset_holds_the_scopes_of_its_own_tools() {
+        let readonly = held(ApiScope::preset_readonly());
+        let execution = held(ApiScope::preset_execution());
+        let developer = held(ApiScope::preset_developer());
+        let all = held(ApiScope::all());
+        // The tool, and whether a read-only, an execution and a developer
+        // key may call it.
+        for (tool, r, e, d) in [
+            ("aegis.agent.list", true, true, true),
+            ("aegis.agent.search", true, true, true),
+            ("aegis.agent.versions", true, true, true),
+            ("aegis.workflow.export", true, true, true),
+            ("aegis.workflow.status", true, true, true),
+            ("aegis.task.status", true, true, true),
+            ("aegis.task.logs", true, true, true),
+            ("aegis.agent.logs", false, true, true),
+            ("aegis.workflow.logs", false, true, true),
+            ("aegis.task.execute", false, true, true),
+            ("aegis.execute.intent", false, true, true),
+            ("aegis.workflow.run", false, true, true),
+            ("aegis.workflow.signal", false, true, true),
+            ("aegis.task.cancel", false, true, true),
+            ("aegis.schedule.create", false, true, true),
+            ("aegis.schedule.run_now", false, true, true),
+            ("aegis.schedule.delete", false, true, true),
+            ("aegis.schedule.list", false, true, true),
+            ("aegis.goal.cancel", false, true, true),
+            ("aegis.goal.create", false, true, true),
+            ("aegis.goal.evaluate", false, true, true),
+            ("aegis.document.render", false, true, true),
+            ("aegis.image.generate", false, true, true),
+            ("aegis.agent.create", false, false, true),
+            ("aegis.agent.archive", false, false, true),
+            ("aegis.workflow.update", false, false, true),
+            ("aegis.workflow.generate", false, false, true),
+            ("aegis.task.remove", false, false, true),
+            ("aegis.secret.write", false, false, false),
+            ("aegis.secret.list", false, false, false),
+        ] {
+            let may = |scopes: &[String]| ApiScope::key_may_call(scopes, tool).is_ok();
+            assert_eq!(may(&readonly), r, "read-only: {tool}");
+            assert_eq!(may(&execution), e, "execution: {tool}");
+            assert_eq!(may(&developer), d, "developer: {tool}");
+            assert!(may(&all), "every scope: {tool}");
+            assert!(!may(&[]), "no scope: {tool}");
+        }
+    }
+
+    /// Every tool this node registers asks for a scope or is in an area
+    /// written down as left out: a new tool in neither fails here.
+    #[test]
+    fn every_registered_tool_asks_for_a_scope_or_is_knowingly_left_out() {
+        use crate::infrastructure::tool_router::ToolRouter;
+        let tools = ToolRouter::builtin_dispatchers();
+        assert!(!tools.is_empty());
+        let unmapped: Vec<String> = tools
+            .into_iter()
+            .map(|tool| tool.name)
+            .filter(|name| ApiScope::of_tool(name) == ToolScope::Unmapped)
+            .collect();
+        assert!(unmapped.is_empty(), "{}", unmapped.join(", "));
+    }
+
+    /// An area left out asks for nothing, and so does another server's tool;
+    /// one of ours that nothing maps is refused for every key.
+    #[test]
+    fn a_tool_of_ours_that_nothing_maps_is_refused_for_a_key_holding_every_scope() {
+        let all = held(ApiScope::all());
+        for tool in [
+            "aegis.goal.status",
+            "aegis.approval.status",
+            "web.fetch",
+            "notes-1.lookup",
+        ] {
+            assert!(ApiScope::key_may_call(&[], tool).is_ok(), "{tool}");
+        }
+        for tool in [
+            "aegis.workflow.not_yet_named",
+            "aegis.execution.not_yet_named",
+            "aegis.schedule.not_yet_named",
+            "aegis.goal.not_yet_named",
+            "aegis.not_yet_named.read",
+        ] {
+            assert!(ApiScope::key_may_call(&all, tool).is_err(), "{tool}");
+        }
+    }
+
+    /// Exactly what a call asks for, where one scope is not enough or a
+    /// neighbour's would be wrong: a key with all but one of them is refused.
+    #[test]
+    fn a_schedule_and_a_goals_end_ask_for_every_scope_they_use() {
+        for (tool, needs) in [
+            ("aegis.schedule.list", &["schedule:read"][..]),
+            ("aegis.schedule.get", &["schedule:read"]),
+            ("aegis.schedule.runs", &["schedule:read"]),
+            ("aegis.schedule.pause", &["schedule:write"]),
+            ("aegis.schedule.delete", &["schedule:write"]),
+            (
+                "aegis.schedule.create",
+                &["schedule:write", "agent:execute", "workflow:run"],
+            ),
+            (
+                "aegis.schedule.update",
+                &["schedule:write", "agent:execute", "workflow:run"],
+            ),
+            (
+                "aegis.schedule.resume",
+                &["schedule:write", "agent:execute", "workflow:run"],
+            ),
+            (
+                "aegis.schedule.run_now",
+                &["schedule:write", "agent:execute", "workflow:run"],
+            ),
+            ("aegis.goal.cancel", &["execution:cancel", "workflow:cancel"]),
+            ("aegis.goal.create", &["agent:execute"]),
+            ("aegis.goal.evaluate", &["agent:execute"]),
+            ("aegis.document.render", &["agent:execute"]),
+            ("aegis.image.generate", &["agent:execute"]),
+        ] {
+            let needed: Vec<String> = needs.iter().map(|s| s.to_string()).collect();
+            assert!(ApiScope::key_may_call(&needed, tool).is_ok(), "{tool}");
+            for left_out in needs {
+                let without: Vec<String> = held(ApiScope::all())
+                    .into_iter()
+                    .filter(|scope| scope != left_out)
+                    .collect();
+                let said = ApiScope::key_may_call(&without, tool).unwrap_err();
+                assert!(said.contains(left_out), "{tool}: {said}");
+            }
+        }
+    }
+
+    /// What answers a credential with no person's yes is for no key, and the
+    /// refusal does not send its holder to make another.
+    #[test]
+    fn an_enrollment_token_is_issued_to_no_key() {
+        let tool = "aegis.edge.enrollment.issue";
+        let said = ApiScope::key_may_call(&held(ApiScope::all()), tool).unwrap_err();
+        assert!(said.contains(tool), "{said}");
+        assert!(!said.contains("make a new key"), "{said}");
+        assert!(ApiScope::key_may_call(&[], "aegis.edge.fleet.list").is_ok());
+    }
+
+    /// The refusal names what is missing, only that, and the way on.
+    #[test]
+    fn a_refusal_names_the_missing_scope_and_that_a_new_key_can_hold_it() {
+        let said = ApiScope::key_may_call(&["workflow:run".to_string()], "aegis.schedule.create")
+            .unwrap_err();
+        assert!(said.contains("agent:execute"), "{said}");
+        assert!(!said.contains("workflow:run"), "{said}");
+        assert!(said.contains("make a new key"), "{said}");
+    }
 
     /// Every scope round-trips through its text, the two tool approval
     /// scopes (AEGIS ADR-126 D4) among them, and an execution key holds both.

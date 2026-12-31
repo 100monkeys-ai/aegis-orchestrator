@@ -242,6 +242,7 @@ fn attestation(caller: &str, execution_id: Option<&ExecutionId>) -> AttestationR
         task_summary: None,
         attested_by: AttestingCredential::Interactive,
         sign_in_client: None,
+        key_scopes: None,
     }
 }
 

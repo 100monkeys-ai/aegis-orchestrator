@@ -515,7 +515,9 @@ impl AttestationServiceImpl {
         // Zaru ADR-0071 D1 (c): the credential that attested the session.
         session = session
             .with_attesting_credential(request.attested_by)
-            .with_sign_in_client(request.sign_in_client.clone());
+            .with_sign_in_client(request.sign_in_client.clone())
+            // AEGIS DEC-93 clause 7: the scopes of the API key that did.
+            .with_key_scopes(request.key_scopes.clone());
         if let Some(escalation) = operator_escalation {
             session = session.with_operator_escalation(escalation);
         }
@@ -812,6 +814,7 @@ mod tests {
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
                 sign_in_client: None,
+                key_scopes: None,
             })
             .await
             .unwrap();
@@ -884,6 +887,7 @@ mod tests {
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
                 sign_in_client: None,
+                key_scopes: None,
             })
             .await
             .unwrap();
@@ -929,6 +933,7 @@ mod tests {
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
                 sign_in_client: None,
+                key_scopes: None,
             })
             .await;
 
@@ -972,6 +977,7 @@ mod tests {
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
                 sign_in_client: None,
+                key_scopes: None,
             })
             .await;
 
@@ -1020,6 +1026,7 @@ mod tests {
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
                 sign_in_client: None,
+                key_scopes: None,
             })
             .await;
 
@@ -1072,6 +1079,7 @@ mod tests {
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
                 sign_in_client: None,
+                key_scopes: None,
             })
             .await;
 
@@ -1124,6 +1132,7 @@ mod tests {
                 task_summary: None,
                 attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
                 sign_in_client: None,
+                key_scopes: None,
             })
             .await;
 
@@ -1178,6 +1187,7 @@ mod tests {
                     task_summary: Some(summary),
                     attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
                     sign_in_client: None,
+                    key_scopes: None,
                 })
                 .await
                 .unwrap();
@@ -1284,6 +1294,7 @@ mod tests {
                 binding: initiator.binding.id,
             },
             sign_in_client: None,
+            key_scopes: None,
         };
 
         let token_exp = chrono::Utc::now() + chrono::Duration::seconds(300);

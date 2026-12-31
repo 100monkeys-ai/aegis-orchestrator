@@ -428,6 +428,8 @@ pub(crate) const SCOPE_CATALOG: &[&str] = &[
     "approval:list",
     "approval:approve",
     "approval:reject",
+    "schedule:read",
+    "schedule:write",
     "stimulus:ingest",
     "node:read",
     "node:list",

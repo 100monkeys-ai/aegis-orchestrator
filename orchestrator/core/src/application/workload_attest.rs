@@ -131,6 +131,7 @@ impl AdmittedWorkload {
             task_summary,
             attested_by: self.credential(),
             sign_in_client: None,
+            key_scopes: None,
             workload: Some(AttestedWorkload {
                 initiator: self.initiator.clone(),
                 not_after: self.not_after(),

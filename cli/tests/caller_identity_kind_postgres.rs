@@ -242,6 +242,24 @@ async fn a_sessions_sign_in_client_round_trips_and_a_body_without_one_reads_none
     db.drop().await;
 }
 
+/// AEGIS DEC-93 clause 7: a session keeps the scopes of the key that
+/// attested it on every member, a key with none among them.
+#[tokio::test]
+async fn a_sessions_key_scopes_round_trip() {
+    let Some(db) = Db::new().await else { return };
+    let repo = PostgresSealSessionRepository::new(db.pool.clone());
+
+    for scopes in [Some(vec!["agent:read".to_string()]), Some(vec![]), None] {
+        let recorded = session(None).with_key_scopes(scopes.clone());
+        let id = recorded.id;
+        repo.save(recorded).await.unwrap();
+        let read = repo.find_by_id(&id).await.unwrap().expect("stored");
+        assert_eq!(read.key_scopes, scopes);
+    }
+
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn a_sessions_recorded_kind_round_trips_and_a_body_without_one_reads_none() {
     let Some(db) = Db::new().await else { return };

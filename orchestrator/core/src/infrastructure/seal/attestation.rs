@@ -92,6 +92,10 @@ pub struct AttestationRequest {
     /// verified token, never from the body; `None` for every other
     /// credential and for a token that names no client.
     pub sign_in_client: Option<String>,
+    /// The scopes stored for the API key that attests (AEGIS DEC-93 clause
+    /// 7), set by the route from the key's row, never from the body; `None`
+    /// for every other credential.
+    pub key_scopes: Option<Vec<String>>,
     /// The workload a machine token attests for (AEGIS ADR-164 W6), set by
     /// the route from the verified token, never from the body; `None` for
     /// every other credential.

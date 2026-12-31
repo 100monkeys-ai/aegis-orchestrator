@@ -99,6 +99,7 @@ async fn attested(attested_by: AttestingCredential) -> SealSession {
             task_summary: None,
             attested_by,
             sign_in_client: Some("zaru-client".to_string()),
+            key_scopes: None,
         })
         .await
         .expect("the attestation was refused");

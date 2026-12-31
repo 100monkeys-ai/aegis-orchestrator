@@ -479,11 +479,21 @@ where
 /// has chosen no workspace for it yet (Zaru ADR-0088, Update of 2026-12-22).
 ///
 /// With a person's own token comes the client they signed in with
-/// ([`sign_in_client`]); with any other credential, none.
+/// ([`sign_in_client`]); with any other credential, none. Last come the
+/// scopes stored for an `aegis_*` key (AEGIS DEC-93 clause 7), and `None`
+/// for any other credential.
 async fn authenticate_attest_request(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<(AttestCaller, AttestingCredential, Option<String>), AttestAuthRefusal> {
+) -> Result<
+    (
+        AttestCaller,
+        AttestingCredential,
+        Option<String>,
+        Option<Vec<String>>,
+    ),
+    AttestAuthRefusal,
+> {
     let raw_header = match headers.get("authorization").and_then(|v| v.to_str().ok()) {
         Some(v) => v,
         None => {
@@ -540,6 +550,7 @@ async fn authenticate_attest_request(
             },
             credential,
             None,
+            Some(resolved.scopes),
         ));
     }
     tracing::info!(
@@ -608,7 +619,9 @@ async fn authenticate_attest_request(
         ConnectionAttest::Pending(sentence) => {
             return Err(AttestAuthRefusal::WorkspaceNotChosen(sentence))
         }
-        ConnectionAttest::Caller(caller, credential) => return Ok((*caller, credential, None)),
+        ConnectionAttest::Caller(caller, credential) => {
+            return Ok((*caller, credential, None, None))
+        }
     }
     let client = sign_in_client(&validated.raw_claims);
     Ok((
@@ -619,6 +632,7 @@ async fn authenticate_attest_request(
         },
         AttestingCredential::Interactive,
         client,
+        None,
     ))
 }
 
@@ -989,6 +1003,8 @@ pub(crate) fn attestation_request(
         // no connection.
         attested_by: AttestingCredential::ApiKey { profile: None },
         sign_in_client: None,
+        // Set by the route from the key it authenticated.
+        key_scopes: None,
     }
 }
 
@@ -1040,8 +1056,14 @@ async fn attest_session(
     // JWTs (Zaru consumer flow) and `aegis_*` API keys (SDK flow). The
     // global middleware only knows JWTs, so we authenticate in-handler
     // and derive a `UserIdentity` from whichever credential was supplied.
-    let (caller, credential, client) = match authenticate_attest_request(&state, &headers).await {
-        Ok((caller, credential, client)) => (Some(caller), credential, client),
+    let (caller, credential, client, key_scopes) = match authenticate_attest_request(
+        &state, &headers,
+    )
+    .await
+    {
+        Ok((caller, credential, client, key_scopes)) => {
+            (Some(caller), credential, client, key_scopes)
+        }
         // Zaru ADR-0088, Update of 2026-12-22: a connection with no
         // workspace chosen attests nothing, anywhere.
         Err(AttestAuthRefusal::WorkspaceNotChosen(sentence)) => {
@@ -1049,7 +1071,7 @@ async fn attest_session(
         }
         Err(AttestAuthRefusal::Unconfirmed) => return connection_unconfirmed_response(),
         Err(AttestAuthRefusal::Unauthenticated) => {
-            (None, AttestingCredential::ApiKey { profile: None }, None)
+            (None, AttestingCredential::ApiKey { profile: None }, None, None)
         }
     };
 
@@ -1089,7 +1111,8 @@ async fn attest_session(
     // `aegis-system-*` SecurityContext ownership checks see the right realm
     // for operator-issued attestations.
 
-    let internal_req = attested_request(&request, &binding, credential, client);
+    let mut internal_req = attested_request(&request, &binding, credential, client);
+    internal_req.key_scopes = key_scopes;
 
     let tenant_for_log = internal_req.tenant_id.as_str().to_string();
     match state
@@ -1567,7 +1590,8 @@ pub(crate) async fn list_seal_tools_handler(
 
     let tools_result = match (&security_context, headers.contains_key("authorization")) {
         (Some(security_context), true) => {
-            let (caller, attested, _) = match authenticate_attest_request(&state, &headers).await {
+            let (caller, attested, _, _) = match authenticate_attest_request(&state, &headers).await
+            {
                 Ok(authenticated) => authenticated,
                 Err(AttestAuthRefusal::WorkspaceNotChosen(sentence)) => {
                     return workspace_not_chosen_response(&sentence)

@@ -1363,6 +1363,20 @@ impl ToolInvocationService {
             )));
         }
 
+        // 2f. AEGIS DEC-93 clause 7: a call on an API key's session is held to
+        // the scopes stored for the key, whatever its context, its profile
+        // or an operator escalation admits.
+        if let Some(held) = session.key_scopes.as_deref() {
+            if let Err(sentence) =
+                crate::domain::api_scope::ApiScope::key_may_call(held, &tool_name)
+            {
+                return Err(SealSessionError::PolicyViolation(
+                    crate::domain::mcp::PolicyViolation::ToolExplicitlyDenied { tool_name },
+                )
+                .answered(CallerAnswer::KeyScopeMissing(sentence)));
+            }
+        }
+
         // 3. Get security context and tenant_id from the session.
         let security_context = session.security_context;
 

@@ -1160,6 +1160,8 @@ impl AegisRuntime for AegisRuntimeService {
             // reaches no connection.
             attested_by: crate::domain::seal_session::AttestingCredential::ApiKey { profile: None },
             sign_in_client: None,
+            // An agent's container presents no API key.
+            key_scopes: None,
         };
 
         match attestation_service.attest(attestation_req).await {

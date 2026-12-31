@@ -146,6 +146,10 @@ struct StoredSession {
     /// recorded has none.
     #[serde(default)]
     sign_in_client: Option<String>,
+    /// The attesting API key's scopes (AEGIS DEC-93 clause 7). A body
+    /// written before they were recorded has none.
+    #[serde(default)]
+    key_scopes: Option<Vec<String>>,
     /// The workload a machine token attested the session for (AEGIS ADR-164
     /// W6). A body written before it was recorded has none.
     #[serde(default)]
@@ -233,6 +237,7 @@ impl PostgresSealSessionRepository {
                 }),
             attested_by: stored.attested_by,
             sign_in_client: stored.sign_in_client,
+            key_scopes: stored.key_scopes,
             workload: stored.workload,
             status: stored.status,
             created_at,
@@ -275,6 +280,7 @@ impl SealSessionRepository for PostgresSealSessionRepository {
                 .map(|e| (e.escalation_id, e.aegis_role.clone())),
             attested_by: session.attested_by,
             sign_in_client: session.sign_in_client.clone(),
+            key_scopes: session.key_scopes.clone(),
             workload: session.workload.clone(),
             status: session.status.clone(),
         })?;

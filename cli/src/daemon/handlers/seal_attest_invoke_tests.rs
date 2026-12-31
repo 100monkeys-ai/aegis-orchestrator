@@ -35,8 +35,13 @@ use aegis_orchestrator_core::application::attestation_service::AttestationServic
 use aegis_orchestrator_core::application::execution::ExecutionService;
 use aegis_orchestrator_core::application::goal_service::GoalService;
 use aegis_orchestrator_core::application::nfs_gateway::NfsVolumeRegistry;
+use aegis_orchestrator_core::application::ports::{
+    ScheduleEnginePort, TemporalScheduleDescription, TemporalScheduleSpec,
+};
+use aegis_orchestrator_core::application::schedule_service::{ScheduleService, ScheduledRunPort};
 use aegis_orchestrator_core::application::tool_invocation_service::ToolInvocationService;
 use aegis_orchestrator_core::domain::agent::{Agent, AgentId, AgentManifest, AgentScope};
+use aegis_orchestrator_core::domain::api_scope::ApiScope;
 use aegis_orchestrator_core::domain::events::{ExecutionEvent, StorageEvent};
 use aegis_orchestrator_core::domain::execution::{
     Execution, ExecutionId, ExecutionInput, ExecutionStatus, Iteration, LlmInteraction,
@@ -46,6 +51,7 @@ use aegis_orchestrator_core::domain::fsal::{AegisFSAL, EventPublisher};
 use aegis_orchestrator_core::domain::iam::{IdentityKind, RealmKind, UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::node_config::GoalsConfig;
 use aegis_orchestrator_core::domain::repository::AgentVersion;
+use aegis_orchestrator_core::domain::schedule::{Schedule, TargetKind};
 use aegis_orchestrator_core::domain::security_context::capability::Capability;
 use aegis_orchestrator_core::domain::security_context::repository::SecurityContextRepository;
 use aegis_orchestrator_core::domain::security_context::{SecurityContext, SecurityContextMetadata};
@@ -54,6 +60,7 @@ use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::WorkflowId;
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
 use aegis_orchestrator_core::infrastructure::repositories::postgres_goal::InMemoryGoalRepository;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_schedule::InMemoryScheduleRepository;
 use aegis_orchestrator_core::infrastructure::repositories::InMemoryVolumeRepository;
 use aegis_orchestrator_core::infrastructure::seal::attestation::AttestationService;
 use aegis_orchestrator_core::infrastructure::seal::envelope::SealEnvelope;
@@ -68,6 +75,9 @@ use aegis_orchestrator_core::infrastructure::web_tools::ReqwestWebToolAdapter;
 use super::{attest_binding, attestation_request, AttestCaller, HttpAttestationRequest};
 use crate::daemon::api_key_identity::resolve_api_key;
 use crate::daemon::api_key_identity::test_keys::{key_row, KeyTable};
+use crate::daemon::handlers::api_keys::{create_answer, CreateApiKeyRequest};
+use crate::daemon::handlers::test_key_workspaces::{team_world, Keys};
+use crate::daemon::handlers::test_support::consumer;
 
 pub(super) const SUB: &str = "5e6f0000-key-owner";
 pub(super) const SOMEONE_ELSE: &str = "7a8b0000-someone-else";
@@ -508,6 +518,17 @@ async fn attest_through(
     middleware: Arc<SealMiddleware>,
     configure: impl FnOnce(ToolInvocationService, Arc<AegisFSAL>) -> ToolInvocationService,
 ) -> Mcp {
+    attest_holding(context, middleware, None, configure).await
+}
+
+/// As [`attest_through`], the session carrying the scopes of the key that
+/// attested it, as the route records them.
+async fn attest_holding(
+    context: SecurityContext,
+    middleware: Arc<SealMiddleware>,
+    key_scopes: Option<Vec<String>>,
+    configure: impl FnOnce(ToolInvocationService, Arc<AegisFSAL>) -> ToolInvocationService,
+) -> Mcp {
     let contexts = Arc::new(InMemorySecurityContextRepository::new());
     contexts.save(context).await.unwrap();
     let sessions = Arc::new(InMemorySealSessionRepository::new());
@@ -524,7 +545,8 @@ async fn attest_through(
         .await
         .expect("the key attests");
     // The route's mapping of the body and the binding (`attest_seal_handler`).
-    let internal = attestation_request(&request, &binding);
+    let mut internal = attestation_request(&request, &binding);
+    internal.key_scopes = key_scopes;
     assert_eq!(binding.realm, RealmKind::Consumer);
     let attested = attestation
         .attest_with_escalation(internal, binding.escalation)
@@ -909,6 +931,175 @@ async fn a_tool_the_context_does_not_permit_is_403_tool_not_allowed_in_675984dc_
         "Policy violation: tool 'aegis.system.info' is not allowed; permitted tools: [aegis.goal.*]"
     );
     assert_eq!(a.body["error"]["tool"], "aegis.system.info");
+}
+
+/// A key's session whose key holds `preset` (AEGIS DEC-93 clause 7), in a
+/// context that permits every `aegis.*` tool.
+async fn key_holding(preset: Vec<ApiScope>) -> Mcp {
+    attest_holding(
+        zaru_pro_allowing(&["aegis.*"]),
+        Arc::new(SealMiddleware::new()),
+        Some(preset.iter().map(|s| s.as_str().to_string()).collect()),
+        |service, _| service,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_tool_outside_the_keys_scopes_is_403_key_scope_missing_naming_the_scope() {
+    let mut mcp = key_holding(ApiScope::preset_readonly()).await;
+    for (tool, scope) in [
+        ("aegis.workflow.run", "workflow:run"),
+        ("aegis.agent.create", "agent:deploy"),
+        ("aegis.task.execute", "agent:execute"),
+        ("aegis.secret.write", "secret:write"),
+        ("aegis.goal.cancel", "execution:cancel"),
+    ] {
+        let a = mcp.refused(tool, json!({})).await;
+        a.assert_shape(403, "KEY_SCOPE_MISSING", "policy_violation");
+        assert!(a.message().contains(scope), "{}", a.body);
+        assert!(a.message().contains("make a new key"), "{}", a.body);
+        assert_eq!(a.body["error"]["tool"], tool);
+    }
+    assert!(mcp.executions.started.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_key_holding_the_scope_and_a_session_of_no_key_are_not_refused_for_scopes() {
+    let mut holding = key_holding(ApiScope::preset_execution()).await;
+    let mut no_key = attest_with(zaru_pro_allowing(&["aegis.*"]), |service, _| service).await;
+    for mcp in [&mut holding, &mut no_key] {
+        // Refused for its arguments, which are read after the scopes.
+        let a = mcp.refused("aegis.workflow.run", json!({})).await;
+        assert_ne!(a.body["error"]["code"], "KEY_SCOPE_MISSING", "{}", a.body);
+    }
+}
+
+/// Holds the schedules it is given; nothing fires.
+#[derive(Default)]
+struct HeldSchedules(StdMutex<HashMap<String, TemporalScheduleSpec>>);
+
+#[async_trait]
+impl ScheduleEnginePort for HeldSchedules {
+    async fn create_schedule(&self, spec: &TemporalScheduleSpec) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(spec.temporal_schedule_id.clone(), spec.clone());
+        Ok(())
+    }
+    async fn update_schedule(&self, spec: &TemporalScheduleSpec) -> Result<()> {
+        self.create_schedule(spec).await
+    }
+    async fn set_schedule_paused(&self, id: &str, paused: bool) -> Result<()> {
+        if let Some(spec) = self.0.lock().unwrap().get_mut(id) {
+            spec.paused = paused;
+        }
+        Ok(())
+    }
+    async fn delete_schedule(&self, id: &str) -> Result<()> {
+        self.0.lock().unwrap().remove(id);
+        Ok(())
+    }
+    async fn describe_schedule(&self, id: &str) -> Result<Option<TemporalScheduleDescription>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|spec| TemporalScheduleDescription {
+                paused: spec.paused,
+                next_action_times: Vec::new(),
+            }))
+    }
+}
+
+struct NoStarts;
+
+#[async_trait]
+impl ScheduledRunPort for NoStarts {
+    async fn start(&self, _: &Schedule, _: &UserIdentity) -> Result<ExecutionId, String> {
+        Err("no run is started here".to_string())
+    }
+    async fn run_status(
+        &self,
+        _: TargetKind,
+        _: &TenantId,
+        _: ExecutionId,
+    ) -> Result<Option<ExecutionStatus>> {
+        Ok(None)
+    }
+}
+
+/// A key a person makes through `POST /v1/api-keys`'s own answer with the
+/// scopes schedules ask for, found again by its value, makes a schedule and
+/// lists it.
+#[tokio::test]
+async fn a_key_made_with_the_schedule_scopes_makes_a_schedule_and_lists_it() {
+    let keys = Keys::default();
+    let payload: CreateApiKeyRequest = serde_json::from_value(json!({
+        "name": "schedules",
+        "scopes": ["schedule:read", "schedule:write", "agent:execute", "workflow:run"],
+        "expires_at": "2099-01-01T00:00:00Z",
+    }))
+    .unwrap();
+    let (status, made) = create_answer(
+        &keys,
+        None,
+        &team_world().teams,
+        &consumer(SUB),
+        &own_tenant(),
+        payload,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{made}");
+    let table = KeyTable {
+        rows: keys.0.lock().unwrap().clone(),
+        escalations: None,
+    };
+    let resolved = resolve_api_key(Some(&table), made["key"].as_str().unwrap())
+        .await
+        .expect("the key resolves");
+
+    let mut mcp = attest_holding(
+        zaru_pro_allowing(&["aegis.*"]),
+        Arc::new(SealMiddleware::new()),
+        Some(resolved.scopes),
+        |service, _| {
+            service.with_schedule_service(Arc::new(ScheduleService::new(
+                Arc::new(InMemoryScheduleRepository::new()),
+                Arc::new(HeldSchedules::default()),
+                Arc::new(NoStarts),
+            )))
+        },
+    )
+    .await;
+    let created = mcp
+        .call(
+            "aegis.schedule.create",
+            json!({
+                "name": "Weekday triage",
+                "target_kind": "agent",
+                "target": "mail-triage",
+                "intent": "triage my inbox",
+                "recurrence": { "cron": "0 15 * * 1-5", "timezone": "Europe/Berlin" },
+            }),
+        )
+        .await
+        .expect("the key makes a schedule");
+    assert!(created.to_string().contains("Weekday triage"), "{created}");
+    let listed = mcp
+        .call("aegis.schedule.list", json!({}))
+        .await
+        .expect("the key lists its schedules");
+    assert!(listed.to_string().contains("Weekday triage"), "{listed}");
+}
+
+#[tokio::test]
+async fn a_tool_with_no_scope_in_the_catalog_answers_a_key_that_holds_none() {
+    let mut mcp = key_holding(vec![]).await;
+    let a = mcp.refused("aegis.goal.status", json!({})).await;
+    a.assert_shape(422, "INVALID_ARGUMENTS", "error");
 }
 
 #[tokio::test]

@@ -260,6 +260,10 @@ pub enum CallerAnswer {
     /// chat, agents and workflows are built by generation. The sentence
     /// names the generation tools.
     GenerateOnlyInChat(String),
+    /// A tool whose scope the API key that attested the session does not
+    /// hold (403 `KEY_SCOPE_MISSING`, AEGIS DEC-93 clause 7): the sentence
+    /// names the tool and the scope.
+    KeyScopeMissing(String),
     /// The session acts in a team that is now a suspended colony (402
     /// `COLONY_SUSPENDED`, ADR-111). The message is fixed.
     ColonySuspended,
@@ -700,6 +704,7 @@ impl CallerAnswer {
             Self::GenerateOnlyInChat(m) => {
                 SealRefusal::policy(403, "GENERATE_ONLY_IN_CHAT", m.clone())
             }
+            Self::KeyScopeMissing(m) => SealRefusal::policy(403, "KEY_SCOPE_MISSING", m.clone()),
             Self::ColonySuspended => SealRefusal::caller(
                 402,
                 "COLONY_SUSPENDED",
@@ -929,6 +934,11 @@ pub struct SealSession {
     /// client and for a session attested before it was recorded.
     pub sign_in_client: Option<String>,
 
+    /// The scopes of the API key that attested the session (AEGIS DEC-93
+    /// clause 7), which every call on it is held to; empty for a key that
+    /// holds none. `None` for a session no API key attested.
+    pub key_scopes: Option<Vec<String>>,
+
     /// The workload behind the session when a machine token attested it
     /// (AEGIS ADR-164 W6): its binding, re-read at this revision on every
     /// call, and the source claims its gated calls show their approvers.
@@ -971,6 +981,7 @@ impl SealSession {
             operator_escalation: None,
             attested_by: AttestingCredential::ApiKey { profile: None },
             sign_in_client: None,
+            key_scopes: None,
             workload: None,
             status: SessionStatus::Active,
             created_at: now,
@@ -995,6 +1006,13 @@ impl SealSession {
     /// Record the client the person signed in with, or that none is known.
     pub fn with_sign_in_client(mut self, client: Option<String>) -> Self {
         self.sign_in_client = client;
+        self
+    }
+
+    /// Record the scopes of the API key that attested the session (AEGIS
+    /// DEC-93 clause 7).
+    pub fn with_key_scopes(mut self, scopes: Option<Vec<String>>) -> Self {
+        self.key_scopes = scopes;
         self
     }
 

@@ -121,6 +121,8 @@ pub(crate) struct ResolvedApiKey {
     pub(crate) escalation: Option<OperatorEscalation>,
     /// The profile chosen for the key (Zaru ADR-0071 D3), or none.
     pub(crate) profile_id: Option<Uuid>,
+    /// The scopes stored for the key (AEGIS DEC-93 clause 7).
+    pub(crate) scopes: Vec<String>,
     /// The workspace the key's calls act in (AEGIS ADR-111's entry of
     /// 2026-12-07), for a key with no stored role and no escalation; an
     /// operator's key and an escalated one resolve their tenant as before.
@@ -283,6 +285,7 @@ pub(crate) async fn resolve_api_key(
         has_stored_role: row.aegis_role.is_some(),
         escalation,
         profile_id: row.profile_id,
+        scopes: row.scopes,
         workspace,
     })
 }
@@ -378,6 +381,19 @@ mod tests {
             .unwrap()
             .as_str()
             .to_string()
+    }
+
+    /// AEGIS DEC-93 clause 7: a resolved key says the scopes stored for it.
+    #[tokio::test]
+    async fn a_resolved_key_carries_its_stored_scopes() {
+        let mut row = key_row(CONSUMER_KEY, CONSUMER_SUB, &tenant(), None);
+        row.scopes = vec!["agent:read".to_string(), "agent:list".to_string()];
+        let table = KeyTable {
+            rows: vec![row],
+            escalations: None,
+        };
+        let resolved = resolve_api_key(Some(&table), CONSUMER_KEY).await.unwrap();
+        assert_eq!(resolved.scopes, ["agent:read", "agent:list"]);
     }
 
     /// AEGIS ADR-129 D14: while the key holds an active escalation it
