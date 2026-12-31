@@ -123,7 +123,7 @@ pub(super) async fn authenticate_xoauth2(
         tagged(wire, "A1").await?
     };
     let status = strip_tag(&status_line, "A1");
-    if status.len() >= 2 && status[..2].eq_ignore_ascii_case("OK") {
+    if is_ok(status) {
         Ok(())
     } else {
         Err(wire.fail(status))
@@ -186,7 +186,7 @@ fn quotable(s: &str) -> bool {
 pub(super) async fn expect_ok(wire: &mut Wire, tag: &str) -> Result<(), MailboxCheckFailure> {
     let line = tagged(wire, tag).await?;
     let status = strip_tag(&line, tag);
-    if status.len() >= 2 && status[..2].eq_ignore_ascii_case("OK") {
+    if is_ok(status) {
         Ok(())
     } else {
         Err(wire.fail(status))
@@ -214,6 +214,14 @@ pub(super) fn strip_tag<'l>(line: &'l str, tag: &str) -> &'l str {
     line.strip_prefix(tag).map(str::trim_start).unwrap_or(line)
 }
 
+/// Whether `status`, a tagged response without its tag, begins with `OK`. A
+/// server may send any text here, so it is not cut at a byte.
+pub(super) fn is_ok(status: &str) -> bool {
+    status
+        .get(..2)
+        .is_some_and(|word| word.eq_ignore_ascii_case("OK"))
+}
+
 /// The size of a `{n}` literal announced at the end of `line`.
 pub(super) fn trailing_literal(line: &str) -> Option<u64> {
     let body = line.strip_suffix('}')?;
@@ -230,6 +238,38 @@ mod tests {
         assert!(quotable(r#"pa"ss\word"#));
         assert!(!quotable("pässword"));
         assert!(!quotable("line\r\nbreak"));
+    }
+
+    /// A session with a server that has sent `sent`, and the server's end.
+    async fn server_that_sent(sent: &str) -> (Wire, tokio::io::DuplexStream) {
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        tokio::io::AsyncWriteExt::write_all(&mut far, sent.as_bytes())
+            .await
+            .expect("the server's lines fit");
+        (
+            Wire::new(Box::new(near), MailProtocol::Imap, Vec::new()),
+            far,
+        )
+    }
+
+    /// The second byte of such an answer may stand inside a character.
+    #[tokio::test]
+    async fn an_answer_that_begins_with_no_ascii_word_is_a_refusal() {
+        for answer in ["N─", "─", "é", "O", ""] {
+            let (mut wire, _far) = server_that_sent(&format!("A1 {answer}\r\n")).await;
+            let refused = expect_ok(&mut wire, "A1").await.expect_err("no OK");
+            assert_eq!(refused.reply, answer);
+
+            let (mut wire, _far) = server_that_sent(&format!("+ \r\nA1 {answer}\r\n")).await;
+            let refused = authenticate_xoauth2(&mut wire, &SensitiveString::new("token"))
+                .await
+                .expect_err("no OK");
+            assert_eq!(refused.reply, answer);
+        }
+        for answer in ["OK", "ok done", "OK ─"] {
+            let (mut wire, _far) = server_that_sent(&format!("A1 {answer}\r\n")).await;
+            expect_ok(&mut wire, "A1").await.expect(answer);
+        }
     }
 
     #[test]

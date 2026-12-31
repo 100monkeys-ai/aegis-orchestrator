@@ -17,7 +17,8 @@ pub fn sanitize_url(raw: &str) -> String {
     redact_url(raw)
 }
 
-/// Truncates a string for safe logging, appending an ellipsis if truncated.
+/// Truncates a string to at most `max_len` bytes for safe logging, between two
+/// characters, appending an ellipsis if truncated.
 ///
 /// Use this for any user-supplied content that must appear in logs (e.g., error context).
 /// Sensitive content (prompts, full inputs) should use `redact()` instead.
@@ -25,7 +26,11 @@ pub fn truncate_for_log(s: &str, max_len: usize) -> String {
     if s.len() <= max_len {
         s.to_string()
     } else {
-        format!("{}…[truncated, {} bytes total]", &s[..max_len], s.len())
+        format!(
+            "{}…[truncated, {} bytes total]",
+            &s[..s.floor_char_boundary(max_len)],
+            s.len()
+        )
     }
 }
 
@@ -141,6 +146,15 @@ mod tests {
         let result = truncate_for_log(&long, 50);
         assert!(result.contains("…[truncated"));
         assert!(result.len() < 200);
+    }
+
+    #[test]
+    fn truncate_for_log_cuts_between_two_characters() {
+        let text = format!("{}é", "a".repeat(49));
+        assert_eq!(
+            truncate_for_log(&text, 50),
+            format!("{}…[truncated, 51 bytes total]", "a".repeat(49))
+        );
     }
 
     #[test]

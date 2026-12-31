@@ -22,7 +22,7 @@
 //! message's headers (folded lines joined, encoded words decoded) and its
 //! `text/plain` body and attachments ([`parse_message`]).
 
-use super::imap::{self, strip_tag, trailing_literal};
+use super::imap::{self, is_ok, strip_tag, trailing_literal};
 use super::wire::{failure_of, Wire};
 use super::{MailAuth, MailConnector, MailProtocol, MailTarget, MailboxCheckFailure};
 use crate::domain::credential::MailboxSettings;
@@ -444,7 +444,7 @@ impl ImapSession {
             let first = response.first_line();
             if first.starts_with(&format!("{tag} ")) {
                 let status = strip_tag(first, &tag);
-                if status.len() >= 2 && status[..2].eq_ignore_ascii_case("OK") {
+                if is_ok(status) {
                     return Ok(responses);
                 }
                 return Err(self.wire.fail(status));
@@ -1374,6 +1374,22 @@ mod tests {
         assert_eq!(messages(most - 1).await.expect("within it"), most - 1);
         let refused = messages(most).await.expect_err("past the limit");
         assert!(refused.reply.contains("100 MiB"), "{}", refused.reply);
+    }
+
+    /// The second byte of such an answer stands inside a character.
+    #[tokio::test]
+    async fn a_command_answered_with_no_ascii_word_is_refused() {
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        tokio::io::AsyncWriteExt::write_all(&mut far, "B1 N─\r\n".as_bytes())
+            .await
+            .expect("the server's line fits");
+        let mut session = ImapSession {
+            wire: Wire::new(Box::new(near), MailProtocol::Imap, Vec::new()),
+            next_tag: 1,
+            max_literal: MAX_LITERAL,
+        };
+        let refused = session.command(&[Arg::atom("NOOP")]).await;
+        assert_eq!(refused.expect_err("no OK").reply, "N─");
     }
 
     #[test]
