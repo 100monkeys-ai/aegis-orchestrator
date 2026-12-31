@@ -41,6 +41,7 @@ use crate::application::nfs_gateway::{NfsGatewayService, VolumeRegistration};
 use crate::application::ports::{
     CortexPatternPort, StoreTrajectoryPatternCommand, TrajectoryStepCommand,
 };
+use crate::application::start_workflow_execution::StartCharge;
 use crate::application::validation_service::build_validation_pipeline;
 use crate::application::volume_manager::VolumeService;
 use crate::application::work_apart;
@@ -7067,6 +7068,44 @@ mod tests {
         );
     }
 
+    /// An agent execution that starts keeps its charge. One refused before its
+    /// record is saved, or failing after it, started nothing, so its charge is
+    /// given back before the start answers.
+    #[tokio::test]
+    async fn an_agent_start_that_starts_nothing_costs_nothing() {
+        use crate::domain::rate_limit::test_support::{Tally, TenAMinute};
+        let tenant = CoreTenantId::consumer();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let parent_execution = make_parent_execution_with_tenant(parent_agent.id, "zaru-consumer");
+        let worker = make_agent("default-worker", None, None);
+        // A volume outside /workspace: the start fails after the first save.
+        let mut broken = make_agent("broken-worker", None, Some("/data"));
+        broken.manifest.spec.tools = vec!["fs.write".to_string(), "cmd.run".to_string()];
+        for (case, agent, asked, starts) in [
+            ("it starts", &worker, worker.id, true),
+            ("no such agent", &worker, AgentId::new(), false),
+            ("it fails after its record", &broken, broken.id, false),
+        ] {
+            let (service, _execution_repo) =
+                build_child_spawn_service(&tenant, &parent_agent, agent, &parent_execution).await;
+            let tally = Arc::new(Tally::default());
+            let service = service.with_rate_limiting(tally.clone(), Arc::new(TenAMinute));
+
+            let started = service
+                .start_execution(
+                    asked,
+                    input_with(serde_json::json!({ "tenant_id": "zaru-consumer" })),
+                    "test-ctx".to_string(),
+                    None,
+                )
+                .await;
+
+            assert_eq!(started.is_ok(), starts, "{case}: {started:?}");
+            let given_back = u64::from(!starts);
+            assert_eq!(tally.counts(), (1, given_back), "{case}");
+        }
+    }
+
     /// A start refused before it saved anything leaves an existing record of
     /// the same id as it is: it ends only what it recorded itself.
     #[tokio::test]
@@ -9717,6 +9756,42 @@ mod tests {
             "the failed run's repositories were not released"
         );
         assert_eq!(runtime.spawned.lock().unwrap().len(), 0);
+    }
+
+    /// A run whose repositories are refused after its start answered started
+    /// nothing, so its tenant's charge and its person's are given back.
+    #[tokio::test]
+    async fn a_run_whose_preparation_fails_costs_nothing() {
+        use crate::domain::rate_limit::test_support::{Tally, TenAMinute};
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("fixer", None, None);
+        let (service, _runtime, _execution_repo, _event_bus) =
+            refusal_service(&tenant_id, &[&agent], &[]).await;
+        let tally = Arc::new(Tally::default());
+        let service = service
+            .with_rate_limiting(tally.clone(), Arc::new(TenAMinute))
+            .shared();
+        service.set_repositories(RecordingRunRepositories::new(Some("not one of yours")));
+
+        let id = service
+            .start_execution(
+                agent.id,
+                repositories_input(),
+                "test-ctx".to_string(),
+                Some(&repository_person()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the start did not answer its execution: {e}"));
+        failed_record(&service, &tenant_id, id).await;
+
+        // The record is saved as failed just before the charges are returned.
+        for _ in 0..100 {
+            if tally.counts() == (2, 2) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("made and given back: {:?}", tally.counts());
     }
 
     /// G3: a refusal of the run's repositories, met after the start
@@ -13227,7 +13302,8 @@ impl StandardExecutionService {
     /// starts, the workflow's starter (AEGIS ADR-100; ADR-132's Update, G2),
     /// never the service account (W95). Refused with the limit that is used
     /// up (ADR-072 §9), or as unchecked when it cannot be checked
-    /// (aegis-architecture ITEM-297).
+    /// (aegis-architecture ITEM-297). Answers what was charged, or nothing
+    /// when it acts for no person.
     async fn charge_person(
         &self,
         enforcer: &Arc<dyn crate::domain::rate_limit::RateLimitEnforcer>,
@@ -13236,7 +13312,12 @@ impl StandardExecutionService {
         tenant_id: &TenantId,
         agent_id: AgentId,
         input: &ExecutionInput,
-    ) -> Result<()> {
+    ) -> Result<
+        Option<(
+            crate::domain::rate_limit::RateLimitScope,
+            crate::domain::rate_limit::RateLimitPolicy,
+        )>,
+    > {
         use crate::domain::rate_limit::{
             RateLimitExceeded, RateLimitResourceType, RateLimitScope, RateLimitUnchecked,
         };
@@ -13245,7 +13326,7 @@ impl StandardExecutionService {
             .acting_user_sub(identity, tenant_id, input.workflow_execution_id)
             .await?;
         let Some(person) = rate_limited_person(identity, acting_sub.as_deref(), tenant_id) else {
-            return Ok(());
+            return Ok(None);
         };
         let scope = RateLimitScope::User {
             tenant_id: tenant_id.clone(),
@@ -13279,7 +13360,7 @@ impl StandardExecutionService {
                 // answers 429 with it rather than reading this sentence.
                 Err(RateLimitExceeded::from_decision(&decision, &policy).into())
             }
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(Some((scope, policy))),
             Err(e) => {
                 tracing::warn!(
                     user_id = %person.sub,
@@ -13296,6 +13377,10 @@ impl StandardExecutionService {
     /// (cluster forwarding). When `None`, a fresh ID is generated locally.
     /// `workload` is the one the start's scope acts for; without one, the run
     /// takes its workflow run's ([`Self::acting_workload`]).
+    ///
+    /// The start is charged before it begins, so starts at the same moment
+    /// cannot pass a limit, and the charge is given back when no execution
+    /// starts.
     async fn do_start_execution(
         &self,
         imported_id: Option<ExecutionId>,
@@ -13304,6 +13389,35 @@ impl StandardExecutionService {
         security_context_name: String,
         identity: Option<&UserIdentity>,
         workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+    ) -> Result<ExecutionId> {
+        let mut charge = StartCharge::default();
+        let started = self
+            .start_charged(
+                imported_id,
+                agent_id,
+                input,
+                security_context_name,
+                identity,
+                workload,
+                &mut charge,
+            )
+            .await;
+        charge.settle().await;
+        started
+    }
+
+    /// [`Self::do_start_execution`], adding to `charge` what the start is
+    /// charged and keeping that once the supervisor has the execution.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_charged(
+        &self,
+        imported_id: Option<ExecutionId>,
+        agent_id: AgentId,
+        input: ExecutionInput,
+        security_context_name: String,
+        identity: Option<&UserIdentity>,
+        workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+        charge: &mut StartCharge,
     ) -> Result<ExecutionId> {
         let execution_id = imported_id.unwrap_or_default();
         let draining = || self.draining.load(std::sync::atomic::Ordering::SeqCst);
@@ -13343,8 +13457,7 @@ impl StandardExecutionService {
                 RateLimitExceeded, RateLimitResourceType, RateLimitScope,
             };
 
-            let mut charge =
-                crate::application::start_workflow_execution::StartCharge::through(enforcer);
+            *charge = StartCharge::through(enforcer);
             let scope = RateLimitScope::Tenant {
                 tenant_id: tenant_id.clone(),
             };
@@ -13412,14 +13525,12 @@ impl StandardExecutionService {
 
             // A start refused at its person started nothing, so the tenant is
             // given its charge back (aegis-architecture ITEM-297).
-            if let Err(refused) = self
+            if let Some((scope, policy)) = self
                 .charge_person(enforcer, resolver, identity, &tenant_id, agent_id, &input)
-                .await
+                .await?
             {
-                charge.settle().await;
-                return Err(refused);
+                charge.add(scope, policy);
             }
-            charge.keep();
         }
 
         // 1. Fetch Agent
@@ -13844,13 +13955,19 @@ impl StandardExecutionService {
                     .await;
                 return Err(e);
             }
+            charge.keep();
             return Ok(execution_id);
         };
+        let mut charge = std::mem::take(charge);
         tokio::spawn(async move {
             let _starting = starting;
-            if let Err(e) = this.finish_start(rest, token).await {
-                this.fail_unstarted(&tenant_id, execution_id, agent_id, &e)
-                    .await;
+            match this.finish_start(rest, token).await {
+                Ok(()) => charge.keep(),
+                Err(e) => {
+                    this.fail_unstarted(&tenant_id, execution_id, agent_id, &e)
+                        .await;
+                    charge.settle().await;
+                }
             }
         });
         Ok(execution_id)

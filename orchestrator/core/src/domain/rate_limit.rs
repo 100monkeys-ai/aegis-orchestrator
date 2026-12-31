@@ -769,6 +769,72 @@ pub(crate) mod test_support {
         }
     }
 
+    /// An enforcer that allows every start and counts what is charged and what
+    /// is given back.
+    #[derive(Default)]
+    pub(crate) struct Tally {
+        made: std::sync::atomic::AtomicU64,
+        returned: std::sync::atomic::AtomicU64,
+    }
+
+    impl Tally {
+        /// The charges made, and those given back.
+        pub(crate) fn counts(&self) -> (u64, u64) {
+            use std::sync::atomic::Ordering::SeqCst;
+            (self.made.load(SeqCst), self.returned.load(SeqCst))
+        }
+    }
+
+    #[async_trait]
+    impl RateLimitEnforcer for Tally {
+        async fn check_and_increment(
+            &self,
+            scope: &RateLimitScope,
+            policy: &RateLimitPolicy,
+            cost: u64,
+        ) -> Result<RateLimitDecision, RateLimitError> {
+            self.made
+                .fetch_add(cost, std::sync::atomic::Ordering::SeqCst);
+            Ok(RateLimitDecision {
+                allowed: true,
+                resource_type: policy.resource_type.clone(),
+                scope: scope.clone(),
+                exhausted_bucket: None,
+                retry_after_seconds: None,
+                remaining: HashMap::new(),
+            })
+        }
+
+        async fn give_back(
+            &self,
+            _scope: &RateLimitScope,
+            _policy: &RateLimitPolicy,
+            cost: u64,
+            _charged_at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), RateLimitError> {
+            self.returned
+                .fetch_add(cost, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn remaining(
+            &self,
+            _scope: &RateLimitScope,
+            _policy: &RateLimitPolicy,
+        ) -> Result<HashMap<RateLimitBucket, u64>, RateLimitError> {
+            Ok(HashMap::new())
+        }
+
+        async fn record_report(
+            &self,
+            _scope: &RateLimitScope,
+            _charges: &[(&RateLimitPolicy, u64)],
+            _idempotency_key: &str,
+        ) -> Result<bool, RateLimitError> {
+            Ok(false)
+        }
+    }
+
     /// The typed refusal in `e`'s chain, if the start answered one.
     pub(crate) fn refusal_in(e: &anyhow::Error) -> Option<&RateLimitExceeded> {
         e.chain()
