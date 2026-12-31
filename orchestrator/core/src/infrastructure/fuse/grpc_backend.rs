@@ -141,6 +141,18 @@ fn set_mode_refusal(status: tonic::Status) -> FsalError {
     }
 }
 
+/// Map a refused `DeleteDirectory` to an FsalError: FAILED_PRECONDITION, the
+/// orchestrator's answer for a directory that is not empty, is a refusal the
+/// mount answers ENOTEMPTY; any other status maps as every call's.
+fn rmdir_refusal(status: tonic::Status) -> FsalError {
+    match status.code() {
+        tonic::Code::FailedPrecondition => {
+            FsalError::Storage(StorageError::NotEmpty(status.message().to_string()))
+        }
+        _ => grpc_to_fsal_error(status),
+    }
+}
+
 /// Map a call timeout to an FsalError.
 fn timeout_to_fsal_error(_: tokio::time::error::Elapsed) -> FsalError {
     FsalError::Storage(StorageError::IoError(
@@ -543,7 +555,7 @@ impl FsalBackend for GrpcFsalBackend {
         )
         .await
         .map_err(timeout_to_fsal_error)?
-        .map_err(grpc_to_fsal_error)?;
+        .map_err(rmdir_refusal)?;
         Ok(())
     }
 
@@ -1065,6 +1077,25 @@ mod tests {
         assert!(!connection_lost(&Status::permission_denied("no")));
         assert!(!connection_lost(&Status::unknown("the storage refused it")));
         assert!(connection_lost(&Status::unavailable("keepalive")));
+    }
+
+    /// ITEM-646: FAILED_PRECONDITION is the orchestrator's answer to an rmdir
+    /// of a directory that is not empty; any other status is what it is for
+    /// every call.
+    #[test]
+    fn a_refused_rmdir_is_a_directory_that_is_not_empty() {
+        assert!(matches!(
+            rmdir_refusal(Status::failed_precondition("/d")),
+            FsalError::Storage(StorageError::NotEmpty(_))
+        ));
+        assert!(matches!(
+            rmdir_refusal(Status::not_found("/d")),
+            FsalError::Storage(StorageError::FileNotFound(_))
+        ));
+        assert!(matches!(
+            rmdir_refusal(Status::internal("the filer did not answer")),
+            FsalError::Storage(StorageError::IoError(_))
+        ));
     }
 
     /// The orchestrator answers a path the volume does not hold as NOT_FOUND;

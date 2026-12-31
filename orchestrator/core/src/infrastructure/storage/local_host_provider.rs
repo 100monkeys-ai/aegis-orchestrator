@@ -258,6 +258,26 @@ impl StorageProvider for LocalHostStorageProvider {
             .map_err(not_deleted)
     }
 
+    /// The host's own `rmdir`, which refuses a directory that holds anything.
+    async fn delete_empty_directory(&self, path: &str) -> Result<(), StorageError> {
+        let names = self.names(path)?;
+        if names.is_empty() {
+            return Err(StorageError::InvalidPath(
+                "The storage root is not deleted".to_string(),
+            ));
+        }
+        self.place(&names, false)
+            .and_then(|place| std::fs::remove_dir(&place.path))
+            .map_err(|e| match e.raw_os_error() {
+                // POSIX lets `rmdir` answer either for a directory in use.
+                Some(libc::ENOTEMPTY | libc::EEXIST) => StorageError::NotEmpty(path.to_string()),
+                Some(libc::ENOENT) => StorageError::NotFound(path.to_string()),
+                _ => failed(path, e, |e| {
+                    StorageError::IoError(format!("Delete dir failed: {e}"))
+                }),
+            })
+    }
+
     async fn set_quota(&self, _path: &str, _bytes: u64) -> Result<(), StorageError> {
         // Handled by AegisFSAL
         Ok(())
@@ -599,6 +619,43 @@ mod tests {
             "a file under the root was removed"
         );
         assert!(volume.is_dir(), "a directory under the root was removed");
+    }
+
+    /// ITEM-646: a folder that holds anything is refused and keeps it; an
+    /// empty one goes. The root is refused, and a missing folder is missing.
+    #[tokio::test]
+    async fn delete_empty_directory_takes_only_an_empty_one() {
+        let scratch = tempfile::tempdir().expect("scratch root");
+        let provider = LocalHostStorageProvider::new(scratch.path()).expect("provider");
+        let folder = scratch.path().join("v/d");
+        std::fs::create_dir_all(&folder).expect("fixture");
+        std::fs::write(folder.join("kept.txt"), b"kept").expect("fixture");
+
+        for path in ["/v/d", "/v"] {
+            let answer = provider.delete_empty_directory(path).await;
+            assert!(
+                matches!(answer, Err(StorageError::NotEmpty(_))),
+                "{path}: {answer:?}"
+            );
+        }
+        assert_eq!(std::fs::read(folder.join("kept.txt")).unwrap(), b"kept");
+
+        std::fs::remove_file(folder.join("kept.txt")).unwrap();
+        provider
+            .delete_empty_directory("/v/d")
+            .await
+            .expect("an empty folder");
+        assert!(!folder.exists());
+        let answer = provider.delete_empty_directory("/v/d").await;
+        assert!(
+            matches!(answer, Err(StorageError::NotFound(_))),
+            "once it is gone: {answer:?}"
+        );
+        let answer = provider.delete_empty_directory("/").await;
+        assert!(
+            matches!(answer, Err(StorageError::InvalidPath(_))),
+            "the root: {answer:?}"
+        );
     }
 
     /// ITEM-1516: a path that would leave the provider's root, by a `..`

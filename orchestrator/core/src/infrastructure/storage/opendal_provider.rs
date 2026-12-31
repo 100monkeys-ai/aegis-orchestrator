@@ -69,6 +69,13 @@ impl OpenDalStorageProvider {
             Err(_) => REGULAR_FILE_MODE,
         }
     }
+
+    /// Whether anything is listed under `dir`, a path as OpenDAL reads it
+    /// that ends in a slash. Some services list the directory itself too.
+    async fn holds_anything(&self, dir: &str) -> Result<bool, StorageError> {
+        let entries = self.operator.list(dir).await?;
+        Ok(entries.iter().any(|entry| entry.path() != dir))
+    }
 }
 
 /// Refuse a path that OpenDAL would read as another one. Beside what no
@@ -152,6 +159,36 @@ impl StorageProvider for OpenDalStorageProvider {
             .recursive(true)
             .await
             .map_err(Into::into)
+    }
+
+    /// OpenDAL has no delete that every service refuses for a directory with
+    /// content, so it is listed first. What is deleted then is the directory's
+    /// own entry and nothing under it: a file written in between stays, and
+    /// so does the directory, which an object store shows for as long as an
+    /// object lies under it. As with [`Self::delete_directory`], a directory
+    /// that is not there is no error.
+    async fn delete_empty_directory(&self, path: &str) -> Result<(), StorageError> {
+        check_object_path(path)?;
+        let mut dir = opendal::raw::normalize_path(path);
+        if dir == "/" {
+            return Err(StorageError::InvalidPath(
+                "The storage root is not deleted".to_string(),
+            ));
+        }
+        if !dir.ends_with('/') {
+            dir.push('/');
+        }
+        if self.holds_anything(&dir).await? {
+            return Err(StorageError::NotEmpty(path.to_string()));
+        }
+        let Err(error) = self.operator.delete(&dir).await else {
+            return Ok(());
+        };
+        // A file system refuses a directory that was written to since.
+        if self.holds_anything(&dir).await.unwrap_or(false) {
+            return Err(StorageError::NotEmpty(path.to_string()));
+        }
+        Err(error.into())
     }
 
     async fn set_quota(&self, _path: &str, _bytes: u64) -> Result<(), StorageError> {
@@ -538,6 +575,53 @@ mod tests {
             .stat("/volume/kept.txt")
             .await
             .expect("the file in memory is still there");
+    }
+
+    /// ITEM-646: a folder that holds a file or a folder is refused and keeps
+    /// it; an empty one goes, and the root is refused. Asked of the `fs`
+    /// service and of `memory`, the service the shipped binary registers.
+    #[tokio::test]
+    async fn delete_empty_directory_takes_only_an_empty_one() {
+        let (_tmp, on_disk) = scratch();
+        let in_memory = create_storage_provider(StorageBackend::OpenDal {
+            provider: "memory".to_string(),
+            options: HashMap::new(),
+        })
+        .expect("the memory scheme is registered");
+
+        for (service, provider) in [("fs", &on_disk), ("memory", &in_memory)] {
+            provider.create_directory("/v/d").await.expect("mkdir");
+            provider
+                .write_new_file("/v/d/f", 0o644, bytes::Bytes::from_static(b"kept"))
+                .await
+                .expect("fixture");
+
+            for path in ["/v/d", "/v/d/", "/v"] {
+                let answer = provider.delete_empty_directory(path).await;
+                assert!(
+                    matches!(answer, Err(StorageError::NotEmpty(_))),
+                    "{service}: {path}: {answer:?}"
+                );
+            }
+            let kept = provider.stat("/v/d/f").await.expect("the file is there");
+            assert_eq!(kept.size, 4, "{service}");
+
+            provider.delete_file("/v/d/f").await.expect("unlink");
+            provider
+                .delete_empty_directory("/v/d")
+                .await
+                .unwrap_or_else(|e| panic!("{service}: an empty folder: {e}"));
+            let gone = provider.stat("/v/d/").await;
+            assert!(gone.is_err(), "{service}: still there: {gone:?}");
+
+            for path in ["/", "", "//"] {
+                let answer = provider.delete_empty_directory(path).await;
+                assert!(
+                    matches!(answer, Err(StorageError::InvalidPath(_))),
+                    "{service}: {path:?}: {answer:?}"
+                );
+            }
+        }
     }
 
     /// OpenDAL trims whitespace at both ends of a path, so such a path would

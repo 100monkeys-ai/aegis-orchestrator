@@ -646,8 +646,8 @@ impl AegisFsalAdapter {
     }
 
     /// Remove what `path` names: a file as a file, a directory only when it is
-    /// empty. REMOVE and RMDIR both arrive here, as nfsserve does not say which
-    /// was asked, and the storage deletes a directory with everything in it.
+    /// empty, which the storage itself decides. REMOVE and RMDIR both arrive
+    /// here, as nfsserve does not say which was asked.
     async fn remove_entry(
         &self,
         context: &NfsVolumeContext,
@@ -685,9 +685,9 @@ impl AegisFsalAdapter {
                 .await
                 .map_err(failed);
         }
-        let entries = self
+        let removed = self
             .fsal
-            .readdir(
+            .delete_empty_directory(
                 context.execution_id,
                 context.volume_id,
                 path,
@@ -696,24 +696,18 @@ impl AegisFsalAdapter {
                 None,
                 context.workflow_execution_id,
             )
-            .await
-            .map_err(failed)?;
-        if !entries.is_empty() {
-            debug!("NFS RMDIR of a directory that is not empty: {}", path);
-            return Err(nfsserve::nfs::nfsstat3::NFS3ERR_NOTEMPTY);
+            .await;
+        match removed {
+            // Asked for all the time (git tries each directory above a file it
+            // removed), and no failure.
+            Err(crate::domain::fsal::FsalError::Storage(
+                crate::domain::storage::StorageError::NotEmpty(_),
+            )) => {
+                debug!("NFS RMDIR of a directory that is not empty: {}", path);
+                Err(nfsserve::nfs::nfsstat3::NFS3ERR_NOTEMPTY)
+            }
+            other => other.map_err(failed),
         }
-        self.fsal
-            .delete_directory(
-                context.execution_id,
-                context.volume_id,
-                path,
-                &context.policy,
-                None,
-                None,
-                context.workflow_execution_id,
-            )
-            .await
-            .map_err(failed)
     }
 
     /// Convert FSAL FileAttributes to NFS fattr3
@@ -2057,6 +2051,19 @@ mod known_paths_tests {
         files_stay: std::sync::atomic::AtomicBool,
         turned: std::sync::atomic::AtomicBool,
         directories_deleted: Mutex<Vec<String>>,
+        /// Another container writes `late` into the next directory whose
+        /// removal reaches the storage, just before it does.
+        a_file_comes_late: std::sync::atomic::AtomicBool,
+    }
+
+    impl Watched {
+        async fn late_file(&self, dir: &str) {
+            let late = &self.a_file_comes_late;
+            if late.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let file = format!("{dir}/late");
+                self.inner.create_file(&file, 0o644).await.expect("late");
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -2069,7 +2076,12 @@ mod known_paths_tests {
         }
         async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
             self.directories_deleted.lock().push(path.to_string());
+            self.late_file(path).await;
             self.inner.delete_directory(path).await
+        }
+        async fn delete_empty_directory(&self, path: &str) -> Result<(), StorageError> {
+            self.late_file(path).await;
+            self.inner.delete_empty_directory(path).await
         }
         async fn set_quota(&self, path: &str, bytes: u64) -> Result<(), StorageError> {
             self.inner.set_quota(path, bytes).await
@@ -2174,6 +2186,7 @@ mod known_paths_tests {
                 files_stay: false.into(),
                 turned: false.into(),
                 directories_deleted: Mutex::new(Vec::new()),
+                a_file_comes_late: false.into(),
             });
             let fsal = Arc::new(AegisFSAL::new(
                 storage.clone(),
@@ -2298,6 +2311,28 @@ mod known_paths_tests {
         adapter.remove(top, &name("d")).await.expect("empty now");
         let answer = adapter.lookup(top, &name("d")).await;
         assert!(matches!(answer, Err(nfsstat3::NFS3ERR_NOENT)), "{answer:?}");
+    }
+
+    /// ITEM-646: a file that another container writes just before the storage
+    /// removes the directory survives, and the caller hears that the directory
+    /// is not empty. The delete that takes everything is never asked for.
+    #[tokio::test]
+    async fn a_file_written_while_its_directory_is_removed_survives() {
+        let fixture = Fixture::new(Limits::default()).await;
+        let (adapter, top) = (&fixture.adapter, fixture.top);
+        let (dir, _) = adapter.mkdir(top, &name("d")).await.expect("mkdir");
+        let late = &fixture.storage.a_file_comes_late;
+        late.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let answer = adapter.remove(top, &name("d")).await;
+        let not_empty = matches!(answer, Err(nfsstat3::NFS3ERR_NOTEMPTY));
+        assert!(not_empty, "{answer:?}");
+        assert!(fixture.holds(dir));
+        assert!(adapter.lookup(dir, &name("late")).await.is_ok());
+
+        adapter.remove(dir, &name("late")).await.expect("the file");
+        adapter.remove(top, &name("d")).await.expect("empty now");
+        assert_eq!(*fixture.storage.directories_deleted.lock(), [""; 0]);
     }
 
     /// A file is removed as a file alone: when that fails, the failure is the

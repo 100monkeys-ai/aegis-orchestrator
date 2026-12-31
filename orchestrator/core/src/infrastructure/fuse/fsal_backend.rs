@@ -133,7 +133,8 @@ pub trait FsalBackend: Send + Sync + 'static {
         workflow_execution_id: Option<uuid::Uuid>,
     ) -> Result<(), FsalError>;
 
-    /// Delete a directory.
+    /// Delete a directory (`rmdir`): only an empty one goes, any other is
+    /// refused with `StorageError::NotEmpty` and keeps what it holds.
     async fn delete_directory(
         &self,
         execution_id: ExecutionId,
@@ -341,7 +342,7 @@ impl FsalBackend for DirectFsalBackend {
         workflow_execution_id: Option<uuid::Uuid>,
     ) -> Result<(), FsalError> {
         self.0
-            .delete_directory(
+            .delete_empty_directory(
                 execution_id,
                 volume_id,
                 path,

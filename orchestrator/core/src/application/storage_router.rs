@@ -72,6 +72,12 @@ impl StorageProvider for StorageRouter {
         self.provider_for_path(path)?.delete_directory(path).await
     }
 
+    async fn delete_empty_directory(&self, path: &str) -> Result<(), StorageError> {
+        self.provider_for_path(path)?
+            .delete_empty_directory(path)
+            .await
+    }
+
     async fn set_quota(&self, path: &str, bytes: u64) -> Result<(), StorageError> {
         self.provider_for_path(path)?.set_quota(path, bytes).await
     }
@@ -282,6 +288,25 @@ mod tests {
         );
         assert!(router.takes_pieces("/aegis/volumes/t/v/0.tar"));
         assert!(!router.takes_pieces("/opt/data/0.tar"));
+    }
+
+    /// ITEM-646: the removal of an empty folder reaches the provider that
+    /// holds the path, and its refusal comes back.
+    #[tokio::test]
+    async fn an_empty_folders_removal_reaches_the_provider_that_holds_it() {
+        let root = tempfile::tempdir().expect("scratch root");
+        let router = StorageRouter::new(
+            Arc::new(TestStorageProvider::new()),
+            Arc::new(LocalHostStorageProvider::new(root.path()).unwrap()),
+            Arc::new(SealStorageProvider::new()),
+        );
+        router.create_file("/d/f", 0o644).await.unwrap();
+
+        let answer = router.delete_empty_directory("/d").await;
+        assert_eq!(answer, Err(StorageError::NotEmpty("/d".to_string())));
+        router.delete_file("/d/f").await.unwrap();
+        router.delete_empty_directory("/d").await.unwrap();
+        assert!(!root.path().join("d").exists());
     }
 
     /// ITEM-1418: a `chmod` reaches the provider that holds the path

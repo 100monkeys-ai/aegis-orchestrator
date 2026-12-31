@@ -299,6 +299,43 @@ async fn what_the_file_service_does_is_recorded_as_done_over_fuse() {
     );
 }
 
+/// ITEM-646: a mount's `rmdir` reaches the file service, which removes only an
+/// empty folder: one with a file in it is refused, FAILED_PRECONDITION, and
+/// keeps the file.
+#[tokio::test]
+async fn the_file_service_removes_only_an_empty_folder() {
+    let run = uuid::Uuid::new_v4();
+    let fixture = Fixture::owned_by(VolumeOwnership::workflow(run)).await;
+    let step = ExecutionId::new();
+    fixture.register_in(step, Some(run), all_paths());
+    let folder = fixture._root.path().join("binding/d");
+    std::fs::create_dir_all(&folder).expect("the folder");
+    std::fs::write(folder.join("f"), b"kept").expect("its file");
+    let service = FsalGrpcService::new(fixture.fsal.clone());
+    let rmdir = || {
+        service.delete_directory(tonic::Request::new(FsalMutateRequest {
+            execution_id: step.0.to_string(),
+            volume_id: fixture.volume_id.0.to_string(),
+            path: "/d".to_string(),
+            policy: Some(ProtoPolicy {
+                read_paths: vec!["/**".to_string()],
+                write_paths: vec!["/**".to_string()],
+            }),
+            workflow_execution_id: run.to_string(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+        }))
+    };
+
+    let refused = rmdir().await.err().map(|status| status.code());
+    assert_eq!(refused, Some(tonic::Code::FailedPrecondition));
+    assert_eq!(std::fs::read(folder.join("f")).unwrap(), b"kept");
+
+    std::fs::remove_file(folder.join("f")).unwrap();
+    let removed = rmdir().await;
+    assert!(removed.is_ok(), "an empty folder was refused: {removed:?}");
+    assert!(!folder.exists());
+}
+
 /// The file service holds a registered execution to the path rules of its
 /// registration, whatever rules the request names; a request that names no
 /// path to write (a read-only mount) writes none.

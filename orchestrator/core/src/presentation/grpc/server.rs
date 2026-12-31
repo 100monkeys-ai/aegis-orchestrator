@@ -2956,6 +2956,11 @@ fn fsal_error_to_status(e: crate::domain::fsal::FsalError) -> Status {
         FsalError::Storage(crate::domain::storage::StorageError::PermissionDenied(_)) => {
             Status::permission_denied(e.to_string())
         }
+        // An `rmdir` of a directory that holds something: the mount hears it
+        // as ENOTEMPTY.
+        FsalError::Storage(crate::domain::storage::StorageError::NotEmpty(_)) => {
+            Status::failed_precondition(e.to_string())
+        }
         _ => Status::internal(e.to_string()),
     }
 }
@@ -3294,6 +3299,7 @@ impl FsalServiceTrait for FsalGrpcService {
         Ok(Response::new(FsalMutateResponse {}))
     }
 
+    /// A mount's `rmdir`: only an empty directory goes.
     async fn delete_directory(
         &self,
         request: Request<ProtoMutateReq>,
@@ -3308,7 +3314,7 @@ impl FsalServiceTrait for FsalGrpcService {
         let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
 
         self.fsal
-            .delete_directory(
+            .delete_empty_directory(
                 execution_id,
                 volume_id,
                 &req.path,

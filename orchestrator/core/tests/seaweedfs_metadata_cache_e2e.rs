@@ -126,6 +126,46 @@ async fn what_one_core_changes_the_others_cache_forgets() {
     one.delete_directory(&root).await.ok();
 }
 
+/// ITEM-646: the filer itself refuses to remove a folder that holds a file or
+/// a folder, and the file stays; an empty folder goes.
+#[tokio::test]
+async fn the_filer_removes_only_an_empty_folder() {
+    if std::env::var(ENABLE).as_deref() != Ok("1") {
+        eprintln!("skipped: set {ENABLE}=1 with a SeaweedFS filer at {FILER} (default http://localhost:8888)");
+        return;
+    }
+    let filer = std::env::var(FILER).unwrap_or_else(|_| "http://localhost:8888".to_string());
+    let adapter = SeaweedFSAdapter::new(&filer);
+    let root = format!("/aegis-e2e/empty-folder-{}", uuid::Uuid::new_v4());
+    let (folder, file) = (format!("{root}/d"), format!("{root}/d/f"));
+    adapter.create_directory(&folder).await.expect("mkdir");
+    let handle = adapter.create_file(&file, 0o644).await.expect("create");
+    adapter.write_at(&handle, 0, b"kept").await.expect("write");
+
+    for path in [&folder, &root] {
+        let answer = adapter.delete_empty_directory(path).await;
+        assert!(
+            matches!(answer, Err(StorageError::NotEmpty(_))),
+            "{path}: {answer:?}"
+        );
+    }
+    let kept = adapter.read_at(&handle, 0, 4).await.expect("the file");
+    assert_eq!(kept, b"kept");
+
+    adapter.delete_file(&file).await.expect("unlink");
+    for path in [&folder, &root] {
+        adapter
+            .delete_empty_directory(path)
+            .await
+            .expect("an empty folder");
+        let gone = adapter.stat(path).await;
+        assert!(
+            matches!(gone, Err(StorageError::FileNotFound(_))),
+            "{path}: {gone:?}"
+        );
+    }
+}
+
 /// `stat` answers a file's size from the filer's entry metadata, with no
 /// HEAD: on a real filer that size is the length a HEAD reports, for a file
 /// written whole, grown by an offset write past a hole, rewritten shorter at

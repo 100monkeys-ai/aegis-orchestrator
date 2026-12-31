@@ -2525,7 +2525,7 @@ impl AegisFSAL {
         Ok(())
     }
 
-    /// Delete a directory
+    /// Delete a directory with everything in it: the file tools' delete.
     #[allow(clippy::too_many_arguments)]
     pub async fn delete_directory(
         &self,
@@ -2536,6 +2536,60 @@ impl AegisFSAL {
         caller_node_id: Option<NodeId>,
         host_node_id: Option<NodeId>,
         workflow_execution_id: Option<uuid::Uuid>,
+    ) -> Result<(), FsalError> {
+        self.remove_directory(
+            execution_id,
+            volume_id,
+            path,
+            policy,
+            caller_node_id,
+            host_node_id,
+            workflow_execution_id,
+            true,
+        )
+        .await
+    }
+
+    /// Delete a directory only when it is empty: a mount's `rmdir`. One that
+    /// holds anything is refused by the storage itself
+    /// ([`StorageError::NotEmpty`]), so what another container writes into it
+    /// meanwhile is not deleted.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn delete_empty_directory(
+        &self,
+        execution_id: ExecutionId,
+        volume_id: VolumeId,
+        path: &str,
+        policy: &FsalAccessPolicy,
+        caller_node_id: Option<NodeId>,
+        host_node_id: Option<NodeId>,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> Result<(), FsalError> {
+        self.remove_directory(
+            execution_id,
+            volume_id,
+            path,
+            policy,
+            caller_node_id,
+            host_node_id,
+            workflow_execution_id,
+            false,
+        )
+        .await
+    }
+
+    /// Delete a directory, with what it holds only when `with_content`.
+    #[allow(clippy::too_many_arguments)]
+    async fn remove_directory(
+        &self,
+        execution_id: ExecutionId,
+        volume_id: VolumeId,
+        path: &str,
+        policy: &FsalAccessPolicy,
+        caller_node_id: Option<NodeId>,
+        host_node_id: Option<NodeId>,
+        workflow_execution_id: Option<uuid::Uuid>,
+        with_content: bool,
     ) -> Result<(), FsalError> {
         // 1. Authorize
         let volume = self
@@ -2580,7 +2634,13 @@ impl AegisFSAL {
             if let Some(gate) = gate.as_mut() {
                 gate.barrier().await?;
             }
-            self.delete_folder(&volume, &full_path).await?;
+            if with_content {
+                self.delete_folder(&volume, &full_path).await?;
+            } else {
+                self.storage_provider
+                    .delete_empty_directory(&full_path)
+                    .await?;
+            }
             if let Some(gate) = gate.as_mut() {
                 gate.removed(&full_path);
             }

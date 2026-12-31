@@ -863,43 +863,11 @@ impl StorageProvider for SeaweedFSAdapter {
     }
 
     async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
-        let _changes = self.changes(vec![], vec![path]);
-        // Validate path
-        if !path.starts_with('/') {
-            return Err(StorageError::InvalidPath(
-                "Path must start with /".to_string(),
-            ));
-        }
+        self.filer_delete_directory(path, true).await
+    }
 
-        // The filer's own delete of a directory: `DELETE <path>/` with
-        // `recursive=true`, which removes it with everything under it
-        // (`weed/server/filer_server_handlers_write.go`, `DeleteHandler`).
-        // `DELETE /dir/?path=<path>` is a delete of the filer's own `/dir`.
-        let dir = path.trim_end_matches('/');
-        if dir.is_empty() {
-            return Err(StorageError::InvalidPath(
-                "The filer's root is not deleted".to_string(),
-            ));
-        }
-        let response = self
-            .request(Method::DELETE, &format!("{dir}/"))?
-            .query(&[("recursive", "true")])
-            .send()
-            .await?;
-
-        match response.status() {
-            StatusCode::NO_CONTENT | StatusCode::OK => Ok(()),
-            StatusCode::NOT_FOUND => Err(StorageError::NotFound(path.to_string())),
-            status => {
-                let error_msg = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|_| format!("HTTP {status}"));
-                Err(StorageError::Unknown(format!(
-                    "Failed to delete directory {path}: {error_msg}"
-                )))
-            }
-        }
+    async fn delete_empty_directory(&self, path: &str) -> Result<(), StorageError> {
+        self.filer_delete_directory(path, false).await
     }
 
     async fn set_quota(&self, path: &str, bytes: u64) -> Result<(), StorageError> {
@@ -1268,6 +1236,58 @@ impl StorageProvider for SeaweedFSAdapter {
 }
 
 impl SeaweedFSAdapter {
+    /// The filer's own delete of a directory, `DELETE <path>/`
+    /// (`weed/server/filer_server_handlers_write.go`, `DeleteHandler`): with
+    /// `recursive=true` it goes with everything under it, with
+    /// `recursive=false` the filer refuses one that holds anything. Which is
+    /// always said, as a filer may be set to recurse when it is not.
+    /// `DELETE /dir/?path=<path>` is a delete of the filer's own `/dir`.
+    async fn filer_delete_directory(
+        &self,
+        path: &str,
+        recursive: bool,
+    ) -> Result<(), StorageError> {
+        let _changes = self.changes(vec![], vec![path]);
+        if !path.starts_with('/') {
+            return Err(StorageError::InvalidPath(
+                "Path must start with /".to_string(),
+            ));
+        }
+        let dir = path.trim_end_matches('/');
+        if dir.is_empty() {
+            return Err(StorageError::InvalidPath(
+                "The filer's root is not deleted".to_string(),
+            ));
+        }
+        let response = self
+            .request(Method::DELETE, &format!("{dir}/"))?
+            .query(&[("recursive", recursive.to_string())])
+            .send()
+            .await?;
+
+        match response.status() {
+            StatusCode::NO_CONTENT | StatusCode::OK => Ok(()),
+            StatusCode::NOT_FOUND => Err(StorageError::NotFound(path.to_string())),
+            status => {
+                let error_msg = response
+                    .text()
+                    .await
+                    .unwrap_or_else(|_| format!("HTTP {status}"));
+                // The filer has no status of its own for a directory that is
+                // not empty: its listing says whether that was the reason.
+                if !recursive {
+                    let held = self.filer_readdir(dir).await;
+                    if held.is_ok_and(|entries| !entries.is_empty()) {
+                        return Err(StorageError::NotEmpty(path.to_string()));
+                    }
+                }
+                Err(StorageError::Unknown(format!(
+                    "Failed to delete directory {path}: {error_msg}"
+                )))
+            }
+        }
+    }
+
     async fn filer_readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
         self.whole_listing(path, LISTING_MAX_ENTRIES, |e| {
             Some(DirEntry {
@@ -3024,6 +3044,41 @@ mod tests {
         assert_eq!(result, Ok(()), "the filer's delete answered 204");
         deleted.assert_async().await;
         filers_own_dir.assert_async().await;
+    }
+
+    /// ITEM-646: an empty folder is removed by the filer's own delete that
+    /// does not recurse, and says so: a filer may be set to recurse when
+    /// nothing is said. The filer refuses it for a folder with content,
+    /// which is answered as such.
+    #[tokio::test]
+    async fn delete_empty_directory_never_asks_the_filer_to_recurse() {
+        for (status, listed) in [(204, 0), (500, 1)] {
+            let mut server = filer_listing("/t/v/d", GIT_DIRECTORY_LISTING).await;
+            let deleted = server
+                .mock("DELETE", "/t/v/d/")
+                .match_query(mockito::Matcher::Exact("recursive=false".into()))
+                .with_status(status)
+                .expect(1)
+                .create_async()
+                .await;
+
+            let answer = SeaweedFSAdapter::new(server.url())
+                .delete_empty_directory("/t/v/d")
+                .await;
+
+            deleted.assert_async().await;
+            match listed {
+                0 => assert_eq!(answer, Ok(())),
+                _ => assert_eq!(answer, Err(StorageError::NotEmpty("/t/v/d".to_string()))),
+            }
+        }
+        let root = SeaweedFSAdapter::new("http://localhost:1")
+            .delete_empty_directory("/")
+            .await;
+        assert!(
+            matches!(root, Err(StorageError::InvalidPath(_))),
+            "the filer's root: {root:?}"
+        );
     }
 
     /// The filer's root is never deleted: a delete of `/` would be a delete

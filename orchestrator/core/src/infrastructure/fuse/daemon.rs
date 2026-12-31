@@ -1201,9 +1201,12 @@ impl FuseFsal {
 
         let dir_path = Self::child_path(&parent_path, name);
 
-        // The storage deletes a directory with everything in it; RMDIR
-        // removes only an empty one. git counts on ENOTEMPTY: it removes a
-        // file, then tries `rmdir` of each directory above it.
+        // RMDIR removes only an empty directory. git counts on ENOTEMPTY: it
+        // removes a file, then tries `rmdir` of each directory above it. The
+        // storage refuses one that holds anything, also what was written since
+        // this look. The look stays because this daemon is installed apart
+        // from the orchestrator that answers it, and one from before that
+        // refusal deletes a directory with everything in it.
         match self.block_on(self.backend.readdir(
             self.context.execution_id,
             self.context.volume_id,
@@ -1777,6 +1780,7 @@ fn fsal_error_to_errno(e: &crate::domain::fsal::FsalError) -> Errno {
         // A mode a volume file does not keep (`chmod`; ADR-036 Update
         // `file-modes-2026-12-22`, M5).
         FsalError::Storage(StorageError::PermissionDenied(_)) => Errno::EPERM,
+        FsalError::Storage(StorageError::NotEmpty(_)) => Errno::ENOTEMPTY,
         FsalError::Storage(_) => Errno::EIO,
         FsalError::PolicyViolation(_) => Errno::EACCES,
         FsalError::InvalidFileHandle => Errno::ESTALE,
@@ -2655,6 +2659,34 @@ mod handle_tests {
         );
     }
 
+    /// ITEM-646: the mount's delete of a directory, sent after it saw none in
+    /// it, meets a file that was written since. The directory is refused as
+    /// not empty and the file stays; once the file is gone, it goes.
+    #[test]
+    fn a_directory_that_was_written_to_meanwhile_is_not_deleted() {
+        let step = ExecutionId::new();
+        let fixture = Fixture::new(VolumeOwnership::execution(step), None, step, None);
+        fixture.fs_write(step, "/d/late.txt", THREAD_IDS);
+        let delete = || {
+            let backend = &fixture.mount.backend;
+            let policy = all_paths();
+            fixture
+                .rt
+                .block_on(backend.delete_directory(step, fixture.volume.id, "/d", &policy, None))
+                .map_err(|e| format!("{:?}", fsal_error_to_errno(&e)))
+        };
+
+        assert_eq!(delete(), Err(format!("{:?}", Errno::ENOTEMPTY)));
+        assert_eq!(fixture.cat("/d/late.txt"), Ok(THREAD_IDS.to_vec()));
+
+        let on_disk = fixture
+            .storage_root
+            .join(format!("volumes/{}/d", fixture.volume.id));
+        std::fs::remove_file(on_disk.join("late.txt")).expect("late.txt");
+        assert_eq!(delete(), Ok(()));
+        assert!(!on_disk.exists());
+    }
+
     /// A directory the shell made through the mount (`mkdir out`): a file
     /// written into it outside the mount is found under the directory's own
     /// inode, which the kernel keeps from the MKDIR reply.
@@ -2717,6 +2749,8 @@ mod inode_tests {
         modes: parking_lot::Mutex<BTreeMap<String, u32>>,
         /// How often a directory's listing was asked for.
         listed: std::sync::atomic::AtomicUsize,
+        /// A file another container writes right after the next listing.
+        written_after_listing: parking_lot::Mutex<Option<String>>,
     }
 
     fn missing(path: &str) -> FsalError {
@@ -2821,6 +2855,9 @@ mod inode_tests {
                         file_type: FileType::Directory,
                     }),
             );
+            if let Some(late) = self.written_after_listing.lock().take() {
+                self.files.lock().insert(late, THREAD_IDS.to_vec());
+            }
             Ok(entries)
         }
 
@@ -2940,16 +2977,18 @@ mod inode_tests {
             _: &FsalAccessPolicy,
             _: Option<uuid::Uuid>,
         ) -> Result<(), FsalError> {
-            // The storage's delete of a directory takes everything in it.
-            let under = |held: &str| {
+            // As the FSAL does: only an empty directory goes.
+            let under = |held: &String| {
                 held.strip_prefix(path)
                     .is_some_and(|rest| rest.starts_with('/'))
             };
-            if !self.directories.lock().remove(path) {
+            let mut directories = self.directories.lock();
+            if self.files.lock().keys().any(under) || directories.iter().any(under) {
+                return Err(FsalError::Storage(StorageError::NotEmpty(path.to_string())));
+            }
+            if !directories.remove(path) {
                 return Err(missing(path));
             }
-            self.files.lock().retain(|held, _| !under(held));
-            self.directories.lock().retain(|held| !under(held));
             Ok(())
         }
 
@@ -3345,6 +3384,35 @@ mod inode_tests {
                 .map_err(|errno| format!("{errno:?}")),
             Ok(THREAD_IDS.to_vec()),
             "the refused RMDIR removed the file inside the directory"
+        );
+    }
+
+    /// ITEM-646: a file that another container writes after the mount looked
+    /// into the directory survives its RMDIR, which answers ENOTEMPTY.
+    #[test]
+    fn rmdir_of_a_directory_written_to_after_the_look_is_refused() {
+        let fixture = Fixture::new();
+        let mount = &fixture.mount;
+        let dir: u64 = mount
+            .make_directory(ROOT_INODE, "d")
+            .expect("mkdir d")
+            .ino
+            .into();
+        *fixture.volume.written_after_listing.lock() = Some("/d/late".to_string());
+
+        assert_eq!(
+            mount
+                .remove_directory(ROOT_INODE, "d")
+                .map_err(|errno| format!("{errno:?}")),
+            Err(format!("{:?}", Errno::ENOTEMPTY))
+        );
+        assert_eq!(
+            mount
+                .lookup_entry(dir, "late")
+                .map(|attr| attr.size)
+                .map_err(|errno| format!("{errno:?}")),
+            Ok(THREAD_IDS.len() as u64),
+            "the late file or its directory's inode is gone"
         );
     }
 

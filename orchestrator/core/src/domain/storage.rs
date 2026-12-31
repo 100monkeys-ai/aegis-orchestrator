@@ -178,6 +178,26 @@ pub trait StorageProvider: Send + Sync {
     /// * `Err(StorageError)` if deletion failed
     async fn delete_directory(&self, path: &str) -> Result<(), StorageError>;
 
+    /// Delete a directory only when it is empty (`rmdir`)
+    ///
+    /// The backend itself refuses a directory that holds anything, so a file
+    /// written a moment before is never deleted with it. A backend that cannot
+    /// refuse in the same act deletes nothing but the directory's own entry.
+    ///
+    /// # Arguments
+    /// * `path` - Remote directory path
+    ///
+    /// # Returns
+    /// * `Ok(())` if the directory was empty and is deleted
+    /// * `Err(StorageError::NotEmpty)` if it holds anything, which stays
+    /// * `Err(StorageError)` if deletion failed
+    async fn delete_empty_directory(&self, path: &str) -> Result<(), StorageError> {
+        let _ = path;
+        Err(StorageError::Unknown(
+            "deleting only an empty directory is not supported by this storage backend".to_string(),
+        ))
+    }
+
     /// Set storage quota for a directory
     ///
     /// # Arguments
@@ -477,6 +497,10 @@ pub enum StorageError {
 
     #[error("Directory already exists: {0}")]
     AlreadyExists(String),
+
+    /// A directory that only goes when it is empty holds something.
+    #[error("Directory not empty: {0}")]
+    NotEmpty(String),
 
     #[error("Quota exceeded: path={path}, limit={limit_bytes}, actual={actual_bytes}")]
     QuotaExceeded {
