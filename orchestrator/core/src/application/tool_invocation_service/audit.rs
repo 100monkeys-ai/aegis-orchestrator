@@ -60,6 +60,42 @@ impl ToolInvocationService {
             });
     }
 
+    /// [`Self::publish_invocation_failed`] with what an agent's run is shown
+    /// of `error`: its own text, or for a fault of the platform's own the
+    /// sentence with this invocation's id.
+    pub(super) fn publish_invocation_error(
+        &self,
+        invocation_id: ToolInvocationId,
+        execution_id: crate::domain::execution::ExecutionId,
+        agent_id: AgentId,
+        error: &SealSessionError,
+    ) {
+        let message = Self::platform_fault_sentence(error, invocation_id.0, execution_id)
+            .unwrap_or_else(|| error.to_string());
+        self.publish_invocation_failed(invocation_id, execution_id, agent_id, message);
+    }
+
+    /// The sentence an agent's run is shown for a fault of the platform's own
+    /// (DEC-35), whose text goes to the log under `request_id`; `None` for an
+    /// error that keeps its text.
+    pub(crate) fn platform_fault_sentence(
+        error: &SealSessionError,
+        request_id: uuid::Uuid,
+        execution_id: crate::domain::execution::ExecutionId,
+    ) -> Option<String> {
+        let class = error.platform_fault()?;
+        tracing::error!(
+            %request_id,
+            %execution_id,
+            error = %crate::application::git_clone_executor::redact_git_output(
+                &error.to_string(),
+                &[],
+            ),
+            "A tool call failed inside the platform"
+        );
+        Some(class.sentence_for_a_run(request_id))
+    }
+
     pub(super) fn parse_json_or_string(raw: &str) -> Value {
         serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
     }

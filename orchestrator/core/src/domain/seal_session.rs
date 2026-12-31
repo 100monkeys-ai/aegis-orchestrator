@@ -468,10 +468,69 @@ impl SealRefusal {
     }
 }
 
+impl InternalFailure {
+    /// What an agent's run is told of a fault of the platform's own (DEC-35):
+    /// what the call may have done, and the id the operator's log has the
+    /// fault's text under.
+    pub fn sentence_for_a_run(self, request_id: Uuid) -> String {
+        let said = match self {
+            Self::Server => {
+                "The platform could not complete this call because of an internal error. \
+                 The call may have taken effect in part."
+            }
+            Self::Upstream => {
+                "A service this tool depends on failed or did not answer. \
+                 The call may have taken effect in part."
+            }
+            Self::Unavailable => {
+                "This tool is not available right now. \
+                 Nothing was done, so the call may be tried again."
+            }
+        };
+        format!("{said} (request id {request_id})")
+    }
+}
+
+impl CallerAnswer {
+    /// The class of an internal answer; `None` for one that tells the caller
+    /// their own business.
+    fn internal_class(&self) -> Option<InternalFailure> {
+        match self {
+            Self::Internal(class) => Some(*class),
+            Self::CredentialChannelNotConfidential => Some(InternalFailure::Unavailable),
+            Self::Needs { answer, .. } => answer.internal_class(),
+            _ => None,
+        }
+    }
+}
+
 impl SealSessionError {
+    /// The class of a fault of the platform's own, whose text an agent's run
+    /// is not shown (DEC-35). `None` for an error whose text is the agent's to
+    /// read: it was built for them, or they can act on it.
+    pub fn platform_fault(&self) -> Option<InternalFailure> {
+        match self {
+            Self::InternalError(_) => Some(InternalFailure::Server),
+            Self::Answered { answer, shown } => shown.platform_fault().and(answer.internal_class()),
+            Self::SessionInactive(_)
+            | Self::SessionExpired
+            | Self::PolicyViolation(_)
+            | Self::MalformedPayload(_)
+            | Self::ReplayProtectionFailed(_)
+            | Self::SignatureVerificationFailed(_)
+            | Self::JudgeTimeout(_)
+            | Self::InvalidArguments(_)
+            | Self::NotFound(_)
+            | Self::ConfigurationError(_)
+            | Self::TenantMismatch { .. }
+            | Self::UpstreamUnavailable(_)
+            | Self::OperatorEscalationExpired => None,
+        }
+    }
+
     /// Attach the answer the tool invoke route gives the caller, decided
-    /// where the error is built (R5). What the inner loop and the log see is
-    /// unchanged.
+    /// where the error is built (R5). What the log sees is unchanged; the
+    /// inner loop reads [`Self::platform_fault`].
     pub fn answered(self, answer: CallerAnswer) -> Self {
         Self::Answered {
             answer,
@@ -1531,6 +1590,71 @@ mod tests {
             assert!(!refusal.internal, "{error:?}");
             assert_eq!(refusal.message, message, "{error:?}");
             assert_eq!(refusal.needs, None, "{error:?}");
+        }
+    }
+
+    /// DEC-35: which errors are a fault of the platform's own for an agent's
+    /// run. Everything the agent can act on keeps its own text.
+    #[test]
+    fn only_an_internal_error_with_an_internal_answer_is_a_platform_fault() {
+        let fault = || SealSessionError::InternalError("detail".to_string());
+        let internal = |class| fault().answered(CallerAnswer::Internal(class));
+        for (error, class) in [
+            (fault(), Some(InternalFailure::Server)),
+            (
+                internal(InternalFailure::Server),
+                Some(InternalFailure::Server),
+            ),
+            (
+                internal(InternalFailure::Upstream),
+                Some(InternalFailure::Upstream),
+            ),
+            (
+                internal(InternalFailure::Unavailable),
+                Some(InternalFailure::Unavailable),
+            ),
+            (
+                fault().answered(CallerAnswer::CredentialChannelNotConfidential),
+                Some(InternalFailure::Unavailable),
+            ),
+            (
+                fault().answered(CallerAnswer::NotFound("no such file".to_string())),
+                None,
+            ),
+            (
+                fault().answered(CallerAnswer::JudgeRejected("rejected".to_string())),
+                None,
+            ),
+            (
+                SealSessionError::NotFound("no volume".to_string())
+                    .answered(CallerAnswer::Internal(InternalFailure::Server)),
+                None,
+            ),
+            (SealSessionError::InvalidArguments("x".to_string()), None),
+            (SealSessionError::UpstreamUnavailable("x".to_string()), None),
+            (SealSessionError::JudgeTimeout("x".to_string()), None),
+            (SealSessionError::ConfigurationError("x".to_string()), None),
+        ] {
+            assert_eq!(error.platform_fault(), class, "{error:?}");
+        }
+    }
+
+    /// DEC-35: the sentence names the request id and says what the call may
+    /// have done.
+    #[test]
+    fn a_platform_faults_sentence_says_what_the_call_may_have_done() {
+        let id = Uuid::new_v4();
+        for (class, done) in [
+            (InternalFailure::Server, "may have taken effect in part"),
+            (InternalFailure::Upstream, "may have taken effect in part"),
+            (InternalFailure::Unavailable, "Nothing was done"),
+        ] {
+            let sentence = class.sentence_for_a_run(id);
+            assert!(sentence.contains(done), "{class:?}: {sentence}");
+            assert!(
+                sentence.ends_with(&format!("(request id {id})")),
+                "{class:?}: {sentence}"
+            );
         }
     }
 

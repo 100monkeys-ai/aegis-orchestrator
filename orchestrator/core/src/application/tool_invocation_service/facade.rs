@@ -2522,12 +2522,7 @@ impl ToolInvocationService {
                 }
             };
             if let Some(refusal) = refusal {
-                self.publish_invocation_failed(
-                    invocation_id,
-                    execution_id,
-                    *agent_id,
-                    refusal.to_string(),
-                );
+                self.publish_invocation_error(invocation_id, execution_id, *agent_id, &refusal);
                 return Err(refusal);
             }
         }
@@ -2652,12 +2647,7 @@ impl ToolInvocationService {
                         }
                     }
                     Err(e) => {
-                        self.publish_invocation_failed(
-                            invocation_id,
-                            execution_id,
-                            *agent_id,
-                            e.to_string(),
-                        );
+                        self.publish_invocation_error(invocation_id, execution_id, *agent_id, &e);
                         return Err(e);
                     }
                 }
@@ -2691,12 +2681,7 @@ impl ToolInvocationService {
                         }
                     }
                     Err(e) => {
-                        self.publish_invocation_failed(
-                            invocation_id,
-                            execution_id,
-                            *agent_id,
-                            e.to_string(),
-                        );
+                        self.publish_invocation_error(invocation_id, execution_id, *agent_id, &e);
                         return Err(e);
                     }
                 }
@@ -2944,19 +2929,19 @@ impl ToolInvocationService {
                         );
                         return Ok(ToolInvocationResult::Direct(result));
                     }
-                    Err(e) => {
+                    Err(e @ ToolApprovalError::RequiresUser(_)) => {
                         self.publish_invocation_failed(
                             invocation_id,
                             execution_id,
                             *agent_id,
                             e.to_string(),
                         );
-                        return Err(match e {
-                            ToolApprovalError::RequiresUser(_) => {
-                                SealSessionError::ConfigurationError(e.to_string())
-                            }
-                            other => SealSessionError::InternalError(other.to_string()),
-                        });
+                        return Err(SealSessionError::ConfigurationError(e.to_string()));
+                    }
+                    Err(e) => {
+                        let e = SealSessionError::InternalError(e.to_string());
+                        self.publish_invocation_error(invocation_id, execution_id, *agent_id, &e);
+                        return Err(e);
                     }
                 }
             }
@@ -3390,12 +3375,7 @@ impl ToolInvocationService {
                 &serde_json::json!({"status":"dispatch_required"}),
                 started_at,
             ),
-            Err(e) => self.publish_invocation_failed(
-                invocation_id,
-                execution_id,
-                *agent_id,
-                e.to_string(),
-            ),
+            Err(e) => self.publish_invocation_error(invocation_id, execution_id, *agent_id, e),
         };
 
         // Tenant arg injection / enforcement happens per-handler via
@@ -3534,12 +3514,7 @@ impl ToolInvocationService {
             }
             Ok(crate::application::tools::BuiltinToolResult::NotBuiltin) => {} // Continue to dynamic routing
             Err(e) => {
-                self.publish_invocation_failed(
-                    invocation_id,
-                    execution_id,
-                    *agent_id,
-                    e.to_string(),
-                );
+                self.publish_invocation_error(invocation_id, execution_id, *agent_id, &e);
                 return Err(e);
             }
         }
@@ -3637,14 +3612,16 @@ impl ToolInvocationService {
             Err(e) => {
                 // A tool nothing serves keeps the words its failure event has
                 // always carried; any other failure carries its own.
-                let message = match &e {
-                    SealSessionError::Answered {
-                        answer: crate::domain::seal_session::CallerAnswer::NotFound(_),
-                        ..
-                    } => format!("Tool not found: {tool_name}"),
-                    other => other.to_string(),
-                };
-                self.publish_invocation_failed(invocation_id, execution_id, *agent_id, message);
+                if let SealSessionError::Answered {
+                    answer: crate::domain::seal_session::CallerAnswer::NotFound(_),
+                    ..
+                } = &e
+                {
+                    let message = format!("Tool not found: {tool_name}");
+                    self.publish_invocation_failed(invocation_id, execution_id, *agent_id, message);
+                } else {
+                    self.publish_invocation_error(invocation_id, execution_id, *agent_id, &e);
+                }
                 Err(e)
             }
         }

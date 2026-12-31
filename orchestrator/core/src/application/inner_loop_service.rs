@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use tracing::Instrument;
 
 use crate::application::execution::ExecutionService;
 use crate::application::tool_invocation_service::ToolInvocationService;
@@ -1694,17 +1695,27 @@ impl InnerLoopService {
                             "Invoking tool"
                         );
 
+                        // A fault of the platform's own is told by this id, which
+                        // every log line of the call carries (DEC-35).
+                        let request_id = uuid::Uuid::new_v4();
+                        let call_span = tracing::error_span!(
+                            "tool_call",
+                            %request_id,
+                            tool = %tool_call.name
+                        );
+                        let execution_id = ExecutionId(uuid::Uuid::parse_str(execution_id_str)?);
                         let exec_result = self
                             .tool_invocation_service
                             .invoke_tool_internal(
                                 &ctx.agent_id,
-                                ExecutionId(uuid::Uuid::parse_str(execution_id_str)?),
+                                execution_id,
                                 ctx.tenant_id.clone(),
                                 ctx.iteration_number,
                                 ctx.trajectory.clone(),
                                 tool_call.name.clone(),
                                 tool_call.arguments.clone(),
                             )
+                            .instrument(call_span.clone())
                             .await;
 
                         match exec_result {
@@ -1979,7 +1990,19 @@ impl InnerLoopService {
                                 // the refusal's own sentence, so the LLM learns which tools
                                 // it has (ADR-005 iterative refinement; ADR-141 Update
                                 // `tool-refusal-states-the-refusal-2026-10-15`).
-                                let tool_result = if classification == SealErrorClass::PolicyFeedback {
+                                // A fault of the platform's own is one sentence, its text
+                                // the log's (DEC-35).
+                                let fault = call_span.in_scope(|| {
+                                    ToolInvocationService::platform_fault_sentence(
+                                        &e,
+                                        request_id,
+                                        execution_id,
+                                    )
+                                });
+                                let sentence = fault.clone().unwrap_or_else(|| e.to_string());
+                                let tool_result = if fault.is_some() {
+                                    format!("Tool execution error: {sentence}")
+                                } else if classification == SealErrorClass::PolicyFeedback {
                                     tracing::warn!(
                                         execution_id = %execution_id_str,
                                         tool = %tool_call.name,
@@ -2016,7 +2039,7 @@ impl InnerLoopService {
                                 let call_index = next_ctx.trajectory.len();
                                 let mut step = step;
                                 step.status = status.to_string();
-                                step.error = Some(e.to_string());
+                                step.error = Some(sentence.clone());
                                 next_ctx.trajectory.push(step);
                                 self.publish_dispatch(
                                     execution_id_str,
@@ -2024,7 +2047,7 @@ impl InnerLoopService {
                                     call_index,
                                     &tool_call,
                                     status,
-                                    Some(e.to_string()),
+                                    Some(sentence),
                                     refused.then_some(RefusalLayer::SecurityContext),
                                     None,
                                 )

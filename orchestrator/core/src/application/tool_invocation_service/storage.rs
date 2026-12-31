@@ -125,8 +125,8 @@ fn ok_direct(value: Value) -> ToolResult {
 // A storage service's typed error is answered by its variant, where it is
 // mapped: the caller is told their own business (not found, quota, conflict,
 // invalid input), named as they named it; anything else is an internal
-// failure. What the inner loop and the operator's log see is the error's
-// text, as before (`shown`).
+// failure. The operator's log sees the error's text (`shown`); so does the
+// inner loop, but for an internal failure (DEC-35).
 
 fn shown(e: &impl std::fmt::Display) -> SealSessionError {
     SealSessionError::InternalError(e.to_string())

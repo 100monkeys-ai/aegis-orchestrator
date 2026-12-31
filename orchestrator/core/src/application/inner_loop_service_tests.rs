@@ -878,6 +878,8 @@ struct World {
     volumes: crate::application::nfs_gateway::NfsVolumeRegistry,
     /// The volume records the file system layer reads.
     volume_records: Arc<crate::infrastructure::repositories::InMemoryVolumeRepository>,
+    /// The bus the tool events are published on.
+    tool_events: Arc<EventBus>,
 }
 
 async fn world(agent: Agent, turns: Vec<Turn>) -> World {
@@ -938,6 +940,7 @@ async fn world_full(
         Arc::new(NoOpPublisher),
     ));
     let volumes = crate::application::nfs_gateway::NfsVolumeRegistry::new();
+    let tool_events = Arc::new(EventBus::new(64));
     let tools = ToolInvocationService::new(
         Arc::new(
             crate::infrastructure::seal::session_repository::InMemorySealSessionRepository::new(),
@@ -952,7 +955,7 @@ async fn world_full(
         Arc::new(OneAgent(agent.clone())),
         records.clone(),
         Arc::new(crate::infrastructure::web_tools::ReqwestWebToolAdapter::unconfigured()),
-        Arc::new(EventBus::new(64)),
+        tool_events.clone(),
         None,
     );
     let model = Arc::new(ScriptedModel {
@@ -977,6 +980,7 @@ async fn world_full(
         execution_id,
         volumes,
         volume_records,
+        tool_events,
     }
 }
 
@@ -1053,6 +1057,65 @@ impl World {
                 validation,
             )
             .await
+    }
+}
+
+/// DEC-35: a fault of the platform's own is one sentence with a request id
+/// for the model, the try's step, the dispatch event and the tool event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_fault_is_one_sentence_with_a_request_id() {
+    // This world has no tool catalog, so the listing is not served.
+    let w = world(
+        agent("60s", 30),
+        vec![
+            call_tool("aegis.tools.list", json!({})),
+            answer("I could not list them"),
+        ],
+    )
+    .await;
+    w.records.update(w.execution_id, |e| {
+        e.start_iteration("count the ticks".to_string()).unwrap();
+    });
+    let mut tool_events = w.tool_events.subscribe();
+    let answered = w.generate().await;
+    assert!(
+        matches!(answered, Ok(OrchestratorMessage::Final { .. })),
+        "the try answered {answered:?}"
+    );
+
+    let record = w.records.get(w.execution_id);
+    let steps = record.iterations[0].trajectory.clone().unwrap_or_default();
+    let step = steps.first().and_then(|s| s.error.clone()).unwrap();
+    let dispatched = w.records.events_named("ToolDispatched");
+    assert_eq!(dispatched[0]["status"], "failed", "{dispatched:?}");
+    assert_eq!(dispatched[0]["sentence"], step.as_str());
+    assert_eq!(
+        last_tool_message(&w.model.conversation(1)),
+        format!("Tool execution error: {step}")
+    );
+    let mut failed = Vec::new();
+    while let Ok(event) = tool_events.try_recv() {
+        if let DomainEvent::MCP(crate::domain::events::MCPToolEvent::InvocationFailed {
+            invocation_id,
+            error,
+            ..
+        }) = event
+        {
+            assert!(
+                error
+                    .message
+                    .ends_with(&format!("(request id {})", invocation_id.0)),
+                "{}",
+                error.message
+            );
+            failed.push(error.message);
+        }
+    }
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    for shown in [&step, &failed[0]] {
+        assert!(shown.contains("Nothing was done"), "{shown}");
+        assert!(shown.contains("(request id "), "{shown}");
+        assert!(!shown.contains("catalog"), "{shown}");
     }
 }
 
