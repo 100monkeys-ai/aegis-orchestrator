@@ -14,6 +14,24 @@
 //! admins while their membership is active
 //! (`MembershipRole::can_manage_membership`). Left out, such a call was told
 //! to nobody and ran out unanswered.
+//!
+//! The same people answer three more kinds of request, whoever asked
+//! (`ToolApprovalRequest::is_answered_by_approvers`), and each waits for them:
+//!
+//! - a team's `host-admin` step and the review of a run entering a deploy
+//!   environment wait for the approvers alone: the person who asked answers
+//!   neither unless they are one of them;
+//! - a person's change to a team's secret waits for that person and for the
+//!   team's managers, each counted once.
+//!
+//! A review is answered by an approver who is also one of the environment's
+//! reviewers. Those are named in the request's arguments, which are sealed
+//! here, so a review is counted for every approver, as the request list shows
+//! it to every one of them.
+//!
+//! A human gate of a run a workload started waits for nobody: its starter is
+//! the workload's own subject, and only a run's starter or an operator
+//! answers its gate (`domain::gate_answer::may_answer_gate`).
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -22,6 +40,9 @@ use sqlx::Row;
 
 use crate::application::approval_notices::{PersonWaitedOn, WaitingApprovals};
 use crate::domain::repository::{RepositoryError, GATE_POSTED_EVENT_TYPE, LOCAL_SEQUENCE_START};
+use crate::domain::tool_approval::{
+    ENVIRONMENT_ENTER_TOOL, SECRET_WARNED_TOOLS, TEAM_HOST_ADMIN_STEP_CONTEXT,
+};
 
 pub struct PostgresWaitingApprovals {
     pool: PgPool,
@@ -45,6 +66,7 @@ impl WaitingApprovals for PostgresWaitingApprovals {
                 SELECT user_sub, created_at AS asked_at
                 FROM tool_approval_requests
                 WHERE status = 'pending' AND workload_initiator IS NULL
+                  AND tool_name <> $4 AND security_context_name <> $5
                 UNION ALL
                 SELECT approver.user_sub, r.created_at
                 FROM tool_approval_requests r
@@ -62,7 +84,13 @@ impl WaitingApprovals for PostgresWaitingApprovals {
                         substr(r.tenant_id, 23, 12))
                     WHERE r.tenant_id ~ '^u-[0-9A-Fa-f]{32}$'
                 ) approver
-                WHERE r.status = 'pending' AND r.workload_initiator IS NOT NULL
+                WHERE r.status = 'pending'
+                  AND (r.workload_initiator IS NOT NULL
+                       OR r.tool_name = $4
+                       OR r.security_context_name = $5
+                       OR (left(r.tenant_id, 2) = 't-'
+                           AND r.tool_name = ANY($6::TEXT[])
+                           AND approver.user_sub <> r.user_sub))
                 UNION ALL
                 SELECT w.initiating_user_sub, latest.created_at
                 FROM workflow_executions w
@@ -88,6 +116,9 @@ impl WaitingApprovals for PostgresWaitingApprovals {
         .bind(asked_by)
         .bind(LOCAL_SEQUENCE_START)
         .bind(GATE_POSTED_EVENT_TYPE)
+        .bind(ENVIRONMENT_ENTER_TOOL)
+        .bind(TEAM_HOST_ADMIN_STEP_CONTEXT)
+        .bind(SECRET_WARNED_TOOLS.map(String::from).to_vec())
         .fetch_all(&self.pool)
         .await?;
         rows.iter()

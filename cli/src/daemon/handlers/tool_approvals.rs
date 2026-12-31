@@ -268,6 +268,9 @@ fn request_view(request: &ToolApprovalRequest) -> Value {
         // AEGIS ADR-164 P4: a workload's call shows its binding, its commit
         // and its run's URL; null for a person's call.
         "workload": request.workload_initiator.as_ref().map(|w| w.card()),
+        // Whether the workspace's approvers answer it, whoever asked: a
+        // surface lists such a request to them (zaru ITEM-2579).
+        "answered_by_approvers": request.is_answered_by_approvers(),
         "standing_allow_warning": aegis_orchestrator_core::domain::tool_approval::standing_allow_warning(
             &request.tool_name,
             request.profile_id.is_some(),
@@ -890,6 +893,42 @@ mod tests {
         .await;
         assert_eq!(status, 200, "{body}");
         body["request"].clone()
+    }
+
+    /// A request says whether the workspace's approvers answer it
+    /// (`ToolApprovalRequest::is_answered_by_approvers`), read by its id and
+    /// in the list: Zaru Web shows such a request to them, whoever asked
+    /// (zaru ITEM-2579).
+    #[tokio::test]
+    async fn a_request_says_whether_the_workspaces_approvers_answer_it() {
+        let f = fixture(&[("owner", owner(), SCOPES)]).await;
+        let says = |view: Value| view["answered_by_approvers"].clone();
+        let own = pending_tool(&f.service, "github.push_files").await;
+        assert_eq!(says(read(&f, own).await), json!(false));
+        // A change to a secret of a person's own workspace is theirs alone.
+        let secret = pending_tool(&f.service, "aegis.secret.write").await;
+        assert_eq!(says(read(&f, secret).await), json!(false));
+        let review = pending_tool(&f.service, "aegis.environment.enter").await;
+        assert_eq!(says(read(&f, review).await), json!(true));
+
+        let (status, body) = send(
+            &f.base,
+            &Method::GET,
+            "/v1/tool-approvals",
+            &None,
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let requests = body["requests"].as_array().expect("a list");
+        let said = |id: ToolApprovalId| {
+            requests
+                .iter()
+                .find(|r| r["id"] == json!(id.to_string()))
+                .map(|r| r["answered_by_approvers"].clone())
+        };
+        assert_eq!(said(review), Some(json!(true)), "{body}");
+        assert_eq!(said(own), Some(json!(false)), "{body}");
     }
 
     /// A request carries the warning every surface shows before granting a

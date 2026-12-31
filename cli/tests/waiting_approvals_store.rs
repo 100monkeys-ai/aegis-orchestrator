@@ -232,6 +232,184 @@ async fn a_workloads_call_waits_for_each_person_who_may_answer_it() {
     dropped(server, name, pool).await;
 }
 
+/// A person's pending request in `tenant` for `tool`, under the security
+/// context `context`.
+async fn request_of(
+    pool: &PgPool,
+    tenant: &str,
+    sub: &str,
+    tool: &str,
+    context: &str,
+    asked: DateTime<Utc>,
+) {
+    sqlx::query(
+        "INSERT INTO tool_approval_requests (id, tenant_id, user_sub, execution_id, agent_id, \
+         tool_name, arguments, summary, security_context_name, status, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, '{}', 's', $7, 'pending', $8)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant)
+    .bind(sub)
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(tool)
+    .bind(context)
+    .bind(asked)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Three more kinds of request are answered by the workspace's approvers,
+/// whoever asked (`ToolApprovalRequest::is_answered_by_approvers`), and wait
+/// for them: a team's `host-admin` step and the review of a run entering a
+/// deploy environment, which their own person does not answer unless they are
+/// an approver, and a member's change to a team's secret, which its own
+/// person answers too (zaru ITEM-2579).
+#[tokio::test]
+async fn a_request_the_approvers_answer_waits_for_each_of_them() {
+    use aegis_orchestrator_core::domain::tool_approval::{
+        ENVIRONMENT_ENTER_TOOL, TEAM_HOST_ADMIN_STEP_CONTEXT,
+    };
+
+    let Some((server, name, pool)) = database().await else {
+        return;
+    };
+
+    const TEAM: &str = "t-acme";
+    team(
+        &pool,
+        TEAM,
+        &[
+            ("owner", "owner", "active"),
+            ("admin", "admin", "active"),
+            ("member", "member", "active"),
+        ],
+    )
+    .await;
+    const FREE: &str = "zaru-free";
+    // A member's step of a `host-admin` state: the managers' alone.
+    let (apply, step) = ("aegis.host_state.apply", TEAM_HOST_ADMIN_STEP_CONTEXT);
+    request_of(&pool, TEAM, "member", apply, step, at(1)).await;
+    // The review of a member's run: the approvers', not the member's.
+    let review = ENVIRONMENT_ENTER_TOOL;
+    request_of(&pool, TEAM, "member", review, FREE, at(2)).await;
+    // A member's change to a team's secret: the member's and the managers'.
+    request_of(&pool, TEAM, "member", "aegis.secret.write", FREE, at(3)).await;
+    // The owner's own change counts once for the owner.
+    request_of(&pool, TEAM, "owner", "aegis.secret.delete", FREE, at(4)).await;
+    // A member's other call stays the member's alone.
+    request_of(&pool, TEAM, "member", "a.tool", FREE, at(5)).await;
+
+    // A personal workspace: its person is its approver, counted once for a
+    // review, and a change to a secret of their own is theirs as any call.
+    const PERSON: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
+    const PERSONAL: &str = "u-0f0e0d0c0b0a49088706050403020100";
+    request_of(&pool, PERSONAL, PERSON, review, FREE, at(6)).await;
+    request_of(&pool, PERSONAL, PERSON, "aegis.secret.write", FREE, at(7)).await;
+
+    // Another team's managers are waited on by none of these.
+    team(&pool, "t-other", &[("elsewhere", "owner", "active")]).await;
+    // A tenant that is neither a person's nor a team's has no approver: a
+    // review there waits for nobody, its own person included.
+    request_of(&pool, "zaru-consumer", "nobody", review, FREE, at(0)).await;
+
+    let mut people = PostgresWaitingApprovals::new(pool.clone())
+        .waited_on(at(10))
+        .await
+        .unwrap();
+    people.sort_by(|a, b| a.user_sub.cmp(&b.user_sub));
+    assert_eq!(
+        people,
+        vec![
+            PersonWaitedOn {
+                user_sub: PERSON.to_string(),
+                waiting: 2,
+                newest_at: at(7),
+                newest_due_at: at(7),
+            },
+            PersonWaitedOn {
+                user_sub: "admin".to_string(),
+                waiting: 4,
+                newest_at: at(4),
+                newest_due_at: at(4),
+            },
+            PersonWaitedOn {
+                user_sub: "member".to_string(),
+                waiting: 2,
+                newest_at: at(5),
+                newest_due_at: at(5),
+            },
+            PersonWaitedOn {
+                user_sub: "owner".to_string(),
+                waiting: 4,
+                newest_at: at(4),
+                newest_due_at: at(4),
+            },
+        ]
+    );
+
+    dropped(server, name, pool).await;
+}
+
+/// A Human gate of a run a workload started is answered by an operator alone:
+/// the run's starter is the workload's own subject, and a workload never
+/// answers (`domain::gate_answer::may_answer_gate`). So it waits for no
+/// person of the workspace, its managers included (zaru ITEM-2579). This
+/// held before that item's change to the count as well.
+#[tokio::test]
+async fn a_gate_of_a_run_a_workload_started_waits_for_no_person() {
+    let Some((server, name, pool)) = database().await else {
+        return;
+    };
+
+    const TEAM: &str = "t-acme";
+    team(
+        &pool,
+        TEAM,
+        &[("owner", "owner", "active"), ("admin", "admin", "active")],
+    )
+    .await;
+    let id = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    // No workflow and no tenant of its own.
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO workflow_executions (id, tenant_id, workflow_id, temporal_workflow_id, \
+         temporal_run_id, status, security_context_name, initiating_user_sub, \
+         workload_initiator) \
+         VALUES ($1, $2, $3, 'w', 'r', 'running', 'zaru-free', $4, '{}'::jsonb)",
+    )
+    .bind(id)
+    .bind(TEAM)
+    .bind(Uuid::new_v4())
+    .bind(format!("wi:{TEAM}:{}", Uuid::nil()))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO execution_events (execution_id, sequence_number, event_type, created_at) \
+         VALUES ($1, 1, 'HumanInputRequested', $2)",
+    )
+    .bind(id)
+    .bind(at(0))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let people = PostgresWaitingApprovals::new(pool.clone())
+        .waited_on(at(10))
+        .await
+        .unwrap();
+    assert!(people.is_empty(), "{people:?}");
+
+    dropped(server, name, pool).await;
+}
+
 /// A workflow run of `sub` with these events, in order.
 async fn run(
     pool: &PgPool,

@@ -45,6 +45,9 @@ pub trait WaitingApprovals: Send + Sync {
     /// Everyone for whom something waits that was asked for at `asked_by` or
     /// before. A workload's call is nobody's own: it counts for each person
     /// who may answer it, a personal workspace's person or a team's managers.
+    /// So does every other request those people answer: a team's `host-admin`
+    /// step, the review of a run entering a deploy environment, and a
+    /// person's change to a team's secret, which its own person answers too.
     async fn waited_on(
         &self,
         asked_by: DateTime<Utc>,
