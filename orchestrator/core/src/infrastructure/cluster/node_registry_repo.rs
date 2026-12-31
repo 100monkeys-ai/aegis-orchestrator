@@ -82,13 +82,15 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
                 registered_at, decommissioned_at
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             ON CONFLICT (node_id) DO UPDATE SET
-                hostname = EXCLUDED.hostname,
+                hostname = COALESCE(NULLIF(EXCLUDED.hostname, ''), registered_nodes.hostname),
                 role = EXCLUDED.role,
-                software_version = EXCLUDED.software_version,
-                metadata = EXCLUDED.metadata,
-                registry_status = EXCLUDED.registry_status,
-                current_config_version = EXCLUDED.current_config_version,
-                decommissioned_at = EXCLUDED.decommissioned_at
+                software_version = COALESCE(
+                    NULLIF(EXCLUDED.software_version, ''), registered_nodes.software_version
+                ),
+                metadata = registered_nodes.metadata || EXCLUDED.metadata,
+                current_config_version = COALESCE(
+                    EXCLUDED.current_config_version, registered_nodes.current_config_version
+                )
             "#,
         )
         .bind(node.node_id.0)

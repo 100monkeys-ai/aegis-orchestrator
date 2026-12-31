@@ -534,7 +534,11 @@ pub trait NodeRegistryRepository: Send + Sync {
     ) -> anyhow::Result<Option<RegisteredNode>>;
     /// List all registered nodes.
     async fn list_registered_nodes(&self) -> anyhow::Result<Vec<RegisteredNode>>;
-    /// Insert or update a registered node record.
+    /// Record a node that registers. A node already in the registry keeps
+    /// what this registration does not report (an empty hostname or version,
+    /// no metadata, no config version), and always its registry status, its
+    /// decommission and when it first registered: it registers each time it
+    /// starts, and a restart changes none of them.
     async fn upsert_registered_node(&self, node: &RegisteredNode) -> anyhow::Result<()>;
     /// Assign a config layer to a node.
     async fn assign_config(&self, assignment: &NodeConfigAssignment) -> anyhow::Result<()>;
