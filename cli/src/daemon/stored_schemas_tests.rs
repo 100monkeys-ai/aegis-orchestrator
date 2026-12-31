@@ -129,7 +129,12 @@ fn too_many_steps() -> Value {
 
 /// One pattern that compiles to more than a pattern may: only a compile tells.
 fn too_large_a_pattern() -> Value {
-    json!({ "type": "object", "properties": { WORD: { "pattern": "^\\w{400}$" } } })
+    json!({ "type": "object", "properties": { WORD: { "pattern": "^\\p{L}{100}$" } } })
+}
+
+/// One pattern that is accepted, and that a later limit refuses.
+fn a_pattern_refused_later() -> Value {
+    json!({ "type": "object", "properties": { WORD: { "pattern": "^(?!a)[a-z]+$" } } })
 }
 
 fn agent(name: &str) -> AgentManifest {
@@ -183,6 +188,8 @@ async fn a_stored_schema_over_a_limit_is_named_and_its_text_is_not_told() {
         .await;
     db.insert_workflow("pattern", "active", too_large_a_pattern())
         .await;
+    db.insert_workflow("later", "active", a_pattern_refused_later())
+        .await;
     // One as a registration stores it.
     let mut saved = WorkflowParser::parse_yaml(WORKFLOW).expect("the fixture parses");
     saved.metadata.input_schema = Some(too_many_steps());
@@ -230,15 +237,17 @@ async fn a_stored_schema_over_a_limit_is_named_and_its_text_is_not_told() {
         db.over("agent", "input", "active", "spec.input_schema"),
         db.over("agent", "output", "active", "spec.execution"),
     ];
+    let later = db.over("workflow", "later", "active", "metadata.input_schema");
     db.drop().await;
 
     let mut looked = looked.expect("nobody else looks");
     expected.sort();
     looked.over.sort();
     assert_eq!(looked.over, expected);
-    assert_eq!(looked.manifests, 49 + 4);
+    assert_eq!(looked.later, [later.clone()]);
+    assert_eq!(looked.manifests, 50 + 4);
     assert_eq!(looked.unread, 1);
-    for over in &expected {
+    for over in expected.iter().chain([&later]) {
         let named = logged.lines().any(|line| {
             [&over.tenant_id, &over.name, over.place]
                 .iter()
@@ -247,6 +256,8 @@ async fn a_stored_schema_over_a_limit_is_named_and_its_text_is_not_told() {
         assert!(named, "{over:?} is not named in:\n{logged}");
     }
     assert!(logged.contains("5 over a limit"), "{logged}");
+    assert!(logged.contains("1 with a text pattern"), "{logged}");
+    assert!(logged.contains("looks ahead or behind"), "{logged}");
     assert!(!logged.contains(WORD), "a schema's text is told:\n{logged}");
 }
 
@@ -259,8 +270,10 @@ async fn a_look_that_finds_nothing_says_so() {
     let logged = logs.text();
     drop(logs);
     db.drop().await;
-    assert!(looked.expect("nobody else looks").over.is_empty());
+    let looked = looked.expect("nobody else looks");
+    assert!(looked.over.is_empty() && looked.later.is_empty());
     assert!(logged.contains("0 over a limit"), "{logged}");
+    assert!(logged.contains("0 with a text pattern"), "{logged}");
 }
 
 #[tokio::test]

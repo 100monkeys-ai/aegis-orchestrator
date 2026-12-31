@@ -1040,6 +1040,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let _guard = PidFileGuard;
 
     info!("AEGIS daemon starting (PID: {})", pid);
+    crate::daemon::schema_check::use_own_process();
     // Load configuration
     info!("Loading configuration...");
     let mut config = NodeConfigManifest::load_or_default(config_path.clone())
@@ -7528,6 +7529,24 @@ models:
         ] {
             assert_eq!(body.matches(wiring).count(), times, "{wiring}");
         }
+    }
+
+    /// aegis-architecture ITEM-534: the daemon gives each check of a value by a
+    /// text pattern to a process that ends in time, before it takes any work.
+    #[test]
+    fn the_daemon_checks_text_patterns_in_a_process_of_their_own() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let given = body
+            .find("crate::daemon::schema_check::use_own_process();")
+            .expect("start_daemon gives the checks away");
+        let loads = body
+            .find("NodeConfigManifest::load_or_default(")
+            .expect("start_daemon loads its configuration");
+        assert!(given < loads);
     }
 
     /// AEGIS ADR-147 Update execution-token-2026-10-17 X4: the daemon gives

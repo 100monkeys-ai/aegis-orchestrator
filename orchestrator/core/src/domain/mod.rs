@@ -114,6 +114,7 @@ pub mod runtime;
 pub mod runtime_registry;
 pub mod schedule;
 pub mod schema_limits;
+mod schema_patterns;
 pub mod schema_reference;
 pub mod script;
 pub mod script_tier_limits;

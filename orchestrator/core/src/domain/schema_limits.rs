@@ -18,10 +18,11 @@
 //! read in another way (an anchor, a percent-encoded path, a path below a
 //! nested `$id`) is refused rather than guessed at.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
+use super::schema_patterns::refusal;
 use super::schema_reference::first_external_reference;
 
 /// The longest schema, written as JSON.
@@ -73,6 +74,43 @@ pub fn work(schema: &Value, value: &Value) -> Result<u64, String> {
     };
     // The check looks for each reference among those it is inside of.
     Ok(cost.steps.saturating_mul(1 + cost.levels as u64 / 100))
+}
+
+/// Whether a check by `schema` may match a text pattern.
+pub fn has_patterns(schema: &Value) -> bool {
+    !patterns_of(schema).is_empty()
+}
+
+/// Why a later limit refuses a text pattern of `schema`, which is accepted
+/// today; `None` when it refuses none. It tells nothing of the pattern's text.
+pub fn later_refusal(schema: &Value) -> Option<&'static str> {
+    patterns_of(schema).into_iter().find_map(refusal)
+}
+
+/// The patterns a check may match: those in the parts it goes on to.
+fn patterns_of(schema: &Value) -> Vec<&str> {
+    let mut patterns = Vec::new();
+    let mut seen = HashSet::new();
+    let mut open = vec![schema];
+    while let Some(part) = open.pop() {
+        let Value::Object(keywords) = part else {
+            continue;
+        };
+        if !seen.insert(std::ptr::from_ref(part)) {
+            continue;
+        }
+        for (keyword, value) in keywords {
+            match (keyword.as_str(), value) {
+                ("pattern", Value::String(pattern)) => patterns.push(pattern.as_str()),
+                ("patternProperties", Value::Object(all)) => {
+                    patterns.extend(all.keys().map(String::as_str));
+                }
+                _ => {}
+            }
+        }
+        open.extend(parts(schema, keywords).map(|(_, below)| below));
+    }
+    patterns
 }
 
 /// The steps for one value, and whether the schema contains itself.
@@ -332,13 +370,16 @@ fn parts<'s>(
                 let named = keywords.get("properties").and_then(Value::as_object);
                 parts.push((For::Fields(named), value));
             }
+            ("unevaluatedProperties", _) => parts.push((For::Fields(None), value)),
             ("propertyNames", _) => parts.push((For::Names, value)),
             ("items" | "prefixItems", Value::Array(all)) => {
                 for (at, part) in all.iter().enumerate() {
                     parts.push((For::Item(at), part));
                 }
             }
-            ("items" | "additionalItems" | "contains", _) => parts.push((For::Items, value)),
+            ("items" | "additionalItems" | "contains" | "unevaluatedItems", _) => {
+                parts.push((For::Items, value));
+            }
             _ => {}
         }
     }

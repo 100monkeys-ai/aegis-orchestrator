@@ -19,13 +19,17 @@
 //! fetched or read even through a base URI the check does not see.
 //!
 //! [`check_tenant_value`] is the one check of a value by such a schema. The
-//! work of both is bounded before it begins ([`super::schema_limits`]).
+//! work of both is bounded before it begins ([`super::schema_limits`]), but for
+//! the time a text pattern takes: a server gives a check by one to a process
+//! that it can end ([`check_patterns_with`]).
 
 use std::fmt::{self, Display, Write};
+use std::sync::OnceLock;
 
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
-use super::schema_limits::{steps, work};
+use super::schema_limits::{has_patterns, steps, work};
 
 /// The most a pattern in a schema may compile to, in bytes: enough for forty
 /// `\w` in a row.
@@ -81,8 +85,19 @@ pub fn compile_tenant_schema(schema: &Value) -> Result<jsonschema::Validator, St
         .map_err(|e| cut(&e))
 }
 
+/// Whether an engine without look-around and back-references reads `pattern`
+/// and compiles it to no more than `bytes`, as it does in a schema: there `\w`
+/// is a letter, a digit or `_` of ASCII only.
+pub(super) fn pattern_compiles_within(pattern: &str, bytes: usize) -> bool {
+    jsonschema::options()
+        .with_retriever(NoRetrieval)
+        .with_pattern_options(jsonschema::PatternOptions::regex().size_limit(bytes))
+        .build(&json!({ "pattern": pattern }))
+        .is_ok()
+}
+
 /// Why a value is not accepted under a tenant's schema.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Unmet {
     /// The schema itself is refused.
     Schema(String),
@@ -100,10 +115,29 @@ impl Unmet {
     }
 }
 
-/// Check `value` against a tenant's `schema`. It may take a second and never
+/// A check of a value by a schema: the schema first.
+pub type Check = fn(&Value, &Value) -> Result<(), Unmet>;
+
+static OF_PATTERNS: OnceLock<Check> = OnceLock::new();
+
+/// Let `check` do each check by a schema that has a text pattern, from now on
+/// and in this whole process. The first one given stays.
+pub fn check_patterns_with(check: Check) {
+    let _ = OF_PATTERNS.set(check);
+}
+
+/// Check `value` against a tenant's `schema`. It may take some seconds and never
 /// gives the thread back, so a server runs it apart from the threads that serve
 /// everybody (`application::work_apart`).
 pub fn check_tenant_value(schema: &Value, value: &Value) -> Result<(), Unmet> {
+    match OF_PATTERNS.get() {
+        Some(check) if has_patterns(schema) => check(schema, value),
+        _ => check_here(schema, value),
+    }
+}
+
+/// [`check_tenant_value`] in this process, whatever the schema has.
+pub fn check_here(schema: &Value, value: &Value) -> Result<(), Unmet> {
     let checked = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("tenant-schema".to_string())

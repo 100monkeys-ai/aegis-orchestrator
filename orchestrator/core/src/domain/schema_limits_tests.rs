@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 use serde_json::{json, Map, Value};
 
-use super::{extent, steps, work};
+use super::{extent, later_refusal, steps, work};
 use crate::domain::schema_reference::schema_refusal;
 use crate::domain::tenant_schema::{check_tenant_value, compile_tenant_schema, Unmet};
 
@@ -264,6 +264,33 @@ fn a_pattern_that_compiles_to_too_much_is_refused() {
     let schema = json!({ "type": "string", "pattern": "(\\w{1,1000}){1,1000}" });
     let checked = check_tenant_value(&schema, &json!("a"));
     assert!(matches!(&checked, Err(Unmet::Schema(_))), "{checked:?}");
+}
+
+#[test]
+fn a_pattern_that_a_later_limit_refuses_is_told_and_still_accepted() {
+    for (pattern, says) in [
+        (r"^(?!.*\.\.)[a-z.]+$", "looks ahead or behind"),
+        ("(?<=a)b", "looks ahead or behind"),
+        (r"^(a|b)\1$", "a group before it"),
+        (r"^\p{L}{20}$", "maxLength"),
+    ] {
+        for schema in [
+            json!({ "properties": { "name": { "pattern": pattern } } }),
+            json!({ "patternProperties": { (pattern): {} } }),
+        ] {
+            assert_eq!(schema_refusal("spec.input_schema", &schema), None);
+            assert!(compile_tenant_schema(&schema).is_ok(), "{schema}");
+            let why = later_refusal(&schema).expect("a later limit refuses it");
+            assert!(why.contains(says), "{schema}: {why}");
+        }
+    }
+    for schema in [
+        json!({ "properties": { "name": { "pattern": "^[a-z]+$" } } }),
+        json!({ "$defs": { "unused": { "pattern": "(?=a)" } } }),
+        json!({ "properties": { "pattern": { "default": "(?=a)" } } }),
+    ] {
+        assert_eq!(later_refusal(&schema), None, "{schema}");
+    }
 }
 
 #[test]

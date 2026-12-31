@@ -62,6 +62,7 @@ pub mod relay_server;
 pub(crate) mod router;
 pub(crate) mod run_host;
 pub mod run_networks;
+pub mod schema_check;
 pub mod seal_client;
 pub mod server;
 pub(crate) mod state;
