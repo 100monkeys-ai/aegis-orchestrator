@@ -17,6 +17,7 @@
 use crate::domain::storage::{
     DirEntry, FileAttributes, FileHandle, OpenMode, StorageError, StorageProvider,
 };
+use crate::domain::write_back::UploadedChunk;
 use crate::infrastructure::storage::{LocalHostStorageProvider, SealStorageProvider};
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -152,6 +153,33 @@ impl StorageProvider for StorageRouter {
         self.provider_for_path(path)?.set_mode(path, mode).await
     }
 
+    fn takes_pieces(&self, path: &str) -> bool {
+        self.provider_for_path(path)
+            .is_ok_and(|provider| provider.takes_pieces(path))
+    }
+
+    async fn store_piece(
+        &self,
+        path: &str,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<UploadedChunk, StorageError> {
+        self.provider_for_path(path)?
+            .store_piece(path, offset, data)
+            .await
+    }
+
+    async fn make_of_pieces(
+        &self,
+        path: &str,
+        mode: u32,
+        pieces: Vec<UploadedChunk>,
+    ) -> Result<(), StorageError> {
+        self.provider_for_path(path)?
+            .make_of_pieces(path, mode, pieces)
+            .await
+    }
+
     async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
         self.provider_for_path(path)?.delete_file(path).await
     }
@@ -236,6 +264,20 @@ mod tests {
             .await
             .expect("write README.md");
         written.assert_async().await;
+    }
+
+    /// ITEM-567: a file is stored in pieces where the provider that holds its
+    /// path takes them.
+    #[tokio::test]
+    async fn pieces_go_to_the_provider_that_holds_the_path() {
+        let filer = crate::infrastructure::storage::SeaweedFSAdapter::new("http://filer:8888");
+        let router = StorageRouter::new(
+            Arc::new(filer),
+            Arc::new(LocalHostStorageProvider::new("/tmp").unwrap()),
+            Arc::new(SealStorageProvider::new()),
+        );
+        assert!(router.takes_pieces("/aegis/volumes/t/v/0.tar"));
+        assert!(!router.takes_pieces("/opt/data/0.tar"));
     }
 
     /// ITEM-1418: a `chmod` reaches the provider that holds the path

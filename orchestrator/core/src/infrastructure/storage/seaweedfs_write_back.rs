@@ -54,6 +54,40 @@ fn split(path: &str) -> Result<(&str, &str), StorageError> {
     }
 }
 
+/// The filer's own chunks behind `chunks`.
+fn stored(chunks: &[UploadedChunk]) -> Result<Vec<FileChunk>, StorageError> {
+    chunks
+        .iter()
+        .map(|c| {
+            FileChunk::decode(c.stored.as_slice())
+                .map_err(|e| StorageError::Serialization(format!("a stored chunk: {e}")))
+        })
+        .collect()
+}
+
+/// The entry of a new file at `path`, made of `pieces`.
+pub(crate) fn file_of(
+    path: &str,
+    mode: u32,
+    pieces: &[UploadedChunk],
+) -> Result<Entry, StorageError> {
+    let (_, name) = split(path)?;
+    let now = chrono::Utc::now().timestamp();
+    let ends = pieces.iter().map(|piece| piece.offset + piece.size);
+    Ok(Entry {
+        name: name.to_string(),
+        chunks: stored(pieces)?,
+        attributes: Some(FuseAttributes {
+            file_size: ends.max().unwrap_or(0),
+            mtime: now,
+            crtime: now,
+            file_mode: volume_file_mode(mode),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
 /// The condition that refuses an entry holding any of the next epochs.
 pub(crate) fn fence(epoch: LeaseEpoch) -> WriteCondition {
     WriteCondition {
@@ -104,14 +138,7 @@ pub(crate) fn request(
                     data.len() as u64
                 }
                 Content::Chunks { size, chunks } => {
-                    entry.chunks = chunks
-                        .iter()
-                        .map(|c| {
-                            FileChunk::decode(c.stored.as_slice()).map_err(|e| {
-                                StorageError::Serialization(format!("a stored chunk: {e}"))
-                            })
-                        })
-                        .collect::<Result<_, _>>()?;
+                    entry.chunks = stored(chunks)?;
                     *size
                 }
             };
@@ -227,6 +254,23 @@ mod tests {
         assert_eq!(entry.chunks, vec![chunk]);
         assert!(entry.content.is_empty());
         assert_eq!(entry.attributes.unwrap().file_size, 5000);
+    }
+
+    #[test]
+    fn a_file_of_pieces_holds_each_and_ends_where_the_last_one_does() {
+        let chunk = |offset: i64, size: u64| FileChunk {
+            file_id: "3,01637037d6".into(),
+            offset,
+            size,
+            ..Default::default()
+        };
+        let chunks = vec![chunk(0, 4000), chunk(4000, 7)];
+        let pieces: Vec<UploadedChunk> = chunks.iter().cloned().map(uploaded).collect();
+        let entry = file_of("/v/entries/e/0.tar", 0o600, &pieces).unwrap();
+        assert_eq!(entry.name, "0.tar");
+        assert_eq!(entry.chunks, chunks);
+        let attributes = entry.attributes.unwrap();
+        assert_eq!((attributes.file_size, attributes.file_mode), (4007, 0o644));
     }
 
     /// ITEM-1418: a queued file's create entry keeps its mode as one of

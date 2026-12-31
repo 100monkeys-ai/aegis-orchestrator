@@ -107,6 +107,29 @@ async fn a_batch_written_through_one_filer_is_served_whole_by_the_other() {
 }
 
 #[tokio::test]
+async fn a_file_made_of_pieces_is_served_whole_by_the_other_filer() {
+    let Some((a, b)) = filers() else { return };
+    let writer = SeaweedFSAdapter::new(&a);
+    let reader = SeaweedFSAdapter::new(&b);
+    let root = format!("/aegis-write-back-e2e/{}", uuid::Uuid::new_v4());
+    writer.create_directory(&root).await.unwrap();
+    let path = format!("{root}/0.tar");
+    let bytes: Vec<u8> = (0..3_000_000).map(|i| (i % 251) as u8).collect();
+
+    let mut pieces = Vec::new();
+    for (n, part) in bytes.chunks(1_000_000).enumerate().rev() {
+        let offset = n as u64 * 1_000_000;
+        let piece = writer.store_piece(&path, offset, part.to_vec()).await;
+        pieces.push(piece.unwrap());
+    }
+    writer.make_of_pieces(&path, 0o644, pieces).await.unwrap();
+
+    let stat = reader.stat(&path).await.unwrap();
+    assert_eq!((stat.size, stat.mode), (bytes.len() as u64, 0o644));
+    assert!(read_all(&reader, &path, bytes.len()).await == bytes);
+}
+
+#[tokio::test]
 async fn an_entry_of_a_newer_epoch_refuses_the_older_holders_write() {
     let Some((a, b)) = filers() else { return };
     let old_holder = SeaweedFSAdapter::new(&a);

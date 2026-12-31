@@ -45,8 +45,8 @@ pub mod filer_pb {
 use filer_pb::seaweed_filer_client::SeaweedFilerClient;
 use filer_pb::write_condition::{Clause, Kind};
 use filer_pb::{
-    AssignVolumeRequest, Entry, FileChunk, FileId, LookupDirectoryEntryRequest, UpdateEntryRequest,
-    WriteCondition,
+    AssignVolumeRequest, CreateEntryRequest, Entry, FileChunk, FileId, LookupDirectoryEntryRequest,
+    UpdateEntryRequest, WriteCondition,
 };
 
 /// How many times a chunk step is tried when the entry changed under it.
@@ -275,6 +275,30 @@ impl FilerChunks {
                 ChunkStepError::Storage(s) => s,
                 other => StorageError::Unknown(format!("upload of {path}: {other:?}")),
             })
+    }
+
+    /// Write `entry`, a file whose chunks are all stored, at `path`.
+    pub(crate) async fn create(&self, path: &str, entry: Entry) -> Result<(), StorageError> {
+        let mut client = self.client().await?;
+        let (directory, _) =
+            split_path(path).map_err(|_| StorageError::InvalidPath(path.to_string()))?;
+        let answer = client
+            .create_entry(CreateEntryRequest {
+                directory: directory.to_string(),
+                entry: Some(entry),
+                fsync: true,
+                ..Default::default()
+            })
+            .await
+            .map_err(|s| StorageError::Unknown(format!("filer create of {path}: {s}")))?
+            .into_inner();
+        if answer.error.is_empty() {
+            return Ok(());
+        }
+        Err(StorageError::Unknown(format!(
+            "filer create of {path}: {}",
+            answer.error
+        )))
     }
 
     /// Send `requests` on one `StreamMutateEntry` stream and answer each

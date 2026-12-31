@@ -2504,6 +2504,12 @@ impl ContainerStepRunnerImpl {
                     Err(e) => {
                         let _ = tokio::fs::remove_file(&tar).await;
                         warn!(step_name = %config.name, path = %path, error = %e, "a step's path could not be read");
+                        // A cache entry never changes once saved, so it is
+                        // kept whole or not at all.
+                        if request.only_on_success {
+                            kept.clear();
+                            break;
+                        }
                     }
                 }
             }
@@ -3064,6 +3070,57 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
         creates
+    }
+
+    /// A cache entry never changes once saved, so one that lacks a path which
+    /// is there would lack it until it is evicted. A path that does not exist
+    /// is still skipped, and an artifact keeps what could be read.
+    #[tokio::test]
+    async fn a_cache_with_a_path_that_cannot_be_read_is_not_kept_in_part() {
+        use crate::application::git_test_server::container_runner;
+        use crate::domain::runtime::CollectRequest;
+        use crate::infrastructure::event_bus::EventBus;
+        use axum::http::{StatusCode, Uri};
+        use std::sync::Arc;
+
+        let answer = |uri: Uri| async move {
+            let asked = uri.query().unwrap_or_default();
+            if asked.contains("unreadable") {
+                let refusal = r#"{"message":"input/output error"}"#;
+                (StatusCode::INTERNAL_SERVER_ERROR, refusal)
+            } else if asked.contains("absent") {
+                (StatusCode::NOT_FOUND, r#"{"message":"no such path"}"#)
+            } else {
+                (StatusCode::OK, "an archive")
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker =
+            bollard::Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION).unwrap();
+        let runner = container_runner(docker, Arc::new(EventBus::new(16)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let request = |name: &str, paths: &[&str], only_on_success| CollectRequest {
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+            into: dir.path().join(name),
+            only_on_success,
+        };
+        let mut step = shell_step("true", None, std::time::Duration::from_secs(5));
+        step.collect = vec![
+            request("whole", &["/first", "/absent", "/last"], true),
+            request("torn", &["/first", "/unreadable", "/last"], true),
+            request("artifact", &["/first", "/unreadable", "/last"], false),
+        ];
+        let collected = runner.collect_paths("step", &step, 0).await;
+        let paths: Vec<Vec<&str>> = collected
+            .iter()
+            .map(|kept| kept.iter().map(|archive| archive.path.as_str()).collect())
+            .collect();
+        let both = vec!["/first", "/last"];
+        assert_eq!(paths, [both.clone(), vec![], both]);
     }
 
     /// ADR-169 D8, read from what the engine is sent: a step and a service of

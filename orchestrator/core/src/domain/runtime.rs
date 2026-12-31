@@ -724,7 +724,8 @@ pub struct CollectRequest {
     pub paths: Vec<String>,
     /// Where each path's archive is written, as `<index>.tar`.
     pub into: std::path::PathBuf,
-    /// Only when the step exits 0 (a cache), or whatever its exit (artifacts).
+    /// Only when the step exits 0, and then every path that exists or none
+    /// (a cache); or whatever its exit, each path that can be read (artifacts).
     pub only_on_success: bool,
 }
 

@@ -473,6 +473,7 @@ impl StepFilesUseCase {
         // Each save has its own directory, so two saves of one key never
         // write the same files; the index keeps the first (E7 item 4).
         let location = format!("entries/{}", uuid::Uuid::new_v4());
+        let began = std::time::Instant::now();
         let written = self
             .put_all(tenant, CACHE_VOLUME, &location, archives)
             .await;
@@ -499,7 +500,8 @@ impl StepFilesUseCase {
             let _ = self.store.remove(tenant, CACHE_VOLUME, &location).await;
             return added;
         }
-        info!(tenant = %tenant, key = %key, size_bytes, "a cache entry is saved");
+        let seconds = began.elapsed().as_secs();
+        info!(tenant = %tenant, key = %key, size_bytes, seconds, "a cache entry is saved");
         self.evict(tenant, now).await;
         Ok(true)
     }

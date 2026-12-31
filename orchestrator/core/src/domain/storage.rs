@@ -19,6 +19,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::domain::write_back::UploadedChunk;
+
 /// Opaque file handle for POSIX operations
 ///
 /// Represents an open file. The internal structure is provider-specific.
@@ -409,6 +411,42 @@ pub trait StorageProvider: Send + Sync {
         let _ = (path, mode);
         Err(StorageError::Unknown(
             "setting a file's mode is not supported by this storage backend".to_string(),
+        ))
+    }
+
+    /// Whether a new file at `path` can be stored in pieces, side by side,
+    /// and made of them with one write ([`Self::store_piece`],
+    /// [`Self::make_of_pieces`]).
+    fn takes_pieces(&self, path: &str) -> bool {
+        let _ = path;
+        false
+    }
+
+    /// Store `data`, the bytes at `offset` of a file that is to be made at
+    /// `path`. No file holds them yet.
+    async fn store_piece(
+        &self,
+        path: &str,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<UploadedChunk, StorageError> {
+        let _ = (path, offset, data);
+        Err(StorageError::Unknown(
+            "storing a file in pieces is not supported by this storage backend".to_string(),
+        ))
+    }
+
+    /// Make the file at `path`, with `mode`, of `pieces`: whole, or not at
+    /// all.
+    async fn make_of_pieces(
+        &self,
+        path: &str,
+        mode: u32,
+        pieces: Vec<UploadedChunk>,
+    ) -> Result<(), StorageError> {
+        let _ = (path, mode, pieces);
+        Err(StorageError::Unknown(
+            "storing a file in pieces is not supported by this storage backend".to_string(),
         ))
     }
 }

@@ -21,9 +21,10 @@
 //! - `GET /` - Health check
 
 use crate::domain::storage::{
-    volume_file_mode, DirEntry, FileAttributes, FileHandle, FileType, OpenMode, StorageError,
-    StorageProvider, REGULAR_FILE_MODE,
+    check_plain_storage_path, volume_file_mode, DirEntry, FileAttributes, FileHandle, FileType,
+    OpenMode, StorageError, StorageProvider, REGULAR_FILE_MODE,
 };
+use crate::domain::write_back::UploadedChunk;
 use async_trait::async_trait;
 use chrono;
 use futures::stream::FuturesUnordered;
@@ -1123,6 +1124,33 @@ impl StorageProvider for SeaweedFSAdapter {
             ))),
             Err(ChunkStepError::Storage(e)) => Err(e),
         }
+    }
+
+    fn takes_pieces(&self, _path: &str) -> bool {
+        self.chunks.is_some()
+    }
+
+    async fn store_piece(
+        &self,
+        path: &str,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<UploadedChunk, StorageError> {
+        check_plain_storage_path(path)?;
+        let chunk = self.chunks()?.upload(path, offset, &data).await?;
+        Ok(super::seaweedfs_write_back::uploaded(chunk))
+    }
+
+    async fn make_of_pieces(
+        &self,
+        path: &str,
+        mode: u32,
+        pieces: Vec<UploadedChunk>,
+    ) -> Result<(), StorageError> {
+        check_plain_storage_path(path)?;
+        let _changes = self.changes(vec![path], vec![]);
+        let entry = super::seaweedfs_write_back::file_of(path, mode, &pieces)?;
+        self.chunks()?.create(path, entry).await
     }
 }
 
