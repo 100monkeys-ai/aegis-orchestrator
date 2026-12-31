@@ -2740,9 +2740,11 @@ pub async fn serve_grpc_server(
     }
 
     let server = service.into_server();
-    let fsal_server = config
-        .fsal
-        .map(|fsal| FsalServiceServer::new(FsalGrpcService::new(fsal)));
+    let fsal_server = config.fsal.map(|fsal| {
+        // Shown as 0 from the start: no call is told from no count.
+        metrics::counter!(FILE_SERVICE_PORT_CALLS_METRIC).increment(0);
+        FsalServiceServer::with_interceptor(FsalGrpcService::new(fsal), count_port_call)
+    });
 
     let mut hosted = vec![service_name(&server)];
     if let Some(fsal_server) = &fsal_server {
@@ -2770,6 +2772,28 @@ pub async fn serve_grpc_server(
         .await;
     monitor.abort();
     result
+}
+
+/// Calls of `FsalService` that came by the gRPC port and not by the socket.
+const FILE_SERVICE_PORT_CALLS_METRIC: &str = "aegis_file_service_port_calls_total";
+
+fn count_port_call(request: Request<()>) -> Result<Request<()>, Status> {
+    metrics::counter!(FILE_SERVICE_PORT_CALLS_METRIC).increment(1);
+    Ok(request)
+}
+
+/// Serve `FsalService` alone on `socket` until `shutdown`: the way of the
+/// host's FUSE daemon (`spec.runtime.file_service_socket`).
+pub async fn serve_file_service(
+    fsal: Arc<crate::domain::fsal::AegisFSAL>,
+    socket: tokio_stream::wrappers::UnixListenerStream,
+    shutdown: impl std::future::Future<Output = ()> + Send,
+) -> Result<(), tonic::transport::Error> {
+    tonic::transport::Server::builder()
+        .layer(GrpcMetricsLayer)
+        .add_service(FsalServiceServer::new(FsalGrpcService::new(fsal)))
+        .serve_with_incoming_shutdown(socket, shutdown)
+        .await
 }
 
 // =============================================================================

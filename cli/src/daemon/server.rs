@@ -5130,6 +5130,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         db_pool.clone(),
         crate::daemon::handlers::health::DATABASE_PROBE_TTL,
     ));
+    // The file service's socket, for the host's FUSE daemon (ADR-107).
+    let file_service_socket = match &config.spec.runtime.file_service_socket {
+        Some(path) => Some(resolve_env_value(path)?).filter(|path| !path.is_empty()),
+        None => None,
+    };
     let run_host = {
         use aegis_orchestrator_core::infrastructure::aegis_runtime_proto::FuseHealthRequest;
         use aegis_orchestrator_core::presentation::grpc::health::readiness_check;
@@ -5157,7 +5162,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 }
             })
         });
-        Arc::new(crate::daemon::run_host::RunHost::new(podman, fuse))
+        Arc::new(
+            crate::daemon::run_host::RunHost::new(podman, fuse)
+                .with_file_service(file_service_socket.clone().map(PathBuf::from)),
+        )
     };
     run_host.clone().spawn();
     let app_state = AppState {
@@ -5581,6 +5589,26 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         aegis_orchestrator_core::presentation::grpc::server::WorkspaceVolumeLimits::from_storage(
             config.spec.storage.as_ref(),
         );
+
+    if let Some(path) = file_service_socket {
+        let socket = aegis_orchestrator_core::infrastructure::unix_socket::listen(
+            std::path::Path::new(&path),
+        )
+        .with_context(|| format!("spec.runtime.file_service_socket: cannot listen on {path}"))?;
+        let fsal = nfs_gateway.fsal().clone();
+        tokio::spawn(async move {
+            tracing::info!(%path, "Serving the file service on its socket");
+            if let Err(e) = aegis_orchestrator_core::presentation::grpc::server::serve_file_service(
+                fsal,
+                socket,
+                std::future::pending(),
+            )
+            .await
+            {
+                tracing::error!(error = %e, "The file service's socket failed");
+            }
+        });
+    }
 
     tokio::spawn(async move {
         tracing::info!(address = %grpc_addr, "Starting gRPC server");

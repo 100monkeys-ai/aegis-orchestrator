@@ -87,6 +87,7 @@ pub mod temporal_proto;
 #[cfg(test)]
 pub(crate) mod test_podman;
 pub mod tool_router;
+pub mod unix_socket;
 pub mod web_tools;
 pub mod workflow_parser;
 pub mod workload_identity_jwks;

@@ -43,16 +43,23 @@ pub struct GrpcFsalBackend {
 }
 
 impl GrpcFsalBackend {
-    /// Create a new gRPC backend connected to the given orchestrator endpoint.
+    /// Create a new gRPC backend connected to the given orchestrator endpoint:
+    /// an address, or the orchestrator's socket file as `unix:///path`. A
+    /// socket is opened by its path at the first call and after each lost
+    /// connection, so the orchestrator may start later than its caller.
     pub async fn connect(endpoint: &str) -> Result<Self, tonic::transport::Error> {
-        let channel = tonic::transport::Channel::from_shared(endpoint.to_string())
+        let on_socket = endpoint.starts_with("unix:");
+        let endpoint = tonic::transport::Channel::from_shared(endpoint.to_string())
             .expect("valid endpoint")
             .connect_timeout(Duration::from_secs(5))
             .http2_keep_alive_interval(Duration::from_secs(15))
             .keep_alive_timeout(Duration::from_secs(10))
-            .keep_alive_while_idle(true)
-            .connect()
-            .await?;
+            .keep_alive_while_idle(true);
+        let channel = if on_socket {
+            endpoint.connect_lazy()
+        } else {
+            endpoint.connect().await?
+        };
         Ok(Self {
             client: FsalServiceClient::new(channel),
         })

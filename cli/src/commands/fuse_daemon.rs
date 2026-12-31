@@ -38,6 +38,7 @@ use aegis_orchestrator_core::infrastructure::fuse::daemon::{
     default_mountpoint, DegradedMountRegistry, FuseFsalDaemon, FuseMountHandle, FuseVolumeContext,
 };
 use aegis_orchestrator_core::infrastructure::fuse::grpc_backend::GrpcFsalBackend;
+use aegis_orchestrator_core::infrastructure::unix_socket;
 
 use super::fuse_mount_cleanup::{cleanup_stale_mounts, HostMountSystem};
 use crate::output::OutputFormat;
@@ -46,7 +47,8 @@ use crate::output::OutputFormat;
 pub enum FuseDaemonCommand {
     /// Start the FUSE daemon process
     Start {
-        /// gRPC endpoint of the orchestrator's FsalService
+        /// gRPC endpoint of the orchestrator's FsalService: an address, or
+        /// its socket file as unix:///path
         #[arg(long, default_value = "grpc://127.0.0.1:50051")]
         orchestrator_url: String,
 
@@ -57,6 +59,11 @@ pub enum FuseDaemonCommand {
         /// Address to listen on for FuseMountService gRPC
         #[arg(long, default_value = "0.0.0.0:50053")]
         listen_addr: String,
+
+        /// Socket file to serve FuseMountService on as well, in a directory
+        /// closed to the host's other users
+        #[arg(long)]
+        listen_socket: Option<PathBuf>,
     },
 
     /// Check FUSE daemon status
@@ -485,6 +492,7 @@ pub async fn handle_command(command: FuseDaemonCommand, _output: OutputFormat) -
             orchestrator_url,
             mount_prefix,
             listen_addr,
+            listen_socket,
         } => {
             info!(
                 orchestrator_url = %SensitiveUrl::new(orchestrator_url.as_str()),
@@ -510,6 +518,13 @@ pub async fn handle_command(command: FuseDaemonCommand, _output: OutputFormat) -
 
             // Start FuseMountService gRPC server
             let addr = listen_addr.parse().context("Invalid listen address")?;
+            let socket = match &listen_socket {
+                Some(path) => Some(
+                    unix_socket::listen(path)
+                        .with_context(|| format!("Cannot listen on {}", path.display()))?,
+                ),
+                None => None,
+            };
 
             let handles: MountHandleMap = Arc::new(RwLock::new(HashMap::new()));
 
@@ -587,15 +602,24 @@ pub async fn handle_command(command: FuseDaemonCommand, _output: OutputFormat) -
             // FUSE mounts after a daemon restart.
             let shutdown_handles = handles.clone();
             // Its one dependency, the orchestrator's FsalService, was
-            // connected above before the server starts: SERVING once listening.
+            // connected above before the server starts, or is on its socket at
+            // the first call: SERVING once listening.
             let fuse_server = FuseMountServiceServer::new(service);
             let (health, health_server) = GrpcHealth::new(&[service_name(&fuse_server)]).await;
             health.set(ServingStatus::Serving).await;
-            let server_result = Server::builder()
+            let on_address = Server::builder()
                 .add_service(health_server)
-                .add_service(fuse_server)
-                .serve_with_shutdown(addr, shutdown_signal())
-                .await;
+                .add_service(fuse_server.clone())
+                .serve_with_shutdown(addr, shutdown_signal());
+            let server_result = match socket {
+                Some(socket) => {
+                    let on_socket = Server::builder()
+                        .add_service(fuse_server)
+                        .serve_with_incoming_shutdown(socket, shutdown_signal());
+                    tokio::try_join!(on_address, on_socket).map(|_| ())
+                }
+                None => on_address.await,
+            };
 
             info!("FUSE daemon shutting down; lazy-unmounting all active mounts");
             let unmount_results = shutdown_lazy_unmount(shutdown_handles).await;

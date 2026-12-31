@@ -5,15 +5,17 @@
 //!
 //! Each runs in a container, whose volumes the host's FUSE daemon mounts. The
 //! daemon answers its own port without either, so a host that has lost one
-//! looks well while every run sent to it fails. Both are the host's own and
-//! shared with no other, so their loss takes this node, and only it, out of
-//! the balancer.
+//! looks well while every run sent to it fails. So does one whose file service
+//! has left the socket the FUSE daemon calls it on (ADR-107). All are the
+//! host's own and shared with no other, so their loss takes this node, and
+//! only it, out of the balancer.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aegis_orchestrator_core::presentation::grpc::health::ReadinessCheck;
+use aegis_orchestrator_core::presentation::grpc::health::{readiness_check, ReadinessCheck};
 use tokio::time::MissedTickBehavior;
 use tracing::{error, info};
 
@@ -59,6 +61,21 @@ impl RunHost {
         }
     }
 
+    /// `socket`: where this daemon serves its file service to the FUSE daemon,
+    /// `None` when it does so on its port alone.
+    pub(crate) fn with_file_service(mut self, socket: Option<PathBuf>) -> Self {
+        self.parts.extend(socket.map(|path| Part {
+            name: "file_service",
+            lost: "file_service_unreachable",
+            answers: readiness_check(move || {
+                let path = path.clone();
+                async move { tokio::net::UnixStream::connect(path).await.is_ok() }
+            }),
+            missed: AtomicU32::new(0),
+        }));
+        self
+    }
+
     /// Ask every part once.
     async fn round(&self) {
         for part in &self.parts {
@@ -96,7 +113,6 @@ impl RunHost {
     /// A host whose Podman has been lost.
     #[cfg(test)]
     pub(crate) async fn without_podman() -> Self {
-        use aegis_orchestrator_core::presentation::grpc::health::readiness_check;
         let host = Self::new(readiness_check(|| async { false }), None);
         for _ in 0..ROUNDS_TO_JUDGE {
             host.round().await;
@@ -183,6 +199,23 @@ mod tests {
         let host = RunHost::new(part(&podman), Some(part(&fuse)));
         rounds(&host, ROUNDS_TO_JUDGE).await;
         assert_eq!(host.unfit(), Some("fuse_daemon_unreachable"));
+    }
+
+    /// The socket's file outlives the service that made it.
+    #[tokio::test]
+    async fn a_file_service_that_left_its_socket_makes_the_host_unfit() {
+        let podman = Arc::new(AtomicBool::new(true));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("core.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let host = RunHost::new(part(&podman), None).with_file_service(Some(path.clone()));
+        rounds(&host, ROUNDS_TO_JUDGE).await;
+        assert_eq!(host.unfit(), None);
+
+        drop(listener);
+        assert!(path.exists());
+        rounds(&host, ROUNDS_TO_JUDGE).await;
+        assert_eq!(host.unfit(), Some("file_service_unreachable"));
     }
 
     /// A wedged engine takes the connection and never answers.

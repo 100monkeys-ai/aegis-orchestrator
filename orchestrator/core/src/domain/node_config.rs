@@ -821,11 +821,20 @@ pub struct RuntimeConfig {
 
     /// gRPC endpoint for the host-side FUSE daemon's FuseMountService (ADR-107).
     /// When set, the orchestrator delegates FUSE mount/unmount operations to
-    /// this endpoint rather than managing them in-process.
+    /// this endpoint rather than managing them in-process. The daemon's socket
+    /// file is named as `unix:///path`.
     /// Supports env:VAR_NAME syntax for environment variable substitution.
     /// Default: None (FUSE transport disabled; falls back to in-process daemon)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fuse_daemon_endpoint: Option<SensitiveUrl>,
+
+    /// Socket file on which the orchestrator serves `FsalService` to its
+    /// host's FUSE daemon, beside the gRPC port (ADR-107). Its directory must
+    /// be closed to the host's other users; the orchestrator does not start
+    /// otherwise. Supports env:VAR_NAME syntax.
+    /// Default: None (served on the gRPC port alone)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_service_socket: Option<String>,
 
     /// How long a container kept by `keep_container_on_failure` is kept
     /// after its execution ends, in hours (zaru ITEM-1464). After it the
@@ -880,6 +889,7 @@ impl Default for RuntimeConfig {
             runtime_registry_path: default_runtime_registry_path(),
             fuse_mount_prefix: None,
             fuse_daemon_endpoint: None,
+            file_service_socket: None,
             retained_container_ttl_hours: default_retained_container_ttl_hours(),
         }
     }
