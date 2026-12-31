@@ -2057,6 +2057,11 @@ impl ToolRouter {
                 "user_id": {
                     "type": "string",
                     "description": "Optional user ID for 'visible' scope filter."
+                },
+                "include_ephemeral": {
+                    "type": "boolean",
+                    "description": "true: also list the versions registered from inline specs, each marked `ephemeral: true`. They are left out otherwise.",
+                    "default": false
                 }
             }
         })

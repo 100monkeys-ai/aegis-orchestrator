@@ -1641,24 +1641,29 @@ impl ToolInvocationService {
             }
         };
 
-        let scope_filter = args.get("scope").and_then(|v| v.as_str());
-
-        let workflows = match scope_filter {
-            Some("global") => repo.list_global().await.map_err(|e| {
-                SealSessionError::InternalError(format!("Failed to list workflows: {e}"))
-            })?,
-            Some("visible") => repo.list_visible(&tenant_id).await.map_err(|e| {
-                SealSessionError::InternalError(format!("Failed to list workflows: {e}"))
-            })?,
-            _ => repo.list_all_for_tenant(&tenant_id).await.map_err(|e| {
-                SealSessionError::InternalError(format!("Failed to list workflows: {e}"))
-            })?,
+        use crate::domain::repository::{StatusFilter, WorkflowListing};
+        let listing = match args.get("scope").and_then(|v| v.as_str()) {
+            Some("global") => WorkflowListing::Global,
+            Some("visible") => WorkflowListing::Visible(&tenant_id),
+            _ => WorkflowListing::Tenant(&tenant_id),
         };
+        // AEGIS ADR-173 D6: an inline spec's version is listed only to a
+        // caller that asks for it, and is marked.
+        let include_ephemeral = args
+            .get("include_ephemeral")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let workflows = repo
+            .list_shown(listing, StatusFilter::Active, include_ephemeral)
+            .await
+            .map_err(|e| {
+                SealSessionError::InternalError(format!("Failed to list workflows: {e}"))
+            })?;
 
         let entries: Vec<serde_json::Value> = workflows
             .iter()
-            .map(|w| {
-                serde_json::json!({
+            .map(|(w, ephemeral)| {
+                let mut entry = serde_json::json!({
                     "id": w.id.0.to_string(),
                     "name": w.metadata.name,
                     "version": w.metadata.version.clone().unwrap_or_default(),
@@ -1667,7 +1672,11 @@ impl ToolInvocationService {
                     "description": w.metadata.description,
                     "labels": w.metadata.labels,
                     "input_schema": w.metadata.input_schema,
-                })
+                });
+                if *ephemeral {
+                    entry["ephemeral"] = serde_json::Value::Bool(true);
+                }
+                entry
             })
             .collect();
 
@@ -3960,6 +3969,53 @@ mod workflow_run_tests {
         assert_eq!(requests[0].workflow_id, EPHEMERAL_ID);
         assert_eq!(requests[0].version, None);
         assert_eq!(requests[0].input["trees"], json!({"site": "tree-1"}));
+    }
+
+    /// D6: `aegis.workflow.list` leaves an inline spec's version out, and
+    /// answers it marked `ephemeral: true` to a caller that asks for it.
+    #[tokio::test]
+    async fn the_workflow_list_shows_an_inline_specs_version_only_when_asked() {
+        use crate::domain::repository::{EphemeralWorkflowVersion, WorkflowRepository};
+
+        let h = harness();
+        let tenant = TenantId::for_consumer_user(OWNER).unwrap();
+        let mut workflow = WorkflowParser::parse_yaml(TRANSCRIBE_AUDIO).unwrap();
+        workflow.metadata.name = "repos/site/ci".to_string();
+        workflow.metadata.version = Some(SHA.to_string());
+        workflow.tenant_id = tenant.clone();
+        h.workflow_repository
+            .save_ephemeral_for_tenant(
+                &tenant,
+                &EphemeralWorkflowVersion {
+                    workflow,
+                    source: SPEC.to_string(),
+                    content_sha256: SHA.to_string(),
+                    registered_by: OWNER.to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        for (mut args, listed) in [
+            (json!({}), 0),
+            (json!({ "include_ephemeral": false }), 0),
+            (json!({ "include_ephemeral": true }), 1),
+            (json!({ "include_ephemeral": true, "scope": "visible" }), 1),
+            (json!({ "include_ephemeral": true, "scope": "global" }), 0),
+        ] {
+            let asked = args.to_string();
+            let answer = direct(
+                h.service
+                    .invoke_aegis_workflow_list_tool(&mut args, &scope(OWNER))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(answer["count"], listed, "{asked}: {answer}");
+            for row in answer["workflows"].as_array().unwrap() {
+                assert_eq!(row["ephemeral"], true, "{asked}: {row}");
+                assert_eq!(row["version"], SHA, "{asked}: {row}");
+            }
+        }
     }
 
     /// U4: a run by name answers the version it started and its page.

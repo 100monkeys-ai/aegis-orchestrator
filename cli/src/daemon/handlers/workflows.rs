@@ -432,7 +432,23 @@ pub(crate) struct ListWorkflowsQuery {
     visible: Option<bool>,
     /// `active` (the default), `archived` or `all` (AEGIS ADR-148).
     status: Option<String>,
+    /// Also the versions registered from inline specs, each marked
+    /// `ephemeral: true` (AEGIS ADR-173 D6).
+    #[serde(default)]
+    include_ephemeral: bool,
 }
+
+/// `row`, saying `ephemeral: true` where it is an inline spec's version
+/// (AEGIS ADR-173 D6). Any other row is answered as it is.
+fn marked(mut row: serde_json::Value, ephemeral: bool) -> serde_json::Value {
+    if ephemeral {
+        row["ephemeral"] = serde_json::Value::Bool(true);
+    }
+    row
+}
+
+/// How many workflows' executions a list counts at once.
+const COUNTS_AT_ONCE: usize = 16;
 
 /// GET /v1/workflows - List all workflows
 pub(crate) async fn list_workflows_handler(
@@ -469,7 +485,11 @@ pub(crate) async fn list_workflows_handler(
     } else {
         WorkflowListing::Tenant(&tenant_id)
     };
-    let workflows = match state.workflow_repo.list_by_status(listing, filter).await {
+    let workflows = match state
+        .workflow_repo
+        .list_shown(listing, filter, query.include_ephemeral)
+        .await
+    {
         Ok(workflows) => workflows,
         Err(err) => {
             warn!(
@@ -483,17 +503,23 @@ pub(crate) async fn list_workflows_handler(
     let counts: Vec<i64> = {
         let futs: Vec<_> = workflows
             .iter()
-            .map(|w| {
+            .map(|(w, ephemeral)| {
                 let repo = state.workflow_execution_repo.clone();
                 let workflows = state.workflow_repo.clone();
+                let ephemeral = *ephemeral;
                 let tid = w.tenant_id.clone();
                 let wid = w.id;
                 let name = w.metadata.name.clone();
                 async move {
-                    // A name's executions across its versions (AEGIS ADR-148).
-                    let ids = match workflows.version_ids_visible(&tid, &name).await {
-                        Ok(ids) if !ids.is_empty() => ids,
-                        _ => vec![wid],
+                    // A name's executions across its versions (AEGIS
+                    // ADR-148); an ephemeral version counts its own.
+                    let ids = if ephemeral {
+                        vec![wid]
+                    } else {
+                        match workflows.version_ids_visible(&tid, &name).await {
+                            Ok(ids) if !ids.is_empty() => ids,
+                            _ => vec![wid],
+                        }
                     };
                     match repo.count_by_workflows_for_tenant(&tid, &ids).await {
                         Ok(count) => count,
@@ -510,13 +536,18 @@ pub(crate) async fn list_workflows_handler(
                 }
             })
             .collect();
-        futures::future::join_all(futs).await
+        // A few at a time: with the ephemeral versions a list can be long.
+        use futures::StreamExt;
+        futures::stream::iter(futs)
+            .buffered(COUNTS_AT_ONCE)
+            .collect()
+            .await
     };
     let workflow_list: Vec<serde_json::Value> = workflows
         .iter()
         .enumerate()
-        .map(|(idx, w)| {
-            serde_json::json!({
+        .map(|(idx, (w, ephemeral))| {
+            let row = serde_json::json!({
                 "id": w.id.0,
                 "name": w.metadata.name,
                 "version": w.metadata.version,
@@ -529,7 +560,8 @@ pub(crate) async fn list_workflows_handler(
                 "tenant_id": w.tenant_id.as_str(),
                 "input_schema": w.metadata.input_schema,
                 "execution_count": counts[idx],
-            })
+            });
+            marked(row, *ephemeral)
         })
         .collect();
 
@@ -606,6 +638,14 @@ pub(crate) async fn get_workflow_handler(
     }
 }
 
+/// The query of `GET /v1/workflows/{name}/versions`.
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct ListWorkflowVersionsQuery {
+    /// As [`ListWorkflowsQuery::include_ephemeral`].
+    #[serde(default)]
+    include_ephemeral: bool,
+}
+
 /// GET /v1/workflows/:name/versions - List all versions of a workflow
 pub(crate) async fn list_workflow_versions_handler(
     State(state): State<Arc<AppState>>,
@@ -613,6 +653,7 @@ pub(crate) async fn list_workflow_versions_handler(
     identity: Option<Extension<UserIdentity>>,
     workspace: Option<Extension<TenantId>>,
     Path(name): Path<String>,
+    Query(query): Query<ListWorkflowVersionsQuery>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
     scope_guard.require("workflow:list")?;
     let tenant_id = tenant_for_request(
@@ -621,13 +662,19 @@ pub(crate) async fn list_workflow_versions_handler(
     );
     // The tenant's rows of the name and, for a tenant other than the
     // system's, the built-in's global rows, any status (AEGIS ADR-148).
-    let rows = workflow_versions_for_tenant(state.workflow_repo.as_ref(), &tenant_id, &name).await;
+    let rows = workflow_versions_shown(
+        state.workflow_repo.as_ref(),
+        &tenant_id,
+        &name,
+        query.include_ephemeral,
+    )
+    .await;
     match rows {
         Ok(workflows) => {
             let versions: Vec<serde_json::Value> = workflows
                 .iter()
-                .map(|w| {
-                    serde_json::json!({
+                .map(|(w, ephemeral)| {
+                    let row = serde_json::json!({
                         "id": w.id.0,
                         "name": w.metadata.name,
                         "version": w.metadata.version,
@@ -636,7 +683,8 @@ pub(crate) async fn list_workflow_versions_handler(
                         "status": w.status.as_db_str(),
                         "created_at": w.created_at.to_rfc3339(),
                         "tenant_id": w.tenant_id.as_str(),
-                    })
+                    });
+                    marked(row, *ephemeral)
                 })
                 .collect();
             Ok((StatusCode::OK, Json(serde_json::json!(versions))))
@@ -646,6 +694,31 @@ pub(crate) async fn list_workflow_versions_handler(
             Json(serde_json::json!({"error": e.to_string()})),
         )),
     }
+}
+
+/// What the versions list of `name` shows: the rows of
+/// [`workflow_versions_for_tenant`] and, where `include_ephemeral` asks for
+/// them, the tenant's ephemeral versions of it (AEGIS ADR-173 D6), newest
+/// first. Each row says whether it is an ephemeral version.
+pub(crate) async fn workflow_versions_shown(
+    repo: &dyn WorkflowRepository,
+    tenant_id: &TenantId,
+    name: &str,
+    include_ephemeral: bool,
+) -> Result<Vec<(Workflow, bool)>, RepositoryError> {
+    use aegis_orchestrator_core::domain::repository::{StatusFilter, WorkflowListing};
+
+    let rows = workflow_versions_for_tenant(repo, tenant_id, name).await?;
+    let mut shown: Vec<(Workflow, bool)> = rows.into_iter().map(|w| (w, false)).collect();
+    if include_ephemeral {
+        let own = WorkflowListing::Tenant(tenant_id);
+        let rows = repo
+            .list_ephemeral(own, StatusFilter::All, Some(name))
+            .await?;
+        shown.extend(rows.into_iter().map(|w| (w, true)));
+        shown.sort_by_key(|(w, _)| std::cmp::Reverse(w.created_at));
+    }
+    Ok(shown)
 }
 
 /// The tenant's rows of `name` and, for a tenant other than the system's,
@@ -1356,6 +1429,82 @@ spec:
             times(newer)
         );
         db.remove().await;
+    }
+}
+
+/// AEGIS ADR-173 D6: the versions of a name leave an inline spec's version
+/// out unless `include_ephemeral` asks for it, and its row is marked.
+#[cfg(test)]
+mod inline_versions_shown_when_asked {
+    use super::{marked, workflow_versions_shown, ListWorkflowsQuery, WorkflowRepository};
+
+    use aegis_orchestrator_core::domain::repository::EphemeralWorkflowVersion;
+    use aegis_orchestrator_core::domain::tenant::TenantId;
+    use aegis_orchestrator_core::infrastructure::repositories::InMemoryWorkflowRepository;
+    use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
+    use serde_json::json;
+
+    const NAME: &str = "repos/site/ci";
+    const SPEC: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: ci
+  version: "1.0.0"
+spec:
+  initial_state: START
+  states:
+    START:
+      kind: Agent
+      agent: coder-v1
+      input: "{{input}}"
+      transitions: []
+"#;
+
+    #[tokio::test]
+    async fn a_names_versions_show_an_inline_specs_version_only_when_asked() {
+        let repo = InMemoryWorkflowRepository::new();
+        let tenant = TenantId::consumer();
+        let mut workflow = WorkflowParser::parse_yaml(SPEC).expect("the fixture workflow parses");
+        workflow.metadata.name = NAME.to_string();
+        repo.save_ephemeral_for_tenant(
+            &tenant,
+            &EphemeralWorkflowVersion {
+                workflow,
+                source: SPEC.to_string(),
+                content_sha256: "0f1e".to_string(),
+                registered_by: "person-1".to_string(),
+            },
+        )
+        .await
+        .expect("store the version");
+
+        let left_out = workflow_versions_shown(&repo, &tenant, NAME, false)
+            .await
+            .expect("list the versions");
+        assert!(left_out.is_empty());
+        let shown = workflow_versions_shown(&repo, &tenant, NAME, true)
+            .await
+            .expect("list the versions");
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].1, "the row says that it is ephemeral");
+    }
+
+    #[test]
+    fn only_an_ephemeral_row_is_marked() {
+        assert_eq!(
+            marked(json!({"name": NAME}), true),
+            json!({"name": NAME, "ephemeral": true})
+        );
+        assert_eq!(marked(json!({"name": NAME}), false), json!({"name": NAME}));
+    }
+
+    #[test]
+    fn the_list_query_takes_include_ephemeral() {
+        let asked: ListWorkflowsQuery =
+            serde_json::from_value(json!({"include_ephemeral": true})).expect("a query");
+        assert!(asked.include_ephemeral);
+        assert!(!ListWorkflowsQuery::default().include_ephemeral);
     }
 }
 

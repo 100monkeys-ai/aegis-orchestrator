@@ -2649,6 +2649,90 @@ spec:
             .is_some());
     }
 
+    /// D6: what a list of ephemeral versions answers over a store that holds
+    /// one version of [`EPHEMERAL_NAME`] for `tenant`.
+    async fn assert_listed_where_asked(repo: &dyn WorkflowRepository, tenant: &TenantId) {
+        use crate::domain::repository::StatusFilter::{Active, All, Archived};
+        use crate::domain::repository::WorkflowListing;
+        let system = TenantId::system();
+        let own = WorkflowListing::Tenant(tenant);
+        for (listing, status, name, listed) in [
+            (own, Active, None, 1),
+            (own, All, Some(EPHEMERAL_NAME), 1),
+            (own, All, Some("repos/site/deploy"), 0),
+            (own, Archived, None, 0),
+            (WorkflowListing::Visible(tenant), All, None, 1),
+            (WorkflowListing::All, Active, None, 1),
+            (WorkflowListing::Global, All, None, 0),
+            (WorkflowListing::Tenant(&system), All, None, 0),
+        ] {
+            let rows = repo.list_ephemeral(listing, status, name).await.unwrap();
+            assert_eq!(rows.len(), listed, "{listing:?} {status:?} {name:?}");
+            assert!(rows.iter().all(|row| row.metadata.name == EPHEMERAL_NAME));
+        }
+        assert!(repo
+            .list_shown(own, Active, false)
+            .await
+            .unwrap()
+            .is_empty());
+        let marks: Vec<bool> = repo
+            .list_shown(own, Active, true)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, ephemeral)| ephemeral)
+            .collect();
+        assert_eq!(marks, vec![true]);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_versions_are_listed_only_where_asked() {
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let service = ephemeral_service(repo.clone(), Arc::new(RecordingEngine::new()));
+        let tenant = TenantId::consumer();
+        service
+            .register_ephemeral(
+                &tenant,
+                &sender("person-1"),
+                VALID_WORKFLOW_YAML,
+                EPHEMERAL_NAME,
+                &sha256_hex(VALID_WORKFLOW_YAML),
+            )
+            .await
+            .unwrap();
+        assert_listed_where_asked(repo.as_ref(), &tenant).await;
+    }
+
+    #[tokio::test]
+    async fn on_postgres_ephemeral_versions_are_listed_only_where_asked() {
+        use crate::infrastructure::repositories::postgres_workflow::PostgresWorkflowRepository;
+        use crate::infrastructure::repositories::test_db::TestDb;
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let repo = Arc::new(PostgresWorkflowRepository::new_with_pool(db.pool.clone()));
+        let engine = Arc::new(RecordingEngine::new());
+        let service = StandardRegisterWorkflowUseCase::new(
+            repo.clone(),
+            Arc::new(tokio::sync::RwLock::new(Some(engine))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+        let tenant = TenantId::consumer();
+        service
+            .register_ephemeral(
+                &tenant,
+                &sender("person-1"),
+                VALID_WORKFLOW_YAML,
+                EPHEMERAL_NAME,
+                &sha256_hex(VALID_WORKFLOW_YAML),
+            )
+            .await
+            .unwrap();
+        assert_listed_where_asked(repo.as_ref(), &tenant).await;
+        db.drop().await;
+    }
+
     /// D3: a spec the parser refuses is refused with the parser's sentence,
     /// verbatim, and nothing is registered or stored.
     #[tokio::test]

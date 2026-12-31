@@ -211,6 +211,40 @@ impl WorkflowRepository for PostgresWorkflowRepository {
         .map_err(|e| RepositoryError::Database(e.to_string()))
     }
 
+    async fn list_ephemeral(
+        &self,
+        listing: WorkflowListing<'_>,
+        filter: StatusFilter,
+        name: Option<&str>,
+    ) -> Result<Vec<Workflow>, RepositoryError> {
+        let tenant = match listing {
+            WorkflowListing::All => None,
+            // An ephemeral version is always its tenant's own.
+            WorkflowListing::Global => return Ok(Vec::new()),
+            WorkflowListing::Visible(tenant_id) | WorkflowListing::Tenant(tenant_id) => {
+                Some(tenant_id.as_str())
+            }
+        };
+        let rows = sqlx::query(&format!(
+            r#"
+            SELECT {WORKFLOW_COLUMNS}
+            FROM workflows
+            WHERE ephemeral
+              AND ($1::text IS NULL OR tenant_id = $1::text)
+              AND ($2::text = 'all' OR status = $2::text)
+              AND ($3::text IS NULL OR name = $3::text)
+            ORDER BY tenant_id ASC, name ASC, created_at DESC
+            "#
+        ))
+        .bind(tenant)
+        .bind(filter.as_db_str())
+        .bind(name)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        workflows_of_rows(&rows)
+    }
+
     /// One transaction: the row, unless `name@version` is held already, and
     /// the worker's definition beside it; then the version held is read
     /// back, so the first bytes stored under a version win.

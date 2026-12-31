@@ -920,6 +920,41 @@ impl WorkflowRepository for InMemoryWorkflowRepository {
             .any(|(tenant, held, _)| tenant == tenant_id && held == name))
     }
 
+    async fn list_ephemeral(
+        &self,
+        listing: WorkflowListing<'_>,
+        filter: StatusFilter,
+        name: Option<&str>,
+    ) -> Result<Vec<Workflow>, RepositoryError> {
+        let mut rows: Vec<(TenantId, Workflow)> = self
+            .ephemeral
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|((tenant, held, _), version)| {
+                let listed = match listing {
+                    WorkflowListing::All => true,
+                    WorkflowListing::Global => false,
+                    WorkflowListing::Visible(tenant_id) | WorkflowListing::Tenant(tenant_id) => {
+                        tenant == tenant_id
+                    }
+                };
+                listed
+                    && name.is_none_or(|name| held == name)
+                    && filter.admits_workflow(version.workflow.status)
+            })
+            .map(|((tenant, _, _), version)| (tenant.clone(), version.workflow.clone()))
+            .collect();
+        rows.sort_by(|(tenant_a, a), (tenant_b, b)| {
+            tenant_a
+                .as_str()
+                .cmp(tenant_b.as_str())
+                .then_with(|| a.metadata.name.cmp(&b.metadata.name))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        Ok(rows.into_iter().map(|(_, workflow)| workflow).collect())
+    }
+
     async fn save_ephemeral_for_tenant(
         &self,
         tenant_id: &TenantId,

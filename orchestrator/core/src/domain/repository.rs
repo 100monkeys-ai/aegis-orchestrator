@@ -1092,6 +1092,36 @@ pub trait WorkflowRepository: Send + Sync {
         ))
     }
 
+    /// The ephemeral versions of `listing` whose status `filter` admits, of
+    /// `name` alone where one is given, newest first within a name. No other
+    /// list reads them (ADR-173 D6). A store that keeps none lists none.
+    async fn list_ephemeral(
+        &self,
+        _listing: WorkflowListing<'_>,
+        _filter: StatusFilter,
+        _name: Option<&str>,
+    ) -> Result<Vec<Workflow>, RepositoryError> {
+        Ok(Vec::new())
+    }
+
+    /// What a list shows a caller: the rows of [`Self::list_by_status`] and,
+    /// after them, the ephemeral versions where `include_ephemeral` asks for
+    /// them (ADR-173 D6). Each row says whether it is an ephemeral version.
+    async fn list_shown(
+        &self,
+        listing: WorkflowListing<'_>,
+        filter: StatusFilter,
+        include_ephemeral: bool,
+    ) -> Result<Vec<(Workflow, bool)>, RepositoryError> {
+        let rows = self.list_by_status(listing, filter).await?;
+        let mut shown: Vec<(Workflow, bool)> = rows.into_iter().map(|w| (w, false)).collect();
+        if include_ephemeral {
+            let rows = self.list_ephemeral(listing, filter, None).await?;
+            shown.extend(rows.into_iter().map(|w| (w, true)));
+        }
+        Ok(shown)
+    }
+
     /// Fetch a workflow by ID, falling through to the system tenant if not found in the requesting tenant.
     ///
     /// The default implementation performs two sequential `find_by_id_for_tenant` calls.
