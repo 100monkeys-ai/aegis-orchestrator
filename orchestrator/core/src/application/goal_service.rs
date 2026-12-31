@@ -720,6 +720,7 @@ impl GoalService {
                 }
                 JudgeProgress::Ended(reason) => JudgeFault {
                     judge_agent: GOAL_JUDGE_AGENT_NAME.to_string(),
+                    ran: true,
                     reason: format!("its execution ended without a verdict: {reason}"),
                     output: String::new(),
                 },
@@ -1803,6 +1804,7 @@ fn verdict_json(verdict: &GradientResult) -> Value {
 fn cancelled_judge_fault() -> Value {
     fault_json(&JudgeFault {
         judge_agent: GOAL_JUDGE_AGENT_NAME.to_string(),
+        ran: true,
         reason: "the goal was cancelled before the judge answered".to_string(),
         output: String::new(),
     })

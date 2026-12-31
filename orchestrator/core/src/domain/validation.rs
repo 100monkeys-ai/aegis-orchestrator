@@ -195,19 +195,43 @@ fn json_kind(value: &Value) -> &'static str {
     }
 }
 
-/// A judge agent's output that cannot be read as a verdict: not JSON, or JSON
-/// without a usable score. It is the judge's fault, not the worker's, so it
-/// names the judge and quotes what the judge wrote.
-#[derive(Debug, Clone, Error)]
-#[error("judge fault: judge agent '{judge_agent}' returned a verdict the orchestrator cannot read ({reason}); its output was: {output}")]
+/// A judge agent that gave no verdict: its output cannot be read as one (not
+/// JSON, or JSON without a usable score), or it was not run at all. It is not
+/// the worker's fault, so it names the judge, and quotes what the judge wrote
+/// when it ran.
+#[derive(Debug, Clone)]
 pub struct JudgeFault {
     /// The judge agent's name.
     pub judge_agent: String,
-    /// Why the verdict could not be read.
+    /// Whether the judge ran. One that did not has no output.
+    pub ran: bool,
+    /// Why the verdict could not be read, or why the judge was not run.
     pub reason: String,
     /// The judge's last output, as written.
     pub output: String,
 }
+
+impl std::fmt::Display for JudgeFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            judge_agent,
+            ran,
+            reason,
+            output,
+        } = self;
+        if *ran {
+            write!(
+                f,
+                "judge fault: judge agent '{judge_agent}' returned a verdict the orchestrator \
+                 cannot read ({reason}); its output was: {output}"
+            )
+        } else {
+            write!(f, "Judge '{judge_agent}' was not run: {reason}")
+        }
+    }
+}
+
+impl std::error::Error for JudgeFault {}
 
 /// A validation that was not carried out, in a sentence of our own: a judge
 /// that ran out of time, failed or does not exist, or a validator its manifest
@@ -232,6 +256,7 @@ impl ValidationStopped {
 pub fn read_judge_verdict(judge_agent: &str, output: &str) -> Result<GradientResult, JudgeFault> {
     let fault = |reason: String| JudgeFault {
         judge_agent: judge_agent.to_string(),
+        ran: true,
         reason,
         output: output.to_string(),
     };

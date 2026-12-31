@@ -1014,6 +1014,127 @@ async fn a_semantic_judge_input_above_its_alias_limit_runs_no_judge_and_states_t
     assert_eq!(judge_fault_events(&mut receiver).len(), 1);
 }
 
+/// A judge that names `stderr` among its input.
+fn judge_that_names_stderr() -> Arc<StubAgentLifecycleService> {
+    Arc::new(StubAgentLifecycleService::declaring(
+        AgentId::new(),
+        serde_json::json!({
+            "type": "object",
+            "properties": { "output": {}, "stderr": { "type": "string" } }
+        }),
+    ))
+}
+
+/// A try with a short answer and 300,000 characters on stderr.
+fn ctx_with_a_long_stderr() -> ValidationContext {
+    ValidationContext {
+        stderr: "e".repeat(300_000),
+        ..validation_ctx()
+    }
+}
+
+/// What `error`, which the run ends with, gets wrong for the person who reads
+/// it when the judge was not run because of a long stderr.
+fn not_run_complaints(error: &anyhow::Error) -> Vec<String> {
+    let told = format!("{error:#}");
+    let mut complaints = Vec::new();
+    for once in [
+        "Judge 'haiku-judge-agent' was not run: ",
+        "The input is too large to judge: ",
+        "Its largest part is `stderr`, 300002 bytes.",
+    ] {
+        let times = told.matches(once).count();
+        if times != 1 {
+            complaints.push(format!("{once:?} is said {times} times"));
+        }
+    }
+    for never in ["verdict", "its output was"] {
+        if told.contains(never) {
+            complaints.push(format!("{never:?} is said, though no judge ran"));
+        }
+    }
+    if !complaints.is_empty() {
+        complaints.push(format!("the error: {told}"));
+    }
+    complaints
+}
+
+/// A short answer with a stderr above the limit: the error says once that the
+/// judge was not run and why, names stderr as the largest part with its size,
+/// and speaks of no verdict. The event says the same.
+#[tokio::test]
+async fn a_judge_not_run_for_a_long_stderr_is_told_once_and_names_stderr() {
+    let exec_service = Arc::new(SequencedJudgeExecutionService::new(&[ITERATION_2_VERDICT]));
+    let event_bus = Arc::new(EventBus::new(64));
+    let mut receiver = event_bus.subscribe();
+    let error = SemanticAgentValidator::new(
+        SemanticAgentValidatorConfig {
+            judge_agent_name: "haiku-judge-agent".to_string(),
+            criteria: "evaluate the output".to_string(),
+            timeout_seconds: 5,
+            poll_interval_ms: 20,
+            parent_execution_id: ExecutionId::new(),
+            tenant_id: tenant(),
+        },
+        judge_that_names_stderr(),
+        exec_service.clone(),
+    )
+    .with_event_bus(event_bus)
+    .with_judge_context(Some(production_alias_table()))
+    .validate(&ctx_with_a_long_stderr())
+    .await
+    .expect_err("300,000 characters of stderr are above production's 239,616 bytes");
+
+    let complaints = not_run_complaints(&error);
+    assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    assert!(exec_service.started_inputs().is_empty());
+    let faults = judge_fault_events(&mut receiver);
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    let (_, _, reason, judge_output) = &faults[0];
+    assert!(
+        reason.starts_with("no judge ran: The input is too large to judge: ")
+            && reason.ends_with("Its largest part is `stderr`, 300002 bytes."),
+        "{reason}"
+    );
+    assert_eq!(judge_output, "");
+}
+
+/// The same beneath a multi-judge's shortfall.
+#[tokio::test]
+async fn a_multi_judge_shortfall_tells_once_of_a_judge_not_run() {
+    let exec_service = Arc::new(SequencedJudgeExecutionService::new(&[ITERATION_2_VERDICT]));
+    let error = MultiJudgeAgentValidator::new(
+        MultiJudgeAgentValidatorConfig {
+            judges: vec!["haiku-judge-agent".to_string()],
+            consensus_config: ConsensusConfig {
+                strategy: ConsensusStrategy::WeightedAverage,
+                threshold: None,
+                min_agreement_confidence: None,
+                n: None,
+                min_judges_required: 1,
+                confidence_weighting: None,
+            },
+            min_judges_required: 1,
+            criteria: "evaluate the output".to_string(),
+            timeout_seconds: 5,
+            poll_interval_ms: 20,
+            parent_execution_id: ExecutionId::new(),
+            tenant_id: tenant(),
+        },
+        judge_that_names_stderr(),
+        exec_service.clone(),
+        Arc::new(EventBus::new(16)),
+    )
+    .with_judge_context(Some(production_alias_table()))
+    .validate(&ctx_with_a_long_stderr())
+    .await
+    .expect_err("above the limit");
+
+    let complaints = not_run_complaints(&error);
+    assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    assert!(exec_service.started_inputs().is_empty());
+}
+
 /// An alias the table does not map takes the stated default (32,768 and
 /// 8,192: 24,576 bytes): never an unbounded send.
 #[tokio::test]

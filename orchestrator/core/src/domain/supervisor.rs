@@ -2290,6 +2290,7 @@ mod tests {
     fn faulted_twice() -> JudgeFault {
         JudgeFault {
             judge_agent: "haiku-judge-agent".to_string(),
+            ran: true,
             reason: "it faulted twice, on two fresh runs; the first: the output is not JSON; \
                      the second: the output is not JSON"
                 .to_string(),

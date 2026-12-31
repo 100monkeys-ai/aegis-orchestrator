@@ -760,6 +760,32 @@ impl JudgeBound {
     }
 }
 
+/// The largest part of a judge's input as a person is told of it, and its
+/// bytes in the JSON the judge is given: a field by its name, or the whole of
+/// an input that has no fields, or the criteria it is given beside.
+fn largest_part(input: &ExecutionInput) -> Option<(String, usize)> {
+    let bytes = |value: &serde_json::Value| {
+        serde_json::to_string(value)
+            .map(|text| text.len())
+            .unwrap_or_default()
+    };
+    let mut parts: Vec<(String, usize)> = match &input.input {
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| (format!("`{name}`"), bytes(value)))
+            .collect(),
+        whole => vec![("the content to judge".to_string(), bytes(whole))],
+    };
+    if let Some(criteria) = &input.intent {
+        parts.push(("the criteria".to_string(), criteria.len()));
+    }
+    // `generation_evidence` is read out of `output` and can be as large; the
+    // output is then the one to name.
+    parts
+        .into_iter()
+        .max_by_key(|(name, bytes)| (*bytes, name == "`output`"))
+}
+
 /// The security context a judge started as a top-level execution runs under:
 /// the one the tool surface starts a chat session's other executions under
 /// (`aegis.agent.generate`), unless the judge's manifest names its own.
@@ -961,13 +987,18 @@ fn in_tenant(mut input: ExecutionInput, tenant_id: &TenantId) -> ExecutionInput 
 ///
 /// A prompt the judge's model cannot hold is never sent and never cut (U19):
 /// no judge runs, and the error is a [`JudgeFault`] whose reason is the sizes
-/// in a sentence, which ends the iteration's validation with that reason.
+/// in a sentence and the largest part of the input, which ends the iteration's
+/// validation with that reason.
 async fn run_judge_with_one_rerun(run: JudgeRun<'_>) -> Result<GradientResult> {
     if let Some(over) = run.bound.over_limit(&run.input) {
-        let sentence = over.sentence();
+        let mut reason = over.sentence();
+        if let Some((part, bytes)) = largest_part(&run.input) {
+            reason.push_str(&format!(" Its largest part is {part}, {bytes} bytes."));
+        }
         let fault = JudgeFault {
             judge_agent: run.judge_name.to_string(),
-            reason: format!("no judge ran: {sentence}"),
+            ran: false,
+            reason,
             output: String::new(),
         };
         publish_judge_fault(&run, &fault);
@@ -978,10 +1009,7 @@ async fn run_judge_with_one_rerun(run: JudgeRun<'_>) -> Result<GradientResult> {
             limit_bytes = over.limit_bytes,
             "Judge input larger than its model holds — no judge runs"
         );
-        return Err(anyhow::Error::new(fault).context(format!(
-            "Judge '{}' was not run: {sentence}",
-            run.judge_name
-        )));
+        return Err(anyhow::Error::new(fault));
     }
     let timeout = Duration::from_secs(run.timeout_seconds);
     let clock = tokio::time::Instant::now();
@@ -1005,6 +1033,7 @@ async fn run_judge_with_one_rerun(run: JudgeRun<'_>) -> Result<GradientResult> {
                 first.reason, run.timeout_seconds
             ),
             judge_agent: first.judge_agent,
+            ran: true,
             output: first.output,
         }));
     }
@@ -1024,6 +1053,7 @@ async fn run_judge_with_one_rerun(run: JudgeRun<'_>) -> Result<GradientResult> {
                     first.reason, second.reason
                 ),
                 judge_agent: second.judge_agent,
+                ran: true,
                 output: second.output,
             }))
         }
@@ -1032,11 +1062,17 @@ async fn run_judge_with_one_rerun(run: JudgeRun<'_>) -> Result<GradientResult> {
 
 fn publish_judge_fault(run: &JudgeRun<'_>, fault: &JudgeFault) {
     if let Some(event_bus) = run.event_bus {
+        // The event has no other word for a judge that was not run.
+        let reason = if fault.ran {
+            fault.reason.clone()
+        } else {
+            format!("no judge ran: {}", fault.reason)
+        };
         event_bus.publish_execution_event(crate::domain::events::ExecutionEvent::Validation(
             crate::domain::events::ValidationEvent::JudgeFault {
                 execution_id: run.parent_execution_id,
                 judge_agent: fault.judge_agent.clone(),
-                reason: fault.reason.clone(),
+                reason,
                 judge_output: fault.output.clone(),
                 faulted_at: chrono::Utc::now(),
             },

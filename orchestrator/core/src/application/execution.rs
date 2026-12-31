@@ -2974,6 +2974,7 @@ mod tests {
     fn a_judge_fault() -> anyhow::Error {
         crate::domain::validation::JudgeFault {
             judge_agent: "second-judge".to_string(),
+            ran: true,
             reason: "the output is not JSON".to_string(),
             output: "fine".to_string(),
         }
