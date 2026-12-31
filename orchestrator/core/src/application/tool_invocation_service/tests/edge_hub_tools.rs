@@ -3594,6 +3594,43 @@ async fn a_fleet_call_keeps_the_policy_it_was_given() {
     );
 }
 
+/// `service`, routing calls to a machine connected in the workspace of the
+/// person `sub`: the machine's id, the guard that keeps it connected, and the
+/// calls it was sent, once the guard is dropped.
+pub(in crate::application::tool_invocation_service) async fn with_a_connected_machine(
+    service: ToolInvocationService,
+    sub: &str,
+) -> (
+    ToolInvocationService,
+    String,
+    crate::infrastructure::edge::EdgeConnectionGuard,
+    HubCalls,
+) {
+    let w = world();
+    let machine = edge(&tenant(sub), &[]);
+    w.edges.upsert(&machine).await.unwrap();
+    let (guard, calls) = hub(&w, machine.node_id, facts);
+    let dispatch = Arc::new(DispatchToEdgeService::new(
+        w.edges.clone(),
+        w.registry.clone(),
+    ));
+    dispatch.set_secret_log(Arc::new(AnySecretIsRecorded));
+    let service = service.with_edge_router(
+        dispatch.clone(),
+        Arc::new(EdgeFleetResolver::new(
+            w.edges.clone(),
+            Arc::new(NoGroups),
+            w.registry.clone(),
+            w.spokes.clone(),
+        )),
+        Arc::new(FleetDispatcher::new(dispatch, w.fleets.clone())),
+        Arc::new(crate::application::edge::fleet::CancelFleetService::new(
+            w.fleets.clone(),
+        )),
+    );
+    (service, machine.node_id.to_string(), guard, calls)
+}
+
 #[tokio::test]
 async fn a_call_routed_to_one_edge_attests_its_caller() {
     let w = world();

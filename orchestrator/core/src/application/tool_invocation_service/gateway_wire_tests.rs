@@ -1081,6 +1081,53 @@ async fn a_cli_tool_call_names_the_runs_security_context() {
     );
 }
 
+/// **A call that names a machine goes to it and never to the gateway**
+/// (DEC-53 clause 8), although the gateway offers a tool of the same name:
+/// the same call without the machine reaches the gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_names_a_machine_never_reaches_the_gateway() {
+    let stub = StubGateway::new(
+        vec![listed("ext.deploy", "cli")],
+        Answer::Result("deployed".to_string()),
+    );
+    let (url, _shutdown) = serve_plaintext(stub.clone()).await;
+    let mut h = harness(Setup::gateway(&url)).await;
+    h.mount_workspace(h.execution);
+    let (service, machine, guard, calls) =
+        crate::application::tool_invocation_service::tests::edge_hub_tools::with_a_connected_machine(
+            h.service, USER,
+        )
+        .await;
+    h.service = service;
+
+    let answer = h
+        .call_with(
+            h.execution,
+            "ext.deploy",
+            json!({"subcommand": "pages", "target": {"edge_node_id": machine}}),
+        )
+        .await
+        .expect("answered by the machine");
+    assert_eq!(answer["ok"], true, "{answer}");
+    {
+        let received = stub.received.lock().unwrap();
+        assert!(received.workflows.is_empty(), "a workflow was invoked");
+        assert!(received.clis.is_empty(), "a CLI tool was invoked");
+        assert!(received.tools.is_empty(), "a remote tool was invoked");
+    }
+
+    h.call_with(h.execution, "ext.deploy", json!({"subcommand": "pages"}))
+        .await
+        .expect("answered by the gateway");
+    assert_eq!(stub.received.lock().unwrap().clis.len(), 1);
+
+    drop(guard);
+    let calls = calls.await.unwrap();
+    assert_eq!(calls.len(), 1, "only the call that named the machine");
+    assert_eq!(calls[0].0, "ext.deploy");
+    assert_eq!(calls[0].1, CONTEXT, "under the run's own context");
+}
+
 // ---------------------------------------------------------------------------
 // H5: the gateway's refusals reach the caller
 // ---------------------------------------------------------------------------
