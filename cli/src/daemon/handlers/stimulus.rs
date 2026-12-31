@@ -11,13 +11,14 @@
 use axum::{
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     Json,
 };
 use serde_json::json;
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
+use crate::daemon::handlers::billing::{process_stripe_event, Unfinished};
 use crate::daemon::state::AppState;
 use aegis_orchestrator_core::presentation::webhook_guard::{WebhookAuthError, WebhookHmacGuard};
 
@@ -103,6 +104,32 @@ pub(crate) fn verify_stripe_signature(
 // ──────────────────────────────────────────────────────────────────────────────
 // Handlers
 // ──────────────────────────────────────────────────────────────────────────────
+
+/// What Stripe is told of an event. On anything but a success it sends the
+/// event again, for up to three days; why is for our log.
+fn stripe_answer(
+    event_type: &str,
+    event_id: &str,
+    outcome: Result<(), Unfinished>,
+) -> Response {
+    match outcome {
+        Ok(()) => (StatusCode::OK, Json(json!({ "received": true }))).into_response(),
+        Err(e) => {
+            error!(
+                error = %e,
+                event_type,
+                event_id,
+                "A Stripe event was not finished; it is to be sent again"
+            );
+            let again = "Not processed. Please send the event again.";
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": again })),
+            )
+                .into_response()
+        }
+    }
+}
 
 /// `POST /v1/webhooks/{source}` — HMAC-SHA256 verified
 ///
@@ -216,22 +243,30 @@ pub(crate) async fn webhook_handler(
 
         // Signature verified — process Stripe event
         let body_str = String::from_utf8_lossy(&body_bytes).to_string();
-        if let Ok(event) = serde_json::from_str::<serde_json::Value>(&body_str) {
-            let event_type = event
-                .get("type")
-                .and_then(|t| t.as_str())
-                .unwrap_or("unknown");
-            let data = event
-                .get("data")
-                .and_then(|d| d.get("object"))
-                .cloned()
-                .unwrap_or_default();
-            info!(event_type, "Processing Stripe webhook event");
+        let event = match serde_json::from_str::<serde_json::Value>(&body_str) {
+            Ok(event) => event,
+            Err(e) => {
+                warn!(error = %e, "A signed Stripe event is not JSON; nothing is changed");
+                return stripe_answer("unknown", "unknown", Ok(()));
+            }
+        };
+        let event_type = event
+            .get("type")
+            .and_then(|t| t.as_str())
+            .unwrap_or("unknown");
+        let data = event
+            .get("data")
+            .and_then(|d| d.get("object"))
+            .cloned()
+            .unwrap_or_default();
+        let event_id = event
+            .get("id")
+            .and_then(|id| id.as_str())
+            .unwrap_or("unknown");
+        info!(event_type, event_id, "Processing Stripe webhook event");
 
-            crate::daemon::handlers::billing::process_stripe_event(&state, event_type, &data).await;
-        }
-
-        return (StatusCode::OK, Json(json!({ "received": true }))).into_response();
+        let outcome = process_stripe_event(&state, event_type, &data).await;
+        return stripe_answer(event_type, event_id, outcome);
     }
 
     // ── HMAC verification (non-Stripe webhooks) ─────────────────────────────
@@ -610,6 +645,32 @@ mod webhook_start_tests {
         assert_eq!(request.tenant_id, Some(tenant));
         // Nothing on its record keeps the run from counting as its owner's.
         assert_eq!(request.blackboard, None);
+    }
+}
+
+#[cfg(test)]
+mod stripe_answer_tests {
+    use super::*;
+
+    async fn told(outcome: Result<(), Unfinished>) -> (u16, String) {
+        let answer = stripe_answer("customer.subscription.updated", "evt_1", outcome);
+        let status = answer.status().as_u16();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .expect("read the answer");
+        (status, String::from_utf8(body.to_vec()).expect("text"))
+    }
+
+    /// Stripe sends an event again unless it is answered with success. What
+    /// went wrong is for the log.
+    #[tokio::test]
+    async fn an_event_that_was_not_finished_is_asked_for_again() {
+        assert_eq!(told(Ok(())).await.0, 200);
+
+        let cause = "connection to db-1:5432 refused";
+        let (status, body) = told(Err(Unfinished::at("storing the plan")(cause))).await;
+        assert_eq!(status, 500);
+        assert!(!body.contains("db-1") && !body.contains("plan"), "{body}");
     }
 }
 

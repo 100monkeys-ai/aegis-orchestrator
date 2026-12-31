@@ -1,0 +1,393 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! What an event of Stripe leaves stored, against the stand-in for Stripe:
+//! when a step fails, when the event comes twice, and when it comes late.
+
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Mutex;
+
+use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
+use serde_json::Value;
+
+use super::tests::webhook_self_healing::InMemoryBillingRepo;
+use super::*;
+use crate::daemon::handlers::stripe_stand_in::{
+    line, list, price, subscription, with, Answer, StripeStandIn, PERIOD_END,
+};
+
+const PERSON: &str = "d7f81700-35d3-49b6-b237-c391ccc19035";
+const TENANT: &str = "u-d7f8170035d349b6b237c391ccc19035";
+const READ: &str = "GET /v1/subscriptions/sub_1";
+const LIST: &str = "GET /v1/subscriptions";
+const CHECKOUT: &str = "checkout.session.completed";
+const CREATED: &str = "customer.subscription.created";
+const UPDATED: &str = "customer.subscription.updated";
+const DELETED: &str = "customer.subscription.deleted";
+const PAYMENT_FAILED: &str = "invoice.payment_failed";
+
+/// `sub_1`, a Pro plan of the person, in the state Stripe calls `status`.
+fn pro(status: &str) -> Value {
+    let lines = vec![line("si_base", price("base", "pro", "month", 2_900), 1)];
+    let marks = json!({"tenant_id": TENANT, "user_sub": PERSON});
+    with(
+        subscription(lines),
+        json!({"status": status, "metadata": marks}),
+    )
+}
+
+/// `sub_2`, a Business plan of the same customer that is paid.
+fn business() -> Value {
+    let base = price("base", "business", "month", 9_900);
+    let lines = vec![line("si_other", base, 1)];
+    with(subscription(lines), json!({"id": "sub_2"}))
+}
+
+/// What a plan reaches beyond its row. It fails as long as it is told to.
+#[derive(Default)]
+struct Reached {
+    fails: AtomicBool,
+    by: Mutex<Vec<(String, TenantTier)>>,
+}
+
+#[async_trait::async_trait]
+impl PlanFollows for Reached {
+    async fn follow(&self, tenant_id: &TenantId, tier: &TenantTier) -> Result<(), Unfinished> {
+        if self.fails.load(SeqCst) {
+            return Err(Unfinished::at("telling the sign-in")("no connection"));
+        }
+        let told = (tenant_id.as_str().to_string(), *tier);
+        self.by.lock().unwrap().push(told);
+        Ok(())
+    }
+}
+
+struct Core {
+    stripe: StripeStandIn,
+    rows: InMemoryBillingRepo,
+    reached: Reached,
+    bus: Arc<EventBus>,
+}
+
+impl Core {
+    /// Keeps the person's `stored` subscription, with its plan and state.
+    async fn keeping(stored: &str, tier: TenantTier, status: SubscriptionStatus) -> Self {
+        let now = chrono::Utc::now();
+        let rows = InMemoryBillingRepo::default();
+        rows.insert(TenantSubscription {
+            tenant_id: TenantId::from_string(TENANT).unwrap(),
+            stripe_customer_id: "cus_1".to_string(),
+            stripe_subscription_id: Some(stored.to_string()),
+            tier,
+            status,
+            current_period_end: None,
+            cancel_at_period_end: false,
+            created_at: now,
+            updated_at: now,
+            seat_count: 1,
+            user_sub: Some(PERSON.to_string()),
+        });
+        Self {
+            stripe: StripeStandIn::start().await,
+            rows,
+            reached: Reached::default(),
+            bus: Arc::new(EventBus::new(16)),
+        }
+    }
+
+    /// An event of `sub_1` arrives.
+    async fn receives(&self, event_type: &str) -> Result<(), Unfinished> {
+        let events = StripeEvents {
+            stripe: &self.stripe.client,
+            rows: &self.rows,
+            teams: None,
+            memberships: None,
+            event_bus: &self.bus,
+            follows: &self.reached,
+        };
+        events.settle(event_type, "sub_1").await
+    }
+
+    async fn row(&self) -> Option<TenantSubscription> {
+        let tenant = TenantId::from_string(TENANT).unwrap();
+        self.rows.get_subscription(&tenant).await.unwrap()
+    }
+
+    async fn plan(&self) -> (String, TenantTier, SubscriptionStatus) {
+        let row = self.row().await.expect("the row");
+        let id = row.stripe_subscription_id.expect("a subscription");
+        (id, row.tier, row.status)
+    }
+
+    fn reached(&self) -> Vec<(String, TenantTier)> {
+        self.reached.by.lock().unwrap().clone()
+    }
+}
+
+fn plan(
+    id: &str,
+    tier: TenantTier,
+    status: SubscriptionStatus,
+) -> (String, TenantTier, SubscriptionStatus) {
+    (id.to_string(), tier, status)
+}
+
+/// The database fails while an event is handled. The event is not finished,
+/// nothing else is told of a plan that is not stored, and the same event once
+/// more stores it.
+#[tokio::test]
+async fn an_event_that_could_not_be_stored_is_stored_when_it_comes_again() {
+    use SubscriptionStatus::{Active, Canceled, PastDue};
+    use TenantTier::{Business, Free, Pro};
+    for (event, at_stripe, before, after) in [
+        (CHECKOUT, "active", (Free, Canceled), (Pro, Active)),
+        (CREATED, "active", (Free, Canceled), (Pro, Active)),
+        (UPDATED, "active", (Business, Active), (Pro, Active)),
+        (DELETED, "canceled", (Pro, Active), (Free, Canceled)),
+        (PAYMENT_FAILED, "past_due", (Pro, Active), (Pro, PastDue)),
+    ] {
+        let core = Core::keeping("sub_1", before.0, before.1.clone()).await;
+        for _ in 0..3 {
+            core.stripe
+                .answers(READ, Answer::ok(pro(at_stripe)))
+                .answers(LIST, Answer::ok(list(vec![])));
+        }
+
+        core.rows.writes_fail.store(true, SeqCst);
+        assert!(core.receives(event).await.is_err(), "{event}");
+        core.rows.writes_fail.store(false, SeqCst);
+        core.rows.reads_fail.store(true, SeqCst);
+        assert!(core.receives(event).await.is_err(), "{event}");
+        core.rows.reads_fail.store(false, SeqCst);
+        assert_eq!(core.plan().await, plan("sub_1", before.0, before.1));
+        assert!(core.reached().is_empty(), "{event}");
+
+        core.receives(event).await.expect("finished");
+        assert_eq!(core.plan().await, plan("sub_1", after.0, after.1));
+        assert_eq!(core.reached(), [(TENANT.to_string(), after.0)], "{event}");
+    }
+}
+
+/// The plan is stored and the sign-in cannot be told. The event is not
+/// finished, and the same event once more tells it: also when what is stored
+/// by then is the other subscription the person still pays for.
+#[tokio::test]
+async fn a_second_try_finishes_what_the_first_left() {
+    use SubscriptionStatus::Active;
+    use TenantTier::{Business, Pro};
+    for (event, at_stripe, held, left) in [
+        (UPDATED, "active", vec![], ("sub_1", Pro)),
+        (DELETED, "canceled", vec![business()], ("sub_2", Business)),
+    ] {
+        let core = Core::keeping("sub_1", Pro, Active).await;
+        core.stripe
+            .answers(READ, Answer::ok(pro(at_stripe)))
+            .answers(READ, Answer::ok(pro(at_stripe)))
+            .answers(LIST, Answer::ok(list(held)));
+
+        core.reached.fails.store(true, SeqCst);
+        assert!(core.receives(event).await.is_err(), "{event}");
+        assert_eq!(core.plan().await, plan(left.0, left.1, Active));
+
+        core.reached.fails.store(false, SeqCst);
+        core.receives(event).await.expect("finished");
+        assert_eq!(core.plan().await, plan(left.0, left.1, Active));
+        assert_eq!(core.reached(), [(TENANT.to_string(), left.1)], "{event}");
+    }
+}
+
+/// Stripe keeps no order and may send an event twice. Whatever comes after
+/// the end of a subscription, the plan stays ended.
+#[tokio::test]
+async fn a_late_event_does_not_bring_an_ended_plan_back() {
+    use SubscriptionStatus::{Active, Canceled};
+    let core = Core::keeping("sub_1", TenantTier::Pro, Active).await;
+    for event in [
+        DELETED,
+        UPDATED,
+        CREATED,
+        CHECKOUT,
+        PAYMENT_FAILED,
+        DELETED,
+    ] {
+        core.stripe
+            .answers(READ, Answer::ok(pro("canceled")))
+            .answers(LIST, Answer::ok(list(vec![])));
+        core.receives(event).await.expect("finished");
+        let ended = plan("sub_1", TenantTier::Free, Canceled);
+        assert_eq!(core.plan().await, ended, "{event}");
+    }
+}
+
+/// The same event twice leaves what it left once, with the end of the period
+/// that is paid.
+#[tokio::test]
+async fn an_event_that_comes_twice_changes_nothing_more() {
+    let core = Core::keeping("sub_1", TenantTier::Free, SubscriptionStatus::Canceled).await;
+    for event in [CREATED, CREATED, UPDATED, UPDATED, CREATED] {
+        core.stripe.answers(READ, Answer::ok(pro("active")));
+        core.receives(event).await.expect("finished");
+        let active = plan("sub_1", TenantTier::Pro, SubscriptionStatus::Active);
+        assert_eq!(core.plan().await, active, "{event}");
+        let end = core.row().await.expect("the row").current_period_end;
+        assert_eq!(end, unix_to_utc(PERIOD_END), "{event}");
+    }
+}
+
+/// A failed payment that was made good before its event arrived does not put
+/// the person behind, and one of a surplus subscription never does (aa
+/// ITEM-353).
+#[tokio::test]
+async fn a_failed_payment_counts_only_while_the_stored_subscription_is_behind() {
+    use SubscriptionStatus::{Active, PastDue};
+    for (stored, at_stripe, expected) in [
+        ("sub_1", "past_due", PastDue),
+        ("sub_1", "active", Active),
+        ("sub_2", "past_due", Active),
+    ] {
+        let core = Core::keeping(stored, TenantTier::Pro, Active).await;
+        core.stripe.answers(READ, Answer::ok(pro(at_stripe)));
+        core.receives(PAYMENT_FAILED).await.expect("finished");
+        let case = format!("{stored} {at_stripe}");
+        assert_eq!(
+            core.plan().await,
+            plan(stored, TenantTier::Pro, expected),
+            "{case}"
+        );
+    }
+}
+
+/// While Stripe does not say what holds now, nothing is changed and the event
+/// is not finished.
+#[tokio::test]
+async fn nothing_is_changed_while_stripe_does_not_answer() {
+    use SubscriptionStatus::Active;
+    let ended = || Answer::ok(pro("canceled"));
+    for (read, listed) in [
+        (Answer::fault(), Answer::ok(list(vec![]))),
+        (ended().lost(), Answer::ok(list(vec![]))),
+        (ended(), Answer::fault()),
+        (
+            ended(),
+            Answer::refused(400, "invalid_request_error", "parameter_unknown"),
+        ),
+        (
+            ended(),
+            Answer::refused(401, "invalid_request_error", "api_key_expired"),
+        ),
+        (
+            ended(),
+            Answer::refused(429, "invalid_request_error", "rate_limit"),
+        ),
+    ] {
+        let case = format!("{read:?} {listed:?}");
+        let core = Core::keeping("sub_1", TenantTier::Pro, Active).await;
+        core.stripe.answers(READ, read).answers(LIST, listed);
+        assert!(core.receives(DELETED).await.is_err(), "{case}");
+        let kept = plan("sub_1", TenantTier::Pro, Active);
+        assert_eq!(core.plan().await, kept, "{case}");
+        assert!(core.reached().is_empty(), "{case}");
+    }
+}
+
+/// A customer Stripe no longer has holds nothing else, so the end of their
+/// subscription is stored.
+#[tokio::test]
+async fn an_end_is_stored_when_stripe_no_longer_has_the_customer() {
+    use SubscriptionStatus::{Active, Canceled};
+    for status in [400, 404] {
+        let core = Core::keeping("sub_1", TenantTier::Pro, Active).await;
+        let gone = Answer::refused(status, "invalid_request_error", "resource_missing");
+        core.stripe
+            .answers(READ, Answer::ok(pro("canceled")))
+            .answers(LIST, gone);
+
+        core.receives(DELETED).await.expect("finished");
+
+        let ended = plan("sub_1", TenantTier::Free, Canceled);
+        assert_eq!(core.plan().await, ended, "{status}");
+        let told = [(TENANT.to_string(), TenantTier::Free)];
+        assert_eq!(core.reached(), told, "{status}");
+    }
+}
+
+/// Stripe does not know the subscription of its own event: a key of another
+/// account does that too. The plan is kept, operators are told, and the event
+/// is not asked for again.
+#[tokio::test]
+async fn a_subscription_stripe_does_not_find_is_reported_and_the_plan_kept() {
+    let active = SubscriptionStatus::Active;
+    let core = Core::keeping("sub_1", TenantTier::Pro, active.clone()).await;
+    let mut told = core.bus.subscribe();
+
+    core.receives(DELETED).await.expect("finished");
+
+    assert_eq!(core.plan().await, plan("sub_1", TenantTier::Pro, active));
+    let event = tokio::time::timeout(std::time::Duration::from_millis(100), told.recv())
+        .await
+        .expect("operators are told")
+        .expect("the bus is open");
+    assert!(matches!(
+        event,
+        DomainEvent::Drift(DriftEvent::StripeSubscriptionMissing { .. })
+    ));
+}
+
+/// An event that can never be stored is finished, or Stripe would send it for
+/// days and then stop sending any.
+#[tokio::test]
+async fn an_event_that_can_never_be_stored_is_not_asked_for_again() {
+    let untagged = vec![line("si_1", price("base", "none", "month", 2_900), 1)];
+    for (event, at_stripe) in [
+        (CREATED, subscription(vec![])),
+        (CREATED, with(pro("active"), json!({"metadata": {}}))),
+        (
+            CHECKOUT,
+            with(pro("active"), json!({"items": list(untagged)})),
+        ),
+        (CREATED, pro("incomplete")),
+        (UPDATED, pro("active")),
+    ] {
+        let mut core = Core::keeping("sub_1", TenantTier::Free, SubscriptionStatus::None).await;
+        core.rows = InMemoryBillingRepo::default();
+        core.stripe.answers(READ, Answer::ok(at_stripe));
+        core.receives(event).await.expect("finished");
+        assert!(core.row().await.is_none(), "{event}");
+        assert!(core.reached().is_empty(), "{event}");
+    }
+}
+
+/// Whoever reads the log finds the subscription by its id.
+#[test]
+fn what_was_not_finished_names_the_subscription() {
+    let unfinished = Unfinished::at("storing the tier")("no connection").of("sub_1");
+    assert_eq!(
+        unfinished.to_string(),
+        "subscription sub_1: storing the tier: no connection"
+    );
+}
+
+#[test]
+fn an_event_says_which_subscription_to_read() {
+    let subscription = json!({"id": "sub_1"});
+    let invoice = json!({"parent": {"subscription_details": {"subscription": "sub_1"}}});
+    for (event, payload, expected) in [
+        (CHECKOUT, json!({"subscription": "sub_1"}), Some("sub_1")),
+        (CHECKOUT, json!({"subscription": null}), None),
+        (CREATED, subscription.clone(), Some("sub_1")),
+        (UPDATED, subscription.clone(), Some("sub_1")),
+        (DELETED, subscription.clone(), Some("sub_1")),
+        (UPDATED, json!({"id": ""}), None),
+        (PAYMENT_FAILED, invoice, Some("sub_1")),
+        (
+            PAYMENT_FAILED,
+            json!({"subscription": "sub_1"}),
+            Some("sub_1"),
+        ),
+        (PAYMENT_FAILED, json!({"customer": "cus_1"}), None),
+        ("customer.created", json!({"id": "cus_1"}), None),
+    ] {
+        let named = subscription_of_event(event, &payload);
+        assert_eq!(named, expected, "{event} {payload}");
+    }
+}

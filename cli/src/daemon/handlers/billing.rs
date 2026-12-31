@@ -33,6 +33,7 @@ use aegis_orchestrator_core::domain::team::{
     MembershipRepository, TeamId, TeamRepository, TeamStatus,
 };
 use aegis_orchestrator_core::domain::tenancy::TenantTier;
+use aegis_orchestrator_core::infrastructure::iam::keycloak_admin_client::KeycloakAdminError;
 use aegis_orchestrator_core::infrastructure::repositories::BillingRepository;
 
 use stripe_billing::billing_portal_session::CreateBillingPortalSession;
@@ -102,6 +103,16 @@ fn is_missing(error: &stripe::StripeError) -> bool {
     matches!(error, stripe::StripeError::Stripe(_, 404))
 }
 
+/// Whether Stripe refused because it has no object of an id the request
+/// names, in its path or in its parameters.
+fn names_what_is_missing(error: &stripe::StripeError) -> bool {
+    matches!(
+        error,
+        stripe::StripeError::Stripe(told, 400 | 404)
+            if told.code == Some(stripe::ApiErrorsCode::ResourceMissing)
+    )
+}
+
 /// Whether Stripe refused because the payment did not go through. Asked with
 /// `error_if_incomplete`, it has then changed nothing.
 fn is_payment_refused(error: &stripe::StripeError) -> bool {
@@ -117,21 +128,10 @@ fn payment_refused() -> axum::response::Response {
         .into_response()
 }
 
-/// Whether the Stripe subscription still exists; an error when Stripe does
-/// not say.
-async fn stripe_subscription_exists(
-    stripe: &stripe::Client,
-    subscription_id: &str,
-) -> Result<bool, stripe::StripeError> {
-    // SubscriptionId::from_str is infallible in async-stripe.
-    let sid: SubscriptionId = subscription_id
-        .parse()
-        .expect("SubscriptionId parse is infallible");
-    match RetrieveSubscription::new(sid).send(stripe).await {
-        Ok(_) => Ok(true),
-        Err(e) if is_missing(&e) => Ok(false),
-        Err(e) => Err(e),
-    }
+/// Whether the same request may succeed later. Stripe refuses one that asks
+/// for what cannot be, or for a payment that does not go through, each time.
+fn may_pass(error: &stripe::StripeError) -> bool {
+    !matches!(error, stripe::StripeError::Stripe(_, 400 | 402 | 404))
 }
 
 /// Whether the Stripe customer can still be sold to. Stripe answers a deleted
@@ -861,35 +861,32 @@ fn seats_paid_for(obj: &serde_json::Value, tier: &str) -> u32 {
 /// The seat count to store for `sub` once Stripe reports it changed to `obj`,
 /// and the team it belongs to. A team's is its active members, whatever was
 /// edited in Stripe (ADR-111, DEC-111 clause 4); a person's is the seats they
-/// pay for. A team whose members cannot be read keeps its stored count.
+/// pay for. A team that is not there keeps its stored count.
 async fn seats_after_subscription_update(
     teams: Option<&dyn TeamRepository>,
     memberships: Option<&dyn MembershipRepository>,
     sub: &TenantSubscription,
     obj: &serde_json::Value,
     tier: &TenantTier,
-) -> (u32, Option<TeamId>) {
+) -> Result<(u32, Option<TeamId>), Unfinished> {
     if !sub.tenant_id.is_team() {
-        return (seats_paid_for(obj, tier_to_str(tier)), None);
+        return Ok((seats_paid_for(obj, tier_to_str(tier)), None));
     }
     let (Some(teams), Some(memberships)) = (teams, memberships) else {
-        return (sub.seat_count, None);
+        return Ok((sub.seat_count, None));
     };
-    let team_id = match teams.find_by_tenant_id(&sub.tenant_id).await {
-        Ok(Some(team)) => team.id,
-        Ok(None) => return (sub.seat_count, None),
-        Err(e) => {
-            warn!(error = %e, tenant_id = %sub.tenant_id, "Failed to read the team of a subscription");
-            return (sub.seat_count, None);
-        }
+    let team = teams
+        .find_by_tenant_id(&sub.tenant_id)
+        .await
+        .map_err(Unfinished::at("reading the team of a subscription"))?;
+    let Some(team) = team else {
+        return Ok((sub.seat_count, None));
     };
-    match memberships.count_active(&team_id).await {
-        Ok(members) => (members, Some(team_id)),
-        Err(e) => {
-            warn!(error = %e, team_id = %team_id, "Failed to count a team's members");
-            (sub.seat_count, Some(team_id))
-        }
-    }
+    let members = memberships
+        .count_active(&team.id)
+        .await
+        .map_err(Unfinished::at("counting a team's members"))?;
+    Ok((members, Some(team.id)))
 }
 
 /// The tier a `customer.subscription.updated` payload leaves the tenant on
@@ -956,14 +953,22 @@ pub(crate) async fn find_seat_price_id(
     tier: &str,
     interval: &str,
 ) -> Option<String> {
-    let prices = match ListPrice::new().active(true).limit(100).send(client).await {
-        Ok(list) => list.data,
-        Err(e) => {
+    seat_price(client, tier, interval)
+        .await
+        .unwrap_or_else(|e| {
             warn!(error = %e, "Failed to list Stripe prices while resolving seat price");
-            return None;
-        }
-    };
-    for p in prices {
+            None
+        })
+}
+
+/// [`find_seat_price_id`], with an error when Stripe does not say.
+async fn seat_price(
+    client: &stripe::Client,
+    tier: &str,
+    interval: &str,
+) -> Result<Option<String>, stripe::StripeError> {
+    let prices = ListPrice::new().active(true).limit(100).send(client).await?;
+    for p in prices.data {
         if p.metadata.get("kind").map(String::as_str) != Some("seat") {
             continue;
         }
@@ -977,9 +982,9 @@ pub(crate) async fn find_seat_price_id(
         if price_interval.as_deref() != Some(interval) {
             continue;
         }
-        return Some(p.id.to_string());
+        return Ok(Some(p.id.to_string()));
     }
-    None
+    Ok(None)
 }
 
 /// Like [`find_seat_price_id`], but also returns the price's `unit_amount` so
@@ -3194,187 +3199,318 @@ pub(crate) async fn list_invoices_handler(
 }
 
 // ── Stripe webhook processing ────────────────────────────────────────────────
+//
+// An event says that something about a subscription changed, not what holds
+// now: Stripe sends events late, twice and in any order
+// (<https://docs.stripe.com/webhooks#event-ordering>). So an event only names
+// a subscription, which is then read from Stripe as it stands, and every step
+// can be done again. A step that failed and may succeed later ends the event
+// with an error, for which Stripe sends it again.
+
+/// A step of an event that failed and may succeed later. The cause is for the
+/// log, never for an answer.
+#[derive(Debug)]
+pub(crate) struct Unfinished {
+    subscription: Option<String>,
+    step: &'static str,
+    cause: String,
+}
+
+impl Unfinished {
+    pub(super) fn at<E: std::fmt::Display>(step: &'static str) -> impl FnOnce(E) -> Self {
+        move |cause| Self {
+            subscription: None,
+            step,
+            cause: cause.to_string(),
+        }
+    }
+
+    /// The same, naming the subscription the event is about.
+    fn of(self, subscription_id: &str) -> Self {
+        Self {
+            subscription: Some(subscription_id.to_string()),
+            ..self
+        }
+    }
+}
+
+impl std::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(id) = &self.subscription {
+            write!(f, "subscription {id}: ")?;
+        }
+        write!(f, "{}: {}", self.step, self.cause)
+    }
+}
+
+/// What follows once a plan is stored.
+#[async_trait::async_trait]
+trait PlanFollows: Send + Sync {
+    /// The person's sign-in carries the tier, and a team is open or suspended
+    /// as the tier allows. May be done again.
+    async fn follow(
+        &self,
+        tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+        tier: &TenantTier,
+    ) -> Result<(), Unfinished>;
+}
+
+#[async_trait::async_trait]
+impl PlanFollows for AppState {
+    async fn follow(
+        &self,
+        tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+        tier: &TenantTier,
+    ) -> Result<(), Unfinished> {
+        // Both are tried: a sign-in that fails leaves no team open.
+        let sign_in = sync_tier(self, tenant_id, tier).await;
+        let team = reconcile_team_suspension(self, tenant_id, tier).await;
+        sign_in.and(team)
+    }
+}
+
+/// What the events of subscriptions read and write.
+struct StripeEvents<'a> {
+    stripe: &'a stripe::Client,
+    rows: &'a dyn BillingRepository,
+    teams: Option<&'a dyn TeamRepository>,
+    memberships: Option<&'a dyn MembershipRepository>,
+    event_bus: &'a Arc<aegis_orchestrator_core::infrastructure::event_bus::EventBus>,
+    follows: &'a dyn PlanFollows,
+}
+
+/// Held from reading a subscription to storing it, so that of two events at
+/// the same moment the one that read first does not store last.
+static ONE_EVENT_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Process a Stripe webhook event. Called from the stimulus/webhook handler
-/// when the source is `"stripe"`.
+/// when the source is `"stripe"`. An error asks Stripe to send it again; an
+/// event that is not used, or can never be stored, is logged and done with.
 ///
 /// Handles:
-/// - `checkout.session.completed` — link tenant to subscription, upgrade tier
-/// - `customer.subscription.created` — record it from its prices, as checkout does
-/// - `customer.subscription.updated` — sync tier/status/period_end
-/// - `customer.subscription.deleted` — downgrade to Free
-/// - `invoice.payment_failed` — mark subscription as past_due
+/// - `checkout.session.completed`, `customer.subscription.created` — record
+///   the subscription from its prices
+/// - `customer.subscription.updated`, `invoice.payment_failed` — sync tier,
+///   status, period end and seats
+/// - `customer.subscription.deleted` — downgrade to what is left, or to Free
 pub(crate) async fn process_stripe_event(
     state: &AppState,
     event_type: &str,
     payload: &serde_json::Value,
-) {
-    let billing_repo = match &state.billing_repo {
-        Some(r) => r.clone(),
-        None => {
-            warn!("Stripe webhook received but billing repository not configured");
-            return;
-        }
+) -> Result<(), Unfinished> {
+    let Some(subscription_id) = subscription_of_event(event_type, payload) else {
+        return Ok(());
+    };
+    settle_event(state, event_type, subscription_id)
+        .await
+        .map_err(|unfinished| unfinished.of(subscription_id))
+}
+
+async fn settle_event(
+    state: &AppState,
+    event_type: &str,
+    subscription_id: &str,
+) -> Result<(), Unfinished> {
+    let not_set_up = Unfinished::at("handling a Stripe event");
+    let Some(rows) = state.billing_repo.as_deref() else {
+        return Err(not_set_up("this node has no database"));
+    };
+    let stripe = state
+        .billing_config
+        .as_ref()
+        .and_then(stripe_client_from_config);
+    let Some(stripe) = stripe else {
+        return Err(not_set_up("this node has no Stripe key"));
     };
 
-    match event_type {
-        "checkout.session.completed" => {
-            handle_checkout_completed(state, &*billing_repo, payload).await;
-        }
-        "customer.subscription.created" => {
-            handle_subscription_created(state, &*billing_repo, payload).await;
-        }
-        "customer.subscription.updated" => {
-            handle_subscription_updated(state, &*billing_repo, payload).await;
-        }
-        "customer.subscription.deleted" => {
-            handle_subscription_deleted(state, &*billing_repo, payload).await;
-        }
-        "invoice.payment_failed" => {
-            handle_payment_failed(&*billing_repo, payload).await;
-        }
+    let _turn = ONE_EVENT_AT_A_TIME.lock().await;
+    let events = StripeEvents {
+        stripe: &stripe,
+        rows,
+        teams: state.team_repo.as_deref(),
+        memberships: state.membership_repo.as_deref(),
+        event_bus: &state.event_bus,
+        follows: state,
+    };
+    events.settle(event_type, subscription_id).await
+}
+
+/// The subscription an event is about; `None` when the event is not used.
+fn subscription_of_event<'a>(event_type: &str, payload: &'a serde_json::Value) -> Option<&'a str> {
+    let named = |key: &str| payload.get(key).and_then(|id| id.as_str());
+    let id = match event_type {
+        "checkout.session.completed" => named("subscription"),
+        "customer.subscription.created"
+        | "customer.subscription.updated"
+        | "customer.subscription.deleted" => named("id"),
+        "invoice.payment_failed" => invoiced_subscription(payload),
         _ => {
             info!(event_type, "Ignoring unhandled Stripe event type");
+            return None;
         }
-    }
-}
-
-async fn handle_checkout_completed(
-    state: &AppState,
-    billing_repo: &dyn BillingRepository,
-    payload: &serde_json::Value,
-) {
-    // payload is already event.data.object (the session object itself),
-    // extracted by the stimulus handler before calling process_stripe_event.
-    // The session carries only the subscription's id, so its prices are read
-    // from Stripe (aa ITEM-180).
-    let subscription_id = payload
-        .get("subscription")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-
-    let lines = checkout_subscription_lines(state, subscription_id);
-    let lines = tokio::time::timeout(STRIPE_TIME_LIMIT, lines).await;
-    let Some(lines) = lines.ok().flatten() else {
+    };
+    let id = id.filter(|id| !id.is_empty());
+    if id.is_none() {
         warn!(
-            "checkout.session.completed: subscription not readable from Stripe; \
-             customer.subscription.created records it"
+            event_type,
+            "A Stripe event names no subscription; nothing is changed"
         );
-        return;
-    };
-
-    let Some((tenant_id, tier)) = record_subscription_from_prices(
-        billing_repo,
-        payload,
-        subscription_id,
-        SubscriptionStatus::Active,
-        &lines,
-    )
-    .await
-    else {
-        return;
-    };
-
-    // Sync tier to Keycloak via EffectiveTierService (ADR-111 Phase 3) —
-    // consumer tenants route through effective-tier computation; enterprise
-    // tenants fall back to the legacy direct path.
-    sync_tier(state, &tenant_id, &tier).await;
-
-    info!(
-        tenant_id = %tenant_id,
-        tier = tier_to_str(&tier),
-        "Checkout completed — subscription activated"
-    );
-}
-
-/// `customer.subscription.created` — record the subscription from its own
-/// prices, exactly as a completed checkout does (aa ITEM-180), so whichever
-/// of the two events arrives first stores the tier and seats the prices
-/// sell. A subscription that is not yet active or trialing is left to the
-/// checkout completion and to `customer.subscription.updated`.
-async fn handle_subscription_created(
-    state: &AppState,
-    billing_repo: &dyn BillingRepository,
-    payload: &serde_json::Value,
-) {
-    let subscription_id = payload
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    let status_str = payload
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("none");
-    let status = SubscriptionStatus::from_stripe(status_str);
-    if !matches!(
-        status,
-        SubscriptionStatus::Active | SubscriptionStatus::Trialing
-    ) {
-        info!(
-            status = status_str,
-            "customer.subscription.created: not active yet; not recorded"
-        );
-        return;
     }
-
-    let lines = plan_lines_from_json(payload);
-    let Some((tenant_id, tier)) =
-        record_subscription_from_prices(billing_repo, payload, subscription_id, status, &lines)
-            .await
-    else {
-        return;
-    };
-
-    sync_tier(state, &tenant_id, &tier).await;
-
-    info!(
-        tenant_id = %tenant_id,
-        tier = tier_to_str(&tier),
-        "Subscription created — recorded from its prices"
-    );
+    id
 }
 
-/// The lines of the subscription a completed checkout created, read from
-/// Stripe. `None` when billing is not configured or Stripe does not answer.
-async fn checkout_subscription_lines(
-    state: &AppState,
+/// A subscription read from Stripe, in the form an event carries it, with
+/// what is read of one here.
+fn as_in_an_event(sub: &stripe_billing::Subscription) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = sub
+        .items
+        .data
+        .iter()
+        .map(|item| {
+            let interval = item.price.recurring.as_ref().map(|r| r.interval.as_str());
+            json!({
+                "id": item.id.to_string(),
+                "quantity": item.quantity,
+                "price": {
+                    "metadata": item.price.metadata,
+                    "recurring": {"interval": interval},
+                },
+            })
+        })
+        .collect();
+    json!({
+        "id": sub.id.to_string(),
+        "customer": sub.customer.id().to_string(),
+        "status": sub.status.as_str(),
+        "current_period_end": current_sub_items_from(sub).current_period_end,
+        "cancel_at_period_end": sub.cancel_at_period_end,
+        "metadata": sub.metadata,
+        "items": {"data": items},
+    })
+}
+
+/// The subscription as Stripe has it now; `None` when Stripe has none of that
+/// id.
+async fn subscription_now(
+    stripe: &stripe::Client,
     subscription_id: &str,
-) -> Option<Vec<PlanLine>> {
-    if subscription_id.is_empty() {
-        return None;
-    }
-    let billing = state.billing_config.as_ref()?;
-    let stripe = stripe_client_from_config(billing)?;
+) -> Result<Option<serde_json::Value>, Unfinished> {
+    let step = "reading a subscription from Stripe";
     let sid: SubscriptionId = subscription_id
         .parse()
         .expect("SubscriptionId parse is infallible");
-    match RetrieveSubscription::new(sid).send(&stripe).await {
-        Ok(sub) => Some(plan_lines_from_typed(&sub)),
-        Err(e) => {
-            warn!(error = %e, "Failed to retrieve the subscription of a completed checkout");
-            None
+    let request = RetrieveSubscription::new(sid);
+    let answer = tokio::time::timeout(STRIPE_TIME_LIMIT, request.send(stripe)).await;
+    match answer {
+        Ok(Ok(sub)) => Ok(Some(as_in_an_event(&sub))),
+        Ok(Err(e)) if is_missing(&e) => Ok(None),
+        Ok(Err(e)) => Err(Unfinished::at(step)(e)),
+        Err(e) => Err(Unfinished::at(step)(e)),
+    }
+}
+
+impl StripeEvents<'_> {
+    /// Store what holds of the subscription an event named, and what follows
+    /// from it.
+    async fn settle(&self, event_type: &str, subscription_id: &str) -> Result<(), Unfinished> {
+        let Some(now) = subscription_now(self.stripe, subscription_id).await? else {
+            return self.report_missing(event_type, subscription_id).await;
+        };
+        let status = now["status"].as_str().unwrap_or("none");
+        let begins = matches!(
+            event_type,
+            "checkout.session.completed" | "customer.subscription.created"
+        );
+        match SubscriptionStatus::from_stripe(status) {
+            SubscriptionStatus::Canceled => handle_subscription_ended(self, &now).await,
+            SubscriptionStatus::Active | SubscriptionStatus::Trialing if begins => {
+                handle_subscription_begun(self, &now).await
+            }
+            _ if begins => {
+                info!(status, event_type, "Not active yet; not recorded");
+                Ok(())
+            }
+            _ => handle_subscription_changed(self, &now).await,
         }
     }
+
+    /// Stripe has no such subscription. A key of another account gives the
+    /// same answer, so nobody's plan is taken for it.
+    async fn report_missing(
+        &self,
+        event_type: &str,
+        subscription_id: &str,
+    ) -> Result<(), Unfinished> {
+        error!(
+            event_type,
+            subscription_id,
+            "Stripe does not find the subscription of its event; nothing is changed"
+        );
+        let row = self
+            .rows
+            .get_subscription_by_stripe_sub_id(subscription_id)
+            .await
+            .map_err(Unfinished::at("looking up a subscription"))?;
+        if let Some(row) = row {
+            self.event_bus
+                .publish_drift_event(DriftEvent::StripeSubscriptionMissing {
+                    subscription_id: subscription_id.to_string(),
+                    tenant_id: row.tenant_id,
+                    detected_at: chrono::Utc::now(),
+                });
+        }
+        Ok(())
+    }
+}
+
+/// Record a subscription that runs from its own prices (aa ITEM-180),
+/// whichever of the two events of its beginning arrives first. One that does
+/// not run yet is left to `customer.subscription.updated`.
+async fn handle_subscription_begun(
+    events: &StripeEvents<'_>,
+    obj: &serde_json::Value,
+) -> Result<(), Unfinished> {
+    let subscription_id = obj.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+    let status_str = obj.get("status").and_then(|v| v.as_str()).unwrap_or("none");
+    let status = SubscriptionStatus::from_stripe(status_str);
+    let lines = plan_lines_from_json(obj);
+    let recorded =
+        record_subscription_from_prices(events.rows, obj, subscription_id, status, &lines).await?;
+    let Some((tenant_id, tier)) = recorded else {
+        return Ok(());
+    };
+
+    events.follows.follow(&tenant_id, &tier).await?;
+
+    info!(
+        tenant_id = %tenant_id,
+        tier = tier_to_str(&tier),
+        "Subscription recorded from its prices"
+    );
+    Ok(())
 }
 
 /// Upsert the subscription row of a new Stripe subscription (aa ITEM-180).
 ///
-/// `obj` is the checkout session or the subscription object: it supplies the
+/// `obj` is the subscription object, or a checkout session: it supplies the
 /// customer and the `user_sub` / `tenant_id` the orchestrator itself wrote
 /// into the metadata at checkout. Tier and seats come only from `lines`, the
 /// subscription's prices; the metadata's `tier` and `extra_seats` were copied
 /// from the caller's request and are never read. Answers the tenant and tier
-/// recorded, or `None` when nothing was stored.
+/// recorded, or `None` when it can never be stored as it is.
 async fn record_subscription_from_prices(
     billing_repo: &dyn BillingRepository,
     obj: &serde_json::Value,
     subscription_id: &str,
     status: SubscriptionStatus,
     lines: &[PlanLine],
-) -> Option<(
-    aegis_orchestrator_core::domain::tenant::TenantId,
-    TenantTier,
-)> {
+) -> Result<
+    Option<(
+        aegis_orchestrator_core::domain::tenant::TenantId,
+        TenantTier,
+    )>,
+    Unfinished,
+> {
     let customer_id = obj
         .get("customer")
         .and_then(|v| v.as_str())
@@ -3402,8 +3538,11 @@ async fn record_subscription_from_prices(
     let tenant_id_str = match tenant_id_hint.as_deref() {
         Some(s) => s,
         None => {
-            warn!("Stripe subscription event: no tenant_id in metadata");
-            return None;
+            error!(
+                subscription_id,
+                "Stripe subscription event: no tenant_id in metadata; not recorded"
+            );
+            return Ok(None);
         }
     };
 
@@ -3416,34 +3555,27 @@ async fn record_subscription_from_prices(
                 // logging to prevent CR/LF log-injection that could forge a
                 // second log entry in the daemon's structured-log pipeline.
                 let safe = crate::daemon::log_sanitize::sanitize_for_log(tenant_id_str);
-                warn!(error = %e, tenant_id = %safe, "Invalid tenant_id in checkout metadata");
-                return None;
+                error!(error = %e, tenant_id = %safe, "Invalid tenant_id in checkout metadata");
+                return Ok(None);
             }
         };
 
     let Some((tier, total_seats)) = plan_from_lines(lines) else {
-        warn!(
+        error!(
             tenant_id = %tenant_id,
             "Stripe subscription has no base-plan price of a paid tier; not recorded"
         );
-        return None;
+        return Ok(None);
     };
     let now = chrono::Utc::now();
 
     // Primary lookup by user_sub (anti-fragile); fall back to customer_id.
     let existing = if let Some(ref us) = user_sub {
-        billing_repo
-            .get_subscription_by_user_sub(us)
-            .await
-            .ok()
-            .flatten()
+        billing_repo.get_subscription_by_user_sub(us).await
     } else {
-        billing_repo
-            .get_subscription_by_customer(customer_id)
-            .await
-            .ok()
-            .flatten()
-    };
+        billing_repo.get_subscription_by_customer(customer_id).await
+    }
+    .map_err(Unfinished::at("looking up a subscription"))?;
 
     let created_at = existing.as_ref().map(|s| s.created_at).unwrap_or(now);
 
@@ -3453,20 +3585,26 @@ async fn record_subscription_from_prices(
         stripe_subscription_id: Some(subscription_id.to_string()),
         tier,
         status,
-        current_period_end: None,
-        cancel_at_period_end: false,
+        current_period_end: obj
+            .get("current_period_end")
+            .and_then(|v| v.as_i64())
+            .and_then(unix_to_utc),
+        cancel_at_period_end: obj
+            .get("cancel_at_period_end")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         created_at,
         updated_at: now,
         seat_count: total_seats,
         user_sub,
     };
 
-    if let Err(e) = billing_repo.upsert_subscription(&sub).await {
-        warn!(error = %e, "Failed to upsert subscription from its prices");
-        return None;
-    }
+    billing_repo
+        .upsert_subscription(&sub)
+        .await
+        .map_err(Unfinished::at("storing a subscription"))?;
 
-    Some((tenant_id, tier))
+    Ok(Some((tenant_id, tier)))
 }
 
 /// What an event about one Stripe subscription means for the stored row. A
@@ -3535,34 +3673,34 @@ fn best_held(held: impl Iterator<Item = HeldSubscription>) -> Option<HeldSubscri
 }
 
 /// What the customer still holds at Stripe beside the subscription that
-/// ended. When Stripe does not say, nothing is found; the next event of
-/// another one stores it ([`EventOn::Successor`]).
+/// ended; an error when Stripe does not say. A customer Stripe no longer has
+/// holds nothing.
 async fn held_beside(
-    state: &AppState,
+    stripe: &stripe::Client,
     customer_id: &str,
     ended_id: &str,
-) -> Option<HeldSubscription> {
-    let stripe = stripe_client_from_config(state.billing_config.as_ref()?)?;
-    let request = stripe_billing::subscription::ListSubscription::new()
+) -> Result<Option<HeldSubscription>, Unfinished> {
+    let step = "listing what else a customer holds at Stripe";
+    let request = ListSubscription::new()
         .customer(customer_id.to_string())
         .limit(100);
-    let limit = std::time::Duration::from_secs(20);
-    let Ok(listed) = tokio::time::timeout(limit, request.send(&stripe)).await else {
-        warn!("Stripe did not say in time what else a customer holds");
-        return None;
-    };
-    match listed {
-        Ok(subs) => best_held(
-            subs.data
-                .iter()
-                .filter(|sub| sub.id.as_str() != ended_id)
-                .filter_map(HeldSubscription::of),
-        ),
-        Err(e) => {
-            warn!(error = %e, "Failed to list what else a customer holds at Stripe");
-            None
+    let answer = tokio::time::timeout(STRIPE_TIME_LIMIT, request.send(stripe))
+        .await
+        .map_err(Unfinished::at(step))?;
+    let subs = match answer {
+        Ok(subs) => subs,
+        Err(e) if names_what_is_missing(&e) => {
+            warn!(customer_id, "Stripe no longer has the customer");
+            return Ok(None);
         }
-    }
+        Err(e) => return Err(Unfinished::at(step)(e)),
+    };
+    Ok(best_held(
+        subs.data
+            .iter()
+            .filter(|sub| sub.id.as_str() != ended_id)
+            .filter_map(HeldSubscription::of),
+    ))
 }
 
 /// Store that the subscription of `sub` has ended, and in its place the
@@ -3612,28 +3750,8 @@ fn invoiced_subscription(invoice: &serde_json::Value) -> Option<&str> {
 /// primary lookup misses, we fall back to `stripe_subscription_id`, which
 /// is a second independent reference to the same row. If both miss, we
 /// publish a structured drift event so the orphan is visible rather than
-/// silently dropped.
-async fn resolve_subscription_for_webhook(
-    state: &AppState,
-    billing_repo: &dyn BillingRepository,
-    user_sub: Option<&str>,
-    customer_id: &str,
-    subscription_id: &str,
-    event_name: &str,
-) -> Option<TenantSubscription> {
-    resolve_subscription_for_webhook_with(
-        &state.event_bus,
-        billing_repo,
-        user_sub,
-        customer_id,
-        subscription_id,
-        event_name,
-    )
-    .await
-}
-
-/// Testable variant of [`resolve_subscription_for_webhook`] that accepts the
-/// event bus directly instead of pulling it out of [`AppState`].
+/// silently dropped. A miss while the database did not answer one of the
+/// lookups is no orphan but an error.
 async fn resolve_subscription_for_webhook_with(
     event_bus: &std::sync::Arc<aegis_orchestrator_core::infrastructure::event_bus::EventBus>,
     billing_repo: &dyn BillingRepository,
@@ -3641,22 +3759,25 @@ async fn resolve_subscription_for_webhook_with(
     customer_id: &str,
     subscription_id: &str,
     event_name: &str,
-) -> Option<TenantSubscription> {
+) -> Result<Option<TenantSubscription>, Unfinished> {
+    let mut unread = None;
     // Primary: lookup by immutable user_sub when present in metadata.
     if let Some(us) = user_sub {
         match billing_repo.get_subscription_by_user_sub(us).await {
-            Ok(Some(s)) => return Some(s),
+            Ok(Some(s)) => return Ok(Some(s)),
             Ok(None) => {}
             Err(e) => {
                 warn!(error = %e, event_name, "Failed user_sub lookup for webhook");
+                unread = Some(e);
             }
         }
     }
     match billing_repo.get_subscription_by_customer(customer_id).await {
-        Ok(Some(s)) => return Some(s),
+        Ok(Some(s)) => return Ok(Some(s)),
         Ok(None) => {}
         Err(e) => {
             warn!(error = %e, event_name, "Failed primary customer lookup for webhook");
+            unread = Some(e);
             // Fall through to secondary lookup — a transient DB error on one
             // query shouldn't kill the whole reconciliation path.
         }
@@ -3675,13 +3796,18 @@ async fn resolve_subscription_for_webhook_with(
                     "Recovered local subscription via stripe_subscription_id secondary lookup — \
                      cached stripe_customer_id had drifted"
                 );
-                return Some(s);
+                return Ok(Some(s));
             }
             Ok(None) => {}
             Err(e) => {
                 warn!(error = %e, event_name, "Secondary subscription lookup failed");
+                unread = Some(e);
             }
         }
+    }
+
+    if let Some(e) = unread {
+        return Err(Unfinished::at("looking up a subscription")(e));
     }
 
     warn!(
@@ -3693,15 +3819,14 @@ async fn resolve_subscription_for_webhook_with(
         tenant_id: None,
         detected_at: chrono::Utc::now(),
     });
-    None
+    Ok(None)
 }
 
-async fn handle_subscription_updated(
-    state: &AppState,
-    billing_repo: &dyn BillingRepository,
-    payload: &serde_json::Value,
-) {
-    let obj = payload;
+async fn handle_subscription_changed(
+    events: &StripeEvents<'_>,
+    obj: &serde_json::Value,
+) -> Result<(), Unfinished> {
+    let billing_repo = events.rows;
 
     let customer_id = obj
         .get("customer")
@@ -3715,18 +3840,17 @@ async fn handle_subscription_updated(
         .and_then(|m| m.get("user_sub"))
         .and_then(|v| v.as_str());
 
-    let sub = match resolve_subscription_for_webhook(
-        state,
+    let Some(sub) = resolve_subscription_for_webhook_with(
+        events.event_bus,
         billing_repo,
         user_sub,
         customer_id,
         subscription_id,
         "subscription.updated",
     )
-    .await
-    {
-        Some(s) => s,
-        None => return,
+    .await?
+    else {
+        return Ok(());
     };
 
     let status_str = obj.get("status").and_then(|v| v.as_str()).unwrap_or("none");
@@ -3745,7 +3869,7 @@ async fn handle_subscription_updated(
                 subscription_id,
                 "A customer holds a subscription beside the stored one; not recorded"
             );
-            return;
+            return Ok(());
         }
         // The stored one has ended: this is what the person has now.
         EventOn::Successor => {
@@ -3757,9 +3881,9 @@ async fn handle_subscription_updated(
                 status.clone(),
                 &lines,
             )
-            .await;
+            .await?;
             if recorded.is_none() {
-                return;
+                return Ok(());
             }
         }
     }
@@ -3767,34 +3891,27 @@ async fn handle_subscription_updated(
     // Determine tier from the base-plan price (aa ITEM-181: Free without one)
     let tier = tier_after_subscription_update(obj, sub.tier);
 
-    if let Err(e) = billing_repo
+    billing_repo
         .update_tier(&sub.tenant_id, &tier, &status, period_end)
         .await
-    {
-        warn!(error = %e, "Failed to update subscription tier");
-    }
+        .map_err(Unfinished::at("storing the tier"))?;
 
-    // Propagate the new tier to Keycloak so JWT claims reflect it immediately
-    // (e.g. Pro → Business upgrades via the Stripe portal). Routed through the
-    // EffectiveTierService (ADR-111 Phase 3) for consumer tenants.
-    sync_tier(state, &sub.tenant_id, &tier).await;
-
-    // Colony suspension: if this subscription belongs to a team tenant and
-    // the tier dropped below Business, suspend the colony so team-context
-    // requests are rejected. Re-suspension is idempotent.
-    reconcile_team_suspension(state, &sub.tenant_id, &tier).await;
+    // The new tier reaches the person's sign-in at once (e.g. Pro → Business
+    // upgrades via the Stripe portal), and a team whose tier dropped below
+    // Business is suspended.
+    events.follows.follow(&sub.tenant_id, &tier).await?;
 
     // ADR-111 §Billing Model: a team's seat_count follows its members, a
     // person's the seats they pay for. SeatCountChanged is published for a
     // team whenever the stored value was another.
     let (new_seats_u32, team_id) = seats_after_subscription_update(
-        state.team_repo.as_deref(),
-        state.membership_repo.as_deref(),
+        events.teams,
+        events.memberships,
         &sub,
         obj,
         &tier,
     )
-    .await;
+    .await?;
 
     if new_seats_u32 != sub.seat_count {
         let drift = (new_seats_u32 as i64 - sub.seat_count as i64).abs();
@@ -3814,13 +3931,12 @@ async fn handle_subscription_updated(
                 "Correcting seat_count after a subscription update"
             );
         }
-        if let Err(e) = billing_repo
+        billing_repo
             .update_seat_count_by_customer(customer_id, new_seats_u32)
             .await
-        {
-            warn!(error = %e, "Failed to reconcile seat_count");
-        } else if let Some(team_id) = team_id {
-            state.event_bus.publish_team_event(
+            .map_err(Unfinished::at("storing the seat count"))?;
+        if let Some(team_id) = team_id {
+            events.event_bus.publish_team_event(
                 aegis_orchestrator_core::domain::team::TeamEvent::SeatCountChanged {
                     team_id,
                     previous_count: sub.seat_count,
@@ -3835,62 +3951,31 @@ async fn handle_subscription_updated(
     // When the base plan tier changes (e.g. Pro → Business via Stripe Portal),
     // the seat add-on line item may still reference the old tier's price. Detect
     // this and swap it to the new tier's seat price, preserving quantity.
-    let migrated = migrate_seat_addon_if_needed(state, obj, &tier);
-    if tokio::time::timeout(STRIPE_TIME_LIMIT, migrated)
+    let migrated = migrate_seat_addon_if_needed(events.stripe, obj, &tier);
+    tokio::time::timeout(STRIPE_TIME_LIMIT, migrated)
         .await
-        .is_err()
-    {
-        warn!(tenant_id = %sub.tenant_id, "Stripe did not answer about the seat add-on in time");
-    }
+        .map_err(Unfinished::at("moving the seat add-on"))??;
 
     info!(
         tenant_id = %sub.tenant_id,
         status = status_str,
         "Subscription updated"
     );
-}
-
-/// Look up a local subscription row by Stripe subscription id, routing
-/// through the state's billing repo if configured.
-async fn billing_repo_for_sub_id(
-    state: &AppState,
-    sub_id: &str,
-) -> Result<Option<TenantSubscription>, String> {
-    match &state.billing_repo {
-        Some(repo) => repo
-            .get_subscription_by_stripe_sub_id(sub_id)
-            .await
-            .map_err(|e| e.to_string()),
-        None => Ok(None),
-    }
-}
-
-/// Null out `stripe_subscription_id` for a tenant whose cached id is dead.
-async fn clear_stale_sub_id(
-    state: &AppState,
-    tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
-) -> Result<(), String> {
-    match &state.billing_repo {
-        Some(repo) => repo
-            .clear_stripe_subscription_id(tenant_id)
-            .await
-            .map_err(|e| e.to_string()),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// If the subscription has a seat add-on from a different tier than the current
 /// base plan, swap it to the correct tier's seat price (same interval, same qty).
 async fn migrate_seat_addon_if_needed(
-    state: &AppState,
+    stripe_client: &stripe::Client,
     subscription_obj: &serde_json::Value,
     new_tier: &TenantTier,
-) {
+) -> Result<(), Unfinished> {
     let new_tier_str = tier_to_str(new_tier);
 
     // Free / System tiers don't have seat add-ons
     if matches!(new_tier, TenantTier::Free | TenantTier::System) {
-        return;
+        return Ok(());
     }
 
     let items = match subscription_obj
@@ -3899,7 +3984,7 @@ async fn migrate_seat_addon_if_needed(
         .and_then(|d| d.as_array())
     {
         Some(arr) => arr,
-        None => return,
+        None => return Ok(()),
     };
 
     // Find a seat add-on item whose price belongs to a *different* tier
@@ -3916,20 +4001,13 @@ async fn migrate_seat_addon_if_needed(
 
     let (old_item_id, old_tier, interval, quantity) = match seat_item {
         Some(s) => s,
-        None => return, // no mismatched seat item — nothing to do
+        None => return Ok(()), // no mismatched seat item — nothing to do
     };
 
-    // Build a Stripe client to perform the migration
-    let billing = match &state.billing_config {
-        Some(c) => c,
-        None => return,
-    };
-    let stripe_client = match stripe_client_from_config(billing) {
-        Some(c) => c,
-        None => return,
-    };
-
-    let new_seat_price = match find_seat_price_id(&stripe_client, new_tier_str, &interval).await {
+    let new_seat_price = seat_price(stripe_client, new_tier_str, &interval)
+        .await
+        .map_err(Unfinished::at("reading the price of a seat"))?;
+    let new_seat_price = match new_seat_price {
         Some(p) => p,
         None => {
             warn!(
@@ -3937,48 +4015,14 @@ async fn migrate_seat_addon_if_needed(
                 interval = %interval,
                 "No active Stripe seat price (metadata.kind=seat) for tier/interval — cannot migrate seat add-on"
             );
-            return;
+            return Ok(());
         }
     };
 
     let sub_id_str = match subscription_obj.get("id").and_then(|v| v.as_str()) {
         Some(id) => id,
-        None => return,
+        None => return Ok(()),
     };
-
-    // Anti-fragility: before issuing the UpdateSubscription call, probe
-    // Stripe to confirm the subscription still exists. If it's gone (sandbox
-    // reset, concurrent cancellation) there's nothing to migrate — clear
-    // the stale reference in our DB and publish a drift event rather than
-    // surfacing an opaque Stripe 404 to the webhook processor.
-    let exists = match stripe_subscription_exists(&stripe_client, sub_id_str).await {
-        Ok(exists) => exists,
-        Err(e) => {
-            warn!(error = %e, subscription_id = sub_id_str, "Seat add-on not migrated");
-            return;
-        }
-    };
-    if !exists {
-        warn!(
-            subscription_id = sub_id_str,
-            "Skipping seat addon migration; Stripe subscription no longer exists"
-        );
-        // Try to find the local row so we can clear the stale ref and
-        // attribute the drift event to the correct tenant.
-        if let Ok(Some(local)) = billing_repo_for_sub_id(state, sub_id_str).await {
-            if let Err(e) = clear_stale_sub_id(state, &local.tenant_id).await {
-                warn!(error = %e, tenant_id = %local.tenant_id, "Failed to clear stale stripe_subscription_id");
-            }
-            state
-                .event_bus
-                .publish_drift_event(DriftEvent::StripeSubscriptionMissing {
-                    subscription_id: sub_id_str.to_string(),
-                    tenant_id: local.tenant_id,
-                    detected_at: chrono::Utc::now(),
-                });
-        }
-        return;
-    }
 
     let sub_id: SubscriptionId = sub_id_str
         .parse()
@@ -4001,7 +4045,7 @@ async fn migrate_seat_addon_if_needed(
 
     match UpdateSubscription::new(sub_id)
         .items(update_items)
-        .send(&stripe_client)
+        .send(stripe_client)
         .await
     {
         Ok(_) => {
@@ -4013,26 +4057,26 @@ async fn migrate_seat_addon_if_needed(
                 quantity,
                 "Migrated seat add-on to new tier price"
             );
+            Ok(())
         }
+        Err(e) if may_pass(&e) => Err(Unfinished::at("moving the seat add-on")(e)),
         Err(e) => {
             error!(
                 error = %e,
                 subscription_id = sub_id_str,
                 old_tier = old_tier,
                 new_tier = new_tier_str,
-                "Failed to migrate seat add-on to new tier price"
+                "Stripe refused to move the seat add-on to the new tier's price"
             );
+            Ok(())
         }
     }
 }
 
-async fn handle_subscription_deleted(
-    state: &AppState,
-    billing_repo: &dyn BillingRepository,
-    payload: &serde_json::Value,
-) {
-    let obj = payload;
-
+async fn handle_subscription_ended(
+    events: &StripeEvents<'_>,
+    obj: &serde_json::Value,
+) -> Result<(), Unfinished> {
     let customer_id = obj
         .get("customer")
         .and_then(|v| v.as_str())
@@ -4045,18 +4089,17 @@ async fn handle_subscription_deleted(
         .and_then(|m| m.get("user_sub"))
         .and_then(|v| v.as_str());
 
-    let sub = match resolve_subscription_for_webhook(
-        state,
-        billing_repo,
+    let Some(sub) = resolve_subscription_for_webhook_with(
+        events.event_bus,
+        events.rows,
         user_sub,
         customer_id,
         subscription_id,
         "subscription.deleted",
     )
-    .await
-    {
-        Some(s) => s,
-        None => return,
+    .await?
+    else {
+        return Ok(());
     };
 
     if event_on(&sub, subscription_id, &SubscriptionStatus::Canceled) == EventOn::Surplus {
@@ -4064,30 +4107,26 @@ async fn handle_subscription_deleted(
             subscription_id,
             "A surplus subscription ended; the stored one stands"
         );
-        return;
+        // The stored one may have taken its place just now, by an event that
+        // was not finished.
+        return events.follows.follow(&sub.tenant_id, &sub.tier).await;
     }
 
     // Down to what the person still pays for at Stripe, or to Free.
-    let other = held_beside(state, &sub.stripe_customer_id, subscription_id).await;
-    let tier = match end_stored_subscription(billing_repo, &sub, other).await {
-        Ok(tier) => tier,
-        Err(e) => {
-            warn!(error = %e, "Failed to downgrade subscription");
-            return;
-        }
-    };
+    let other = held_beside(events.stripe, &sub.stripe_customer_id, subscription_id).await?;
+    let tier = end_stored_subscription(events.rows, &sub, other)
+        .await
+        .map_err(Unfinished::at("storing the end of a subscription"))?;
 
-    sync_tier(state, &sub.tenant_id, &tier).await;
-
-    // Colony suspension: deletion can drop the tenant to Free, which cannot own
-    // a colony. Suspend the team so team-context requests are rejected.
-    reconcile_team_suspension(state, &sub.tenant_id, &tier).await;
+    // Free cannot own a team, so its team is suspended.
+    events.follows.follow(&sub.tenant_id, &tier).await?;
 
     info!(
         tenant_id = %sub.tenant_id,
         tier = tier_to_str(&tier),
         "Subscription deleted"
     );
+    Ok(())
 }
 
 /// Reconcile team colony status against the (possibly new) subscription tier.
@@ -4107,12 +4146,12 @@ async fn reconcile_team_suspension(
     state: &AppState,
     tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
     tier: &TenantTier,
-) {
+) -> Result<(), Unfinished> {
     let (Some(team_repo), Some(service)) = (
         state.team_repo.as_ref(),
         state.effective_tier_service.as_ref(),
     ) else {
-        return;
+        return Ok(());
     };
     // Look up the cached customer id (for the orphan event); fine to pass
     // empty string if we can't resolve it — the drift event only requires
@@ -4134,7 +4173,7 @@ async fn reconcile_team_suspension(
         tier,
         Some((&state.event_bus, &cached_customer)),
     )
-    .await;
+    .await
 }
 
 /// Core suspension reconciliation — parameterised by the collaborators so
@@ -4149,9 +4188,9 @@ async fn reconcile_team_suspension_with(
         &std::sync::Arc<aegis_orchestrator_core::infrastructure::event_bus::EventBus>,
         &str,
     )>,
-) {
+) -> Result<(), Unfinished> {
     if !tenant_id.is_team() {
-        return;
+        return Ok(());
     }
     match team_repo.find_by_tenant_id(tenant_id).await {
         Ok(Some(mut team)) => {
@@ -4161,29 +4200,30 @@ async fn reconcile_team_suspension_with(
             if should_suspend {
                 if let Err(e) = team.suspend() {
                     warn!(error = %e, team_id = %team.id, "failed to suspend team");
-                } else if let Err(e) = team_repo.save(&team).await {
-                    warn!(error = %e, team_id = %team.id, "failed to persist suspended team");
                 } else {
+                    team_repo
+                        .save(&team)
+                        .await
+                        .map_err(Unfinished::at("storing a suspended team"))?;
                     info!(team_id = %team.id, "colony suspended");
                 }
             } else if should_resume {
                 if let Err(e) = team.resume() {
                     warn!(error = %e, team_id = %team.id, "failed to resume team");
-                } else if let Err(e) = team_repo.save(&team).await {
-                    warn!(error = %e, team_id = %team.id, "failed to persist resumed team");
                 } else {
+                    team_repo
+                        .save(&team)
+                        .await
+                        .map_err(Unfinished::at("storing a resumed team"))?;
                     info!(team_id = %team.id, "colony resumed");
                 }
             }
             // Either way, recompute all member tiers so the shared ceiling
             // tracks the new colony state.
-            if let Err(e) = service.recompute_for_team(&team.id).await {
-                warn!(
-                    error = %e,
-                    team_id = %team.id,
-                    "failed to recompute team tiers after suspension state change"
-                );
-            }
+            service
+                .recompute_for_team(&team.id)
+                .await
+                .map_err(Unfinished::at("recomputing a team's tiers"))
         }
         Ok(None) => {
             // Orphan subscription: the billing row references a team tenant
@@ -4202,54 +4242,10 @@ async fn reconcile_team_suspension_with(
                     detected_at: chrono::Utc::now(),
                 });
             }
+            Ok(())
         }
-        Err(e) => {
-            warn!(error = %e, tenant_id = %tenant_id, "failed to look up team for suspension check");
-        }
+        Err(e) => Err(Unfinished::at("looking up a team")(e)),
     }
-}
-
-async fn handle_payment_failed(billing_repo: &dyn BillingRepository, payload: &serde_json::Value) {
-    let obj = payload;
-
-    let customer_id = obj
-        .get("customer")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-
-    let sub = match billing_repo.get_subscription_by_customer(customer_id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => return,
-        Err(e) => {
-            warn!(error = %e, "Failed to look up subscription for payment failure");
-            return;
-        }
-    };
-    let invoiced = invoiced_subscription(obj).unwrap_or_default();
-    if event_on(&sub, invoiced, &SubscriptionStatus::PastDue) == EventOn::Surplus {
-        info!(
-            subscription_id = invoiced,
-            "A surplus subscription's payment failed; the stored one stands"
-        );
-        return;
-    }
-
-    if let Err(e) = billing_repo
-        .update_tier(
-            &sub.tenant_id,
-            &sub.tier,
-            &SubscriptionStatus::PastDue,
-            sub.current_period_end,
-        )
-        .await
-    {
-        warn!(error = %e, "Failed to mark subscription as past_due");
-    }
-
-    info!(
-        tenant_id = %sub.tenant_id,
-        "Invoice payment failed — marked past_due"
-    );
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -4376,35 +4372,34 @@ fn consumer_tenant_id_to_user_sub(
 /// For enterprise tenants (dedicated `tenant-{slug}` realms), falls back to
 /// the legacy [`sync_tier_to_keycloak`] path since enterprise realms have a
 /// different identity model and are unaffected by the colony-tier model.
+///
+/// A team has no realm: its members' tiers are recomputed with its
+/// suspension ([`reconcile_team_suspension`]).
 async fn sync_tier(
     state: &AppState,
     tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
     tier: &TenantTier,
-) {
+) -> Result<(), Unfinished> {
+    if tenant_id.is_team() {
+        return Ok(());
+    }
     if let Some(user_sub) = consumer_tenant_id_to_user_sub(tenant_id) {
         if let Some(service) = &state.effective_tier_service {
-            match service.recompute_for_user(&user_sub).await {
-                Ok(effective) => {
-                    tracing::debug!(
-                        user_sub = %user_sub,
-                        ?effective,
-                        "effective tier recomputed after billing event"
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        user_sub = %user_sub,
-                        "effective tier recompute failed"
-                    );
-                }
-            }
-            return;
+            let effective = service
+                .recompute_for_user(&user_sub)
+                .await
+                .map_err(Unfinished::at("recomputing a person's tier"))?;
+            tracing::debug!(
+                user_sub = %user_sub,
+                ?effective,
+                "effective tier recomputed after billing event"
+            );
+            return Ok(());
         }
         // EffectiveTierService not wired — fall through to direct sync so the
         // user's JWT at minimum reflects their personal subscription.
     }
-    sync_tier_to_keycloak(state, tenant_id, tier).await;
+    sync_tier_to_keycloak(state, tenant_id, tier).await
 }
 
 /// Sync the billing tier to Keycloak's `zaru_tier` user attribute.
@@ -4421,12 +4416,12 @@ async fn sync_tier_to_keycloak(
     state: &AppState,
     tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
     tier: &TenantTier,
-) {
+) -> Result<(), Unfinished> {
     let kc = match &state.keycloak_admin {
         Some(c) => c.clone(),
         None => {
             warn!("Cannot sync tier to Keycloak: admin client not configured");
-            return;
+            return Ok(());
         }
     };
 
@@ -4438,7 +4433,7 @@ async fn sync_tier_to_keycloak(
             tenant_id = %tenant_id,
             "sync_tier_to_keycloak received shared consumer realm slug — expected a per-user tenant ID; skipping"
         );
-        return;
+        return Ok(());
     }
 
     if let Some(user_sub) = consumer_tenant_id_to_user_sub(tenant_id) {
@@ -4446,18 +4441,10 @@ async fn sync_tier_to_keycloak(
         let realm = "zaru-consumer";
         match kc.get_user(realm, &user_sub).await {
             Ok(Some(user)) => {
-                if let Err(e) = kc
-                    .set_user_attribute(realm, &user.id, "zaru_tier", tier_value)
+                kc.set_user_attribute(realm, &user.id, "zaru_tier", tier_value)
                     .await
-                {
-                    warn!(
-                        error = %e,
-                        user_id = %user_sub,
-                        "Failed to sync zaru_tier to Keycloak"
-                    );
-                } else {
-                    invalidate_zaru_sessions(state, &user.id).await;
-                }
+                    .map_err(Unfinished::at("telling Keycloak a person's tier"))?;
+                invalidate_zaru_sessions(state, &user.id).await;
             }
             Ok(None) => {
                 info!(
@@ -4472,32 +4459,16 @@ async fn sync_tier_to_keycloak(
                         detected_at: chrono::Utc::now(),
                     });
             }
-            Err(e) => {
-                warn!(error = %e, user_sub = %user_sub, "Failed to fetch Keycloak user for tier sync");
-            }
+            Err(e) => return Err(Unfinished::at("reading a person from Keycloak")(e)),
         }
     } else {
         // Enterprise tenant: dedicated realm, one user per realm.
         let realm = format!("tenant-{}", tenant_id.as_str());
-        match kc.list_realm_users(&realm).await {
-            Ok(users) => {
-                for user in users {
-                    if let Err(e) = kc
-                        .set_user_attribute(&realm, &user.id, "zaru_tier", tier_value)
-                        .await
-                    {
-                        warn!(
-                            error = %e,
-                            user_id = %user.id,
-                            "Failed to sync zaru_tier to Keycloak"
-                        );
-                    } else {
-                        invalidate_zaru_sessions(state, &user.id).await;
-                    }
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, realm = %realm, "Failed to list users for tier sync — publishing drift event");
+        let users = match kc.list_realm_users(&realm).await {
+            Ok(users) => users,
+            // There is no such realm, and trying again makes none.
+            Err(KeycloakAdminError::RealmError { status: 404, .. }) => {
+                error!(realm = %realm, "No realm for tier sync — publishing drift event");
                 state
                     .event_bus
                     .publish_drift_event(DriftEvent::KeycloakRealmMissing {
@@ -4505,9 +4476,18 @@ async fn sync_tier_to_keycloak(
                         tenant_id: Some(tenant_id.clone()),
                         detected_at: chrono::Utc::now(),
                     });
+                return Ok(());
             }
+            Err(e) => return Err(Unfinished::at("reading the people of a realm")(e)),
+        };
+        for user in users {
+            kc.set_user_attribute(&realm, &user.id, "zaru_tier", tier_value)
+                .await
+                .map_err(Unfinished::at("telling Keycloak a person's tier"))?;
+            invalidate_zaru_sessions(state, &user.id).await;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4517,6 +4497,10 @@ mod prices_tests;
 #[cfg(test)]
 #[path = "billing_stripe_tests.rs"]
 mod stripe_tests;
+
+#[cfg(test)]
+#[path = "billing_event_tests.rs"]
+mod event_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5539,7 +5523,8 @@ mod tests {
                 &TenantTier::Pro,
                 None,
             )
-            .await;
+            .await
+            .unwrap();
 
             let reloaded = team_repo.get(&tenant_id).expect("team persisted");
             assert_eq!(reloaded.status, TeamStatus::Suspended);
@@ -5564,7 +5549,8 @@ mod tests {
                 &TenantTier::Free,
                 None,
             )
-            .await;
+            .await
+            .unwrap();
 
             let reloaded = team_repo.get(&tenant_id).expect("team persisted");
             assert_eq!(reloaded.status, TeamStatus::Suspended);
@@ -5589,7 +5575,8 @@ mod tests {
                 &TenantTier::Business,
                 None,
             )
-            .await;
+            .await
+            .unwrap();
 
             let reloaded = team_repo.get(&tenant_id).expect("team persisted");
             assert_eq!(reloaded.status, TeamStatus::Active);
@@ -5611,9 +5598,60 @@ mod tests {
                 &TenantTier::Free,
                 None,
             )
-            .await;
+            .await
+            .unwrap();
 
             assert!(service.recomputed.lock().unwrap().is_empty());
+        }
+
+        /// Fails to recompute a team as long as it is told to.
+        struct UnreachedTiers(std::sync::atomic::AtomicBool);
+
+        #[async_trait]
+        impl EffectiveTierService for UnreachedTiers {
+            async fn recompute_for_user(
+                &self,
+                _user_id: &str,
+            ) -> Result<TenantTier, EffectiveTierError> {
+                Ok(TenantTier::Free)
+            }
+            async fn recompute_for_team(&self, _: &TeamId) -> Result<(), EffectiveTierError> {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(EffectiveTierError::TierSync("no connection".into()));
+                }
+                Ok(())
+            }
+            async fn compute_effective_tier(
+                &self,
+                _user_id: &str,
+            ) -> Result<TenantTier, EffectiveTierError> {
+                Ok(TenantTier::Free)
+            }
+        }
+
+        /// The team is stored before its members' tiers are recomputed. A
+        /// recompute that fails is told, and trying again finishes it.
+        #[tokio::test]
+        async fn a_team_stays_stored_when_its_recompute_fails() {
+            let team_repo = InMemoryTeamRepo::default();
+            let service = UnreachedTiers(true.into());
+            let team = mk_active_business_team();
+            let tenant_id = team.tenant_id.clone();
+            team_repo.insert(team);
+            let free = TenantTier::Free;
+
+            let first =
+                reconcile_team_suspension_with(&team_repo, &service, &tenant_id, &free, None).await;
+            assert!(first.is_err(), "the failure is told");
+            let kept = team_repo.get(&tenant_id).expect("team persisted");
+            assert_eq!(kept.status, TeamStatus::Suspended);
+
+            service.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            reconcile_team_suspension_with(&team_repo, &service, &tenant_id, &free, None)
+                .await
+                .unwrap();
+            let kept = team_repo.get(&tenant_id).expect("team persisted");
+            assert_eq!(kept.status, TeamStatus::Suspended);
         }
 
         // ── Anti-fragility regression tests ───────────────────────────────
@@ -5644,7 +5682,8 @@ mod tests {
                 &TenantTier::Free,
                 Some((&bus, "cus_test_orphan")),
             )
-            .await;
+            .await
+            .unwrap();
 
             // No recompute should have been attempted — the team is gone.
             assert!(
@@ -5709,10 +5748,6 @@ mod tests {
     async fn ensure_stripe_customer_creates_when_cached_is_missing() {}
 
     #[tokio::test]
-    #[ignore = "requires mock Stripe HTTP — structural fix is covered by the stripe_subscription_exists probe + clear_stale_sub_id path in migrate_seat_addon_if_needed"]
-    async fn migrate_seat_addon_skips_and_publishes_event_when_subscription_missing() {}
-
-    #[tokio::test]
     #[ignore = "requires full AppState — structural fix is the publish_drift_event call in sync_tier_to_keycloak's Ok(None) branch"]
     async fn sync_tier_to_keycloak_publishes_user_missing_event_on_consumer_miss() {}
 
@@ -5739,11 +5774,22 @@ mod tests {
         use aegis_orchestrator_core::infrastructure::repositories::BillingRepository;
         use async_trait::async_trait;
         use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Mutex;
 
         #[derive(Default)]
         pub(crate) struct InMemoryBillingRepo {
             pub(super) by_tenant: Mutex<HashMap<String, TenantSubscription>>,
+            /// The database does not answer a read, or a write.
+            pub(crate) reads_fail: AtomicBool,
+            pub(crate) writes_fail: AtomicBool,
+        }
+
+        fn unless(fails: &AtomicBool) -> Result<(), RepositoryError> {
+            if fails.load(Ordering::SeqCst) {
+                return Err(RepositoryError::Database("no connection".to_string()));
+            }
+            Ok(())
         }
 
         impl InMemoryBillingRepo {
@@ -5761,6 +5807,7 @@ mod tests {
                 &self,
                 sub: &TenantSubscription,
             ) -> Result<(), RepositoryError> {
+                unless(&self.writes_fail)?;
                 self.insert(sub.clone());
                 Ok(())
             }
@@ -5779,6 +5826,7 @@ mod tests {
                 &self,
                 stripe_customer_id: &str,
             ) -> Result<Option<TenantSubscription>, RepositoryError> {
+                unless(&self.reads_fail)?;
                 Ok(self
                     .by_tenant
                     .lock()
@@ -5791,6 +5839,7 @@ mod tests {
                 &self,
                 stripe_subscription_id: &str,
             ) -> Result<Option<TenantSubscription>, RepositoryError> {
+                unless(&self.reads_fail)?;
                 Ok(self
                     .by_tenant
                     .lock()
@@ -5816,6 +5865,7 @@ mod tests {
                 status: &SubscriptionStatus,
                 period_end: Option<chrono::DateTime<chrono::Utc>>,
             ) -> Result<(), RepositoryError> {
+                unless(&self.writes_fail)?;
                 let mut map = self.by_tenant.lock().unwrap();
                 if let Some(sub) = map.get_mut(tenant_id.as_str()) {
                     sub.tier = *tier;
@@ -5835,6 +5885,7 @@ mod tests {
                 &self,
                 user_sub: &str,
             ) -> Result<Option<TenantSubscription>, RepositoryError> {
+                unless(&self.reads_fail)?;
                 Ok(self
                     .by_tenant
                     .lock()
@@ -5915,7 +5966,8 @@ mod tests {
                 SubscriptionStatus::Active,
                 &lines,
             )
-            .await;
+            .await
+            .unwrap();
 
             let tenant_id = TenantId::from_string(tenant).unwrap();
             assert_eq!(recorded, Some((tenant_id.clone(), TenantTier::Pro)));
@@ -6033,7 +6085,8 @@ mod tests {
                 &edited,
                 &TenantTier::Business,
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(of_team, (3, Some(team_id)));
 
             let person = "u-d7f8170035d349b6b237c391ccc19035";
@@ -6044,7 +6097,8 @@ mod tests {
                 &edited,
                 &TenantTier::Business,
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(of_person, (9, None));
         }
 
@@ -6069,7 +6123,8 @@ mod tests {
                 SubscriptionStatus::Active,
                 &lines,
             )
-            .await;
+            .await
+            .unwrap();
 
             assert_eq!(recorded, None);
             let tenant_id = TenantId::from_string(tenant).unwrap();
@@ -6146,34 +6201,6 @@ mod tests {
             }
         }
 
-        /// A failed payment of a surplus subscription does not put the one
-        /// that is paid behind (aa ITEM-353).
-        #[tokio::test]
-        async fn a_failed_payment_counts_only_for_the_stored_subscription() {
-            use SubscriptionStatus::{Active, PastDue};
-            let of = |id: &str| serde_json::json!({"subscription_details": {"subscription": id}});
-            for (invoice, expected) in [
-                (
-                    serde_json::json!({"customer": "cus_1", "parent": of("sub_1")}),
-                    Active,
-                ),
-                (
-                    serde_json::json!({"customer": "cus_1", "subscription": "sub_1"}),
-                    Active,
-                ),
-                (
-                    serde_json::json!({"customer": "cus_1", "parent": of("sub_2")}),
-                    PastDue,
-                ),
-                (serde_json::json!({"customer": "cus_1"}), PastDue),
-            ] {
-                let repo = InMemoryBillingRepo::default();
-                repo.insert(mk_sub(PERSON, "cus_1", Some("sub_2")));
-                handle_payment_failed(&repo, &invoice).await;
-                assert_eq!(stored(&repo).await.status, expected, "{invoice}");
-            }
-        }
-
         /// When the cached `stripe_customer_id` has drifted away (Stripe
         /// customer deleted), the secondary lookup by subscription id must
         /// recover the local row — no drift event is published on success.
@@ -6200,7 +6227,8 @@ mod tests {
                 "sub_live",
                 "customer.subscription.updated",
             )
-            .await;
+            .await
+            .unwrap();
 
             assert!(out.is_some(), "secondary lookup must recover the row");
             assert_eq!(out.unwrap().stripe_customer_id, "cus_stale");
@@ -6230,7 +6258,8 @@ mod tests {
                 "sub_unknown",
                 "customer.subscription.updated",
             )
-            .await;
+            .await
+            .unwrap();
             assert!(out.is_none());
 
             let event = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
@@ -6283,7 +6312,8 @@ mod tests {
                 "sub_brand_new",
                 "customer.subscription.updated",
             )
-            .await;
+            .await
+            .unwrap();
 
             assert!(
                 out.is_some(),

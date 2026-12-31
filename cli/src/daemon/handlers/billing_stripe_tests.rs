@@ -45,28 +45,6 @@ fn known_person() -> Arc<InMemoryBillingRepo> {
     Arc::new(repo)
 }
 
-/// Only Stripe's own word that a subscription is gone counts as gone: on
-/// anything else the stored one would be forgotten while it is still paid.
-#[tokio::test]
-async fn a_fault_is_not_a_missing_subscription() {
-    let stripe = StripeStandIn::start().await;
-    let read = "GET /v1/subscriptions/sub_1";
-    stripe
-        .answers(read, Answer::ok(on("business", 9_900)))
-        .answers(
-            read,
-            Answer::refused(404, "invalid_request_error", "resource_missing"),
-        )
-        .answers(read, Answer::fault())
-        .answers(read, Answer::ok(on("business", 9_900)).lost());
-
-    let ask = || stripe_subscription_exists(&stripe.client, "sub_1");
-    assert!(ask().await.expect("it is there"));
-    assert!(!ask().await.expect("it is gone"));
-    assert!(ask().await.is_err());
-    assert!(ask().await.is_err());
-}
-
 async fn told(response: axum::response::Response) -> (u16, Value) {
     let status = response.status().as_u16();
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)

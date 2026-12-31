@@ -44,6 +44,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::application::person_tier::PersonTierError;
 use crate::domain::events::DriftEvent;
 use crate::domain::team::{MembershipRepository, TeamId, TeamRepository};
 use crate::domain::tenancy::TenantTier;
@@ -64,6 +65,9 @@ pub enum EffectiveTierError {
     TierSync(String),
     #[error("user not found: {0}")]
     UserNotFound(String),
+    /// The id can be no person's, now or later.
+    #[error("not a person's id: {0}")]
+    NotAPerson(String),
 }
 
 // ============================================================================
@@ -222,8 +226,8 @@ pub trait EffectiveTierService: Send + Sync {
 
     /// Recompute for every active member of the team plus the owner.
     /// Invoked on team tier change, team suspension, and team resumption.
-    /// Individual per-user failures are logged and do not abort the team-wide
-    /// recompute.
+    /// Everyone is tried; a failure is logged, and an error is answered once
+    /// all were tried. An id that is no person's is passed over.
     async fn recompute_for_team(&self, team_id: &TeamId) -> Result<(), EffectiveTierError>;
 
     /// Compute the caller's effective tier (max of personal subscription tier
@@ -292,7 +296,10 @@ impl EffectiveTierService for StandardEffectiveTierService {
             user_id,
         )
         .await
-        .map_err(|e| EffectiveTierError::Repository(e.to_string()))
+        .map_err(|e| match e {
+            PersonTierError::NotAPerson(id) => EffectiveTierError::NotAPerson(id),
+            other => EffectiveTierError::Repository(other.to_string()),
+        })
     }
 
     async fn recompute_for_team(&self, team_id: &TeamId) -> Result<(), EffectiveTierError> {
@@ -320,6 +327,8 @@ impl EffectiveTierService for StandardEffectiveTierService {
             user_ids.push(team.owner_user_id.clone());
         }
 
+        // Everyone is tried; the caller learns of a failure and tries again.
+        let mut failed = None;
         for uid in user_ids {
             if let Err(e) = self.recompute_for_user(&uid).await {
                 tracing::warn!(
@@ -328,9 +337,13 @@ impl EffectiveTierService for StandardEffectiveTierService {
                     team_id = %team_id,
                     "recompute_for_user failed during team-wide recompute"
                 );
+                // Trying again makes no person of an id that is none.
+                if !matches!(e, EffectiveTierError::NotAPerson(_)) {
+                    failed = Some(e);
+                }
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 }
 
@@ -825,6 +838,87 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(users, expected);
+    }
+
+    /// A sign-in service that cannot be reached for one person.
+    struct FailsFor(&'static str, RecordingTierSync);
+
+    #[async_trait]
+    impl TierSyncPort for FailsFor {
+        async fn set_claims(
+            &self,
+            user_id: &str,
+            claims: &UserClaims,
+        ) -> Result<(), EffectiveTierError> {
+            if user_id == self.0 {
+                return Err(EffectiveTierError::TierSync("no connection".into()));
+            }
+            self.1.set_claims(user_id, claims).await
+        }
+    }
+
+    /// One member's failure keeps no other member waiting, and the caller
+    /// learns of it, so that it can try again.
+    #[tokio::test]
+    async fn a_member_who_could_not_be_recomputed_is_told_after_all_were_tried() {
+        let (owner, other) = (
+            "aaaaaaaa-1111-2222-3333-444444444444",
+            "bbbbbbbb-1111-2222-3333-444444444444",
+        );
+        let team_repo = Arc::new(FakeTeamRepo::default());
+        let membership_repo = Arc::new(FakeMembershipRepo::default());
+        let mut team =
+            Team::provision("colony".into(), owner.into(), TenantTier::Business).unwrap();
+        let _ = team.take_events();
+        let team_id = team.id;
+        team_repo.teams.lock().unwrap().insert(team_id, team);
+        membership_repo.insert(mk_active_membership(team_id, owner));
+        membership_repo.insert(mk_active_membership(team_id, other));
+
+        for (fails, reached) in [(owner, other), (other, owner)] {
+            let sync = Arc::new(FailsFor(fails, RecordingTierSync::default()));
+            let service = StandardEffectiveTierService::new(
+                team_repo.clone(),
+                membership_repo.clone(),
+                Arc::new(FakeBillingRepo::default()),
+                sync.clone(),
+            );
+
+            assert!(service.recompute_for_team(&team_id).await.is_err());
+            let calls = sync.1.calls.lock().unwrap();
+            let users: Vec<&str> = calls.iter().map(|(user, _)| user.as_str()).collect();
+            assert_eq!(users, [reached]);
+        }
+    }
+
+    /// A team may name an id that is no person's. Nobody signs in with it, so
+    /// it is passed over, and trying again would not change that.
+    #[tokio::test]
+    async fn an_id_that_is_no_persons_does_not_fail_the_teams_recompute() {
+        let nobody = "f:directory:Ada";
+        for (owner, member) in [(USER_ID, nobody), (nobody, USER_ID)] {
+            let team_repo = Arc::new(FakeTeamRepo::default());
+            let membership_repo = Arc::new(FakeMembershipRepo::default());
+            let mut team =
+                Team::provision("colony".into(), owner.into(), TenantTier::Business).unwrap();
+            let _ = team.take_events();
+            let team_id = team.id;
+            team_repo.teams.lock().unwrap().insert(team_id, team);
+            membership_repo.insert(mk_active_membership(team_id, owner));
+            membership_repo.insert(mk_active_membership(team_id, member));
+            let tier_sync = Arc::new(RecordingTierSync::default());
+            let billing_repo = Arc::new(FakeBillingRepo::default());
+            let service =
+                build_service(team_repo, membership_repo, billing_repo, tier_sync.clone());
+
+            service.recompute_for_team(&team_id).await.expect("done");
+
+            assert_eq!(
+                tier_sync.calls.lock().unwrap().as_slice(),
+                &[(USER_ID.to_string(), TenantTier::Business)],
+                "owner {owner}"
+            );
+        }
     }
 
     // ── A person's tier, as every limit reads it (AEGIS ADR-081, Update of
