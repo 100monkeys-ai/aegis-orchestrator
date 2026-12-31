@@ -15,8 +15,9 @@ pub enum ToolScope {
     Unmapped,
 }
 
-/// The areas AEGIS DEC-93 SD8's catalog names no scope for, which a key's
-/// context and profile govern. An entry ending in `*` is an area; any other
+/// The areas whose tools ask a key for no scope, which its context and
+/// profile govern. Most have scopes a person can already choose (aa
+/// ITEM-418); asking for them comes with a later release. An entry ending in `*` is an area; any other
 /// is one tool of an area that otherwise asks for scopes.
 const LEFT_OUT: &[&str] = &[
     // Machines, and the states declared for hosts and providers.
@@ -138,6 +139,38 @@ pub enum ApiScope {
     TenantList,
     TenantOnboard,
     TenantProvision,
+    // Chosen, and asked for by no tool yet (LEFT_OUT).
+    // Machines: hosts, groups and commands on them
+    MachineRead,
+    MachineWrite,
+    MachineRun,
+    // The states declared for hosts and for providers
+    HostStateRead,
+    HostStateWrite,
+    HostStateApply,
+    ProviderStateRead,
+    ProviderStateWrite,
+    ProviderStateApply,
+    // Files and volumes, and git
+    FileRead,
+    FileWrite,
+    GitRead,
+    GitWrite,
+    // Scripts
+    ScriptRead,
+    ScriptWrite,
+    ScriptRun,
+    // Deploy environments, and publishing
+    EnvironmentRead,
+    EnvironmentWrite,
+    PublishRead,
+    PublishWrite,
+    // Workload identities
+    WorkloadIdentityRead,
+    WorkloadIdentityWrite,
+    // Connected services, such as mail and calendars
+    ConnectionRead,
+    ConnectionWrite,
 }
 
 impl ApiScope {
@@ -211,6 +244,30 @@ impl ApiScope {
             Self::TenantList => "tenant:list",
             Self::TenantOnboard => "tenant:onboard",
             Self::TenantProvision => "tenant:provision",
+            Self::MachineRead => "machine:read",
+            Self::MachineWrite => "machine:write",
+            Self::MachineRun => "machine:run",
+            Self::HostStateRead => "host_state:read",
+            Self::HostStateWrite => "host_state:write",
+            Self::HostStateApply => "host_state:apply",
+            Self::ProviderStateRead => "provider_state:read",
+            Self::ProviderStateWrite => "provider_state:write",
+            Self::ProviderStateApply => "provider_state:apply",
+            Self::FileRead => "file:read",
+            Self::FileWrite => "file:write",
+            Self::GitRead => "git:read",
+            Self::GitWrite => "git:write",
+            Self::ScriptRead => "script:read",
+            Self::ScriptWrite => "script:write",
+            Self::ScriptRun => "script:run",
+            Self::EnvironmentRead => "environment:read",
+            Self::EnvironmentWrite => "environment:write",
+            Self::PublishRead => "publish:read",
+            Self::PublishWrite => "publish:write",
+            Self::WorkloadIdentityRead => "workload_identity:read",
+            Self::WorkloadIdentityWrite => "workload_identity:write",
+            Self::ConnectionRead => "connection:read",
+            Self::ConnectionWrite => "connection:write",
         }
     }
 
@@ -284,6 +341,30 @@ impl ApiScope {
             "tenant:list" => Some(Self::TenantList),
             "tenant:onboard" => Some(Self::TenantOnboard),
             "tenant:provision" => Some(Self::TenantProvision),
+            "machine:read" => Some(Self::MachineRead),
+            "machine:write" => Some(Self::MachineWrite),
+            "machine:run" => Some(Self::MachineRun),
+            "host_state:read" => Some(Self::HostStateRead),
+            "host_state:write" => Some(Self::HostStateWrite),
+            "host_state:apply" => Some(Self::HostStateApply),
+            "provider_state:read" => Some(Self::ProviderStateRead),
+            "provider_state:write" => Some(Self::ProviderStateWrite),
+            "provider_state:apply" => Some(Self::ProviderStateApply),
+            "file:read" => Some(Self::FileRead),
+            "file:write" => Some(Self::FileWrite),
+            "git:read" => Some(Self::GitRead),
+            "git:write" => Some(Self::GitWrite),
+            "script:read" => Some(Self::ScriptRead),
+            "script:write" => Some(Self::ScriptWrite),
+            "script:run" => Some(Self::ScriptRun),
+            "environment:read" => Some(Self::EnvironmentRead),
+            "environment:write" => Some(Self::EnvironmentWrite),
+            "publish:read" => Some(Self::PublishRead),
+            "publish:write" => Some(Self::PublishWrite),
+            "workload_identity:read" => Some(Self::WorkloadIdentityRead),
+            "workload_identity:write" => Some(Self::WorkloadIdentityWrite),
+            "connection:read" => Some(Self::ConnectionRead),
+            "connection:write" => Some(Self::ConnectionWrite),
             _ => None,
         }
     }
@@ -421,6 +502,16 @@ impl ApiScope {
             Self::SwarmList,
             Self::NodeRead,
             Self::NodeList,
+            Self::MachineRead,
+            Self::HostStateRead,
+            Self::ProviderStateRead,
+            Self::FileRead,
+            Self::GitRead,
+            Self::ScriptRead,
+            Self::EnvironmentRead,
+            Self::PublishRead,
+            Self::WorkloadIdentityRead,
+            Self::ConnectionRead,
         ]
     }
 
@@ -446,6 +537,8 @@ impl ApiScope {
             Self::ScheduleWrite,
             Self::ProfileRead,
             Self::ProfileWrite,
+            Self::FileWrite,
+            Self::ScriptRun,
         ]);
         scopes
     }
@@ -469,6 +562,9 @@ impl ApiScope {
             Self::KeyList,
             Self::KeyCreate,
             Self::KeyRevoke,
+            Self::GitWrite,
+            Self::ScriptWrite,
+            Self::EnvironmentWrite,
         ]);
         scopes
     }
@@ -543,6 +639,30 @@ impl ApiScope {
             Self::TenantList,
             Self::TenantOnboard,
             Self::TenantProvision,
+            Self::MachineRead,
+            Self::MachineWrite,
+            Self::MachineRun,
+            Self::HostStateRead,
+            Self::HostStateWrite,
+            Self::HostStateApply,
+            Self::ProviderStateRead,
+            Self::ProviderStateWrite,
+            Self::ProviderStateApply,
+            Self::FileRead,
+            Self::FileWrite,
+            Self::GitRead,
+            Self::GitWrite,
+            Self::ScriptRead,
+            Self::ScriptWrite,
+            Self::ScriptRun,
+            Self::EnvironmentRead,
+            Self::EnvironmentWrite,
+            Self::PublishRead,
+            Self::PublishWrite,
+            Self::WorkloadIdentityRead,
+            Self::WorkloadIdentityWrite,
+            Self::ConnectionRead,
+            Self::ConnectionWrite,
         ]
     }
 }
@@ -624,6 +744,86 @@ mod tests {
             .filter(|name| ApiScope::of_tool(name) == ToolScope::Unmapped)
             .collect();
         assert!(unmapped.is_empty(), "{}", unmapped.join(", "));
+    }
+
+    /// The scopes of the areas nothing holds to one yet (aa ITEM-418) can be
+    /// put on a key: each parses and is among every scope, a read-only key
+    /// holds those that read and no other, and each preset holds the one
+    /// below it.
+    #[test]
+    fn a_scope_of_an_area_left_out_can_be_chosen() {
+        let (all, readonly) = (held(ApiScope::all()), held(ApiScope::preset_readonly()));
+        let (execution, developer) = (
+            held(ApiScope::preset_execution()),
+            held(ApiScope::preset_developer()),
+        );
+        for scope in [
+            "machine:read",
+            "machine:write",
+            "machine:run",
+            "host_state:read",
+            "host_state:write",
+            "host_state:apply",
+            "provider_state:read",
+            "provider_state:write",
+            "provider_state:apply",
+            "file:read",
+            "file:write",
+            "git:read",
+            "git:write",
+            "script:read",
+            "script:write",
+            "script:run",
+            "environment:read",
+            "environment:write",
+            "publish:read",
+            "publish:write",
+            "workload_identity:read",
+            "workload_identity:write",
+            "connection:read",
+            "connection:write",
+        ] {
+            let parsed = ApiScope::parse(scope).unwrap_or_else(|| panic!("{scope} is no scope"));
+            assert_eq!(parsed.as_str(), scope);
+            assert!(all.iter().any(|s| s == scope), "{scope}");
+            assert_eq!(
+                readonly.iter().any(|s| s == scope),
+                scope.ends_with(":read"),
+                "read-only: {scope}"
+            );
+        }
+        assert!(readonly.iter().all(|scope| execution.contains(scope)));
+        assert!(execution.iter().all(|scope| developer.contains(scope)));
+        for (scope, e, d) in [
+            ("file:write", true, true),
+            ("script:run", true, true),
+            ("git:write", false, true),
+            ("machine:run", false, false),
+            ("host_state:apply", false, false),
+            ("provider_state:apply", false, false),
+            ("publish:write", false, false),
+            ("workload_identity:write", false, false),
+            ("connection:write", false, false),
+        ] {
+            assert_eq!(execution.iter().any(|s| s == scope), e, "execution: {scope}");
+            assert_eq!(developer.iter().any(|s| s == scope), d, "developer: {scope}");
+        }
+    }
+
+    /// Nothing requires them yet: every registered tool of an area left out
+    /// answers a key that holds no scope at all.
+    #[test]
+    fn no_tool_of_an_area_left_out_is_refused_for_want_of_a_scope() {
+        use crate::infrastructure::tool_router::ToolRouter;
+        let mut seen = 0;
+        for tool in ToolRouter::builtin_dispatchers() {
+            if ApiScope::of_tool(&tool.name) != ToolScope::LeftOut {
+                continue;
+            }
+            seen += 1;
+            assert!(ApiScope::key_may_call(&[], &tool.name).is_ok(), "{}", tool.name);
+        }
+        assert!(seen > 0);
     }
 
     /// An area left out asks for nothing, and so does another server's tool;

@@ -106,6 +106,54 @@ fn a_non_admins_key_carries_no_scope_outside_the_catalog() {
     }
 }
 
+/// A person makes a key with each scope of the areas nothing holds to one
+/// yet (aa ITEM-418), and their list answer offers it; a view-only operator
+/// is offered those that read.
+#[test]
+fn a_person_may_put_each_scope_of_an_area_left_out_on_a_key() {
+    let person = consumer(MEMBER);
+    let offers = |identity: &UserIdentity, scope: &str| {
+        key_grant(identity)["scopes"]
+            .as_array()
+            .is_some_and(|list| list.contains(&json!(scope)))
+    };
+    for scope in [
+        "machine:read",
+        "machine:write",
+        "machine:run",
+        "host_state:read",
+        "host_state:write",
+        "host_state:apply",
+        "provider_state:read",
+        "provider_state:write",
+        "provider_state:apply",
+        "file:read",
+        "file:write",
+        "git:read",
+        "git:write",
+        "script:read",
+        "script:write",
+        "script:run",
+        "environment:read",
+        "environment:write",
+        "publish:read",
+        "publish:write",
+        "workload_identity:read",
+        "workload_identity:write",
+        "connection:read",
+        "connection:write",
+    ] {
+        checked_key_grant(&person, in_30_days(), &scopes(&[scope]))
+            .unwrap_or_else(|(_, body)| panic!("{scope}: {body}"));
+        assert!(offers(&person, scope), "{scope}");
+        assert_eq!(
+            offers(&operator(AegisRole::Readonly), scope),
+            scope.ends_with(":read"),
+            "{scope}"
+        );
+    }
+}
+
 /// Every scope a tool asks of a key is one a person may put on a key: a
 /// scope missing here would close its tools to every person's key.
 #[test]
