@@ -103,12 +103,13 @@ fn the_pipelines_are_ci_and_the_formatter() {
     assert_eq!(names, ["ci.yaml", "format.yaml"]);
 }
 
-/// The formatter's result is read before it lands, so its run never lands it.
+/// A run that a pipeline starts is refused when its workflow writes to Carbon
+/// Forge, so the formatter only prints.
 #[test]
-fn the_formatter_writes_to_a_lane_and_lands_nothing() {
+fn the_formatter_writes_nothing() {
     let format = read(".carbon/pipelines/format.yaml");
-    assert!(format.contains("action: tree_write"));
-    assert!(!format.contains("action: tree_land"));
+    assert!(!format.contains("action: tree_"));
+    assert!(format.contains("mount_path: /workspace, read_only: true"));
 }
 
 #[test]
