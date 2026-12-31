@@ -2657,3 +2657,319 @@ mod worker_token_refresh {
         );
     }
 }
+
+/// ADR-059 §2.3: `PushConfig` is the controller's RPC, taken from a
+/// controller or hybrid node.
+mod push_config_caller_role {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use parking_lot::Mutex;
+    use prost::Message;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+
+    use aegis_orchestrator_core::application::cluster::{NodeTokenIssuer, PushConfigUseCase};
+    use aegis_orchestrator_core::domain::cluster::{
+        ConfigLayerRepository, ConfigScope, ConfigSnapshot, ConfigType, MergedConfig,
+        NodeCapabilityAdvertisement, NodeClusterRepository, NodePeer, NodePeerStatus, NodeRole,
+        ResourceSnapshot,
+    };
+    use aegis_orchestrator_core::domain::shared_kernel::NodeId;
+    use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
+        node_cluster_service_client::NodeClusterServiceClient,
+        node_cluster_service_server::NodeClusterServiceServer, PushConfigInner, PushConfigRequest,
+    };
+    use aegis_orchestrator_core::infrastructure::cluster::node_envelope::seal;
+    use aegis_orchestrator_core::infrastructure::cluster::NodeClusterServiceHandler;
+
+    use super::{envelope_verifier, keyed_transit, prod_handler_stubs, EDGE_TOKEN_KEY};
+
+    /// The cluster's peer rows, with the key and role each node registered.
+    #[derive(Default)]
+    struct PeerRows {
+        peers: Mutex<Vec<NodePeer>>,
+    }
+
+    #[async_trait]
+    impl NodeClusterRepository for PeerRows {
+        async fn upsert_peer(&self, peer: &NodePeer) -> anyhow::Result<()> {
+            let mut peers = self.peers.lock();
+            peers.retain(|p| p.node_id != peer.node_id);
+            peers.push(peer.clone());
+            Ok(())
+        }
+        async fn find_peer(&self, node_id: &NodeId) -> anyhow::Result<Option<NodePeer>> {
+            Ok(self
+                .peers
+                .lock()
+                .iter()
+                .find(|p| &p.node_id == node_id)
+                .cloned())
+        }
+        async fn list_peers_by_status(
+            &self,
+            _status: NodePeerStatus,
+        ) -> anyhow::Result<Vec<NodePeer>> {
+            Ok(vec![])
+        }
+        async fn record_heartbeat(
+            &self,
+            _node_id: &NodeId,
+            _snapshot: ResourceSnapshot,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn mark_unhealthy(
+            &self,
+            _: &NodeId,
+            _: aegis_orchestrator_core::domain::cluster_membership::DutyFence,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn start_drain(&self, _node_id: &NodeId) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn deregister(&self, node_id: &NodeId, _reason: &str) -> anyhow::Result<()> {
+            self.peers.lock().retain(|p| &p.node_id != node_id);
+            Ok(())
+        }
+        async fn get_config_version(&self, _node_id: &NodeId) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn record_config_version(
+            &self,
+            _node_id: &NodeId,
+            _hash: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn list_all_peers(&self) -> anyhow::Result<Vec<NodePeer>> {
+            Ok(self.peers.lock().clone())
+        }
+        async fn count_by_status(&self) -> anyhow::Result<HashMap<NodePeerStatus, usize>> {
+            Ok(HashMap::new())
+        }
+    }
+
+    /// Records the scope key of every layer a `PushConfig` writes, and
+    /// stores nothing.
+    #[derive(Default)]
+    struct WrittenLayers(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl ConfigLayerRepository for WrittenLayers {
+        async fn get_layer(
+            &self,
+            _scope: &ConfigScope,
+            _scope_key: &str,
+            _config_type: &ConfigType,
+        ) -> anyhow::Result<Option<ConfigSnapshot>> {
+            Ok(None)
+        }
+        async fn upsert_layer(
+            &self,
+            _scope: &ConfigScope,
+            scope_key: &str,
+            _config_type: &ConfigType,
+            _payload: serde_json::Value,
+        ) -> anyhow::Result<ConfigSnapshot> {
+            self.0.lock().push(scope_key.to_string());
+            Err(anyhow::anyhow!("test: the layer is recorded, not stored"))
+        }
+        async fn get_merged_config(
+            &self,
+            _node_id: &NodeId,
+            _tenant_id: Option<&str>,
+            _config_type: &ConfigType,
+        ) -> anyhow::Result<MergedConfig> {
+            Err(anyhow::anyhow!("test stub"))
+        }
+        async fn list_layers(
+            &self,
+            _config_type: &ConfigType,
+        ) -> anyhow::Result<Vec<ConfigSnapshot>> {
+            Ok(vec![])
+        }
+        async fn delete_layer(
+            &self,
+            _scope: &ConfigScope,
+            _scope_key: &str,
+            _config_type: &ConfigType,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    fn peer(node_id: NodeId, role: NodeRole, key: &ed25519_dalek::SigningKey) -> NodePeer {
+        NodePeer {
+            node_id,
+            role,
+            public_key: key.verifying_key().to_bytes().to_vec(),
+            capabilities: NodeCapabilityAdvertisement::default(),
+            grpc_address: "127.0.0.1:50057".to_string(),
+            status: NodePeerStatus::Active,
+            last_heartbeat_at: Utc::now(),
+            registered_at: Utc::now(),
+        }
+    }
+
+    /// A `NodeSecurityToken` for `node_id`, signed by the test Transit key.
+    async fn node_token(node_id: NodeId, role: &str) -> String {
+        let claims = serde_json::json!({
+            "sub": node_id.0.to_string(),
+            "role": role,
+            "cap_hash": "",
+            "iat": Utc::now().timestamp(),
+            "exp": Utc::now().timestamp() + 3600,
+        });
+        NodeTokenIssuer::new(
+            Arc::new(keyed_transit::KeyedTransit),
+            EDGE_TOKEN_KEY.to_string(),
+        )
+        .issue(&claims)
+        .await
+        .expect("issue test token")
+    }
+
+    /// Serves the production handler over `peers`, its `PushConfig`
+    /// writing to `layers`.
+    async fn spawn(
+        peers: Arc<PeerRows>,
+        layers: Arc<WrittenLayers>,
+    ) -> (String, tokio::sync::oneshot::Sender<()>) {
+        let (
+            attest_uc,
+            challenge_uc,
+            register_uc,
+            heartbeat_uc,
+            route_uc,
+            forward_uc,
+            sync_config_uc,
+            _push_config_uc,
+            _cluster_repo,
+        ) = prod_handler_stubs::build_use_cases();
+        let config_repo: Arc<dyn ConfigLayerRepository> = layers;
+        let push_config_uc = Arc::new(PushConfigUseCase::new(config_repo));
+        let cluster_repo: Arc<dyn NodeClusterRepository> = peers;
+        let handler = NodeClusterServiceHandler::new(
+            attest_uc,
+            challenge_uc,
+            register_uc,
+            heartbeat_uc,
+            route_uc,
+            Some(forward_uc),
+            sync_config_uc,
+            push_config_uc,
+            cluster_repo,
+            envelope_verifier(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 127.0.0.1:0");
+        let addr: SocketAddr = listener.local_addr().expect("local_addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(NodeClusterServiceServer::new(handler))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        (format!("http://{addr}"), tx)
+    }
+
+    /// `from` seals a `PushConfig` for `target`'s layer and sends it.
+    async fn push_config(
+        url: &str,
+        from: NodeId,
+        key: &ed25519_dalek::SigningKey,
+        role: &str,
+        target: NodeId,
+    ) -> Result<bool, tonic::Status> {
+        let inner = PushConfigInner {
+            target_node_id: target.0.to_string(),
+            config_version: "v-test".to_string(),
+            config_payload: br#"{"cluster":{"enabled":false}}"#.to_vec(),
+            ..Default::default()
+        };
+        let envelope = seal(key, node_token(from, role).await, inner.encode_to_vec());
+        let mut client = NodeClusterServiceClient::connect(url.to_string())
+            .await
+            .expect("connect to the node");
+        client
+            .push_config(PushConfigRequest {
+                envelope: Some(envelope),
+                ..Default::default()
+            })
+            .await
+            .map(|response| response.into_inner().accepted)
+    }
+
+    struct Cluster {
+        url: String,
+        layers: Arc<WrittenLayers>,
+        worker: (NodeId, ed25519_dalek::SigningKey),
+        hybrid: (NodeId, ed25519_dalek::SigningKey),
+        _shutdown: tokio::sync::oneshot::Sender<()>,
+    }
+
+    /// One worker and one hybrid peer, each with its registered key.
+    async fn cluster() -> Cluster {
+        let peers = Arc::new(PeerRows::default());
+        let layers = Arc::new(WrittenLayers::default());
+        let worker_key = ed25519_dalek::SigningKey::from_bytes(&[31u8; 32]);
+        let hybrid_key = ed25519_dalek::SigningKey::from_bytes(&[32u8; 32]);
+        let worker = (NodeId::new(), worker_key);
+        let hybrid = (NodeId::new(), hybrid_key);
+        peers
+            .upsert_peer(&peer(worker.0, NodeRole::Worker, &worker.1))
+            .await
+            .unwrap();
+        peers
+            .upsert_peer(&peer(hybrid.0, NodeRole::Hybrid, &hybrid.1))
+            .await
+            .unwrap();
+        let (url, shutdown) = spawn(peers, layers.clone()).await;
+        Cluster {
+            url,
+            layers,
+            worker,
+            hybrid,
+            _shutdown: shutdown,
+        }
+    }
+
+    /// A worker's `PushConfig` answers unauthenticated and writes no layer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_workers_push_config_writes_no_layer() {
+        let cluster = cluster().await;
+        let (worker, worker_key) = &cluster.worker;
+        for target in [cluster.hybrid.0, *worker] {
+            let refused = push_config(&cluster.url, *worker, worker_key, "worker", target)
+                .await
+                .expect_err("a worker's PushConfig is refused");
+            assert_eq!(
+                refused.code(),
+                tonic::Code::Unauthenticated,
+                "{refused:?}"
+            );
+        }
+        assert!(cluster.layers.0.lock().is_empty());
+    }
+
+    /// A hybrid node's `PushConfig` writes the target's layer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hybrid_node_pushes_a_config_layer() {
+        let cluster = cluster().await;
+        let (hybrid, hybrid_key) = &cluster.hybrid;
+        let target = cluster.worker.0;
+        let _ = push_config(&cluster.url, *hybrid, hybrid_key, "hybrid", target).await;
+        assert_eq!(*cluster.layers.0.lock(), vec![target.to_string()]);
+    }
+}

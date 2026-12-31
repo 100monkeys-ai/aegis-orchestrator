@@ -52,7 +52,7 @@ use crate::infrastructure::aegis_cluster_proto::{
 };
 use crate::infrastructure::cluster::call_attestation;
 use crate::infrastructure::cluster::node_envelope::{
-    ClusterNodeKeys, EnvelopeError, NodeEnvelopeVerifier,
+    ClusterNodeKeys, EnvelopeError, NodeEnvelopeVerifier, NodeKeys,
 };
 use crate::infrastructure::cluster::peer_transport::member_state_to_proto;
 use crate::infrastructure::edge::grpc_stream::{handle_connect_edge, handle_rotate_edge_key};
@@ -301,11 +301,19 @@ impl NodeClusterServiceHandler {
         &self,
         proto_envelope: Option<ProtoEnvelope>,
     ) -> Result<(NodeId, T), Status> {
+        let keys = ClusterNodeKeys(self.cluster_repo.clone());
+        self.authenticate_with(proto_envelope, &keys).await
+    }
+
+    /// Open a SEAL node envelope against `keys`, which answer the nodes this
+    /// RPC is taken from, and decode its payload.
+    async fn authenticate_with<T: Message + Default>(
+        &self,
+        proto_envelope: Option<ProtoEnvelope>,
+        keys: &dyn NodeKeys,
+    ) -> Result<(NodeId, T), Status> {
         let envelope = proto_envelope.ok_or(EnvelopeError::Missing)?;
-        let token = self
-            .envelope_verifier
-            .open(&envelope, &ClusterNodeKeys(self.cluster_repo.clone()))
-            .await?;
+        let token = self.envelope_verifier.open(&envelope, keys).await?;
         let inner = T::decode(&envelope.payload[..]).map_err(|e| {
             Status::invalid_argument(format!("Failed to deserialize inner payload: {}", e))
         })?;
@@ -986,8 +994,11 @@ impl NodeClusterService for NodeClusterServiceHandler {
         &self,
         request: Request<PushConfigRequest>,
     ) -> Result<Response<PushConfigResponse>, Status> {
+        // ADR-059 §2.3: a config layer is pushed by a controller or hybrid
+        // node.
+        let keys = call_attestation::OrchestratorNodeKeys(self.cluster_repo.clone());
         let (_node_id, inner): (NodeId, PushConfigInner) = self
-            .authenticate_node(request.into_inner().envelope)
+            .authenticate_with(request.into_inner().envelope, &keys)
             .await?;
 
         let target_node_id = NodeId::from_string(&inner.target_node_id)
