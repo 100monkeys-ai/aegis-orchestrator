@@ -250,6 +250,79 @@ async fn a_non_member_or_a_value_that_is_not_a_team_is_refused_as_the_middleware
     }
 }
 
+/// AEGIS ADR-073 §6: a registry in which every tenant is suspended.
+struct EveryTenantSuspended;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::domain::repository::TenantRepository for EveryTenantSuspended {
+    async fn find_by_slug(
+        &self,
+        slug: &TenantId,
+    ) -> Result<Option<aegis_orchestrator_core::domain::tenancy::Tenant>, RepositoryError> {
+        let name = slug.as_str().to_string();
+        let mut tenant = aegis_orchestrator_core::domain::tenancy::Tenant::new(
+            slug.clone(),
+            name.clone(),
+            name.clone(),
+            name,
+        );
+        tenant.suspend();
+        Ok(Some(tenant))
+    }
+    async fn find_all_active(
+        &self,
+    ) -> Result<Vec<aegis_orchestrator_core::domain::tenancy::Tenant>, RepositoryError> {
+        unimplemented!("not read here")
+    }
+    async fn insert(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenancy::Tenant,
+    ) -> Result<(), RepositoryError> {
+        unimplemented!("not written here")
+    }
+    async fn update_status(
+        &self,
+        _: &TenantId,
+        _: &aegis_orchestrator_core::domain::tenancy::TenantStatus,
+    ) -> Result<(), RepositoryError> {
+        unimplemented!("not written here")
+    }
+}
+
+/// No session is attested in a suspended tenant: 403 `tenant_suspended`, as
+/// the tenant middleware answers it. An operator's is, and so is every
+/// session of an active tenant.
+#[tokio::test]
+async fn no_session_is_attested_in_a_suspended_tenant_but_an_operators() {
+    use aegis_orchestrator_core::domain::iam::AegisRole;
+    let mut switch = world().switch;
+    let person = caller(MEMBER);
+    let mut binding = attest_binding(no_lookup(), Some(&person), None, &turn_body())
+        .await
+        .expect("the binding resolves");
+    assert!(super::suspended_tenant_refusal(&switch, &binding)
+        .await
+        .is_none());
+
+    switch.tenant_repo = Some(Arc::new(EveryTenantSuspended));
+    let refused = super::suspended_tenant_refusal(&switch, &binding)
+        .await
+        .expect("the attest is refused");
+    assert_eq!(refused.status().as_u16(), 403);
+    let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "tenant_suspended", "{body}");
+
+    binding.caller_identity_kind = Some(IdentityKind::Operator {
+        aegis_role: AegisRole::Admin,
+    });
+    assert!(super::suspended_tenant_refusal(&switch, &binding)
+        .await
+        .is_none());
+}
+
 /// [`Teams`] whose read by tenant, the one a team's status is read with,
 /// answers an error.
 struct UnreadTeams(Teams);

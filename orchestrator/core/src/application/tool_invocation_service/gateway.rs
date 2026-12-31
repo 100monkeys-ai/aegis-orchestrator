@@ -1713,6 +1713,7 @@ impl ToolInvocationService {
         self.seal_middleware
             .check_replay(&session, envelope)
             .await?;
+        self.tenant_stands(&session).await?;
         let mut admitting = vec![session.security_context.clone()];
         if self.active_session_escalation(&session).await?.is_some()
             && session.user_id.is_some()

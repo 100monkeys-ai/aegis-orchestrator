@@ -279,6 +279,9 @@ pub enum CallerAnswer {
     /// The session's person is not an active member of the team the session
     /// acts in (403 `NOT_A_TEAM_MEMBER`, ADR-111). The message is fixed.
     NotATeamMember,
+    /// The session's tenant is suspended by an operator (403
+    /// `TENANT_SUSPENDED`, ADR-073 §6). The message is fixed.
+    TenantSuspended,
     /// `answer`, with what the person lacks and where it is resolved
     /// (`error.needs`, Zaru ADR-0070 D1): the refusal keeps `answer`'s
     /// status, code and message.
@@ -718,6 +721,11 @@ impl CallerAnswer {
                 SealRefusal::policy(403, "GENERATE_ONLY_IN_CHAT", m.clone())
             }
             Self::KeyScopeMissing(m) => SealRefusal::policy(403, "KEY_SCOPE_MISSING", m.clone()),
+            Self::TenantSuspended => SealRefusal::caller(
+                403,
+                "TENANT_SUSPENDED",
+                crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE.to_string(),
+            ),
             Self::ColonySuspended => SealRefusal::caller(
                 402,
                 "COLONY_SUSPENDED",

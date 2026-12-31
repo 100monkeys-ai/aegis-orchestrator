@@ -2830,6 +2830,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         }
         if let Some(pool) = db_pool.as_ref() {
             uc.set_run_contexts(daemon_tenant_run_contexts(pool));
+            uc.set_tenants(Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository::new(pool.clone()),
+            ));
         }
         uc.set_carbon_pipelines(
             aegis_orchestrator_core::domain::carbon_pipelines::CarbonPipelines::new(
@@ -5371,6 +5374,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             tenant_repo: colony_tenant_repo.clone(),
         },
     ));
+    // ADR-073 §6: a session's call reads its tenant's status as a request
+    // does, through the same cache.
+    if let Some(tenants) = colony_tenant_repo.clone() {
+        tool_invocation_service.set_tenant_standings(
+            aegis_orchestrator_core::application::tenant_standing::TenantStandings::new(
+                tenants,
+                team_access.clone(),
+            ),
+        );
+    }
     let request_tiers = tier_cache.map(|tiers| {
         tiers as Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>
     });

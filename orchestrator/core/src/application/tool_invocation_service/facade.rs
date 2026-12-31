@@ -359,6 +359,7 @@ impl ToolInvocationService {
             tree_origin: None,
             tree_links: std::sync::OnceLock::new(),
             team_session_access: std::sync::OnceLock::new(),
+            tenant_standings: std::sync::OnceLock::new(),
             tree_copies: Default::default(),
             mail_tools: None,
             calendar_tools: None,
@@ -832,6 +833,16 @@ impl ToolInvocationService {
     ) {
         // OnceLock ignores a second set; the node's is set at startup.
         let _ = self.team_session_access.set(access);
+    }
+
+    /// Read each session's tenant through `standings` at each of its calls
+    /// (ADR-073 §6): the request path's own answers. Set once.
+    pub fn set_tenant_standings(
+        &self,
+        standings: crate::application::tenant_standing::TenantStandings,
+    ) {
+        // OnceLock ignores a second set; the node's is set at startup.
+        let _ = self.tenant_standings.set(standings);
     }
 
     /// `spec.trees` as the node configures it (AEGIS ADR-147), resolved
@@ -1372,6 +1383,9 @@ impl ToolInvocationService {
         // is an active member of the team and the colony is not suspended,
         // each read here as the request path reads and remembers them.
         self.switched_team_stands(&session).await?;
+
+        // 2d3. ADR-073 §6: nothing is called in a suspended tenant.
+        self.tenant_stands(&session).await?;
 
         // 2e. AEGIS ADR-148, Update of 2026-12-16: a call attested by the
         // person's own session token is a Zaru chat turn, and in a chat an
@@ -1958,6 +1972,38 @@ impl ToolInvocationService {
             }
             Some(TeamSessionRefusal::Unavailable) => Err(SealSessionError::InternalError(
                 "the session's team could not be read".to_string(),
+            )),
+        }
+    }
+
+    /// Refuse a call of a session whose tenant is suspended (ADR-073 §6; 403
+    /// `TENANT_SUSPENDED`). The session's record is unchanged: it goes on once
+    /// the tenant is active again. A registry that cannot be read refuses the
+    /// call. An operator's session, and one bound to an operator escalation,
+    /// are not read: operators are who opens a tenant again.
+    pub(super) async fn tenant_stands(
+        &self,
+        session: &crate::domain::seal_session::SealSession,
+    ) -> Result<(), SealSessionError> {
+        use crate::application::tenant_standing::TenantRefusal;
+        let operators = session.operator_escalation.is_some()
+            || matches!(
+                session.caller_identity_kind,
+                Some(crate::domain::iam::IdentityKind::Operator { .. })
+            );
+        let Some(standings) = self.tenant_standings.get().filter(|_| !operators) else {
+            return Ok(());
+        };
+        match standings.refusal(&session.tenant_id).await {
+            None => Ok(()),
+            Some(TenantRefusal::Suspended) => Err(SealSessionError::SessionInactive(
+                crate::domain::seal_session::SessionStatus::Revoked {
+                    reason: "tenant_suspended".to_string(),
+                },
+            )
+            .answered(CallerAnswer::TenantSuspended)),
+            Some(TenantRefusal::Unread) => Err(SealSessionError::InternalError(
+                "the session's tenant could not be read".to_string(),
             )),
         }
     }

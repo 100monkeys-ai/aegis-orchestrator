@@ -9,7 +9,17 @@ use crate::domain::tenant::TenantId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// What everyone acting in a suspended tenant is told, on every way in
+/// (ADR-073 §6).
+pub const TENANT_SUSPENDED_MESSAGE: &str =
+    "This workspace is suspended. An operator of the platform suspended it, and an operator can open it again.";
+
 /// Tenant lifecycle status
+///
+/// `Suspended` is an operator's act (ADR-073 §6) and closes any tenant. A
+/// team has a status of its own beside it (`teams.status`, ADR-111), which
+/// follows what is paid for the team. Neither changes the other, and either
+/// closes the team.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TenantStatus {

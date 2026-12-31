@@ -61,6 +61,8 @@ mod tasks;
 #[cfg(test)]
 mod team_session_tests;
 #[cfg(test)]
+mod tenant_session_tests;
+#[cfg(test)]
 mod tests;
 mod tree_links;
 mod trees;
@@ -247,6 +249,10 @@ pub struct ToolInvocationService {
     /// call of such a session. Unset: such a session's calls are refused.
     team_session_access:
         std::sync::OnceLock<Arc<dyn crate::application::request_context_cache::TeamSessionAccess>>,
+    /// Whether a session's tenant may act now (ADR-073 §6), read at each of
+    /// its calls. Unset, as on a node with no database: no tenant is
+    /// suspended.
+    tenant_standings: std::sync::OnceLock<crate::application::tenant_standing::TenantStandings>,
     /// How far the copy of each run's tree is, while it is copied: the files
     /// copied, and all (zaru ITEM-2054).
     tree_copies: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, (u64, u64)>>,

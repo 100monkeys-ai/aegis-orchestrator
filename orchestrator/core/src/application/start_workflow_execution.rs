@@ -262,6 +262,10 @@ pub struct StandardStartWorkflowExecutionUseCase {
     /// at the composition root via `set_run_places()`; unset, such a run is
     /// refused.
     run_places: std::sync::OnceLock<(RunPlaces, std::sync::Weak<Self>)>,
+    /// The registry a start reads its tenant's status in (ADR-073 §6). Set
+    /// once at the composition root via `set_tenants()`; unset, as on a node
+    /// with no database, no tenant is suspended.
+    tenants: std::sync::OnceLock<Arc<dyn crate::domain::repository::TenantRepository>>,
 }
 
 /// The machines a run may be placed on, found at its start.
@@ -453,6 +457,35 @@ impl StandardStartWorkflowExecutionUseCase {
             step_rooms: std::sync::OnceLock::new(),
             carbon_pipelines: std::sync::OnceLock::new(),
             run_places: std::sync::OnceLock::new(),
+            tenants: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Start no run in a tenant that `tenants` holds as suspended (ADR-073
+    /// §6). Wired once at startup.
+    pub fn set_tenants(&self, tenants: Arc<dyn crate::domain::repository::TenantRepository>) {
+        // OnceLock silently ignores a second set; it is wired once at startup.
+        let _ = self.tenants.set(tenants);
+    }
+
+    /// Refuse a start in a suspended tenant, whatever asks for it. The status
+    /// is read each time; one that cannot be read starts nothing.
+    async fn refuse_suspended(&self, tenant_id: &TenantId) -> Result<()> {
+        let Some(tenants) = self.tenants.get() else {
+            return Ok(());
+        };
+        let tenant = tenants
+            .find_by_slug(tenant_id)
+            .await
+            .context("The workspace's status could not be read, so the run was not started")?;
+        match tenant.map(|tenant| tenant.status) {
+            Some(crate::domain::tenancy::TenantStatus::Suspended) => {
+                Err(crate::domain::execution::ExecutionError::Refused(
+                    crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE.to_string(),
+                )
+                .into())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -653,17 +686,22 @@ impl StandardStartWorkflowExecutionUseCase {
         accepted: Accepted,
         mut starting: Starting,
     ) {
-        let started = self
-            .start_accepted(
-                &tenant_id,
-                request,
-                identity.as_ref(),
-                &mut charge,
-                accepted,
-                Some(&mut starting),
-                None,
-            )
-            .await;
+        // Its tenant may have been suspended while it waited.
+        let started = match self.refuse_suspended(&tenant_id).await {
+            Ok(()) => {
+                self.start_accepted(
+                    &tenant_id,
+                    request,
+                    identity.as_ref(),
+                    &mut charge,
+                    accepted,
+                    Some(&mut starting),
+                    None,
+                )
+                .await
+            }
+            Err(refused) => Err(refused),
+        };
         match started {
             Ok(_) => charge.settle().await,
             Err(error) => leave_failed(&tenant_id, &error, starting, charge).await,
@@ -1383,6 +1421,9 @@ impl StandardStartWorkflowExecutionUseCase {
         claim: Option<&StartHold>,
     ) -> Result<StartedWorkflowExecution> {
         let normalized_blackboard = Self::normalize_blackboard(request.blackboard.clone())?;
+
+        // ADR-073 §6: before anything is charged or on record.
+        self.refuse_suspended(tenant_id).await?;
 
         // Step 0: Rate limit check (ADR-072): the run is charged before it
         // starts, so starts at the same moment cannot pass the limit, and
@@ -2717,6 +2758,71 @@ mod tests {
             .await
             .unwrap()
             .expect("the workflow execution is stored")
+    }
+
+    /// ADR-073 §6: no run starts in a suspended tenant, whatever asks for it
+    /// (a person, a schedule, a webhook, a stimulus): nothing is on record
+    /// and the engine is asked nothing. An active tenant's run starts.
+    #[tokio::test]
+    async fn a_suspended_tenants_run_is_not_started() {
+        use crate::application::tenant_quota::test_support::{mk_tenant, FakeTenantRepo};
+        let acme = TenantId::from_string("acme-corp").unwrap();
+        for suspended in [true, false] {
+            let workflow = build_test_workflow("outreach");
+            let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+            workflow_repo
+                .save_for_tenant(&acme, &workflow)
+                .await
+                .unwrap();
+            let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+            let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-1"));
+            let service = StandardStartWorkflowExecutionUseCase::new(
+                workflow_repo,
+                runs.clone(),
+                Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+                Arc::new(EventBus::new(32)),
+            );
+            service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+            let mut tenant = mk_tenant(&acme);
+            if suspended {
+                tenant.suspend();
+            }
+            service.set_tenants(Arc::new(FakeTenantRepo::with_tenant(tenant)));
+            let started = service
+                .start_execution_for_tenant(
+                    &acme,
+                    StartWorkflowExecutionRequest {
+                        workload_initiator: None,
+                        seal_attestation: None,
+                        workflow_id: workflow.metadata.name.clone(),
+                        input: json!({}),
+                        blackboard: None,
+                        version: None,
+                        tenant_id: Some(acme.clone()),
+                        security_context_name: Some("aegis-system-agent-runtime".to_string()),
+                        intent: None,
+                    },
+                    None,
+                )
+                .await;
+            if suspended {
+                let refusal = started.unwrap_err();
+                assert!(
+                    matches!(
+                        refusal.downcast_ref::<crate::domain::execution::ExecutionError>(),
+                        Some(crate::domain::execution::ExecutionError::Refused(why))
+                            if why == crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE
+                    ),
+                    "{refusal:?}"
+                );
+                assert!(engine.calls().is_empty(), "the engine was asked");
+                let recorded = runs.list_paginated_for_tenant(&acme, 10, 0).await.unwrap();
+                assert!(recorded.is_empty(), "a refused run is on record");
+            } else {
+                started.expect("an active tenant's run starts");
+                assert_eq!(engine.calls().len(), 1);
+            }
+        }
     }
 
     /// AEGIS ADR-173, Update of 2026-12-23 (V1, V2): a start under a key

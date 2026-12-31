@@ -17,6 +17,9 @@
 //!    the target team. Audited via [`TeamEvent::TenantContextSwitched`].
 //! 4. **JWT default** — derive from the validated identity's claims.
 //!
+//! Whichever step names it, a tenant that an operator suspended is refused
+//! 403 `tenant_suspended` ([`tenant_refusal`]; ADR-073 §6).
+//!
 //! An `aegis_*` key with no stored role and no escalation acts in the
 //! workspace stored for it (`api_keys.workspace_tenant_id`) in place of
 //! step 4, its owner's membership checked on every call, and an
@@ -27,6 +30,7 @@
 use crate::application::request_context_cache::{
     TeamAccess, TeamAccessCache, TeamSessionAccess, TeamSessionRefusal,
 };
+use crate::application::tenant_standing::{TenantRefusal, TenantStandings};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -67,7 +71,8 @@ pub struct TenantMiddlewareState {
     /// ([`crate::application::request_context_cache`]). One per process,
     /// shared by every router built from it.
     pub team_access: Arc<TeamAccessCache>,
-    /// The registry the tenant an administrator names in `X-Aegis-Tenant` is
+    /// The registry every request's tenant has its status read in (ADR-073
+    /// §6), and the tenant an administrator names in `X-Aegis-Tenant` is
     /// looked up in (ADR-056 §Admin Cross-Tenant Access). A node with none
     /// refuses the override, and its administrators act in their own tenant.
     pub tenant_repo: Option<Arc<dyn TenantRepository>>,
@@ -163,6 +168,50 @@ async fn named_tenant(
             ))
         }
     }
+}
+
+/// Why nothing may act in `tenant_id` now by its status in the tenant
+/// registry (ADR-073 §6); `None` when it may, and on a node with no registry.
+/// No path is open in a suspended tenant, billing included: an operator
+/// closed it, and only an operator opens it. A team's own suspension, which
+/// a payment ends, is another question ([`colony_refusal`]).
+pub async fn tenant_refusal(
+    state: &TenantMiddlewareState,
+    tenant_id: &TenantId,
+) -> Option<TenantRefusal> {
+    let tenants = state.tenant_repo.clone()?;
+    TenantStandings::new(tenants, state.team_access.clone())
+        .refusal(tenant_id)
+        .await
+}
+
+impl IntoResponse for TenantRefusal {
+    fn into_response(self) -> Response {
+        match self {
+            TenantRefusal::Suspended => forbid(
+                "tenant_suspended",
+                crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE,
+            ),
+            TenantRefusal::Unread => TeamSwitchRefusal::Internal.into_response(),
+        }
+    }
+}
+
+/// What the platform's own services still ask in a suspended tenant: a run's
+/// record, and its cancel. The workflow worker brings the tenant's runs to
+/// their end with these two.
+fn brings_a_run_to_its_end(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/v1/executions/") else {
+        return false;
+    };
+    let run = if method == Method::GET {
+        Some(rest)
+    } else if method == Method::POST {
+        rest.strip_suffix("/cancel")
+    } else {
+        None
+    };
+    run.is_some_and(|run| !run.is_empty() && !run.contains('/'))
 }
 
 /// Recovery allowlist for suspended team tenants.
@@ -859,6 +908,11 @@ pub async fn tenant_context_middleware(
                 // ADR-100: service-account delegation.
                 if !header_val.is_empty() {
                     if let Ok(target) = TenantId::from_realm_slug(&header_val) {
+                        if !brings_a_run_to_its_end(&method, &path) {
+                            if let Some(refusal) = tenant_refusal(&state, &target).await {
+                                return refusal.into_response();
+                            }
+                        }
                         if let Some(gate) = suspension_gate(&state, &method, &path, &target).await {
                             return gate;
                         }
@@ -875,6 +929,9 @@ pub async fn tenant_context_middleware(
                     .await
                 {
                     Ok(target_tenant) => {
+                        if let Some(refusal) = tenant_refusal(&state, &target_tenant).await {
+                            return refusal.into_response();
+                        }
                         let mut request = request;
                         request.extensions_mut().insert(target_tenant);
                         return next.run(request).await;
@@ -894,6 +951,9 @@ pub async fn tenant_context_middleware(
     }
 
     // 4. JWT default.
+    if let Some(refusal) = tenant_refusal(&state, &base_tenant).await {
+        return refusal.into_response();
+    }
     if let Some(gate) = suspension_gate(&state, &method, &path, &base_tenant).await {
         return gate;
     }
@@ -1764,6 +1824,116 @@ pub(crate) mod tests {
             .tenant_reads_fail
             .store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(state.session_refusal(PERSON, &team.tenant_id).await, None);
+    }
+
+    /// `identity`'s request for `path`, naming `tenant` in `X-Tenant-Id`.
+    async fn requested_by(
+        state: &TenantMiddlewareState,
+        identity: UserIdentity,
+        tenant: Option<&str>,
+    ) -> (StatusCode, String) {
+        let app = build_app(state.clone(), Some(identity));
+        let mut req = HttpRequest::builder().uri("/v1/agents");
+        if let Some(tenant) = tenant {
+            req = req.header("x-tenant-id", tenant);
+        }
+        call(app, req.body(Body::empty()).unwrap()).await
+    }
+
+    fn acme_user() -> UserIdentity {
+        UserIdentity {
+            sub: "tu-1".into(),
+            realm_slug: "tenant-acme".into(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::TenantUser {
+                tenant_slug: "acme".into(),
+            },
+        }
+    }
+
+    fn with_registry(tenants: Option<Arc<dyn TenantRepository>>) -> TenantMiddlewareState {
+        let mut state = state_with_repos(
+            Arc::new(InMemoryTeamRepo::default()),
+            Arc::new(InMemoryMembershipRepo::default()),
+        );
+        state.tenant_repo = tenants;
+        state
+    }
+
+    /// ADR-073 §6: a suspended tenant's own requests are refused 403, the
+    /// platform's service accounts acting in it included, and it is open
+    /// again as soon as its status is active.
+    #[tokio::test]
+    async fn a_suspended_tenant_is_closed_until_it_is_active_again() {
+        let mut state = with_registry(registry(&[("acme", TenantStatus::Suspended)]));
+        for (identity, named) in [
+            (acme_user(), None),
+            (service_account_identity(), Some("acme")),
+        ] {
+            let (status, body) = requested_by(&state, identity, named).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains("tenant_suspended"), "{body}");
+        }
+
+        state.tenant_repo = registry(&[("acme", TenantStatus::Active)]);
+        let (status, body) = requested_by(&state, acme_user(), None).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "acme"));
+    }
+
+    /// A team's registry status is an operator's and its team status is its
+    /// plan's: either closes it, whatever the other says.
+    #[tokio::test]
+    async fn a_team_suspended_in_the_registry_is_closed_though_its_plan_is_paid() {
+        let (_, _, mut state, team) = member_of_a_team();
+        state.tenant_repo = registry(&[(team.tenant_id.as_str(), TenantStatus::Suspended)]);
+        let (status, body) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("tenant_suspended"), "{body}");
+    }
+
+    /// An active status is remembered until it is forgotten. A registry that
+    /// cannot be read is answered 500, not remembered, and never as if the
+    /// tenant were active.
+    #[tokio::test]
+    async fn a_tenants_status_is_remembered_until_forgotten_and_unread_is_500() {
+        let mut state = with_registry(registry(&[("acme", TenantStatus::Active)]));
+        let (status, _) = requested_by(&state, acme_user(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        state.tenant_repo = Some(Arc::new(Tenants(None)));
+        let (status, _) = requested_by(&state, acme_user(), None).await;
+        assert_eq!(status, StatusCode::OK, "the status was read again");
+
+        let acme = TenantId::from_realm_slug("acme").unwrap();
+        state.team_access.forget_tenant(&acme);
+        let (status, body) = requested_by(&state, acme_user(), None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(!body.contains("unreachable"), "{body}");
+    }
+
+    /// The worker still reads and cancels a run of a suspended tenant, which
+    /// is how the run comes to its end; a person does not.
+    #[test]
+    fn only_a_runs_own_record_and_its_cancel_stay_open_to_the_platforms_services() {
+        for (method, path) in [
+            (Method::GET, "/v1/executions/abc"),
+            (Method::POST, "/v1/executions/abc/cancel"),
+        ] {
+            assert!(brings_a_run_to_its_end(&method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            (Method::GET, "/v1/executions"),
+            (Method::GET, "/v1/executions/"),
+            (Method::GET, "/v1/executions/abc/files"),
+            (Method::POST, "/v1/executions"),
+            (Method::POST, "/v1/executions/abc"),
+            (Method::POST, "/v1/executions/a/b/cancel"),
+            (Method::DELETE, "/v1/executions/abc"),
+            (Method::GET, "/v1/agents/abc"),
+        ] {
+            assert!(!brings_a_run_to_its_end(&method, path), "{method} {path}");
+        }
     }
 
     #[tokio::test]

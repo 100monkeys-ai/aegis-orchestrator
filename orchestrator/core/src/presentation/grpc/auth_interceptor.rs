@@ -20,6 +20,8 @@
 //! tenant. The tenant an administrator names is looked up in the registry: it
 //! exists and is active, or the call is refused.
 
+use crate::application::request_context_cache::TeamAccessCache;
+use crate::application::tenant_standing::{TenantRefusal, TenantStandings};
 use crate::domain::iam::{is_connection_scope, IdentityKind, IdentityProvider, UserIdentity};
 use crate::domain::node_config::GrpcAuthConfig;
 use crate::domain::repository::TenantRepository;
@@ -46,7 +48,8 @@ pub struct GrpcIamAuthInterceptor {
     /// honoured when they are an active member, and refused otherwise.
     /// It is what the tenant middleware decides with, so both decide alike.
     team_access: Option<TenantMiddlewareState>,
-    /// The registry the tenant an administrator names is looked up in
+    /// The registry every call's tenant has its status read in (ADR-073 §6),
+    /// and the tenant an administrator names is looked up in
     /// (ADR-056 §Admin Cross-Tenant Access). A node with none refuses the
     /// override, and its administrators act in their own tenant.
     tenants: Option<Arc<dyn TenantRepository>>,
@@ -188,6 +191,29 @@ pub async fn validate_grpc_request<T>(
         let refusal = colony_refusal(state, &axum::http::Method::POST, method, &tenant_id).await;
         if let Some(refusal) = refusal {
             return Err(closed(refusal));
+        }
+    }
+
+    // ADR-073 §6: nothing acts in a suspended tenant, as over REST.
+    if let Some(tenants) = interceptor.tenants.clone() {
+        let remembered = interceptor
+            .team_access
+            .as_ref()
+            .map(|state| state.team_access.clone())
+            .unwrap_or_else(|| Arc::new(TeamAccessCache::new(std::time::Duration::ZERO)));
+        match TenantStandings::new(tenants, remembered)
+            .refusal(&tenant_id)
+            .await
+        {
+            None => {}
+            Some(TenantRefusal::Suspended) => {
+                return Err(Status::permission_denied(
+                    crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE,
+                ))
+            }
+            Some(TenantRefusal::Unread) => {
+                return Err(Status::internal("The workspace could not be read. Try again."))
+            }
         }
     }
 
@@ -497,6 +523,64 @@ mod tests {
         let auth = auth.with_tenants(Arc::new(Tenants(None)));
         let unread = the_tenant_of(&auth, Some("u-active")).await.unwrap_err();
         assert_eq!(unread.code(), tonic::Code::Internal);
+    }
+
+    /// Signs in a user of the tenant `acme`, whatever the token.
+    struct AnAcmeUser;
+
+    #[async_trait::async_trait]
+    impl IdentityProvider for AnAcmeUser {
+        async fn validate_token(
+            &self,
+            raw: &str,
+        ) -> Result<crate::domain::iam::ValidatedIdentityToken, crate::domain::iam::IamError>
+        {
+            let mut token = AnAdministrator.validate_token(raw).await?;
+            token.identity.realm_slug = "tenant-acme".into();
+            token.identity.identity_kind = IdentityKind::TenantUser {
+                tenant_slug: "acme".into(),
+            };
+            Ok(token)
+        }
+        fn resolve_tier(
+            &self,
+            token: &crate::domain::iam::ValidatedIdentityToken,
+        ) -> Result<crate::domain::iam::ZaruTier, crate::domain::iam::IamError> {
+            AnAdministrator.resolve_tier(token)
+        }
+        fn resolve_role(
+            &self,
+            token: &crate::domain::iam::ValidatedIdentityToken,
+        ) -> Result<crate::domain::iam::AegisRole, crate::domain::iam::IamError> {
+            AnAdministrator.resolve_role(token)
+        }
+        fn known_realms(&self) -> Vec<crate::domain::iam::IdentityRealm> {
+            Vec::new()
+        }
+    }
+
+    /// ADR-073 §6 on gRPC: a suspended tenant's own call is refused with the
+    /// reason, one whose status cannot be read is to be tried again, and an
+    /// active one goes on.
+    #[tokio::test]
+    async fn a_tenants_own_call_is_held_to_its_registry_status() {
+        let auth = |tenants: Arc<dyn TenantRepository>| {
+            GrpcIamAuthInterceptor::new(Arc::new(AnAcmeUser), &test_config()).with_tenants(tenants)
+        };
+        let suspended = auth(registry(&[("acme", TenantStatus::Suspended)]));
+        let refused = the_tenant_of(&suspended, None).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            refused.message(),
+            crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE
+        );
+
+        let unread = auth(Arc::new(Tenants(None)));
+        let refused = the_tenant_of(&unread, None).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Internal);
+
+        let active = auth(registry(&[("acme", TenantStatus::Active)]));
+        assert_eq!(the_tenant_of(&active, None).await.unwrap(), "acme");
     }
 
     /// A team whose status could not be read is one to try again, not a

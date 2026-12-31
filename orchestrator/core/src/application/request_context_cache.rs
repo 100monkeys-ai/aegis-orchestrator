@@ -34,6 +34,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 
 use super::person_tier::{PersonTierError, PersonTiers};
+use crate::domain::events::TenantEvent;
 use crate::domain::iam::ZaruTier;
 use crate::domain::team::{TeamEvent, TeamId, TeamStatus};
 use crate::domain::tenant::TenantId;
@@ -133,6 +134,9 @@ pub struct TeamAccessCache {
     ttl: Duration,
     members: DashMap<(String, String), (TeamAccess, Instant)>,
     colonies: DashMap<TenantId, (ColonyStatus, Instant)>,
+    /// The tenants the registry was found not to hold as suspended
+    /// ([`super::tenant_standing`]).
+    open_tenants: DashMap<TenantId, Instant>,
     /// One more on each forget; a lookup read at an older one stores
     /// nothing.
     generation: Mutex<u64>,
@@ -150,6 +154,7 @@ impl TeamAccessCache {
             ttl,
             members: DashMap::new(),
             colonies: DashMap::new(),
+            open_tenants: DashMap::new(),
             generation: Mutex::new(0),
         }
     }
@@ -196,6 +201,29 @@ impl TeamAccessCache {
         }
     }
 
+    /// Whether `tenant_id` was found open within the TTL.
+    pub fn tenant_is_open(&self, tenant_id: &TenantId) -> bool {
+        self.open_tenants
+            .get(tenant_id)
+            .is_some_and(|at| fresh(*at, self.ttl))
+    }
+
+    /// Remember that `tenant_id` was open, read at generation `read_at`,
+    /// unless something was forgotten since.
+    pub fn remember_open_tenant(&self, tenant_id: &TenantId, read_at: u64) {
+        let generation = lock(&self.generation);
+        if *generation == read_at {
+            self.open_tenants.insert(tenant_id.clone(), Instant::now());
+        }
+    }
+
+    /// Forget that `tenant_id` was open: the next request reads it again.
+    pub fn forget_tenant(&self, tenant_id: &TenantId) {
+        let mut generation = lock(&self.generation);
+        *generation += 1;
+        self.open_tenants.remove(tenant_id);
+    }
+
     /// Forget that `sub` is a member of `team_id`.
     pub fn forget_member(&self, sub: &str, team_id: &TeamId) {
         let mut generation = lock(&self.generation);
@@ -220,6 +248,7 @@ impl TeamAccessCache {
         *generation += 1;
         self.members.clear();
         self.colonies.clear();
+        self.open_tenants.clear();
     }
 }
 
@@ -247,6 +276,12 @@ async fn forget_on(
         tokio::select! {
             event = events.recv() => match event {
                 Ok(DomainEvent::Team(event)) => forget(&event, tiers.as_deref(), &access),
+                Ok(DomainEvent::Tenant(TenantEvent::TenantSuspended { tenant_slug, .. })) => {
+                    match TenantId::from_string(&tenant_slug) {
+                        Ok(tenant) => access.forget_tenant(&tenant),
+                        Err(_) => access.forget_all(),
+                    }
+                }
                 Ok(_) => {}
                 Err(EventBusError::Lagged(_)) => forget_everything(tiers.as_deref(), &access),
                 Err(_) => return,
@@ -571,6 +606,37 @@ mod tests {
             2,
             "a tier forgotten on a peer is still remembered on this node"
         );
+    }
+
+    /// A tenant suspended on a peer is read again here at once, and no other
+    /// tenant is; a read that began before is not remembered.
+    #[tokio::test]
+    async fn a_tenant_suspended_on_a_peer_is_forgotten_at_once() {
+        let bus = EventBus::new(16);
+        let cache = Arc::new(TeamAccessCache::new(Duration::from_secs(30)));
+        let acme = TenantId::from_realm_slug("acme").unwrap();
+        let other = TenantId::from_realm_slug("other").unwrap();
+        let read_at = cache.generation();
+        cache.remember_open_tenant(&acme, read_at);
+        cache.remember_open_tenant(&other, read_at);
+        tokio::spawn(forget_on_team_events(&bus, None, cache.clone()));
+        bus.publish_relayed(
+            DomainEvent::Tenant(crate::domain::events::TenantEvent::TenantSuspended {
+                tenant_slug: "acme".into(),
+                reason: "operator".into(),
+                suspended_at: Utc::now(),
+            }),
+            EventOrigin {
+                node_id: uuid::Uuid::new_v4(),
+                incarnation: 1,
+                seq: 1,
+            },
+        );
+        eventually(|| !cache.tenant_is_open(&acme)).await;
+        assert!(!cache.tenant_is_open(&acme));
+        assert!(cache.tenant_is_open(&other));
+        cache.remember_open_tenant(&acme, read_at);
+        assert!(!cache.tenant_is_open(&acme), "an older read was remembered");
     }
 
     #[tokio::test]

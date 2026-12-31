@@ -1,0 +1,67 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! Whether a tenant may act now (ADR-056; ADR-073 §6): its status in the
+//! tenant registry, read by every way in. REST, gRPC, a SEAL attestation and
+//! each call of a SEAL session ask here; a start of a run reads the registry
+//! itself, as it must not go by a remembered answer.
+//!
+//! Only that a tenant is open is remembered, for the request path's TTL, and
+//! it is forgotten on every node when the tenant is suspended
+//! ([`super::request_context_cache::forget_on_team_events`]). So a tenant is
+//! closed at once and is open again at its next request.
+
+use std::sync::Arc;
+
+use super::request_context_cache::TeamAccessCache;
+use crate::domain::repository::TenantRepository;
+use crate::domain::tenancy::TenantStatus;
+use crate::domain::tenant::TenantId;
+
+/// Why nothing may act in a tenant now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantRefusal {
+    /// An operator suspended the tenant.
+    Suspended,
+    /// The registry could not be read: never answered as if the tenant were
+    /// open.
+    Unread,
+}
+
+/// The tenant registry, and which tenants were found open a moment ago.
+#[derive(Clone)]
+pub struct TenantStandings {
+    tenants: Arc<dyn TenantRepository>,
+    remembered: Arc<TeamAccessCache>,
+}
+
+impl TenantStandings {
+    pub fn new(tenants: Arc<dyn TenantRepository>, remembered: Arc<TeamAccessCache>) -> Self {
+        Self {
+            tenants,
+            remembered,
+        }
+    }
+
+    /// `None` when `tenant_id` may act now. The platform's own tenant is not
+    /// read: it is where operators act, and it is never suspended. A tenant
+    /// the registry does not hold is not suspended.
+    pub async fn refusal(&self, tenant_id: &TenantId) -> Option<TenantRefusal> {
+        if tenant_id.is_system() || self.remembered.tenant_is_open(tenant_id) {
+            return None;
+        }
+        let read_at = self.remembered.generation();
+        match self.tenants.find_by_slug(tenant_id).await {
+            Ok(Some(tenant)) if tenant.status == TenantStatus::Suspended => {
+                Some(TenantRefusal::Suspended)
+            }
+            Ok(_) => {
+                self.remembered.remember_open_tenant(tenant_id, read_at);
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, tenant_id = %tenant_id, "a tenant's status could not be read");
+                Some(TenantRefusal::Unread)
+            }
+        }
+    }
+}

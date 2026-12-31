@@ -31,7 +31,9 @@ use crate::domain::repository::{
     AgentRepository, ExecutionRepository, RepositoryError, TenantRepository,
 };
 use crate::domain::team_plan_grant::GivenPlan;
-use crate::domain::tenancy::{PlanQuotaReached, TenantQuotaKind, TenantQuotas, TenantTier};
+use crate::domain::tenancy::{
+    PlanQuotaReached, TenantQuotaKind, TenantQuotas, TenantStatus, TenantTier,
+};
 use crate::domain::tenant::TenantId;
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::repositories::BillingRepository;
@@ -42,6 +44,9 @@ pub enum QuotaError {
     Exceeded(#[from] PlanQuotaReached),
     #[error("tenant not found: {0}")]
     TenantNotFound(String),
+    /// An operator suspended the tenant (ADR-073 §6): nothing starts in it.
+    #[error("tenant suspended")]
+    TenantSuspended,
     #[error("repository error: {0}")]
     Repository(String),
 }
@@ -53,6 +58,10 @@ impl QuotaError {
     pub fn into_refusal(self) -> anyhow::Error {
         match self {
             Self::Exceeded(reached) => reached.into(),
+            Self::TenantSuspended => crate::domain::execution::ExecutionError::Refused(
+                crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE.to_string(),
+            )
+            .into(),
             failed => {
                 tracing::warn!(error = %failed, "a plan's quota could not be checked");
                 ForPeople(
@@ -216,6 +225,18 @@ impl TenantQuotaService {
         .await
     }
 
+    /// The tenant is in the registry and is not suspended. Read each time,
+    /// so no start goes by a remembered status.
+    async fn is_open(&self, tenant_id: &TenantId) -> Result<(), QuotaError> {
+        match self.tenant_repo.find_by_slug(tenant_id).await? {
+            None => Err(QuotaError::TenantNotFound(tenant_id.as_str().to_string())),
+            Some(tenant) if tenant.status == TenantStatus::Suspended => {
+                Err(QuotaError::TenantSuspended)
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
     /// Check whether deploying a new agent would exceed the tenant's `max_agents` quota.
     ///
     /// Fetches the current active agent count and compares it against the tenant's quota
@@ -223,10 +244,8 @@ impl TenantQuotaService {
     /// [`TenantEvent::TenantQuotaExceeded`] and returns `Err(QuotaError::Exceeded)`
     /// when the limit is reached or exceeded.
     pub async fn check_agent_quota(&self, tenant_id: &TenantId) -> Result<(), QuotaError> {
-        // Probe tenant existence so callers get a precise NotFound error.
-        if self.tenant_repo.find_by_slug(tenant_id).await?.is_none() {
-            return Err(QuotaError::TenantNotFound(tenant_id.as_str().to_string()));
-        }
+        // Probe the tenant so callers get a precise error.
+        self.is_open(tenant_id).await?;
 
         let tier = self.resolve_tier(tenant_id).await?;
         let quotas = TenantQuotas::for_tier(&tier);
@@ -262,9 +281,7 @@ impl TenantQuotaService {
     /// [`TenantEvent::TenantQuotaExceeded`] and returns `Err(QuotaError::Exceeded)`
     /// when the limit is reached or exceeded.
     pub async fn check_execution_quota(&self, tenant_id: &TenantId) -> Result<(), QuotaError> {
-        if self.tenant_repo.find_by_slug(tenant_id).await?.is_none() {
-            return Err(QuotaError::TenantNotFound(tenant_id.as_str().to_string()));
-        }
+        self.is_open(tenant_id).await?;
 
         let tier = self.resolve_tier(tenant_id).await?;
         let quotas = TenantQuotas::for_tier(&tier);
@@ -666,6 +683,41 @@ mod tests {
             .check_execution_quota(&system)
             .await
             .expect("no execution cap");
+    }
+
+    /// ADR-073 §6: a suspended tenant starts no execution and adds no agent,
+    /// whoever asks for it, and the refusal says why.
+    #[tokio::test]
+    async fn a_suspended_tenant_starts_nothing_and_is_told_why() {
+        use crate::domain::execution::ExecutionError;
+        use crate::infrastructure::repositories::{
+            InMemoryAgentRepository, InMemoryExecutionRepository,
+        };
+        let acme = TenantId::from_string("acme-corp").unwrap();
+        let mut tenant = mk_tenant(&acme);
+        tenant.suspend();
+        let service = TenantQuotaService::new(
+            Arc::new(FakeTenantRepo::with_tenant(tenant)),
+            Arc::new(FakeBillingRepo::default()),
+            Arc::new(PersonTierTable),
+            Arc::new(InMemoryAgentRepository::new()),
+            Arc::new(InMemoryExecutionRepository::new()),
+            Arc::new(EventBus::new(16)),
+        );
+        for refused in [
+            service.check_execution_quota(&acme).await,
+            service.check_agent_quota(&acme).await,
+        ] {
+            let refusal = refused.unwrap_err().into_refusal();
+            assert!(
+                matches!(
+                    refusal.downcast_ref::<ExecutionError>(),
+                    Some(ExecutionError::Refused(why))
+                        if why == crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE
+                ),
+                "{refusal:?}"
+            );
+        }
     }
 
     #[tokio::test]

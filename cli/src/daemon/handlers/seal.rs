@@ -17,7 +17,8 @@ use aegis_orchestrator_core::domain::repository::{ExecutionRepository, OperatorR
 use aegis_orchestrator_core::domain::shared_kernel::ExecutionId;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::tenant_middleware::{
-    consumer_team_tenant, key_workspace_tenant, TeamTenantRefusal, TenantMiddlewareState,
+    consumer_team_tenant, key_workspace_tenant, tenant_refusal, TeamTenantRefusal,
+    TenantMiddlewareState,
 };
 
 use aegis_orchestrator_core::domain::operator_escalation::OperatorEscalation;
@@ -970,6 +971,27 @@ where
     })
 }
 
+/// The refusal of a session in a tenant that an operator suspended (AEGIS
+/// ADR-073 §6), as the tenant middleware answers it, since the SEAL routes
+/// are exempt from it. `None` for an active tenant, and for an operator and
+/// a key under an operator escalation, who open a tenant again.
+pub(crate) async fn suspended_tenant_refusal(
+    tenants: &TenantMiddlewareState,
+    binding: &AttestBinding,
+) -> Option<axum::response::Response> {
+    if binding.escalation.is_some()
+        || matches!(
+            binding.caller_identity_kind,
+            Some(IdentityKind::Operator { .. })
+        )
+    {
+        return None;
+    }
+    tenant_refusal(tenants, &binding.tenant_id)
+        .await
+        .map(IntoResponse::into_response)
+}
+
 /// The attestation service's request for one call of `/v1/seal/attest`:
 /// the body's key, workload and requested context, and what the session is
 /// attested as from the binding. The tier is the binding's, the verified
@@ -1104,6 +1126,11 @@ async fn attest_session(
         Ok(b) => b,
         Err(refusal) => return refusal.into_response(),
     };
+    if let Some(refused) =
+        suspended_tenant_refusal(&state.tenant_middleware_state(), &binding).await
+    {
+        return refused;
+    }
 
     // The realm is derived from the authenticated identity rather than
     // defaulting to Consumer (`attest_binding`); this preserves the
@@ -1206,6 +1233,10 @@ async fn attest_workload(
         }
     };
     let tenant_for_log = admitted.tenant.as_str().to_string();
+    if let Some(refusal) = tenant_refusal(&state.tenant_middleware_state(), &admitted.tenant).await
+    {
+        return refusal.into_response();
+    }
     if let Some(named) = request.tenant_id.as_deref() {
         if named != admitted.tenant.as_str() {
             return attest_refusal(
@@ -1684,6 +1715,12 @@ pub(crate) async fn list_seal_tools_handler(
             let no_execution = |_: ExecutionId| async { Err::<TenantId, ()>(()) };
             let binding =
                 attest_binding(no_execution, Some(&caller), acting.as_ref(), &request).await;
+            if let Ok(binding) = &binding {
+                let tenants = state.tenant_middleware_state();
+                if let Some(refused) = suspended_tenant_refusal(&tenants, binding).await {
+                    return refused;
+                }
+            }
             let person = match binding {
                 Ok(binding) => listing_person(&binding, security_context),
                 Err(err) => Err(err.message()),

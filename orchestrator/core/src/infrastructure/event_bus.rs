@@ -1163,7 +1163,8 @@ pub struct EventOrigin {
 /// executions, workflows and canvas sessions, volume deregistration, and the
 /// four team events on which every node's request-context cache forgets a
 /// person's team access or tier (no other team event: `TenantContextSwitched`
-/// is published on every team-context request).
+/// is published on every team-context request), and a tenant's suspension, on
+/// which it forgets that the tenant was open (no other tenant event).
 pub fn relayed_category(event: &DomainEvent) -> bool {
     matches!(
         event,
@@ -1171,6 +1172,7 @@ pub fn relayed_category(event: &DomainEvent) -> bool {
             | DomainEvent::Workflow(_)
             | DomainEvent::Canvas(_)
             | DomainEvent::Volume(_)
+            | DomainEvent::Tenant(TenantEvent::TenantSuspended { .. })
             | DomainEvent::Team(
                 TeamEvent::TeamProvisioned { .. }
                     | TeamEvent::InvitationAccepted { .. }
@@ -3230,6 +3232,26 @@ mod tests {
                 "{name} is relayed, though no peer acts on it"
             );
         }
+    }
+
+    /// Every node forgets a tenant's status when it is suspended; no other
+    /// tenant event is relayed.
+    #[test]
+    fn a_tenants_suspension_is_relayed_and_no_other_tenant_event() {
+        assert!(relayed_category(&DomainEvent::Tenant(
+            TenantEvent::TenantSuspended {
+                tenant_slug: "acme".into(),
+                reason: "operator".into(),
+                suspended_at: Utc::now(),
+            }
+        )));
+        assert!(!relayed_category(&DomainEvent::Tenant(
+            TenantEvent::AdminCrossTenantAccess {
+                admin_identity: "op-1".into(),
+                target_tenant_id: TenantId::consumer(),
+                accessed_at: Utc::now(),
+            }
+        )));
     }
 
     #[test]
