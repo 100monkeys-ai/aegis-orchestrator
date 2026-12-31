@@ -5432,6 +5432,18 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     info!("Building router...");
     // Build HTTP router
     crate::daemon::handlers::team_plan_ends::run_every_day(&app_state);
+    if let Some(notices) = crate::daemon::handlers::approval_notices::notices(&app_state) {
+        duty_runner.register(
+            aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::TOOL_APPROVAL_NOTICES,
+            aegis_orchestrator_core::application::cluster::DutySchedule::every(
+                aegis_orchestrator_core::application::approval_notices::INTERVAL,
+            ),
+            move |_fence| {
+                let notices = notices.clone();
+                async move { notices.tick().await }
+            },
+        );
+    }
 
     let team_entry = app_state.tenant_middleware_state();
     let app = create_router(Arc::new(app_state), iam_service.clone(), vault_audit);

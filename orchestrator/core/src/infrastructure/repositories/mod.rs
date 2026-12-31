@@ -54,6 +54,7 @@ pub mod network_mode_migration;
 pub mod postgres_admin_audit_log;
 pub mod postgres_agent;
 pub mod postgres_api_key;
+pub mod postgres_approval_notices;
 pub mod postgres_billing;
 pub mod postgres_mcp_connection;
 pub use postgres_billing::{BillingRepository, PostgresBillingRepository};

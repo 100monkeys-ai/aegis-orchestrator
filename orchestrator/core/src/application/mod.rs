@@ -40,6 +40,7 @@
 pub mod active_member;
 pub mod agent;
 pub mod agent_scope;
+pub mod approval_notices;
 pub mod attestation_service;
 pub mod billing_service;
 pub mod cancelled_run_agents;

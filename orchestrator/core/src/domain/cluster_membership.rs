@@ -170,9 +170,10 @@ impl ClusterDutyName {
     pub const LEFT_UPLOAD_CLEANUP: Self = Self("left-upload-cleanup");
     pub const ENDED_RUNS: Self = Self("ended-runs");
     pub const SEAL_RUN_SESSION_END: Self = Self("seal-run-session-end");
+    pub const TOOL_APPROVAL_NOTICES: Self = Self("tool-approval-notices");
 
     /// Every cluster duty this binary knows (ADR-152 D2.4).
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::VOLUME_TTL_CLEANUP,
         Self::RATE_LIMIT_COUNTER_CLEANUP,
         Self::DISCOVERY_BACKFILL,
@@ -188,6 +189,7 @@ impl ClusterDutyName {
         Self::LEFT_UPLOAD_CLEANUP,
         Self::ENDED_RUNS,
         Self::SEAL_RUN_SESSION_END,
+        Self::TOOL_APPROVAL_NOTICES,
     ];
 
     /// A name for a duty the catalogue above does not hold (tests).
@@ -301,6 +303,7 @@ mod tests {
                 "left-upload-cleanup",
                 "ended-runs",
                 "seal-run-session-end",
+                "tool-approval-notices",
             ]
         );
     }

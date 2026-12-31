@@ -11,6 +11,7 @@ use axum::{http::StatusCode, Json};
 pub(crate) mod admin;
 pub(crate) mod agents;
 pub(crate) mod api_keys;
+pub(crate) mod approval_notices;
 pub(crate) mod audit_log;
 #[cfg(test)]
 mod audit_log_tests;
