@@ -169,9 +169,10 @@ impl ClusterDutyName {
     pub const WORKLOAD_IDENTITY_JTI_GC: Self = Self("workload-identity-jti-gc");
     pub const LEFT_UPLOAD_CLEANUP: Self = Self("left-upload-cleanup");
     pub const ENDED_RUNS: Self = Self("ended-runs");
+    pub const SEAL_RUN_SESSION_END: Self = Self("seal-run-session-end");
 
     /// Every cluster duty this binary knows (ADR-152 D2.4).
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::VOLUME_TTL_CLEANUP,
         Self::RATE_LIMIT_COUNTER_CLEANUP,
         Self::DISCOVERY_BACKFILL,
@@ -186,6 +187,7 @@ impl ClusterDutyName {
         Self::WORKLOAD_IDENTITY_JTI_GC,
         Self::LEFT_UPLOAD_CLEANUP,
         Self::ENDED_RUNS,
+        Self::SEAL_RUN_SESSION_END,
     ];
 
     /// A name for a duty the catalogue above does not hold (tests).
@@ -298,6 +300,7 @@ mod tests {
                 "workload-identity-jti-gc",
                 "left-upload-cleanup",
                 "ended-runs",
+                "seal-run-session-end",
             ]
         );
     }

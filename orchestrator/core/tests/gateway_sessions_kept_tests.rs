@@ -46,6 +46,17 @@ async fn one(
     held.map(Json).ok_or(StatusCode::NOT_FOUND)
 }
 
+async fn end(State(s): State<Arc<Sessions>>, Path(id): Path<String>) -> StatusCode {
+    let mut held = s.held.lock().unwrap();
+    match held.get_mut(&id) {
+        Some(session) => {
+            session["session_status"] = json!("Revoked");
+            StatusCode::OK
+        }
+        None => StatusCode::NOT_FOUND,
+    }
+}
+
 impl Sessions {
     fn volumes(&self) -> Value {
         self.held.lock().unwrap()[RUN]["volumes"].clone()
@@ -60,7 +71,7 @@ async fn serve(listener: tokio::net::TcpListener) -> Arc<Sessions> {
     let sessions = Arc::new(Sessions::default());
     let app = Router::new()
         .route("/v1/seal/sessions", post(save))
-        .route("/v1/seal/sessions/{id}", get(one))
+        .route("/v1/seal/sessions/{id}", get(one).delete(end))
         .with_state(sessions.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     sessions
@@ -189,6 +200,48 @@ async fn a_session_the_gateway_revoked_is_never_sent_again() {
     gateway.held.lock().unwrap().clear();
     kept.round().await;
     assert_eq!(gateway.posts(), 1);
+}
+
+/// A run's session ends with the run: the gateway's is ended, and a gateway
+/// that no longer knows it is not told it anew.
+#[tokio::test]
+async fn a_session_that_was_ended_is_not_sent_again() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kept = client(listener.local_addr().unwrap());
+    let gateway = serve(listener).await;
+    kept.create_session(session("t1", workspace()))
+        .await
+        .unwrap();
+
+    kept.end_session(RUN).await.unwrap();
+    assert_eq!(
+        gateway.held.lock().unwrap()[RUN]["session_status"],
+        json!("Revoked")
+    );
+    gateway.held.lock().unwrap().clear();
+    kept.round().await;
+    assert_eq!(gateway.posts(), 1);
+}
+
+/// The gateway was away for the whole run and never had its session.
+#[tokio::test]
+async fn a_session_that_ended_before_the_gateway_had_it_is_not_sent() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let kept = client(address);
+    assert!(kept
+        .create_session(session("t1", workspace()))
+        .await
+        .is_err());
+    assert!(kept.end_session(RUN).await.is_err());
+
+    let gateway = serve(tokio::net::TcpListener::bind(address).await.unwrap()).await;
+    kept.round().await;
+    assert_eq!(gateway.posts(), 0);
+    kept.end_session(RUN)
+        .await
+        .expect("a session the gateway does not hold has ended");
 }
 
 /// A gateway that takes the connection and never answers holds a run's start

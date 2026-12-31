@@ -1207,6 +1207,7 @@ impl ToolInvocationService {
             None
         };
         let has_record = run.is_some();
+        let run_ended = run.as_ref().is_some_and(|run| run.is_completed());
         if issued && !has_record {
             return Err(SealSessionError::SessionInactive(
                 crate::domain::seal_session::SessionStatus::Revoked {
@@ -1306,6 +1307,17 @@ impl ToolInvocationService {
         // A call dispatched before the end runs to its own completion; one
         // arriving after it is refused `operator_escalation_expired`.
         let escalation = self.active_session_escalation(&session).await?;
+
+        // 2c2. ADR-035: a run's session ends with the run. The run's record
+        // decides, so the answer does not wait for the session's own record
+        // to be ended.
+        if run_ended {
+            return Err(SealSessionError::SessionInactive(
+                crate::domain::seal_session::SessionStatus::Revoked {
+                    reason: crate::application::ended_run_sessions::RUN_ENDED.to_string(),
+                },
+            ));
+        }
 
         // 2d. AEGIS ADR-164 W5, W6: a workload's session runs a call only
         // while its binding stands at the revision its token named, its

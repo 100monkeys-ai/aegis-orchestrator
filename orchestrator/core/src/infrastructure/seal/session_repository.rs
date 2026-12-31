@@ -8,7 +8,8 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::domain::agent::AgentId;
-use crate::domain::seal_session::{SealSession, SessionId};
+use crate::domain::execution::ExecutionId;
+use crate::domain::seal_session::{AttestingCredential, SealSession, SessionId, SessionStatus};
 use crate::domain::seal_session_repository::SealSessionRepository;
 use crate::domain::secrets::SensitiveString;
 
@@ -85,6 +86,38 @@ impl SealSessionRepository for InMemorySealSessionRepository {
             }
         }
         Ok(())
+    }
+
+    /// This store holds no runs: every execution id with an active,
+    /// unexpired session.
+    async fn runs_with_sessions_to_end(&self) -> Result<Vec<ExecutionId>> {
+        let now = chrono::Utc::now();
+        let guard = self.sessions.read().await;
+        let runs: std::collections::HashSet<ExecutionId> = guard
+            .values()
+            .filter(|s| s.status == SessionStatus::Active && s.expires_at > now)
+            .map(|s| s.execution_id)
+            .collect();
+        Ok(runs.into_iter().collect())
+    }
+
+    async fn revoke_for_execution(&self, execution_id: &ExecutionId, reason: String) -> Result<()> {
+        let mut guard = self.sessions.write().await;
+        for session in guard.values_mut() {
+            if session.execution_id == *execution_id && session.status == SessionStatus::Active {
+                session.revoke(reason.clone());
+                count_ended(session);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Take an ended session off the gauge of active sessions. Only attestation
+/// puts one on it, so an issued session (ADR-088 §A8) is not counted.
+fn count_ended(session: &SealSession) {
+    if session.attested_by != AttestingCredential::Issued {
+        metrics::gauge!("aegis_seal_sessions_active").decrement(1.0);
     }
 }
 
@@ -212,6 +245,18 @@ impl PostgresSealSessionRepository {
 pub const DELETE_STALE_SESSIONS_SQL: &str =
     "DELETE FROM seal_sessions WHERE expires_at < now() - interval '1 day'";
 
+/// The ended runs that still have an active, unexpired session. The limit
+/// bounds one pass; the next takes the rest.
+pub const RUNS_WITH_SESSIONS_TO_END_SQL: &str = r#"
+SELECT DISTINCT s.execution_id
+FROM seal_sessions s
+JOIN executions e ON e.id = s.execution_id
+WHERE s.status = 'active'
+  AND s.expires_at > now()
+  AND e.status IN ('completed', 'failed', 'cancelled')
+LIMIT 500
+"#;
+
 #[async_trait]
 impl SealSessionRepository for PostgresSealSessionRepository {
     async fn save(&self, session: SealSession) -> Result<()> {
@@ -304,6 +349,37 @@ impl SealSessionRepository for PostgresSealSessionRepository {
             // The update leaves token_hash as attestation set it.
             self.save(session).await?;
             metrics::gauge!("aegis_seal_sessions_active").decrement(1.0);
+        }
+        Ok(())
+    }
+
+    async fn runs_with_sessions_to_end(&self) -> Result<Vec<ExecutionId>> {
+        let runs: Vec<uuid::Uuid> = sqlx::query_scalar(RUNS_WITH_SESSIONS_TO_END_SQL)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(runs.into_iter().map(ExecutionId).collect())
+    }
+
+    async fn revoke_for_execution(&self, execution_id: &ExecutionId, reason: String) -> Result<()> {
+        let rows: Vec<(
+            uuid::Uuid,
+            uuid::Uuid,
+            uuid::Uuid,
+            serde_json::Value,
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+        )> = sqlx::query_as(&format!(
+            "SELECT {SESSION_COLUMNS} FROM seal_sessions WHERE execution_id = $1 AND status = 'active'"
+        ))
+        .bind(execution_id.0)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in rows {
+            let mut session = Self::from_row(row, SensitiveString::new(String::new()))?;
+            session.revoke(reason.clone());
+            count_ended(&session);
+            // The update leaves token_hash as it was first saved.
+            self.save(session).await?;
         }
         Ok(())
     }

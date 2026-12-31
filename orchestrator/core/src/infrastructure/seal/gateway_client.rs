@@ -38,6 +38,23 @@ impl HttpSealGatewayClient {
 
 #[async_trait::async_trait]
 impl SealGatewayClient for HttpSealGatewayClient {
+    async fn end_session(
+        &self,
+        execution_id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{}/v1/seal/sessions/{execution_id}", self.gateway_url);
+        let mut req = self.client.delete(&url);
+        if let Some(source) = &self.operator_token {
+            let authorization = source.authorization().await?;
+            req = req.header("Authorization", authorization.expose());
+        }
+        let status = req.send().await?.status();
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Err(format!("SEAL gateway session end failed (HTTP {status})").into())
+    }
+
     async fn create_session(
         &self,
         request: SealSessionCreateRequest,
@@ -179,6 +196,60 @@ mod tests {
             *recorder.grants.lock().unwrap(),
             1,
             "the token is reused while fresh"
+        );
+    }
+
+    /// The gateway's side of a session's end: `held` is ended, `gone` is not
+    /// held, anything else fails. Records each call and its authorization.
+    async fn end(
+        State(calls): State<Arc<Mutex<Vec<String>>>>,
+        method: axum::http::Method,
+        uri: axum::http::Uri,
+        headers: HeaderMap,
+    ) -> StatusCode {
+        calls.lock().unwrap().push(format!(
+            "{method} {} {}",
+            uri.path(),
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-")
+        ));
+        match uri.path() {
+            "/v1/seal/sessions/held" => StatusCode::OK,
+            "/v1/seal/sessions/gone" => StatusCode::NOT_FOUND,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    #[tokio::test]
+    async fn ending_a_session_presents_the_operator_token_and_takes_an_absent_one_as_ended() {
+        let recorder = Arc::new(Recorder::default());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/token", post(token))
+            .with_state(recorder)
+            .merge(Router::new().fallback(end).with_state(calls.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let source = Arc::new(OperatorTokenSource::new(OperatorCredentials {
+            token_url: format!("{base}/token").into(),
+            client_id: "aegis-orchestrator".to_string(),
+            client_secret: SensitiveString::new("test-secret"),
+        }));
+        let client = HttpSealGatewayClient::new(base, Some(source));
+
+        client.end_session("held").await.expect("ended");
+        client.end_session("gone").await.expect("already ended");
+        assert!(client.end_session("unanswered").await.is_err());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                "DELETE /v1/seal/sessions/held Bearer operator-token-1".to_string(),
+                "DELETE /v1/seal/sessions/gone Bearer operator-token-1".to_string(),
+                "DELETE /v1/seal/sessions/unanswered Bearer operator-token-1".to_string(),
+            ]
         );
     }
 

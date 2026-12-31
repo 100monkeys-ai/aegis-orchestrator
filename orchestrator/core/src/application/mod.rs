@@ -54,6 +54,7 @@ pub mod discovery_service;
 pub mod dispatch_capability;
 pub mod edge;
 pub mod effective_tier_service;
+pub mod ended_run_sessions;
 pub mod ended_runs;
 #[cfg(test)]
 mod ended_runs_tests;

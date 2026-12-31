@@ -155,6 +155,13 @@ impl KeptGatewaySessions {
 
 #[async_trait::async_trait]
 impl SealGatewayClient for KeptGatewaySessions {
+    /// Let the session go, so that it is not sent again, and end the
+    /// gateway's.
+    async fn end_session(&self, execution_id: &str) -> Result<(), BoxError> {
+        self.kept.lock().remove(execution_id);
+        within(self.gateway.end_session(execution_id)).await
+    }
+
     /// Keep the session, and send it once. An error means only that the
     /// gateway has not taken it yet.
     async fn create_session(&self, mut request: SealSessionCreateRequest) -> Result<(), BoxError> {

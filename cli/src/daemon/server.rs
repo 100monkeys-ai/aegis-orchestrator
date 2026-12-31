@@ -2580,6 +2580,39 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ),
     };
 
+    // The seal-run-session-end cluster duty (ADR-035; ADR-088 S5): the SEAL
+    // sessions of the runs that have ended are ended on the gateway and in
+    // core's store. Idempotent, so no fence.
+    {
+        let sessions = seal_session_repo.clone();
+        let executions = execution_repo.clone();
+        let gateway = seal_gateway_client.clone();
+        duty_runner.register(
+            aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::SEAL_RUN_SESSION_END,
+            aegis_orchestrator_core::application::cluster::DutySchedule::every(
+                aegis_orchestrator_core::application::ended_run_sessions::END_SESSIONS_EVERY,
+            ),
+            move |_fence| {
+                let sessions = sessions.clone();
+                let executions = executions.clone();
+                let gateway = gateway.clone();
+                async move {
+                    match aegis_orchestrator_core::application::ended_run_sessions::end_sessions_of_ended_runs(
+                        sessions.as_ref(),
+                        executions.as_ref(),
+                        gateway.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(0) => {}
+                        Ok(ended) => tracing::debug!(ended, "Ended the SEAL sessions of ended runs"),
+                        Err(e) => tracing::warn!(error = %e, "The SEAL session end pass failed; the next pass retries"),
+                    }
+                }
+            },
+        );
+    }
+
     // Wire SEAL session pre-creation so containers get credentials at birth (ADR-088 §A8).
     // Clone before consuming — attestation_service also needs a reference. The
     // issued session is recorded in core's own store too, so the container's

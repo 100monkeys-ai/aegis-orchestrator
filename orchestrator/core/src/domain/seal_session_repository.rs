@@ -16,6 +16,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::domain::agent::AgentId;
+use crate::domain::execution::ExecutionId;
 use crate::domain::seal_session::{SealSession, SessionId};
 use crate::domain::secrets::SensitiveString;
 
@@ -64,4 +65,18 @@ pub trait SealSessionRepository: Send + Sync {
     ///
     /// Returns an error on database write failure.
     async fn revoke_for_agent(&self, agent_id: &AgentId, reason: String) -> Result<()>;
+
+    /// The runs whose sessions may be due to end: runs that have ended and
+    /// still have an `Active`, unexpired session. A store that cannot tell
+    /// whether a run has ended answers every execution id with such a
+    /// session, so the caller reads each run's record before it ends one.
+    async fn runs_with_sessions_to_end(&self) -> Result<Vec<ExecutionId>>;
+
+    /// Transition all `Active` sessions of `execution_id` to
+    /// `Revoked { reason }`; the agent's other runs keep theirs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database write failure.
+    async fn revoke_for_execution(&self, execution_id: &ExecutionId, reason: String) -> Result<()>;
 }

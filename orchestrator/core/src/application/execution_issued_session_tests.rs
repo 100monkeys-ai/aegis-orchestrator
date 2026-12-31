@@ -55,6 +55,13 @@ struct Gateway {
 
 #[async_trait::async_trait]
 impl SealGatewayClient for Gateway {
+    async fn end_session(
+        &self,
+        _execution_id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(())
+    }
+
     async fn create_session(
         &self,
         request: SealSessionCreateRequest,
@@ -405,5 +412,37 @@ async fn an_envelope_with_the_issued_credentials_is_verified_by_cores_invoke() {
             Err(SealSessionError::SignatureVerificationFailed(_))
         ),
         "a key other than the issued one was accepted: {forged:?}"
+    );
+}
+
+/// A session belongs to its run: once the run has ended, core's invoke
+/// answers a call of its session as that of a session no longer active.
+#[tokio::test]
+async fn the_issued_session_ends_with_its_run() {
+    let node = node().await;
+    let agent = make_agent("issued-session-end-agent", None, None);
+    let (execution, token, key) = node.start(&agent).await;
+    let mut ended = false;
+    for _ in 0..500 {
+        ended = node
+            .executions
+            .get_execution_for_tenant(&node.tenant, execution)
+            .await
+            .expect("the run is recorded")
+            .is_completed();
+        if ended {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(ended, "the run did not end");
+
+    let answer = node
+        .tools
+        .invoke_tool(&envelope(&token, &key, PERMITTED))
+        .await;
+    assert!(
+        matches!(answer, Err(SealSessionError::SessionInactive(_))),
+        "the session of a run that has ended should not be active, got {answer:?}"
     );
 }

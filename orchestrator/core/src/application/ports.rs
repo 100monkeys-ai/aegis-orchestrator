@@ -401,6 +401,13 @@ pub trait SwarmCancellationPort: Send + Sync {
 /// security context fallback.
 #[async_trait]
 pub trait SealGatewayClient: Send + Sync {
+    /// End the gateway's session of `execution_id` (ADR-088 S5). A session
+    /// the gateway does not hold has ended: that is `Ok`.
+    async fn end_session(
+        &self,
+        execution_id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
     /// Pre-create a SEAL session on the gateway before container start.
     async fn create_session(
         &self,
