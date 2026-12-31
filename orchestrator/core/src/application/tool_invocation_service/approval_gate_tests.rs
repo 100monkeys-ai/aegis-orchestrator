@@ -3108,6 +3108,255 @@ async fn a_team_owners_or_admins_own_answer_writes_and_deletes_the_team_secret()
     assert_eq!(h.stored_secret_in(&team, "edge-hub").await, None);
 }
 
+// A team Member's card for a team secret reaches the team's managers beside
+// the Member (AEGIS ADR-166 R4; aegis-architecture ITEM-218).
+
+const TEAM_OWNER: &str = "owner-7";
+const OTHER_MEMBER: &str = "member-8";
+const OTHER_TEAM_TENANT: &str = "t-9b1d6c2e-5f3a-4e8b-a7c4-2d1e0f9a8b7c";
+
+/// The request `value` waits on.
+fn waiting_on(value: &Value) -> ToolApprovalId {
+    ToolApprovalId::from_string(value["approval_id"].as_str().unwrap_or_default())
+        .unwrap_or_else(|_| panic!("the call waits for its answer: {value}"))
+}
+
+impl Harness {
+    /// The pending requests `person` is listed in `tenant`.
+    async fn pending_listed_to(&self, tenant: &TenantId, person: &str) -> Vec<ToolApprovalId> {
+        self.approvals
+            .list_for_user(tenant, person, Some(ToolApprovalStatus::Pending))
+            .await
+            .expect("the list answers")
+            .into_iter()
+            .map(|r| r.id)
+            .collect()
+    }
+}
+
+/// An Owner or Admin of the team is listed a Member's secret write and
+/// delete, reads each, and their "once" runs it, the write with the value
+/// held for the Member.
+#[tokio::test]
+async fn a_team_members_secret_card_is_listed_to_an_owner_whose_once_runs_it() {
+    let h = harness().await;
+    let team = team();
+    h.team_managers.set(&team, TEAM_OWNER);
+
+    let value = h.secret_call_in(&team, SECRET_WRITE, secret_args()).await;
+    assert_eq!(value["status"], "approval_pending", "{value}");
+    let id = waiting_on(&value);
+
+    let listed = h.pending_listed_to(&team, TEAM_OWNER).await;
+    assert!(
+        listed.contains(&id),
+        "the team's Owner is not listed the Member's write: {listed:?}"
+    );
+    let read = h.approvals.get_for_user(id, &team, TEAM_OWNER).await;
+    assert!(
+        read.is_ok(),
+        "the team's Owner cannot read the Member's write: {read:?}"
+    );
+
+    let decided = h
+        .approvals
+        .decide(
+            id,
+            &team,
+            TEAM_OWNER,
+            ToolApprovalDecision::Once,
+            &h.service,
+        )
+        .await
+        .expect("the team's Owner answers the Member's write");
+    assert_eq!(
+        decided.decided_by.as_deref(),
+        Some(TEAM_OWNER),
+        "{decided:?}"
+    );
+    assert_eq!(
+        decided.result.clone().unwrap_or_default()["written"],
+        json!(true),
+        "{decided:?}"
+    );
+    assert_eq!(
+        h.stored_secret_in(&team, "edge-hub")
+            .await
+            .and_then(|fields| fields.get("ssh_private_key").cloned())
+            .as_deref(),
+        Some(SECRET_VALUE)
+    );
+    assert_eq!(
+        h.secret_writes.held_count(&team).await,
+        0,
+        "the written value is still held"
+    );
+
+    let value = h
+        .secret_call_in(&team, SECRET_DELETE, secret_delete_args())
+        .await;
+    assert_eq!(value["status"], "approval_pending", "{value}");
+    let id = waiting_on(&value);
+    let listed = h.pending_listed_to(&team, TEAM_OWNER).await;
+    assert!(
+        listed.contains(&id),
+        "the team's Owner is not listed the Member's delete: {listed:?}"
+    );
+    let decided = h
+        .approvals
+        .decide(
+            id,
+            &team,
+            TEAM_OWNER,
+            ToolApprovalDecision::Once,
+            &h.service,
+        )
+        .await
+        .expect("the team's Owner answers the Member's delete");
+    assert_eq!(
+        decided.result.clone().unwrap_or_default()["deleted"],
+        json!(true),
+        "{decided:?}"
+    );
+    assert_eq!(h.stored_secret_in(&team, "edge-hub").await, None);
+}
+
+/// Only the card's own person and the team's managers reach it: another
+/// Member, and a manager of another team, neither list, read nor answer it,
+/// and a manager reaches no other card of the Member's.
+#[tokio::test]
+async fn a_members_secret_card_reaches_no_other_member_and_no_other_teams_manager() {
+    let h = harness().await;
+    let team = team();
+    let other_team = TenantId::new(OTHER_TEAM_TENANT).unwrap();
+    h.team_managers.set(&team, TEAM_OWNER);
+    h.team_managers.set(&other_team, OTHER_MEMBER);
+
+    let value = h.secret_call_in(&team, SECRET_WRITE, secret_args()).await;
+    assert_eq!(value["status"], "approval_pending", "{value}");
+    let id = waiting_on(&value);
+
+    for tenant in [&team, &other_team] {
+        let listed = h.pending_listed_to(tenant, OTHER_MEMBER).await;
+        assert!(
+            !listed.contains(&id),
+            "someone who does not manage the team is listed the card in {tenant:?}"
+        );
+        let read = h.approvals.get_for_user(id, tenant, OTHER_MEMBER).await;
+        assert!(
+            matches!(read, Err(ToolApprovalError::NotFound)),
+            "someone who does not manage the team read the card: {read:?}"
+        );
+        let answered = h
+            .approvals
+            .decide(
+                id,
+                tenant,
+                OTHER_MEMBER,
+                ToolApprovalDecision::Once,
+                &h.service,
+            )
+            .await;
+        assert!(
+            matches!(answered, Err(ToolApprovalError::NotFound)),
+            "{answered:?}"
+        );
+    }
+    assert_eq!(h.stored_secret_in(&team, "edge-hub").await, None);
+    assert_eq!(
+        h.secret_writes.held_count(&team).await,
+        1,
+        "the waiting write's value is no longer held"
+    );
+
+    // A call of the Member's to any other tool stays the Member's alone.
+    let mut other_card = h
+        .repo
+        .find_request(id)
+        .await
+        .unwrap()
+        .expect("the card is stored");
+    other_card.id = ToolApprovalId::new();
+    other_card.tool_name = GATED_TOOL.to_string();
+    h.repo.insert_request(&other_card).await.unwrap();
+    let listed = h.pending_listed_to(&team, TEAM_OWNER).await;
+    assert!(
+        !listed.contains(&other_card.id),
+        "a manager is listed a Member's call to another tool"
+    );
+    let read = h
+        .approvals
+        .get_for_user(other_card.id, &team, TEAM_OWNER)
+        .await;
+    assert!(
+        matches!(read, Err(ToolApprovalError::NotFound)),
+        "a manager read a Member's call to another tool: {read:?}"
+    );
+}
+
+/// A standing choice is its own person's to make: a manager's "always",
+/// either way, on a Member's card is refused and decides nothing, and the
+/// card still takes the manager's "once".
+#[tokio::test]
+async fn an_owners_always_on_a_members_secret_card_is_refused_and_decides_nothing() {
+    let h = harness().await;
+    let team = team();
+    h.team_managers.set(&team, TEAM_OWNER);
+
+    let value = h.secret_call_in(&team, SECRET_WRITE, secret_args()).await;
+    assert_eq!(value["status"], "approval_pending", "{value}");
+    let id = waiting_on(&value);
+
+    for always in [
+        ToolApprovalDecision::Always,
+        ToolApprovalDecision::AlwaysDeny,
+    ] {
+        let refused = h
+            .approvals
+            .decide_acknowledging(id, &team, TEAM_OWNER, always, true, &h.service)
+            .await;
+        assert!(
+            matches!(refused, Err(ToolApprovalError::EachCall(_))),
+            "{refused:?}"
+        );
+    }
+    let card = h
+        .repo
+        .find_request(id)
+        .await
+        .unwrap()
+        .expect("the card is stored");
+    assert_eq!(card.status, ToolApprovalStatus::Pending, "{card:?}");
+    for person in [USER, TEAM_OWNER] {
+        assert!(
+            h.approvals
+                .list_policies(&team, person)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a standing choice was stored for {person}"
+        );
+    }
+    assert_eq!(h.stored_secret_in(&team, "edge-hub").await, None);
+
+    let decided = h
+        .approvals
+        .decide(
+            id,
+            &team,
+            TEAM_OWNER,
+            ToolApprovalDecision::Once,
+            &h.service,
+        )
+        .await
+        .expect("the team's Owner answers the Member's write once");
+    assert_eq!(
+        decided.result.clone().unwrap_or_default()["written"],
+        json!(true),
+        "{decided:?}"
+    );
+}
+
 /// A team store that cannot be read.
 struct UnreadableTeams;
 

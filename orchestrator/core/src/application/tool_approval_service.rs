@@ -581,7 +581,8 @@ impl ToolApprovalService {
             return Ok(request);
         }
         // AEGIS ADR-164, Update of 2026-12-16, item 4: a workload's call is read by the tenant's
-        // approvers. The owner's read above opens nothing for them.
+        // approvers, and so is a person's change to a team's secret (AEGIS ADR-166 R4). The
+        // owner's read above opens nothing for them.
         if self.answers_workloads(tenant_id, user_sub).await {
             if let Some(request) = self.repo.find_request(id).await? {
                 if request.is_answered_by_approvers() && &request.tenant_id == tenant_id {
@@ -613,7 +614,7 @@ impl ToolApprovalService {
         page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, ToolApprovalError> {
         // AEGIS ADR-164, Update of 2026-12-16, item 4: an approver of the tenant also sees its
-        // workloads' calls.
+        // workloads' calls, and in a team its people's secret changes (AEGIS ADR-166 R4).
         let workloads = self.answers_workloads(tenant_id, user_sub).await;
         Ok(self
             .repo
@@ -789,6 +790,17 @@ impl ToolApprovalService {
             if decision.policy_effect().is_some() {
                 return Err(ToolApprovalError::WorkloadStandingChoice);
             }
+        }
+        // AEGIS ADR-166 R4: a team's manager answers another person's change
+        // to a team's secret each time. A standing choice is stored for the
+        // call's own person, so it is theirs alone to make.
+        if request.is_team_secret_change()
+            && request.user_sub != user_sub
+            && decision.policy_effect().is_some()
+        {
+            return Err(ToolApprovalError::EachCall(
+                crate::domain::tool_approval::TEAM_SECRET_IS_EACH_CALL.to_string(),
+            ));
         }
         if decision.policy_effect() == Some(ToolApprovalPolicyEffect::Allow)
             && !acknowledged_warning

@@ -2187,6 +2187,75 @@ async fn a_workloads_request_keeps_its_initiator_and_reaches_the_approvers_list(
     db.remove().await;
 }
 
+const TEAM_TENANT: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+
+/// A person's request to write or delete a team's secret reaches the team's
+/// approvers' list beside their own requests (AEGIS ADR-166 R4), as the
+/// in-memory store lists it. Their request to any other tool, and a secret
+/// request in a person's own workspace, reach no one else's list.
+#[tokio::test]
+async fn a_persons_team_secret_request_reaches_the_approvers_list() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = repo(&db.pool);
+    let team = TenantId::new(TEAM_TENANT).unwrap();
+    let in_team = |tool: &str| {
+        let mut request = request_in(None);
+        request.tenant_id = team.clone();
+        request.tool_name = tool.to_string();
+        request.summary = tool.to_string();
+        request
+    };
+    let write = in_team("aegis.secret.write");
+    let delete = in_team("aegis.secret.delete");
+    let other = in_team("outbound.send");
+    let mut personal = request_in(None);
+    personal.tool_name = "aegis.secret.write".to_string();
+    for request in [&write, &delete, &other, &personal] {
+        repo.insert_request(request).await.unwrap();
+    }
+
+    let listed = |tenant: TenantId, person: &'static str, approver: bool| {
+        let repo = &repo;
+        async move {
+            repo.list_requests_for_user(
+                &tenant,
+                person,
+                approver,
+                None,
+                aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+                aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>()
+        }
+    };
+    let manager = listed(team.clone(), "team-owner-sub", true).await;
+    assert!(
+        manager.contains(&write.id) && manager.contains(&delete.id),
+        "a team approver's list lacks a person's secret request: {manager:?}"
+    );
+    assert!(
+        !manager.contains(&other.id),
+        "a team approver's list holds a person's request to another tool"
+    );
+    assert!(
+        listed(team.clone(), "another-member-sub", false)
+            .await
+            .is_empty(),
+        "another member's list holds a person's request"
+    );
+    assert!(
+        listed(tenant(), "someone-else", true).await.is_empty(),
+        "a secret request in a person's own workspace reached another list"
+    );
+    db.remove().await;
+}
+
 /// An approved call is held by the node that runs it, and taken up by one
 /// other once that hold has passed. A request approved before holds were kept
 /// has none and is never taken.

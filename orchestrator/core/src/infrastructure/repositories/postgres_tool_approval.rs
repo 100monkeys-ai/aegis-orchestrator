@@ -666,7 +666,8 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
              WHERE tenant_id = $1 \
              AND (user_sub = $2 \
              OR ($7 AND (workload_initiator IS NOT NULL OR tool_name = $8 \
-             OR security_context_name = $9))) \
+             OR security_context_name = $9 \
+             OR ($12::BOOL AND tool_name = ANY($13::TEXT[]))))) \
              AND ($3::TEXT IS NULL OR status = $3) \
              AND ($4::TIMESTAMPTZ IS NULL OR (created_at, id) < ($4, $5)) \
              AND (NOT $10::BOOL OR tool_name = ANY($11::TEXT[])) \
@@ -683,6 +684,14 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         .bind(crate::domain::tool_approval::TEAM_HOST_ADMIN_STEP_CONTEXT)
         .bind(page.state_applies)
         .bind(STATE_APPLY_TOOLS.map(String::from).to_vec())
+        // A team's approvers are also listed its people's secret changes, as
+        // [`ToolApprovalRequest::is_team_secret_change`] says.
+        .bind(tenant_id.is_team())
+        .bind(
+            crate::domain::tool_approval::SECRET_WARNED_TOOLS
+                .map(String::from)
+                .to_vec(),
+        )
         .fetch_all(&self.pool)
         .await?;
         let stored = rows.iter().map(hydrate_request).collect::<Result<_, _>>()?;

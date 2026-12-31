@@ -163,6 +163,12 @@ pub const REVIEW_IS_EACH_RUN: &str =
 /// what every later run reads.
 pub const SECRET_WARNED_TOOLS: [&str; 2] = ["aegis.secret.write", "aegis.secret.delete"];
 
+/// The refusal of "always allow" or "always deny" by a team's manager on
+/// another person's card for a team secret: a standing choice is stored for
+/// the call's own person, and is theirs to make.
+pub const TEAM_SECRET_IS_EACH_CALL: &str =
+    "this card is another member's call: approve it once or decline it; a standing choice is made by the member whose call it is";
+
 /// The warning shown before a standing allow is granted for `tool_name`, for
 /// a call that carried a profile when `in_profile`; `None` for a tool whose
 /// standing allow warns of nothing.
@@ -498,15 +504,27 @@ impl ToolApprovalRequest {
         self.security_context_name == WORKFLOW_TOOL_CALL_CONTEXT && self.agent_id.0.is_nil()
     }
 
+    /// Whether this is a person's call to write or delete a secret of a
+    /// team's workspace (AEGIS ADR-166 R4). The team's managers read it and
+    /// answer it beside its own person, each time: only a manager's answer
+    /// changes a team's secret.
+    pub fn is_team_secret_change(&self) -> bool {
+        !self.is_workloads()
+            && self.tenant_id.is_team()
+            && SECRET_WARNED_TOOLS.contains(&self.tool_name.as_str())
+    }
+
     /// Whether the tenant's approvers read this request and answer it: a
-    /// workload's call, a team's `host-admin` step, or the review of a run
+    /// workload's call, a team's `host-admin` step, the review of a run
     /// entering a deploy environment, whoever started it (Carbon Forge
     /// ADR-0217 D3.9), which one of them who is the environment's reviewer
-    /// answers.
+    /// answers, or a person's change to a team's secret
+    /// ([`Self::is_team_secret_change`]).
     pub fn is_answered_by_approvers(&self) -> bool {
         self.is_workloads()
             || self.is_team_host_admin_step()
             || self.tool_name == ENVIRONMENT_ENTER_TOOL
+            || self.is_team_secret_change()
     }
 
     /// Whether `user_sub` in `tenant_id` is this request's user.
@@ -782,9 +800,9 @@ pub trait ToolApprovalRepository: Send + Sync {
 
     /// One page of one user's requests ([`ToolApprovalRequest::belongs_to`]),
     /// newest first (ties by id, descending), optionally of one status, with
-    /// `fields` opened. With `workloads`, the tenant's workloads' requests
-    /// too, which its approvers answer (AEGIS ADR-164 W9). Only that page is
-    /// read and opened.
+    /// `fields` opened. With `workloads`, every request of the tenant its
+    /// approvers answer too ([`ToolApprovalRequest::is_answered_by_approvers`]:
+    /// AEGIS ADR-164 W9, ADR-166 R4). Only that page is read and opened.
     async fn list_requests_for_user(
         &self,
         tenant_id: &TenantId,
