@@ -26,6 +26,10 @@
 //! A build uses no more memory and CPU than this node's configuration names,
 //! one build runs at a time, and a node whose engine does not hold a build to
 //! that limit builds nothing (D7, Update of 2026-12-24, second).
+//!
+//! Only the build of a lane's or a proposed run may read the layers other
+//! builds left on the host; every other is a full build (Update of 2026-12-23,
+//! second).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -130,6 +134,8 @@ pub struct EngineBuild {
     pub platforms: Vec<String>,
     pub build_args: BTreeMap<String, String>,
     pub network: BuildNetwork,
+    /// Whether the build may take layers from the build host's store.
+    pub layer_cache: bool,
     /// The name the run owns the image under in the build host's store.
     pub tag: String,
     pub timeout: Option<Duration>,
@@ -366,6 +372,13 @@ pub trait RunStates: Send + Sync {
         run: uuid::Uuid,
         state: &StateName,
     ) -> Result<(), String>;
+
+    /// Whether the run's build may read the build host's layer cache: a lane's
+    /// or a proposed run's, by the run's own record. `false` when the record
+    /// cannot be read.
+    async fn reads_layer_cache(&self, _tenant_id: &TenantId, _run: uuid::Uuid) -> bool {
+        false
+    }
 }
 
 /// The refusal of a node that runs no image builds at all.
@@ -756,12 +769,15 @@ impl RunImageBuildUseCase {
             self.states
                 .image_build_state(&input.tenant_id, run, &input.state_name)
                 .await?;
-            self.bindings
+            let binding = self
+                .bindings
                 .binding_for(&input.tenant_id, run, &input.destination)
-                .await
+                .await?;
+            let layer_cache = self.states.reads_layer_cache(&input.tenant_id, run).await;
+            Ok::<_, String>((binding, layer_cache))
         };
-        let binding = match tokio::time::timeout(left(), read_again).await {
-            Ok(Ok(binding)) => binding,
+        let (binding, layer_cache) = match tokio::time::timeout(left(), read_again).await {
+            Ok(Ok(read)) => read,
             Ok(Err(sentence)) => return refused(sentence),
             Err(_) => {
                 let sentence = format!(
@@ -816,6 +832,7 @@ impl RunImageBuildUseCase {
                 platforms: input.platforms.clone(),
                 build_args: input.build_args.clone(),
                 network: network.clone(),
+                layer_cache,
                 tag: tag.clone(),
                 // What the wait for an address left of the state's bound.
                 timeout: bound_left(),
@@ -1319,6 +1336,7 @@ mod tests {
             ("FROM scratch\nRUN\u{b}true\n", 2),
             ("FROM scratch\n# Escape = `\nRUN true\n", 2),
             ("FROM scratch\nRUN --mount=\"type=cache\" true\n", 2),
+            ("FROM scratch\nRUN --mount=type=cache,target=/c true\n", 2),
             ("FROM scratch\nCOPY --chown=1\\:1 main.txt /\n", 2),
             ("FROM scratch\nONBUILD WORKDIR /app\n", 2),
             ("FROM scratch\nNOTE one\n", 2),

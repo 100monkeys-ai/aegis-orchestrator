@@ -369,27 +369,6 @@ fn is_plain_arg(declared: &str) -> bool {
         && !value.contains(['"', '\'', '\\'])
 }
 
-/// Whether `flag`, of a `RUN`, is a `--network`, which `check_run_networks`
-/// reads, or a `--mount` of a cache at an absolute path with no other option.
-fn is_plain_run_flag(flag: &str) -> bool {
-    let Some(mount) = flag.strip_prefix("--mount=") else {
-        return flag.starts_with("--network=");
-    };
-    let mut options: Vec<&str> = mount.split(',').collect();
-    options.sort_unstable();
-    let [target, "type=cache"] = options.as_slice() else {
-        return false;
-    };
-    target.strip_prefix("target=/").is_some_and(|path| {
-        path.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && part
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        })
-    })
-}
-
 /// Whether `name`, a stage's, is lowercase letters, digits, `.`, `_` and `-`.
 fn is_plain_stage(name: &str) -> bool {
     name.chars()
@@ -406,8 +385,9 @@ fn is_plain_stage(name: &str) -> bool {
 ///   neither empty nor a comment. The backslash is the only escape character.
 /// - Every instruction is one of `INSTRUCTIONS`, with no here-document, and
 ///   its flags have no quote and no backslash.
-/// - A `RUN` has no flag but `--network` and a `--mount` of
-///   `type=cache,target=<absolute path>`.
+/// - A `RUN` has no flag but `--network`, which `check_run_networks` reads. A
+///   cache mount is a directory every build on the host may write, and no
+///   layer's key says what it held (ADR-174, second Update of 2026-12-23).
 /// - Before the first `FROM` there are only `ARG`s, each name declared once
 ///   and none of `PLATFORM_ARGS`.
 /// - A `FROM` is an image, or an image, `AS` and a name in lowercase, after
@@ -515,9 +495,9 @@ pub fn check_build_file(path: &str, text: &str) -> Result<(), String> {
             }
             "RUN" => {
                 let mut flags = words.take_while(|word| word.starts_with("--"));
-                if let Some(flag) = flags.find(|flag| !is_plain_run_flag(flag)) {
+                if let Some(flag) = flags.find(|flag| !flag.starts_with("--network=")) {
                     let why = format!(
-                        "{flag} is not a flag an image.build state's RUN may have: --network, or --mount=type=cache,target=<absolute path>."
+                        "{flag} is not a flag an image.build state's RUN may have; it may have --network alone, and no mount."
                     );
                     return refused(line, &why);
                 }
@@ -936,30 +916,26 @@ mod tests {
     }
 
     #[test]
-    fn a_run_mounts_a_cache_at_an_absolute_path_and_nothing_else() {
-        for (mount, admitted) in [
-            ("type=cache,target=/root/.cache/pip", true),
-            ("target=/c,type=cache", true),
-            ("type=cache", false),
-            ("type=cache,target=c", false),
-            ("type=cache,target=/", false),
-            ("type=cache,target=/c/../d", false),
-            ("type=cache,target=/$C", false),
-            ("type=cache,target=/c,id=c", false),
-            ("type=cache,target=/c,from=uv", false),
-            ("type=cache,type=bind,target=/c", false),
-            ("type=tmpfs,target=/t", false),
-            ("type=bind,from=uv:latest,target=/uv", false),
-            ("${UV}", false),
-            ("", false),
+    fn a_run_has_no_mount() {
+        for mount in [
+            "--mount=type=cache,target=/root/.cache/pip",
+            "--mount=target=/c,type=cache",
+            "--mount=type=cache,target=/c,id=c",
+            "--mount=type=tmpfs,target=/t",
+            "--mount=type=bind,from=uv:latest,target=/uv",
+            "--mount=type=$KIND,target=/c",
+            "--mount=${UV}",
+            "--mount=",
+            "--mount type=cache,target=/c",
         ] {
-            let file = format!("FROM scratch\nRUN --network=none --mount={mount} true\n");
-            let checked = check_build_file("Dockerfile", &file);
-            assert_eq!(checked.is_ok(), admitted, "{mount}: {checked:?}");
-            if let Err(refusal) = checked {
-                assert!(refusal.contains("line 2"), "{mount}: {refusal}");
-            }
+            let file = format!("FROM scratch\nRUN --network=none {mount} true\n");
+            let refusal = check_build_file("Dockerfile", &file)
+                .expect_err("a mount is no flag a RUN may have");
+            assert!(refusal.contains("line 2"), "{mount}: {refusal}");
+            assert!(refusal.contains("--mount"), "{mount}: {refusal}");
         }
+        let file = "FROM scratch\nRUN --network=none echo --mount=type=cache,target=/c\n";
+        assert_eq!(check_build_file("Dockerfile", file), Ok(()));
     }
 
     #[test]
@@ -1193,7 +1169,6 @@ mod tests {
                     RUN true\n\
                     RUN --network=none true\n\
                     RUN --network=default true\n\
-                    RUN --mount=type=cache,target=/x make\n\
                     RUN podman run --network=host x\n";
         assert_eq!(check_run_networks("Dockerfile", file), Ok(()));
     }

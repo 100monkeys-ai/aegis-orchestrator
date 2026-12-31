@@ -91,8 +91,9 @@ pub fn engine_mode(security_options: Option<&[String]>) -> EngineMode {
 
 /// The engine's build options for `build`, whose build file is `dockerfile`
 /// inside the archived context: tagged with the name the run owns, its
-/// `RUN` containers on no network or through the network layer's proxy, and
-/// never told to pull. `networkmode` holds one of Podman's own words, for it
+/// `RUN` containers on no network or through the network layer's proxy, never
+/// told to pull, and told to take no layer from the engine's store unless the
+/// build may. `networkmode` holds one of Podman's own words, for it
 /// reads any other, `none` and a network's name among them, as its default;
 /// an engine that is not Podman knows no network of that name and fails the
 /// build. Where they are attached is `namespace_query`'s.
@@ -124,6 +125,7 @@ pub fn build_options(build: &EngineBuild, dockerfile: &str) -> BuildImageOptions
         .t(&build.tag)
         .rm(true)
         .forcerm(true)
+        .nocache(!build.layer_cache)
         .networkmode(network)
         .platform(&build.platforms.join(","))
         .buildargs(&args);
@@ -438,6 +440,7 @@ impl NodeImageEngine {
             platforms: vec![format!("linux/{architecture}")],
             build_args: BTreeMap::new(),
             network: BuildNetwork::None,
+            layer_cache: false,
             tag: LIMIT_TAG.to_string(),
             timeout: Some(LIMIT_TIMEOUT),
             limits,
@@ -887,6 +890,24 @@ impl RunStates for RecordedRunStates {
             .ok_or_else(|| format!("the workflow of execution {run} has no record"))?;
         image_build_state_of(&workflow, state)
     }
+
+    async fn reads_layer_cache(&self, tenant_id: &TenantId, run: uuid::Uuid) -> bool {
+        match self
+            .executions
+            .find_by_id_for_tenant(tenant_id, ExecutionId(run))
+            .await
+        {
+            Ok(Some(execution)) => {
+                is_proposed(&execution.input)
+                    || carries_lane_code(&execution.input, execution.workload_initiator.as_ref())
+            }
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, workflow_execution_id = %run, "the run's record could not be read; its image is built with no layer cache");
+                false
+            }
+        }
+    }
 }
 
 /// A node with no database keeps no publish binding: nothing is pushed,
@@ -1093,6 +1114,7 @@ mod tests {
             platforms: vec!["linux/amd64".to_string()],
             build_args: BTreeMap::from([("VERSION".to_string(), "1.23.1".to_string())]),
             network,
+            layer_cache: false,
             tag: "localhost/aegis-run/x/app".to_string(),
             timeout: None,
             limits: BuildLimits::default(),
@@ -1234,7 +1256,10 @@ mod tests {
                     };
                     (StatusCode::OK, format!("{step}\n"))
                 } else if path.ends_with("/info") {
-                    let info = serde_json::json!({ "CgroupVersion": cgroup });
+                    let info = serde_json::json!({
+                        "CgroupVersion": cgroup,
+                        "SecurityOptions": ["name=rootless"]
+                    });
                     (StatusCode::OK, info.to_string())
                 } else if path.contains("/images/") {
                     let image = serde_json::json!({"Id": format!("sha256:{}", "2".repeat(64))});
@@ -1762,6 +1787,158 @@ mod tests {
             held.contains(&"Dockerfile.pgbouncer".to_string()),
             "{held:?}"
         );
+    }
+
+    /// AEGIS ADR-174, second Update of 2026-12-23: whose build may read the
+    /// layers earlier builds left, by what the engine is asked for.
+    mod layer_cache {
+        use super::*;
+        use crate::application::run_image_build::{
+            BuildSources, ImageBuildOutcome, RunImageBuildInput, RunImageBuildUseCase,
+        };
+        use crate::domain::node_config::ImageBuildsConfig;
+        use crate::domain::workflow::{ImageBuildSource, WorkflowExecution};
+        use crate::infrastructure::repositories::{
+            InMemoryWorkflowExecutionRepository, InMemoryWorkflowRepository,
+        };
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        use serde_json::json;
+
+        const WORKFLOW: &str = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: images
+  version: "1.0.0"
+spec:
+  initial_state: APP_IMAGE
+  states:
+    APP_IMAGE:
+      kind: image.build
+      name: app
+      source: { tree: repos/app, revision: '8223' }
+      context: .
+      file: Dockerfile
+      platforms: [linux/amd64]
+      destination: acme/app
+      transitions: []
+"#;
+
+        struct Source(std::path::PathBuf);
+
+        #[async_trait]
+        impl BuildSources for Source {
+            async fn checkout(
+                &self,
+                _tenant_id: &TenantId,
+                _run: uuid::Uuid,
+                _source: &ImageBuildSource,
+            ) -> Result<SourceCheckout, String> {
+                Ok(SourceCheckout {
+                    root: self.0.clone(),
+                    _keep: None,
+                })
+            }
+        }
+
+        /// The engine's `nocache` for the build of a run started with `input`.
+        async fn nocache_of(input: Value) -> Option<String> {
+            let tenant = TenantId::new("acme").unwrap();
+            let workflow = WorkflowParser::parse_yaml(WORKFLOW).unwrap();
+            let workflows = Arc::new(InMemoryWorkflowRepository::new());
+            workflows.save_for_tenant(&tenant, &workflow).await.unwrap();
+            let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
+            let run = uuid::Uuid::new_v4();
+            let mut execution =
+                WorkflowExecution::new(&workflow, ExecutionId(run), input, "zaru-pro".to_string());
+            execution.tenant_id = tenant.clone();
+            executions
+                .save_for_tenant(&tenant, &execution)
+                .await
+                .unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+            let (engine, sent) = engine("").await;
+            let use_case = RunImageBuildUseCase::new(
+                "node-7",
+                Some(ImageBuildsConfig {
+                    tenant: "acme".to_string(),
+                    ..Default::default()
+                }),
+                Arc::new(RecordedRunStates::new(executions, workflows)),
+                Arc::new(engine),
+                Arc::new(Source(dir.path().to_path_buf())),
+                Arc::new(NoPublishBindings),
+                Arc::new(NoStepNetworks),
+                Arc::new(LoggedBuildMinutes),
+            );
+            let output = use_case
+                .run(RunImageBuildInput {
+                    workflow_execution_id: run,
+                    tenant_id: tenant,
+                    state_name: StateName::new("APP_IMAGE").unwrap(),
+                    name: "app".to_string(),
+                    source: ImageBuildSource {
+                        tree: "repos/app".to_string(),
+                        revision: "8223".to_string(),
+                    },
+                    context: ".".to_string(),
+                    file: "Dockerfile".to_string(),
+                    target: None,
+                    platforms: vec!["linux/amd64".to_string()],
+                    build_args: BTreeMap::new(),
+                    destination: "acme/app".to_string(),
+                    network: NetworkPolicy::deny_all(),
+                    timeout: None,
+                })
+                .await;
+            assert!(
+                matches!(output.outcome, ImageBuildOutcome::Built { .. }),
+                "{output:?}"
+            );
+            let sent = sent.lock().unwrap();
+            // The build before it shows the engine's limit.
+            let (_, _, query, _) = sent
+                .iter()
+                .rev()
+                .find(|(_, path, query, _)| {
+                    path.ends_with("/build")
+                        && query.get("t").is_some_and(|tag| tag.contains("aegis-run"))
+                })
+                .expect("the build is asked for");
+            query.get("nocache").cloned()
+        }
+
+        #[tokio::test]
+        async fn only_a_lanes_or_a_proposed_runs_build_reads_the_layers_of_others() {
+            for input in [
+                json!({ "carbon_pipeline": { "event": "lane.landed" } }),
+                json!({ "carbon_pipeline": { "event": "cut.taken", "cut": "v1" } }),
+                json!({ "carbon_pipeline": { "event": "cut.prepared", "cut": "v1" } }),
+                json!({}),
+            ] {
+                let nocache = nocache_of(input.clone()).await;
+                assert_eq!(nocache.as_deref(), Some("true"), "{input}");
+            }
+            for input in [
+                json!({ "carbon_pipeline": { "event": "lane.updated", "lane": "feat/x" } }),
+                json!({ "carbon_pipeline": { "event": "lane.landed", "proposed": true } }),
+                json!({ "trees": [{ "workspace": "w", "path": "app", "lane": "feat/x" }] }),
+            ] {
+                let nocache = nocache_of(input.clone()).await;
+                assert_ne!(nocache.as_deref(), Some("true"), "{input}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_run_whose_record_cannot_be_read_reads_no_layer_of_others() {
+            let states = RecordedRunStates::new(
+                Arc::new(InMemoryWorkflowExecutionRepository::new()),
+                Arc::new(InMemoryWorkflowRepository::new()),
+            );
+            let tenant = TenantId::new("acme").unwrap();
+            assert!(!states.reads_layer_cache(&tenant, uuid::Uuid::new_v4()).await);
+        }
     }
 
     /// AEGIS ADR-174 D6, Update of 2026-12-22: which runs a Carbon tree's
