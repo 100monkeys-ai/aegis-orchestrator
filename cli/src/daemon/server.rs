@@ -4898,7 +4898,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     membership_repo.clone(),
                     billing_repo_for_tier,
                     port,
-                ),
+                )
+                .with_event_bus(event_bus.clone()),
             )
                 as Arc<
                     dyn aegis_orchestrator_core::application::effective_tier_service::EffectiveTierService,
@@ -4991,10 +4992,22 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             // next backfill run.
             let team_memberships_sync: Option<Arc<dyn aegis_orchestrator_core::application::team_service::TeamMembershipsSyncPort>> =
                 colony_keycloak_admin.as_ref().map(|kc| {
+                    // The write a removal makes first ends the member's web
+                    // sessions itself.
+                    let zaru = config.spec.zaru.as_ref();
+                    let sessions =
+                        aegis_orchestrator_core::application::effective_tier_service::ZaruSessions::new(
+                            zaru.and_then(|cfg| resolve_env_value(cfg.public_url.expose()).ok()),
+                            zaru.and_then(|cfg| {
+                                resolve_env_value(cfg.internal_secret.expose()).ok()
+                            }),
+                        );
                     Arc::new(
                         aegis_orchestrator_core::application::team_service::KeycloakTeamMembershipsSyncPort::new(
                             kc.clone(),
-                        ),
+                        )
+                        .with_sessions(sessions)
+                        .with_event_bus(event_bus.clone()),
                     )
                         as Arc<
                             dyn aegis_orchestrator_core::application::team_service::TeamMembershipsSyncPort,

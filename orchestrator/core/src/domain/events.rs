@@ -1856,7 +1856,8 @@ pub enum DriftEvent {
         detected_at: DateTime<Utc>,
     },
     /// A user's `team_memberships` claim could not be written after
-    /// `attempts` tries (zaru ITEM-1500): until it is, the user's tokens
+    /// `attempts` tries, or was written and the user's web sessions could not
+    /// be ended (`error` says which): until it is, the user's tokens
     /// may still name a team they left or one that was suspended, and the
     /// MCP gate admits team context on the claim alone (DEC-115 clause 2).
     TeamMembershipsSyncFailed {

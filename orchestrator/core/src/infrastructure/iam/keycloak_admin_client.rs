@@ -930,10 +930,9 @@ impl KeycloakAdminClient {
         realm: &str,
         user_id: &str,
         tenants: &[String],
-    ) -> Result<(), KeycloakAdminError> {
+    ) -> Result<UserWrite, KeycloakAdminError> {
         self.write_user_attributes(realm, user_id, &[("team_memberships", tenants.to_vec())])
             .await
-            .map(|_| ())
     }
 
     /// List all users in a realm (up to 1000).

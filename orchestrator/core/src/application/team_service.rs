@@ -26,7 +26,9 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::application::billing_service::{BillingService, BillingServiceError};
-use crate::application::effective_tier_service::EffectiveTierService;
+use crate::application::effective_tier_service::{
+    teams_changed, EffectiveTierService, ZaruSessions,
+};
 use crate::domain::events::DriftEvent;
 use crate::domain::repository::{RepositoryError, TenantRepository};
 use crate::domain::secrets::{SensitiveBytes, SensitiveString};
@@ -37,7 +39,7 @@ use crate::domain::team::{
 };
 use crate::domain::tenancy::{Tenant, TenantTier};
 use crate::infrastructure::event_bus::EventBus;
-use crate::infrastructure::iam::keycloak_admin_client::KeycloakAdminClient;
+use crate::infrastructure::iam::keycloak_admin_client::{KeycloakAdminClient, UserWrite};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -257,6 +259,8 @@ pub trait TeamMembershipsSyncPort: Send + Sync {
 pub struct KeycloakTeamMembershipsSyncPort {
     keycloak_admin: Arc<KeycloakAdminClient>,
     realm: String,
+    sessions: Option<ZaruSessions>,
+    event_bus: Option<Arc<EventBus>>,
 }
 
 impl KeycloakTeamMembershipsSyncPort {
@@ -264,7 +268,23 @@ impl KeycloakTeamMembershipsSyncPort {
         Self {
             keycloak_admin,
             realm: "zaru-consumer".to_string(),
+            sessions: None,
+            event_bus: None,
         }
+    }
+
+    /// End the user's web sessions through `sessions` when a write changed
+    /// their teams. This is the write a removal makes first; the recompute
+    /// after it finds nothing left to change.
+    pub fn with_sessions(mut self, sessions: ZaruSessions) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
+
+    /// Raise sessions that could not be ended as a drift event on `event_bus`.
+    pub fn with_event_bus(mut self, event_bus: Arc<EventBus>) -> Self {
+        self.event_bus = Some(event_bus);
+        self
     }
 
     pub fn with_realm(mut self, realm: impl Into<String>) -> Self {
@@ -280,14 +300,23 @@ impl TeamMembershipsSyncPort for KeycloakTeamMembershipsSyncPort {
         user_id: &str,
         tenants: &[String],
     ) -> Result<(), TeamServiceError> {
-        self.keycloak_admin
+        let written = self
+            .keycloak_admin
             .set_user_team_memberships(&self.realm, user_id, tenants)
             .await
             .map_err(|e| {
                 TeamServiceError::Repository(RepositoryError::Unknown(format!(
                     "set_user_team_memberships: {e}"
                 )))
-            })
+            })?;
+        if let (Some(sessions), UserWrite::Written { before }) = (&self.sessions, &written) {
+            if teams_changed(before, tenants) {
+                sessions
+                    .end_or_report(user_id, self.event_bus.as_deref())
+                    .await;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1733,6 +1762,98 @@ mod tests {
         .await
         .expect("accept must succeed");
         (svc, team)
+    }
+
+    /// AEGIS DEC-115 clause 3: removing a member renews their web sessions
+    /// once, although their tier stays the same. The removal writes the claim
+    /// first and the recompute then finds nothing to change, so the first
+    /// write must do it. The real Keycloak ports, both services.
+    #[tokio::test]
+    async fn removing_a_member_at_the_same_tier_ends_their_sessions_once() {
+        use crate::application::effective_tier_service::tests::{
+            invalidation_counter, FakeBillingRepo,
+        };
+        use crate::application::effective_tier_service::{
+            KeycloakTierSyncPort, StandardEffectiveTierService, ZaruSessions,
+        };
+        use crate::domain::billing::SubscriptionStatus;
+        use crate::domain::tenant::TenantId;
+        use crate::infrastructure::iam::keycloak_admin_client::tests::{
+            existing_user, serve_keycloak_double, SharedDouble,
+        };
+        use std::sync::atomic::Ordering;
+        const MEMBER: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+        let double = SharedDouble::default();
+        let mut user = existing_user();
+        user["id"] = serde_json::json!(MEMBER);
+        user["attributes"]["zaru_tier"] = serde_json::json!(["business"]);
+        double
+            .lock()
+            .unwrap()
+            .users
+            .entry("zaru-consumer".to_string())
+            .or_default()
+            .insert(MEMBER.to_string(), user);
+        let keycloak = Arc::new(serve_keycloak_double(double).await);
+        let (zaru_url, ended) = invalidation_counter();
+        let secret = || Some("internal-secret".to_string());
+
+        let team_repo = Arc::new(MemTeamRepo::default());
+        let membership_repo = Arc::new(MemMembershipRepo::default());
+        let billing_repo = Arc::new(FakeBillingRepo::default());
+        billing_repo.set(
+            &TenantId::for_consumer_user(MEMBER).unwrap(),
+            TenantTier::Business,
+            SubscriptionStatus::Active,
+        );
+        let tiers = StandardEffectiveTierService::new(
+            team_repo.clone(),
+            membership_repo.clone(),
+            billing_repo,
+            Arc::new(KeycloakTierSyncPort::new(
+                keycloak.clone(),
+                Some(zaru_url.clone()),
+                secret(),
+            )),
+        );
+        let bus = Arc::new(EventBus::with_default_capacity());
+        let mut team = Team::provision("Team".into(), "user-1".into(), TenantTier::Business)
+            .expect("a team");
+        team.take_events();
+        team_repo.save(&team).await.unwrap();
+        for (user, role) in [
+            ("user-1", MembershipRole::Owner),
+            (MEMBER, MembershipRole::Member),
+        ] {
+            membership_repo
+                .save(&Membership::new_active(team.id, user.into(), role))
+                .await
+                .unwrap();
+        }
+        // Keycloak holds the team and the tier, as after the member joined.
+        tiers.recompute_for_user(MEMBER).await.unwrap();
+        ended.store(0, Ordering::SeqCst);
+
+        let service = StandardTeamService::new(
+            team_repo,
+            membership_repo,
+            Arc::new(MemInvitationRepo),
+            Arc::new(MemTenantRepo::default()),
+            Arc::new(NoopBilling),
+            bus,
+            None,
+            Some(Arc::new(tiers)),
+            Some(Arc::new(
+                KeycloakTeamMembershipsSyncPort::new(keycloak)
+                    .with_sessions(ZaruSessions::new(Some(zaru_url), secret())),
+            )),
+        );
+        service
+            .revoke_membership(team.id, MEMBER.to_string(), "user-1".to_string())
+            .await
+            .expect("the member is removed");
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
     }
 
     /// zaru ITEM-1500: a claim write that fails is retried, so a revoked

@@ -50,7 +50,9 @@ use crate::domain::team::{MembershipRepository, TeamId, TeamRepository};
 use crate::domain::tenancy::TenantTier;
 use crate::domain::tenant::TenantId;
 use crate::infrastructure::event_bus::EventBus;
-use crate::infrastructure::iam::keycloak_admin_client::{KeycloakAdminClient, UserWrite};
+use crate::infrastructure::iam::keycloak_admin_client::{
+    KeycloakAdminClient, KeycloakUser, UserWrite,
+};
 use crate::infrastructure::repositories::BillingRepository;
 
 // ============================================================================
@@ -86,14 +88,16 @@ pub struct UserClaims {
 }
 
 /// Port that writes a user's claims and invalidates their active sessions
-/// when the tier changed, so the new tier takes effect on the next request.
+/// when the tier or the team memberships changed, so they take effect on the
+/// next request.
 ///
 /// Production implementation is [`KeycloakTierSyncPort`]; tests provide an
 /// in-memory recorder.
 #[async_trait]
 pub trait TierSyncPort: Send + Sync {
     /// Write `claims` to the user's identity store (Keycloak) in one write
-    /// and, when the tier changed, invalidate live sessions. Idempotent: a
+    /// and, when the tier or the team memberships changed, invalidate live
+    /// sessions. Idempotent: a
     /// user that already holds the claims is not written.
     async fn set_claims(
         &self,
@@ -102,12 +106,116 @@ pub trait TierSyncPort: Send + Sync {
     ) -> Result<(), EffectiveTierError>;
 }
 
+/// Whether writing `claims` over the user as Keycloak held them (`before`)
+/// must end the user's web sessions, so the next request fetches a token with
+/// the current claims: the tier changed, or the team memberships did (AEGIS
+/// DEC-115 clause 3).
+fn claims_end_sessions(before: &KeycloakUser, claims: &UserClaims) -> bool {
+    let previous_tier = before
+        .attributes
+        .as_ref()
+        .and_then(|attrs| attrs.get("zaru_tier"))
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .unwrap_or("free");
+    previous_tier != claims.zaru_tier.as_keycloak_str()
+        || teams_changed(before, &claims.team_memberships)
+}
+
+/// Whether the user as Keycloak held them (`before`) had other teams than
+/// `teams`, compared as sets.
+pub(crate) fn teams_changed(before: &KeycloakUser, teams: &[String]) -> bool {
+    use std::collections::BTreeSet;
+    let previous: BTreeSet<&str> = before
+        .attributes
+        .as_ref()
+        .and_then(|attrs| attrs.get("team_memberships"))
+        .map(|teams| teams.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let current: BTreeSet<&str> = teams.iter().map(String::as_str).collect();
+    previous != current
+}
+
+/// How many times a write or a request that carries a user's changed claims
+/// is tried before its failure is reported.
+const CLAIM_ATTEMPTS: u32 = 3;
+
+/// The wait after failed attempt `attempt`: 100 ms, then 200 ms.
+async fn pause_after(attempt: u32) {
+    tokio::time::sleep(std::time::Duration::from_millis(100 * u64::from(attempt))).await;
+}
+
+/// Zaru's web sessions, ended by its `/api/internal/invalidate-sessions` so
+/// that the next request fetches a token with the user's current claims.
+/// Without an address or a secret there is no Zaru to ask, and nothing to do.
+pub struct ZaruSessions {
+    at: Option<(String, String)>,
+}
+
+impl ZaruSessions {
+    pub fn new(url: Option<String>, internal_secret: Option<String>) -> Self {
+        Self {
+            at: url.zip(internal_secret),
+        }
+    }
+
+    /// Ends the sessions of `user_id`. A request that fails, or that Zaru
+    /// answers with anything but success, is made again; the error is the
+    /// last one's.
+    pub async fn end(&self, user_id: &str) -> Result<(), String> {
+        let Some((url, secret)) = &self.at else {
+            return Ok(());
+        };
+        let client = reqwest::Client::new();
+        let mut last_error = String::new();
+        for attempt in 1..=CLAIM_ATTEMPTS {
+            let answer = client
+                .post(format!("{url}/api/internal/invalidate-sessions"))
+                .timeout(std::time::Duration::from_secs(10))
+                .bearer_auth(secret)
+                .json(&serde_json::json!({ "user_id": user_id }))
+                .send()
+                .await
+                .and_then(|response| response.error_for_status());
+            match answer {
+                Ok(_) => return Ok(()),
+                Err(e) => last_error = e.without_url().to_string(),
+            }
+            if attempt < CLAIM_ATTEMPTS {
+                pause_after(attempt).await;
+            }
+        }
+        Err(last_error)
+    }
+
+    /// As [`Self::end`], with a failure logged and, given a bus, raised as
+    /// the drift event that names the user: the claims are written by then,
+    /// so no later recompute would ask again.
+    pub(crate) async fn end_or_report(&self, user_id: &str, bus: Option<&EventBus>) {
+        if let Err(e) = self.end(user_id).await {
+            let error = format!("the user's web sessions were not ended: {e}");
+            report_claim_failure(bus, user_id, error);
+        }
+    }
+}
+
+fn report_claim_failure(bus: Option<&EventBus>, user_id: &str, error: String) {
+    tracing::error!(user_id, %error, "a user's changed claims did not take effect");
+    if let Some(bus) = bus {
+        bus.publish_drift_event(DriftEvent::TeamMembershipsSyncFailed {
+            user_sub: user_id.to_string(),
+            attempts: CLAIM_ATTEMPTS,
+            error,
+            detected_at: chrono::Utc::now(),
+        });
+    }
+}
+
 /// Keycloak-backed implementation of [`TierSyncPort`] for the shared
 /// `zaru-consumer` realm.
 pub struct KeycloakTierSyncPort {
     keycloak_admin: Arc<KeycloakAdminClient>,
-    zaru_url: Option<String>,
-    zaru_internal_secret: Option<String>,
+    sessions: ZaruSessions,
     event_bus: Option<Arc<EventBus>>,
 }
 
@@ -119,8 +227,7 @@ impl KeycloakTierSyncPort {
     ) -> Self {
         Self {
             keycloak_admin,
-            zaru_url,
-            zaru_internal_secret,
+            sessions: ZaruSessions::new(zaru_url, zaru_internal_secret),
             event_bus: None,
         }
     }
@@ -129,27 +236,6 @@ impl KeycloakTierSyncPort {
     pub fn with_event_bus(mut self, event_bus: Arc<EventBus>) -> Self {
         self.event_bus = Some(event_bus);
         self
-    }
-
-    async fn invalidate_sessions(&self, user_id: &str) {
-        let (url, secret) = match (
-            self.zaru_url.as_deref(),
-            self.zaru_internal_secret.as_deref(),
-        ) {
-            (Some(u), Some(s)) => (u, s),
-            _ => return,
-        };
-        let endpoint = format!("{}/api/internal/invalidate-sessions", url);
-        let client = reqwest::Client::new();
-        if let Err(e) = client
-            .post(&endpoint)
-            .bearer_auth(secret)
-            .json(&serde_json::json!({ "user_id": user_id }))
-            .send()
-            .await
-        {
-            tracing::warn!(error = %e, user_id, "Failed to invalidate zaru sessions");
-        }
     }
 }
 
@@ -198,15 +284,10 @@ impl TierSyncPort for KeycloakTierSyncPort {
             }
             UserWrite::Unchanged => {}
             UserWrite::Written { before } => {
-                let previous = before
-                    .attributes
-                    .as_ref()
-                    .and_then(|attrs| attrs.get("zaru_tier"))
-                    .and_then(|v| v.first())
-                    .map(String::as_str)
-                    .unwrap_or("free");
-                if previous != desired {
-                    self.invalidate_sessions(user_id).await;
+                if claims_end_sessions(&before, claims) {
+                    self.sessions
+                        .end_or_report(user_id, self.event_bus.as_deref())
+                        .await;
                 }
             }
         }
@@ -226,8 +307,9 @@ pub trait EffectiveTierService: Send + Sync {
 
     /// Recompute for every active member of the team plus the owner.
     /// Invoked on team tier change, team suspension, and team resumption.
-    /// Everyone is tried; a failure is logged, and an error is answered once
-    /// all were tried. An id that is no person's is passed over.
+    /// Everyone is tried; a failure is tried again, then reported, and an
+    /// error is answered once all were tried. An id that is no person's is
+    /// passed over.
     async fn recompute_for_team(&self, team_id: &TeamId) -> Result<(), EffectiveTierError>;
 
     /// The tier of the person's own subscription, without their teams'. It
@@ -253,9 +335,17 @@ pub struct StandardEffectiveTierService {
     membership_repo: Arc<dyn MembershipRepository>,
     billing_repo: Arc<dyn BillingRepository>,
     tier_sync: Arc<dyn TierSyncPort>,
+    event_bus: Option<Arc<EventBus>>,
 }
 
 impl StandardEffectiveTierService {
+    /// Raise a member's claims that a team-wide recompute could not write as
+    /// a drift event on `event_bus`.
+    pub fn with_event_bus(mut self, event_bus: Arc<EventBus>) -> Self {
+        self.event_bus = Some(event_bus);
+        self
+    }
+
     pub fn new(
         team_repo: Arc<dyn TeamRepository>,
         membership_repo: Arc<dyn MembershipRepository>,
@@ -267,6 +357,7 @@ impl StandardEffectiveTierService {
             membership_repo,
             billing_repo,
             tier_sync,
+            event_bus: None,
         }
     }
 }
@@ -344,15 +435,29 @@ impl EffectiveTierService for StandardEffectiveTierService {
         // Everyone is tried; the caller learns of a failure and tries again.
         let mut failed = None;
         for uid in user_ids {
-            if let Err(e) = self.recompute_for_user(&uid).await {
+            for attempt in 1..=CLAIM_ATTEMPTS {
+                let Err(e) = self.recompute_for_user(&uid).await else {
+                    break;
+                };
                 tracing::warn!(
                     error = %e,
                     user_id = %uid,
                     team_id = %team_id,
+                    attempt,
                     "recompute_for_user failed during team-wide recompute"
                 );
                 // Trying again makes no person of an id that is none.
-                if !matches!(e, EffectiveTierError::NotAPerson(_)) {
+                if matches!(e, EffectiveTierError::NotAPerson(_)) {
+                    break;
+                }
+                if attempt < CLAIM_ATTEMPTS {
+                    pause_after(attempt).await;
+                } else {
+                    report_claim_failure(
+                        self.event_bus.as_deref(),
+                        &uid,
+                        format!("team-wide recompute of {team_id}: {e}"),
+                    );
                     failed = Some(e);
                 }
             }
@@ -366,7 +471,7 @@ impl EffectiveTierService for StandardEffectiveTierService {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::collections::HashMap;
@@ -511,12 +616,12 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeBillingRepo {
+    pub(crate) struct FakeBillingRepo {
         subs: Mutex<HashMap<String, TenantSubscription>>,
     }
 
     impl FakeBillingRepo {
-        fn set(&self, tenant_id: &TenantId, tier: TenantTier, status: SubscriptionStatus) {
+        pub(crate) fn set(&self, tenant_id: &TenantId, tier: TenantTier, status: SubscriptionStatus) {
             let sub = TenantSubscription {
                 tenant_id: tenant_id.clone(),
                 stripe_customer_id: "cus_test".into(),
@@ -1097,6 +1202,174 @@ mod tests {
             .unwrap();
         assert_eq!(tier, TenantTier::Business);
         assert_eq!(TenantQuotas::for_tier(&tier).max_concurrent_executions, 25);
+    }
+
+    /// A stand-in for Zaru's `/api/internal/invalidate-sessions`: it counts
+    /// the requests made to it and answers each 200.
+    pub(crate) fn invalidation_counter() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        invalidation_counter_refusing(0)
+    }
+
+    /// As [`invalidation_counter`], and its first `refused` answers are 500.
+    fn invalidation_counter_refusing(
+        refused: usize,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let before = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let status = if before < refused { 500 } else { 200 };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {status} Answer\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        (url, hits)
+    }
+
+    /// A request Zaru refuses has ended no session. It is made again, and
+    /// when it stays refused that is an answer, not a log line.
+    #[tokio::test]
+    async fn a_refused_request_to_end_sessions_is_made_again() {
+        use std::sync::atomic::Ordering;
+        let sessions = |url| ZaruSessions::new(Some(url), Some("internal-secret".to_string()));
+
+        let (url, asked) = invalidation_counter_refusing(2);
+        sessions(url).end(USER_ID).await.expect("the third is taken");
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+
+        let (url, asked) = invalidation_counter_refusing(usize::MAX);
+        let refused = sessions(url).end(USER_ID).await.expect_err("never taken");
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert!(refused.contains("500"), "{refused}");
+    }
+
+    /// Fails its first writes, as an unreachable Keycloak would.
+    struct FlakyTierSync(std::sync::atomic::AtomicUsize, Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl TierSyncPort for FlakyTierSync {
+        async fn set_claims(&self, user: &str, _: &UserClaims) -> Result<(), EffectiveTierError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self
+                .0
+                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(EffectiveTierError::TierSync("keycloak unreachable".into()));
+            }
+            self.1.lock().unwrap().push(user.to_string());
+            Ok(())
+        }
+    }
+
+    /// When a team's status changes, its members' claims are rewritten. A
+    /// write that fails is made again; one that keeps failing raises the
+    /// drift event that names the member, and the caller is told.
+    #[tokio::test]
+    async fn a_failed_claim_write_on_a_team_wide_recompute_is_made_again_then_reported() {
+        for (failures, written, reported) in [(2, 1, 0), (usize::MAX, 0, 1)] {
+            let mut team = mk_team(TenantTier::Business, TeamStatus::Suspended);
+            team.owner_user_id = USER_ID.to_string();
+            let team_repo = Arc::new(FakeTeamRepo::default());
+            team_repo.save(&team).await.unwrap();
+            let sync = Arc::new(FlakyTierSync(failures.into(), Mutex::default()));
+            let bus = Arc::new(EventBus::with_default_capacity());
+            let mut events = bus.subscribe();
+            let svc = StandardEffectiveTierService::new(
+                team_repo,
+                Arc::new(FakeMembershipRepo::default()),
+                Arc::new(FakeBillingRepo::default()),
+                sync.clone(),
+            )
+            .with_event_bus(bus);
+
+            let answer = svc.recompute_for_team(&team.id).await;
+
+            assert_eq!(answer.is_err(), reported == 1, "{answer:?}");
+            assert_eq!(sync.1.lock().unwrap().len(), written);
+            let mut drift = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let crate::infrastructure::event_bus::DomainEvent::Drift(event) = event {
+                    drift.push(format!("{event:?}"));
+                }
+            }
+            assert_eq!(drift.len(), reported, "{drift:?}");
+            assert!(
+                drift.iter().all(|event| event.contains(USER_ID)),
+                "{drift:?}"
+            );
+        }
+    }
+
+    /// AEGIS DEC-115 clause 3: a member who has left a team, at the same
+    /// tier, has their web sessions renewed by the recompute; a recompute
+    /// that changes nothing renews none.
+    #[tokio::test]
+    async fn leaving_a_team_at_the_same_tier_ends_the_users_sessions() {
+        use crate::infrastructure::iam::keycloak_admin_client::tests::{
+            existing_user, serve_keycloak_double, SharedDouble,
+        };
+        let team_repo = Arc::new(FakeTeamRepo::default());
+        let membership_repo = Arc::new(FakeMembershipRepo::default());
+        let billing_repo = Arc::new(FakeBillingRepo::default());
+        let personal = TenantId::for_consumer_user(USER_ID).unwrap();
+        billing_repo.set(&personal, TenantTier::Business, SubscriptionStatus::Active);
+        let team = mk_team(TenantTier::Business, TeamStatus::Active);
+        let left = TeamSlug::new(team.id).as_str().to_string();
+
+        // Keycloak still holds the team the user has left; the tier is the
+        // same with or without it.
+        let double = SharedDouble::default();
+        let mut user = existing_user();
+        user["id"] = serde_json::json!(USER_ID);
+        user["attributes"]["zaru_tier"] = serde_json::json!(["business"]);
+        user["attributes"]["team_memberships"] = serde_json::json!([left]);
+        double
+            .lock()
+            .unwrap()
+            .users
+            .entry("zaru-consumer".to_string())
+            .or_default()
+            .insert(USER_ID.to_string(), user);
+        let kc = Arc::new(serve_keycloak_double(double.clone()).await);
+        let (zaru_url, invalidations) = invalidation_counter();
+        let svc = StandardEffectiveTierService::new(
+            team_repo,
+            membership_repo,
+            billing_repo,
+            Arc::new(KeycloakTierSyncPort::new(
+                kc,
+                Some(zaru_url),
+                Some("internal-secret".to_string()),
+            )),
+        );
+
+        let tier = svc.recompute_for_user(USER_ID).await.unwrap();
+        assert_eq!(tier, TenantTier::Business);
+        assert_eq!(
+            invalidations.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the user left a team: their web sessions must be renewed"
+        );
+
+        // Nothing changed since: no write, no further request.
+        svc.recompute_for_user(USER_ID).await.unwrap();
+        assert_eq!(
+            invalidations.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a recompute that changes nothing must not end sessions"
+        );
     }
 
     /// The Keycloak claim's recompute and every limit read one rule.
