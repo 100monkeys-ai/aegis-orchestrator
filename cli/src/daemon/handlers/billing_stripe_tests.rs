@@ -204,6 +204,55 @@ async fn a_fault_at_stripe_does_not_make_a_second_customer() {
     }
 }
 
+/// Two checkouts of a person whom neither our records nor Stripe's search know
+/// yet, as when both are opened at one moment.
+#[tokio::test]
+async fn two_first_checkouts_make_one_customer() {
+    let stripe = StripeStandIn::start().await;
+    for made in ["cus_1", "cus_2"] {
+        stripe
+            .answers("GET /v1/customers/search", Answer::ok(list(vec![])))
+            .answers("POST /v1/customers", Answer::ok(customer(made)))
+            .answers("GET /v1/subscriptions", Answer::ok(list(vec![])))
+            .answers("GET /v1/prices", Answer::ok(prices()))
+            .answers("POST /v1/checkout/sessions", Answer::ok(checkout_session()));
+    }
+
+    for _ in 0..2 {
+        let (status, answer) = buy(&stripe, Arc::default()).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+
+    let done = stripe.done();
+    let sold_to: Vec<_> = done
+        .iter()
+        .filter_map(|call| call.sent.get("customer"))
+        .collect();
+    assert_eq!(sold_to, ["cus_1", "cus_1"]);
+    let made = done.iter().filter(|call| call.call == "POST /v1/customers");
+    assert_eq!(made.count(), 1);
+}
+
+/// Stripe gives the answer saved for a key again, a fault too: a later try is
+/// a new request, and so is one after the customer made was deleted.
+#[test]
+fn a_new_customers_key_is_the_same_only_for_the_same_request() {
+    let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("a time");
+    let after = |seconds: i64| at + chrono::Duration::seconds(seconds);
+    let key = |name: &str, gone: Option<&str>, at| {
+        new_customer_key(&tenant(), PERSON, name, "ada@example.test", gone, at)
+    };
+    let first = key("Ada", None, at);
+    assert_eq!(first, key("Ada", None, after(599)));
+    for other in [
+        key("Ada", None, after(600)),
+        key("Ada", Some("cus_1"), at),
+        key("Bo", None, at),
+    ] {
+        assert_ne!(first, other);
+    }
+}
+
 #[tokio::test]
 async fn a_checkout_stripe_refuses_gives_no_address_to_pay_at() {
     let stripe = StripeStandIn::start().await;

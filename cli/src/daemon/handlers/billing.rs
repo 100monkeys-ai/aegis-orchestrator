@@ -22,6 +22,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use serde_json::json;
+use stripe::StripeRequest;
 use tracing::{error, info, warn};
 
 use aegis_orchestrator_core::application::tenant_provisioning::ProvisioningError;
@@ -325,6 +326,30 @@ async fn ensure_stripe_customer(
     .await
 }
 
+/// How long the same request for a new customer has the same key. Stripe's
+/// search finds a new customer within about a minute; and Stripe saves a fault
+/// under a key as well, which must not keep a person from buying for a day.
+const NEW_CUSTOMER_KEY_SECONDS: i64 = 600;
+
+/// The `Idempotency-Key` of the request that makes a person's customer, so
+/// that two at one moment make one. It holds all that is sent, as Stripe
+/// refuses another request under the same key, and the customer that is `gone`,
+/// as Stripe would answer that one again.
+fn new_customer_key(
+    tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+    user_sub: &str,
+    name: &str,
+    email: &str,
+    gone: Option<&str>,
+    at: chrono::DateTime<chrono::Utc>,
+) -> String {
+    use sha2::Digest;
+    let window = at.timestamp() / NEW_CUSTOMER_KEY_SECONDS;
+    let request = json!([tenant_id.as_str(), user_sub, name, email, gone, window]);
+    let digest = sha2::Sha256::digest(request.to_string().as_bytes());
+    format!("customer-{}", hex::encode(digest))
+}
+
 /// Helper for `ensure_stripe_customer`: create a new Stripe customer stamped
 /// with `user_sub` metadata and persist the mapping, preserving tier/status
 /// from any stale existing row.
@@ -354,12 +379,25 @@ async fn create_and_persist(
     if !identity_name.is_empty() {
         create = create.name(identity_name.to_string());
     }
+    let now = chrono::Utc::now();
+    let gone = existing_sub.as_ref().map(|s| s.stripe_customer_id.as_str());
+    let key = new_customer_key(
+        tenant_id,
+        user_sub,
+        identity_name,
+        identity_email,
+        gone,
+        now,
+    );
+    let key = stripe::IdempotencyKey::new(key.as_str())
+        .map_err(|e| format!("create_customer: {e:?}"))?;
     let customer = create
+        .customize()
+        .request_strategy(stripe::RequestStrategy::Idempotent(key))
         .send(stripe)
         .await
         .map_err(|e| format!("create_customer: {e}"))?;
     let cust_id = customer.id.to_string();
-    let now = chrono::Utc::now();
     let new_sub = match existing_sub {
         Some(prev) => TenantSubscription {
             tenant_id: tenant_id.clone(),
