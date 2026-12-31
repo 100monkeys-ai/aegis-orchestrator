@@ -20,10 +20,14 @@ fn normalize_grpc_method(path: &str) -> String {
     path.trim_matches('/').replace('/', ".").replace(':', "_")
 }
 
-/// The `path_template` of a request no route matched. Every such request
-/// shares this one series, whatever its path, so a scanner walking random
-/// paths cannot grow the label set.
+/// The `path_template` of a request no route matched, and the `method` of a
+/// gRPC call to a method the server does not have. Every such request shares
+/// this one series, whatever its path, so a scanner walking random paths
+/// cannot grow the label set.
 pub const UNMATCHED_ROUTE: &str = "unmatched";
+
+/// The `grpc-status` of a method the server does not have.
+const GRPC_UNIMPLEMENTED: &str = "12";
 
 /// The `method` label: the method's name for the methods RFC 9110 and
 /// RFC 5789 define, `OTHER` for any extension method a client chose.
@@ -138,6 +142,11 @@ where
                 .and_then(|s| s.to_str().ok())
                 .unwrap_or("0") // Default to 0 (OK) if not present in headers
                 .to_string();
+            let method = if grpc_status == GRPC_UNIMPLEMENTED {
+                UNMATCHED_ROUTE.to_string()
+            } else {
+                method
+            };
 
             metrics::counter!(
                 "aegis_grpc_requests_total",
@@ -159,14 +168,14 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::metrics_middleware;
+    use super::{metrics_middleware, GrpcMetricsLayer};
     use axum::body::Body;
     use axum::http::Request;
     use axum::routing::get;
     use axum::{middleware, Router};
     use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
     use std::collections::BTreeMap;
-    use tower::ServiceExt;
+    use tower::{Layer, ServiceExt};
 
     /// Send `requests` through a router carrying the HTTP metrics layer and
     /// return the Prometheus scrape it leaves behind. The recorder is local to
@@ -272,6 +281,40 @@ mod tests {
             !scrape.contains("nope") && !scrape.contains("wp-login"),
             "an unmatched path reached a label:\n{scrape}"
         );
+    }
+
+    /// tonic answers a method it does not have with `UNIMPLEMENTED` in the
+    /// headers.
+    #[tokio::test]
+    async fn every_unknown_grpc_method_shares_one_unmatched_series() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let server = GrpcMetricsLayer.layer(tower::service_fn(|req: Request<Body>| async move {
+            let status = match req.uri().path() {
+                "/aegis.Runtime/Execute" => "0",
+                _ => "12",
+            };
+            Ok::<_, std::convert::Infallible>(
+                axum::http::Response::builder()
+                    .header("grpc-status", status)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        }));
+        for path in ["/aegis.Runtime/Execute", "/nope.A/One", "/nope.B/Two"] {
+            let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            server.clone().oneshot(request).await.unwrap();
+        }
+
+        let scrape = handle.render();
+        let calls = |method, code| {
+            let labels = [("method", method), ("code", code)];
+            sample(&scrape, "aegis_grpc_requests_total", &labels)
+        };
+        assert_eq!(calls("aegis.Runtime.Execute", "0"), Some(1.0), "{scrape}");
+        assert_eq!(calls("unmatched", "12"), Some(2.0), "{scrape}");
+        assert!(!scrape.contains("nope"), "{scrape}");
     }
 
     #[tokio::test]
