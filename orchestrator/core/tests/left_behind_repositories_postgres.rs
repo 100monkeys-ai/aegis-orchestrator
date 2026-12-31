@@ -15,6 +15,7 @@ use std::time::Duration;
 use aegis_orchestrator_core::domain::canvas::{
     CanvasSession, CanvasSessionRepository, CanvasSessionStatus, ConversationId, WorkspaceMode,
 };
+use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::git_repo::{
     CloneStrategy, GitRef, GitRepoBinding, GitRepoBindingRepository, GitRepoStatus,
 };
@@ -28,7 +29,9 @@ use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::volume::{
     StorageClass, Volume, VolumeBackend, VolumeOwnership, VolumeStatus,
 };
+use aegis_orchestrator_core::domain::volume_mount::{MountKind, MountingWork, VolumeMountRepository};
 use aegis_orchestrator_core::infrastructure::repositories::postgres_volume::PostgresVolumeRepository;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_volume_mount::PgVolumeMountRepository;
 use aegis_orchestrator_core::infrastructure::repositories::{
     PgMembershipRepository, PgTeamRepository, PostgresCanvasSessionRepository,
     PostgresGitRepoBindingRepository, PostgresLeftBehindStore,
@@ -330,6 +333,30 @@ async fn a_hold_counts_before_its_run_is_on_record() {
     assert_eq!(left.remove().await, Removal::InUse, "it was renewed");
 
     left.run(aged, run).await;
+    assert_eq!(left.remove().await, Removal::Removed);
+    left.db.drop().await;
+}
+
+/// Work that mounts the repository's volume uses it, also when it is no run
+/// that holds the repository.
+#[tokio::test]
+async fn a_repository_whose_volume_is_mounted_is_in_use() {
+    let Some(left) = Left::new().await else {
+        return;
+    };
+    let mounts = PgVolumeMountRepository::new(left.db.pool.clone());
+    let work = MountingWork {
+        execution_id: ExecutionId::new(),
+        kind: MountKind::ContainerStep,
+        time_limit: Some(Duration::from_secs(3600)),
+    };
+    let volume = left.binding.volume_id;
+    let mounted = mounts.record(work, &[volume]).await.expect("a mount");
+    assert_eq!(left.remove().await, Removal::InUse);
+    assert!(left.is_there().await);
+    assert_eq!(left.volume().await, VolumeStatus::Available);
+
+    mounts.remove(&[mounted[0].id]).await.expect("it is gone");
     assert_eq!(left.remove().await, Removal::Removed);
     left.db.drop().await;
 }

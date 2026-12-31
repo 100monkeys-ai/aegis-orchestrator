@@ -13,10 +13,11 @@ use sqlx::postgres::PgPool;
 use uuid::Uuid;
 
 use super::postgres_git_repo::hydrate_binding;
+use super::postgres_volume_mount::work_holding;
 use crate::domain::git_repo::{GitRepoBinding, GitRepoBindingId};
 use crate::domain::left_behind_repository::{LeftBehindStore, Removal, REMOVED_ACTION};
 use crate::domain::repository::RepositoryError;
-use crate::domain::shared_kernel::TenantId;
+use crate::domain::shared_kernel::{TenantId, VolumeId};
 use crate::domain::team::TeamId;
 
 /// Whether anything uses the binding $1 of the workspace $2: a run that
@@ -228,6 +229,11 @@ impl LeftBehindStore for PostgresLeftBehindStore {
         if in_use {
             return Ok(Removal::InUse);
         }
+        // Files that are deleted already, or are being deleted, stay so.
+        let volume_goes = !matches!(volume_status.as_str(), "deleting" | "deleted");
+        if volume_goes && work_holding(&mut tx, VolumeId(volume)).await?.is_some() {
+            return Ok(Removal::InUse);
+        }
 
         // The sessions still open are `owner`'s, who is refused in the team's
         // workspace and cannot end them: they end here. An ended session is
@@ -253,15 +259,13 @@ impl LeftBehindStore for PostgresLeftBehindStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        // Files that are deleted already, or are being deleted, stay so.
-        sqlx::query(
-            "UPDATE volumes SET status = '\"deleting\"'::jsonb \
-             WHERE id = $1 AND status #>> '{}' NOT IN ('deleting', 'deleted')",
-        )
-        .bind(volume)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
+        if volume_goes {
+            sqlx::query("UPDATE volumes SET status = '\"deleting\"'::jsonb WHERE id = $1")
+                .bind(volume)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
         // Its address is left out: it can hold a secret.
         sqlx::query(
             "INSERT INTO admin_audit_log (actor_id, action, target_resource, before_state) \

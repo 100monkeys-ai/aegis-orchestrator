@@ -39,6 +39,7 @@ use crate::domain::volume::{
     AccessMode, FilerEndpoint, StorageClass, TenantId, Volume, VolumeBackend, VolumeId,
     VolumeMount, VolumeOwnership,
 };
+use crate::domain::volume_mount::{DeleteStart, VolumeHeld, VolumeMountRepository};
 use crate::infrastructure::event_bus::EventBus;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -161,6 +162,9 @@ pub trait VolumeService: Send + Sync {
     ///
     /// # Errors
     ///
+    /// Returns [`VolumeHeld`], and changes nothing, while running work mounts
+    /// the volume (AEGIS ADR-032, Update of 2026-12-23).
+    ///
     /// Returns an error if the volume is being deleted or is deleted already,
     /// and if the storage did not remove the files. The volume then stays in
     /// `Deleting`, and [`Self::cleanup_expired_volumes`] finishes it.
@@ -207,7 +211,8 @@ pub trait VolumeService: Send + Sync {
     /// every delete that was started and not finished (`VolumeStatus::Deleting`).
     ///
     /// Should be called on a scheduled interval. Volumes whose TTL has elapsed
-    /// are deleted; their NFS exports are removed.
+    /// are deleted; their NFS exports are removed. One that running work still
+    /// mounts is left, with its files, for a later pass.
     ///
     /// Returns the number of volumes purged.
     async fn cleanup_expired_volumes(&self) -> Result<usize>;
@@ -263,6 +268,7 @@ pub struct StandardVolumeService {
     /// The host paths a tenant's hostPath volume may name on this node:
     /// none unless a local single-tenant node allows some (zaru ITEM-1721).
     tenant_host_paths: TenantHostPaths,
+    volume_mounts: Option<Arc<dyn VolumeMountRepository>>,
 }
 
 impl StandardVolumeService {
@@ -282,7 +288,15 @@ impl StandardVolumeService {
             filer_endpoint,
             storage_mode: storage_mode.into(),
             tenant_host_paths: TenantHostPaths::default(),
+            volume_mounts: None,
         })
+    }
+
+    /// Wire the record of what mounts a volume: one that running work mounts
+    /// is not deleted.
+    pub fn with_volume_mounts(mut self, mounts: Arc<dyn VolumeMountRepository>) -> Self {
+        self.volume_mounts = Some(mounts);
+        self
     }
 
     /// Wire the node's allowance of tenant host paths (zaru ITEM-1721); the
@@ -529,43 +543,13 @@ impl VolumeService for StandardVolumeService {
 
     async fn delete_volume(&self, volume_id: VolumeId) -> Result<()> {
         info!("Deleting volume {}", volume_id);
-
-        // Load volume aggregate
-        let mut volume = self.get_volume(volume_id).await?;
-
-        // Mark volume as deleting (state transition)
-        volume.mark_deleting()?;
-
-        // Persist state change (mark as deleting first for crash recovery)
-        self.repository
-            .save(&volume)
-            .await
-            .context("Failed to mark volume as deleting")?;
-
+        let volume = self.start_delete(volume_id).await?;
         // A removal the storage refuses leaves the volume in `Deleting`: the
         // clean-up duty tries it again until the storage confirms.
-        self.remove_files(&volume).await.with_context(|| {
+        self.remove_and_record(volume).await.with_context(|| {
             format!("Volume {volume_id} is still being deleted and will be tried again")
         })?;
-
-        // Mark volume as deleted (final state)
-        volume.mark_deleted()?;
-
-        // Persist final state
-        self.repository
-            .save(&volume)
-            .await
-            .context("Failed to mark volume as deleted")?;
-
-        // Publish domain event
-        self.event_bus
-            .publish_volume_event(VolumeEvent::VolumeDeleted {
-                volume_id,
-                deleted_at: Utc::now(),
-            });
-
         info!("Volume {} deleted successfully", volume_id);
-
         Ok(())
     }
 
@@ -631,6 +615,16 @@ impl VolumeService for StandardVolumeService {
     async fn cleanup_expired_volumes(&self) -> Result<usize> {
         info!("Starting cleanup of expired ephemeral volumes");
 
+        // The mounts whose work has ended or whose time has passed.
+        if let Some(mounts) = &self.volume_mounts {
+            match mounts.sweep().await {
+                Ok(lapsed) => {
+                    super::volume_mounts::publish_unmounted(&self.event_bus, &lapsed);
+                }
+                Err(e) => error!("The mounts that lapsed could not be removed: {}", e),
+            }
+        }
+
         // Query for expired volumes. A pass that cannot read them still
         // finishes the deletes that were started.
         let expired_volumes = self.repository.find_expired().await.unwrap_or_else(|e| {
@@ -646,6 +640,19 @@ impl VolumeService for StandardVolumeService {
         for volume in expired_volumes {
             let volume_id = volume.id;
 
+            let volume = match self.start_delete(volume_id).await {
+                Ok(volume) => volume,
+                Err(e) if e.is::<VolumeHeld>() => {
+                    info!("Expired volume {} is left for a later pass: {}", volume_id, e);
+                    continue;
+                }
+                Err(e) => {
+                    error!("Failed to clean up expired volume {}: {:#}", volume_id, e);
+                    // Continue with other volumes even if one fails
+                    continue;
+                }
+            };
+
             // Publish expiration event
             self.event_bus
                 .publish_volume_event(VolumeEvent::VolumeExpired {
@@ -653,15 +660,14 @@ impl VolumeService for StandardVolumeService {
                     expired_at: Utc::now(),
                 });
 
-            // Delete volume (includes storage cleanup)
-            match self.delete_volume(volume_id).await {
-                Ok(_) => {
+            // Its files; one that keeps them stays in `Deleting`.
+            match self.remove_and_record(volume).await {
+                Ok(()) => {
                     info!("Expired volume {} cleaned up successfully", volume_id);
                     deleted_count += 1;
                 }
                 Err(e) => {
-                    error!("Failed to clean up expired volume {}: {}", volume_id, e);
-                    // Continue with other volumes even if one fails
+                    error!("Failed to clean up expired volume {}: {:#}", volume_id, e);
                 }
             }
         }
@@ -973,7 +979,50 @@ impl StandardVolumeService {
         finished
     }
 
-    async fn finish_delete(&self, mut volume: Volume) -> Result<()> {
+    /// Mark the volume as being deleted, unless running work mounts it
+    /// ([`VolumeHeld`]). It is stored before its files go, so that a process
+    /// that stops in between leaves a delete to finish.
+    async fn start_delete(&self, volume_id: VolumeId) -> Result<Volume> {
+        let mut volume = self.get_volume(volume_id).await?;
+        volume.mark_deleting()?;
+        let Some(mounts) = &self.volume_mounts else {
+            self.repository
+                .save(&volume)
+                .await
+                .context("Failed to mark volume as deleting")?;
+            return Ok(volume);
+        };
+        let started = mounts
+            .start_delete(volume_id)
+            .await
+            .context("Failed to mark volume as deleting")?;
+        match started {
+            DeleteStart::Started => Ok(volume),
+            DeleteStart::Held(held) => Err(held.into()),
+            DeleteStart::Gone => {
+                anyhow::bail!("Volume {volume_id} is deleted or being deleted already")
+            }
+        }
+    }
+
+    /// Finish the delete of a volume in `Deleting`, unless running work still
+    /// mounts it: its files then stay for a later pass.
+    async fn finish_delete(&self, volume: Volume) -> Result<()> {
+        if let Some(mounts) = &self.volume_mounts {
+            let held = mounts
+                .held(volume.id)
+                .await
+                .context("what mounts it could not be read")?;
+            if let Some(held) = held {
+                return Err(held.into());
+            }
+        }
+        self.remove_and_record(volume).await
+    }
+
+    /// Remove the files of a volume in `Deleting`, and record and publish
+    /// that it is deleted.
+    async fn remove_and_record(&self, mut volume: Volume) -> Result<()> {
         self.remove_files(&volume)
             .await
             .context("its files are not removed yet")?;

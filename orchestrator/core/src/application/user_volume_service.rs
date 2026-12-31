@@ -19,6 +19,7 @@ use crate::domain::volume::{
     QuotaUsage, StorageClass, StorageTierLimits, TenantId, Volume, VolumeId, VolumeOwnership,
     VolumeStatus,
 };
+use crate::domain::volume_mount::{DeleteStart, VolumeMountRepository};
 use crate::infrastructure::event_bus::EventBus;
 
 // ============================================================================
@@ -39,6 +40,10 @@ pub enum UserVolumeError {
     DuplicateName(String),
     #[error("volume is currently attached and cannot be deleted")]
     VolumeAttached,
+    /// Running work mounts the volume. The sentence names the work of the
+    /// caller's tenant.
+    #[error("{0}")]
+    VolumeHeld(String),
     /// A clone or a refresh of the git repository on the volume runs, in this
     /// status. The sentence is
     /// [`crate::application::git_repo_service::GitRepoError::BindingBusy`]'s.
@@ -167,6 +172,7 @@ pub struct UserVolumeService {
     pub event_bus: Arc<EventBus>,
     pub tier_limits: StorageTierLimits,
     git_bindings: Option<Arc<dyn GitRepoBindingRepository>>,
+    volume_mounts: Option<Arc<dyn VolumeMountRepository>>,
 }
 
 impl UserVolumeService {
@@ -182,7 +188,15 @@ impl UserVolumeService {
             event_bus,
             tier_limits,
             git_bindings: None,
+            volume_mounts: None,
         }
+    }
+
+    /// Wire the record of what mounts a volume: one that running work mounts
+    /// is not deleted.
+    pub fn with_volume_mounts(mut self, mounts: Arc<dyn VolumeMountRepository>) -> Self {
+        self.volume_mounts = Some(mounts);
+        self
     }
 
     /// Wire the git repository bindings: a volume that has one is deleted only
@@ -516,7 +530,8 @@ impl UserVolumeService {
     /// owed from here on, to [`Self::finish_deletion`] or the clean-up. A
     /// volume already in deletion stays in it; one already deleted is not
     /// found. While a clone or a refresh of the git repository on it runs it
-    /// is [`UserVolumeError::RepositoryBusy`], and nothing changes.
+    /// is [`UserVolumeError::RepositoryBusy`], and while running work mounts
+    /// it [`UserVolumeError::VolumeHeld`], and nothing changes.
     pub async fn start_deletion(&self, id: &VolumeId, owner: &str) -> Result<(), UserVolumeError> {
         let mut volume = self.deletable_volume(id, owner).await?;
         if volume.status == VolumeStatus::Deleting {
@@ -532,10 +547,21 @@ impl UserVolumeService {
         volume
             .mark_deleting()
             .map_err(|e| UserVolumeError::VolumeService(e.to_string()))?;
-        self.volume_repo.save(&volume).await.map_err(|e| match e {
-            RepositoryError::NotFound(_) => UserVolumeError::NotFound(*id),
-            e => e.into(),
-        })
+        let Some(mounts) = &self.volume_mounts else {
+            return self.volume_repo.save(&volume).await.map_err(|e| match e {
+                RepositoryError::NotFound(_) => UserVolumeError::NotFound(*id),
+                e => e.into(),
+            });
+        };
+        match mounts.start_delete(*id).await? {
+            DeleteStart::Started => Ok(()),
+            DeleteStart::Held(held) => {
+                Err(UserVolumeError::VolumeHeld(held.told_to(&volume.tenant_id)))
+            }
+            // Another delete came first: in deletion it stays so, and one
+            // already deleted is not found.
+            DeleteStart::Gone => self.deletable_volume(id, owner).await.map(|_| ()),
+        }
     }
 
     /// Begin the deletion of `volume` where its git repository binding is
@@ -553,6 +579,9 @@ impl UserVolumeService {
         match bindings.begin_removal(&binding.id).await? {
             RemovalStart::Busy(status) => {
                 Err(UserVolumeError::RepositoryBusy(format!("{status:?}")))
+            }
+            RemovalStart::Held(held) => {
+                Err(UserVolumeError::VolumeHeld(held.told_to(&volume.tenant_id)))
             }
             RemovalStart::Begun | RemovalStart::NotThere => Ok(true),
         }

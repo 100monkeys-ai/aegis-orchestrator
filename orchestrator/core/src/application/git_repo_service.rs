@@ -312,6 +312,12 @@ pub enum GitRepoError {
     #[error("the repository's volume is attached to work that is still running; try again when it has ended")]
     VolumeAttached,
 
+    /// Running work mounts the binding's volume, so the binding is not
+    /// removed. The sentence names the work of the caller's tenant. Maps to
+    /// HTTP `409 Conflict` and the tool path's Conflict.
+    #[error("{0}")]
+    VolumeHeld(String),
+
     /// The remote refused a push as not a fast-forward: its branch has
     /// commits the tree does not (AEGIS ADR-136 G8, G8a). Nothing was
     /// pushed. Maps to HTTP `409 Conflict` and the tool path's Conflict.
@@ -1439,7 +1445,8 @@ impl GitRepoService {
     /// The volume is taken into deletion first, then the binding goes, then
     /// the files. A removal that stops on the way is finished by the clean-up
     /// or by asking again. While a clone or a refresh runs it is
-    /// [`GitRepoError::BindingBusy`], and nothing changes. Of several at once,
+    /// [`GitRepoError::BindingBusy`], and while work mounts the volume
+    /// [`GitRepoError::VolumeHeld`], and nothing changes. Of several at once,
     /// the one that removes the binding publishes it.
     #[instrument(skip(self), fields(binding_id = %id))]
     pub async fn delete_binding(
@@ -1455,6 +1462,9 @@ impl GitRepoService {
             RemovalStart::Busy(status) => {
                 return Err(GitRepoError::BindingBusy(format!("{status:?}")))
             }
+            RemovalStart::Held(held) => {
+                return Err(GitRepoError::VolumeHeld(held.told_to(tenant_id)))
+            }
             RemovalStart::NotThere => return Err(GitRepoError::BindingNotFound),
         }
         let volume_id = binding.volume_id;
@@ -1463,6 +1473,7 @@ impl GitRepoService {
             Ok(()) => true,
             Err(UserVolumeError::NotFound(_)) => false,
             Err(UserVolumeError::VolumeAttached) => return Err(GitRepoError::VolumeAttached),
+            Err(UserVolumeError::VolumeHeld(told)) => return Err(GitRepoError::VolumeHeld(told)),
             Err(UserVolumeError::RepositoryBusy(status)) => {
                 return Err(GitRepoError::BindingBusy(status))
             }

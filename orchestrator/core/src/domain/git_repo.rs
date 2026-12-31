@@ -500,6 +500,8 @@ pub enum RemovalStart {
     Begun,
     /// A clone or a refresh of it runs, in this status; nothing changed.
     Busy(GitRepoStatus),
+    /// Running work mounts its volume; nothing changed.
+    Held(crate::domain::volume_mount::VolumeHeld),
     /// The binding is gone.
     NotThere,
 }
@@ -578,7 +580,7 @@ pub trait GitRepoBindingRepository: Send + Sync {
     }
 
     /// Begin the removal of binding `id`, or the deletion of its volume alone,
-    /// unless a clone or a refresh of it runs.
+    /// unless a clone or a refresh of it runs or work mounts its volume.
     ///
     /// Where bindings and volumes are stored together, its volume is taken
     /// into deletion in the same transaction, an attached one excepted. A

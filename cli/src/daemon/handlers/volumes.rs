@@ -125,9 +125,9 @@ fn user_volume_error_response(e: UserVolumeError) -> (StatusCode, Json<serde_jso
             (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
         }
         UserVolumeError::DuplicateName(_) => (StatusCode::CONFLICT, e.to_string()),
-        UserVolumeError::VolumeAttached | UserVolumeError::RepositoryBusy(_) => {
-            (StatusCode::CONFLICT, e.to_string())
-        }
+        UserVolumeError::VolumeAttached
+        | UserVolumeError::VolumeHeld(_)
+        | UserVolumeError::RepositoryBusy(_) => (StatusCode::CONFLICT, e.to_string()),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     (status, Json(serde_json::json!({"error": message})))
@@ -1235,6 +1235,16 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         let removal = GitRepoError::BindingBusy("Cloning".to_string()).to_string();
         assert_eq!(body, serde_json::json!({ "error": removal }));
+    }
+
+    /// A delete refused because work mounts the volume answers 409 and the
+    /// sentence that names the work.
+    #[test]
+    fn a_delete_of_a_mounted_volume_answers_409() {
+        let held = UserVolumeError::VolumeHeld("it is held by a step".to_string());
+        let (status, Json(body)) = user_volume_error_response(held);
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, serde_json::json!({ "error": "it is held by a step" }));
     }
 
     /// Regression test for ADR-113 path-safety: the upload handler MUST reject

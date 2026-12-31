@@ -1168,9 +1168,10 @@ impl StandardExecutionService {
         let mut mounts = Vec::with_capacity(borrowed.len());
         let filer_url = self.filer_url();
         for (alias_volume_id, source_volume, mount_point) in borrowed {
-            gateway.register_borrowed_volume(alias_volume_id, child_execution_id, source_volume);
             let mount =
-                Self::build_borrowed_mount(tenant_id, alias_volume_id, mount_point, &filer_url);
+                Self::build_borrowed_mount(tenant_id, alias_volume_id, mount_point, &filer_url)
+                    .standing_for(source_volume.id);
+            gateway.register_borrowed_volume(alias_volume_id, child_execution_id, source_volume);
             // The judge reads its worker's volume as its own manifest's
             // filesystem section allows (none: no access, Q-34), and never
             // writes it.
@@ -3312,6 +3313,11 @@ mod tests {
         );
 
         assert_ne!(spawned.volumes[0].volume_id, parent_volume.id);
+        assert_eq!(
+            spawned.volumes[0].stored_volume_id(),
+            parent_volume.id,
+            "the judge's mount does not say whose volume it is of"
+        );
 
         // The judge's end takes away its own registration of the alias and
         // leaves the worker's registration of the worker's volume.

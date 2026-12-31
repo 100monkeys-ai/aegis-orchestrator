@@ -203,6 +203,7 @@ impl IntoRefusal for UserVolumeError {
             }
             UserVolumeError::DuplicateName(_)
             | UserVolumeError::VolumeAttached
+            | UserVolumeError::VolumeHeld(_)
             | UserVolumeError::RepositoryBusy(_) => {
                 CallerAnswer::Conflict(format!("Conflict: {self}."))
             }
@@ -239,7 +240,9 @@ impl IntoRefusal for GitRepoError {
             // AEGIS ADR-136 G4a: a binding a run holds, in the run's words.
             GitRepoError::HeldByRun { .. } => CallerAnswer::Conflict(self.to_string()),
             GitRepoError::DoneThenRemoved(_) => CallerAnswer::Conflict(self.to_string()),
-            GitRepoError::VolumeAttached => CallerAnswer::Conflict(self.to_string()),
+            GitRepoError::VolumeAttached | GitRepoError::VolumeHeld(_) => {
+                CallerAnswer::Conflict(self.to_string())
+            }
             // AEGIS ADR-136 G7c, G8a: a clean tree and a push the remote
             // refused as not a fast-forward, each in its own sentence alone.
             GitRepoError::NothingToCommit | GitRepoError::RemoteAhead { .. } => {

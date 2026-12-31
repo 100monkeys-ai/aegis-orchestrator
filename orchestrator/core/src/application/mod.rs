@@ -132,6 +132,7 @@ pub mod tenant_quota;
 pub mod user_volume_service;
 pub mod volume_leases;
 pub mod volume_manager;
+pub mod volume_mounts;
 pub mod work_apart;
 pub mod workflow_scope;
 pub mod workload_attest;

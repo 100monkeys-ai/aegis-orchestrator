@@ -1554,6 +1554,24 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ));
         };
 
+    // What mounts each volume: a container's mounts are on record while it is
+    // there, and a volume with one is not deleted (ADR-032, Update of
+    // 2026-12-23).
+    let volume_mounts: Arc<
+        dyn aegis_orchestrator_core::domain::volume_mount::VolumeMountRepository,
+    > = Arc::new(
+        aegis_orchestrator_core::infrastructure::repositories::postgres_volume_mount::PgVolumeMountRepository::new(
+            db_pool
+                .clone()
+                .context("Database connection required for volume management")?,
+        ),
+    );
+    let mount_recorder =
+        aegis_orchestrator_core::application::volume_mounts::VolumeMountRecorder::new(
+            volume_mounts.clone(),
+            event_bus.clone(),
+        );
+
     // The SeaweedFS adapter itself, kept for the write-back queue (ADR-036
     // Updates, storage step 4): its batches go through the same adapter, so
     // the adapter's read cache forgets what they write.
@@ -1609,7 +1627,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             event_bus.clone(),
             filer_url,
             storage_config.backend.clone(),
-        )?,
+        )?
+        .with_volume_mounts(volume_mounts.clone()),
     );
 
     info!(mode = %storage_config.backend, "Volume service initialized");
@@ -1826,7 +1845,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     }
 
     let supervisor = Arc::new(
-        Supervisor::new(runtime.clone()).with_execution_repository(execution_repo.clone()),
+        Supervisor::new(Arc::new(
+            aegis_orchestrator_core::application::volume_mounts::MountRecordingRuntime::new(
+                runtime.clone(),
+                mount_recorder.clone(),
+            ),
+        ))
+        .with_execution_repository(execution_repo.clone()),
     );
 
     // The agent container reaper, every 5 minutes, the first at once (the
@@ -2951,15 +2976,29 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // Which runs those are is set once this member serves their streams.
     let edge_runs_here =
         aegis_orchestrator_core::infrastructure::edge::placed_runs::EdgeRunsHere::default();
-    let container_step_runner: Arc<
+    // Each container of this node has its mounts on record, as work of its
+    // kind. An edge host's volumes are its own, and it keeps no record here.
+    let placed_runner = |kind| -> Arc<
         dyn aegis_orchestrator_core::domain::runtime::ContainerStepRunner,
-    > = Arc::new(
-        aegis_orchestrator_core::infrastructure::edge::placed_runs::PlacedRunner::new(
-            step_runner,
-            workflow_execution_repo.clone(),
-            edge_runs_here.clone(),
-        ),
-    );
+    > {
+        Arc::new(
+            aegis_orchestrator_core::infrastructure::edge::placed_runs::PlacedRunner::new(
+                Arc::new(
+                    aegis_orchestrator_core::application::volume_mounts::MountRecordingStepRunner::new(
+                        step_runner.clone(),
+                        mount_recorder.clone(),
+                        kind,
+                    ),
+                ),
+                workflow_execution_repo.clone(),
+                edge_runs_here.clone(),
+            ),
+        )
+    };
+    let container_step_runner =
+        placed_runner(aegis_orchestrator_core::domain::volume_mount::MountKind::ContainerStep);
+    let harness_step_runner =
+        placed_runner(aegis_orchestrator_core::domain::volume_mount::MountKind::HarnessChild);
     // AEGIS ADR-050, Update of 2026-12-21, E7 and E8: a step's cache and
     // artifacts are kept in its tenant's persistent volumes, indexed in
     // PostgreSQL (migration 108), or in process on a node without one.
@@ -3162,7 +3201,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             )
             .map_err(|e| anyhow::anyhow!("spec.harness: {e}"))?,
             runtimes: runtime_registry.clone(),
-            runner: container_step_runner.clone(),
+            runner: harness_step_runner,
             networks: config
                 .spec
                 .network_layer
@@ -3343,7 +3382,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             volume_service.clone(),
             event_bus.clone(),
             aegis_orchestrator_core::domain::volume::StorageTierLimits::default(),
-        );
+        )
+        .with_volume_mounts(volume_mounts.clone());
     let user_volume_service = Arc::new(match db_pool.as_ref() {
         Some(pool) => user_volumes.with_git_bindings(Arc::new(
             aegis_orchestrator_core::infrastructure::repositories::PostgresGitRepoBindingRepository::new(
@@ -7761,6 +7801,31 @@ models:
         let body = &source[start..];
         let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
         assert_eq!(body.matches(".with_git_bindings(").count(), 1);
+    }
+
+    /// The daemon records what its agents, its container steps and its harness
+    /// children mount, and gives that record to both services that delete
+    /// volumes (AEGIS ADR-032, Update of 2026-12-23). Read from its own
+    /// source, as the wiring above is; what each does with the record is
+    /// proved in core by `volume_mounts_recorded` and `volume_mounts_store`.
+    #[test]
+    fn the_daemon_records_every_mount_and_asks_the_record_before_a_delete() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        for (wiring, times) in [
+            (".with_volume_mounts(volume_mounts.clone())", 2),
+            ("volume_mounts::MountRecordingRuntime::new(", 1),
+            ("volume_mounts::MountRecordingStepRunner::new(", 1),
+            ("MountKind::ContainerStep", 1),
+            ("MountKind::HarnessChild", 1),
+            ("runner: harness_step_runner,", 1),
+        ] {
+            assert_eq!(body.matches(wiring).count(), times, "{wiring}");
+        }
     }
 
     /// AEGIS ADR-174 D1: a node whose configuration sets spec.image_builds

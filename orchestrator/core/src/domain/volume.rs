@@ -244,6 +244,10 @@ pub struct VolumeMount {
 
     /// Remote path on SeaweedFS filer
     pub remote_path: String,
+
+    /// The volume this is a mount of, where `volume_id` is an id of the
+    /// mount's own (a judge's mount of its worker's volume).
+    pub stands_for: Option<VolumeId>,
 }
 
 impl VolumeMount {
@@ -261,7 +265,19 @@ impl VolumeMount {
             access_mode,
             filer_endpoint,
             remote_path,
+            stands_for: None,
         }
+    }
+
+    /// The mount, whose `volume_id` is its own, as one of `volume`.
+    pub fn standing_for(mut self, volume: VolumeId) -> Self {
+        self.stands_for = Some(volume);
+        self
+    }
+
+    /// The volume on record that this is a mount of.
+    pub fn stored_volume_id(&self) -> VolumeId {
+        self.stands_for.unwrap_or(self.volume_id)
     }
 }
 

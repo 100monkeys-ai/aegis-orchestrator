@@ -24,6 +24,7 @@ use aegis_orchestrator_core::domain::canvas::{
     CanvasSession, CanvasSessionRepository, CanvasSessionStatus, ConversationId, WorkspaceMode,
 };
 use aegis_orchestrator_core::domain::events::{GitRepoEvent, StorageEvent};
+use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::fsal::{AegisFSAL, EventPublisher};
 use aegis_orchestrator_core::domain::git_repo::{
     CloneStrategy, GitRef, GitRepoBinding, GitRepoBindingId, GitRepoBindingRepository,
@@ -34,8 +35,10 @@ use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::volume::{
     StorageClass, StorageTierLimits, Volume, VolumeBackend, VolumeOwnership, VolumeStatus,
 };
+use aegis_orchestrator_core::domain::volume_mount::{MountKind, MountingWork, VolumeMountRepository};
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus, EventReceiver};
 use aegis_orchestrator_core::infrastructure::repositories::postgres_volume::PostgresVolumeRepository;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_volume_mount::PgVolumeMountRepository;
 use aegis_orchestrator_core::infrastructure::repositories::{
     PostgresCanvasSessionRepository, PostgresGitRepoBindingRepository,
 };
@@ -391,6 +394,53 @@ async fn a_clone_stored_first_keeps_the_volume() {
         "{answer:?}"
     );
     assert_eq!(fx.volume_status(&binding).await, VolumeStatus::Available);
+    fx.db.drop().await;
+}
+
+/// A repository whose volume running work mounts is not removed, nor is its
+/// volume deleted: both refusals name the work, and nothing changes. Once the
+/// work is gone the repository is removed.
+#[tokio::test]
+async fn a_repository_whose_volume_is_mounted_stays() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let binding = fx.binding("app").await;
+    let mut events = fx.event_bus.subscribe();
+    let mounts = PgVolumeMountRepository::new(fx.db.pool.clone());
+    let work = MountingWork {
+        execution_id: ExecutionId::new(),
+        kind: MountKind::ContainerStep,
+        time_limit: Some(Duration::from_secs(3600)),
+    };
+    let mounted = mounts.record(work, &[binding.volume_id]).await.unwrap();
+
+    let removal = fx
+        .service
+        .delete_binding(&binding.id, &fx.tenant, OWNER)
+        .await;
+    assert!(
+        matches!(removal, Err(GitRepoError::VolumeHeld(_))),
+        "{removal:?}"
+    );
+    let deletion = fx.people.delete_volume(&binding.volume_id, OWNER).await;
+    assert!(
+        matches!(deletion, Err(UserVolumeError::VolumeHeld(_))),
+        "{deletion:?}"
+    );
+    assert!(fx.bindings.find_by_id(&binding.id).await.unwrap().is_some());
+    assert_eq!(fx.volume_status(&binding).await, VolumeStatus::Available);
+    assert_eq!(published(&mut events, binding.id), 0);
+
+    mounts.remove(&[mounted[0].id]).await.unwrap();
+    let removal = fx
+        .service
+        .delete_binding(&binding.id, &fx.tenant, OWNER)
+        .await;
+    assert!(
+        matches!(removal, Ok(VolumeDeletion::Deleted)),
+        "{removal:?}"
+    );
     fx.db.drop().await;
 }
 

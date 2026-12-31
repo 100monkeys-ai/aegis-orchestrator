@@ -22,6 +22,7 @@
 //! migration 031.
 
 use super::postgres_volume::parse_volume_row;
+use super::postgres_volume_mount::work_holding;
 use crate::domain::credential::CredentialBindingId;
 use crate::domain::git_repo::{
     BindingsOfDeletedVolumes, CloneStrategy, GitRef, GitRepoBinding, GitRepoBindingId,
@@ -597,9 +598,10 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         };
         // An early return drops the transaction, which rolls it back.
         let mut tx = self.pool.begin().await.map_err(failed)?;
-        // The binding's lock keeps out a clone or refresh, which writes it.
-        let row: Option<(String, Option<String>, Uuid)> = sqlx::query_as(
-            "SELECT b.status, b.status_error, v.id \
+        // The binding's lock keeps out a clone or refresh, which writes it;
+        // the volume's, a new mount of it.
+        let row: Option<(String, Option<String>, Uuid, String)> = sqlx::query_as(
+            "SELECT b.status, b.status_error, v.id, v.status #>> '{}' \
              FROM git_repo_bindings b \
              JOIN volumes v ON v.id = b.volume_id AND v.tenant_id = b.tenant_id \
              WHERE b.id = $1 \
@@ -609,12 +611,17 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         .fetch_optional(&mut *tx)
         .await
         .map_err(failed)?;
-        let Some((status, status_error, volume)) = row else {
+        let Some((status, status_error, volume, volume_status)) = row else {
             return Ok(RemovalStart::NotThere);
         };
         let status = db_to_status(&status, status_error)?;
         if status.is_git_step() {
             return Ok(RemovalStart::Busy(status));
+        }
+        if !matches!(volume_status.as_str(), "deleting" | "deleted") {
+            if let Some(held) = work_holding(&mut tx, VolumeId(volume)).await? {
+                return Ok(RemovalStart::Held(held));
+            }
         }
         sqlx::query(
             "UPDATE volumes SET status = '\"deleting\"'::jsonb \

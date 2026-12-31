@@ -92,6 +92,7 @@ pub mod postgres_vault_delete_queue;
 pub mod postgres_vault_owners;
 pub mod postgres_volume;
 pub mod postgres_volume_lease;
+pub mod postgres_volume_mount;
 pub mod postgres_webhook_source;
 pub use postgres_api_key::PostgresApiKeyRepository;
 pub use postgres_canvas::PostgresCanvasSessionRepository;
