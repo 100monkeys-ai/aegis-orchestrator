@@ -151,6 +151,7 @@ impl ToolInvocationService {
             service: self,
             identity: None,
             workload: None,
+            started_from: None,
             security_context_name: String::new(),
         };
         let bound = BoundExecution {
@@ -238,6 +239,9 @@ impl ToolInvocationService {
             service: self,
             identity: caller_identity.cloned(),
             workload: tenant_scope.workload.clone(),
+            started_from: args
+                .get(crate::domain::execution::STARTED_FROM_INPUT_KEY)
+                .cloned(),
             security_context_name: security_context.name.clone(),
         };
         match goals
@@ -271,6 +275,8 @@ impl ToolInvocationService {
             service: self,
             identity: caller_identity.cloned(),
             workload: tenant_scope.workload.clone(),
+            // Neither a status nor a cancel starts a judge.
+            started_from: None,
             security_context_name: security_context.name.clone(),
         };
         match goals.status(&world, &caller, goal_id).await {
@@ -313,6 +319,7 @@ impl ToolInvocationService {
             service: self,
             identity: caller_identity.cloned(),
             workload: tenant_scope.workload.clone(),
+            started_from: None,
             security_context_name: security_context.name.clone(),
         };
         match goals.cancel(&world, &caller, goal_id, reason).await {
@@ -489,6 +496,10 @@ struct GoalCallWorld<'a> {
     identity: Option<UserIdentity>,
     /// The workload the call acts for, which a judge it starts records.
     workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+    /// Which run of files that have not landed the call comes from, as
+    /// `ToolInvocationService::say_started_from` wrote it: a judge the call
+    /// starts is held as that run is.
+    started_from: Option<Value>,
     security_context_name: String,
 }
 
@@ -637,6 +648,9 @@ impl GoalWorld for GoalCallWorld<'_> {
         // The goal's tenant, written over any `tenant_id` already in the
         // input (ITEM-116: the run's tenant is never taken from input text).
         super::bind_input_tenant(&mut input, &goal.tenant_id);
+        if let Some(mark) = &self.started_from {
+            super::context_args::put_started_from(&mut input, mark.clone());
+        }
         let input = ExecutionInput {
             intent: None,
             input,
@@ -1249,6 +1263,7 @@ mod step_facts_tests {
             service: &service,
             identity: None,
             workload: None,
+            started_from: None,
             security_context_name: "zaru-free".to_string(),
         };
         goals
@@ -2424,6 +2439,7 @@ mod cancel_path_tests {
             service: &h.service,
             identity: Some(identity(OWNER)),
             workload: None,
+            started_from: None,
             security_context_name: "zaru-free".to_string(),
         };
         let judge = world

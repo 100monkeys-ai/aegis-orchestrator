@@ -32,6 +32,10 @@
 //!   attachment of the person. Its agents' tools open no volume that a person
 //!   keeps.
 //!
+//! Nor does such a run act with a person's profile: neither its workflow nor
+//! the person who starts it names one ([`HeldRun::profile_refusal`]), and its
+//! steps reach remote servers with no connection of a person.
+//!
 //! A run is proposed when its input says so in `carbon_pipeline.proposed`:
 //! Carbon Forge sets it when it dispatches a lane's proposed pipeline, and
 //! the stimulus router sets it for `content.proposed`. The flag only ever
@@ -305,6 +309,38 @@ impl HeldRun {
 pub fn outlasts_its_run(volume: &VolumeSpec) -> bool {
     volume.storage_class != "ephemeral"
         || matches!(volume.volume_type.as_str(), "hostPath" | "opendal" | "seal")
+}
+
+impl HeldRun {
+    /// Why such a run of `workflow` on `input` is not started, or `None` when
+    /// it acts with no person's profile. One that a workload starts
+    /// (`by_workload`) carries the profile of the workload's binding, which its
+    /// session gives every run and nobody chose for this one.
+    pub fn profile_refusal(
+        self,
+        workflow: &Workflow,
+        input: &Value,
+        by_workload: bool,
+    ) -> Option<String> {
+        let given = [PROFILE_INPUT_KEY, PROFILE_BOUNDS_INPUT_KEY]
+            .into_iter()
+            .any(|key| input.get(key).is_some_and(|value| !value.is_null()));
+        let why = if workflow.spec.profile.is_some() {
+            format!(
+                "its workflow '{}' names one in its definition",
+                workflow.metadata.name
+            )
+        } else if given && !by_workload {
+            "it was given one".to_string()
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{}, and {} run acts with no person's profile: {why}, so it was not started.",
+            self.what_it_is(),
+            self.name()
+        ))
+    }
 }
 
 /// Mark `input`, a run's input, proposed.

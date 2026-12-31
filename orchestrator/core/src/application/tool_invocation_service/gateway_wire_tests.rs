@@ -1561,6 +1561,104 @@ async fn a_grant_to_all_agents_or_to_the_runs_workflow_opens_nothing() {
     }
 }
 
+/// Carbon Forge ADR-0217 D2.4 and ADR-0229 D1.3: a `tool_call` step of a
+/// proposed or a shadow run reaches a remote server with no connection of the
+/// run's person, whatever its record chose, so nothing reaches the gateway.
+/// The same step of a trunk's run carries the connection its run chose. It is
+/// so too for the run of a workload, whose record holds the profile of its
+/// binding and that profile's connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_of_a_proposed_or_shadow_run_uses_no_connection_of_its_person() {
+    use super::approval_gate_tests::harness_workload;
+    let started_from = crate::domain::execution::STARTED_FROM_INPUT_KEY;
+    let proposed = json!({ "carbon_pipeline": { "proposed": true } });
+    let on_the_trunk = harness_workload();
+    let mut on_its_own_file = harness_workload();
+    on_its_own_file.src = json!({
+        "iss": crate::domain::workload_identity::CARBON_FORGE_ISSUER,
+        "sub": "carbon-forge:instance:i:workspace:w:tree:app:pipeline:ci",
+        "run_on": "lane",
+        "pipeline_from": "lane",
+    });
+    for (input, workload, sent) in [
+        (proposed.clone(), None, 0),
+        (json!({ started_from: { "as": "shadow" } }), None, 0),
+        (json!({}), None, 1),
+        (proposed, Some(on_the_trunk.clone()), 0),
+        (json!({}), Some(on_its_own_file), 0),
+        (json!({}), Some(on_the_trunk), 1),
+    ] {
+        let case = format!("{input} {:?}", workload.as_ref().map(|w| &w.src));
+        let stub = StubGateway::new(vec![], remote_result());
+        let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+        let vault = Vault::new("https://token.example.test/token");
+        let mut h = remote_harness(&url, &tls, &vault, vec!["*"]).await;
+        let binding = vault
+            .bind(
+                &h.tenant,
+                USER,
+                SERVER,
+                CredentialType::Secret,
+                &[("value", MARKER)],
+                &[],
+            )
+            .await;
+        let mut input = input;
+        input[crate::domain::execution::CONTEXTS_INPUT_KEY] =
+            json!({ SERVER: binding.0.to_string() });
+        if workload.is_some() {
+            input[crate::domain::execution::PROFILE_INPUT_KEY] =
+                json!(uuid::Uuid::new_v4().to_string());
+        }
+        let now = chrono::Utc::now();
+        let run = crate::domain::workflow::WorkflowExecution {
+            workload_initiator: workload,
+            seal_attestation: None,
+            id: ExecutionId::new(),
+            workflow_id: crate::domain::workflow::WorkflowId::new(),
+            tenant_id: h.tenant.clone(),
+            status: crate::domain::execution::ExecutionStatus::Running,
+            current_state: crate::domain::workflow::StateName::new("START").unwrap(),
+            blackboard: crate::domain::workflow::Blackboard::new(),
+            input,
+            state_outputs: HashMap::new(),
+            final_output: None,
+            started_at: now,
+            last_transition_at: now,
+            initiating_user_sub: Some(USER.to_string()),
+            initiating_identity_kind: None,
+            security_context_name: "aegis-system-operator".to_string(),
+            running_states: Vec::new(),
+            edge_id: None,
+        };
+        let runs = Arc::new(
+            crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
+        );
+        crate::domain::repository::WorkflowExecutionRepository::save_for_tenant(
+            runs.as_ref(),
+            &h.tenant,
+            &run,
+        )
+        .await
+        .unwrap();
+        h.service = h.service.with_workflow_execution_repo(runs);
+
+        let args = json!({ "tool": format!("{SERVER}.pages.read"), "args": { "query": "q" } });
+        let step = h
+            .service
+            .run_host_action(&h.tenant, run.id.0, None, "tool_call", &args.to_string())
+            .await;
+
+        assert_eq!(step.ok, sent == 1, "{case}: {:?}", step.sentence);
+        let received = stub.received.lock().unwrap();
+        assert_eq!(received.tools.len(), sent, "{case}");
+        for call in &received.tools {
+            let credential = call.credential.as_ref().expect("credential");
+            assert_eq!(credential.value, MARKER, "{case}");
+        }
+    }
+}
+
 /// H1, H3: a run that named no binding (its person's binding granted to
 /// another agent, or only a binding to another server granted to all), and
 /// a run with no person recorded are each refused

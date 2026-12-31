@@ -25,10 +25,11 @@ use uuid::Uuid;
 use crate::domain::execution::{
     check_contexts_shape, read_profile_value, AttachmentRef, ExecutionId, ProfileChain,
     CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY, PROFILE_BOUNDS_INPUT_KEY, PROFILE_BOUNDS_SHAPE,
-    PROFILE_INPUT_KEY,
+    PROFILE_INPUT_KEY, STARTED_FROM_INPUT_KEY,
 };
 use crate::domain::git_repo::{parse_run_repositories, REPOSITORIES_INPUT_KEY, REPOSITORIES_SHAPE};
 use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+use crate::domain::proposed_run::HeldRun;
 use crate::domain::repository::RepositoryError;
 use crate::domain::tenant::TenantId;
 
@@ -669,6 +670,11 @@ pub struct SchedulePatch {
     /// As the draft's; not sent, unchanged, and never taken back.
     #[serde(default)]
     pub input_chooser_unknown: bool,
+    /// Which run of files that have not landed sends it (Carbon Forge ADR-0217
+    /// D2.4, C4): the schedule's own runs are held as that run is. Set by the
+    /// platform for a tool's call and read from no body; `None`, unchanged.
+    #[serde(skip)]
+    pub started_from: Option<Value>,
     pub at: Option<String>,
     pub recurrence: Option<RecurrenceInput>,
 }
@@ -837,8 +843,13 @@ impl Schedule {
         if let Some(intent) = patch.intent {
             next.intent = Some(intent).filter(|i| !i.is_empty());
         }
+        // Read from what is stored: the input sent is its caller's own text.
+        let held = HeldRun::of(&next.input, None);
         if let Some(input) = patch.input {
             next.input = without_tenant(input);
+        }
+        if let Some(mark) = patch.started_from {
+            next.input = started_from(next.input, mark, held);
         }
         if patch.attachments.is_some() {
             next.attachments = check_attachments(patch.attachments)?;
@@ -926,6 +937,32 @@ fn without_tenant(mut input: Value) -> Value {
             map.remove(key);
         }
     }
+    input
+}
+
+/// `input` as a schedule keeps it once a run that `mark` names has changed
+/// it. That mark takes the place of any the input has. A schedule that was
+/// `held` as a proposed or a shadow run stays held as that when the mark is of
+/// a run on a lane. An input that is no object is wrapped as
+/// [`Schedule::start_input`] wraps it.
+fn started_from(input: Value, mut mark: Value, held: Option<HeldRun>) -> Value {
+    let held_by_mark = matches!(
+        mark.get("as").and_then(Value::as_str),
+        Some("proposed" | "shadow")
+    );
+    if let (false, Some(held), Some(mark)) = (held_by_mark, held, mark.as_object_mut()) {
+        let held_as = match held {
+            HeldRun::Proposed => "proposed",
+            HeldRun::Shadow => "shadow",
+        };
+        mark.insert("as".to_string(), Value::from(held_as));
+    }
+    let mut input = match input {
+        Value::Object(_) => input,
+        Value::Null => serde_json::json!({}),
+        other => serde_json::json!({ "input": other }),
+    };
+    input[STARTED_FROM_INPUT_KEY] = mark;
     input
 }
 

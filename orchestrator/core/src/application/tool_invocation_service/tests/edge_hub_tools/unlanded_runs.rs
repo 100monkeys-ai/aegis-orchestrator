@@ -15,6 +15,8 @@ use crate::domain::tool_approval::{RequestPage, ToolApprovalDecision, ToolApprov
 use crate::domain::volume::{StorageClass, Volume, VolumeBackend, VolumeId, VolumeOwnership};
 use crate::infrastructure::repositories::{InMemoryAgentRepository, InMemoryExecutionRepository};
 
+mod held_runs;
+
 const CONTEXT: &str = "gate-test-context";
 
 const PLAIN: &str = "  resources:\n    - { id: motd, kind: file, path: /etc/motd, content: hi }\n";

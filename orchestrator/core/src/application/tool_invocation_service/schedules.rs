@@ -248,7 +248,11 @@ impl ToolInvocationService {
             "aegis.schedule.update" => {
                 let owner = person(caller_identity)?;
                 let id = schedule_id(args)?;
-                let patch: SchedulePatch = arguments(tool_name, args)?;
+                let mut patch: SchedulePatch = arguments(tool_name, args)?;
+                // Written by `say_started_from`, never by the caller.
+                patch.started_from = args
+                    .get(crate::domain::execution::STARTED_FROM_INPUT_KEY)
+                    .cloned();
                 let view = service.update(owner, id, patch).await.map_err(sentence)?;
                 Ok(json!({ "schedule": schedule_view(&view) }))
             }
@@ -976,6 +980,270 @@ mod tests {
         let changed = stored(&schedules, &ids[1]).await;
         assert_eq!(changed.input["folder"], "inbox");
         assert_eq!(lane(changed), "feat/x");
+    }
+
+    /// A schedule whose input says that a proposed run made it starts its runs
+    /// held as that run is. A later change from a run on a lane, or by its
+    /// person, of something else leaves that so.
+    #[tokio::test]
+    async fn a_schedule_held_as_a_proposed_run_stays_so() {
+        use super::super::run_input_tests::with_run_of;
+        use crate::domain::execution::STARTED_FROM_INPUT_KEY;
+        use crate::domain::proposed_run::is_proposed;
+        let (h, schedules) = with_schedules().await;
+        let person = h.session_for(ExecutionId::new()).await;
+        let marked = json!({ "folder": "inbox", STARTED_FROM_INPUT_KEY: { "as": "proposed" } });
+        let given = draft(json!({ "input": marked }));
+        let made = h
+            .route_tool(&person, "aegis.schedule.create", given, None)
+            .await
+            .expect("create answers");
+        let id = made["schedule"]["id"].as_str();
+        let id = id.unwrap_or_else(|| panic!("{made}")).to_string();
+        let input = stored(&schedules, &id).await.start_input();
+        assert!(is_proposed(&input), "{input}");
+        assert_eq!(input["folder"], "inbox", "{input}");
+
+        let on_a_lane = json!({ "carbon_pipeline": { "lane": "feat/x" } });
+        let h = with_run_of(h, on_a_lane).await;
+        let run = h.session_for(h.step_execution).await;
+        for (token, name) in [(&run, "From a lane"), (&person, "By its person")] {
+            let args = json!({ "schedule_id": id, "name": name });
+            let changed = h
+                .route_tool(token, "aegis.schedule.update", args, None)
+                .await
+                .expect("update answers");
+            assert_eq!(changed["schedule"]["name"], name, "{changed}");
+            let input = stored(&schedules, &id).await.start_input();
+            assert!(is_proposed(&input), "{name}: {input}");
+        }
+    }
+
+    /// A schedule that a run on a lane changes carries that run's own mark,
+    /// whatever the input it sends says of where it comes from. One held as a
+    /// proposed or a shadow run stays held as that.
+    #[tokio::test]
+    async fn a_schedule_changed_from_a_run_carries_that_runs_own_mark() {
+        use super::super::approval_gate_tests::STEP_RUN;
+        use super::super::run_input_tests::with_run_of;
+        use crate::domain::execution::STARTED_FROM_INPUT_KEY;
+        let another = uuid::Uuid::new_v4().to_string();
+        let on_a_lane = json!({ "carbon_pipeline": { "lane": "feat/x" } });
+        for (made_with, held_as) in [
+            (json!({}), "lane"),
+            (json!({ "carbon_pipeline": { "proposed": true } }), "proposed"),
+            (json!({ STARTED_FROM_INPUT_KEY: { "as": "shadow" } }), "shadow"),
+        ] {
+            for sent in [
+                json!({ "folder": "inbox" }),
+                json!({ "carbon_pipeline": { "proposed": true } }),
+                json!({ STARTED_FROM_INPUT_KEY: { "as": "proposed", "run": another } }),
+                json!({ STARTED_FROM_INPUT_KEY: { "as": "lane", "run": another } }),
+            ] {
+                let case = format!("{held_as} {sent}");
+                let (h, schedules) = with_schedules().await;
+                let person = h.session_for(ExecutionId::new()).await;
+                let given = draft(json!({ "input": made_with }));
+                let made = h
+                    .route_tool(&person, "aegis.schedule.create", given, None)
+                    .await
+                    .expect("create answers");
+                let id = made["schedule"]["id"].as_str();
+                let id = id.unwrap_or_else(|| panic!("{made}")).to_string();
+
+                let h = with_run_of(h, on_a_lane.clone()).await;
+                let run = h.session_for(h.step_execution).await;
+                let args = json!({ "schedule_id": id, "input": sent });
+                h.route_tool(&run, "aegis.schedule.update", args, None)
+                    .await
+                    .expect("update answers");
+                let input = stored(&schedules, &id).await.start_input();
+                let mark = &input[STARTED_FROM_INPUT_KEY];
+                assert_eq!(mark["as"], held_as, "{case}: {input}");
+                assert_eq!(mark["run"], STEP_RUN.to_string(), "{case}: {input}");
+            }
+        }
+    }
+
+    /// An agent of a proposed or a shadow run makes no schedule, and changes,
+    /// runs, pauses, resumes and deletes none of its person's. An agent of the
+    /// trunk's run does.
+    #[tokio::test]
+    async fn a_proposed_or_a_shadow_run_leaves_its_persons_schedules_as_they_are() {
+        use super::super::run_input_tests::with_run_of;
+        use crate::domain::execution::STARTED_FROM_INPUT_KEY;
+        let mut h = harness().await;
+        let runs = Arc::new(StartingRuns::default());
+        let schedules = Arc::new(ScheduleService::new(
+            Arc::new(InMemoryScheduleRepository::new()),
+            Arc::new(HeldSchedules::default()),
+            runs.clone(),
+        ));
+        h.service = h.service.with_schedule_service(schedules.clone());
+        let person = h.session_for(ExecutionId::new()).await;
+        let mut ids = Vec::new();
+        for name in ["Active", "Paused"] {
+            let given = draft(json!({ "name": name }));
+            let made = h
+                .route_tool(&person, "aegis.schedule.create", given, None)
+                .await
+                .expect("create answers");
+            let id = made["schedule"]["id"].as_str();
+            ids.push(id.unwrap_or_else(|| panic!("{made}")).to_string());
+        }
+        let args = json!({ "schedule_id": ids[1] });
+        h.route_tool(&person, "aegis.schedule.pause", args, None)
+            .await
+            .expect("pause answers");
+
+        for held in [
+            json!({ "carbon_pipeline": { "proposed": true } }),
+            json!({ STARTED_FROM_INPUT_KEY: { "as": "shadow" } }),
+        ] {
+            let case = held.to_string();
+            h = with_run_of(h, held).await;
+            for id in &ids {
+                let before = stored(&schedules, id).await;
+                let weekly = json!({ "recurrence": { "cron": "0 9 * * 1" } });
+                for (tool, sent) in [
+                    ("aegis.schedule.update", json!({ "name": "Another" })),
+                    ("aegis.schedule.update", weekly),
+                    ("aegis.schedule.create", draft(json!({}))),
+                    ("aegis.schedule.run_now", json!({})),
+                    ("aegis.schedule.pause", json!({})),
+                    ("aegis.schedule.resume", json!({})),
+                    ("aegis.schedule.delete", json!({})),
+                ] {
+                    let mut args = sent;
+                    args["schedule_id"] = json!(id);
+                    match h.call_as(h.step_execution, tool, args).await {
+                        Err(e) => {
+                            let refused = format!("{tool} is refused: ");
+                            assert!(e.to_string().contains(&refused), "{case}: {e}");
+                        }
+                        Ok(answer) => panic!("{case} {tool} answered {answer:?}"),
+                    }
+                    assert_eq!(stored(&schedules, id).await, before, "{case} {tool}");
+                }
+            }
+            assert!(runs.0.lock().unwrap().is_empty(), "{case}");
+            let reader = ScheduleReader::Owner { sub: USER.into() };
+            let kept = schedules.list(&reader).await.expect("the list is read");
+            assert_eq!(kept.len(), ids.len(), "{case}");
+        }
+
+        let h = with_run_of(h, json!({})).await;
+        let run = h.session_for(h.step_execution).await;
+        let renamed = json!({ "schedule_id": ids[0], "name": "Another" });
+        for (tool, args) in [
+            ("aegis.schedule.update", renamed),
+            ("aegis.schedule.create", draft(json!({ "name": "Third" }))),
+        ] {
+            let answer = h.route_tool(&run, tool, args, None).await;
+            let answer = answer.expect("the trunk's run is answered");
+            assert!(answer.get("error").is_none(), "{tool}: {answer}");
+        }
+        for tool in [
+            "aegis.schedule.pause",
+            "aegis.schedule.resume",
+            "aegis.schedule.run_now",
+            "aegis.schedule.delete",
+        ] {
+            let args = json!({ "schedule_id": ids[0] });
+            let answer = h.route_tool(&run, tool, args, None).await;
+            let answer = answer.expect("the trunk's run is answered");
+            assert!(answer.get("error").is_none(), "{tool}: {answer}");
+        }
+        assert_eq!(runs.0.lock().unwrap().len(), 1);
+    }
+
+    /// An agent of a proposed or a shadow run reads none of its person's
+    /// schedules, and its refusal shows nothing of them. An agent of a lane's
+    /// or of the trunk's run reads them.
+    #[tokio::test]
+    async fn a_proposed_or_a_shadow_run_reads_no_schedule_of_its_person() {
+        use super::super::run_input_tests::with_run_of;
+        use crate::domain::execution::STARTED_FROM_INPUT_KEY;
+        let mut h = harness().await;
+        let schedules = Arc::new(ScheduleService::new(
+            Arc::new(InMemoryScheduleRepository::new()),
+            Arc::new(HeldSchedules::default()),
+            Arc::new(StartingRuns::default()),
+        ));
+        h.service = h.service.with_schedule_service(schedules);
+        let person = h.session_for(ExecutionId::new()).await;
+        let given = draft(json!({
+            "input": { "folder": "receipts" },
+            "contexts": { "imap": BINDING },
+        }));
+        let made = h
+            .route_tool(&person, "aegis.schedule.create", given, None)
+            .await
+            .expect("create answers");
+        let id = made["schedule"]["id"].as_str();
+        let id = id.unwrap_or_else(|| panic!("{made}")).to_string();
+        let args = json!({ "schedule_id": id });
+        let started = h
+            .route_tool(&person, "aegis.schedule.run_now", args.clone(), None)
+            .await
+            .expect("run_now answers");
+        let fired = started["run"]["execution_id"].as_str();
+        let fired = fired.unwrap_or_else(|| panic!("{started}")).to_string();
+        let reads = [
+            ("aegis.schedule.list", json!({})),
+            ("aegis.schedule.get", args.clone()),
+            ("aegis.schedule.runs", args),
+        ];
+
+        for held in [
+            json!({ "carbon_pipeline": { "proposed": true } }),
+            json!({ STARTED_FROM_INPUT_KEY: { "as": "shadow" } }),
+        ] {
+            let case = held.to_string();
+            h = with_run_of(h, held).await;
+            for (tool, args) in reads.clone() {
+                let refused = match h.call_as(h.step_execution, tool, args).await {
+                    Err(e) => e.to_string(),
+                    Ok(answer) => panic!("{case} {tool} answered {answer:?}"),
+                };
+                let says = format!("{tool} is refused: ");
+                assert!(refused.contains(&says), "{case}: {refused}");
+                for kept in [
+                    id.as_str(),
+                    fired.as_str(),
+                    BINDING,
+                    "Weekday triage",
+                    "mail-triage",
+                    "triage my inbox",
+                    "receipts",
+                ] {
+                    assert!(!refused.contains(kept), "{case} {tool}: {refused}");
+                }
+            }
+        }
+
+        for open in [
+            json!({ "carbon_pipeline": { "lane": "feat/x" } }),
+            json!({}),
+        ] {
+            let case = open.to_string();
+            h = with_run_of(h, open).await;
+            let run = h.session_for(h.step_execution).await;
+            let mut answers = Vec::new();
+            for (tool, args) in reads.clone() {
+                let answer = h.route_tool(&run, tool, args, None).await;
+                answers.push(answer.expect("a read is answered"));
+            }
+            let [list, get, runs] = &answers[..] else {
+                panic!("{case}: {answers:?}");
+            };
+            assert_eq!(list["schedules"][0]["id"], id, "{case}: {list}");
+            assert_eq!(
+                get["schedule"]["input"]["folder"], "receipts",
+                "{case}: {get}"
+            );
+            assert_eq!(runs["runs"][0]["execution_id"], fired, "{case}: {runs}");
+        }
     }
 
     /// A refusal of the service is answered with its sentence, and a node

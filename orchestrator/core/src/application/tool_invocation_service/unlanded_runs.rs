@@ -24,6 +24,8 @@ use crate::domain::workflow::WorkflowExecution;
 use crate::domain::workload_identity_exchange::WorkloadInitiator;
 use serde_json::{json, Value};
 
+mod held_runs;
+
 /// The tools that keep the workspace's states or act on its hosts.
 const FAMILIES: [&str; 3] = ["aegis.host_state.", "aegis.provider_state.", "aegis.edge."];
 
@@ -46,7 +48,7 @@ const SHADOW_RUN_OPENS_ITS_OWN: &str =
 
 const RUN_UNREADABLE: &str =
     "which run this call comes from could not be read, so whether its files have landed is not \
-     known. Nothing was changed";
+     known. The call was not made. Try again";
 
 const PROPOSED_RUN: &str =
     "this run is a proposed change, and such a run changes no state and acts on no host";
@@ -274,11 +276,8 @@ impl ToolInvocationService {
                 let input = args.entry("input").or_insert(Value::Null);
                 put_started_from(input, mark);
             }
-            "aegis.schedule.update" => {
-                if let Some(input) = args.get_mut("input") {
-                    put_started_from(input, mark);
-                }
-            }
+            // An update carries it beside its fields, for the input the
+            // schedule keeps when the call sends none.
             _ => {
                 args.insert(STARTED_FROM_INPUT_KEY.to_string(), mark);
             }
@@ -312,7 +311,8 @@ impl ToolInvocationService {
     }
 
     /// The mark that `execution_id`, or an execution above it, was started
-    /// with; `None` where none was, and for a person's own session.
+    /// with; `None` where none was, and for a person's own session, which has
+    /// no record. An execution above it with no record is an error.
     async fn mark_of_start(&self, execution_id: ExecutionId) -> anyhow::Result<Option<Value>> {
         let mut at = Some(execution_id);
         // `run_of_call` came to the end of this way before.
@@ -320,8 +320,10 @@ impl ToolInvocationService {
             let execution = match self.execution_service.get_execution_unscoped(id).await {
                 Ok(execution) => execution,
                 Err(e) => match e.downcast_ref::<RepositoryError>() {
-                    Some(RepositoryError::NotFound(_)) | None => return Ok(None),
-                    Some(_) => return Err(e),
+                    Some(RepositoryError::NotFound(_)) | None if id == execution_id => {
+                        return Ok(None)
+                    }
+                    _ => return Err(e),
                 },
             };
             if let Some(mark) = execution.input.input.get(STARTED_FROM_INPUT_KEY) {

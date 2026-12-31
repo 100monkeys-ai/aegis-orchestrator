@@ -1874,6 +1874,21 @@ async fn http_check(args: &serde_json::Map<String, Value>) -> HostActionAnswer {
     }
 }
 
+/// The connections the steps of `execution` reach remote servers with: those
+/// its `contexts` chose, and none for a proposed or a shadow run (Carbon Forge
+/// ADR-0217 D2.4, ADR-0229 D1.3). Its record keeps them, because the run's tree
+/// is read through the one chosen for Carbon Forge.
+fn contexts_of_steps(
+    execution: &crate::domain::workflow::WorkflowExecution,
+) -> crate::domain::execution::ExecutionContexts {
+    use crate::domain::execution::{ExecutionContexts, CONTEXTS_INPUT_KEY};
+    use crate::domain::proposed_run::HeldRun;
+    if HeldRun::of(&execution.input, execution.workload_initiator.as_ref()).is_some() {
+        return ExecutionContexts::default();
+    }
+    ExecutionContexts::from_value(execution.input.get(CONTEXTS_INPUT_KEY))
+}
+
 /// One provider object's report, from `cloudflare.execute`'s answer: the
 /// generated code returns `{status, diff}`, which the gateway hands back as
 /// the value itself or as MCP text content holding it.
@@ -1944,13 +1959,8 @@ impl ToolInvocationService {
         let acting = Self::run_acting(
             Some(person.as_str()),
             Some(execution.workflow_id.as_uuid()),
-            self.remote_tool_former_names.execution_contexts(
-                crate::domain::execution::ExecutionContexts::from_value(
-                    execution
-                        .input
-                        .get(crate::domain::execution::CONTEXTS_INPUT_KEY),
-                ),
-            ),
+            self.remote_tool_former_names
+                .execution_contexts(contexts_of_steps(&execution)),
         );
         let (server, calls) = match service.calls(tenant, &state, check).await {
             Ok(resolved) => resolved,
@@ -2156,13 +2166,9 @@ impl ToolInvocationService {
             Err(e) => return HostActionAnswer::refused(e.to_string()),
         };
         let person = execution.initiating_user_sub.clone().unwrap_or_default();
-        let contexts = self.remote_tool_former_names.execution_contexts(
-            crate::domain::execution::ExecutionContexts::from_value(
-                execution
-                    .input
-                    .get(crate::domain::execution::CONTEXTS_INPUT_KEY),
-            ),
-        );
+        let contexts = self
+            .remote_tool_former_names
+            .execution_contexts(contexts_of_steps(&execution));
         let acting = Self::run_acting(
             Some(person.as_str()),
             Some(execution.workflow_id.as_uuid()),

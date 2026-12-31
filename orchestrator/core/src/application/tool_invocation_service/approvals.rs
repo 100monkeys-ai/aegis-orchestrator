@@ -98,7 +98,7 @@ impl ApprovedCallRunner for ToolInvocationService {
         // Where the call's run has its files from is read again: a yes does
         // not lift what such a run is refused.
         if let Some(sentence) = self
-            .unlanded_run_refusal(
+            .run_origin_refusal(
                 &tenant_scope,
                 request.execution_id,
                 &request.tool_name,

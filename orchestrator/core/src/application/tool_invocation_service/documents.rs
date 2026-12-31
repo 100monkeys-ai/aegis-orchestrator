@@ -141,6 +141,7 @@ impl ToolInvocationService {
         }
         // AEGIS ADR-164 (zaru Q-127): and whether who chose it is known.
         super::context_args::carry_input_unknown(args, &mut input);
+        super::context_args::carry_started_from(args, &mut input);
 
         let agent_id = match self
             .agent_lifecycle

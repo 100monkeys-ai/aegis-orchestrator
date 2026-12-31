@@ -698,6 +698,24 @@ impl FileOperationsService {
         }))
     }
 
+    /// Who owns the volume `volume_id` of `tenant_id`; `None` for one of
+    /// another tenant and one that is not on record.
+    pub async fn owner_of_volume(
+        &self,
+        volume_id: &VolumeId,
+        tenant_id: &TenantId,
+    ) -> Result<Option<crate::domain::volume::VolumeOwnership>, FileOperationsError> {
+        let volume = self
+            .fsal
+            .volume_repository()
+            .find_by_id(*volume_id)
+            .await
+            .map_err(|e| FileOperationsError::Repository(e.to_string()))?;
+        Ok(volume
+            .filter(|volume| &volume.tenant_id == tenant_id)
+            .map(|volume| volume.ownership))
+    }
+
     /// Read `path` from the volume `volume_id` of the caller's tenant: the
     /// route `GET /v1/executions/:id/files/*path?volume_id=<id>` and
     /// `aegis.execution.file` with `volume_id`. It is how a caller fetches a

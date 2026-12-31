@@ -840,6 +840,26 @@ mod tests {
         assert_eq!((status, body["count"].clone()), (200, json!(0)), "{body}");
     }
 
+    /// Which run a change comes from is said by the platform, of a tool's
+    /// call. What a request's body says of it is not read.
+    #[tokio::test]
+    async fn a_change_through_the_route_comes_from_no_run() {
+        let f = fixture().await;
+        let id = create(&f).await;
+        let change = json!({ "name": "Renamed", "aegis_started_from": { "as": "lane" } });
+        let (status, body) = send(
+            &f.base,
+            &Method::PATCH,
+            &format!("/v1/schedules/{id}"),
+            &Some(change),
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["schedule"]["name"], "Renamed", "{body}");
+        assert_eq!(body["schedule"]["input"], json!({}), "{body}");
+    }
+
     /// N10: another person's schedule is 404 on every route; an operator
     /// reads the tenant's schedules and changes none; a service account is
     /// refused with N3's sentence.

@@ -1425,6 +1425,18 @@ impl StandardStartWorkflowExecutionUseCase {
             return Err(crate::domain::execution::ExecutionError::Refused(sentence).into());
         }
 
+        // Nor does either act with a person's profile, its workflow's or its
+        // starter's.
+        let by_workload = workload_started(identity);
+        if let Some(sentence) = crate::domain::proposed_run::HeldRun::of(
+            &request.input,
+            request.workload_initiator.as_ref(),
+        )
+        .and_then(|held| held.profile_refusal(&workflow, &request.input, by_workload))
+        {
+            return Err(crate::domain::execution::ExecutionError::Refused(sentence).into());
+        }
+
         // AEGIS ADR-141 F2: a workflow that works on a fixed number of
         // repositories refuses a run naming another number, before anything
         // is held. A `repositories` of another shape is refused by its own
@@ -2748,6 +2760,106 @@ mod tests {
                         "a run {what} with {key}: {said} ({on_record} on record, {sent} sent)"
                     ));
                 }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Carbon Forge ADR-0217 D2.4 and ADR-0229 D1.3: a proposed run and a
+    /// shadow run act with no person's profile, whether their workflow names
+    /// it or the person who starts them. Nothing is on record or sent to the
+    /// engine. The profile of a workload's binding, which its session gives
+    /// every run it starts, refuses none.
+    #[tokio::test]
+    async fn a_proposed_or_shadow_run_starts_on_no_profile_of_a_person() {
+        let started_from = crate::domain::execution::STARTED_FROM_INPUT_KEY;
+        let profile = uuid::Uuid::new_v4();
+        let (initiator, workload) = a_workload();
+        let person = identity(
+            "binding-owner-sub",
+            crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Pro,
+                tenant_id: TenantId::consumer(),
+            },
+        );
+        let proposed = json!({ "carbon_pipeline": { "proposed": true } });
+        let shadow = json!({ started_from: { "as": "shadow" } });
+        let trunk = json!({});
+
+        let mut wrong = Vec::new();
+        for (input, whose, by_workload, starts) in [
+            (&proposed, "workflow", false, false),
+            (&proposed, "workflow", true, false),
+            (&proposed, "starter", false, false),
+            (&proposed, "starter", true, true),
+            (&shadow, "workflow", false, false),
+            (&shadow, "starter", false, false),
+            (&trunk, "workflow", false, true),
+            (&trunk, "starter", false, true),
+        ] {
+            let what = format!("on {input}, its {whose}'s, by a workload: {by_workload}");
+            let mut workflow = build_test_workflow("lane-ci");
+            workflow.spec.profile = (whose == "workflow").then_some(profile);
+            let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+            workflow_repo
+                .save_for_tenant(&TenantId::consumer(), &workflow)
+                .await
+                .unwrap();
+            let execution_repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+            let engine = Arc::new(RecordingWorkflowEngine::new("temporal-run-profile"));
+            let service = StandardStartWorkflowExecutionUseCase::new(
+                workflow_repo,
+                execution_repo.clone(),
+                Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+                Arc::new(EventBus::new(32)),
+            );
+            service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
+            service.set_profiles(Arc::new(OwnersProfiles {
+                owner: "binding-owner-sub",
+                profile,
+            }));
+            let mut input = input.clone();
+            if whose == "starter" {
+                input[crate::domain::execution::PROFILE_INPUT_KEY] = json!(profile.to_string());
+            }
+            let caller = if by_workload { &workload } else { &person };
+
+            let answer = service
+                .start_execution_for_tenant(
+                    &TenantId::consumer(),
+                    StartWorkflowExecutionRequest {
+                        workload_initiator: by_workload.then(|| initiator.clone()),
+                        seal_attestation: None,
+                        workflow_id: workflow.metadata.name.clone(),
+                        input,
+                        blackboard: None,
+                        version: None,
+                        tenant_id: Some(TenantId::consumer()),
+                        security_context_name: None,
+                        intent: None,
+                    },
+                    Some(caller),
+                )
+                .await;
+            let on_record = execution_repo
+                .find_by_workflow_for_tenant(&TenantId::consumer(), workflow.id, 10, 0)
+                .await
+                .unwrap()
+                .len();
+            let sent = engine.calls().len();
+            let said = match answer {
+                Ok(_) => "started".to_string(),
+                Err(e) => e.to_string(),
+            };
+            let as_due = if starts {
+                said == "started" && (on_record, sent) == (1, 1)
+            } else {
+                said.contains("no person's profile") && (on_record, sent) == (0, 0)
+            };
+            if !as_due {
+                wrong.push(format!(
+                    "a run {what}: {said} ({on_record} on record, {sent} sent)"
+                ));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));

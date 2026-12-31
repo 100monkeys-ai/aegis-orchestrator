@@ -467,6 +467,76 @@ async fn a_document_rendered_for_such_an_agent_says_no_more_of_who_chose_its_inp
     }
 }
 
+/// The agent that renders a document for an agent of such a run, and the one
+/// that judges a goal for it, are told the run as any agent it starts is.
+#[tokio::test]
+async fn a_renderer_and_a_judge_are_told_the_run_they_were_started_from() {
+    use crate::application::goal_service::GoalService;
+    use crate::domain::node_config::GoalsConfig;
+    use crate::infrastructure::event_bus::EventBus;
+    use crate::infrastructure::repositories::postgres_goal::InMemoryGoalRepository;
+    let run = STEP_RUN.to_string();
+    for (input, held_as) in [
+        (
+            json!({ "carbon_pipeline": { "proposed": true } }),
+            Some("proposed"),
+        ),
+        (
+            json!({ STARTED_FROM_INPUT_KEY: { "as": "shadow" } }),
+            Some("shadow"),
+        ),
+        (
+            json!({ "carbon_pipeline": { "lane": "feat/x" } }),
+            Some("lane"),
+        ),
+        (json!({}), None),
+    ] {
+        let mut h = with_run_of(ungated().await, input).await;
+        let goals = GoalService::new(
+            Arc::new(InMemoryGoalRepository::new()),
+            Arc::new(EventBus::new(16)),
+            GoalsConfig::default(),
+        )
+        .with_wait(
+            std::time::Duration::from_millis(60),
+            std::time::Duration::from_millis(5),
+        );
+        h.service = h.service.with_goals(Arc::new(goals));
+        let token = h.session_for(h.step_execution).await;
+        let goal = json!({ "statement": "s", "client_ref": "c", "channel": "api" });
+        let goal = h
+            .route_tool(&token, "aegis.goal.create", goal, None)
+            .await
+            .expect("create answers");
+        for (tool, args) in [
+            (
+                "aegis.document.render",
+                json!({ "content": "text", "format": "pdf" }),
+            ),
+            (
+                "aegis.goal.evaluate",
+                json!({ "goal_id": goal["goal_id"], "companion_answer": "done" }),
+            ),
+        ] {
+            let mut args = args;
+            args[STARTED_FROM_INPUT_KEY] = json!({ "as": "the trunk" });
+            let before = h.started().len();
+            // Neither ends here; only its start is read.
+            let answer = h.route_tool(&token, tool, args, None).await;
+            let started = h.started();
+            assert_eq!(started.len(), before + 1, "{tool}: {answer:?}");
+            let told = &started[before].1[STARTED_FROM_INPUT_KEY];
+            match held_as {
+                Some(held_as) => {
+                    assert_eq!(told["as"], held_as, "{tool}: {told}");
+                    assert_eq!(told["run"], run, "{tool}: {told}");
+                }
+                None => assert_eq!(*told, Value::Null, "{tool}"),
+            }
+        }
+    }
+}
+
 /// A run that a run starts has the workload of the one it is started from,
 /// whatever the call's own input says (DEC-117 clause 16).
 #[tokio::test]

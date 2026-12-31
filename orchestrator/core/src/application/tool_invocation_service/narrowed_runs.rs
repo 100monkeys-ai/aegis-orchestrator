@@ -115,7 +115,8 @@ impl ToolInvocationService {
 
     /// The workflow run, and its tenant, that `execution_id` is an execution
     /// or a harness child of; `None` for a call that is in no run. An
-    /// execution that names no run, a judge's say, is in its parent's.
+    /// execution that names no run, a judge's say, is in its parent's; a
+    /// parent with no record is an error, for it could be in any run.
     pub(super) async fn run_of_call(
         &self,
         tenant_id: &TenantId,
@@ -126,12 +127,12 @@ impl ToolInvocationService {
             let execution = match self.execution_service.get_execution_unscoped(at).await {
                 Ok(execution) => execution,
                 Err(e) => match e.downcast_ref::<RepositoryError>() {
-                    Some(RepositoryError::NotFound(_)) | None => {
+                    Some(RepositoryError::NotFound(_)) | None if at == execution_id => {
                         // No execution: a harness child's session, or a
                         // person's, which is in no run.
                         return self.run_of_harness_child(tenant_id, at).await;
                     }
-                    Some(_) => return Err(e),
+                    _ => return Err(e),
                 },
             };
             if let Some(run) = execution.input.workflow_execution_id {

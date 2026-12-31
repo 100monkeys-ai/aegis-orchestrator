@@ -2160,7 +2160,7 @@ impl ToolInvocationService {
         let refused = match narrowed {
             Some(sentence) => Some(sentence),
             None => {
-                self.unlanded_run_refusal(tenant_scope, execution_id, &tool_name, &args)
+                self.run_origin_refusal(tenant_scope, execution_id, &tool_name, &args)
                     .await
             }
         };
@@ -4388,12 +4388,16 @@ impl ToolInvocationService {
                 Err(e) => return Some(Err(e)),
             }
         }
-        // What an agent of a run of files that have not landed starts is held
-        // as that run is (`unlanded_runs.rs`).
+        // What an agent of a run of files that have not landed starts, the
+        // renderer of a document and the judge of a goal included, is held as
+        // that run is (`unlanded_runs.rs`).
         if STARTING_TOOLS.contains(&tool_name)
             || matches!(
                 tool_name,
-                "aegis.schedule.create" | "aegis.schedule.update"
+                "aegis.document.render"
+                    | "aegis.goal.evaluate"
+                    | "aegis.schedule.create"
+                    | "aegis.schedule.update"
             )
         {
             let said = self.say_started_from(tenant_scope, execution_id, tool_name, args);
@@ -4901,7 +4905,8 @@ impl ToolInvocationService {
                         crate::application::tools::builtin_execution_file::invoke_execution_file_tool(
                             svc,
                             &tenant_id,
-                            caller_identity.map(|identity| identity.sub.as_str()),
+                            self.reader_of_kept_files(tenant_scope, execution_id, caller_identity)
+                                .await,
                             args,
                         )
                         .await,
