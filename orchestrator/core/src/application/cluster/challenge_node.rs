@@ -1,11 +1,12 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 
+use crate::application::cluster::decommission::refuse_decommissioned;
 use crate::application::cluster::node_token::{NodeTokenIssuer, NODE_TOKEN_TTL};
 use crate::application::edge::enroll_edge::{EnrollEdgeError, EnrollEdgeService};
 use crate::domain::cluster::{
-    NodeChallengeRepository, NodeClusterRepository, NodeId, NodePeer, NodePeerStatus, NodeRole,
-    NodeTokenClaims,
+    NodeChallengeRepository, NodeClusterRepository, NodeId, NodePeer, NodePeerStatus,
+    NodeRegistryRepository, NodeRole, NodeTokenClaims,
 };
 use crate::domain::secrets::{SecretStore, SensitiveString};
 use anyhow::{anyhow, Result};
@@ -38,6 +39,8 @@ pub struct ChallengeNodeResponse {
 pub struct ChallengeNodeUseCase {
     challenge_repo: Arc<dyn NodeChallengeRepository>,
     cluster_repo: Arc<dyn NodeClusterRepository>,
+    /// Says which nodes an operator decommissioned (ADR-061).
+    registry_repo: Arc<dyn NodeRegistryRepository>,
     secret_store: Arc<dyn SecretStore>,
     /// OpenBao Transit signing key path used to sign the issued
     /// `NodeSecurityToken`. ADR-117 §120 prescribes that the enrollment JWT
@@ -56,12 +59,14 @@ impl ChallengeNodeUseCase {
     pub fn new(
         challenge_repo: Arc<dyn NodeChallengeRepository>,
         cluster_repo: Arc<dyn NodeClusterRepository>,
+        registry_repo: Arc<dyn NodeRegistryRepository>,
         secret_store: Arc<dyn SecretStore>,
         signing_key_path: String,
     ) -> Self {
         Self {
             challenge_repo,
             cluster_repo,
+            registry_repo,
             secret_store,
             signing_key_path,
             enroll_edge_service: None,
@@ -107,6 +112,9 @@ impl ChallengeNodeUseCase {
         verifying_key
             .verify(&challenge.nonce, &signature)
             .map_err(|e| anyhow!("Signature verification failed: {}", e))?;
+
+        // Again here: the node may have been decommissioned since it attested.
+        refuse_decommissioned(self.registry_repo.as_ref(), &req.node_id).await?;
 
         // 3. ADR-117: for edge daemons, validate the enrollment JWT and
         //    persist the EdgeDaemon row before minting the NodeSecurityToken
@@ -255,10 +263,11 @@ mod tests {
     //! so future regressions fail the build instead of silently 403-ing in
     //! production.
     use super::*;
+    use crate::application::cluster::decommission::test_support::RegistryHolding;
     use crate::application::edge::issue_enrollment_token::EDGE_ENROLLMENT_SIGNING_KEY;
     use crate::domain::cluster::{
         NodeCapabilityAdvertisement, NodeChallenge, NodeChallengeRepository, NodeClusterRepository,
-        NodePeer, NodePeerStatus, NodeRole, ResourceSnapshot,
+        NodePeer, NodePeerStatus, NodeRole, RegistryStatus, ResourceSnapshot,
     };
     use crate::domain::secrets::{SecretStore, SecretsError, SensitiveString};
     use async_trait::async_trait;
@@ -466,6 +475,7 @@ mod tests {
         let uc = ChallengeNodeUseCase::new(
             challenge_repo,
             cluster_repo,
+            Arc::new(RegistryHolding(None)),
             secret_store,
             configured_key.clone(),
         );
@@ -503,6 +513,45 @@ mod tests {
             captured, "aegis-node-controller-key",
             "must NOT regress to the hardcoded literal — that key is not provisioned in OpenBao"
         );
+    }
+
+    /// zaru ITEM-1839 (ADR-061, Update of 2026-12-23): a node decommissioned
+    /// after it attested gets no token for its challenge.
+    #[tokio::test]
+    async fn a_decommissioned_node_gets_no_token_for_its_challenge() {
+        let signing_key = SigningKey::from_bytes(&[3; 32]);
+        let challenge = NodeChallenge {
+            challenge_id: Uuid::new_v4(),
+            node_id: NodeId::new(),
+            nonce: vec![9; 32],
+            public_key: signing_key.verifying_key().to_bytes().to_vec(),
+            role: NodeRole::Worker,
+            capabilities: NodeCapabilityAdvertisement::default(),
+            grpc_address: "127.0.0.1:50050".to_string(),
+            created_at: Utc::now(),
+        };
+        let secrets = Arc::new(CapturingSecretStore::new());
+        let refused = ChallengeNodeUseCase::new(
+            Arc::new(InMemoryChallengeRepo {
+                challenge: Mutex::new(Some(challenge.clone())),
+            }),
+            Arc::new(InMemoryClusterRepo),
+            Arc::new(RegistryHolding(Some(RegistryStatus::Decommissioned))),
+            secrets.clone(),
+            EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
+        )
+        .execute(ChallengeNodeRequest {
+            challenge_id: challenge.challenge_id,
+            node_id: challenge.node_id,
+            challenge_signature: signing_key.sign(&challenge.nonce).to_bytes().to_vec(),
+            bootstrap_proof: None,
+        })
+        .await
+        .err()
+        .expect("a decommissioned node was given a token")
+        .to_string();
+        assert!(refused.contains("decommissioned"), "{refused}");
+        assert!(secrets.captured_key.lock().unwrap().is_none());
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -759,6 +808,7 @@ mod tests {
         let uc = ChallengeNodeUseCase::new(
             challenge_repo,
             cluster_repo,
+            Arc::new(RegistryHolding(None)),
             secret_store,
             EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
         )
@@ -844,6 +894,7 @@ mod tests {
                 challenge: Mutex::new(Some(challenge.clone())),
             }),
             Arc::new(InMemoryClusterRepo),
+            Arc::new(RegistryHolding(None)),
             secret_store,
             EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
         )
@@ -930,6 +981,7 @@ mod tests {
         let uc = ChallengeNodeUseCase::new(
             challenge_repo,
             cluster_repo,
+            Arc::new(RegistryHolding(None)),
             secret_store,
             EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
         )

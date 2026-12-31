@@ -923,6 +923,14 @@ mod prod_handler_stubs {
             &self,
             _node_id: &NodeId,
         ) -> anyhow::Result<Option<RegisteredNode>> {
+            Ok(None)
+        }
+        async fn set_decommissioned(
+            &self,
+            _node_id: &NodeId,
+            _decommissioned: bool,
+            _operator: &str,
+        ) -> anyhow::Result<Option<RegisteredNode>> {
             unimplemented!("test stub")
         }
         async fn list_registered_nodes(&self) -> anyhow::Result<Vec<RegisteredNode>> {
@@ -1095,10 +1103,12 @@ mod prod_handler_stubs {
             challenge_repo.clone(),
             enrolment_token_repo,
             cluster_repo.clone(),
+            registry_repo.clone(),
         ));
         let challenge_uc = Arc::new(ChallengeNodeUseCase::new(
             challenge_repo,
             cluster_repo.clone(),
+            registry_repo.clone(),
             secret_store,
             "edge-enrollment-token".to_string(),
         ));
@@ -1856,10 +1866,12 @@ mod node_role_mapping_stubs {
             challenge_repo.clone(),
             enrolment_token_repo,
             cluster_repo.clone(),
+            registry_repo.clone(),
         ));
         let challenge_uc = Arc::new(ChallengeNodeUseCase::new(
             challenge_repo,
             cluster_repo.clone(),
+            registry_repo.clone(),
             secret_store,
             "edge-enrollment-token".to_string(),
         ));
@@ -2347,10 +2359,12 @@ mod worker_token_refresh {
             challenge_repo.clone(),
             admission.clone(),
             cluster_repo.clone(),
+            Arc::new(prod_handler_stubs::NoOpRegistryRepo),
         ));
         let challenge_uc = Arc::new(ChallengeNodeUseCase::new(
             challenge_repo,
             cluster_repo.clone(),
+            Arc::new(prod_handler_stubs::NoOpRegistryRepo),
             Arc::new(keyed_transit::KeyedTransit),
             EDGE_TOKEN_KEY.to_string(),
         ));

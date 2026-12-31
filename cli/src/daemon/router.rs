@@ -505,6 +505,19 @@ pub(crate) fn create_router(
         service: app_state.profile_service.clone(),
     }));
 
+    // An operator decommissions and recommissions a node (AEGIS ADR-061).
+    let router = router.merge(crate::daemon::handlers::cluster::node_registry_router(
+        crate::daemon::handlers::cluster::NodeRegistryState {
+            registry: app_state.db_pool.clone().map(|pool| {
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::cluster::PgNodeRegistryRepository::new(
+                        pool,
+                    ),
+                )
+                    as Arc<dyn aegis_orchestrator_core::domain::cluster::NodeRegistryRepository>
+            }),
+        },
+    ));
     // Workload identities (AEGIS ADR-164 W2): a workspace's members list
     // its trusted issuers and their bindings. Read only: every change is an
     // approval-gated `aegis.identity.*` tool.

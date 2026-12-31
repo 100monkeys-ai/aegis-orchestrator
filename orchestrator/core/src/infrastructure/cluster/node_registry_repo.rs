@@ -107,6 +107,79 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
         Ok(())
     }
 
+    async fn set_decommissioned(
+        &self,
+        node_id: &NodeId,
+        decommissioned: bool,
+        operator: &str,
+    ) -> anyhow::Result<Option<RegisteredNode>> {
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query(
+            r#"
+            SELECT node_id, hostname, role, software_version, metadata,
+                   registry_status, current_config_version,
+                   registered_at, decommissioned_at
+            FROM registered_nodes
+            WHERE node_id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(node_id.0)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let before = row_to_registered_node(&row)?;
+        if (before.registry_status == RegistryStatus::Decommissioned) == decommissioned {
+            return Ok(Some(before));
+        }
+        let mut after = before.clone();
+        let action = if decommissioned {
+            after.decommission()?;
+            "cluster.node.decommission"
+        } else {
+            after.recommission()?;
+            "cluster.node.recommission"
+        };
+        let standing = |node: &RegisteredNode| {
+            serde_json::json!({
+                "registry_status": node.registry_status,
+                "decommissioned_at": node.decommissioned_at,
+            })
+        };
+        sqlx::query(
+            r#"
+            UPDATE registered_nodes
+            SET registry_status = $2, decommissioned_at = $3
+            WHERE node_id = $1
+            "#,
+        )
+        .bind(node_id.0)
+        .bind(if decommissioned { "decommissioned" } else { "pending" })
+        .bind(after.decommissioned_at)
+        .execute(&mut *tx)
+        .await?;
+        // Either way the node is given work again only by registering.
+        sqlx::query("UPDATE cluster_nodes SET status = 'unhealthy' WHERE node_id = $1")
+            .bind(node_id.0)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO admin_audit_log (actor_id, action, target_resource, before_state, \
+             after_state) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(operator)
+        .bind(action)
+        .bind(format!("node/{}", node_id.0))
+        .bind(standing(&before))
+        .bind(standing(&after))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(after))
+    }
+
     async fn assign_config(&self, assignment: &NodeConfigAssignment) -> anyhow::Result<()> {
         sqlx::query(
             r#"

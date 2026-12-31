@@ -498,6 +498,9 @@ impl std::error::Error for NodeRouterError {}
 pub trait NodeClusterRepository: Send + Sync {
     async fn upsert_peer(&self, peer: &NodePeer) -> anyhow::Result<()>;
     async fn find_peer(&self, node_id: &NodeId) -> anyhow::Result<Option<NodePeer>>;
+    /// The peers with `status`, without those an operator decommissioned
+    /// (ADR-061): the router picks from this list, so a decommissioned node
+    /// gets no work whatever its peer row says.
     async fn list_peers_by_status(&self, status: NodePeerStatus) -> anyhow::Result<Vec<NodePeer>>;
     async fn record_heartbeat(
         &self,
@@ -540,6 +543,17 @@ pub trait NodeRegistryRepository: Send + Sync {
     /// decommission and when it first registered: it registers each time it
     /// starts, and a restart changes none of them.
     async fn upsert_registered_node(&self, node: &RegisteredNode) -> anyhow::Result<()>;
+    /// Decommission `node_id`, or recommission it, as `operator` (ADR-061,
+    /// Update of 2026-12-23), and answer its record; `None` when the registry
+    /// does not know it. In one transaction with the record, the node leaves
+    /// routing until it registers again and the act is audited. A node that
+    /// already is as asked is left as it is, and nothing is audited.
+    async fn set_decommissioned(
+        &self,
+        node_id: &NodeId,
+        decommissioned: bool,
+        operator: &str,
+    ) -> anyhow::Result<Option<RegisteredNode>>;
     /// Assign a config layer to a node.
     async fn assign_config(&self, assignment: &NodeConfigAssignment) -> anyhow::Result<()>;
     /// Get all config assignments for a node.
@@ -817,6 +831,10 @@ pub enum NodeRegistryEvent {
         node_id: NodeId,
         decommissioned_at: DateTime<Utc>,
     },
+    NodeRecommissioned {
+        node_id: NodeId,
+        recommissioned_at: DateTime<Utc>,
+    },
 }
 
 /// Aggregate root for the durable node registry (ADR-061).
@@ -883,6 +901,21 @@ impl RegisteredNode {
         Ok(NodeRegistryEvent::NodeDecommissioned {
             node_id: self.node_id,
             decommissioned_at: Utc::now(),
+        })
+    }
+
+    /// Transition from Decommissioned back to Pending (ADR-061, Update of
+    /// 2026-12-23). What the registry knows of the node is kept; it attests
+    /// and registers as any other before it is given work.
+    pub fn recommission(&mut self) -> Result<NodeRegistryEvent, anyhow::Error> {
+        if self.registry_status != RegistryStatus::Decommissioned {
+            return Err(anyhow::anyhow!("Node is not decommissioned"));
+        }
+        self.registry_status = RegistryStatus::Pending;
+        self.decommissioned_at = None;
+        Ok(NodeRegistryEvent::NodeRecommissioned {
+            node_id: self.node_id,
+            recommissioned_at: Utc::now(),
         })
     }
 

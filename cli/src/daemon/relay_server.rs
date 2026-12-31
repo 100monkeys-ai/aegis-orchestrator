@@ -305,10 +305,13 @@ pub(crate) fn build_relay_cluster(
         dyn aegis_orchestrator_core::domain::edge::EnrollmentTokenRepository,
     > = Arc::new(PgEnrollmentTokenRepository::new(pool.clone()));
 
+    let registry_repo: Arc<dyn aegis_orchestrator_core::domain::cluster::NodeRegistryRepository> =
+        Arc::new(PgNodeRegistryRepository::new(pool.clone()));
     let attest_uc = Arc::new(AttestNodeUseCase::new(
         challenge_repo.clone(),
         cluster_enrolment_repo.clone(),
         cluster_repo.clone(),
+        registry_repo.clone(),
     ));
 
     // ADR-117: the relay holds the OpenBao policy
@@ -322,8 +325,6 @@ pub(crate) fn build_relay_cluster(
         .as_ref()
         .and_then(|z| resolve_env_value(z.public_url.expose()).ok())
         .unwrap_or_else(|| "aegis-relay-coordinator".to_string());
-    let registry_repo: Arc<dyn aegis_orchestrator_core::domain::cluster::NodeRegistryRepository> =
-        Arc::new(PgNodeRegistryRepository::new(pool.clone()));
     let register_uc = Arc::new(RegisterNodeUseCase::new(
         cluster_repo.clone(),
         registry_repo.clone(),
@@ -373,6 +374,7 @@ pub(crate) fn build_relay_cluster(
         ChallengeNodeUseCase::new(
             challenge_repo.clone(),
             cluster_repo.clone(),
+            registry_repo.clone(),
             secrets_manager.secret_store(),
             aegis_orchestrator_core::application::edge::issue_enrollment_token::EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
         )

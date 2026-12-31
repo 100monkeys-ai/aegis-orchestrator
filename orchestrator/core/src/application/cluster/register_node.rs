@@ -1,6 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 
+use crate::application::cluster::decommission::refuse_decommissioned;
 use crate::domain::cluster::{
     ClusterId, ConfigScope, ConfigType, NodeCapabilityAdvertisement, NodeClusterRepository,
     NodeConfigAssignment, NodeId, NodePeer, NodePeerStatus, NodeRegistryRepository, RegisteredNode,
@@ -44,6 +45,14 @@ impl RegisterNodeUseCase {
     }
 
     pub async fn execute(&self, req: RegisterNodeRequest) -> Result<RegisterNodeResponse> {
+        // A node token issued before the node was decommissioned is still
+        // valid, and does not bring the node back. A registry that cannot be
+        // read refuses the node too, and either way it is given no work.
+        if let Err(e) = refuse_decommissioned(self.registry_repo.as_ref(), &req.node_id).await {
+            self.stop_routing_to(&req.node_id).await;
+            return Err(e);
+        }
+
         // 1. Find existing peer (must be attested)
         let existing = self.cluster_repo.find_peer(&req.node_id).await?;
 

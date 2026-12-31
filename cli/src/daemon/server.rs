@@ -5677,11 +5677,15 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             let cluster_enrolment_repo: Arc<
                 dyn aegis_orchestrator_core::domain::cluster::ClusterEnrolmentTokenRepository,
             > = Arc::new(PgClusterEnrolmentTokenRepository::new(pool.clone()));
+            let registry_repo: Arc<
+                dyn aegis_orchestrator_core::domain::cluster::NodeRegistryRepository,
+            > = Arc::new(PgNodeRegistryRepository::new(pool.clone()));
             let attest_uc = Arc::new(
                 aegis_orchestrator_core::application::cluster::AttestNodeUseCase::new(
                     challenge_repo.clone(),
                     cluster_enrolment_repo.clone(),
                     cluster_repo.clone(),
+                    registry_repo.clone(),
                 ),
             );
             // ADR-117: edge enrollment service — verifies the bootstrap JWT,
@@ -5717,6 +5721,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 aegis_orchestrator_core::application::cluster::ChallengeNodeUseCase::new(
                     challenge_repo.clone(),
                     cluster_repo.clone(),
+                    registry_repo.clone(),
                     secret_store.clone(),
                     aegis_orchestrator_core::application::edge::issue_enrollment_token::EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
                 );
@@ -5724,9 +5729,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 challenge_uc_inner = challenge_uc_inner.with_enroll_edge_service(svc);
             }
             let challenge_uc = Arc::new(challenge_uc_inner);
-            let registry_repo: Arc<
-                dyn aegis_orchestrator_core::domain::cluster::NodeRegistryRepository,
-            > = Arc::new(PgNodeRegistryRepository::new(pool.clone()));
             let register_uc = Arc::new(
                 aegis_orchestrator_core::application::cluster::RegisterNodeUseCase::new(
                     cluster_repo.clone(),

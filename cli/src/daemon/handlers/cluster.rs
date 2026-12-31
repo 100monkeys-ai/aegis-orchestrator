@@ -4,9 +4,12 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
-use axum::Json;
+use axum::extract::{Extension, Path, Query, State};
+use axum::routing::post;
+use axum::{Json, Router};
 
+use aegis_orchestrator_core::domain::cluster::{NodeId, NodeRegistryRepository};
+use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
 use crate::daemon::cluster_helpers::{cluster_status_view, load_cluster_nodes};
@@ -139,4 +142,246 @@ pub(crate) async fn cluster_metrics_handler(
         "series": query.series,
         "data": body.get("data").cloned().unwrap_or(serde_json::Value::Null),
     })))
+}
+
+/// State of the routes that decommission and recommission a node.
+#[derive(Clone)]
+pub(crate) struct NodeRegistryState {
+    /// `None` on a node without a database: both routes answer 503.
+    pub(crate) registry: Option<Arc<dyn NodeRegistryRepository>>,
+}
+
+/// `POST /v1/cluster/nodes/{node_id}/decommission` and `/recommission`
+/// (AEGIS ADR-061, Update of 2026-12-23), merged beneath the same
+/// authentication layers as every other route.
+pub(crate) fn node_registry_router(state: NodeRegistryState) -> Router {
+    Router::new()
+        .route(
+            "/v1/cluster/nodes/{node_id}/decommission",
+            post(decommission_node_handler),
+        )
+        .route(
+            "/v1/cluster/nodes/{node_id}/recommission",
+            post(recommission_node_handler),
+        )
+        .with_state(state)
+}
+
+type NodeAnswer =
+    Result<Json<serde_json::Value>, (axum::http::StatusCode, Json<serde_json::Value>)>;
+
+async fn decommission_node_handler(
+    State(state): State<NodeRegistryState>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(node_id): Path<String>,
+) -> NodeAnswer {
+    set_decommissioned(&state, identity.as_deref(), &node_id, true).await
+}
+
+async fn recommission_node_handler(
+    State(state): State<NodeRegistryState>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(node_id): Path<String>,
+) -> NodeAnswer {
+    set_decommissioned(&state, identity.as_deref(), &node_id, false).await
+}
+
+/// Only an operator whose role may write does either (never
+/// `aegis:readonly`), and the audit row names them.
+async fn set_decommissioned(
+    state: &NodeRegistryState,
+    identity: Option<&UserIdentity>,
+    node_id: &str,
+    decommissioned: bool,
+) -> NodeAnswer {
+    use axum::http::StatusCode;
+    let refused = |status: StatusCode, error: &str| {
+        Err((status, Json(serde_json::json!({ "error": error }))))
+    };
+    let operator = identity.filter(|person| {
+        matches!(
+            &person.identity_kind,
+            IdentityKind::Operator { aegis_role } if aegis_role.changes_scope()
+        )
+    });
+    let Some(operator) = operator else {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "Only an operator decommissions or recommissions a node.",
+        );
+    };
+    let Ok(node) = NodeId::from_string(node_id) else {
+        return refused(StatusCode::BAD_REQUEST, "node_id must be a UUID");
+    };
+    let Some(registry) = state.registry.as_ref() else {
+        return Err(unavailable(
+            "the node registry needs the orchestrator's database",
+        ));
+    };
+    match registry
+        .set_decommissioned(&node, decommissioned, &operator.sub)
+        .await
+    {
+        Ok(Some(node)) => Ok(Json(serde_json::json!({
+            "node_id": node.node_id.0,
+            "hostname": node.hostname,
+            "registry_status": node.registry_status,
+            "decommissioned_at": node.decommissioned_at,
+        }))),
+        Ok(None) => refused(StatusCode::NOT_FOUND, "no such node is registered"),
+        Err(e) => {
+            tracing::error!(node_id = %node_id, error = %e, "a node's registry status could not be changed");
+            Err(unavailable("the node registry could not be changed"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod decommission_tests {
+    use super::*;
+    use aegis_orchestrator_core::domain::cluster::{
+        NodeConfigAssignment, NodeRole, RegisteredNode, RegistryStatus, RuntimeRegistryAssignment,
+    };
+    use aegis_orchestrator_core::domain::iam::AegisRole;
+    use parking_lot::Mutex;
+    use reqwest::Method;
+    use serde_json::json;
+
+    use crate::daemon::handlers::test_support::{
+        consumer, identity_provider, operator, send, serve, service_account,
+    };
+
+    /// A registry of one node, and who changed it.
+    struct OneNode {
+        node: Mutex<RegisteredNode>,
+        by: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl NodeRegistryRepository for OneNode {
+        async fn find_registered_node(
+            &self,
+            _: &NodeId,
+        ) -> anyhow::Result<Option<RegisteredNode>> {
+            unreachable!("not read by these routes")
+        }
+        async fn list_registered_nodes(&self) -> anyhow::Result<Vec<RegisteredNode>> {
+            unreachable!("not read by these routes")
+        }
+        async fn upsert_registered_node(&self, _: &RegisteredNode) -> anyhow::Result<()> {
+            unreachable!("not written by these routes")
+        }
+        async fn set_decommissioned(
+            &self,
+            node_id: &NodeId,
+            decommissioned: bool,
+            operator: &str,
+        ) -> anyhow::Result<Option<RegisteredNode>> {
+            let mut node = self.node.lock();
+            if node.node_id != *node_id {
+                return Ok(None);
+            }
+            self.by.lock().push(operator.to_string());
+            if decommissioned {
+                node.decommission()?;
+            } else {
+                node.recommission()?;
+            }
+            Ok(Some(node.clone()))
+        }
+        async fn assign_config(&self, _: &NodeConfigAssignment) -> anyhow::Result<()> {
+            unreachable!("not written by these routes")
+        }
+        async fn get_config_assignments(
+            &self,
+            _: &NodeId,
+        ) -> anyhow::Result<Vec<NodeConfigAssignment>> {
+            unreachable!("not read by these routes")
+        }
+        async fn assign_runtime_registry(
+            &self,
+            _: &RuntimeRegistryAssignment,
+        ) -> anyhow::Result<()> {
+            unreachable!("not written by these routes")
+        }
+        async fn get_runtime_registry_assignments(
+            &self,
+            _: &NodeId,
+        ) -> anyhow::Result<Vec<RuntimeRegistryAssignment>> {
+            unreachable!("not read by these routes")
+        }
+    }
+
+    /// zaru ITEM-1839 (AEGIS ADR-061, Update of 2026-12-23): only an
+    /// operator who may write decommissions or recommissions a node, and the
+    /// registry is told who.
+    #[tokio::test]
+    async fn only_an_operator_decommissions_and_recommissions_a_node() {
+        let node_id = NodeId(uuid::Uuid::new_v4());
+        let registry = Arc::new(OneNode {
+            node: Mutex::new(RegisteredNode {
+                node_id,
+                hostname: "worker-7".to_string(),
+                role: NodeRole::Worker,
+                registry_status: RegistryStatus::Active,
+                software_version: String::new(),
+                metadata: Default::default(),
+                config_version: None,
+                registered_at: chrono::Utc::now(),
+                decommissioned_at: None,
+            }),
+            by: Mutex::new(Vec::new()),
+        });
+        let iam = identity_provider(&[
+            ("admin", operator(AegisRole::Admin), ""),
+            ("readonly", operator(AegisRole::Readonly), ""),
+            ("person", consumer("person-sub"), ""),
+            ("service", service_account(), ""),
+        ]);
+        let base = serve(
+            node_registry_router(NodeRegistryState {
+                registry: Some(registry.clone()),
+            }),
+            Some(iam),
+            None,
+        )
+        .await;
+        let act = |id: String, act: &str| format!("/v1/cluster/nodes/{id}/{act}");
+        let node = node_id.0.to_string();
+
+        for path in [
+            act(node.clone(), "decommission"),
+            act(node.clone(), "recommission"),
+        ] {
+            let (status, _) = send(&base, &Method::POST, &path, &None, None).await;
+            assert_eq!(status, 401, "{path} unauthenticated");
+            for who in ["readonly", "person", "service"] {
+                let (status, body) = send(&base, &Method::POST, &path, &None, Some(who)).await;
+                assert_eq!(status, 403, "{path} as {who}: {body}");
+            }
+        }
+        assert!(registry.by.lock().is_empty(), "a refused caller changed it");
+
+        let path = act(node.clone(), "decommission");
+        let (status, body) = send(&base, &Method::POST, &path, &None, Some("admin")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["registry_status"], "decommissioned", "{body}");
+        assert!(body["decommissioned_at"].is_string(), "{body}");
+
+        let path = act(node, "recommission");
+        let (status, body) = send(&base, &Method::POST, &path, &None, Some("admin")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["registry_status"], "pending", "{body}");
+        assert_eq!(body["decommissioned_at"], json!(null), "{body}");
+        assert_eq!(body["hostname"], "worker-7", "{body}");
+        let admin = operator(AegisRole::Admin).sub;
+        assert_eq!(*registry.by.lock(), vec![admin.clone(), admin]);
+
+        let unknown = act(uuid::Uuid::new_v4().to_string(), "decommission");
+        let (status, body) = send(&base, &Method::POST, &unknown, &None, Some("admin")).await;
+        assert_eq!(status, 404, "{body}");
+        let bad = act("worker-7".to_string(), "decommission");
+        let (status, body) = send(&base, &Method::POST, &bad, &None, Some("admin")).await;
+        assert_eq!(status, 400, "{body}");
+    }
 }

@@ -452,7 +452,9 @@ impl NodeClusterService for NodeClusterServiceHandler {
             // on the canonical "Cluster admission denied" prefix.
             .map_err(|e| {
                 let msg = e.to_string();
-                if msg.starts_with("Cluster admission denied") {
+                if msg.starts_with("Cluster admission denied")
+                    || msg.starts_with(crate::application::cluster::DECOMMISSIONED_REFUSAL)
+                {
                     Status::permission_denied(msg)
                 } else if msg.starts_with(crate::application::cluster::CHALLENGE_CAP_REFUSAL) {
                     // ITEM-23: the caps on unredeemed challenges refused it.
@@ -498,9 +500,13 @@ impl NodeClusterService for NodeClusterServiceHandler {
                 use crate::domain::edge::NodeHeldByAnotherKey;
                 // The one refusal after which a host shows another key it has.
                 if e.downcast_ref::<NodeHeldByAnotherKey>().is_some() {
-                    Status::failed_precondition(e.to_string())
+                    return Status::failed_precondition(e.to_string());
+                }
+                let msg = e.to_string();
+                if msg.starts_with(crate::application::cluster::DECOMMISSIONED_REFUSAL) {
+                    Status::permission_denied(msg)
                 } else {
-                    Status::unauthenticated(e.to_string())
+                    Status::unauthenticated(msg)
                 }
             })?;
 
@@ -548,7 +554,14 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .register_node_use_case
             .execute(app_req)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.starts_with(crate::application::cluster::DECOMMISSIONED_REFUSAL) {
+                    Status::permission_denied(msg)
+                } else {
+                    Status::internal(msg)
+                }
+            })?;
 
         Ok(Response::new(RegisterNodeResponse {
             accepted: resp.accepted,

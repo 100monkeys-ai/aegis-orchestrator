@@ -1,10 +1,11 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 
+use crate::application::cluster::decommission::refuse_decommissioned;
 use crate::domain::cluster::{
     ClusterEnrolmentTokenError, ClusterEnrolmentTokenRepository, NodeCapabilityAdvertisement,
-    NodeChallenge, NodeChallengeRepository, NodeClusterRepository, NodeId, NodeRole,
-    MAX_ATTESTED_ADDRESS_BYTES, MAX_ATTESTED_LABELS, MAX_ATTESTED_LABEL_BYTES,
+    NodeChallenge, NodeChallengeRepository, NodeClusterRepository, NodeId, NodeRegistryRepository,
+    NodeRole, MAX_ATTESTED_ADDRESS_BYTES, MAX_ATTESTED_LABELS, MAX_ATTESTED_LABEL_BYTES,
     NODE_PUBLIC_KEY_BYTES,
 };
 use anyhow::{anyhow, Result};
@@ -81,6 +82,8 @@ pub struct AttestNodeUseCase {
     /// The peers `ChallengeNode` admitted, each with the Ed25519 key pinned
     /// at its admission (ITEM-76).
     cluster_repo: Arc<dyn NodeClusterRepository>,
+    /// Says which nodes an operator decommissioned (ADR-061).
+    registry_repo: Arc<dyn NodeRegistryRepository>,
 }
 
 impl AttestNodeUseCase {
@@ -88,17 +91,22 @@ impl AttestNodeUseCase {
         challenge_repo: Arc<dyn NodeChallengeRepository>,
         enrolment_token_repo: Arc<dyn ClusterEnrolmentTokenRepository>,
         cluster_repo: Arc<dyn NodeClusterRepository>,
+        registry_repo: Arc<dyn NodeRegistryRepository>,
     ) -> Self {
         Self {
             challenge_repo,
             enrolment_token_repo,
             cluster_repo,
+            registry_repo,
         }
     }
 
     pub async fn execute(&self, req: AttestNodeRequest) -> Result<AttestNodeResponse> {
         // Before anything is read, redeemed or stored.
         check_field_limits(&req)?;
+
+        // Before the enrolment token is redeemed, so it is not used up.
+        refuse_decommissioned(self.registry_repo.as_ref(), &req.node_id).await?;
 
         // ITEM-76 (ADR-059 §2.2, §8): a node `ChallengeNode` already admitted
         // re-attests to refresh its `NodeSecurityToken`. The enrolment token
@@ -219,6 +227,7 @@ impl AttestNodeUseCase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::cluster::decommission::test_support::RegistryHolding;
     use crate::domain::cluster::{ClusterEnrolmentTokenError, ClusterEnrolmentTokenRepository};
     use async_trait::async_trait;
     use parking_lot::Mutex;
@@ -339,6 +348,7 @@ mod tests {
             challenge_repo.clone(),
             enrolment_repo,
             Arc::new(AdmittedPeers::default()),
+            Arc::new(RegistryHolding(None)),
         );
 
         let attacker_node = NodeId(Uuid::new_v4());
@@ -386,6 +396,7 @@ mod tests {
             challenge_repo,
             enrolment_repo,
             Arc::new(AdmittedPeers::default()),
+            Arc::new(RegistryHolding(None)),
         );
 
         let err = uc
@@ -419,6 +430,7 @@ mod tests {
             challenge_repo,
             enrolment_repo,
             Arc::new(AdmittedPeers::default()),
+            Arc::new(RegistryHolding(None)),
         );
 
         let make_req = |tok: &str| AttestNodeRequest {
@@ -463,6 +475,7 @@ mod tests {
             challenge_repo.clone(),
             enrolment_repo,
             Arc::new(AdmittedPeers::default()),
+            Arc::new(RegistryHolding(None)),
         );
         (challenge_repo, uc)
     }
@@ -624,6 +637,7 @@ mod tests {
             }),
             enrolment_repo.clone(),
             Arc::new(AdmittedPeers::default()),
+            Arc::new(RegistryHolding(None)),
         );
         let worker = |tags: usize| {
             let mut req = edge_req(node);
@@ -676,7 +690,9 @@ mod tests {
     // redeems no enrolment token. A different key or a different role is a
     // new admission and still needs an unredeemed token.
 
-    use crate::domain::cluster::{NodeClusterRepository, NodePeer, NodePeerStatus};
+    use crate::domain::cluster::{
+        NodeClusterRepository, NodePeer, NodePeerStatus, RegistryStatus,
+    };
 
     /// The peers `ChallengeNode` admitted; `AttestNode` reads `find_peer`.
     #[derive(Default)]
@@ -768,7 +784,12 @@ mod tests {
             redeemed_tokens: Mutex::new(Default::default()),
         });
         let peers = Arc::new(AdmittedPeers::default());
-        let uc = AttestNodeUseCase::new(challenge_repo.clone(), enrolment_repo, peers.clone());
+        let uc = AttestNodeUseCase::new(
+            challenge_repo.clone(),
+            enrolment_repo,
+            peers.clone(),
+            Arc::new(RegistryHolding(None)),
+        );
         uc.execute(worker_req(node, NodeRole::Worker, PINNED_KEY, "token-A"))
             .await
             .expect("admission with an unredeemed token must succeed");
@@ -871,6 +892,7 @@ mod tests {
             challenge_repo.clone(),
             enrolment_repo,
             Arc::new(AdmittedPeers::default()),
+            Arc::new(RegistryHolding(None)),
         );
 
         for role in [NodeRole::Controller, NodeRole::Hybrid] {
@@ -918,6 +940,7 @@ mod tests {
             }),
             Arc::new(TokensWithoutARole),
             Arc::new(AdmittedPeers::default()),
+            Arc::new(RegistryHolding(None)),
         );
         let node = NodeId(Uuid::new_v4());
 
@@ -948,6 +971,50 @@ mod tests {
             .expect_err("a deregistered node re-presenting its redeemed token must be refused");
         assert!(format!("{err}").contains("already redeemed"), "{err}");
         assert!(challenge_repo.saved.lock().is_empty());
+    }
+
+    /// zaru ITEM-1839 (ADR-061, Update of 2026-12-23): a decommissioned node
+    /// is refused, whether it attests with its pinned key or a new enrolment
+    /// token, and the token is not used up.
+    #[tokio::test]
+    async fn a_decommissioned_node_is_refused_and_keeps_its_enrolment_token() {
+        let node = NodeId(Uuid::new_v4());
+        let challenge_repo = Arc::new(InMemoryChallengeRepo {
+            saved: Mutex::new(HashMap::new()),
+        });
+        let enrolment_repo = Arc::new(InMemoryEnrolmentRepo {
+            bound_node: node,
+            redeemed_tokens: Mutex::new(Default::default()),
+        });
+        let (_, _, peers, _) = admitted_worker().await;
+        let mut pinned = peers.peers.lock()[0].clone();
+        pinned.node_id = node;
+        peers.peers.lock().push(pinned);
+        let attest = |status| {
+            AttestNodeUseCase::new(
+                challenge_repo.clone(),
+                enrolment_repo.clone(),
+                peers.clone(),
+                Arc::new(RegistryHolding(Some(status))),
+            )
+        };
+
+        let other_key = [7u8; 32];
+        for (key, token) in [(PINNED_KEY, ""), (other_key, "token-B")] {
+            let refused = attest(RegistryStatus::Decommissioned)
+                .execute(worker_req(node, NodeRole::Worker, key, token))
+                .await
+                .expect_err("a decommissioned node attested")
+                .to_string();
+            assert!(refused.contains("decommissioned"), "{refused}");
+            assert!(refused.contains("recommission"), "{refused}");
+        }
+        assert!(challenge_repo.saved.lock().is_empty());
+
+        attest(RegistryStatus::Pending)
+            .execute(worker_req(node, NodeRole::Worker, other_key, "token-B"))
+            .await
+            .expect("the refused token still admits the node once it is recommissioned");
     }
 
     /// ITEM-76: the pinned-key path is unauthenticated until `ChallengeNode`,

@@ -132,6 +132,11 @@ impl NodeClusterRepository for PgNodeClusterRepository {
                    last_heartbeat_at, registered_at
             FROM cluster_nodes
             WHERE status = $1
+              AND NOT EXISTS (
+                  SELECT 1 FROM registered_nodes r
+                  WHERE r.node_id = cluster_nodes.node_id
+                    AND r.registry_status = 'decommissioned'
+              )
             "#,
         )
         .bind(status_str)
