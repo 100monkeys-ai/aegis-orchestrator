@@ -81,10 +81,16 @@ impl SealGatewayClient for Gateway {
 #[derive(Default)]
 struct Issuer {
     issued: Mutex<u32>,
+    /// No signature can be made, as while OpenBao holds the key and is away.
+    cannot_sign: bool,
 }
 
+#[async_trait::async_trait]
 impl SecurityTokenIssuerPort for Issuer {
-    fn issue(&self, claims: &mut AttestationTokenClaims) -> anyhow::Result<String> {
+    async fn issue(&self, claims: &mut AttestationTokenClaims) -> anyhow::Result<String> {
+        if self.cannot_sign {
+            anyhow::bail!("no signature could be made");
+        }
         let mut issued = self.issued.lock().unwrap();
         *issued += 1;
         // The issuer fills the token's lifetime, as `SecurityTokenIssuer`
@@ -93,7 +99,7 @@ impl SecurityTokenIssuerPort for Issuer {
         Ok(format!("issued-token-{}-{}", claims.execution_id, *issued))
     }
 
-    fn sign_mint_attestation(
+    async fn sign_mint_attestation(
         &self,
         _claims: &mut crate::application::ports::MintAttestationClaims,
     ) -> anyhow::Result<String> {
@@ -170,6 +176,10 @@ struct Node {
 }
 
 async fn node() -> Node {
+    node_with(Issuer::default()).await
+}
+
+async fn node_with(issuer: Issuer) -> Node {
     let tenant = CoreTenantId::consumer();
     let agent_repo = Arc::new(InMemoryAgentRepository::new());
     let event_bus = Arc::new(EventBus::with_default_capacity());
@@ -199,7 +209,7 @@ async fn node() -> Node {
         .with_tool_router(router.clone())
         .with_seal_session_precreation(
             gateway.clone(),
-            Arc::new(Issuer::default()),
+            Arc::new(issuer),
             sessions.clone(),
             contexts.clone(),
         ),
@@ -248,6 +258,27 @@ impl Node {
 
     /// [`Self::start`] under the security context named `context`.
     async fn start_under(&self, agent: &Agent, context: &str) -> (ExecutionId, String, String) {
+        let (execution, issued) = self.launch(agent, context).await;
+        (
+            execution,
+            issued
+                .get("AEGIS_SEAL_TOKEN")
+                .expect("a token is issued")
+                .clone(),
+            issued
+                .get("AEGIS_SEAL_PRIVATE_KEY")
+                .expect("a key is issued")
+                .clone(),
+        )
+    }
+
+    /// Starts a run of `agent` under `context` and answers everything its
+    /// container was issued.
+    async fn launch(
+        &self,
+        agent: &Agent,
+        context: &str,
+    ) -> (ExecutionId, HashMap<String, String>) {
         self.agents
             .save_for_tenant(&self.tenant, agent)
             .await
@@ -272,18 +303,7 @@ impl Node {
                 .find(|config| config.execution_id == execution)
                 .cloned();
             if let Some(config) = spawned {
-                let issued = &config.issued_env.0;
-                return (
-                    execution,
-                    issued
-                        .get("AEGIS_SEAL_TOKEN")
-                        .expect("a token is issued")
-                        .clone(),
-                    issued
-                        .get("AEGIS_SEAL_PRIVATE_KEY")
-                        .expect("a key is issued")
-                        .clone(),
-                );
+                return (execution, config.issued_env.0.clone());
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -469,6 +489,25 @@ async fn two_agents_under_two_contexts_hold_their_own_permissions() {
         ),
         "one run's key signed for another run's token: {crossed:?}"
     );
+}
+
+/// A run needs no SEAL token to work through the dispatch gateway, so one
+/// that cannot be signed does not stop it. Its container gets neither a
+/// token nor a key, and no session is opened for it.
+#[tokio::test]
+async fn a_run_whose_token_cannot_be_signed_starts_without_seal_credentials() {
+    let node = node_with(Issuer {
+        cannot_sign: true,
+        ..Default::default()
+    })
+    .await;
+    let agent = make_agent("unsigned-session-agent", None, None);
+
+    let (_, issued) = node.launch(&agent, CONTEXT).await;
+
+    assert!(!issued.contains_key("AEGIS_SEAL_TOKEN"));
+    assert!(!issued.contains_key("AEGIS_SEAL_PRIVATE_KEY"));
+    assert!(node.gateway.sessions.lock().unwrap().is_empty());
 }
 
 /// An envelope with the issued token and signed with the issued key is

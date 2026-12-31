@@ -3394,7 +3394,7 @@ impl ToolInvocationService {
     ///   that does not exist yet, so there is no composition to attest;
     /// - the grounding names no `origin`, so the attestation has no
     ///   audience. This is logged once per process, not per run.
-    fn mint_attestation(
+    async fn mint_attestation(
         &self,
         tenant_id: &TenantId,
         run: uuid::Uuid,
@@ -3448,6 +3448,7 @@ impl ToolInvocationService {
         };
         issuer
             .sign_mint_attestation(&mut claims)
+            .await
             .map(Some)
             .map_err(|e| {
                 RunTreeError::Failed(format!("signing the run's mint attestation failed: {e}"))
@@ -3485,7 +3486,7 @@ impl ToolInvocationService {
     /// Forge dispatched, and naming a lane run by the lane and composition
     /// it was dispatched at, a candidate run by its candidate, and any other
     /// run by its own lane with no composition.
-    fn issuer_assertion(
+    async fn issuer_assertion(
         &self,
         tenant_id: &TenantId,
         run: uuid::Uuid,
@@ -3518,7 +3519,7 @@ impl ToolInvocationService {
             candidate: candidate.map(str::to_string),
             pipeline_run: Some(dispatch.run_id.clone()),
         };
-        let signed = issuer.sign_mint_attestation(&mut claims);
+        let signed = issuer.sign_mint_attestation(&mut claims).await;
         signed.map_err(|e| {
             RunTreeError::Failed(format!("signing the run's mint attestation failed: {e}"))
         })
@@ -3805,8 +3806,9 @@ impl ExecutionTokens for ToolInvocationService {
                 arguments["lane_label"] = Value::String(tree.lane_of_run(run));
             }
         }
-        if let Some(attestation) =
-            self.mint_attestation(tenant_id, run, workflow, tree, candidate, &ground)?
+        if let Some(attestation) = self
+            .mint_attestation(tenant_id, run, workflow, tree, candidate, &ground)
+            .await?
         {
             arguments["attestation"] = Value::String(attestation);
         }
@@ -3922,7 +3924,9 @@ impl ExecutionTokens for ToolInvocationService {
         })?;
         let scope = issuer_grant_scope(tools, tree.lane.is_some(), candidate.is_some())
             .map_err(RunTreeError::Refused)?;
-        let signed = self.issuer_assertion(tenant_id, run, workflow, dispatch, tree, candidate)?;
+        let signed = self
+            .issuer_assertion(tenant_id, run, workflow, dispatch, tree, candidate)
+            .await?;
         let granted = self.issuer_grant(&tree.workspace, &signed, &scope).await?;
         let (Some(token_id), Some(secret), Some(user_id)) = (
             granted.get("token_id").and_then(Value::as_str),

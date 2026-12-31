@@ -377,7 +377,7 @@ impl AttestationServiceImpl {
 
         // 3. Issue Token
         // A bearer credential from here on: held so that it prints redacted.
-        let token = SensitiveString::new(self.token_issuer.issue(&mut claims)?);
+        let token = SensitiveString::new(self.token_issuer.issue(&mut claims).await?);
 
         // 4. Create and persist SEAL Session
         let public_key_bytes = normalize_public_key_bytes(&request.public_key_pem)?;
@@ -583,8 +583,9 @@ impl AttestationServiceImpl {
     }
 }
 
+#[async_trait]
 impl SecurityTokenIssuerPort for SecurityTokenIssuer {
-    fn issue(&self, claims: &mut AttestationTokenClaims) -> Result<String> {
+    async fn issue(&self, claims: &mut AttestationTokenClaims) -> Result<String> {
         let aud = claims.aud.clone().map(|a| match a {
             TokenAudience::Single(s) => AudienceClaim::Single(s),
             TokenAudience::Multiple(v) => AudienceClaim::Multiple(v),
@@ -606,7 +607,7 @@ impl SecurityTokenIssuerPort for SecurityTokenIssuer {
             task_summary: claims.task_summary.clone(),
         };
 
-        let token = SecurityTokenIssuer::issue(self, &mut inner_claims)?;
+        let token = SecurityTokenIssuer::issue(self, &mut inner_claims).await?;
         claims.iss = inner_claims.iss;
         claims.aud = inner_claims.aud.map(|a| match a {
             AudienceClaim::Single(s) => TokenAudience::Single(s),
@@ -617,7 +618,7 @@ impl SecurityTokenIssuerPort for SecurityTokenIssuer {
         Ok(token)
     }
 
-    fn sign_mint_attestation(
+    async fn sign_mint_attestation(
         &self,
         claims: &mut crate::application::ports::MintAttestationClaims,
     ) -> Result<String> {
@@ -626,6 +627,7 @@ impl SecurityTokenIssuerPort for SecurityTokenIssuer {
         claims.iat = Some(now);
         claims.exp = Some(now + crate::application::ports::MINT_ATTESTATION_LIFETIME_SECONDS);
         self.sign_typed(crate::application::ports::MINT_ATTESTATION_TYP, claims)
+            .await
     }
 }
 
@@ -673,8 +675,8 @@ mod tests {
     /// The caller is handed back the claims the token carries: the SEAL
     /// session the attestation persists expires when its token does, after
     /// `spec.seal.token_ttl_seconds`.
-    #[test]
-    fn the_issuer_hands_back_the_claims_the_token_carries() {
+    #[tokio::test]
+    async fn the_issuer_hands_back_the_claims_the_token_carries() {
         let seal = crate::domain::node_config::SealConfig {
             token_ttl_seconds: 90,
             ..Default::default()
@@ -698,7 +700,9 @@ mod tests {
             tenant_id: None,
             task_summary: None,
         };
-        SecurityTokenIssuerPort::issue(&issuer, &mut claims).expect("token");
+        SecurityTokenIssuerPort::issue(&issuer, &mut claims)
+            .await
+            .expect("token");
         assert_eq!(claims.iss.as_deref(), Some("https://api.example.test"));
         assert!(
             matches!(claims.aud, Some(TokenAudience::Single(ref aud)) if aud == "aegis-agents"),
@@ -720,8 +724,9 @@ mod tests {
     /// names the SEAL issuer and lives at most Carbon Forge's 900 seconds,
     /// whatever `spec.seal` says of security tokens; its audience is the one
     /// the caller names, never `spec.seal.audiences`.
-    #[test]
-    fn a_mint_attestation_is_signed_with_the_seal_key_as_seal_mint_jwt_for_the_named_audience() {
+    #[tokio::test]
+    async fn a_mint_attestation_is_signed_with_the_seal_key_as_seal_mint_jwt_for_the_named_audience(
+    ) {
         use crate::application::ports::{MintAttestationClaims, MINT_ATTESTATION_TYP};
         let seal = crate::domain::node_config::SealConfig {
             token_ttl_seconds: 86_400,
@@ -747,6 +752,7 @@ mod tests {
             pipeline_run: None,
         };
         let jws = SecurityTokenIssuerPort::sign_mint_attestation(&issuer, &mut claims)
+            .await
             .expect("the attestation");
         let header = jsonwebtoken::decode_header(&jws).expect("header");
         assert_eq!(header.typ.as_deref(), Some(MINT_ATTESTATION_TYP));

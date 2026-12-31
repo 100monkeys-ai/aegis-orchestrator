@@ -1739,7 +1739,8 @@ mod tests {
             "args": sha256_hex(&inv.args.as_ref().map(|a| a.encode_to_vec()).unwrap_or_default()),
             "env": sha256_hex(&unsigned.encode_to_vec()),
         });
-        let jws = by.sign_typed("aegis-edge-command+jwt", &claims).unwrap();
+        let signed = by.sign_typed("aegis-edge-command+jwt", &claims);
+        let jws = futures::executor::block_on(signed).unwrap();
         inv.seal_envelope.as_mut().unwrap().signature = jws.into_bytes();
     }
 
@@ -2979,7 +2980,7 @@ mod tests {
                 commands.send(sealed_step(SECOND, second)).await.unwrap();
                 pid_in(&pid_file).await;
                 for id in [SECOND, FIRST] {
-                    let cancel = signer.cancel(id, SEAL_NODE).unwrap();
+                    let cancel = signer.cancel(id, SEAL_NODE).await.unwrap();
                     commands
                         .send(Ok(EdgeCommand {
                             command: Some(InCmd::Cancel(cancel)),
@@ -3010,13 +3011,15 @@ mod tests {
             commands.send(sealed_step(STEP, script)).await.unwrap();
             pid_in(&pid_file).await;
             let controller = command_signer(&seal_pems().0);
-            let mut renamed = controller.cancel("another command", SEAL_NODE).unwrap();
+            let renamed = controller.cancel("another command", SEAL_NODE).await;
+            let mut renamed = renamed.unwrap();
             renamed.command_id = STEP.to_string();
             for cancel in [
                 command_signer(&seal_pems().1)
                     .cancel(STEP, SEAL_NODE)
+                    .await
                     .unwrap(),
-                controller.cancel(STEP, "another edge").unwrap(),
+                controller.cancel(STEP, "another edge").await.unwrap(),
                 renamed,
             ] {
                 commands

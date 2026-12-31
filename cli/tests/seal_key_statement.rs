@@ -18,6 +18,7 @@ use aegis_orchestrator_core::infrastructure::seal::key_statement::{
     KEY_STATEMENT_LIFETIME_SECONDS, KEY_STATEMENT_MEMBER, KEY_STATEMENT_TYP,
 };
 use aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer;
+use futures::executor::block_on;
 use serde_json::{json, Value};
 
 const ISSUER: &str = "https://api.example.test";
@@ -76,10 +77,14 @@ fn after() -> SecurityTokenIssuer {
 }
 
 fn statement(core: &SecurityTokenIssuer, now: i64) -> String {
-    core.published_jwks(now).unwrap()[KEY_STATEMENT_MEMBER]
+    block_on(core.published_jwks(now)).unwrap()[KEY_STATEMENT_MEMBER]
         .as_str()
         .unwrap()
         .to_string()
+}
+
+fn signed_by(core: &SecurityTokenIssuer, typ: &str, claims: &KeyStatementClaims) -> String {
+    block_on(core.sign_typed(typ, claims)).unwrap()
 }
 
 /// What an edge pins when it enrols at `core`.
@@ -106,9 +111,8 @@ fn sealed_by(core: SecurityTokenIssuer) -> InvokeToolCommand {
         args: None,
         deadline: None,
     };
-    EdgeCommandSigner::new(Arc::new(core))
-        .seal(&mut command, EDGE)
-        .unwrap();
+    let signer = EdgeCommandSigner::new(Arc::new(core));
+    block_on(signer.seal(&mut command, EDGE)).unwrap();
     command
 }
 
@@ -123,7 +127,7 @@ fn one_key_alone_is_published_and_pinned_as_it_always_was() {
     assert_eq!(keys.as_object().unwrap().len(), 1);
     assert_eq!(keys["keys"].as_array().unwrap().len(), 1);
 
-    let mut published = core.published_jwks(NOW).unwrap();
+    let mut published = block_on(core.published_jwks(NOW)).unwrap();
     assert!(published
         .as_object_mut()
         .unwrap()
@@ -139,7 +143,7 @@ fn one_key_alone_is_published_and_pinned_as_it_always_was() {
 /// A reader that knows only `keys` reads the published document as before.
 #[test]
 fn a_reader_of_the_keys_ignores_the_statement() {
-    let published = announcing().published_jwks(NOW).unwrap();
+    let published = block_on(announcing().published_jwks(NOW)).unwrap();
     let set: jsonwebtoken::jwk::JwkSet = serde_json::from_value(published).unwrap();
     assert!(set.find(before().kid()).is_some());
     assert!(set.find(after().kid()).is_some());
@@ -190,7 +194,7 @@ fn a_statement_no_newer_than_the_last_one_taken_is_refused() {
     // Signed by a key it holds, and older.
     let own = |iat: i64| {
         let claims = claims(&announcing(), iat);
-        after().sign_typed(KEY_STATEMENT_TYP, &claims).unwrap()
+        signed_by(&after(), KEY_STATEMENT_TYP, &claims)
     };
     for iat in [NOW, NOW + 100] {
         assert_eq!(
@@ -221,31 +225,29 @@ fn only_a_key_the_edge_holds_can_state_its_keys() {
     let good = claims(&announcing(), NOW);
     let take = |statement: &str| take_key_statement(&pinned, statement, NOW);
     let signed = |claims: &KeyStatementClaims| {
-        take(&before().sign_typed(KEY_STATEMENT_TYP, claims).unwrap())
+        take(&signed_by(&before(), KEY_STATEMENT_TYP, claims))
     };
     assert!(signed(&good).is_ok());
 
     let stranger = issuer(&pems().stranger);
     assert_eq!(
-        take(&stranger.sign_typed(KEY_STATEMENT_TYP, &good).unwrap()),
+        take(&signed_by(&stranger, KEY_STATEMENT_TYP, &good)),
         Err(KeyStatementError::UnknownSigner)
     );
     // The new key cannot introduce itself.
     assert_eq!(
-        take(&after().sign_typed(KEY_STATEMENT_TYP, &good).unwrap()),
+        take(&signed_by(&after(), KEY_STATEMENT_TYP, &good)),
         Err(KeyStatementError::UnknownSigner)
     );
     assert_eq!(
-        take(&before().sign_typed(EDGE_COMMAND_TYP, &good).unwrap()),
+        take(&signed_by(&before(), EDGE_COMMAND_TYP, &good)),
         Err(KeyStatementError::NotAStatement)
     );
     assert_eq!(take("not a jws"), Err(KeyStatementError::NotAStatement));
 
     // A changed body under a good signature.
-    let one = before().sign_typed(KEY_STATEMENT_TYP, &good).unwrap();
-    let other = before()
-        .sign_typed(KEY_STATEMENT_TYP, &claims(&stranger, NOW))
-        .unwrap();
+    let one = signed_by(&before(), KEY_STATEMENT_TYP, &good);
+    let other = signed_by(&before(), KEY_STATEMENT_TYP, &claims(&stranger, NOW));
     let (one, other): (Vec<_>, Vec<_>) = (one.split('.').collect(), other.split('.').collect());
     assert!(matches!(
         take(&[one[0], other[1], one[2]].join(".")),
@@ -266,7 +268,7 @@ fn a_statement_names_at_least_one_key_and_each_by_its_thumbprint() {
     let signed = |keys: Vec<Value>| {
         let mut claims = claims(&before(), NOW);
         claims.keys = keys;
-        let statement = before().sign_typed(KEY_STATEMENT_TYP, &claims).unwrap();
+        let statement = signed_by(&before(), KEY_STATEMENT_TYP, &claims);
         take_key_statement(&pinned, &statement, NOW)
     };
     let mut renamed = after().jwks()["keys"][0].clone();

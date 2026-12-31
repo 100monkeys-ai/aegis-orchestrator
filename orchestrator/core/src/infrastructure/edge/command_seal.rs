@@ -231,8 +231,8 @@ impl EdgeCommandSigner {
 
     /// The statement an edge changes its pinned keys by, at `now` (seconds
     /// since the Unix epoch): the one the issuer publishes with its keys.
-    pub fn key_statement(&self, now: i64) -> anyhow::Result<String> {
-        let published = self.issuer.published_jwks(now)?;
+    pub async fn key_statement(&self, now: i64) -> anyhow::Result<String> {
+        let published = self.issuer.published_jwks(now).await?;
         published[crate::infrastructure::seal::key_statement::KEY_STATEMENT_MEMBER]
             .as_str()
             .map(str::to_string)
@@ -242,14 +242,14 @@ impl EdgeCommandSigner {
     /// Seal `inv` for the edge `node_id`: the seal replaces the inner
     /// envelope's `signature` (an envelope is added when the command has
     /// none, so the edge refuses it as an empty envelope, not as unsealed).
-    pub fn seal(&self, inv: &mut InvokeToolCommand, node_id: &str) -> anyhow::Result<()> {
+    pub async fn seal(&self, inv: &mut InvokeToolCommand, node_id: &str) -> anyhow::Result<()> {
         let claims = command_claims(
             inv,
             node_id,
             self.issuer.issuer(),
             chrono::Utc::now().timestamp(),
         );
-        let jws = self.issuer.sign_typed(EDGE_COMMAND_TYP, &claims)?;
+        let jws = self.issuer.sign_typed(EDGE_COMMAND_TYP, &claims).await?;
         inv.seal_envelope
             .get_or_insert_with(SealEnvelope::default)
             .signature = jws.into_bytes();
@@ -257,7 +257,7 @@ impl EdgeCommandSigner {
     }
 
     /// The sealed cancel of `command_id` on the edge `node_id`.
-    pub fn cancel(&self, command_id: &str, node_id: &str) -> anyhow::Result<CancelCommand> {
+    pub async fn cancel(&self, command_id: &str, node_id: &str) -> anyhow::Result<CancelCommand> {
         let now = chrono::Utc::now().timestamp();
         let claims = EdgeCancelClaims {
             iss: self.issuer.issuer().to_string(),
@@ -270,7 +270,8 @@ impl EdgeCommandSigner {
             command_id: command_id.to_string(),
             seal: self
                 .issuer
-                .sign_typed(EDGE_CANCEL_TYP, &claims)?
+                .sign_typed(EDGE_CANCEL_TYP, &claims)
+                .await?
                 .into_bytes(),
         })
     }
@@ -588,15 +589,15 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn a_sealed_command_verifies_and_a_changed_one_does_not() {
+    #[tokio::test]
+    async fn a_sealed_command_verifies_and_a_changed_one_does_not() {
         let issuer = Arc::new(
             SecurityTokenIssuer::new(&pem(), "https://c.example", &SealConfig::default()).unwrap(),
         );
         let signer = EdgeCommandSigner::new(issuer);
         let doc = signer.pinned_keys_document();
         let mut inv = command();
-        signer.seal(&mut inv, "n-1").unwrap();
+        signer.seal(&mut inv, "n-1").await.unwrap();
         let claims = verify_command(Some(&doc), "n-1", &inv).unwrap();
         assert_eq!(claims.jti, "c-1");
         assert_eq!(claims.aud, "edge:n-1");
@@ -625,14 +626,14 @@ pub(crate) mod tests {
 
     /// zaru ITEM-819: a cancel verifies for the one edge and the one command
     /// it was sealed for, and no other seal passes for a cancel's.
-    #[test]
-    fn a_cancel_verifies_only_for_its_edge_and_its_command() {
+    #[tokio::test]
+    async fn a_cancel_verifies_only_for_its_edge_and_its_command() {
         let issuer = Arc::new(
             SecurityTokenIssuer::new(&pem(), "https://c.example", &SealConfig::default()).unwrap(),
         );
         let signer = EdgeCommandSigner::new(issuer);
         let doc = signer.pinned_keys_document();
-        let sealed = signer.cancel("c-1", "n-1").unwrap();
+        let sealed = signer.cancel("c-1", "n-1").await.unwrap();
         assert_eq!(verify_cancel(Some(&doc), "n-1", &sealed), Ok(()));
 
         assert_eq!(
@@ -662,7 +663,7 @@ pub(crate) mod tests {
 
         // The seal on the command itself does not cancel it, nor the reverse.
         let mut inv = command();
-        signer.seal(&mut inv, "n-1").unwrap();
+        signer.seal(&mut inv, "n-1").await.unwrap();
         let borrowed = CancelCommand {
             command_id: "c-1".into(),
             seal: inv.seal_envelope.as_ref().unwrap().signature.clone(),
@@ -836,7 +837,8 @@ pub(crate) mod tests {
             let mut inv = command();
             let now = chrono::Utc::now().timestamp();
             let claims = command_claims(&inv, "n-1", "https://c.example", now - age);
-            let jws = signer.issuer.sign_typed(EDGE_COMMAND_TYP, &claims).unwrap();
+            let signed = signer.issuer.sign_typed(EDGE_COMMAND_TYP, &claims);
+            let jws = futures::executor::block_on(signed).unwrap();
             inv.seal_envelope.as_mut().unwrap().signature = jws.into_bytes();
             verify_command(Some(&doc), "n-1", &inv).is_ok()
         };

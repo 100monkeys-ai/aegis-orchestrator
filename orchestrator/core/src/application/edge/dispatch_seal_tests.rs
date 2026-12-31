@@ -8,9 +8,11 @@ use super::*;
 use crate::domain::cluster::NodePeerStatus;
 use crate::domain::edge::{EdgeCapabilities, EdgeConnectionState, EdgeDaemon, Enrolment};
 use crate::domain::edge_secrets::{EdgeSecretLog, NotRecorded, SentSecret};
-use crate::domain::node_config::SealConfig;
+use crate::domain::node_config::{SealConfig, SealVaultKey};
 use crate::infrastructure::edge::command_seal::{self, verify_command, CommandSealError};
 use crate::infrastructure::seal::signature::SecurityTokenIssuer;
+use crate::infrastructure::seal::signing_key::tests::{opened, StandIn, Vault};
+use crate::infrastructure::seal::signing_key::VAULT_ANSWER_LIMIT;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
@@ -396,6 +398,34 @@ async fn a_command_for_one_enrolment_is_not_sent_to_another() {
     assert!(relay.0.lock().unwrap().is_empty());
     core.dispatch_to(&now, call(b"")).await.unwrap();
     assert_eq!(relay.0.lock().unwrap().len(), 1);
+}
+
+/// zaru ITEM-1553: a caller is answered at its deadline, also while the vault
+/// that would seal the cancel does not answer. No cancel is sent unsealed.
+#[tokio::test(start_paused = true)]
+async fn a_call_past_its_deadline_does_not_wait_for_the_seal_of_its_cancel() {
+    let vault = StandIn::that(Vault::Signs);
+    let issuer = opened(Some(SealVaultKey::Only), &vault).await.unwrap();
+    let registry = EdgeConnectionRegistry::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let _stream = registry.register(node(), tx);
+    let core = dispatcher(registry);
+    core.set_command_signer(Arc::new(EdgeCommandSigner::new(Arc::new(issuer))));
+
+    let deadline = call(b"").deadline;
+    let asked_at = tokio::time::Instant::now();
+    let calling = tokio::spawn(async move { core.dispatch(call(b"")).await });
+    let sent = rx.recv().await.unwrap().command;
+    assert!(matches!(sent, Some(OutCmd::InvokeTool(_))));
+    vault.becomes(Vault::NeverAnswers);
+
+    assert_eq!(
+        calling.await.unwrap(),
+        Err(EdgeRouterError::Timeout(deadline))
+    );
+    assert!(asked_at.elapsed() < deadline + Duration::from_secs(1));
+    tokio::time::sleep(2 * VAULT_ANSWER_LIMIT).await;
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]

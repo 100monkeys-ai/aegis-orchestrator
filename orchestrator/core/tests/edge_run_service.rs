@@ -184,7 +184,8 @@ async fn a_stream_is_refused_to_all_but_the_runs_own_host() {
     let run = Uuid::new_v4();
     let ticket = |member| {
         let edge = core.enrolled.clone();
-        core.tickets.issue(Ticket { edge, run, member }).unwrap()
+        // The key is held here, so it signs at once.
+        futures::executor::block_on(core.tickets.issue(Ticket { edge, run, member })).unwrap()
     };
     let refused = |ticket: String, key: SigningKey| {
         let core = core.clone();
@@ -213,7 +214,8 @@ async fn a_stream_is_refused_to_all_but_the_runs_own_host() {
 async fn a_signature_over_the_ticket_alone_opens_nothing() {
     let core = core(Uuid::new_v4()).await;
     let (edge, run, member) = (core.enrolled.clone(), Uuid::new_v4(), core.me);
-    let ticket = core.tickets.issue(Ticket { edge, run, member }).unwrap();
+    let ticket = Ticket { edge, run, member };
+    let ticket = core.tickets.issue(ticket).await.unwrap();
     let bare = core.host_key.sign(ticket.as_bytes()).to_bytes().to_vec();
     let refused = dial_signed(&core.url, &ticket, bare).await;
     assert_eq!(refusal(refused), Code::PermissionDenied);

@@ -10,11 +10,10 @@
 //! - [`SecurityTokenIssuer`] — signs new JWTs with the orchestrator's private RSA key.
 //! - [`SecurityTokenVerifier`] — validates incoming JWTs against the public key.
 //!
-//! ## Key Management (Phase 1)
+//! ## Key Management
 //!
-//! ⚠️ Phase 1 — RSA PEM keys are loaded from disk at startup. Phase 3 will
-//! replace this with OpenBao Transit Engine key management so the private key
-//! never touches the orchestrator process memory (see ADR-034 §Transit Engine).
+//! The issuer's key is an RSA PEM key held in this process, or a key OpenBao
+//! Transit holds and signs with ([`super::signing_key`]).
 //!
 //! ## Token Lifetime
 //!
@@ -30,7 +29,9 @@ use crate::infrastructure::seal::key_statement::{
     KeyStatementClaims, KEY_STATEMENT_LIFETIME_SECONDS, KEY_STATEMENT_MEMBER,
     KEY_STATEMENT_RENEWAL_SECONDS, KEY_STATEMENT_TYP,
 };
+use crate::infrastructure::seal::signing_key::VaultSealKey;
 use anyhow::Result;
+use base64::Engine as _;
 use jsonwebtoken::{
     decode, encode, Algorithm, DecodingKey, EncodingKey, Header, TokenData, Validation,
 };
@@ -86,9 +87,17 @@ impl SecurityTokenVerifier {
     }
 }
 
+/// What signs with a [`SealKey`].
+enum Signer {
+    /// A key held in this process.
+    Local(EncodingKey),
+    /// A key OpenBao holds.
+    Vault(VaultSealKey),
+}
+
 /// An RSA signing key and how it is published.
 struct SealKey {
-    encoding_key: EncodingKey,
+    signer: Signer,
     /// The RFC 7638 thumbprint of the public key, the same on every node
     /// holding the key.
     kid: String,
@@ -104,21 +113,52 @@ impl SealKey {
         jwk.common.key_id = Some(kid.clone());
         jwk.common.public_key_use = Some(jsonwebtoken::jwk::PublicKeyUse::Signature);
         Ok(Self {
-            encoding_key,
+            signer: Signer::Local(encoding_key),
             kid,
             jwk: serde_json::to_value(&jwk)?,
         })
     }
 
+    fn in_vault(key: VaultSealKey) -> Self {
+        Self {
+            kid: key.kid().to_string(),
+            jwk: key.jwk().clone(),
+            signer: Signer::Vault(key),
+        }
+    }
+
     /// `claims` as an RS256 JWS naming this key, of header `typ` `typ`, or
     /// `JWT` when it is `None`.
-    fn sign<T: serde::Serialize>(&self, typ: Option<&str>, claims: &T) -> Result<String> {
+    async fn sign<T: serde::Serialize + Sync>(
+        &self,
+        typ: Option<&str>,
+        claims: &T,
+    ) -> Result<String> {
+        // Every signature asked for, whoever makes it: how many a busy minute
+        // needs is read here before OpenBao makes them.
+        metrics::counter!(
+            "aegis_seal_signatures_total",
+            "typ" => typ.unwrap_or("JWT").to_string()
+        )
+        .increment(1);
         let mut header = Header::new(Algorithm::RS256);
         if let Some(typ) = typ {
             header.typ = Some(typ.to_string());
         }
         header.kid = Some(self.kid.clone());
-        Ok(encode(&header, claims, &self.encoding_key)?)
+        match &self.signer {
+            Signer::Local(key) => Ok(encode(&header, claims, key)?),
+            Signer::Vault(key) => {
+                let base64url = &base64::engine::general_purpose::URL_SAFE_NO_PAD;
+                let input = format!(
+                    "{}.{}",
+                    base64url.encode(serde_json::to_vec(&header)?),
+                    base64url.encode(serde_json::to_vec(claims)?)
+                );
+                let signature = key.sign(&input).await?;
+                Ok(format!("{input}.{signature}"))
+            }
+        }
     }
 }
 
@@ -139,17 +179,46 @@ impl KeyBeside {
     }
 }
 
+/// The key statement last signed.
+struct LastStatement {
+    /// Its `exp`.
+    ends_at: i64,
+    jws: String,
+}
+
+/// What came of signing the key statement last.
+#[derive(Default)]
+struct StatementState {
+    /// When it was tried last, whether it was signed or not.
+    tried_at: Option<i64>,
+    /// The last one signed, if any was.
+    last: Option<LastStatement>,
+}
+
+impl StatementState {
+    /// The last statement, if it has not ended at `now`.
+    fn standing(&self, now: i64) -> Option<String> {
+        let last = self.last.as_ref().filter(|last| now < last.ends_at)?;
+        Some(last.jws.clone())
+    }
+
+    /// Whether signing it was tried so lately that it is not tried again.
+    fn tried_lately(&self, now: i64) -> bool {
+        self.tried_at
+            .is_some_and(|at| (at..at + KEY_STATEMENT_RENEWAL_SECONDS).contains(&now))
+    }
+}
+
 /// Issues RSA-256 signed SEAL SecurityTokens (JWTs).
-///
-/// ⚠️ Phase 1 — Uses a static RSA private key loaded from PEM. Phase 3 will
-/// use OpenBao's Transit Engine so the private key is never held in process memory.
 pub struct SecurityTokenIssuer {
     /// The key every token is signed with and names by its `kid`.
     key: SealKey,
     /// A second key, while the key is being changed.
     beside: Option<KeyBeside>,
-    /// The key statement last signed, and when.
-    statement: std::sync::Mutex<Option<(i64, String)>>,
+    /// The key statement. Its lock is never held while signing.
+    statement: std::sync::Mutex<StatementState>,
+    /// Held by the one reader for whom the key statement is being signed.
+    signing_statement: tokio::sync::Mutex<()>,
     issuer: String,
     /// The `aud` every token names: `spec.seal.audiences`.
     audiences: Vec<String>,
@@ -159,13 +228,23 @@ pub struct SecurityTokenIssuer {
 
 impl SecurityTokenIssuer {
     pub fn new(pem: &str, issuer: &str, seal: &SealConfig) -> Result<Self> {
+        Self::with_key(SealKey::from_pem(pem)?, issuer, seal)
+    }
+
+    /// An issuer whose only key is `key`, in OpenBao.
+    pub fn in_vault(key: VaultSealKey, issuer: &str, seal: &SealConfig) -> Result<Self> {
+        Self::with_key(SealKey::in_vault(key), issuer, seal)
+    }
+
+    fn with_key(key: SealKey, issuer: &str, seal: &SealConfig) -> Result<Self> {
         if issuer.is_empty() {
             return Err(anyhow::anyhow!("issuer must not be empty"));
         }
         Ok(Self {
-            key: SealKey::from_pem(pem)?,
+            key,
             beside: None,
-            statement: std::sync::Mutex::new(None),
+            statement: std::sync::Mutex::default(),
+            signing_statement: tokio::sync::Mutex::default(),
             issuer: issuer.to_string(),
             audiences: seal.audiences.clone(),
             token_ttl_seconds: i64::try_from(seal.token_ttl_seconds)?,
@@ -181,7 +260,7 @@ impl SecurityTokenIssuer {
     ///
     /// Returns an error when both are given, when one is no RSA private key,
     /// or when it is the key this issuer signs with already.
-    pub fn with_key_beside(mut self, next: Option<&str>, previous: Option<&str>) -> Result<Self> {
+    pub fn with_key_beside(self, next: Option<&str>, previous: Option<&str>) -> Result<Self> {
         let beside = match (next, previous) {
             (None, None) => return Ok(self),
             (Some(_), Some(_)) => {
@@ -190,6 +269,34 @@ impl SecurityTokenIssuer {
             (Some(pem), None) => KeyBeside::Next(SealKey::from_pem(pem)?),
             (None, Some(pem)) => KeyBeside::Previous(SealKey::from_pem(pem)?),
         };
+        self.beside(beside)
+    }
+
+    /// This issuer, still signing with its own key, with `next` in OpenBao
+    /// published beside it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_key_beside`].
+    pub fn announcing(self, next: VaultSealKey) -> Result<Self> {
+        self.beside(KeyBeside::Next(SealKey::in_vault(next)))
+    }
+
+    /// This issuer signing with `key` in OpenBao from now on, the key it had
+    /// becoming the previous one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_key_beside`].
+    pub fn switched_to(mut self, key: VaultSealKey) -> Result<Self> {
+        let previous = std::mem::replace(&mut self.key, SealKey::in_vault(key));
+        self.beside(KeyBeside::Previous(previous))
+    }
+
+    fn beside(mut self, beside: KeyBeside) -> Result<Self> {
+        if self.beside.is_some() {
+            anyhow::bail!("a key is beside the SEAL key already; a change has one of them");
+        }
         if beside.key().kid == self.key.kid {
             anyhow::bail!("the next or previous SEAL key is the current one");
         }
@@ -218,21 +325,36 @@ impl SecurityTokenIssuer {
     /// # Errors
     ///
     /// Returns an error if the statement cannot be signed.
-    pub fn published_jwks(&self, now: i64) -> Result<serde_json::Value> {
+    pub async fn published_jwks(&self, now: i64) -> Result<serde_json::Value> {
         let mut document = self.jwks();
-        document[KEY_STATEMENT_MEMBER] = self.key_statement(now)?.into();
+        document[KEY_STATEMENT_MEMBER] = self.key_statement(now).await?.into();
         Ok(document)
     }
 
     /// The statement naming every key of [`Self::jwks`], signed by the key an
     /// edge already holds: the previous one while there is one. It is signed
-    /// again once it is [`KEY_STATEMENT_RENEWAL_SECONDS`] old.
-    fn key_statement(&self, now: i64) -> Result<String> {
-        let mut last = self.statement.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((signed_at, statement)) = last.as_ref() {
-            if (*signed_at..signed_at + KEY_STATEMENT_RENEWAL_SECONDS).contains(&now) {
-                return Ok(statement.clone());
+    /// again once it is [`KEY_STATEMENT_RENEWAL_SECONDS`] old. While it
+    /// cannot be, the last one is answered until it ends, and none after
+    /// that. It is signed for one reader at a time, and a failure is not tried
+    /// again for as long as a statement would stand: anybody may read this, and
+    /// OpenBao may take its time.
+    async fn key_statement(&self, now: i64) -> Result<String> {
+        if let Some(answer) = self.settled_statement(now) {
+            return answer;
+        }
+        let _signing = match self.signing_statement.try_lock() {
+            Ok(signing) => signing,
+            Err(_) => {
+                let standing = self.statement_state().standing(now);
+                if let Some(jws) = standing {
+                    return Ok(jws);
+                }
+                self.signing_statement.lock().await
             }
+        };
+        // Another reader's may have been signed, or have failed, meanwhile.
+        if let Some(answer) = self.settled_statement(now) {
+            return answer;
         }
         let signer = match &self.beside {
             Some(KeyBeside::Previous(key)) => key,
@@ -247,9 +369,44 @@ impl SecurityTokenIssuer {
             iat: now,
             exp: now + KEY_STATEMENT_LIFETIME_SECONDS,
         };
-        let statement = signer.sign(Some(KEY_STATEMENT_TYP), &claims)?;
-        *last = Some((now, statement.clone()));
-        Ok(statement)
+        let signed = signer.sign(Some(KEY_STATEMENT_TYP), &claims).await;
+        let mut state = self.statement_state();
+        state.tried_at = Some(now);
+        match signed {
+            Ok(jws) => {
+                state.last = Some(LastStatement {
+                    ends_at: claims.exp,
+                    jws: jws.clone(),
+                });
+                Ok(jws)
+            }
+            Err(error) => {
+                let Some(last) = state.standing(now) else {
+                    return Err(error);
+                };
+                tracing::warn!(
+                    %error,
+                    "the SEAL key statement could not be renewed; the last one stands"
+                );
+                Ok(last)
+            }
+        }
+    }
+
+    /// The answer to a reader at `now` for whom nothing is signed, or `None`
+    /// when the key statement is due.
+    fn settled_statement(&self, now: i64) -> Option<Result<String>> {
+        let state = self.statement_state();
+        if !state.tried_lately(now) {
+            return None;
+        }
+        Some(state.standing(now).ok_or_else(|| {
+            anyhow::anyhow!("signing it failed less than a minute ago and is not tried again yet")
+        }))
+    }
+
+    fn statement_state(&self) -> std::sync::MutexGuard<'_, StatementState> {
+        self.statement.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Sign and encode `claims` as an RS256 JWT string.
@@ -264,8 +421,8 @@ impl SecurityTokenIssuer {
     ///
     /// # Errors
     ///
-    /// Returns an error if the `EncodingKey` is invalid or serialization fails.
-    pub fn issue(&self, claims: &mut ContextClaims) -> Result<String> {
+    /// Returns an error if serialization or signing fails.
+    pub async fn issue(&self, claims: &mut ContextClaims) -> Result<String> {
         let now = chrono::Utc::now().timestamp();
         claims.iss = Some(self.issuer.clone());
         claims.aud = Some(match self.audiences.as_slice() {
@@ -278,7 +435,7 @@ impl SecurityTokenIssuer {
             Some(earlier) if earlier < lifetime => earlier,
             _ => lifetime,
         });
-        self.key.sign(None, claims)
+        self.key.sign(None, claims).await
     }
 
     /// The issuer every token this key signs names: the deployment's origin.
@@ -293,8 +450,12 @@ impl SecurityTokenIssuer {
     /// # Errors
     ///
     /// Returns an error if serialization or signing fails.
-    pub fn sign_typed<T: serde::Serialize>(&self, typ: &str, claims: &T) -> Result<String> {
-        self.key.sign(Some(typ), claims)
+    pub async fn sign_typed<T: serde::Serialize + Sync>(
+        &self,
+        typ: &str,
+        claims: &T,
+    ) -> Result<String> {
+        self.key.sign(Some(typ), claims).await
     }
 }
 
@@ -305,9 +466,8 @@ mod tests {
     /// The JWKS roll, step 2: every SEAL security token names its key by
     /// `kid`, the RFC 7638 thumbprint of the public key, and the JWKS the
     /// gateway and Carbon Forge read publishes that key under that `kid`.
-    #[test]
-    fn an_issued_token_names_its_key_by_kid_and_the_jwks_publishes_it() {
-        use base64::Engine as _;
+    #[tokio::test]
+    async fn an_issued_token_names_its_key_by_kid_and_the_jwks_publishes_it() {
         use sha2::Digest as _;
         let issuer = SecurityTokenIssuer::new(
             TEST_RSA_PRIVATE_PEM,
@@ -316,7 +476,7 @@ mod tests {
         )
         .expect("issuer");
         let mut claims = make_claims_single_aud(None, Some("aegis-agents"), 3600);
-        let token = issuer.issue(&mut claims).expect("token");
+        let token = issuer.issue(&mut claims).await.expect("token");
         let header = jsonwebtoken::decode_header(&token).expect("header");
 
         let jwks = issuer.jwks();
@@ -361,17 +521,18 @@ mod tests {
 
     /// `spec.seal` is live: every token names the configured audiences and
     /// lives the configured time from its issue, whatever the caller set.
-    #[test]
-    fn an_issued_token_names_the_configured_audiences_and_lives_the_configured_time() {
+    #[tokio::test]
+    async fn an_issued_token_names_the_configured_audiences_and_lives_the_configured_time() {
         let seal = SealConfig {
             audiences: vec!["aegis-agents".to_string(), "carbon-forge".to_string()],
             token_ttl_seconds: 120,
+            ..Default::default()
         };
         let issuer =
             SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "https://api.example.test", &seal)
                 .expect("issuer");
         let mut claims = make_claims_single_aud(None, Some("someone-else"), 3600);
-        let token = issuer.issue(&mut claims).expect("token");
+        let token = issuer.issue(&mut claims).await.expect("token");
 
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&["https://api.example.test"]);

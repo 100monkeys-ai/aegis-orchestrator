@@ -47,6 +47,7 @@ pub mod policy_engine;
 pub mod service;
 pub mod session_repository;
 pub mod signature;
+pub mod signing_key;
 pub mod worker_calls;
 
 pub use attestation::{AttestationRequest, AttestationResponse, AttestationService};

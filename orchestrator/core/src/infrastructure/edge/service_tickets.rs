@@ -142,7 +142,7 @@ impl RunTickets {
         &self.hosts
     }
 
-    pub fn issue(&self, ticket: Ticket) -> anyhow::Result<String> {
+    pub async fn issue(&self, ticket: Ticket) -> anyhow::Result<String> {
         let now = chrono::Utc::now().timestamp();
         let claims = TicketClaims {
             iss: self.issuer.issuer().to_string(),
@@ -154,7 +154,7 @@ impl RunTickets {
             run: ticket.run,
             member: ticket.member,
         };
-        self.issuer.sign_typed(EDGE_RUN_TICKET_TYP, &claims)
+        self.issuer.sign_typed(EDGE_RUN_TICKET_TYP, &claims).await
     }
 
     /// What `ticket` says, when this cluster signed it, `signature` is its

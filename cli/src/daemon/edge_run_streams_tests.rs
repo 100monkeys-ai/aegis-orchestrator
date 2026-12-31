@@ -243,7 +243,8 @@ impl Member {
             run: Uuid::new_v4(),
             member,
         });
-        let ticket = ticket.expect("a ticket");
+        // The key is held here, so it signs at once.
+        let ticket = futures::executor::block_on(ticket).expect("a ticket");
         let signature = key.sign(&ticket_to_sign(&ticket)).to_bytes().to_vec();
         let hello = wire::Hello { ticket, signature };
         wire::FromEdge {

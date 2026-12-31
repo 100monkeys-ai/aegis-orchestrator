@@ -18,10 +18,11 @@ use aegis_orchestrator_core::infrastructure::edge::command_seal::EDGE_COMMAND_TY
 use aegis_orchestrator_core::infrastructure::edge::edge_runs::{FromEdge, ToEdge};
 use aegis_orchestrator_core::infrastructure::edge::run_network_mux::{Act, Frame, Socket};
 use aegis_orchestrator_core::infrastructure::edge::runs_orders::{
-    order_args, ticket_to_sign, EdgeRunOrder, OrderReader, USED_ORDERS_FILE,
+    self, ticket_to_sign, EdgeRunOrder, OrderReader, USED_ORDERS_FILE,
 };
 use aegis_orchestrator_core::infrastructure::network_layer::forwarder::Listen;
 use aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer;
+use futures::executor::block_on;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -39,6 +40,15 @@ fn orchestrator() -> (SecurityTokenIssuer, String) {
     let mut pinned = issuer.jwks();
     pinned["iss"] = json!("https://c.example");
     (issuer, pinned.to_string())
+}
+
+/// [`runs_orders::order_args`] with a key held here, which signs at once.
+fn order_args(
+    issuer: &SecurityTokenIssuer,
+    node_id: &str,
+    order: EdgeRunOrder,
+) -> anyhow::Result<serde_json::Value> {
+    block_on(runs_orders::order_args(issuer, node_id, order))
 }
 
 /// The reader of a daemon that starts now on the state directory `dir`, which
@@ -187,9 +197,7 @@ fn no_word_about_an_order_holds_its_secrets() {
         "iat": now, "exp": now + 60, "jti": Uuid::new_v4(),
         "order": { "stop": { "step": "s3cret" } },
     });
-    let signed = issuer
-        .sign_typed("aegis-edge-run-order+jwt", &claims)
-        .unwrap();
+    let signed = block_on(issuer.sign_typed("aegis-edge-run-order+jwt", &claims)).unwrap();
     let args = json!({ "order": signed });
     let dir = tempfile::tempdir().unwrap();
     let refused = reader(dir.path()).read(Some(&pinned), "edge-1", &args);
@@ -222,14 +230,12 @@ fn an_order_nobody_signed_for_this_host_is_refused() {
     };
     // Signed by the same key, as something else.
     let command = claims(json!({ "close": { "run": run } }));
-    let signed = issuer.sign_typed(EDGE_COMMAND_TYP, &command).unwrap();
+    let signed = block_on(issuer.sign_typed(EDGE_COMMAND_TYP, &command)).unwrap();
     let refused = host.read(Some(&pinned), "edge-1", &json!({ "order": signed }));
     assert!(refused.unwrap_err().contains("typ"));
     // Signed as an order, with more than this build knows.
     let newer = claims(json!({ "close": { "run": run, "keep_volume": true } }));
-    let signed = issuer
-        .sign_typed("aegis-edge-run-order+jwt", &newer)
-        .unwrap();
+    let signed = block_on(issuer.sign_typed("aegis-edge-run-order+jwt", &newer)).unwrap();
     let refused = host.read(Some(&pinned), "edge-1", &json!({ "order": signed }));
     assert!(refused.unwrap_err().contains("cannot read"));
     // None of these used the order up.

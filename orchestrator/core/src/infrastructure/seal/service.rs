@@ -495,7 +495,7 @@ impl ServiceAttest {
 
     /// Attest the caller presenting `peer_certificate` (DER) with the
     /// `Seal-Envelope` header `envelope` over `body`, received at `now`.
-    pub fn attest(
+    pub async fn attest(
         &self,
         peer_certificate: Option<&[u8]>,
         envelope: Option<&str>,
@@ -581,6 +581,7 @@ impl ServiceAttest {
         let token = self
             .issuer
             .sign_typed(SERVICE_TOKEN_TYP, &claims)
+            .await
             .map_err(|e| AttestRefusal::Internal(e.to_string()))?;
         tracing::info!(
             sub = claims.sub,
@@ -634,6 +635,7 @@ async fn handle_attest(
         .map_err(|_| AttestRefusal::BadRequest("the body is too large".into()))?;
     attest
         .attest(end_entity, envelope, path, &body, (attest.clock)())
+        .await
         .map(axum::Json)
         .inspect_err(|refusal| match refusal {
             AttestRefusal::Unauthenticated(_) | AttestRefusal::Internal(_) => {

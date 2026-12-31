@@ -2564,37 +2564,21 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     });
 
     // Token Issuer — create early so it can be shared with both ExecutionService and AttestationService (ADR-088 §A8).
-    // AEGIS_SEAL_PRIVATE_KEY must be set to a PEM-encoded RSA private key.
-    let private_key_for_issuer = std::env::var("AEGIS_SEAL_PRIVATE_KEY").map_err(|_| {
-        anyhow::anyhow!(
-            "SEAL private key not configured: set AEGIS_SEAL_PRIVATE_KEY \
-             (PEM-encoded RSA private key)"
-        )
-    })?;
-    let private_key_for_issuer = normalize_seal_private_key(&private_key_for_issuer);
-    let seal_issuer =
-        aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer::new(
-            &private_key_for_issuer,
-            &seal_token_issuer_name(&config.spec)?,
+    // Its key is the environment's or OpenBao's, as spec.seal.vault_key says
+    // (zaru ITEM-1553).
+    let seal_issuer = Arc::new(
+        aegis_orchestrator_core::infrastructure::seal::signing_key::open_issuer(
             &config.spec.seal.clone().unwrap_or_default(),
+            &seal_token_issuer_name(&config.spec)?,
+            &aegis_orchestrator_core::infrastructure::seal::signing_key::EnvironmentKeys {
+                current: optional_seal_private_key("AEGIS_SEAL_PRIVATE_KEY"),
+                next: optional_seal_private_key("AEGIS_SEAL_NEXT_PRIVATE_KEY"),
+                previous: optional_seal_private_key("AEGIS_SEAL_PREVIOUS_PRIVATE_KEY"),
+            },
+            secrets_manager.seal_transit(),
         )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to initialize SEAL token issuer from AEGIS_SEAL_PRIVATE_KEY: {e}"
-            )
-        })?
-        // zaru ITEM-2138: set one of these only while the key is being changed.
-        .with_key_beside(
-            optional_seal_private_key("AEGIS_SEAL_NEXT_PRIVATE_KEY").as_deref(),
-            optional_seal_private_key("AEGIS_SEAL_PREVIOUS_PRIVATE_KEY").as_deref(),
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to read AEGIS_SEAL_NEXT_PRIVATE_KEY or \
-                 AEGIS_SEAL_PREVIOUS_PRIVATE_KEY: {e}"
-            )
-        })?;
-    let seal_issuer = Arc::new(seal_issuer);
+        .await?,
+    );
     // zaru ITEM-1463: the orchestrator signs its calls to the temporal
     // worker as role orchestrator for the audience temporal-worker.
     worker_call_signer.set(WorkerCallSigner::new(seal_issuer.clone()));

@@ -1761,8 +1761,9 @@ fn default_secret_backend_secret_id_env_var() -> String {
 /// SEAL protocol configuration (ADR-035 §6): the audiences and lifetime of
 /// the SecurityTokens the orchestrator issues.
 ///
-/// The token issuer is `spec.workload_identity.api_origin`, and the signing
-/// key is the `AEGIS_SEAL_PRIVATE_KEY` secret from the environment.
+/// The token issuer is `spec.workload_identity.api_origin`. The signing key
+/// is the `AEGIS_SEAL_PRIVATE_KEY` secret from the environment, unless
+/// [`Self::vault_key`] is set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealConfig {
@@ -1773,6 +1774,26 @@ pub struct SealConfig {
     /// seconds. Default: 3600 (1 hour).
     #[serde(default = "default_seal_token_ttl")]
     pub token_ttl_seconds: u64,
+    /// How far the signing key has moved into OpenBao. Left out, OpenBao's
+    /// key is not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_key: Option<SealVaultKey>,
+}
+
+/// The steps by which the SEAL signing key moves from the environment into
+/// OpenBao (zaru ITEM-1553), in their order. Every orchestrator of a
+/// deployment takes a step before any takes the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SealVaultKey {
+    /// `AEGIS_SEAL_PRIVATE_KEY` signs. OpenBao's key is published beside it,
+    /// so receivers know it before it is used.
+    Announced,
+    /// OpenBao's key signs. The key in `AEGIS_SEAL_PRIVATE_KEY` is still
+    /// published, and signs only the statement that names both keys.
+    Signing,
+    /// OpenBao's key alone. `AEGIS_SEAL_PRIVATE_KEY` must be gone.
+    Only,
 }
 
 impl Default for SealConfig {
@@ -1780,6 +1801,7 @@ impl Default for SealConfig {
         Self {
             audiences: default_seal_audiences(),
             token_ttl_seconds: default_seal_token_ttl(),
+            vault_key: None,
         }
     }
 }
@@ -6666,6 +6688,23 @@ goals:
                 .expect_err("spec.seal naming a key that takes no effect");
             assert!(err.to_string().contains(removed), "{err}");
         }
+    }
+
+    /// The place of the signing key is one of three steps, and no other word
+    /// is taken for one.
+    #[test]
+    fn a_seal_block_names_how_far_its_key_has_moved_into_the_vault() {
+        let read = |block| serde_json::from_value::<SealConfig>(block);
+        assert_eq!(read(serde_json::json!({})).unwrap().vault_key, None);
+        for (word, step) in [
+            ("announced", SealVaultKey::Announced),
+            ("signing", SealVaultKey::Signing),
+            ("only", SealVaultKey::Only),
+        ] {
+            let seal = read(serde_json::json!({ "vault_key": word })).unwrap();
+            assert_eq!(seal.vault_key, Some(step));
+        }
+        assert!(read(serde_json::json!({ "vault_key": "on" })).is_err());
     }
 
     #[test]

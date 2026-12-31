@@ -160,6 +160,7 @@ mod tests {
         };
         EdgeCommandSigner::new(Arc::new(issuer))
             .seal(&mut command, "n-1")
+            .await
             .unwrap();
 
         let (keys, source) = relay(Some(published));
@@ -178,7 +179,7 @@ mod tests {
     async fn a_relay_passes_on_the_key_statement_core_publishes() {
         let pem = command_seal::tests::pem();
         let issuer = SecurityTokenIssuer::new(&pem, ISSUER, &SealConfig::default()).unwrap();
-        let mut published = issuer.published_jwks(1_800_000_000).unwrap();
+        let mut published = issuer.published_jwks(1_800_000_000).await.unwrap();
         let (keys, source) = relay(Some(serde_json::to_vec(&published).unwrap()));
         let statement = published["aegis_key_statement"].take();
         assert_eq!(keys.statement().await.unwrap().as_deref(), statement.as_str());

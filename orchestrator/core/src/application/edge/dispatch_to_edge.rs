@@ -73,27 +73,37 @@ struct Unanswered {
 }
 
 impl Unanswered {
-    /// The sealed cancel of this command. `None` when it cannot be sealed:
+    /// Seals the cancel of this command and sends it, on a task of its own:
+    /// neither a drop nor a caller past its deadline waits for the seal or
+    /// for room on the stream. A cancel that cannot be sealed is not sent:
     /// the edge acts on no other (ADR-167 D1).
-    fn cancel(&self) -> Option<EdgeCommand> {
-        let sealed = self
-            .signer
-            .as_ref()?
-            .cancel(&self.command_id.to_string(), &self.node_id.to_string());
-        match sealed {
-            Ok(cancel) => Some(EdgeCommand {
-                command: Some(OutCmd::Cancel(cancel)),
-            }),
-            Err(e) => {
-                tracing::error!(
-                    node_id = %self.node_id,
-                    command_id = %self.command_id,
+    fn send_cancel(&self) {
+        let (Some(signer), Ok(runtime)) =
+            (self.signer.clone(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let to_edge = self.to_edge.clone();
+        let (command_id, node_id) = (self.command_id, self.node_id);
+        runtime.spawn(async move {
+            let sealed = signer
+                .cancel(&command_id.to_string(), &node_id.to_string())
+                .await;
+            match sealed {
+                Ok(cancel) => {
+                    let cancel = EdgeCommand {
+                        command: Some(OutCmd::Cancel(cancel)),
+                    };
+                    let _ = to_edge.send(cancel).await;
+                }
+                Err(e) => tracing::error!(
+                    %node_id,
+                    %command_id,
                     error = %e,
                     "could not seal the cancel of an edge command; it was not sent"
-                );
-                None
+                ),
             }
-        }
+        });
     }
 }
 
@@ -104,18 +114,9 @@ impl Drop for Unanswered {
         }
         self.pending
             .fail(&self.command_id, EdgeRouterError::EdgeDisconnected);
-        if !self.stop_if_abandoned {
-            return;
+        if self.stop_if_abandoned {
+            self.send_cancel();
         }
-        // A drop cannot wait for room on the stream, so a task does.
-        let (Some(cancel), Ok(runtime)) = (self.cancel(), tokio::runtime::Handle::try_current())
-        else {
-            return;
-        };
-        let to_edge = self.to_edge.clone();
-        runtime.spawn(async move {
-            let _ = to_edge.send(cancel).await;
-        });
     }
 }
 
@@ -339,7 +340,7 @@ impl DispatchToEdgeService {
         match self.signer.get() {
             _ if from_peer => {}
             Some(signer) => {
-                if let Err(e) = signer.seal(&mut invoke, &req.node_id.to_string()) {
+                if let Err(e) = signer.seal(&mut invoke, &req.node_id.to_string()).await {
                     tracing::error!(
                         node_id = %req.node_id,
                         error = %e,
@@ -395,9 +396,7 @@ impl DispatchToEdgeService {
             Ok(Err(_)) => Err(EdgeRouterError::EdgeDisconnected),
             Err(_) => {
                 // Timeout — best-effort cancel.
-                if let Some(cancel) = call.cancel() {
-                    let _ = sender.send(cancel).await;
-                }
+                call.send_cancel();
                 pending.fail(&command_id, EdgeRouterError::Timeout(req.deadline));
                 Err(EdgeRouterError::Timeout(req.deadline))
             }

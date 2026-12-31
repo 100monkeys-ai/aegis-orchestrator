@@ -14824,7 +14824,7 @@ impl StandardExecutionService {
                 tenant_id: Some(tenant_id.as_str().to_string()),
             };
 
-            match token_issuer.issue(&mut claims) {
+            match token_issuer.issue(&mut claims).await {
                 Ok(token) => {
                     // 3. The gateway's session
                     // Derive allowed_tool_patterns from the agent manifest's spec.tools.

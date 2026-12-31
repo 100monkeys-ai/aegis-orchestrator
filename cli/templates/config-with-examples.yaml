@@ -571,6 +571,10 @@ spec:
   # seal:
   #   audiences: ["aegis-agents"]
   #   token_ttl_seconds: 3600
+  #   # Where OpenBao keeps the signing key (Transit key seal-root-key), the
+  #   # step its move has reached: announced, signing, only. Every
+  #   # orchestrator takes a step before any takes the next.
+  #   vault_key: announced
 
   # --------------------------------------------------------------------------
   # Cluster / Multi-Node Topology (Optional)

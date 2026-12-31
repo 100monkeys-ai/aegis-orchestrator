@@ -76,6 +76,7 @@ impl SealedEdgeOrders {
             return Err("it was enrolled anew since the run was placed on it".to_string());
         }
         let args = order_args(&self.issuer, &node_id.to_string(), order)
+            .await
             .map_err(|e| format!("the order could not be signed: {e}"))?;
         // The tenant of the enrolment: whether the run may use the host was
         // decided when it was placed.
@@ -116,7 +117,8 @@ impl EdgeHostOrders for SealedEdgeOrders {
             run: order.run,
             member: self.me,
         };
-        let ticket = self.tickets.issue(ticket).map_err(|e| e.to_string())?;
+        let ticket = self.tickets.issue(ticket).await;
+        let ticket = ticket.map_err(|e| e.to_string())?;
         let order = order.clone();
         let run = order.run;
         let order = EdgeRunOrder::Open { order, ticket };

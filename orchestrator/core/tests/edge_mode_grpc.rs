@@ -2230,7 +2230,10 @@ mod key_statement_in_answers {
             Ok(self.0.pinned_keys_document())
         }
         async fn statement(&self) -> anyhow::Result<Option<String>> {
-            self.0.key_statement(Utc::now().timestamp()).map(Some)
+            self.0
+                .key_statement(Utc::now().timestamp())
+                .await
+                .map(Some)
         }
     }
 

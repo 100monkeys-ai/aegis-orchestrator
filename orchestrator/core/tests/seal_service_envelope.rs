@@ -100,9 +100,25 @@ async fn worker_token(issuer: &Arc<SecurityTokenIssuer>) -> String {
             &body,
             NOW,
         )
+        .await
         .unwrap()
         .service_token
         .expose_owned()
+}
+
+/// [`ServiceAttest::attest`] with a key held here, which signs at once.
+fn attest_now(
+    attest: &ServiceAttest,
+    certificate: Option<&[u8]>,
+    envelope: Option<&str>,
+    path: &str,
+    body: &[u8],
+    now: i64,
+) -> Result<
+    aegis_orchestrator_core::infrastructure::seal::service::ServiceAttestResponse,
+    AttestRefusal,
+> {
+    futures::executor::block_on(attest.attest(certificate, envelope, path, body, now))
 }
 
 fn publish_message() -> Vec<u8> {
@@ -344,7 +360,8 @@ async fn the_attestation_takes_identity_from_the_certificate_and_audiences_by_ro
     let attest = ServiceAttest::new(issuer.clone(), default_service_roles());
     let key = worker_key();
     let attest_with = |body: &[u8], now: i64| {
-        attest.attest(
+        attest_now(
+            &attest,
             Some(&worker.certificate.der),
             Some(&possession(&key, body, now)),
             SERVICE_ATTEST_PATH,
@@ -427,15 +444,24 @@ async fn the_attestation_refuses_an_unknown_caller_and_a_bad_proof() {
             "{result:?}"
         )
     };
-    unauthenticated(attest.attest(None, Some(&proof), SERVICE_ATTEST_PATH, &body, NOW));
-    unauthenticated(attest.attest(
+    unauthenticated(attest_now(
+        &attest,
+        None,
+        Some(&proof),
+        SERVICE_ATTEST_PATH,
+        &body,
+        NOW,
+    ));
+    unauthenticated(attest_now(
+        &attest,
         Some(&orchestrator.certificate.der),
         Some(&proof),
         SERVICE_ATTEST_PATH,
         &body,
         NOW,
     ));
-    unauthenticated(attest.attest(
+    unauthenticated(attest_now(
+        &attest,
         Some(&worker.certificate.der),
         None,
         SERVICE_ATTEST_PATH,
@@ -455,7 +481,8 @@ async fn the_attestation_refuses_an_unknown_caller_and_a_bad_proof() {
         NOW,
     )
     .unwrap();
-    unauthenticated(attest.attest(
+    unauthenticated(attest_now(
+        &attest,
         Some(&worker.certificate.der),
         Some(&with_token.to_header()),
         SERVICE_ATTEST_PATH,
@@ -471,14 +498,16 @@ async fn the_attestation_refuses_an_unknown_caller_and_a_bad_proof() {
     ))
     .unwrap()
     .public_key;
-    unauthenticated(attest.attest(
+    unauthenticated(attest_now(
+        &attest,
         Some(&worker.certificate.der),
         Some(&forged.to_header()),
         SERVICE_ATTEST_PATH,
         &body,
         NOW + 1,
     ));
-    unauthenticated(attest.attest(
+    unauthenticated(attest_now(
+        &attest,
         Some(&worker.certificate.der),
         Some(&possession(&worker_key(), &body, NOW - 31)),
         SERVICE_ATTEST_PATH,

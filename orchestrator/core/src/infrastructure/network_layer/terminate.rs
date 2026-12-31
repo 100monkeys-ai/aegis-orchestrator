@@ -218,14 +218,26 @@ pub struct RunAttestationClaims {
 
 /// Signs a run's attestation. The key stays with the signer: the network
 /// layer holds only what was signed, and a container neither.
+#[async_trait::async_trait]
 pub trait RunAttestor: Send + Sync {
     /// The attestation of `run` of `tenant_id` for `audience`, as a compact
     /// JWS.
-    fn attest(&self, tenant_id: &str, run: uuid::Uuid, audience: &str) -> Result<String, String>;
+    async fn attest(
+        &self,
+        tenant_id: &str,
+        run: uuid::Uuid,
+        audience: &str,
+    ) -> Result<String, String>;
 }
 
+#[async_trait::async_trait]
 impl RunAttestor for crate::infrastructure::seal::signature::SecurityTokenIssuer {
-    fn attest(&self, tenant_id: &str, run: uuid::Uuid, audience: &str) -> Result<String, String> {
+    async fn attest(
+        &self,
+        tenant_id: &str,
+        run: uuid::Uuid,
+        audience: &str,
+    ) -> Result<String, String> {
         let now = chrono::Utc::now().timestamp();
         let claims = RunAttestationClaims {
             iss: self.issuer().to_string(),
@@ -237,6 +249,7 @@ impl RunAttestor for crate::infrastructure::seal::signature::SecurityTokenIssuer
             exec_id: run.to_string(),
         };
         self.sign_typed(RUN_ATTESTATION_TYP, &claims)
+            .await
             .map_err(|e| e.to_string())
     }
 }
@@ -647,6 +660,7 @@ impl Requests {
             let token = attest
                 .signer
                 .attest(&attest.tenant_id, attest.execution_id, &audience)
+                .await
                 .map_err(|e| unsigned(&e))?;
             let mut value = HeaderValue::from_str(&token)
                 .map_err(|_| unsigned("it does not fit in a header"))?;

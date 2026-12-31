@@ -109,7 +109,7 @@ struct OrderClaims<O> {
 }
 
 /// The arguments of the command that gives `order` to the edge `node_id`.
-pub fn order_args(
+pub async fn order_args(
     issuer: &SecurityTokenIssuer,
     node_id: &str,
     order: EdgeRunOrder,
@@ -123,7 +123,7 @@ pub fn order_args(
         jti: Uuid::new_v4(),
         order,
     };
-    let signed = issuer.sign_typed(EDGE_RUN_ORDER_TYP, &claims)?;
+    let signed = issuer.sign_typed(EDGE_RUN_ORDER_TYP, &claims).await?;
     Ok(serde_json::json!({ ORDER_ARG: signed }))
 }
 

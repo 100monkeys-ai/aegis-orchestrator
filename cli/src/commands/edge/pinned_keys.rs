@@ -481,7 +481,7 @@ mod tests {
             (CONTROLLER_KEYS_METADATA, signer.pinned_keys_metadata()),
             (
                 CONTROLLER_KEY_STATEMENT_METADATA,
-                signer.key_statement(now).unwrap(),
+                futures::executor::block_on(signer.key_statement(now)).unwrap(),
             ),
         ] {
             metadata.insert(name, value.parse().unwrap());
@@ -623,16 +623,14 @@ mod tests {
     fn a_refused_statement_leaves_the_keys_as_they_are() {
         let stranger = statement(core(2, None, None), NOW + 10);
         let good = statement(core(0, Some(1), None), NOW + 10);
-        let endless = core(0, None, None)
-            .sign_typed(
-                KEY_STATEMENT_TYP,
-                &serde_json::json!({
-                    "iss": "https://c.example",
-                    "keys": core(0, Some(1), None).jwks()["keys"],
-                    "iat": NOW + 10,
-                }),
-            )
-            .unwrap();
+        let endless = serde_json::json!({
+            "iss": "https://c.example",
+            "keys": core(0, Some(1), None).jwks()["keys"],
+            "iat": NOW + 10,
+        });
+        let signer = core(0, None, None);
+        let endless =
+            futures::executor::block_on(signer.sign_typed(KEY_STATEMENT_TYP, &endless)).unwrap();
         let dir = enrolled(core(0, None, None), NOW);
         let document = read(&dir, CONTROLLER_KEYS_FILE);
         for refused in [stranger.as_str(), endless.as_str(), "", "a.b.c"] {

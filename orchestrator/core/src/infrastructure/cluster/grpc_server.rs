@@ -260,12 +260,16 @@ impl NodeClusterServiceHandler {
     async fn offer_statement<T: Send>(&self, response: &mut Response<T>) {
         let statement = match self.controller_keys.as_ref() {
             Some(keys) => keys.statement().await,
-            None => self
-                .edge_dispatch
-                .as_ref()
-                .and_then(|dispatch| dispatch.command_signer())
-                .map(|signer| signer.key_statement(chrono::Utc::now().timestamp()))
-                .transpose(),
+            None => {
+                let dispatch = self.edge_dispatch.as_ref();
+                match dispatch.and_then(|dispatch| dispatch.command_signer()) {
+                    Some(signer) => signer
+                        .key_statement(chrono::Utc::now().timestamp())
+                        .await
+                        .map(Some),
+                    None => Ok(None),
+                }
+            }
         };
         let value = statement.and_then(|statement| {
             Ok(statement

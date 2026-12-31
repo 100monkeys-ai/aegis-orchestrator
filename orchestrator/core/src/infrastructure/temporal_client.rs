@@ -486,7 +486,9 @@ pub async fn signed_worker_request(
         None => parsed.path().to_string(),
     };
     let body = body.unwrap_or_default();
-    let envelope = signer.envelope(method.as_str(), &path_and_query, &body)?;
+    let envelope = signer
+        .envelope(method.as_str(), &path_and_query, &body)
+        .await?;
     let mut request = http
         .request(method, parsed)
         .header(seal_protocol::HTTP_HEADER, envelope)

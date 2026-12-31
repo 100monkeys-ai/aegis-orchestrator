@@ -67,7 +67,7 @@ impl WorkerCallSigner {
 
     /// The `Seal-Envelope` header value for one call: `method`, the path
     /// with its query as the worker receives it, and the body bytes as sent.
-    pub fn envelope(
+    pub async fn envelope(
         &self,
         method: &str,
         path_and_query: &str,
@@ -87,7 +87,7 @@ impl WorkerCallSigner {
             exp: now + WORKER_CALL_TOKEN_TTL_SECONDS,
             jti: uuid::Uuid::new_v4().to_string(),
         };
-        let token = self.issuer.sign_typed(SERVICE_TOKEN_TYP, &claims)?;
+        let token = self.issuer.sign_typed(SERVICE_TOKEN_TYP, &claims).await?;
         let envelope = ServiceEnvelope::sign(
             &self.key,
             SignedRequest {

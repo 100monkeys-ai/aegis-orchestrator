@@ -276,15 +276,19 @@ pub struct MintAttestationClaims {
     pub pipeline_run: Option<String>,
 }
 
+#[async_trait]
 pub trait SecurityTokenIssuerPort: Send + Sync {
-    fn issue(&self, claims: &mut AttestationTokenClaims) -> anyhow::Result<String>;
+    async fn issue(&self, claims: &mut AttestationTokenClaims) -> anyhow::Result<String>;
 
     /// Sign `claims` as a SEAL mint attestation with the key that signs SEAL
     /// security tokens: header `typ` [`MINT_ATTESTATION_TYP`] and the key's
     /// `kid`. Sets `iss` to the SEAL issuer, `iat` to now and `exp` to
     /// [`MINT_ATTESTATION_LIFETIME_SECONDS`] later; the caller reads them
     /// back.
-    fn sign_mint_attestation(&self, claims: &mut MintAttestationClaims) -> anyhow::Result<String>;
+    async fn sign_mint_attestation(
+        &self,
+        claims: &mut MintAttestationClaims,
+    ) -> anyhow::Result<String>;
 }
 
 /// Port for verifying that a container is currently running.

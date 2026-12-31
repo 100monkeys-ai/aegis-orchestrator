@@ -274,7 +274,9 @@ mod tests {
             state_dir: dir.path().to_path_buf(),
         };
         let step = Uuid::new_v4();
-        let args = order_args(&issuer, "edge-1", EdgeRunOrder::Stop { step }).unwrap();
+        let args = order_args(&issuer, "edge-1", EdgeRunOrder::Stop { step })
+            .await
+            .unwrap();
         assert!(runner.obey("edge-1", &args).await.is_err());
         assert!(stops.0.lock().is_empty());
 
@@ -293,15 +295,21 @@ mod tests {
             last: true,
             files: Vec::new(),
         };
-        let args = order_args(&issuer, "edge-1", EdgeRunOrder::Files { part }).unwrap();
+        let args = order_args(&issuer, "edge-1", EdgeRunOrder::Files { part })
+            .await
+            .unwrap();
         let refused = runner.obey("edge-1", &args).await.unwrap_err();
         assert!(refused.contains("has no run"), "{refused}");
 
         // A host that drains ends what it has and takes nothing new.
-        let args = order_args(&issuer, "edge-1", EdgeRunOrder::Stop { step }).unwrap();
+        let args = order_args(&issuer, "edge-1", EdgeRunOrder::Stop { step })
+            .await
+            .unwrap();
         assert_eq!(runner.obey_draining("edge-1", &args).await, Ok(()));
         assert_eq!(*stops.0.lock(), [step, step]);
-        let args = order_args(&issuer, "edge-1", open_order(Uuid::new_v4())).unwrap();
+        let args = order_args(&issuer, "edge-1", open_order(Uuid::new_v4()))
+            .await
+            .unwrap();
         let refused = runner.obey_draining("edge-1", &args).await.unwrap_err();
         assert!(refused.contains("draining"), "{refused}");
     }
@@ -406,7 +414,9 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
-        let args = order_args(&issuer, "edge-1", open_order(run)).unwrap();
+        let args = order_args(&issuer, "edge-1", open_order(run))
+            .await
+            .unwrap();
         assert_eq!(runner.obey("edge-1", &args).await, Ok(()));
         let _sidecar = sidecar.await.unwrap();
         let asked = asked.lock().clone();

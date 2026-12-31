@@ -974,6 +974,42 @@ impl crate::infrastructure::platform_tls::ca::TransitSigning for OpenBaoSecretSt
     }
 }
 
+/// The SEAL signing key (zaru ITEM-1553): its public half and RS256
+/// signatures, through this store's OpenBao client.
+#[async_trait]
+impl crate::infrastructure::seal::signing_key::SealTransit for OpenBaoSecretStore {
+    async fn rsa_public_key(&self, key: &str, version: u64) -> Result<String, String> {
+        use vaultrs::api::transit::responses::ReadKeyData;
+        let client = self.client.read().await;
+        let read = vaultrs::transit::key::read(&*client, "transit", key)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ReadKeyData::Asymmetric(mut versions) = read.keys else {
+            return Err(format!("{key} is not an asymmetric key"));
+        };
+        versions
+            .remove(&version.to_string())
+            .map(|entry| entry.public_key)
+            .ok_or_else(|| format!("{key} has no version {version}"))
+    }
+
+    async fn rs256_sign(&self, key: &str, version: u64, data: &[u8]) -> Result<String, String> {
+        use vaultrs::api::transit::requests::SignDataRequestBuilder;
+        use vaultrs::api::transit::{HashAlgorithm, SignatureAlgorithm};
+        let client = self.client.read().await;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+        let mut options = SignDataRequestBuilder::default();
+        options
+            .key_version(version)
+            .hash_algorithm(HashAlgorithm::Sha2_256)
+            .signature_algorithm(SignatureAlgorithm::Pkcs1v15);
+        vaultrs::transit::data::sign(&*client, "transit", key, &encoded, Some(&mut options))
+            .await
+            .map(|signed| signed.signature)
+            .map_err(|e| e.to_string())
+    }
+}
+
 #[async_trait]
 impl SecretStore for TestSecretStore {
     async fn read(
@@ -1219,6 +1255,16 @@ impl SecretsManager {
         self.transit
             .clone()
             .map(|store| store as Arc<dyn crate::infrastructure::platform_tls::ca::TransitSigning>)
+    }
+
+    /// The OpenBao behind this manager, as the signer of SEAL tokens; none
+    /// when the store is not OpenBao.
+    pub fn seal_transit(
+        &self,
+    ) -> Option<Arc<dyn crate::infrastructure::seal::signing_key::SealTransit>> {
+        self.transit
+            .clone()
+            .map(|store| store as Arc<dyn crate::infrastructure::seal::signing_key::SealTransit>)
     }
 
     /// Returns a reference-counted handle to the underlying `SecretStore`.
@@ -2904,6 +2950,52 @@ mod tests {
             opened,
             vec![b"first".to_vec(), b"second".to_vec(), b"third".to_vec()]
         );
+    }
+
+    // -- The SEAL signing key --
+
+    /// The request names the version and the RS256 scheme: for an RSA key
+    /// OpenBao would otherwise sign with PSS, which no receiver takes.
+    #[tokio::test]
+    async fn a_seal_signature_is_asked_of_one_version_as_pkcs1v15_with_sha256() {
+        use crate::infrastructure::seal::signing_key::SealTransit;
+        let mut server = mockito::Server::new_async().await;
+        let sign = server
+            .mock("POST", "/v1/transit/sign/seal-root-key")
+            .match_header("x-vault-token", "test-token")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "input": b64("header.claims"),
+                "key_version": 1,
+                "hash_algorithm": "sha2-256",
+                "signature_algorithm": "pkcs1v15",
+            })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "request_id": "r-1",
+                    "lease_id": "",
+                    "lease_duration": 0,
+                    "renewable": false,
+                    "data": {"signature": "vault:v1:c2ln"},
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let store = openbao_at(&server.url());
+
+        let answer = store.rs256_sign("seal-root-key", 1, b"header.claims").await;
+
+        sign.assert_async().await;
+        assert_eq!(answer.as_deref(), Ok("vault:v1:c2ln"));
+    }
+
+    /// Only an OpenBao signs SEAL tokens: the in-memory store is no signer.
+    #[test]
+    fn the_in_memory_store_offers_no_seal_signer() {
+        assert!(test_manager().seal_transit().is_none());
     }
 
     /// A ciphertext Transit refuses inside a batch fails the whole call, as
