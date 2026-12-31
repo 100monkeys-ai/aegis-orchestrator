@@ -142,10 +142,24 @@ pub const CARBON_FORGE_ACTION_TOOLS: &[(ActionName, &[&str])] = &[
     // drift step reads the lane's report, and the landing reads it again for
     // the person's gate before it lands.
     (ActionName::DriftReport, &["symbols.drift"]),
-    (ActionName::TreeLand, &["symbols.drift", "lanes.land"]),
+    // ITEM-370: the landing reads its lane for the card before it lands.
+    (
+        ActionName::TreeLand,
+        &["symbols.drift", "lanes.get", "lanes.land"],
+    ),
     (ActionName::TreeCut, &["snapshots.cut"]),
     (ActionName::ArchiveRender, &["archives.render"]),
-    (ActionName::ArchivePush, &["archives.push"]),
+    // ITEM-370: the push reads what the archive holds, and where it goes,
+    // for the card and again before it is sent.
+    (
+        ActionName::ArchivePush,
+        &[
+            "cuts.list",
+            "trees.get",
+            "archives.deploy_status",
+            "archives.push",
+        ],
+    ),
     (ActionName::ArchiveDeployWait, &["archives.deploy_status"]),
     // Carbon Forge ADR-0228 D2: an alert raised or resolved in the run's
     // workspace, admitted there only for an execution whose attestation
@@ -1159,6 +1173,7 @@ mod tests {
             "blobs.upload_begin",
             "blobs.upload_part",
             "blobs.upload_complete",
+            "lanes.get",
             "lanes.land",
             "snapshots.cut",
             "symbols.drift",
@@ -1177,6 +1192,8 @@ mod tests {
             "archives.render",
             "archives.push",
             "archives.deploy_status",
+            "cuts.list",
+            "trees.get",
         ]
         .into();
         assert_eq!(

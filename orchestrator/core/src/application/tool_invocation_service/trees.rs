@@ -44,6 +44,7 @@ use super::tree_links::{LinkFailure, TreeLinks};
 use super::ToolInvocationService;
 use crate::application::git_repo_service::{RepositoryActionAnswer, RepositoryActionError};
 use crate::application::nfs_gateway::VolumeRegistration;
+use crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED;
 use crate::domain::execution::{ExecutionContexts, ExecutionId, CONTEXTS_INPUT_KEY};
 use crate::domain::execution_token::{
     issuer_grant_scope, ExecutionToken, ExecutionTokens, PipelineDispatch, RunWorkflow,
@@ -220,6 +221,98 @@ fn drift_at_gate(report: &Value) -> Value {
         "counts": drift_counts(report),
         "findings": findings,
     })
+}
+
+/// How many of a lane's patches, and of its files, the landing's card names;
+/// the rest are counted.
+const LANE_ROWS_AT_GATE: usize = 50;
+
+/// How many of the workspace's newest cuts are asked for the one the archive
+/// holds last. A cut covers the workspace, so the newest may be of no use to
+/// this tree's archive.
+const CUTS_READ_AT_GATE: usize = 10;
+
+/// What must still stand when an approved archive push is sent. What the
+/// remote has may move by itself and is not held.
+const PUSH_HELD: [&str; 4] = ["cut", "commit", "remote", "sends"];
+
+/// Who made a lane or a cut, by the user id Carbon Forge answers: the
+/// person of the run, or another by that id, for it answers no name.
+fn maker(id: Option<&Value>, person: Option<&str>) -> String {
+    match id.and_then(Value::as_str) {
+        Some(id) if Some(id) == person => "you".to_string(),
+        Some(id) => format!("Carbon Forge user {id}"),
+        None => "Carbon Forge does not say".to_string(),
+    }
+}
+
+/// A list as a card shows it: at most [`LANE_ROWS_AT_GATE`] of `rows`, and
+/// how many more there are.
+fn rows_at_gate(rows: &[String], between: &str) -> String {
+    let mut text = rows
+        .iter()
+        .take(LANE_ROWS_AT_GATE)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(between);
+    if rows.len() > LANE_ROWS_AT_GATE {
+        let more = rows.len() - LANE_ROWS_AT_GATE;
+        text.push_str(&format!("{between}and {more} more"));
+    }
+    text
+}
+
+/// The live patches of a lane as `lanes.get` answers it: each its number,
+/// what it changes and its intent; and the files they change in code trees,
+/// counted, each named once.
+fn lane_changes(lane: &Value) -> (String, String) {
+    let listed = |value: &Value, key: &str| -> Vec<Value> {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut patches = Vec::new();
+    let mut files = std::collections::BTreeSet::new();
+    for patch in listed(lane, "patches") {
+        if patch.get("status").and_then(Value::as_str) != Some("live") {
+            continue;
+        }
+        patches.push(format!(
+            "{}. {}: {}",
+            patch.get("sequence").cloned().unwrap_or_default(),
+            text(&patch, "path"),
+            text(&patch, "intent")
+        ));
+        let Some(delta) = patch.get("delta") else {
+            continue;
+        };
+        for change in listed(delta, "patches") {
+            files.insert(text(&change, "entry_path"));
+        }
+        for change in listed(delta, "upserts") {
+            files.insert(text(&change, "path"));
+        }
+        for path in listed(delta, "removals") {
+            let path = path
+                .as_str()
+                .map_or_else(|| text(&path, "path"), str::to_string);
+            files.insert(format!("{path} (removed)"));
+        }
+    }
+    let files: Vec<String> = files.into_iter().collect();
+    (
+        rows_at_gate(&patches, "\n"),
+        format!("{}: {}", files.len(), rows_at_gate(&files, ", ")),
+    )
 }
 
 /// How often the deploy wait reads `archives.deploy_status` (AEGIS ADR-149
@@ -2374,7 +2467,11 @@ impl ToolInvocationService {
             // `commit_sha`, its remote `git_ref`, whether it queued `branch`.
             "archive_push" => {
                 let execution_id = ExecutionId(run);
-                let arguments = json!({ "tree": tree.tree.path });
+                // ITEM-370: what is sent and where, for the person to read.
+                let arguments = match self.archive_at_gate(tenant_id, &tree).await {
+                    Ok(shown) => shown,
+                    Err(e) => return refused_or_failed(e, answer),
+                };
                 let pushed = match self
                     .land_at_gate(
                         tenant_id,
@@ -2496,12 +2593,14 @@ impl ToolInvocationService {
                     Ok(report) => drift_at_gate(&report),
                     Err(sentence) => json!({ "sentence": sentence }),
                 };
-                let arguments = json!({
-                    "tree": tree.tree.path,
-                    "lane": tree.tree.lane_of_run(run),
-                    "intent": message,
-                    "drift": drift,
-                });
+                // ITEM-370: the lane as it stands, for the person to read, and
+                // its composition, the only one the landing lands.
+                let mut arguments = match self.lane_at_gate(tenant_id, &tree).await {
+                    Ok(shown) => shown,
+                    Err(e) => return refused_or_failed(e, answer),
+                };
+                arguments["intent"] = json!(message);
+                arguments["drift"] = drift;
                 let landed = match self
                     .land_at_gate(
                         tenant_id,
@@ -2776,6 +2875,12 @@ impl ToolInvocationService {
                 SealSessionError::InvalidArguments("a landing needs its intent".to_string())
             })?;
         let lane = tree.tree.lane_of_run(tree.run);
+        let mut land = json!({ "label": lane, "intent": intent, "dry_run": false });
+        // ITEM-370: the composition its person read; Carbon Forge refuses the
+        // lane when it changed since.
+        if let Some(shown) = arguments.get("composition_hash") {
+            land["expected_composition_hash"] = shown.clone();
+        }
         match self
             .carbon_forge(
                 tree.run,
@@ -2783,7 +2888,7 @@ impl ToolInvocationService {
                 &tree.acting,
                 &tree.tree.workspace,
                 "lanes.land",
-                json!({ "label": lane, "intent": intent, "dry_run": false }),
+                land,
             )
             .await
         {
@@ -2811,6 +2916,130 @@ impl ToolInvocationService {
 }
 
 impl ToolInvocationService {
+    /// What landing the run's lane lands, as its person reads it (ITEM-370):
+    /// the lane, who made it, its patches and files, and its composition.
+    /// Carbon Forge names no author of a single patch.
+    async fn lane_at_gate(
+        &self,
+        tenant_id: &TenantId,
+        tree: &TreeOfRun,
+    ) -> Result<Value, SealSessionError> {
+        let label = tree.tree.lane_of_run(tree.run);
+        let lane = self
+            .carbon_forge(
+                tree.run,
+                tenant_id,
+                &tree.acting,
+                &tree.tree.workspace,
+                "lanes.get",
+                json!({ "label": label }),
+            )
+            .await?;
+        let composition = lane
+            .get("composition_hash")
+            .and_then(Value::as_str)
+            .filter(|hash| !hash.is_empty())
+            .ok_or_else(|| {
+                SealSessionError::InternalError(format!(
+                    "Carbon Forge's lanes.get of the lane '{label}' answered no composition_hash"
+                ))
+            })?;
+        let person = self.run_lane_owner(tenant_id, tree).await;
+        let (patches, files) = lane_changes(&lane);
+        Ok(json!({
+            "tree": tree.tree.path,
+            "lane": label,
+            "made_by": maker(lane.get("created_by"), person.as_deref()),
+            "patches": patches,
+            "files": files,
+            "composition_hash": composition,
+        }))
+    }
+
+    /// What pushing the archive of the run's tree sends, as its person reads
+    /// it (ITEM-370): the newest cut the archive holds, its commit, the
+    /// remote, and what goes there. Carbon Forge's push names no commit: it
+    /// sends the archive's `main` and tags as they then are.
+    async fn archive_at_gate(
+        &self,
+        tenant_id: &TenantId,
+        tree: &TreeOfRun,
+    ) -> Result<Value, SealSessionError> {
+        let read = |tool: &'static str, args: Value| {
+            self.carbon_forge(
+                tree.run,
+                tenant_id,
+                &tree.acting,
+                &tree.tree.workspace,
+                tool,
+                args,
+            )
+        };
+        let path = &tree.tree.path;
+        let cuts = read("cuts.list", json!({ "limit": CUTS_READ_AT_GATE })).await?;
+        let mut held = None;
+        let mut refused = None;
+        for cut in cuts
+            .get("cuts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let name = cut.get("name").and_then(Value::as_str).unwrap_or_default();
+            match read(
+                "archives.deploy_status",
+                json!({ "tree": path, "cut": name }),
+            )
+            .await
+            {
+                Ok(status) => {
+                    held = Some((name, cut, status));
+                    break;
+                }
+                // The archive does not hold this cut, or has no remote: the
+                // next one is asked, and the first refusal is the answer
+                // when none is held.
+                Err(e) if step_refusal(&e).is_some() => {
+                    refused.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let Some((name, cut, status)) = held else {
+            return Err(refused.unwrap_or_else(|| {
+                SealSessionError::InternalError(format!(
+                    "Carbon Forge answered no cut the archive of '{path}' could hold"
+                ))
+            }));
+        };
+        let of = |at: &str| status.pointer(at).and_then(Value::as_str);
+        let (Some(commit), Some(remote)) = (of("/commit_id"), of("/remote")) else {
+            return Err(SealSessionError::InternalError(format!(
+                "Carbon Forge's archives.deploy_status of the cut '{name}' named no commit or no remote"
+            )));
+        };
+        let entry = read("trees.get", json!({ "path_or_id": path, "limit": 1 })).await?;
+        let lanes = entry
+            .pointer("/archive_remote/lanes")
+            .and_then(Value::as_str)
+            .unwrap_or("off");
+        let mut sends = format!("main at {commit}, and the tag of every cut the archive holds");
+        if lanes != "off" {
+            sends.push_str("; also the open lanes, as branches, as they are when it runs");
+        }
+        let person = self.run_lane_owner(tenant_id, tree).await;
+        Ok(json!({
+            "tree": path,
+            "cut": name,
+            "cut_made": cut.get("created_at").cloned().unwrap_or_default(),
+            "made_by": maker(cut.get("created_by"), person.as_deref()),
+            "commit": commit,
+            "remote": remote,
+            "remote_has": of("/push_job/pushed_sha").unwrap_or("nothing this archive has pushed"),
+            "sends": sends,
+        }))
+    }
+
     /// The drift report of the run's lane on the run's tree (Carbon Forge
     /// ADR-0207, AEGIS ADR-147 Update `drift-report-at-the-gate-2026-10-23`):
     /// `symbols.drift` through the run's own execution token, as the
@@ -3006,6 +3235,18 @@ impl ToolInvocationService {
         }
         if arguments.get("tree").and_then(Value::as_str) != Some(tree.tree.path.as_str()) {
             return Err(not_the_workflows());
+        }
+        // ITEM-370: only what the card showed is sent. A call stored before
+        // cards showed it names no commit and is sent as before.
+        if arguments.get("commit").is_some() {
+            let refusal = match self.archive_at_gate(tenant_id, &tree).await {
+                Ok(now) if PUSH_HELD.iter().all(|k| now.get(k) == arguments.get(k)) => None,
+                Ok(_) => Some(CHANGED_SINCE_APPROVED.to_string()),
+                Err(e) => Some(step_refusal(&e).ok_or(e)?),
+            };
+            if let Some(sentence) = refusal {
+                return Ok(json!({ "sentence": sentence, "tree": tree.tree.path }));
+            }
         }
         match self
             .carbon_forge(

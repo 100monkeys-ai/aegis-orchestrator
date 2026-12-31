@@ -718,6 +718,64 @@ async fn tree_land_lands_the_lane_as_one_changeset_after_the_persons_approval() 
     fx.assert_each_call_is_the_persons_in_the_workspace();
 }
 
+/// ITEM-370: the landing's card shows the lane, who made it, its patches and
+/// its files, and the approved landing names the composition the card
+/// showed, so Carbon Forge refuses a lane changed since.
+#[tokio::test]
+async fn the_landings_card_shows_what_lands_and_the_landing_names_its_composition() {
+    let fx = fixture().await;
+    let landing = fx.land();
+    let summary = fx.pending().await.summary;
+    for shown in [
+        format!("tree: {TREE_PATH}"),
+        format!("lane: {}", lane_of(fx.run)),
+        "made_by: you".to_string(),
+        format!("1. {TREE_PATH}: carbon-forge: the task"),
+        format!("2. {TREE_PATH}: a second change"),
+        "3: README.md, src/new.rs, src/old.rs (removed)".to_string(),
+        format!("composition_hash: {LANE_COMPOSITION}"),
+    ] {
+        assert!(
+            summary.contains(&shown),
+            "the card does not show `{shown}`: {summary}"
+        );
+    }
+    fx.approve().await;
+    answered(landing).await;
+    let lands: Vec<Value> = fx
+        .calls()
+        .into_iter()
+        .filter(|(t, _)| t == "lanes.land")
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(lands.len(), 1, "one landing");
+    assert_eq!(
+        lands[0]["expected_composition_hash"].as_str(),
+        Some(LANE_COMPOSITION),
+        "the landing does not name the composition its card showed: {}",
+        lands[0]
+    );
+}
+
+/// ITEM-370: a lane that cannot be read is put to nobody.
+#[tokio::test]
+async fn a_landing_whose_lane_cannot_be_read_asks_nobody() {
+    let fx = fixture_answering(|_, answers| {
+        answers.insert(
+            "lanes.get".to_string(),
+            Answer::RemoteError("Lane not found.".to_string()),
+        );
+    })
+    .await;
+    let answer = answered(fx.land()).await;
+    assert_eq!(
+        answer.sentence.as_deref(),
+        Some("Lane not found."),
+        "{answer:?}"
+    );
+    assert!(!fx.calls().iter().any(|(t, _)| t == "lanes.land"));
+}
+
 #[tokio::test]
 async fn tree_write_on_a_run_started_on_a_named_lane_puts_the_change_on_that_lane() {
     let fx = fixture_on_lane(LANE).await;
@@ -1018,10 +1076,149 @@ async fn the_archive_push_is_gated_and_listed_to_no_agent() {
     );
 }
 
+/// The remote of the run's tree's archive.
+const REMOTE: &str = "https://github.com/100monkeys-ai/aegis-platform-deployment.git";
+
+/// The workspace's cuts as `cuts.list` answers them, the newest first.
+fn cuts_answer(names: &[&str]) -> Value {
+    let cuts: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            json!({
+                "name": name,
+                "snapshot_id": SNAPSHOT_ID,
+                "created_at": "2026-12-23T18:39:57.960Z",
+                "created_by": NN_USER_ID
+            })
+        })
+        .collect();
+    json!({ "cuts": cuts, "next_offset": null })
+}
+
+/// The archive's commit of the cut `cut`, as this fixture renders it.
+fn commit_of_cut(cut: &str) -> String {
+    sha256_hex(cut.as_bytes())[..40].to_string()
+}
+
+/// Carbon Forge's answers about the archive of the run's tree: `cuts`, each
+/// one rendered but `latest`, a cut no archive holds yet.
+fn archive_answers(answers: &mut HashMap<String, Answer>, cuts: Answer) {
+    answers.insert("cuts.list".to_string(), cuts);
+    answers.insert(
+        "trees.get".to_string(),
+        Answer::Result(json!({
+            "path": TREE_PATH,
+            "archive_remote": { "host": "github", "lanes": "off", "remote": REMOTE }
+        })),
+    );
+    answers.insert(
+        "archives.deploy_status".to_string(),
+        Answer::by(|args| {
+            let cut = args["cut"].as_str().unwrap_or_default();
+            if cut == "latest" {
+                return Answer::RemoteError("The cut latest is not rendered.".to_string());
+            }
+            Answer::Result(json!({
+                "cut": cut,
+                "commit_id": commit_of_cut(cut),
+                "remote": REMOTE,
+                "summary": "none",
+                "runs": [],
+                "push_job": { "state": "done", "pushed_sha": commit_of_cut("v1.1") }
+            }))
+        }),
+    );
+}
+
+/// The person's "yes" to the push that waits, and what the run answers.
+async fn approve_the_push(
+    fx: &Fixture,
+    pushing: tokio::task::JoinHandle<RepositoryActionAnswer>,
+) -> (ToolApprovalRequest, RepositoryActionAnswer) {
+    let request = fx.pending().await;
+    assert_eq!(request.tool_name, ARCHIVE_PUSH_TOOL);
+    fx.approvals
+        .decide(
+            request.id,
+            &fx.tenant,
+            PERSON,
+            ToolApprovalDecision::Once,
+            fx.service.as_ref(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the approval was not taken: {e}"));
+    (request, answered(pushing).await)
+}
+
+/// ITEM-370: the push's card shows the newest cut the archive holds, its
+/// commit, the remote, what the remote has and what goes there.
+#[tokio::test]
+async fn the_archive_pushs_card_shows_the_cut_the_remote_and_what_goes() {
+    let fx = fixture_of(
+        |_, answers| {
+            archive_answers(
+                answers,
+                Answer::Result(cuts_answer(&["latest", "v1.2", "v1.1"])),
+            );
+        },
+        false,
+    )
+    .await;
+    let pushing = run_action(&fx, "archive_push", None);
+    let (request, answer) = approve_the_push(&fx, pushing).await;
+    let commit = commit_of_cut("v1.2");
+    for shown in [
+        format!("tree: {TREE_PATH}"),
+        "cut: v1.2".to_string(),
+        "made_by: you".to_string(),
+        format!("commit: {commit}"),
+        format!("remote: {REMOTE}"),
+        format!("remote_has: {}", commit_of_cut("v1.1")),
+        format!("sends: main at {commit}, and the tag of every cut the archive holds"),
+    ] {
+        assert!(
+            request.summary.lines().any(|line| line == shown),
+            "the card has no line `{shown}`: {}",
+            request.summary
+        );
+    }
+    assert_eq!(answer.sentence, None, "{answer:?}");
+    assert!(fx.calls().iter().any(|(t, _)| t == "archives.push"));
+}
+
+/// ITEM-370: an archive that holds a newer cut than the card showed is not
+/// pushed.
+#[tokio::test]
+async fn an_archive_push_whose_archive_moved_after_the_card_sends_nothing() {
+    let fx = fixture_of(
+        |_, answers| {
+            let cuts = Answer::sequence([
+                cuts_answer(&["v1.2", "v1.1"]),
+                cuts_answer(&["v1.3", "v1.2", "v1.1"]),
+            ]);
+            archive_answers(answers, cuts);
+        },
+        false,
+    )
+    .await;
+    let pushing = run_action(&fx, "archive_push", None);
+    let (_, answer) = approve_the_push(&fx, pushing).await;
+    assert_eq!(
+        answer.sentence.as_deref(),
+        Some("What this call changes was changed after you approved it; nothing was changed."),
+        "{answer:?}"
+    );
+    assert!(
+        !fx.calls().iter().any(|(t, _)| t == "archives.push"),
+        "an archive its person did not see was pushed"
+    );
+}
+
 #[tokio::test]
 async fn archive_push_queues_the_push_only_after_the_persons_approval() {
     let fx = fixture_of(
         |_, answers| {
+            archive_answers(answers, Answer::Result(cuts_answer(&["v1.2"])));
             answers.insert(
                 "archives.push".to_string(),
                 Answer::Result(json!({

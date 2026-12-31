@@ -98,7 +98,7 @@ pub const LANE_COMPOSITION: &str =
 pub const LANE_COMPOSITION_MOVED: &str =
     "8f8e8d8c8b8a89888f8e8d8c8b8a89888f8e8d8c8b8a89888f8e8d8c8b8a8988";
 
-/// `LANE` as `lanes.get` answers it: open, holding one patch, composed as
+/// `LANE` as `lanes.get` answers it: open, holding two patches, composed as
 /// [`LANE_COMPOSITION`].
 pub fn lane_open() -> Value {
     lane_open_at(LANE_COMPOSITION)
@@ -113,7 +113,26 @@ pub fn lane_open_at(hash: &str) -> Value {
         "landable": true,
         "composition_hash": hash,
         "conflicts": [],
-        "landing_rules": null
+        "landing_rules": null,
+        "created_by": NN_USER_ID,
+        "patches": [
+            {
+                "sequence": 1,
+                "status": "live",
+                "kind": "tree",
+                "path": TREE_PATH,
+                "intent": "carbon-forge: the task",
+                "delta": { "patches": [{ "entry_path": "README.md" }], "upserts": [], "removals": [] }
+            },
+            {
+                "sequence": 2,
+                "status": "live",
+                "kind": "tree",
+                "path": TREE_PATH,
+                "intent": "a second change",
+                "delta": { "patches": [], "upserts": [{ "path": "src/new.rs" }], "removals": ["src/old.rs"] }
+            }
+        ]
     })
 }
 

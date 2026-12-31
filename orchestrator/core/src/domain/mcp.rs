@@ -356,6 +356,36 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
         binding_argument: None,
         approval_summary: Some(&["store", "path", "field", "length", "sha256"]),
     },
+    // ITEM-370: a workflow's landing shows the lane it lands, and its
+    // archive push what is sent and where, as Carbon Forge answers them.
+    ApprovalDeclaration {
+        tool: "aegis.tree.land",
+        binding_argument: None,
+        approval_summary: Some(&[
+            "tree",
+            "lane",
+            "made_by",
+            "intent",
+            "patches",
+            "files",
+            "composition_hash",
+            "drift",
+        ]),
+    },
+    ApprovalDeclaration {
+        tool: "aegis.archive.push",
+        binding_argument: None,
+        approval_summary: Some(&[
+            "tree",
+            "cut",
+            "cut_made",
+            "made_by",
+            "commit",
+            "remote",
+            "remote_has",
+            "sends",
+        ]),
+    },
     ApprovalDeclaration {
         tool: "aegis.secret.delete",
         binding_argument: None,
