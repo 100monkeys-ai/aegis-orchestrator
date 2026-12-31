@@ -903,6 +903,53 @@ async fn workflow_logs_other_tenant_answered_under_escalation_refused_without() 
     );
 }
 
+/// The steps of a run are read in the run's own tenant under an escalation
+/// that names none; the whole record of a run, which holds its input and its
+/// blackboard, stays with the caller's tenant.
+#[tokio::test]
+async fn a_runs_steps_are_read_in_its_own_tenant_under_escalation_only() {
+    let h = harness().await;
+    let run = h.other_workflow_execution.0.to_string();
+    let steps = json!({ "execution_id": run, "view": "steps" });
+    let whole = json!({ "execution_id": run });
+    let named = json!({ "execution_id": run, "view": "steps", "tenant_id": home().as_str() });
+    let nobody = json!({ "execution_id": uuid::Uuid::new_v4().to_string(), "view": "steps" });
+    let plain = crate::domain::iam::TenantScope::new(
+        home(),
+        crate::domain::iam::IdentityKind::ConsumerUser {
+            zaru_tier: crate::domain::iam::ZaruTier::Pro,
+            tenant_id: home(),
+        },
+    );
+    let operator = crate::domain::iam::tenant_scope::EscalationScope {
+        aegis_role: AegisRole::Operator,
+    };
+    let escalated = plain.clone().with_operator_escalation(operator);
+    for (scope, args, tenant) in [
+        (&escalated, &steps, other()),
+        (&escalated, &whole, home()),
+        (&escalated, &named, home()),
+        (&escalated, &nobody, home()),
+        (&plain, &steps, home()),
+    ] {
+        let read = h.service.status_scope(args, scope).await.unwrap();
+        assert_eq!(read.authenticated_tenant, tenant, "{args}");
+    }
+    // The audit names every tenant for such a read, and for no other.
+    let reaches = |args: &Value| {
+        ToolInvocationService::escalated_read_reaches_every_tenant("aegis.workflow.status", args)
+    };
+    assert!(reaches(&steps));
+    assert!(!reaches(&whole));
+
+    // Asking for another tenant's steps never answers the run's record.
+    let e = h.escalate(AegisRole::Operator).await;
+    let token = h.escalated_session(&e).await;
+    let answered = h.call(&token, "aegis.workflow.status", steps).await;
+    let answered = answered.unwrap();
+    assert!(answered.get("blackboard").is_none(), "{answered}");
+}
+
 #[tokio::test]
 async fn call_after_expires_at_refused_operator_escalation_expired() {
     let h = harness().await;

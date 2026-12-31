@@ -1939,13 +1939,48 @@ impl ToolInvocationService {
     /// The reads an active escalation widens to every tenant when no
     /// `tenant_id` is named (AEGIS ADR-129 D17): `aegis.task.list` without
     /// an `agent_id`, and `aegis.task.status`, `aegis.task.logs` and
-    /// `aegis.workflow.logs` by execution id.
+    /// `aegis.workflow.logs` by execution id, and `aegis.workflow.status`
+    /// for a run's steps (`view: "steps"`), not for its whole record.
     pub(super) fn escalated_read_reaches_every_tenant(tool_name: &str, args: &Value) -> bool {
         match tool_name {
             "aegis.task.list" => args.get("agent_id").is_none(),
             "aegis.task.status" | "aegis.task.logs" | "aegis.workflow.logs" => true,
+            "aegis.workflow.status" => args.get("view").and_then(Value::as_str) == Some("steps"),
             _ => false,
         }
+    }
+
+    /// The scope `aegis.workflow.status` reads in: under an active escalation
+    /// that names no tenant, a run's steps are read in the run's own (AEGIS
+    /// ADR-129 D17). Everything else, and a run no tenant holds, is read in
+    /// the caller's.
+    pub(super) async fn status_scope(
+        &self,
+        args: &Value,
+        scope: &TenantScope,
+    ) -> Result<TenantScope, SealSessionError> {
+        let mut read_in = scope.clone();
+        if !Self::reads_every_tenant(args, scope)
+            || !Self::escalated_read_reaches_every_tenant("aegis.workflow.status", args)
+        {
+            return Ok(read_in);
+        }
+        let run = args
+            .get("execution_id")
+            .and_then(Value::as_str)
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        if let (Some(run), Some(runs)) = (run, &self.workflow_execution_repo) {
+            let own = runs
+                .find_tenant_id_by_execution(crate::domain::execution::ExecutionId(run))
+                .await
+                .map_err(|e| {
+                    SealSessionError::InternalError(format!("the run's tenant was not read: {e}"))
+                })?;
+            if let Some(own) = own {
+                read_in.authenticated_tenant = own;
+            }
+        }
+        Ok(read_in)
     }
 
     /// Internal orchestrator-driven tool invocation (Gateway pattern).
@@ -5000,10 +5035,10 @@ impl ToolInvocationService {
                 self.invoke_aegis_workflow_execution_get_tool(args, tenant_scope)
                     .await,
             ),
-            "aegis.workflow.status" => Some(
-                self.invoke_aegis_workflow_status_tool(args, tenant_scope)
-                    .await,
-            ),
+            "aegis.workflow.status" => Some(match self.status_scope(args, tenant_scope).await {
+                Ok(scope) => self.invoke_aegis_workflow_status_tool(args, &scope).await,
+                Err(e) => Err(e),
+            }),
             "aegis.workflow.generate" => Some(
                 self.invoke_aegis_workflow_generate_tool(args, caller_identity, tenant_scope)
                     .await,
