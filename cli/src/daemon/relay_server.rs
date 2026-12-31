@@ -527,7 +527,16 @@ pub(crate) fn build_relay_cluster(
                 ),
             ),
         };
-    let cluster_grpc_auth = cluster_grpc_auth.map(|auth| auth.with_team_access(team_entry));
+    // ADR-056: the core names the tenant on every call it forwards, an
+    // administrator's own included; it is looked up in the database the
+    // relay shares with it.
+    let cluster_grpc_auth = cluster_grpc_auth.map(|auth| {
+        auth.with_team_access(team_entry).with_tenants(Arc::new(
+            aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository::new(
+                pool.clone(),
+            ),
+        ))
+    });
     handler = handler.with_issue_enrollment_token(
         local_signer,
         cluster_grpc_auth,
@@ -651,7 +660,7 @@ mod tests {
         health_check_response::ServingStatus, health_client::HealthClient, HealthCheckRequest,
     };
     use aegis_orchestrator_core::presentation::grpc::health::{readiness_check, ReadinessCheck};
-    use sqlx::postgres::{PgPool, PgPoolOptions};
+    use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
     use tonic::transport::{Certificate, Channel, ClientTlsConfig};
 
     use super::{build_relay_cluster, relay_readiness, serve_relay_cluster, RelayCluster};
@@ -758,6 +767,142 @@ mod tests {
         assert!(
             reached.message().contains("issue enrollment token"),
             "{reached}"
+        );
+    }
+
+    /// The relay's handler over `pool`, for an administrator holding
+    /// `node:register` under the bearer `admin`.
+    fn relay_for_an_administrator(pool: &PgPool) -> RelayCluster {
+        let secrets_manager = SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(EventBus::new(16)),
+        );
+        build_relay_cluster(
+            &NodeConfigManifest::default(),
+            pool,
+            &secrets_manager,
+            &Some(identity_provider(&[(
+                "admin",
+                operator(AegisRole::Admin),
+                "openid node:register",
+            )])),
+            "127.0.0.1:0",
+        )
+    }
+
+    /// The administrator's request as the core forwards it: their bearer, and
+    /// the tenant always named in `x-aegis-tenant`.
+    fn forwarded_for(tenant: &str) -> tonic::Request<IssueEnrollmentTokenRequest> {
+        let mut request = with_bearer(
+            "admin",
+            IssueEnrollmentTokenRequest {
+                issued_to: "web-1".to_string(),
+            },
+        );
+        request
+            .metadata_mut()
+            .insert("x-aegis-tenant", tenant.parse().expect("a header value"));
+        request
+    }
+
+    /// ADR-056 §Admin Cross-Tenant Access: an administrator issues an
+    /// enrollment token through the relay in their own tenant and in another
+    /// active one. Against a real PostgreSQL: CI sets
+    /// `AEGIS_TEST_POSTGRES_URL`; elsewhere the test says it was skipped.
+    #[tokio::test]
+    async fn an_administrator_issues_an_enrollment_token_through_the_relay_in_an_active_tenant() {
+        let url = match std::env::var("AEGIS_TEST_POSTGRES_URL") {
+            Ok(url) if !url.is_empty() => url,
+            _ if std::env::var_os("CI").is_some() => {
+                panic!("AEGIS_TEST_POSTGRES_URL is not set; in CI this test must reach PostgreSQL")
+            }
+            _ => {
+                eprintln!("skipped: AEGIS_TEST_POSTGRES_URL is not set");
+                return;
+            }
+        };
+        let server = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("connect to the test PostgreSQL");
+        let name = format!("aegis_relay_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&server)
+            .await
+            .expect("create the test database");
+        let options = url
+            .parse::<PgConnectOptions>()
+            .expect("the test PostgreSQL URL parses")
+            .database(&name);
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .expect("connect to the test database");
+        crate::daemon::migrations::MIGRATOR
+            .run(&pool)
+            .await
+            .expect("apply the migrations");
+        for (slug, status) in [("acme", "active"), ("paused", "suspended")] {
+            sqlx::query(
+                "INSERT INTO tenants (slug, display_name, status, keycloak_realm, openbao_namespace) \
+                 VALUES ($1, $1, $2, $1, $1)",
+            )
+            .bind(slug)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .expect("insert the tenant");
+        }
+
+        let RelayCluster { handler, .. } = relay_for_an_administrator(&pool);
+        let mut answers = Vec::new();
+        for tenant in ["aegis-system", "acme", "paused", "nobody"] {
+            let answer = handler
+                .issue_enrollment_token(forwarded_for(tenant))
+                .await
+                .expect_err("the test store cannot sign an enrollment token");
+            answers.push((tenant, answer));
+        }
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&server)
+            .await
+            .expect("drop the test database");
+
+        for (tenant, answer) in answers {
+            if ["aegis-system", "acme"].contains(&tenant) {
+                // The call reaches the signer, where it ends here: the test
+                // store's signature is not in the form the issuer reads.
+                assert_eq!(answer.code(), tonic::Code::Internal, "{tenant}: {answer}");
+                assert!(
+                    answer.message().contains("issue enrollment token"),
+                    "{tenant}: {answer}"
+                );
+            } else {
+                assert_eq!(
+                    answer.code(),
+                    tonic::Code::InvalidArgument,
+                    "{tenant}: {answer}"
+                );
+            }
+        }
+    }
+
+    /// The relay looks the tenant up in its own database, and says so when
+    /// that cannot be read.
+    #[tokio::test]
+    async fn the_relay_looks_up_the_tenant_an_administrator_names() {
+        let RelayCluster { handler, .. } = relay_for_an_administrator(&unreachable_pool());
+        let answer = handler
+            .issue_enrollment_token(forwarded_for("aegis-system"))
+            .await
+            .expect_err("the relay's database cannot be reached");
+        assert_eq!(answer.code(), tonic::Code::Internal, "{answer}");
+        assert!(
+            answer.message().contains("tenant could not be looked up"),
+            "{answer}"
         );
     }
 

@@ -17,10 +17,12 @@
 //! After JWT validation, [`validate_grpc_request`] derives a [`TenantId`] from
 //! the validated identity and inserts it into the request extensions.  Operator
 //! callers may supply an `x-aegis-tenant` metadata key to override the derived
-//! tenant (same semantics as the HTTP `X-Aegis-Tenant` header).
+//! tenant. The tenant an administrator names is looked up in the registry: it
+//! exists and is active, or the call is refused.
 
 use crate::domain::iam::{is_connection_scope, IdentityKind, IdentityProvider, UserIdentity};
 use crate::domain::node_config::GrpcAuthConfig;
+use crate::domain::repository::TenantRepository;
 use crate::domain::tenant::TenantId;
 use crate::presentation::keycloak_auth::ScopeGuard;
 use crate::presentation::tenant_middleware::{
@@ -44,6 +46,10 @@ pub struct GrpcIamAuthInterceptor {
     /// honoured when they are an active member, and refused otherwise.
     /// It is what the tenant middleware decides with, so both decide alike.
     team_access: Option<TenantMiddlewareState>,
+    /// The registry the tenant an administrator names is looked up in
+    /// (ADR-056 §Admin Cross-Tenant Access). A node with none refuses the
+    /// override, and its administrators act in their own tenant.
+    tenants: Option<Arc<dyn TenantRepository>>,
 }
 
 impl GrpcIamAuthInterceptor {
@@ -53,7 +59,15 @@ impl GrpcIamAuthInterceptor {
             iam_service,
             exempt_methods: config.exempt_methods.iter().cloned().collect(),
             team_access: None,
+            tenants: None,
         }
+    }
+
+    /// ADR-056 on gRPC: look up the tenant an administrator names in
+    /// `x-aegis-tenant`.
+    pub fn with_tenants(mut self, tenants: Arc<dyn TenantRepository>) -> Self {
+        self.tenants = Some(tenants);
+        self
     }
 
     /// ADR-111 on gRPC: honour a consumer's `x-aegis-tenant` team tenant,
@@ -142,18 +156,11 @@ pub async fn validate_grpc_request<T>(
     // Derive tenant from identity, then check for admin override via x-aegis-tenant metadata.
     let base_tenant = derive_tenant_id(&identity);
     let tenant_id = if let IdentityKind::Operator { ref aegis_role } = identity.identity_kind {
-        if aegis_role.is_admin() {
-            if let Some(override_val) = request.metadata().get("x-aegis-tenant") {
-                if let Ok(slug_str) = override_val.to_str() {
-                    TenantId::from_realm_slug(slug_str).unwrap_or(base_tenant)
-                } else {
-                    base_tenant
-                }
-            } else {
-                base_tenant
+        match request.metadata().get("x-aegis-tenant") {
+            Some(named) if aegis_role.is_admin() => {
+                named_tenant(interceptor.tenants.as_ref(), named, method).await?
             }
-        } else {
-            base_tenant
+            _ => base_tenant,
         }
     } else {
         match request
@@ -185,6 +192,38 @@ pub async fn validate_grpc_request<T>(
     }
 
     Ok(Some((identity, tenant_id, scope_guard)))
+}
+
+/// The tenant an administrator names in `x-aegis-tenant` (ADR-056 §Admin
+/// Cross-Tenant Access): one that exists and is active. Any other is refused,
+/// never served in the administrator's own tenant: a result in another tenant
+/// than the one asked for would be wrong without saying so.
+async fn named_tenant(
+    tenants: Option<&Arc<dyn TenantRepository>>,
+    named: &tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    method: &str,
+) -> Result<TenantId, Status> {
+    let target = named
+        .to_str()
+        .ok()
+        .and_then(|slug| TenantId::from_realm_slug(slug).ok())
+        .ok_or_else(|| Status::invalid_argument("x-aegis-tenant is not a tenant slug"))?;
+    let Some(tenants) = tenants else {
+        warn!(method, target_tenant = %target, "a tenant was named on a node with no tenant registry");
+        return Err(Status::permission_denied(
+            "x-aegis-tenant cannot be looked up on this node",
+        ));
+    };
+    match tenants.find_by_slug(&target).await {
+        Ok(Some(tenant)) if tenant.is_active() => Ok(target),
+        Ok(_) => Err(Status::invalid_argument(
+            "x-aegis-tenant names no active tenant",
+        )),
+        Err(e) => {
+            warn!(method, error = %e, target_tenant = %target, "the named tenant could not be read");
+            Err(Status::internal("the tenant could not be looked up"))
+        }
+    }
 }
 
 /// ADR-111: a consumer or tenant user may act in a team tenant they are an
@@ -348,17 +387,115 @@ mod tests {
         }
     }
 
-    /// An administrator's call that names `tenant`.
+    /// An administrator's call that names `tenant`, an active one.
     async fn an_override_into(access: TenantMiddlewareState, tenant: &str) -> Result<(), Status> {
         let interceptor = GrpcIamAuthInterceptor::new(Arc::new(AnAdministrator), &test_config())
-            .with_team_access(access);
+            .with_team_access(access)
+            .with_tenants(registry(&[(tenant, TenantStatus::Active)]));
+        the_tenant_of(&interceptor, Some(tenant)).await.map(|_| ())
+    }
+
+    use crate::domain::repository::RepositoryError;
+    use crate::domain::tenancy::{Tenant, TenantStatus};
+
+    /// A tenant registry; one that holds nothing it can read when `None`.
+    struct Tenants(Option<Vec<Tenant>>);
+
+    #[async_trait::async_trait]
+    impl TenantRepository for Tenants {
+        async fn find_by_slug(&self, slug: &TenantId) -> Result<Option<Tenant>, RepositoryError> {
+            match &self.0 {
+                Some(tenants) => Ok(tenants.iter().find(|t| &t.slug == slug).cloned()),
+                None => Err(RepositoryError::Database("unreachable".into())),
+            }
+        }
+        async fn find_all_active(&self) -> Result<Vec<Tenant>, RepositoryError> {
+            unimplemented!("not read here")
+        }
+        async fn insert(&self, _: &Tenant) -> Result<(), RepositoryError> {
+            unimplemented!("not written here")
+        }
+        async fn update_status(
+            &self,
+            _: &TenantId,
+            _: &TenantStatus,
+        ) -> Result<(), RepositoryError> {
+            unimplemented!("not written here")
+        }
+    }
+
+    fn registry(tenants: &[(&str, TenantStatus)]) -> Arc<dyn TenantRepository> {
+        let tenants = tenants.iter().map(|(slug, status)| {
+            let id = TenantId::from_realm_slug(slug).unwrap();
+            let mut tenant = Tenant::new(id, slug.to_string(), slug.to_string(), slug.to_string());
+            tenant.status = status.clone();
+            tenant
+        });
+        Arc::new(Tenants(Some(tenants.collect())))
+    }
+
+    /// The tenant an administrator's call acts in when it names `named`.
+    async fn the_tenant_of(
+        interceptor: &GrpcIamAuthInterceptor,
+        named: Option<&str>,
+    ) -> Result<String, Status> {
         let mut request = Request::new(());
         let metadata = request.metadata_mut();
         metadata.insert("authorization", "Bearer t".parse().unwrap());
-        metadata.insert("x-aegis-tenant", tenant.parse().unwrap());
-        validate_grpc_request(&interceptor, &request, "m")
-            .await
-            .map(|_| ())
+        if let Some(named) = named {
+            metadata.insert("x-aegis-tenant", named.parse().unwrap());
+        }
+        let (_, tenant, _) = validate_grpc_request(interceptor, &request, "m")
+            .await?
+            .expect("the method is not exempt");
+        Ok(tenant.as_str().to_string())
+    }
+
+    /// ADR-056 §Admin Cross-Tenant Access: the tenant an administrator names
+    /// exists and is active. Any other answer names the reason, and the call
+    /// is not served in their own tenant instead.
+    #[tokio::test]
+    async fn an_administrator_names_a_tenant_that_exists_and_is_active() {
+        let auth = GrpcIamAuthInterceptor::new(Arc::new(AnAdministrator), &test_config())
+            .with_tenants(registry(&[
+                ("u-active", TenantStatus::Active),
+                ("u-suspended", TenantStatus::Suspended),
+                ("u-deleted", TenantStatus::Deleted),
+            ]));
+
+        assert_eq!(
+            the_tenant_of(&auth, Some("u-active")).await.unwrap(),
+            "u-active"
+        );
+        assert_eq!(
+            the_tenant_of(&auth, None).await.unwrap(),
+            TenantId::system().as_str()
+        );
+        for named in [
+            "u-suspended",
+            "u-deleted",
+            "u-unknown",
+            "Acme",
+            "-acme",
+            "acme-",
+        ] {
+            let refused = the_tenant_of(&auth, Some(named)).await.unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{named}");
+        }
+    }
+
+    /// A registry that cannot be read is a fault of this node; a node that
+    /// has none answers that it cannot look the tenant up.
+    #[tokio::test]
+    async fn an_administrators_tenant_is_looked_up_or_the_call_says_why_not() {
+        let auth = GrpcIamAuthInterceptor::new(Arc::new(AnAdministrator), &test_config());
+        let without = the_tenant_of(&auth, Some("u-active")).await.unwrap_err();
+        assert_eq!(without.code(), tonic::Code::PermissionDenied);
+        assert!(the_tenant_of(&auth, None).await.is_ok());
+
+        let auth = auth.with_tenants(Arc::new(Tenants(None)));
+        let unread = the_tenant_of(&auth, Some("u-active")).await.unwrap_err();
+        assert_eq!(unread.code(), tonic::Code::Internal);
     }
 
     /// A team whose status could not be read is one to try again, not a

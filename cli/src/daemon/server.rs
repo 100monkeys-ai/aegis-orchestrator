@@ -5289,7 +5289,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             crate::daemon::handlers::daemon_release::SelfRelease::running(),
         ),
         keycloak_admin: colony_keycloak_admin,
-        tenant_repo: colony_tenant_repo,
+        tenant_repo: colony_tenant_repo.clone(),
         billing_repo: db_pool.as_ref().map(|pool| {
             Arc::new(
                 aegis_orchestrator_core::infrastructure::repositories::PostgresBillingRepository::new(
@@ -5485,6 +5485,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // ADR-111: a consumer's forwarded team tenant is honoured for members of
     // a team that is not suspended, by the REST routes' own decision.
     let grpc_auth = grpc_auth.map(|auth| auth.with_team_access(team_entry.clone()));
+    // ADR-056: the tenant an administrator names is looked up in the registry.
+    let grpc_auth = grpc_auth.map(|auth| match colony_tenant_repo.clone() {
+        Some(tenants) => auth.with_tenants(tenants),
+        None => auth,
+    });
 
     // AEGIS ADR-174 D1: a node whose configuration sets spec.image_builds is
     // a build host. Its image.build states run on its own engine, read their
@@ -5842,6 +5847,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 };
                 let cluster_grpc_auth =
                     cluster_grpc_auth.map(|auth| auth.with_team_access(team_entry.clone()));
+                let cluster_grpc_auth =
+                    cluster_grpc_auth.map(|auth| match colony_tenant_repo.clone() {
+                        Some(tenants) => auth.with_tenants(tenants),
+                        None => auth,
+                    });
                 handler = handler.with_issue_enrollment_token(
                     local_signer,
                     cluster_grpc_auth,
