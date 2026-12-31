@@ -1359,28 +1359,72 @@ fn workload_not_of_execution_response(
         .into_response()
 }
 
-pub(crate) async fn invoke_seal_handler(
-    State(state): State<Arc<AppState>>,
-    Json(request): Json<HttpSealEnvelope>,
-) -> impl IntoResponse {
+/// The SEAL envelope a sealed route reads from its JSON body, or the route's
+/// refusal (AEGIS ADR-035, Update of 2026-10-04, R1; zaru ITEM-1655). A body
+/// that is not JSON, or lacks `security_token`, `signature` or `payload`, is
+/// 400 MALFORMED_ENVELOPE in the one refusal shape with its request_id, never
+/// the framework's rejection text; so is an envelope with no `protocol` or no
+/// `timestamp`. A body that could not be read whole, as one over the size
+/// limit, keeps its own status in that shape. `/v1/seal/invoke` and
+/// `/v1/seal/context-tools` read with it.
+pub(crate) fn read_seal_envelope(
+    body: Result<Json<HttpSealEnvelope>, axum::extract::rejection::JsonRejection>,
+) -> Result<
+    aegis_orchestrator_core::infrastructure::seal::envelope::SealEnvelope,
+    Box<axum::response::Response>,
+> {
+    use axum::extract::rejection::JsonRejection;
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(JsonRejection::BytesRejection(unread)) => {
+            let mut refusal = invoke_refusal_response(
+                &SealSessionError::MalformedPayload(
+                    "the request body could not be read whole".to_string(),
+                ),
+                &serde_json::Value::Null,
+            );
+            *refusal.status_mut() = unread.status();
+            return Err(Box::new(refusal));
+        }
+        Err(_) => {
+            return Err(Box::new(invoke_refusal_response(
+                &SealSessionError::MalformedPayload(
+                    "the body is not a SEAL envelope with 'security_token', 'signature' and 'payload'"
+                        .to_string(),
+                ),
+                &serde_json::Value::Null,
+            )));
+        }
+    };
     let (protocol, timestamp) = match (request.protocol, request.timestamp) {
         (Some(p), Some(t)) => (p, t),
         _ => {
-            return invoke_refusal_response(
+            return Err(Box::new(invoke_refusal_response(
                 &SealSessionError::MalformedPayload(
                     "SEAL envelope requires both 'protocol' and 'timestamp' fields".to_string(),
                 ),
                 &request.payload,
-            );
+            )));
         }
     };
+    Ok(
+        aegis_orchestrator_core::infrastructure::seal::envelope::SealEnvelope {
+            protocol,
+            security_token: request.security_token,
+            signature: request.signature,
+            payload: request.payload,
+            timestamp,
+        },
+    )
+}
 
-    let envelope = aegis_orchestrator_core::infrastructure::seal::envelope::SealEnvelope {
-        protocol,
-        security_token: request.security_token,
-        signature: request.signature,
-        payload: request.payload,
-        timestamp,
+pub(crate) async fn invoke_seal_handler(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<HttpSealEnvelope>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    let envelope = match read_seal_envelope(body) {
+        Ok(envelope) => envelope,
+        Err(refusal) => return *refusal,
     };
 
     // The ToolInvocationService is responsible for validating the security_token
@@ -1437,25 +1481,11 @@ fn payload_meta(payload: &serde_json::Value) -> Option<serde_json::Value> {
 /// ADR-137 R6, R8), so the caller can say why they are absent.
 pub(crate) async fn context_tools_seal_handler(
     State(state): State<Arc<AppState>>,
-    Json(request): Json<HttpSealEnvelope>,
+    body: Result<Json<HttpSealEnvelope>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
-    let (protocol, timestamp) = match (request.protocol, request.timestamp) {
-        (Some(p), Some(t)) => (p, t),
-        _ => {
-            return invoke_refusal_response(
-                &SealSessionError::MalformedPayload(
-                    "SEAL envelope requires both 'protocol' and 'timestamp' fields".to_string(),
-                ),
-                &request.payload,
-            );
-        }
-    };
-    let envelope = aegis_orchestrator_core::infrastructure::seal::envelope::SealEnvelope {
-        protocol,
-        security_token: request.security_token,
-        signature: request.signature,
-        payload: request.payload,
-        timestamp,
+    let envelope = match read_seal_envelope(body) {
+        Ok(envelope) => envelope,
+        Err(refusal) => return *refusal,
     };
     let meta = payload_meta(&envelope.payload);
     match state

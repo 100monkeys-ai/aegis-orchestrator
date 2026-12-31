@@ -2491,3 +2491,125 @@ async fn the_daemons_middleware_refuses_a_replayed_envelope_and_admits_a_fresh_o
         .await
         .expect("a fresh envelope of the same call is answered");
 }
+
+// ---- zaru ITEM-1655: a body that is not a SEAL envelope ----
+
+/// The route's answer to a body it read as no SEAL envelope, with the log
+/// the answer wrote captured.
+async fn body_answer(response: axum::response::Response, log: String) -> Answer {
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| panic!("a JSON body: {}", String::from_utf8_lossy(&bytes)));
+    Answer {
+        status,
+        headers,
+        body,
+        log,
+    }
+}
+
+/// What `/v1/seal/invoke` and `/v1/seal/context-tools` make of `body`, sent
+/// as JSON: the envelope, or the route's refusal with its log.
+async fn read_body(body: &str) -> Result<SealEnvelope, Box<Answer>> {
+    use axum::extract::FromRequest;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/seal/invoke")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let extracted = axum::Json::<super::HttpSealEnvelope>::from_request(request, &()).await;
+    let (read, log) = {
+        let logs = crate::daemon::test_log_capture::capture();
+        let read = super::read_seal_envelope(extracted);
+        (read, logs.text())
+    };
+    match read {
+        Ok(envelope) => Ok(envelope),
+        Err(response) => Err(Box::new(body_answer(*response, log).await)),
+    }
+}
+
+/// AEGIS ADR-035 R1: a body that is not JSON, or that lacks
+/// `security_token`, `signature` or `payload`, is answered 400
+/// MALFORMED_ENVELOPE in the one refusal shape, with a request_id the log
+/// carries, never with the framework's own text.
+#[tokio::test]
+async fn a_body_that_is_not_a_seal_envelope_is_400_malformed_envelope() {
+    for body in [
+        "not json",
+        r#"{"protocol":"seal/v1","security_token":"t","payload":{},"timestamp":"2026-12-23T00:00:00.000Z"}"#,
+        r#"{"protocol":"seal/v1","signature":"c2ln","payload":{},"timestamp":"2026-12-23T00:00:00.000Z"}"#,
+        r#"{"protocol":"seal/v1","security_token":"t","signature":"c2ln","timestamp":"2026-12-23T00:00:00.000Z"}"#,
+    ] {
+        let a = match read_body(body).await {
+            Ok(_) => panic!("{body} is read as an envelope"),
+            Err(a) => a,
+        };
+        a.assert_shape(400, "MALFORMED_ENVELOPE", "error");
+        assert!(a.body["error"]["tool"].is_null(), "{}", a.body);
+    }
+}
+
+/// A body over the size a route reads keeps its own status, in the same
+/// shape: its sender is not told to mend the envelope's fields.
+#[tokio::test]
+async fn a_body_over_the_size_limit_is_413_in_the_same_shape() {
+    let body = format!("\"{}\"", "x".repeat(2 * 1024 * 1024 + 1));
+    let a = match read_body(&body).await {
+        Ok(_) => panic!("a body over the limit is read"),
+        Err(a) => a,
+    };
+    a.assert_shape(413, "MALFORMED_ENVELOPE", "error");
+}
+
+/// An envelope with no protocol or no timestamp is refused as before, by
+/// the same reader.
+#[tokio::test]
+async fn an_envelope_without_protocol_or_timestamp_is_400_malformed_envelope() {
+    for body in [
+        r#"{"security_token":"t","signature":"c2ln","payload":{"params":{"name":"aegis.goal.status"}},"timestamp":"2026-12-23T00:00:00.000Z"}"#,
+        r#"{"protocol":"seal/v1","security_token":"t","signature":"c2ln","payload":{"params":{"name":"aegis.goal.status"}}}"#,
+    ] {
+        let a = match read_body(body).await {
+            Ok(_) => panic!("{body} is read as an envelope"),
+            Err(a) => a,
+        };
+        a.assert_shape(400, "MALFORMED_ENVELOPE", "error");
+        assert_eq!(a.body["error"]["tool"], "aegis.goal.status", "{}", a.body);
+    }
+}
+
+/// A whole envelope is read field for field.
+#[tokio::test]
+async fn a_whole_envelope_is_read() {
+    let body = r#"{"protocol":"seal/v1","security_token":"t","signature":"c2ln","payload":{"method":"tools/call"},"timestamp":"2026-12-23T00:00:00.000Z"}"#;
+    let envelope = match read_body(body).await {
+        Ok(envelope) => envelope,
+        Err(a) => panic!("a whole envelope is refused: {}", a.body),
+    };
+    assert_eq!(envelope.protocol, "seal/v1");
+    assert_eq!(envelope.signature, "c2ln");
+    assert_eq!(envelope.payload, json!({"method": "tools/call"}));
+    assert_eq!(envelope.timestamp, "2026-12-23T00:00:00.000Z");
+}
+
+/// An envelope whose signature is empty is 401 SIGNATURE_INVALID.
+#[tokio::test]
+async fn an_unsigned_envelope_is_401_signature_invalid() {
+    let mut mcp = attest_as_the_mcp_server().await;
+    let mut envelope = mcp.envelope("aegis.goal.status", json!({"goal_id": "x"}));
+    envelope.signature = String::new();
+    let error = mcp
+        .service
+        .invoke_tool(&envelope)
+        .await
+        .expect_err("an unsigned envelope is refused");
+    answer(&error, "aegis.goal.status")
+        .await
+        .assert_shape(401, "SIGNATURE_INVALID", "error");
+}
