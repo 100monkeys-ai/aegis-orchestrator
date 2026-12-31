@@ -11276,6 +11276,8 @@ mod tests {
         requested: std::sync::atomic::AtomicBool,
         /// The run completes between a cancel's read of it and its write.
         completes_meanwhile: std::sync::atomic::AtomicBool,
+        /// Holds back the write of a run's end.
+        slow_end: Option<Arc<SlowCopy>>,
     }
 
     #[async_trait]
@@ -11292,6 +11294,10 @@ mod tests {
             t: &CoreTenantId,
             e: &Execution,
         ) -> Result<bool, RepositoryError> {
+            if let Some(slow) = &self.slow_end {
+                slow.begun.notify_one();
+                slow.may_end.notified().await;
+            }
             self.inner.end_for_tenant(t, e).await
         }
         async fn find_by_id_for_tenant(
@@ -11460,6 +11466,7 @@ mod tests {
             owner: Some(owner),
             requested: Default::default(),
             completes_meanwhile: Default::default(),
+            slow_end: None,
         });
         let run = running_in(&repo, &tenant).await;
         let service = cluster_service(repo.clone());
@@ -11500,6 +11507,7 @@ mod tests {
             owner: Some(crate::domain::cluster::NodeId::new()),
             requested: Default::default(),
             completes_meanwhile: Default::default(),
+            slow_end: None,
         });
         let run = running_in(&repo, &tenant).await;
         let service = cluster_service(repo.clone());
@@ -11540,6 +11548,7 @@ mod tests {
             owner: None,
             requested: Default::default(),
             completes_meanwhile: std::sync::atomic::AtomicBool::new(true),
+            slow_end: None,
         });
         let run = running_in(&repo, &tenant).await;
         let service = cluster_service(repo.clone());
@@ -11572,6 +11581,7 @@ mod tests {
             owner: None,
             requested: Default::default(),
             completes_meanwhile: Default::default(),
+            slow_end: None,
         });
         let service = cluster_service(repo.clone());
         service
@@ -11621,6 +11631,7 @@ mod tests {
             owner: Some(owner),
             requested: Default::default(),
             completes_meanwhile: Default::default(),
+            slow_end: None,
         });
         let run = running_in(&repo, &tenant).await;
         let below = running_below(&repo, &tenant, &run).await;
@@ -11659,6 +11670,7 @@ mod tests {
             owner: None,
             requested: std::sync::atomic::AtomicBool::new(true),
             completes_meanwhile: Default::default(),
+            slow_end: None,
         });
         let run = running_in(&repo, &tenant).await;
         let below = running_below(&repo, &tenant, &run).await;
@@ -11721,6 +11733,7 @@ mod tests {
             owner: Some(crate::domain::cluster::NodeId::new()),
             requested: Default::default(),
             completes_meanwhile: Default::default(),
+            slow_end: None,
         });
         let run = running_in(&repo, &tenant).await;
         let below = running_below(&repo, &tenant, &run).await;
@@ -11912,6 +11925,193 @@ mod tests {
             Some(crate::domain::execution::NODE_DRAINED_FAILURE_REASON)
         );
         assert!(crate::domain::execution::NODE_DRAINED_FAILURE_REASON.starts_with("node_drained:"));
+    }
+
+    /// Stands in for the copying of a finished run's files, or for the write
+    /// of a run's end.
+    #[derive(Default)]
+    struct SlowCopy {
+        begun: tokio::sync::Notify,
+        may_end: tokio::sync::Notify,
+        ended: std::sync::atomic::AtomicBool,
+        panics: bool,
+    }
+
+    #[async_trait]
+    impl crate::application::file_operations_service::KeepsMadeFiles for SlowCopy {
+        async fn keep(&self, _: &Execution) {
+            self.begun.notify_one();
+            assert!(!self.panics, "the copy panics");
+            self.may_end.notified().await;
+            self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A node on which the agent of one run is done and `copy` has begun with
+    /// the run's files, and what the node publishes.
+    async fn node_copying(
+        copy: Arc<SlowCopy>,
+    ) -> (
+        Arc<StandardExecutionService>,
+        crate::infrastructure::event_bus::EventReceiver,
+    ) {
+        let tenant = CoreTenantId::consumer();
+        let agent = make_agent("worker", None, None);
+        let agents = Arc::new(InMemoryAgentRepository::new());
+        agents.save_for_tenant(&tenant, &agent).await.unwrap();
+        let bus = Arc::new(EventBus::with_default_capacity());
+        let service = Arc::new(StandardExecutionService::new(
+            agents,
+            Arc::new(TestVolumeService {
+                volumes: HashMap::new(),
+            }),
+            Arc::new(Supervisor::new(Arc::new(TestRuntime::default()))),
+            Arc::new(InMemoryExecutionRepository::new()),
+            bus.clone(),
+            Arc::new(crate::domain::node_config::NodeConfigManifest::default()),
+        ));
+        service.set_made_files(copy.clone());
+        let events = bus.subscribe();
+        service
+            .start_execution(
+                agent.id,
+                ExecutionInput {
+                    intent: Some("test".to_string()),
+                    input: serde_json::json!({ "tenant_id": "zaru-consumer" }),
+                    workspace_volume_id: None,
+                    workspace_volume_mount_path: None,
+                    workspace_remote_path: None,
+                    workflow_execution_id: None,
+                    attachments: Vec::new(),
+                },
+                "test-ctx".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), copy.begun.notified())
+            .await
+            .expect("the agent is done and the run's files are copied");
+        (service, events)
+    }
+
+    /// A stopping node lets a run whose agent is done copy its files and tell
+    /// its end.
+    #[tokio::test]
+    async fn the_drain_waits_until_the_files_of_a_finished_run_are_copied() {
+        let copy = Arc::new(SlowCopy::default());
+        let (service, mut events) = node_copying(copy.clone()).await;
+
+        let node = service.clone();
+        let stop =
+            tokio::spawn(async move { node.drain(std::time::Duration::from_secs(10)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(!stop.is_finished(), "the node did not wait for the copy");
+        copy.may_end.notify_one();
+        let outcome = stop.await.unwrap();
+
+        assert!(copy.ended.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            outcome,
+            DrainOutcome {
+                ended_by_themselves: 1,
+                ended_by_drain: 0
+            }
+        );
+        let told = wait_for_terminal_event(&mut events).await;
+        assert!(
+            matches!(told, ExecutionEvent::ExecutionCompleted { .. }),
+            "{told:?}"
+        );
+    }
+
+    /// A copy that does not end holds the stop no longer than the drain time,
+    /// and one that panicked does not hold it.
+    #[tokio::test]
+    async fn a_copy_holds_the_stop_no_longer_than_the_drain_time() {
+        for (panics, drain_time) in [(false, 1), (true, 60)] {
+            let copy = Arc::new(SlowCopy {
+                panics,
+                ..SlowCopy::default()
+            });
+            let (service, _events) = node_copying(copy.clone()).await;
+
+            let stop = service.drain(std::time::Duration::from_secs(drain_time));
+            tokio::time::timeout(std::time::Duration::from_secs(10), stop)
+                .await
+                .unwrap_or_else(|_| panic!("the stop hangs; the copy panics: {panics}"));
+
+            assert!(!copy.ended.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    /// A stopping node lets a child whose agent is done write its end, also
+    /// when its parent does not run any more.
+    #[tokio::test]
+    async fn the_drain_waits_until_the_end_of_a_child_is_written() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let child_agent = make_agent("child-worker", None, None);
+        let parent_execution = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+        let agents = Arc::new(InMemoryAgentRepository::new());
+        for agent in [&parent_agent, &child_agent] {
+            agents.save_for_tenant(&tenant, agent).await.unwrap();
+        }
+        let slow = Arc::new(SlowCopy::default());
+        let repo = Arc::new(OwnedElsewhere {
+            inner: InMemoryExecutionRepository::new(),
+            owner: None,
+            requested: std::sync::atomic::AtomicBool::new(false),
+            completes_meanwhile: std::sync::atomic::AtomicBool::new(false),
+            slow_end: Some(slow.clone()),
+        });
+        repo.save_for_tenant(&tenant, &parent_execution)
+            .await
+            .unwrap();
+        let service = Arc::new(StandardExecutionService::new(
+            agents,
+            Arc::new(TestVolumeService {
+                volumes: HashMap::new(),
+            }),
+            Arc::new(Supervisor::new(Arc::new(TestRuntime::default()))),
+            repo.clone(),
+            Arc::new(EventBus::with_default_capacity()),
+            Arc::new(crate::domain::node_config::NodeConfigManifest::default()),
+        ));
+        let child_id = service
+            .start_child_execution(
+                child_agent.id,
+                ExecutionInput {
+                    intent: Some("test".to_string()),
+                    input: serde_json::json!({}),
+                    workspace_volume_id: None,
+                    workspace_volume_mount_path: None,
+                    workspace_remote_path: None,
+                    workflow_execution_id: None,
+                    attachments: Vec::new(),
+                },
+                parent_execution.id,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), slow.begun.notified())
+            .await
+            .expect("the child's agent is done and its end is being written");
+
+        let node = service.clone();
+        let stop =
+            tokio::spawn(async move { node.drain(std::time::Duration::from_secs(10)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(!stop.is_finished(), "the node did not wait for the child");
+        slow.may_end.notify_one();
+        stop.await.unwrap();
+
+        let child = repo
+            .find_by_id_for_tenant(&tenant, child_id)
+            .await
+            .unwrap()
+            .expect("the child is recorded");
+        assert_eq!(child.status, ExecutionStatus::Completed);
     }
 
     /// ADR-152 D5.2: when a write finds an execution adopted from under
