@@ -1532,6 +1532,11 @@ impl crate::domain::repository::WorkflowExecutionRepository
     ) -> Result<(), RepositoryError> {
         let mut events = self.events.write().unwrap();
         let trail = events.entry(execution_id).or_default();
+        // A sequence already stored stays as it is, as the Postgres
+        // repository's ON CONFLICT DO NOTHING keeps it.
+        if trail.iter().any(|event| event.sequence == sequence_number) {
+            return Ok(());
+        }
         trail.push(crate::domain::workflow::WorkflowExecutionEventRecord {
             sequence: sequence_number,
             event_type,

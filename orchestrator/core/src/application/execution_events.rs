@@ -8,7 +8,9 @@
 //! applied by the [`TemporalEventListener`] within its deadline, and marked
 //! applied; a repeat is answered as the first was, an event whose
 //! predecessor is not applied yet is refused so the worker retries it, and
-//! an event that fails to apply gives its sequence back. The end of a run is
+//! an event that fails to apply gives its sequence back. Only an event that is
+//! wrong in itself is refused for good; any other failure may pass, so the
+//! worker sends the event again. The end of a run is
 //! never refused for an event missing before it: it is applied with the
 //! missing events named on it (zaru ITEM-2062). A step's output
 //! chunk is published on the event bus once (ADR-050 Update E5).
@@ -22,7 +24,8 @@ use crate::domain::execution_event_receipt::{Claim, ExecutionEventReceipts, Outp
 use crate::domain::repository::WorkflowExecutionRepository;
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::temporal_event_listener::{
-    EventDeadlineExceeded, TemporalEventListener, TemporalEventPayload, TEMPORAL_EVENT_DEADLINE,
+    EventDeadlineExceeded, InvalidEvent, TemporalEventListener, TemporalEventPayload,
+    TEMPORAL_EVENT_DEADLINE,
 };
 
 /// How long a claim stands unapplied before another caller may take it
@@ -55,10 +58,13 @@ pub enum IntakeError {
     Ahead { sequence: i64 },
     #[error("event {sequence} is being applied by another call")]
     InFlight { sequence: i64 },
+    /// The event is wrong in itself: sent again, it is refused again.
     #[error("{0}")]
     Refused(String),
     #[error("{0}")]
     DeadlineExceeded(String),
+    /// The event, its claim or its receipt was not stored, or it was not
+    /// applied for a reason core cannot tell: sent again, it may be applied.
     #[error("{0}")]
     Store(String),
 }
@@ -175,6 +181,15 @@ impl ExecutionEventIntake {
                 self.give_back(execution, sequence).await;
                 if e.downcast_ref::<EventDeadlineExceeded>().is_some() {
                     Err(IntakeError::DeadlineExceeded(e.to_string()))
+                } else if e.downcast_ref::<InvalidEvent>().is_none() {
+                    tracing::warn!(
+                        %event_type,
+                        execution_id = %execution,
+                        sequence,
+                        error = format!("{e:#}"),
+                        "execution event not applied; the worker sends it again"
+                    );
+                    Err(IntakeError::Store(format!("{e:#}")))
                 } else {
                     tracing::warn!(
                         %event_type,

@@ -8,7 +8,8 @@
 //! entered and exited keep the run's running states (ADR-015 Update of
 //! 2026-12-19, item 9), a cancellation the worker reports ends the run
 //! cancelled (ADR-050 Update E4), and a step's output chunk is published once
-//! (E5).
+//! (E5). An event the store failed on is answered as one to send again, and
+//! counts once when it comes again; only an event wrong in itself is refused.
 
 use aegis_orchestrator_core::application::execution_events::{
     Applied, ExecutionEventIntake, IntakeError,
@@ -16,11 +17,11 @@ use aegis_orchestrator_core::application::execution_events::{
 use aegis_orchestrator_core::domain::events::ContainerRunEvent;
 use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
 use aegis_orchestrator_core::domain::execution_event_receipt::{OutputChunk, OutputStream};
-use aegis_orchestrator_core::domain::repository::WorkflowExecutionRepository;
+use aegis_orchestrator_core::domain::repository::{RepositoryError, WorkflowExecutionRepository};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{
     StateKind, StateName, TransitionCondition, TransitionRule, Workflow, WorkflowExecution,
-    WorkflowMetadata, WorkflowSpec, WorkflowState,
+    WorkflowExecutionEventRecord, WorkflowId, WorkflowMetadata, WorkflowSpec, WorkflowState,
 };
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
 use aegis_orchestrator_core::infrastructure::repositories::{
@@ -29,7 +30,7 @@ use aegis_orchestrator_core::infrastructure::repositories::{
 use aegis_orchestrator_core::infrastructure::{TemporalEventListener, TemporalEventPayload};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn system_state(target: Option<&str>) -> WorkflowState {
     WorkflowState {
@@ -93,6 +94,176 @@ fn workflow() -> Workflow {
     .unwrap()
 }
 
+/// A store that loses its connection once, at the call named in `fails_at`.
+struct FailsOnce {
+    inner: Arc<InMemoryWorkflowExecutionRepository>,
+    fails_at: Mutex<Option<&'static str>>,
+}
+
+impl FailsOnce {
+    fn reach(&self, call: &'static str) -> Result<(), RepositoryError> {
+        let mut fails_at = self.fails_at.lock().unwrap();
+        if *fails_at == Some(call) {
+            *fails_at = None;
+            return Err(RepositoryError::Database("connection reset".to_string()));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkflowExecutionRepository for FailsOnce {
+    async fn save_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        execution: &WorkflowExecution,
+    ) -> Result<(), RepositoryError> {
+        self.inner.save_for_tenant(tenant_id, execution).await
+    }
+
+    async fn save_unfinished(
+        &self,
+        tenant_id: &TenantId,
+        execution: &WorkflowExecution,
+    ) -> Result<bool, RepositoryError> {
+        self.reach("save_unfinished")?;
+        self.inner.save_unfinished(tenant_id, execution).await
+    }
+
+    async fn add_running_state(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        state: &StateName,
+    ) -> Result<(), RepositoryError> {
+        self.reach("add_running_state")?;
+        self.inner
+            .add_running_state(tenant_id, execution_id, state)
+            .await
+    }
+
+    async fn remove_running_state(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        state: &StateName,
+    ) -> Result<(), RepositoryError> {
+        self.inner
+            .remove_running_state(tenant_id, execution_id, state)
+            .await
+    }
+
+    async fn find_tenant_id_by_execution(
+        &self,
+        id: ExecutionId,
+    ) -> Result<Option<TenantId>, RepositoryError> {
+        self.inner.find_tenant_id_by_execution(id).await
+    }
+
+    async fn find_by_id_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<Option<WorkflowExecution>, RepositoryError> {
+        self.reach("find_by_id_for_tenant")?;
+        self.inner.find_by_id_for_tenant(tenant_id, id).await
+    }
+
+    async fn find_active_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+        self.inner.find_active_for_tenant(tenant_id).await
+    }
+
+    async fn find_by_workflow_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow_id: WorkflowId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+        self.inner
+            .find_by_workflow_for_tenant(tenant_id, workflow_id, limit, offset)
+            .await
+    }
+
+    async fn update_temporal_linkage_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        execution_id: ExecutionId,
+        temporal_workflow_id: &str,
+        temporal_run_id: &str,
+    ) -> Result<(), RepositoryError> {
+        self.inner
+            .update_temporal_linkage_for_tenant(
+                tenant_id,
+                execution_id,
+                temporal_workflow_id,
+                temporal_run_id,
+            )
+            .await
+    }
+
+    async fn append_event(
+        &self,
+        execution_id: ExecutionId,
+        sequence_number: i64,
+        event_type: String,
+        payload: serde_json::Value,
+        iteration_number: Option<u8>,
+    ) -> Result<(), RepositoryError> {
+        self.reach("append_event")?;
+        self.inner
+            .append_event(
+                execution_id,
+                sequence_number,
+                event_type,
+                payload,
+                iteration_number,
+            )
+            .await
+    }
+
+    async fn find_events_by_execution(
+        &self,
+        id: ExecutionId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<WorkflowExecutionEventRecord>, RepositoryError> {
+        self.inner.find_events_by_execution(id, limit, offset).await
+    }
+
+    async fn count_by_workflow_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        workflow_id: WorkflowId,
+    ) -> Result<i64, RepositoryError> {
+        self.inner
+            .count_by_workflow_for_tenant(tenant_id, workflow_id)
+            .await
+    }
+
+    async fn list_paginated_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+        self.inner
+            .list_paginated_for_tenant(tenant_id, limit, offset)
+            .await
+    }
+
+    async fn list_paginated_all(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<WorkflowExecution>, RepositoryError> {
+        self.inner.list_paginated_all(limit, offset).await
+    }
+}
+
 struct Run {
     tenant: TenantId,
     execution_id: ExecutionId,
@@ -102,6 +273,10 @@ struct Run {
 }
 
 async fn a_run() -> Run {
+    a_run_whose_store_fails_once_at(None).await
+}
+
+async fn a_run_whose_store_fails_once_at(call: Option<&'static str>) -> Run {
     let tenant = TenantId::from_string("tenant-acme").unwrap();
     let workflow = workflow();
     let execution_id = ExecutionId::new();
@@ -114,10 +289,14 @@ async fn a_run() -> Run {
     let repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
     repo.save_for_tenant(&tenant, &execution).await.unwrap();
     let bus = Arc::new(EventBus::new(64));
-    let listener = Arc::new(TemporalEventListener::new(bus.clone(), repo.clone()));
+    let store = Arc::new(FailsOnce {
+        inner: repo.clone(),
+        fails_at: Mutex::new(call),
+    });
+    let listener = Arc::new(TemporalEventListener::new(bus.clone(), store.clone()));
     let intake = ExecutionEventIntake::new(
         listener,
-        repo.clone(),
+        store,
         Arc::new(InMemoryExecutionEventReceipts::default()),
         bus.clone(),
     );
@@ -203,6 +382,114 @@ async fn an_event_is_applied_once_per_execution_and_sequence() {
         .count();
     assert_eq!(entries, 1, "a repeat publishes nothing");
     assert_eq!(running(&run).await, vec!["BUILD"]);
+}
+
+/// Send `sent` to a run whose store fails once at `call`, then again, then
+/// once more. Answers the run and how often its bus was told of `told`.
+async fn sent_again_after_the_store_failed(
+    call: &'static str,
+    sent: impl Fn(&Run) -> TemporalEventPayload,
+    told: &str,
+) -> (Run, usize) {
+    let run = a_run_whose_store_fails_once_at(Some(call)).await;
+    let mut receiver = run.bus.subscribe();
+    let failed = run.intake.publish("tenant-acme", sent(&run)).await;
+    assert!(
+        matches!(&failed, Err(IntakeError::Store(why)) if why.contains("connection reset")),
+        "{call}: {failed:?}"
+    );
+    assert_eq!(
+        run.intake.publish("tenant-acme", sent(&run)).await,
+        Ok(Applied::First),
+        "{call}"
+    );
+    assert_eq!(
+        run.intake.publish("tenant-acme", sent(&run)).await,
+        Ok(Applied::Repeated),
+        "{call}"
+    );
+    let times = published(&mut receiver)
+        .into_iter()
+        .filter(|event| format!("{event:?}").contains(told))
+        .count();
+    (run, times)
+}
+
+/// ITEM-691: one lost database connection failed a healthy run, because the
+/// worker never sends a refused event again. The calls are those an entered
+/// state makes, in order, so the later ones leave the event half applied.
+#[tokio::test]
+async fn an_event_the_store_failed_on_is_sent_again_and_counts_once() {
+    for call in [
+        "append_event",
+        "find_by_id_for_tenant",
+        "save_unfinished",
+        "add_running_state",
+    ] {
+        let entered = |run: &Run| {
+            event(
+                run,
+                1,
+                "WorkflowStateEntered",
+                json!({"state_name": "LINT"}),
+            )
+        };
+        let (run, times) =
+            sent_again_after_the_store_failed(call, entered, "WorkflowStateEntered").await;
+        assert_eq!(times, 1, "{call}");
+        assert_eq!(trail(&run).await.len(), 1, "{call}");
+        assert_eq!(running(&run).await, vec!["LINT"], "{call}");
+        assert_eq!(recorded(&run).await.current_state.as_str(), "LINT");
+    }
+}
+
+#[tokio::test]
+async fn an_end_the_store_failed_on_is_sent_again_and_ends_the_run_once() {
+    for call in ["append_event", "find_by_id_for_tenant", "save_unfinished"] {
+        let (run, times) =
+            sent_again_after_the_store_failed(call, failed, "WorkflowExecutionFailed").await;
+        assert_eq!(times, 1, "{call}");
+        assert_eq!(trail(&run).await.len(), 1, "{call}");
+        assert_eq!(recorded(&run).await.status, ExecutionStatus::Failed);
+    }
+}
+
+/// Sent again, such an event would be wrong again: it is refused for good,
+/// and nothing of it is kept.
+#[tokio::test]
+async fn an_event_wrong_in_itself_is_refused_and_leaves_nothing() {
+    for (event_type, extra) in [
+        ("NoSuchEvent", json!({})),
+        ("WorkflowStateEntered", json!({})),
+        ("WorkflowStateEntered", json!({"state_name": ""})),
+        (
+            "WorkflowStateExited",
+            json!({"state_name": "", "output": {}}),
+        ),
+        (
+            "WorkflowExecutionCompleted",
+            json!({"state_name": "", "final_blackboard": {}}),
+        ),
+        (
+            "WorkflowExecutionFailed",
+            json!({"error": "BUILD failed", "timestamp": "yesterday"}),
+        ),
+        ("RefinementApplied", json!({"iteration_number": 1})),
+        ("WorkflowConcurrencyWaiting", json!({})),
+        ("ContainerRunStarted", json!({"timestamp": "yesterday"})),
+    ] {
+        let run = a_run().await;
+        let answer = run
+            .intake
+            .publish("tenant-acme", event(&run, 1, event_type, extra.clone()))
+            .await;
+        assert!(
+            matches!(answer, Err(IntakeError::Refused(_))),
+            "{event_type} {extra}: {answer:?}"
+        );
+        assert!(trail(&run).await.is_empty(), "{event_type} {extra}");
+        assert_eq!(recorded(&run).await.status, ExecutionStatus::Running);
+    }
 }
 
 #[tokio::test]

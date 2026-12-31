@@ -276,6 +276,53 @@ async fn an_end_is_taken_past_missing_events_and_late_ones_leave_it() {
     db.drop().await;
 }
 
+/// The store failed after it had kept the event and before the run's record
+/// followed: sent again, the event is applied and stands once.
+#[tokio::test]
+async fn an_event_half_applied_stands_once_when_it_is_sent_again() {
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let (tenant, execution, repo, intake) = a_recorded_run(&db.pool).await;
+    let run = execution.id;
+    let entered = payload(
+        run,
+        1,
+        "WorkflowStateEntered",
+        serde_json::json!({"state_name": "DEPLOY"}),
+    );
+    repo.append_event(
+        run,
+        1,
+        entered.event_type.clone(),
+        serde_json::to_value(&entered).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        intake.publish(tenant.as_str(), entered.clone()).await,
+        Ok(Applied::First)
+    );
+    assert_eq!(
+        intake.publish(tenant.as_str(), entered).await,
+        Ok(Applied::Repeated)
+    );
+
+    let listed = repo.find_events_by_execution(run, 100, 0).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    let recorded = repo.find_by_id_for_tenant(&tenant, run).await.unwrap();
+    let running: Vec<String> = recorded
+        .unwrap()
+        .running_states
+        .iter()
+        .map(|state| state.as_str().to_string())
+        .collect();
+    assert_eq!(running, vec!["DEPLOY"]);
+    db.drop().await;
+}
+
 /// A run waiting for its concurrency group, then superseded: both stand in
 /// the run's event list, the cancellation with the run that superseded it
 /// (ADR-050 Update E4), each once although the worker sent each twice.

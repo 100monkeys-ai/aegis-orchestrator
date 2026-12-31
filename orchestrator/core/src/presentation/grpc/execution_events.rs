@@ -265,3 +265,18 @@ impl ExecutionEvents for ExecutionEventsService {
             .map_err(status)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The worker sends an event again on UNAVAILABLE and gives up on
+    /// INVALID_ARGUMENT.
+    #[test]
+    fn a_store_that_failed_is_unavailable_and_a_wrong_event_is_an_invalid_argument() {
+        let failed = status(IntakeError::Store("connection reset".to_string()));
+        assert_eq!(failed.code(), tonic::Code::Unavailable);
+        let wrong = status(IntakeError::Refused("Unknown event_type: X".to_string()));
+        assert_eq!(wrong.code(), tonic::Code::InvalidArgument);
+    }
+}

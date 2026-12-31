@@ -153,6 +153,17 @@ pub struct EventDeadlineExceeded {
     pub deadline: std::time::Duration,
 }
 
+/// The event is wrong in itself: an unknown type, a field that is missing or
+/// cannot be read. Sent again, it is wrong again. An error of the listener that
+/// is not this one may pass, such as a store that did not answer.
+#[derive(Debug, thiserror::Error)]
+#[error("{0:#}")]
+pub struct InvalidEvent(anyhow::Error);
+
+fn invalid(why: anyhow::Error) -> anyhow::Error {
+    InvalidEvent(why).into()
+}
+
 /// External event payload from Temporal worker
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct TemporalEventPayload {
@@ -620,6 +631,60 @@ impl TemporalEventMapper {
     }
 }
 
+/// The refinement a `RefinementApplied` event tells of: its run, its iteration
+/// and the domain event.
+fn refinement_applied(
+    payload: &TemporalEventPayload,
+) -> Result<(ExecutionId, u8, crate::domain::events::ExecutionEvent)> {
+    let execution_id = ExecutionId(
+        Uuid::parse_str(&payload.execution_id)
+            .context("Invalid execution_id for RefinementApplied event")?,
+    );
+    let agent_id_str = payload
+        .agent_id
+        .as_deref()
+        .ok_or_else(|| anyhow!("RefinementApplied event requires agent_id"))?;
+    let agent_id = crate::domain::agent::AgentId(
+        Uuid::parse_str(agent_id_str)
+            .context("Failed to parse agent_id as UUID for RefinementApplied event")?,
+    );
+    let iteration_number = payload
+        .iteration_number
+        .ok_or_else(|| anyhow!("Missing iteration_number for RefinementApplied event"))?;
+    let diff = match &payload.code_diff {
+        Some(serde_json::Value::String(diff)) => diff.clone(),
+        Some(other) => {
+            return Err(anyhow!(
+                "Invalid code_diff format for RefinementApplied event: expected string, got {other}"
+            ));
+        }
+        None => return Err(anyhow!("Missing code_diff for RefinementApplied event")),
+    };
+    let applied_at = DateTime::parse_from_rfc3339(&payload.timestamp)
+        .context("Failed to parse timestamp as RFC3339 for RefinementApplied event")?
+        .with_timezone(&Utc);
+    let domain_event = crate::domain::events::ExecutionEvent::RefinementApplied {
+        execution_id,
+        agent_id,
+        iteration_number,
+        // NOTE: RefinementApplied code diffs are persisted under the canonical
+        // validation feedback artifact path. The file_path here is intentionally
+        // set to VALIDATION_FEEDBACK_FILE_NAME to indicate where in the workspace
+        // this diff content should be stored/loaded.
+        code_diff: crate::domain::execution::CodeDiff {
+            file_path: VALIDATION_FEEDBACK_FILE_NAME.to_string(),
+            diff,
+        },
+        applied_at,
+        cortex_pattern_id: None,
+        cortex_pattern_category: None,
+        cortex_success_score: None,
+        cortex_solution_approach: None,
+        constructed: None,
+    };
+    Ok((execution_id, iteration_number, domain_event))
+}
+
 /// Temporal Event Listener Service
 ///
 /// Application service that receives Temporal events and publishes to event bus.
@@ -667,7 +732,8 @@ impl TemporalEventListener {
         };
         let run = Uuid::parse_str(execution_id)
             .context("Invalid execution_id format (expected UUID)")
-            .map(ExecutionId)?;
+            .map(ExecutionId)
+            .map_err(invalid)?;
         let runs = &self.execution_repository;
         let Some(tenant_id) = runs
             .find_tenant_id_by_execution(run)
@@ -1088,9 +1154,12 @@ impl TemporalEventListener {
     ///
     /// # Errors
     ///
-    /// - Invalid event format
-    /// - Unrecognized event type
-    /// - Missing required fields
+    /// - [`InvalidEvent`]: an invalid format, an unrecognized event type or a
+    ///   missing required field. Nothing of the event was kept.
+    /// - Any other error: the event was not applied, or in part. Handled again,
+    ///   it is applied once: the append ignores a sequence already stored, what
+    ///   the run's record holds is set and not added to, and the bus is told
+    ///   last.
     pub async fn handle_event(&self, mut payload: TemporalEventPayload) -> Result<String> {
         payload.network_presets = match payload.event_type.as_str() {
             "WorkflowExecutionStarted" => self.presets_of(&payload.execution_id).await?,
@@ -1099,57 +1168,8 @@ impl TemporalEventListener {
 
         // Special case for RefinementApplied execution event
         if payload.event_type == EVENT_TYPE_REFINEMENT_APPLIED {
-            let execution_id = ExecutionId(uuid::Uuid::parse_str(&payload.execution_id)?);
-            let agent_id_str = payload
-                .agent_id
-                .clone()
-                .ok_or_else(|| anyhow!("RefinementApplied event requires agent_id"))?;
-            let agent_id = crate::domain::agent::AgentId(
-                uuid::Uuid::parse_str(&agent_id_str)
-                    .context("Failed to parse agent_id as UUID for RefinementApplied event")?,
-            );
-            let iteration_number = payload
-                .iteration_number
-                .ok_or_else(|| anyhow!("Missing iteration_number for RefinementApplied event"))?;
-
-            let diff_val = payload
-                .code_diff
-                .clone()
-                .ok_or_else(|| anyhow!("Missing code_diff for RefinementApplied event"))?;
-            let diff_str = match diff_val {
-                serde_json::Value::String(s) => s,
-                other => {
-                    return Err(anyhow!(
-                        "Invalid code_diff format for RefinementApplied event: expected string, got {other}"
-                    ));
-                }
-            };
-
-            let code_diff = crate::domain::execution::CodeDiff {
-                // NOTE: RefinementApplied code diffs are persisted under the canonical
-                // validation feedback artifact path. The file_path here is intentionally
-                // set to VALIDATION_FEEDBACK_FILE_NAME to indicate where in the workspace
-                // this diff content should be stored/loaded.
-                file_path: VALIDATION_FEEDBACK_FILE_NAME.to_string(),
-                diff: diff_str,
-            };
-
-            let applied_at = DateTime::parse_from_rfc3339(&payload.timestamp)
-                .context("Failed to parse timestamp as RFC3339 for RefinementApplied event")?
-                .with_timezone(&Utc);
-
-            let domain_event = crate::domain::events::ExecutionEvent::RefinementApplied {
-                execution_id,
-                agent_id,
-                iteration_number,
-                code_diff,
-                applied_at,
-                cortex_pattern_id: None,
-                cortex_pattern_category: None,
-                cortex_success_score: None,
-                cortex_solution_approach: None,
-                constructed: None,
-            };
+            let (execution_id, iteration_number, domain_event) =
+                refinement_applied(&payload).map_err(invalid)?;
 
             self.persist_and_publish_execution_event(
                 execution_id,
@@ -1170,14 +1190,15 @@ impl TemporalEventListener {
         if payload.event_type == EVENT_TYPE_WORKFLOW_CONCURRENCY_WAITING {
             let execution_id = ExecutionId(
                 Uuid::parse_str(&payload.execution_id)
-                    .context("Invalid execution_id for WorkflowConcurrencyWaiting event")?,
+                    .context("Invalid execution_id for WorkflowConcurrencyWaiting event")
+                    .map_err(invalid)?,
             );
             if payload.group.as_deref().unwrap_or_default().is_empty()
                 || payload.holder_execution_id.is_none()
             {
-                return Err(anyhow!(
+                return Err(invalid(anyhow!(
                     "WorkflowConcurrencyWaiting requires group and holder_execution_id"
-                ));
+                )));
             }
             self.persist_workflow_event(
                 execution_id,
@@ -1201,10 +1222,12 @@ impl TemporalEventListener {
         ) {
             let execution_id = ExecutionId(
                 Uuid::parse_str(&payload.execution_id)
-                    .context("Invalid execution_id for ContainerRun event")?,
+                    .context("Invalid execution_id for ContainerRun event")
+                    .map_err(invalid)?,
             );
             let timestamp = DateTime::parse_from_rfc3339(&payload.timestamp)
-                .context("Invalid timestamp for ContainerRun event")?
+                .context("Invalid timestamp for ContainerRun event")
+                .map_err(invalid)?
                 .with_timezone(&Utc);
             let state_name = payload.state_name.clone().unwrap_or_default();
             let edge_id = self.edge_of(execution_id).await;
@@ -1259,7 +1282,21 @@ impl TemporalEventListener {
 
         // Step 1: Map external event to domain event (ACL)
         let domain_event = TemporalEventMapper::to_domain_event(&payload)
-            .context("Failed to map Temporal event to domain event")?;
+            .context("Failed to map Temporal event to domain event")
+            .map_err(invalid)?;
+        // A state's name is read again once the event is stored: one that names
+        // no state is refused before anything of it is kept. A gate's request
+        // may name none.
+        if !matches!(
+            domain_event,
+            WorkflowEvent::WorkflowHumanInputRequested { .. }
+        ) {
+            if let Some(state_name) = &payload.state_name {
+                StateName::new(state_name)
+                    .with_context(|| format!("Invalid state_name in {} event", payload.event_type))
+                    .map_err(invalid)?;
+            }
+        }
 
         // All remaining workflow events are execution-scoped and carry an execution_id.
         let execution_id_obj = match &domain_event {
@@ -1291,10 +1328,10 @@ impl TemporalEventListener {
             | WorkflowEvent::WorkflowRegistered { .. }
             | WorkflowEvent::WorkflowScopeChanged { .. }
             | WorkflowEvent::WorkflowRemoved { .. } => {
-                return Err(anyhow!(
+                return Err(invalid(anyhow!(
                     "the temporal worker reports no {} event",
                     payload.event_type
-                ));
+                )));
             }
         };
 
