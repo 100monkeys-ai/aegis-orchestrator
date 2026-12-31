@@ -196,8 +196,11 @@ async fn a_free_persons_tenant_may_not_add_a_sixth_agent_but_may_update_and_over
         .await
         .expect_err("a sixth agent is refused");
     let message = refused.to_string();
-    assert!(message.starts_with("quota_exceeded:"), "{message}");
-    assert!(message.contains("limit 5"), "{message}");
+    assert_eq!(
+        message,
+        "Plan limit reached: this workspace may have 5 agents, and has as many. Archive one to \
+         add another. The Pro plan allows 50."
+    );
     assert_eq!(daemon.agents.count_active(&tenant).await.unwrap(), 5);
 
     daemon
@@ -298,7 +301,12 @@ async fn a_free_persons_tenant_may_not_run_a_third_execution_at_once() {
         .check_execution_quota(&tenant)
         .await
         .expect_err("a third is refused");
-    assert!(refused.to_string().contains("limit 2"), "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("may have 2 agent runs going at once"),
+        "{refused}"
+    );
     db.drop().await;
 }
 

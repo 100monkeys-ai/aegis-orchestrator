@@ -255,11 +255,18 @@ pub(crate) async fn deploy_agent_handler(
 
 /// The status an agent create or update answers when the lifecycle refuses
 /// it: 422 for a manifest its own rules refuse, its runtime's shape among
-/// them (ITEM-65); 400 for a bound under two whole tries (AEGIS ADR-141,
+/// them (ITEM-65), and for an agent past the plan's cap (ADR-056);
+/// 400 for a bound under two whole tries (AEGIS ADR-141,
 /// Update of 2026-10-21, clause 12) and for a security context the registry
 /// does not hold, 403 for one the caller may not name (AEGIS ADR-102 D3,
 /// ITEM-1472); the `error` is the refusal's sentence; 500 otherwise.
 fn agent_write_refusal_status(error: &anyhow::Error) -> StatusCode {
+    if error
+        .downcast_ref::<aegis_orchestrator_core::domain::tenancy::PlanQuotaReached>()
+        .is_some()
+    {
+        return StatusCode::UNPROCESSABLE_ENTITY;
+    }
     if error
         .downcast_ref::<aegis_orchestrator_core::domain::agent::ManifestRefusal>()
         .is_some()
@@ -467,19 +474,12 @@ pub(super) fn rate_limit_refusal(
             headers.insert(name, value);
         }
     }
-    Some((
-        StatusCode::TOO_MANY_REQUESTS,
-        headers,
-        serde_json::json!({
-            "error": refused.to_string(),
-            "resource": refused.resource_name(),
-            "window": refused.window_name(),
-            "retry_after_seconds": refused.retry_after_seconds,
-            "limit": refused.limit,
-            "remaining": refused.remaining,
-            "reset": reset,
-        }),
-    ))
+    let mut body = refused.answer_fields(chrono::Utc::now());
+    body["error"] = refused.to_string().into();
+    body["resource"] = refused.resource_name().into();
+    body["window"] = refused.window_name().into();
+    body["reset"] = reset.into();
+    Some((StatusCode::TOO_MANY_REQUESTS, headers, body))
 }
 
 /// The answer of `POST /v1/agents/{agent_id}/execute` when the execution did
@@ -489,6 +489,15 @@ fn execute_start_failure(e: &anyhow::Error) -> (StatusCode, HeaderMap, serde_jso
     // AEGIS ADR-072 §9: an exhausted rate limit is 429 with its headers.
     if let Some(limited) = rate_limit_refusal(e) {
         return limited;
+    }
+    // AEGIS ADR-056: as many runs going as the plan allows at once is 422,
+    // as the SEAL route's QUOTA_EXCEEDED is; no window closes to retry at.
+    if let Some(reached) =
+        e.downcast_ref::<aegis_orchestrator_core::domain::tenancy::PlanQuotaReached>()
+    {
+        let mut body = reached.answer_fields();
+        body["error"] = reached.to_string().into();
+        return (StatusCode::UNPROCESSABLE_ENTITY, HeaderMap::new(), body);
     }
     // This node is stopping: the caller tries again and reaches another
     // (aegis-architecture ITEM-501).
@@ -1638,7 +1647,7 @@ mod tests {
             ),
             (
                 &serde_json::json!(
-                    "Rate limit exceeded for agent execution (tenant: zaru-consumer), retry after 42s"
+                    "Rate limit exceeded: this workspace's limit of agent runs a minute (10) is reached. Try again in 42 seconds."
                 ),
                 &serde_json::json!("agent_execution"),
                 &serde_json::json!("per_minute"),
@@ -1648,6 +1657,15 @@ mod tests {
             ),
             "{body}"
         );
+        // AEGIS ADR-072 §9 names the body's fields; the page that shows the
+        // refusal reads them (zaru ITEM-2023).
+        assert_eq!(body["resource_type"], "agent_execution", "{body}");
+        assert_eq!(body["bucket"], "per_minute", "{body}");
+        assert_eq!(body["holder"], "workspace", "{body}");
+        assert_eq!(body["team"], false, "{body}");
+        assert!(body["resets_at"].is_string(), "{body}");
+        assert!(body.get("next_plan").is_some(), "{body}");
+        assert!(!body.to_string().contains("zaru-consumer"), "{body}");
     }
 
     /// An execution that a stopping node refuses answers 503 and when to try
@@ -1662,6 +1680,32 @@ mod tests {
         assert_eq!(
             body,
             serde_json::json!({ "error": NodeDraining.to_string() })
+        );
+    }
+
+    /// zaru ITEM-2023: a run past the plan's runs at once, and an agent past
+    /// the plan's agents, are refused 422 with the cap, never a 500.
+    #[test]
+    fn a_plans_cap_is_refused_422_with_its_number() {
+        use aegis_orchestrator_core::domain::tenancy::{PlanQuotaReached, TenantQuotaKind};
+        let reached = |kind| -> anyhow::Error {
+            PlanQuotaReached {
+                kind,
+                current: 2,
+                limit: 2,
+                team: false,
+            }
+            .into()
+        };
+        let runs = reached(TenantQuotaKind::ConcurrentExecutions);
+        let (status, _, body) = execute_start_failure(&runs);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "quota_exceeded", "{body}");
+        assert_eq!(body["limit"], 2, "{body}");
+        assert_eq!(body["error"], runs.to_string(), "{body}");
+        assert_eq!(
+            agent_write_refusal_status(&reached(TenantQuotaKind::TotalAgents)),
+            StatusCode::UNPROCESSABLE_ENTITY
         );
     }
 

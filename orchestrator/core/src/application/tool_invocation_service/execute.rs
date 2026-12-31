@@ -213,10 +213,13 @@ impl ToolInvocationService {
                 "status": "started",
                 "stream_url": format!("/v1/executions/{}/stream", started.execution_id)
             }))),
-            Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.execute.intent",
-                "error": format!("Failed to start intent execution pipeline: {e:#}")
-            }))),
+            Err(e) => Ok(ToolInvocationResult::Direct(
+                super::start_refusals::start_refused(
+                    "aegis.execute.intent",
+                    format!("Failed to start intent execution pipeline: {e:#}"),
+                    &e,
+                ),
+            )),
         }
     }
 

@@ -2581,16 +2581,18 @@ impl InnerLoopService {
                 {
                     Ok(policy) => match enforcer.check_and_increment(&scope, &policy, 1).await {
                         Ok(decision) if !decision.allowed => {
-                            let retry_hint = decision
-                                .retry_after_seconds
-                                .map(|s| format!(", retry after {s}s"))
-                                .unwrap_or_default();
                             tracing::warn!(
                                 model_alias = %model_alias,
                                 bucket = ?decision.exhausted_bucket,
                                 "Rate limit exceeded for LlmCall"
                             );
-                            anyhow::bail!("Rate limit exceeded for LLM calls{retry_hint}");
+                            // ADR-072 §9: the sentence is the run's error, so it
+                            // says which limit and when to come back.
+                            let refused =
+                                crate::domain::rate_limit::RateLimitExceeded::from_decision(
+                                    &decision, &policy,
+                                );
+                            return Err(refused.into());
                         }
                         Err(e) => {
                             tracing::warn!(

@@ -167,26 +167,166 @@ impl RateLimitExceeded {
     }
 }
 
+/// Whose count a refusal's sentence is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitHolder {
+    Person,
+    Workspace,
+}
+
+/// `seconds` as a person says a wait, rounded up so it is never too short.
+pub fn wait_words(seconds: u64) -> String {
+    let (n, unit) = match seconds {
+        0..=59 => (seconds.max(1), "second"),
+        60..=5_400 => (seconds.div_ceil(60), "minute"),
+        5_401..=172_800 => (seconds.div_ceil(3_600), "hour"),
+        _ => (seconds.div_ceil(86_400), "day"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// What a refusal adds of the lowest plan that allows more, and, in a team,
+/// who can change its plan.
+pub(crate) fn next_plan_words(next: Option<(&'static str, u64)>, team: bool) -> String {
+    match next {
+        Some((plan, allowed)) if team => format!(
+            " The {plan} plan allows {}, and an Owner of the team can change its plan.",
+            grouped(allowed)
+        ),
+        Some((plan, allowed)) => format!(" The {plan} plan allows {}.", grouped(allowed)),
+        None => String::new(),
+    }
+}
+
+/// `12,345,678`.
+pub(crate) fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// What a limit's refusal says to the person it stops: which limit is
+/// reached, with its number, and when to come back. A limit or a window that
+/// is not known is left out. It names no tenant and no user.
+pub fn limit_sentence(
+    holder: LimitHolder,
+    what: &str,
+    window: Option<RateLimitBucket>,
+    limit: u64,
+    retry_after_seconds: u64,
+) -> String {
+    let wait = wait_words(retry_after_seconds);
+    let per = match window {
+        Some(RateLimitBucket::PerMinute) => "a minute",
+        Some(RateLimitBucket::Hourly) => "an hour",
+        Some(RateLimitBucket::Daily) => "a day",
+        Some(RateLimitBucket::Weekly) => "a week",
+        Some(RateLimitBucket::Monthly) => "in 30 days",
+        None => return format!("Rate limit exceeded for {what}. Try again in {wait}."),
+    };
+    let whose = match holder {
+        LimitHolder::Person => "your",
+        LimitHolder::Workspace => "this workspace's",
+    };
+    format!(
+        "Rate limit exceeded: {whose} limit of {what} {per} ({}) is reached. Try again in {wait}.",
+        grouped(limit)
+    )
+}
+
+impl RateLimitExceeded {
+    fn holder(&self) -> LimitHolder {
+        match &self.scope {
+            RateLimitScope::Tenant { .. } => LimitHolder::Workspace,
+            RateLimitScope::User { .. } => LimitHolder::Person,
+        }
+    }
+
+    /// Whether a team's count ran out, whose plan its Owner decides.
+    fn is_team(&self) -> bool {
+        matches!(&self.scope, RateLimitScope::Tenant { tenant_id } if tenant_id.is_team())
+    }
+
+    /// The lowest plan whose table allows more than this limit in the same
+    /// window, with what it allows: a team's plans begin at Business. `None`
+    /// on the highest plan, and where the tables name no such limit.
+    pub fn next_plan(&self) -> Option<(&'static str, u64)> {
+        let bucket = self.bucket?;
+        let plans = [
+            (ZaruTier::Pro, "Pro"),
+            (ZaruTier::Business, "Business"),
+            (ZaruTier::Enterprise, "Enterprise"),
+        ];
+        plans
+            .into_iter()
+            .skip(usize::from(self.is_team()))
+            .find_map(|(tier, name)| {
+                let allowed = tier_defaults(&tier)
+                    .into_iter()
+                    .find(|policy| policy.resource_type == self.resource_type)?
+                    .windows
+                    .get(&bucket)?
+                    .limit;
+                (allowed > self.limit).then_some((name, allowed))
+            })
+    }
+
+    /// The refusal as the fields of an answer (ADR-072 §9), as of `now`.
+    pub fn answer_fields(&self, now: chrono::DateTime<chrono::Utc>) -> serde_json::Value {
+        let resets_at = i64::try_from(self.retry_after_seconds)
+            .ok()
+            .and_then(chrono::Duration::try_seconds)
+            .and_then(|wait| now.checked_add_signed(wait))
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        serde_json::json!({
+            "code": "rate_limited",
+            "resource_type": self.resource_name(),
+            "bucket": self.window_name(),
+            "limit": self.limit,
+            "remaining": self.remaining,
+            "retry_after_seconds": self.retry_after_seconds,
+            "resets_at": resets_at,
+            "holder": match self.holder() {
+                LimitHolder::Person => "person",
+                LimitHolder::Workspace => "workspace",
+            },
+            "team": self.is_team(),
+            "next_plan": self
+                .next_plan()
+                .map(|(name, limit)| serde_json::json!({ "name": name, "limit": limit })),
+        })
+    }
+}
+
 impl std::fmt::Display for RateLimitExceeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let what = match &self.resource_type {
             RateLimitResourceType::SealToolCall { tool_pattern } => {
-                format!("tool calls ({tool_pattern})")
+                format!("calls of {tool_pattern}")
             }
-            RateLimitResourceType::AgentExecution => "agent execution".to_string(),
-            RateLimitResourceType::WorkflowExecution => "workflow execution".to_string(),
-            RateLimitResourceType::LlmCall => "LLM calls".to_string(),
-            RateLimitResourceType::LlmToken => "LLM tokens".to_string(),
+            RateLimitResourceType::AgentExecution => "agent runs".to_string(),
+            RateLimitResourceType::WorkflowExecution => "workflow runs".to_string(),
+            RateLimitResourceType::LlmCall => "model calls".to_string(),
+            RateLimitResourceType::LlmToken => "model tokens".to_string(),
         };
-        let who = match &self.scope {
-            RateLimitScope::Tenant { tenant_id } => format!("tenant: {}", tenant_id.as_str()),
-            RateLimitScope::User { user_id, .. } => format!("user: {user_id}"),
-        };
-        write!(
-            f,
-            "Rate limit exceeded for {what} ({who}), retry after {}s",
-            self.retry_after_seconds
-        )
+        f.write_str(&limit_sentence(
+            self.holder(),
+            &what,
+            self.bucket,
+            self.limit,
+            self.retry_after_seconds,
+        ))?;
+        // A wait of a minute is no reason to change a plan.
+        if self.bucket == Some(RateLimitBucket::PerMinute) {
+            return Ok(());
+        }
+        f.write_str(&next_plan_words(self.next_plan(), self.is_team()))
     }
 }
 
@@ -804,6 +944,135 @@ mod tests {
             "This could not be started just now. Try again in a moment."
         );
         assert_eq!(refused.resource_name(), "agent_execution");
+    }
+
+    fn refused(tenant: &str, bucket: Option<RateLimitBucket>, limit: u64) -> RateLimitExceeded {
+        RateLimitExceeded {
+            resource_type: RateLimitResourceType::AgentExecution,
+            scope: RateLimitScope::Tenant {
+                tenant_id: TenantId::from_realm_slug(tenant).unwrap(),
+            },
+            bucket,
+            limit,
+            remaining: 0,
+            retry_after_seconds: 2_712,
+        }
+    }
+
+    /// AEGIS ADR-072 §9 (zaru ITEM-2023): the sentence says which limit is
+    /// reached, with its number, when to come back and what the next plan
+    /// allows, and never whose id it is.
+    #[test]
+    fn a_refusal_says_its_limit_its_wait_and_the_next_plan_and_no_id() {
+        let own = "u-5d0f6c1e8a434f0b9c2e7b1a3e9d4c55";
+        let hourly = Some(RateLimitBucket::Hourly);
+        assert_eq!(
+            refused(own, hourly, 5).to_string(),
+            "Rate limit exceeded: this workspace's limit of agent runs an hour (5) is reached. \
+             Try again in 46 minutes. The Pro plan allows 50."
+        );
+        assert_eq!(
+            refused("t-1234", hourly, 5).to_string(),
+            "Rate limit exceeded: this workspace's limit of agent runs an hour (5) is reached. \
+             Try again in 46 minutes. The Business plan allows 200, and an Owner of the team \
+             can change its plan."
+        );
+        let person = RateLimitExceeded {
+            resource_type: RateLimitResourceType::LlmToken,
+            scope: RateLimitScope::User {
+                tenant_id: TenantId::from_realm_slug("t-1234").unwrap(),
+                user_id: "5d0f6c1e-8a43-4f0b-9c2e-7b1a3e9d4c55".to_string(),
+            },
+            bucket: Some(RateLimitBucket::Daily),
+            limit: 500_000,
+            remaining: 0,
+            retry_after_seconds: 7_200,
+        };
+        assert_eq!(
+            person.to_string(),
+            "Rate limit exceeded: your limit of model tokens a day (500,000) is reached. \
+             Try again in 2 hours. The Pro plan allows 3,000,000."
+        );
+    }
+
+    /// The numbers of the next plan are the tier tables' own; the highest
+    /// plan has none above it, and a wait of a minute names no plan.
+    #[test]
+    fn the_next_plan_is_read_from_the_tier_tables() {
+        let own = "u-5d0f6c1e8a434f0b9c2e7b1a3e9d4c55";
+        let hourly = |tier: &ZaruTier| {
+            tier_defaults(tier)
+                .iter()
+                .find(|p| p.resource_type == RateLimitResourceType::AgentExecution)
+                .and_then(|p| p.windows.get(&RateLimitBucket::Hourly))
+                .map(|w| w.limit)
+                .unwrap()
+        };
+        let next = |tenant: &str, limit| {
+            refused(tenant, Some(RateLimitBucket::Hourly), limit).next_plan()
+        };
+        let (free, pro) = (hourly(&ZaruTier::Free), hourly(&ZaruTier::Pro));
+        let (business, enterprise) = (hourly(&ZaruTier::Business), hourly(&ZaruTier::Enterprise));
+        assert_eq!(next(own, free), Some(("Pro", pro)));
+        assert_eq!(next(own, pro), Some(("Business", business)));
+        assert_eq!(next("t-1234", free), Some(("Business", business)));
+        assert_eq!(next("t-1234", business), Some(("Enterprise", enterprise)));
+        assert_eq!(next(own, enterprise), None);
+
+        let burst = refused(own, Some(RateLimitBucket::PerMinute), 3).to_string();
+        assert!(!burst.contains("plan"), "{burst}");
+        let unnamed = refused(own, None, 0);
+        assert_eq!(unnamed.next_plan(), None);
+        assert_eq!(
+            unnamed.to_string(),
+            "Rate limit exceeded for agent runs. Try again in 46 minutes."
+        );
+    }
+
+    #[test]
+    fn a_wait_is_said_in_the_unit_a_person_would_use_and_never_too_short() {
+        for (seconds, words) in [
+            (0, "1 second"),
+            (1, "1 second"),
+            (42, "42 seconds"),
+            (60, "1 minute"),
+            (61, "2 minutes"),
+            (5_400, "90 minutes"),
+            (5_401, "2 hours"),
+            (172_800, "48 hours"),
+            (172_801, "3 days"),
+            (1_058_489, "13 days"),
+        ] {
+            assert_eq!(wait_words(seconds), words, "{seconds}");
+        }
+    }
+
+    /// What a caller reads as fields, so none has to read the sentence.
+    #[test]
+    fn a_refusal_answers_its_fields_and_no_id() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            refused("t-1234", Some(RateLimitBucket::Hourly), 5).answer_fields(now),
+            serde_json::json!({
+                "code": "rate_limited",
+                "resource_type": "agent_execution",
+                "bucket": "hourly",
+                "limit": 5,
+                "remaining": 0,
+                "retry_after_seconds": 2_712,
+                "resets_at": "2026-12-23T12:45:12Z",
+                "holder": "workspace",
+                "team": true,
+                "next_plan": { "name": "Business", "limit": 200 },
+            })
+        );
+        let own = "u-5d0f6c1e8a434f0b9c2e7b1a3e9d4c55";
+        let top = refused(own, Some(RateLimitBucket::Hourly), 1_000).answer_fields(now);
+        assert_eq!(top["next_plan"], serde_json::Value::Null);
+        assert_eq!(top["team"], false);
+        assert!(!top.to_string().contains(own), "{top}");
     }
 
     #[test]

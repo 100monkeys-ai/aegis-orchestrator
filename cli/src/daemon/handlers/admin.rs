@@ -19,6 +19,7 @@ use aegis_orchestrator_core::domain::rate_limit::{
     tier_defaults, RateLimitBucket, RateLimitEnforcer, RateLimitPolicyResolver,
     RateLimitResourceType, RateLimitScope,
 };
+use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::rate_limit::override_repository::{
     CreateOverrideRequest, RateLimitOverrideRow, UsageRow,
 };
@@ -421,9 +422,28 @@ pub(crate) struct UserRateLimitUsageItem {
     pub resets_at: Option<DateTime<Utc>>,
 }
 
+/// A limit a minute. It is counted in each node's memory alone, so it is told
+/// without a count.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct PerMinuteLimit {
+    pub resource_type: String,
+    pub limit_value: i64,
+}
+
+/// One holder's usage: every stored window's count, and the limits a minute.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ScopeUsage {
+    pub usage: Vec<UserRateLimitUsageItem>,
+    pub per_minute: Vec<PerMinuteLimit>,
+}
+
+/// `usage` and `per_minute` are the caller's own. Called in a team, `team`
+/// is the team's: the counts its runs are refused by, which every member may
+/// read; null when they could not be read.
 pub(crate) async fn get_user_rate_limit_usage_handler(
     State(state): State<Arc<AppState>>,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
 ) -> axum::response::Response {
     let identity = match identity {
         Some(Extension(id)) => id,
@@ -447,14 +467,24 @@ pub(crate) async fn get_user_rate_limit_usage_handler(
         }
     };
 
-    match user_rate_limit_usage(&repo, &identity).await {
-        Ok(items) => {
-            let count = items.len();
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({ "usage": items, "count": count })),
-            )
-                .into_response()
+    match person_usage(&repo, &identity).await {
+        Ok(read) => {
+            let count = read.usage.len();
+            let mut body = serde_json::json!({
+                "usage": read.usage,
+                "count": count,
+                "per_minute": read.per_minute,
+            });
+            if let Some(team) = workspace.map(|w| w.0).filter(TenantId::is_team) {
+                body["team"] = match team_usage(&repo, &team).await {
+                    Ok(read) => serde_json::json!(read),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "a team's rate-limit usage could not be read");
+                        serde_json::Value::Null
+                    }
+                };
+            }
+            (StatusCode::OK, Json(body)).into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -475,22 +505,78 @@ pub(crate) async fn get_user_rate_limit_usage_handler(
 /// [`PostgresWindowEnforcer::open_window_bound`] and
 /// [`PostgresWindowEnforcer::window_close`]; a bucket with no open window
 /// reads zero and no reset. Per-minute is counted only in memory by the burst
-/// enforcer, so no per-minute item is reported.
-pub(crate) async fn user_rate_limit_usage(
+/// enforcer, so it is told as a limit, never as an item with a count.
+pub(crate) async fn person_usage(
     repo: &RateLimitOverrideRepository,
     identity: &UserIdentity,
-) -> Result<Vec<UserRateLimitUsageItem>, sqlx::Error> {
+) -> Result<ScopeUsage, sqlx::Error> {
     let tenant_id = resolve_effective_tenant(Some(identity), None);
     let scope = RateLimitScope::User {
         tenant_id: tenant_id.clone(),
         user_id: identity.sub.clone(),
     };
-    let (scope_type, scope_id) = PostgresWindowEnforcer::scope_parts(&scope);
-
     let tier = match &identity.identity_kind {
         IdentityKind::ConsumerUser { zaru_tier, .. } => zaru_tier.clone(),
         _ => ZaruTier::Enterprise,
     };
+    // Every resource the tier's table names, so a new person sees all limits
+    // at zero.
+    let resources: Vec<_> = tier_defaults(&tier)
+        .into_iter()
+        .map(|policy| policy.resource_type)
+        .collect();
+    scope_usage(repo, &scope, identity, &tenant_id, &resources).await
+}
+
+/// [`person_usage`]'s counts alone.
+pub(crate) async fn user_rate_limit_usage(
+    repo: &RateLimitOverrideRepository,
+    identity: &UserIdentity,
+) -> Result<Vec<UserRateLimitUsageItem>, sqlx::Error> {
+    Ok(person_usage(repo, identity).await?.usage)
+}
+
+/// The identity a team's limits are resolved for, as the starts of its runs
+/// resolve them: a user of the tenant, held to the tenant's own tier.
+pub(crate) fn team_identity(team: &TenantId) -> UserIdentity {
+    UserIdentity {
+        sub: "tenant-scope".to_string(),
+        realm_slug: "aegis-system".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: IdentityKind::TenantUser {
+            tenant_slug: team.as_str().to_string(),
+        },
+    }
+}
+
+/// The team's own usage: the runs of agents and workflows all its members
+/// started, the two resources a start counts against the tenant.
+pub(crate) async fn team_usage(
+    repo: &RateLimitOverrideRepository,
+    team: &TenantId,
+) -> Result<ScopeUsage, sqlx::Error> {
+    let scope = RateLimitScope::Tenant {
+        tenant_id: team.clone(),
+    };
+    let resources = [
+        RateLimitResourceType::AgentExecution,
+        RateLimitResourceType::WorkflowExecution,
+    ];
+    scope_usage(repo, &scope, &team_identity(team), team, &resources).await
+}
+
+/// What `scope` used of each of `resources`, under the policies `identity` is
+/// held to in `tenant_id`.
+async fn scope_usage(
+    repo: &RateLimitOverrideRepository,
+    scope: &RateLimitScope,
+    identity: &UserIdentity,
+    tenant_id: &TenantId,
+    resources: &[RateLimitResourceType],
+) -> Result<ScopeUsage, sqlx::Error> {
+    let (scope_type, scope_id) = PostgresWindowEnforcer::scope_parts(scope);
 
     let now = Utc::now();
     let windows: Vec<(String, DateTime<Utc>)> = STORED_BUCKETS
@@ -518,15 +604,13 @@ pub(crate) async fn user_rate_limit_usage(
 
     let resolver = HierarchicalPolicyResolver::new(repo.pool().clone());
 
-    // Seed from full tier policy so new users see all limits at zero
-    let all_policies = tier_defaults(&tier);
     let mut items: Vec<UserRateLimitUsageItem> = Vec::new();
+    let mut per_minute: Vec<PerMinuteLimit> = Vec::new();
 
-    for default_policy in &all_policies {
-        let resource_type = &default_policy.resource_type;
+    for resource_type in resources {
         let resource_str = resource_type_to_db_str(resource_type);
         let policy = match resolver
-            .resolve_policy(identity, &tenant_id, resource_type)
+            .resolve_policy(identity, tenant_id, resource_type)
             .await
         {
             Ok(p) => p,
@@ -541,6 +625,10 @@ pub(crate) async fn user_rate_limit_usage(
         };
         for (bucket, window) in &policy.windows {
             if *bucket == RateLimitBucket::PerMinute {
+                per_minute.push(PerMinuteLimit {
+                    resource_type: resource_str.clone(),
+                    limit_value: window.limit as i64,
+                });
                 continue;
             }
             let bucket_str = bucket_to_str(bucket);
@@ -563,7 +651,10 @@ pub(crate) async fn user_rate_limit_usage(
         }
     }
 
-    Ok(items)
+    Ok(ScopeUsage {
+        usage: items,
+        per_minute,
+    })
 }
 
 /// The most model calls one `POST /v1/user/rate-limits/usage` records.

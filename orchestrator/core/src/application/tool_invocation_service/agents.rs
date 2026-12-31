@@ -156,6 +156,19 @@ impl ToolInvocationService {
                         "errors": [refusal.to_string()]
                     })));
                 }
+                // ADR-056: an agent past the plan's cap is refused with the
+                // cap's own numbers.
+                if let Some(reached) = e.downcast_ref::<crate::domain::tenancy::PlanQuotaReached>()
+                {
+                    let mut answer = reached.answer_fields();
+                    answer["tool"] = "aegis.agent.create".into();
+                    answer["validated"] = true.into();
+                    answer["deployed"] = false.into();
+                    answer["name"] = manifest.metadata.name.clone().into();
+                    answer["version"] = manifest.metadata.version.clone().into();
+                    answer["errors"] = serde_json::json!([reached.to_string()]);
+                    return Ok(ToolInvocationResult::Direct(answer));
+                }
                 let err_str = e.to_string();
                 if err_str.contains("is already deployed") {
                     Ok(ToolInvocationResult::Direct(serde_json::json!({
@@ -320,10 +333,13 @@ impl ToolInvocationService {
                     "status": "started"
                 })))
             }
-            Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.agent.generate",
-                "error": format!("Failed to start generation: {e}")
-            }))),
+            Err(e) => Ok(ToolInvocationResult::Direct(
+                super::start_refusals::start_refused(
+                    "aegis.agent.generate",
+                    format!("Failed to start generation: {e}"),
+                    &e,
+                ),
+            )),
         }
     }
 

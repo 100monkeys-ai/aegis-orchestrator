@@ -194,10 +194,9 @@ impl ToolInvocationService {
                     }
                     _ => format!("Failed to start task execution: {e}"),
                 };
-                Ok(ToolInvocationResult::Direct(serde_json::json!({
-                    "tool": "aegis.task.execute",
-                    "error": error
-                })))
+                Ok(ToolInvocationResult::Direct(
+                    super::start_refusals::start_refused("aegis.task.execute", error, &e),
+                ))
             }
         }
     }

@@ -30,23 +30,36 @@ use crate::domain::repository::{
     AgentRepository, ExecutionRepository, RepositoryError, TenantRepository,
 };
 use crate::domain::team_plan_grant::GivenPlan;
-use crate::domain::tenancy::{TenantQuotaKind, TenantQuotas, TenantTier};
+use crate::domain::tenancy::{PlanQuotaReached, TenantQuotaKind, TenantQuotas, TenantTier};
 use crate::domain::tenant::TenantId;
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::repositories::BillingRepository;
 
 #[derive(Debug, thiserror::Error)]
 pub enum QuotaError {
-    #[error("quota exceeded for {kind:?}: current {current}, limit {limit}")]
-    Exceeded {
-        kind: TenantQuotaKind,
-        current: u64,
-        limit: u64,
-    },
+    #[error(transparent)]
+    Exceeded(#[from] PlanQuotaReached),
     #[error("tenant not found: {0}")]
     TenantNotFound(String),
     #[error("repository error: {0}")]
     Repository(String),
+}
+
+impl QuotaError {
+    /// The error a start or a deploy answers: the reached cap itself, whose
+    /// numbers a transport reads. Anything else is the platform's own
+    /// failure: its text, which can name a tenant, stays in the log.
+    pub fn into_refusal(self) -> anyhow::Error {
+        match self {
+            Self::Exceeded(reached) => reached.into(),
+            failed => {
+                tracing::warn!(error = %failed, "a plan's quota could not be checked");
+                anyhow::anyhow!(
+                    "This workspace's plan could not be checked just now. Please try again."
+                )
+            }
+        }
+    }
 }
 
 impl From<RepositoryError> for QuotaError {
@@ -227,11 +240,12 @@ impl TenantQuotaService {
                     limit,
                     exceeded_at: Utc::now(),
                 });
-            return Err(QuotaError::Exceeded {
+            return Err(QuotaError::Exceeded(PlanQuotaReached {
                 kind: TenantQuotaKind::TotalAgents,
                 current,
                 limit,
-            });
+                team: tenant_id.is_team(),
+            }));
         }
 
         Ok(())
@@ -264,11 +278,12 @@ impl TenantQuotaService {
                     limit,
                     exceeded_at: Utc::now(),
                 });
-            return Err(QuotaError::Exceeded {
+            return Err(QuotaError::Exceeded(PlanQuotaReached {
                 kind: TenantQuotaKind::ConcurrentExecutions,
                 current,
                 limit,
-            });
+                team: tenant_id.is_team(),
+            }));
         }
 
         Ok(())

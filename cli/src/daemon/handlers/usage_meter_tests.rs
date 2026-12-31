@@ -11,12 +11,15 @@
 
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
-use super::{user_rate_limit_usage, UserRateLimitUsageItem};
-use crate::daemon::handlers::test_support::consumer;
-use aegis_orchestrator_core::domain::iam::{resolve_effective_tenant, UserIdentity};
-use aegis_orchestrator_core::domain::rate_limit::{
-    RateLimitPolicyResolver, RateLimitResourceType, RateLimitScope,
+use super::{
+    person_usage, team_identity, team_usage, user_rate_limit_usage, UserRateLimitUsageItem,
 };
+use crate::daemon::handlers::test_support::consumer;
+use aegis_orchestrator_core::domain::iam::{resolve_effective_tenant, UserIdentity, ZaruTier};
+use aegis_orchestrator_core::domain::rate_limit::{
+    tier_defaults, RateLimitBucket, RateLimitPolicyResolver, RateLimitResourceType, RateLimitScope,
+};
+use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::rate_limit::{
     HierarchicalPolicyResolver, PostgresWindowEnforcer, RateLimitOverrideRepository,
 };
@@ -156,6 +159,72 @@ async fn usage_carries_no_per_minute_item() {
         per_minute.is_empty(),
         "per-minute is counted only in memory, so the usage carries no per_minute item; found {per_minute:?}"
     );
+    db.remove().await;
+}
+
+/// zaru ITEM-2023: the limits a minute are told as limits, with no count.
+#[tokio::test]
+async fn the_usage_names_the_limits_a_minute_beside_the_counts() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let alice = consumer("meters-alice");
+    let repo = RateLimitOverrideRepository::new(db.pool.clone());
+    let read = person_usage(&repo, &alice).await.expect("read the usage");
+    let runs = read
+        .per_minute
+        .iter()
+        .find(|limit| limit.resource_type == "agent_execution")
+        .expect("agent runs have a limit a minute");
+    let table = tier_defaults(&ZaruTier::Free)
+        .into_iter()
+        .find(|policy| policy.resource_type == RateLimitResourceType::AgentExecution)
+        .and_then(|policy| policy.windows.get(&RateLimitBucket::PerMinute).copied())
+        .expect("Free limits agent runs a minute");
+    assert_eq!(runs.limit_value, table.limit as i64);
+    db.remove().await;
+}
+
+/// zaru ITEM-2023: a team's members read the count its runs are refused by,
+/// whoever of them started the runs, and not another team's.
+#[tokio::test]
+async fn a_team_reads_the_runs_all_its_members_started() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let team = TenantId::from_realm_slug("t-meters").unwrap();
+    let resolver = HierarchicalPolicyResolver::new(db.pool.clone());
+    let policy = resolver
+        .resolve_policy(
+            &team_identity(&team),
+            &team,
+            &RateLimitResourceType::AgentExecution,
+        )
+        .await
+        .expect("resolve the team's policy");
+    let scope = RateLimitScope::Tenant {
+        tenant_id: team.clone(),
+    };
+    for _ in 0..2 {
+        PostgresWindowEnforcer::new(db.pool.clone())
+            .check_and_increment(&scope, &policy, 1)
+            .await
+            .expect("the charge is within the limit");
+    }
+
+    let repo = RateLimitOverrideRepository::new(db.pool.clone());
+    let read = team_usage(&repo, &team).await.expect("read the usage");
+    assert_eq!(count(&read.usage, "agent_execution", "hourly"), 2);
+    assert_eq!(count(&read.usage, "workflow_execution", "hourly"), 0);
+    assert!(
+        read.usage
+            .iter()
+            .all(|item| item.resource_type.ends_with("_execution")),
+        "a team is refused by its runs' counts alone"
+    );
+    let other = TenantId::from_realm_slug("t-other").unwrap();
+    let read = team_usage(&repo, &other).await.expect("read the usage");
+    assert_eq!(count(&read.usage, "agent_execution", "hourly"), 0);
     db.remove().await;
 }
 

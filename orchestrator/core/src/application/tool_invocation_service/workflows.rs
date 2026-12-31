@@ -658,22 +658,15 @@ impl ToolInvocationService {
                 let sentence = format!("Failed to start workflow: {e}");
                 // ADR-072 section 9: the refusal carries its limit and when
                 // its window closes.
-                let limit = e.chain().find_map(|cause| {
-                    cause.downcast_ref::<crate::domain::rate_limit::RateLimitExceeded>()
-                });
-                match limit {
-                    Some(limit) => Ok((
-                        serde_json::json!({
-                            "tool": "aegis.workflow.run",
-                            "code": "rate_limited",
-                            "error": sentence,
-                            "resource_type": limit.resource_name(),
-                            "bucket": limit.window_name(),
-                            "retry_after_seconds": limit.retry_after_seconds,
-                        }),
-                        None,
-                    )),
-                    None => refused("workflow_not_started", sentence),
+                let answer = super::start_refusals::start_refused(
+                    "aegis.workflow.run",
+                    sentence.clone(),
+                    &e,
+                );
+                if answer.get("code").is_some() {
+                    Ok((answer, None))
+                } else {
+                    refused("workflow_not_started", sentence)
                 }
             }
         }
@@ -1172,10 +1165,13 @@ impl ToolInvocationService {
                     "status": "started"
                 })))
             }
-            Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.workflow.generate",
-                "error": format!("Failed to start workflow generation: {e}")
-            }))),
+            Err(e) => Ok(ToolInvocationResult::Direct(
+                super::start_refusals::start_refused(
+                    "aegis.workflow.generate",
+                    format!("Failed to start workflow generation: {e}"),
+                    &e,
+                ),
+            )),
         }
     }
 
@@ -4155,9 +4151,12 @@ mod workflow_run_tests {
         assert_eq!(answer["bucket"], "monthly", "{answer}");
         assert_eq!(
             answer["error"],
-            format!("Failed to start workflow: {limit}"),
+            limit.to_string(),
             "{answer}"
         );
+        assert_eq!(answer["limit"], 100, "{answer}");
+        assert!(answer["resets_at"].is_string(), "{answer}");
+        assert!(!answer.to_string().contains("u-"), "{answer}");
 
         // The refused call let its key go.
         *h.starts.limited.lock().unwrap() = None;

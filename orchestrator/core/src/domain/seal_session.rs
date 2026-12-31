@@ -286,6 +286,34 @@ pub enum InternalFailure {
     Unavailable,
 }
 
+/// What a person or an MCP client reads of a tool call a limit refused. The
+/// tool is named where the violation holds its name, and the limit where it
+/// holds one: a limit that could not be read is a violation with neither.
+fn tool_limit_sentence(tool: &str, bucket: &str, limit: u64, retry_after_seconds: u64) -> String {
+    use crate::domain::rate_limit::{limit_sentence, LimitHolder, RateLimitBucket};
+    let named = tool.contains('.') && !tool.contains(|c: char| c.is_whitespace() || c == '{');
+    let what = if named {
+        format!("calls of {tool}")
+    } else {
+        "tool calls".to_string()
+    };
+    let window = match bucket {
+        "per_minute" => Some(RateLimitBucket::PerMinute),
+        "hourly" => Some(RateLimitBucket::Hourly),
+        "daily" => Some(RateLimitBucket::Daily),
+        "weekly" => Some(RateLimitBucket::Weekly),
+        "monthly" => Some(RateLimitBucket::Monthly),
+        _ => None,
+    };
+    limit_sentence(
+        LimitHolder::Person,
+        &what,
+        window.filter(|_| limit > 0),
+        limit,
+        retry_after_seconds,
+    )
+}
+
 /// The rate limit a 429 answer carries in its headers (AEGIS ADR-072 §9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimitHint {
@@ -489,13 +517,19 @@ impl SealSessionError {
                     PolicyViolation::ToolNotAllowed { .. } => "TOOL_NOT_ALLOWED",
                     PolicyViolation::ToolExplicitlyDenied { .. } => "TOOL_DENIED",
                     PolicyViolation::RateLimitExceeded {
+                        resource_type,
+                        bucket,
                         limit,
                         current,
                         retry_after_seconds,
-                        ..
                     } => {
-                        let mut refusal =
-                            SealRefusal::policy(429, "RATE_LIMIT_EXCEEDED", self.to_string());
+                        let sentence = tool_limit_sentence(
+                            resource_type,
+                            bucket,
+                            *limit,
+                            *retry_after_seconds,
+                        );
+                        let mut refusal = SealRefusal::policy(429, "RATE_LIMIT_EXCEEDED", sentence);
                         refusal.rate_limit = Some(RateLimitHint {
                             limit: *limit,
                             remaining: limit.saturating_sub(*current),
@@ -1521,6 +1555,22 @@ mod tests {
             retry_after_seconds: 12,
         })
         .refusal();
+        assert_eq!(
+            limited.message,
+            "Rate limit exceeded: your limit of tool calls a minute (60) is reached. Try again in 12 seconds."
+        );
+        let named = SealSessionError::PolicyViolation(PolicyViolation::RateLimitExceeded {
+            resource_type: "web.search".into(),
+            bucket: "unknown".into(),
+            limit: 0,
+            current: 0,
+            retry_after_seconds: 60,
+        })
+        .refusal();
+        assert_eq!(
+            named.message,
+            "Rate limit exceeded for calls of web.search. Try again in 1 minute."
+        );
         assert_eq!(
             limited.rate_limit,
             Some(RateLimitHint {

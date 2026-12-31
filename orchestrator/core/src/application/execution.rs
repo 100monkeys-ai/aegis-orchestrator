@@ -3188,7 +3188,8 @@ mod tests {
         );
         assert_eq!(
             refused.to_string(),
-            "Rate limit exceeded for agent execution (tenant: zaru-consumer), retry after 42s"
+            "Rate limit exceeded: this workspace's limit of agent runs a minute (10) is reached. \
+             Try again in 42 seconds."
         );
     }
 
@@ -13327,7 +13328,7 @@ impl StandardExecutionService {
             quota_svc
                 .check_execution_quota(&tenant_id)
                 .await
-                .map_err(|e| anyhow!("quota_exceeded:{}", e))?;
+                .map_err(crate::application::tenant_quota::QuotaError::into_refusal)?;
         }
 
         // Before anything is charged or taken from the workflow execution.

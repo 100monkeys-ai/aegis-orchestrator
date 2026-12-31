@@ -86,7 +86,7 @@ impl StandardAgentLifecycleService {
             quota_svc
                 .check_agent_quota(tenant_id)
                 .await
-                .map_err(|e| anyhow::anyhow!("quota_exceeded:{}", e))?;
+                .map_err(crate::application::tenant_quota::QuotaError::into_refusal)?;
         }
         Ok(())
     }
@@ -1260,8 +1260,12 @@ spec:
     }
 
     fn refused_at_cap(result: Result<AgentId>) {
-        let err = result.expect_err("refused at the cap").to_string();
-        assert!(err.starts_with("quota_exceeded:"), "{err}");
+        let err = result.expect_err("refused at the cap");
+        assert!(
+            err.downcast_ref::<crate::domain::tenancy::PlanQuotaReached>()
+                .is_some(),
+            "{err}"
+        );
     }
 
     #[tokio::test]

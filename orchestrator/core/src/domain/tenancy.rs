@@ -138,6 +138,84 @@ pub enum TenantQuotaKind {
     StorageGb,
 }
 
+/// A run or an agent refused because the tenant has as many as its plan
+/// allows (ADR-056). A service answers it as its error, so a transport reads
+/// the cap from it rather than from the sentence. It names no tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanQuotaReached {
+    pub kind: TenantQuotaKind,
+    pub current: u64,
+    pub limit: u64,
+    /// Whether the tenant is a team's, whose plan its Owner decides.
+    pub team: bool,
+}
+
+impl PlanQuotaReached {
+    fn allowed_by(&self, quotas: &TenantQuotas) -> u64 {
+        match self.kind {
+            TenantQuotaKind::ConcurrentExecutions => u64::from(quotas.max_concurrent_executions),
+            TenantQuotaKind::TotalAgents => u64::from(quotas.max_agents),
+            TenantQuotaKind::StorageGb => quotas.max_storage_gb as u64,
+        }
+    }
+
+    /// The lowest plan that allows more, with its number: a team's plans
+    /// begin at Business. `None` on the highest plan.
+    pub fn next_plan(&self) -> Option<(&'static str, u64)> {
+        let plans = [
+            (TenantTier::Pro, "Pro"),
+            (TenantTier::Business, "Business"),
+            (TenantTier::Enterprise, "Enterprise"),
+        ];
+        plans
+            .into_iter()
+            .skip(usize::from(self.team))
+            .map(|(tier, name)| (name, self.allowed_by(&TenantQuotas::for_tier(&tier))))
+            .find(|(_, allowed)| *allowed > self.limit)
+    }
+
+    /// The refusal as the fields of an answer.
+    pub fn answer_fields(&self) -> serde_json::Value {
+        serde_json::json!({
+            "code": "quota_exceeded",
+            "resource_type": match self.kind {
+                TenantQuotaKind::ConcurrentExecutions => "concurrent_agent_runs",
+                TenantQuotaKind::TotalAgents => "agents",
+                TenantQuotaKind::StorageGb => "storage_gb",
+            },
+            "limit": self.limit,
+            "current": self.current,
+            "holder": "workspace",
+            "team": self.team,
+            "next_plan": self
+                .next_plan()
+                .map(|(name, limit)| serde_json::json!({ "name": name, "limit": limit })),
+        })
+    }
+}
+
+impl std::fmt::Display for PlanQuotaReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::domain::rate_limit::{grouped, next_plan_words};
+        let (what, room) = match self.kind {
+            TenantQuotaKind::ConcurrentExecutions => (
+                "agent runs going at once",
+                "Try again when one of them has ended.",
+            ),
+            TenantQuotaKind::TotalAgents => ("agents", "Archive one to add another."),
+            TenantQuotaKind::StorageGb => ("GB of files", "Delete some to add more."),
+        };
+        write!(
+            f,
+            "Plan limit reached: this workspace may have {} {what}, and has as many. {room}{}",
+            grouped(self.limit),
+            next_plan_words(self.next_plan(), self.team)
+        )
+    }
+}
+
+impl std::error::Error for PlanQuotaReached {}
+
 /// Per-tenant resource quotas
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantQuotas {
@@ -314,5 +392,64 @@ mod tests {
         assert!(TenantTier::Business < TenantTier::Enterprise);
         // System ranks above all — incomparable in intent but deterministic.
         assert!(TenantTier::Enterprise < TenantTier::System);
+    }
+}
+
+#[cfg(test)]
+mod plan_quota_tests {
+    use super::*;
+
+    fn reached(kind: TenantQuotaKind, limit: u64, team: bool) -> PlanQuotaReached {
+        PlanQuotaReached {
+            kind,
+            current: limit,
+            limit,
+            team,
+        }
+    }
+
+    /// zaru ITEM-2023: a plan's cap says its number, what makes room and
+    /// what the next plan allows, as a limit over time does.
+    #[test]
+    fn a_reached_cap_says_its_number_what_makes_room_and_the_next_plan() {
+        assert_eq!(
+            reached(TenantQuotaKind::ConcurrentExecutions, 2, false).to_string(),
+            "Plan limit reached: this workspace may have 2 agent runs going at once, and has \
+             as many. Try again when one of them has ended. The Pro plan allows 10."
+        );
+        assert_eq!(
+            reached(TenantQuotaKind::TotalAgents, 5, true).to_string(),
+            "Plan limit reached: this workspace may have 5 agents, and has as many. Archive one \
+             to add another. The Business plan allows 200, and an Owner of the team can change \
+             its plan."
+        );
+    }
+
+    #[test]
+    fn the_next_plan_is_read_from_the_quotas_themselves() {
+        let runs = |tier| u64::from(TenantQuotas::for_tier(&tier).max_concurrent_executions);
+        let next = |limit, team| {
+            reached(TenantQuotaKind::ConcurrentExecutions, limit, team).next_plan()
+        };
+        let free = runs(TenantTier::Free);
+        assert_eq!(next(free, false), Some(("Pro", runs(TenantTier::Pro))));
+        assert_eq!(next(free, true), Some(("Business", runs(TenantTier::Business))));
+        assert_eq!(next(runs(TenantTier::Enterprise), false), None);
+    }
+
+    #[test]
+    fn a_reached_cap_answers_its_fields() {
+        assert_eq!(
+            reached(TenantQuotaKind::ConcurrentExecutions, 2, false).answer_fields(),
+            serde_json::json!({
+                "code": "quota_exceeded",
+                "resource_type": "concurrent_agent_runs",
+                "limit": 2,
+                "current": 2,
+                "holder": "workspace",
+                "team": false,
+                "next_plan": { "name": "Pro", "limit": 10 },
+            })
+        );
     }
 }
