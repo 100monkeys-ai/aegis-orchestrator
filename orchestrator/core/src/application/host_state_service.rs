@@ -266,6 +266,7 @@ pub struct HostStateService {
 }
 
 mod left_out;
+mod one_apply;
 
 /// The tenant's own store for host state secrets: `host-states/<path>` in
 /// the tenant's OpenBao namespace, under `users/<tenant>/` for a person's
@@ -1019,8 +1020,16 @@ impl HostStateService {
                     .map_err(unavailable)?;
             if mine {
                 let (id, run) = self
-                    .run_host(tenant, spec, &state_arg, &mut secrets, &target, principal)
+                    .run_host(
+                        tenant,
+                        spec,
+                        &one_apply::named(&state_arg, apply, &state),
+                        &mut secrets,
+                        &target,
+                        principal,
+                    )
                     .await?;
+                let run = one_apply::told(run);
                 if let Some(id) = id {
                     fleet_command_id.get_or_insert(id);
                 }
@@ -1215,13 +1224,13 @@ impl HostStateService {
             .run_host(
                 &row.tenant_id,
                 spec,
-                &state_arg,
+                &one_apply::named(&state_arg, row.apply_id, &state),
                 &mut secrets,
                 &target,
                 &principal,
             )
             .await?;
-        Ok(run)
+        Ok(one_apply::told(run))
     }
 
     /// Refuse a handed host when its edge, or the hub it is reached through,
@@ -2224,6 +2233,7 @@ mod tests {
     use super::*;
 
     mod card_tests;
+    mod one_apply_tests;
     mod plan_tests;
     mod taken_up_tests;
 
