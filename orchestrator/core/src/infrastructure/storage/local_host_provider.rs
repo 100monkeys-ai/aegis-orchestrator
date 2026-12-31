@@ -6,6 +6,12 @@
 //! Uses PathSanitizer within AegisFSAL to restrict agents to their assigned
 //! volume roots, per ADR-047.
 //!
+//! Each name of a path is opened in the directory opened before it, and no
+//! link is followed: a link is an entry of its own, which is listed, moved and
+//! deleted, and any other operation at it or through it is refused. Only the
+//! storage root and the volumes' root under it, which the node's owner places,
+//! may be links.
+//!
 //! # Architecture
 //!
 //! - **Layer:** Infrastructure Layer
@@ -16,11 +22,90 @@ use crate::domain::storage::{
     StorageProvider,
 };
 use async_trait::async_trait;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+/// The volumes' root under the storage root.
+const VOLUMES_ROOT: [&str; 2] = ["aegis", "volumes"];
+
+/// An open directory. A name in it is reached through the open directory
+/// itself, so what its path leads to meanwhile does not matter. Only Linux
+/// gives an open directory a path; elsewhere the path it was opened at is used.
+struct Folder {
+    #[cfg(target_os = "linux")]
+    dir: File,
+    #[cfg(not(target_os = "linux"))]
+    path: PathBuf,
+}
+
+impl Folder {
+    /// Open the directory at `path`; one that is a link only when `follow`.
+    fn open(path: &Path, follow: bool) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let flags = libc::O_DIRECTORY | libc::O_PATH;
+        #[cfg(not(target_os = "linux"))]
+        let flags = libc::O_DIRECTORY;
+        let flags = if follow {
+            flags
+        } else {
+            flags | libc::O_NOFOLLOW
+        };
+        let opened = File::options().read(true).custom_flags(flags).open(path);
+        let dir = opened.map_err(|e| {
+            // A link that is not followed is answered as "not a directory".
+            if !follow && path.is_symlink() {
+                io::Error::from_raw_os_error(libc::ELOOP)
+            } else {
+                e
+            }
+        })?;
+        #[cfg(not(target_os = "linux"))]
+        drop(dir);
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            dir,
+            #[cfg(not(target_os = "linux"))]
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// The path of `name` in this directory, good while the directory is held.
+    fn at(&self, name: impl AsRef<Path>) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        let path = {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd()))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let path = &self.path;
+        path.join(name)
+    }
+}
+
+/// Where an entry is: its path in its directory, which is held open with it.
+/// The entry itself may be a link.
+struct Place {
+    path: PathBuf,
+    _folder: Folder,
+}
+
+/// The answer for `e`, a failure at `path`: one that met a link is an invalid
+/// path, any other is `other`'s.
+fn failed(path: &str, e: io::Error, other: impl FnOnce(String) -> StorageError) -> StorageError {
+    if e.raw_os_error() == Some(libc::ELOOP) {
+        return StorageError::InvalidPath(format!("{} leads through a link", path.escape_debug()));
+    }
+    other(e.to_string())
+}
+
+/// The path a handle holds.
+fn path_of(handle: &FileHandle) -> Result<String, StorageError> {
+    String::from_utf8(handle.0.clone())
+        .map_err(|_| StorageError::InvalidPath("Invalid handle".into()))
+}
 
 pub struct LocalHostStorageProvider {
     /// The root path on the local host to mount
@@ -57,18 +142,81 @@ impl LocalHostStorageProvider {
         }
         Ok(resolved)
     }
+
+    /// The names that lead from the mount point to `path`, none for the mount
+    /// point itself; refused as [`Self::resolve_path`] refuses.
+    fn names(&self, path: &str) -> Result<Vec<OsString>, StorageError> {
+        let resolved = self.resolve_path(path)?;
+        let below = resolved.strip_prefix(&self.mount_point).map_err(|_| {
+            StorageError::InvalidPath(format!(
+                "{} is outside the mount point",
+                path.escape_debug()
+            ))
+        })?;
+        Ok(below.iter().map(OsString::from).collect())
+    }
+
+    /// Open the directory `names` leads to, one name after the other, and make
+    /// each that is missing when `make` says so.
+    fn folder(&self, names: &[OsString], make: bool) -> io::Result<Folder> {
+        if make && !self.mount_point.exists() {
+            std::fs::create_dir_all(&self.mount_point)?;
+        }
+        let mut folder = Folder::open(&self.mount_point, true)?;
+        for (depth, name) in names.iter().enumerate() {
+            let follow = depth < VOLUMES_ROOT.len()
+                && names[..=depth]
+                    .iter()
+                    .zip(VOLUMES_ROOT)
+                    .all(|(name, root)| name == root);
+            let at = folder.at(name);
+            let opened = match Folder::open(&at, follow) {
+                Err(e) if make && e.kind() == io::ErrorKind::NotFound => {
+                    match std::fs::create_dir(&at) {
+                        // Another call may have made it meanwhile.
+                        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                        _ => Folder::open(&at, follow),
+                    }
+                }
+                opened => opened,
+            };
+            folder = opened?;
+        }
+        Ok(folder)
+    }
+
+    /// Where the entry `names` leads to is, whether or not it is there; its
+    /// directories are made when `make` says so.
+    fn place(&self, names: &[OsString], make: bool) -> io::Result<Place> {
+        let (folder, name) = match names.split_last() {
+            Some((name, parents)) => (self.folder(parents, make)?, name.clone()),
+            None => (self.folder(&[], make)?, OsString::from(".")),
+        };
+        Ok(Place {
+            path: folder.at(name),
+            _folder: folder,
+        })
+    }
+
+    /// Open the file `names` leads to with `options`.
+    fn open(&self, names: &[OsString], options: &mut OpenOptions) -> io::Result<File> {
+        let place = self.place(names, false)?;
+        options.custom_flags(libc::O_NOFOLLOW).open(&place.path)
+    }
 }
 
 #[async_trait]
 impl StorageProvider for LocalHostStorageProvider {
     async fn create_directory(&self, path: &str) -> Result<(), StorageError> {
-        let fs_path = self.resolve_path(path)?;
-        if fs_path.exists() {
-            return Err(StorageError::AlreadyExists(path.to_string()));
-        }
-        std::fs::create_dir_all(&fs_path)
-            .map_err(|e| StorageError::IoError(format!("Create dir failed: {e}")))?;
-        Ok(())
+        let names = self.names(path)?;
+        self.place(&names, true)
+            .and_then(|place| std::fs::create_dir(&place.path))
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::AlreadyExists => StorageError::AlreadyExists(path.to_string()),
+                _ => failed(path, e, |e| {
+                    StorageError::IoError(format!("Create dir failed: {e}"))
+                }),
+            })
     }
 
     async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
@@ -80,18 +228,23 @@ impl StorageProvider for LocalHostStorageProvider {
                 "The storage root is not deleted".to_string(),
             ));
         }
-        let is_there = |p: &std::path::Path| {
-            p.try_exists()
-                .map_err(|e| StorageError::IoError(format!("Delete dir failed: {e}")))
+        let not_deleted = |e: io::Error| {
+            failed(path, e, |e| {
+                StorageError::IoError(format!("Delete dir failed: {e}"))
+            })
         };
-        if !is_there(&fs_path)? {
+        let place = self.place(&self.names(path)?, false).and_then(|place| {
+            place.path.symlink_metadata()?;
+            Ok(place)
+        });
+        if matches!(&place, Err(e) if e.kind() == io::ErrorKind::NotFound) {
             let volumes = self.mount_point.join("aegis/volumes");
             let root = if fs_path.starts_with(&volumes) {
                 &volumes
             } else {
                 &self.mount_point
             };
-            if !is_there(root)? {
+            if !root.try_exists().map_err(not_deleted)? {
                 return Err(StorageError::IoError(format!(
                     "Delete dir failed: the storage root {} is not there",
                     root.display()
@@ -99,9 +252,10 @@ impl StorageProvider for LocalHostStorageProvider {
             }
             return Err(StorageError::NotFound(path.to_string()));
         }
-        std::fs::remove_dir_all(&fs_path)
-            .map_err(|e| StorageError::IoError(format!("Delete dir failed: {e}")))?;
-        Ok(())
+        // A link in the directory, or in its place, is removed itself.
+        place
+            .and_then(|place| std::fs::remove_dir_all(&place.path))
+            .map_err(not_deleted)
     }
 
     async fn set_quota(&self, _path: &str, _bytes: u64) -> Result<(), StorageError> {
@@ -125,31 +279,43 @@ impl StorageProvider for LocalHostStorageProvider {
     // --- POSIX File Operations (ADR-036) ---
 
     async fn open_file(&self, path: &str, mode: OpenMode) -> Result<FileHandle, StorageError> {
-        let fs_path = self.resolve_path(path)?;
+        let names = self.names(path)?;
+        let not_there = |e: io::Error| {
+            failed(path, e, |e| {
+                StorageError::FileNotFound(format!("{path}: {e}"))
+            })
+        };
         match mode {
             OpenMode::ReadOnly => {
-                let metadata = std::fs::metadata(&fs_path)
-                    .map_err(|e| StorageError::FileNotFound(format!("{path}: {e}")))?;
+                let metadata = self
+                    .place(&names, false)
+                    .and_then(|place| place.path.symlink_metadata())
+                    .map_err(not_there)?;
+                if metadata.is_symlink() {
+                    return Err(not_there(io::Error::from_raw_os_error(libc::ELOOP)));
+                }
                 if metadata.is_dir() {
                     return Err(StorageError::IsDirectory(path.to_string()));
                 }
             }
             OpenMode::WriteOnly => {
-                File::options()
-                    .write(true)
-                    .open(&fs_path)
-                    .map_err(|e| StorageError::FileNotFound(format!("{path}: {e}")))?;
+                self.open(&names, File::options().write(true))
+                    .map_err(not_there)?;
             }
             OpenMode::ReadWrite => {
-                File::options()
-                    .read(true)
-                    .write(true)
-                    .open(&fs_path)
-                    .map_err(|e| StorageError::FileNotFound(format!("{path}: {e}")))?;
+                self.open(&names, File::options().read(true).write(true))
+                    .map_err(not_there)?;
             }
             OpenMode::Create => {
-                File::create(&fs_path)
-                    .map_err(|e| StorageError::IoError(format!("Create failed {path}: {e}")))?;
+                self.open(
+                    &names,
+                    File::options().write(true).create(true).truncate(true),
+                )
+                .map_err(|e| {
+                    failed(path, e, |e| {
+                        StorageError::IoError(format!("Create failed {path}: {e}"))
+                    })
+                })?;
             }
         };
 
@@ -162,12 +328,10 @@ impl StorageProvider for LocalHostStorageProvider {
         offset: u64,
         length: usize,
     ) -> Result<Vec<u8>, StorageError> {
-        let path = String::from_utf8(handle.0.clone())
-            .map_err(|_| StorageError::InvalidPath("Invalid handle".into()))?;
-        let fs_path = self.resolve_path(&path)?;
-
-        let mut file =
-            File::open(&fs_path).map_err(|e| StorageError::FileNotFound(e.to_string()))?;
+        let path = path_of(handle)?;
+        let mut file = self
+            .open(&self.names(&path)?, File::options().read(true))
+            .map_err(|e| failed(&path, e, StorageError::FileNotFound))?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| StorageError::IoError(e.to_string()))?;
 
@@ -185,14 +349,10 @@ impl StorageProvider for LocalHostStorageProvider {
         offset: u64,
         data: &[u8],
     ) -> Result<usize, StorageError> {
-        let path = String::from_utf8(handle.0.clone())
-            .map_err(|_| StorageError::InvalidPath("Invalid handle".into()))?;
-        let fs_path = self.resolve_path(&path)?;
-
-        let mut file = File::options()
-            .write(true)
-            .open(&fs_path)
-            .map_err(|e| StorageError::FileNotFound(e.to_string()))?;
+        let path = path_of(handle)?;
+        let mut file = self
+            .open(&self.names(&path)?, File::options().write(true))
+            .map_err(|e| failed(&path, e, StorageError::FileNotFound))?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| StorageError::IoError(e.to_string()))?;
         file.write_all(data)
@@ -205,40 +365,17 @@ impl StorageProvider for LocalHostStorageProvider {
     }
 
     async fn stat(&self, path: &str) -> Result<FileAttributes, StorageError> {
-        let fs_path = self.resolve_path(path)?;
-        let metadata =
-            std::fs::metadata(&fs_path).map_err(|e| StorageError::FileNotFound(e.to_string()))?;
-
-        let file_type = if metadata.is_dir() {
-            FileType::Directory
-        } else {
-            FileType::File
-        };
-
-        #[cfg(unix)]
-        let (uid, gid, mode, nlink) = (
-            metadata.uid(),
-            metadata.gid(),
-            metadata.mode(),
-            metadata.nlink() as u32,
-        );
-        #[cfg(not(unix))]
-        let (uid, gid, mode, nlink) = (
-            1000,
-            1000,
-            if file_type == FileType::Directory {
-                0o755
-            } else {
-                0o644
-            },
-            1,
-        );
+        let metadata = self
+            .place(&self.names(path)?, false)
+            .and_then(|place| place.path.symlink_metadata())
+            .map_err(|e| failed(path, e, StorageError::FileNotFound))?;
+        let file_type = file_type_of(&metadata);
 
         // A file's mode is one of git's two and a directory's 0755, whatever
         // the host holds (ADR-036 Update `file-modes-2026-12-22`, M3).
         let mode = match file_type {
             FileType::Directory => 0o755,
-            _ => volume_file_mode(mode),
+            _ => volume_file_mode(metadata.mode()),
         };
 
         let mtime = metadata
@@ -255,20 +392,22 @@ impl StorageProvider for LocalHostStorageProvider {
             atime: mtime,
             ctime: mtime,
             mode,
-            uid,
-            gid,
-            nlink,
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            nlink: metadata.nlink() as u32,
         })
     }
 
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
-        let fs_path = self.resolve_path(path)?;
         let mut entries = Vec::new();
 
-        let read_dir = std::fs::read_dir(&fs_path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => StorageError::NotFound(path.to_string()),
-            _ => StorageError::IoError("readdir failed".into()),
-        })?;
+        let read_dir = self
+            .folder(&self.names(path)?, false)
+            .and_then(|folder| std::fs::read_dir(folder.at(".")))
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => StorageError::NotFound(path.to_string()),
+                _ => failed(path, e, |_| StorageError::IoError("readdir failed".into())),
+            })?;
         for entry in read_dir {
             let entry = entry.map_err(|_| StorageError::IoError("entry read failed".into()))?;
             let metadata = entry
@@ -276,33 +415,28 @@ impl StorageProvider for LocalHostStorageProvider {
                 .map_err(|_| StorageError::IoError("meta failed".into()))?;
             entries.push(DirEntry {
                 name: entry.file_name().to_string_lossy().to_string(),
-                file_type: if metadata.is_dir() {
-                    FileType::Directory
-                } else {
-                    FileType::File
-                },
+                file_type: file_type_of(&metadata),
             });
         }
         Ok(entries)
     }
 
     async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
-        let fs_path = self.resolve_path(path)?;
-        if let Some(p) = fs_path.parent() {
-            std::fs::create_dir_all(p).map_err(|e| StorageError::IoError(e.to_string()))?;
-        }
-        File::create(&fs_path).map_err(|e| StorageError::IoError(e.to_string()))?;
-        // The file keeps the mode it is created with, as one of git's two,
-        // whatever the host's umask (ADR-036 Update `file-modes-2026-12-22`).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = std::fs::Permissions::from_mode(volume_file_mode(mode));
-            std::fs::set_permissions(&fs_path, permissions)
-                .map_err(|e| StorageError::IoError(e.to_string()))?;
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
+        let names = self.names(path)?;
+        self.place(&names, true)
+            .and_then(|place| {
+                let file = File::options()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&place.path)?;
+                // The file keeps the mode it is created with, as one of git's
+                // two, whatever the host's umask (ADR-036 Update
+                // `file-modes-2026-12-22`).
+                file.set_permissions(Permissions::from_mode(volume_file_mode(mode)))
+            })
+            .map_err(|e| failed(path, e, StorageError::IoError))?;
         Ok(FileHandle(path.as_bytes().to_vec()))
     }
 
@@ -314,24 +448,20 @@ impl StorageProvider for LocalHostStorageProvider {
         mode: u32,
         bytes: bytes::Bytes,
     ) -> Result<(), StorageError> {
-        let fs_path = self.resolve_path(path)?;
-        let Some(dir) = fs_path.parent() else {
+        let names = self.names(path)?;
+        let Some((name, parents)) = names.split_last() else {
             return Err(StorageError::InvalidPath(path.to_string()));
         };
-        let part = dir.join(format!(".{}.part", uuid::Uuid::new_v4()));
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(dir)?;
-            std::fs::write(&part, &bytes)?;
+        let folder = self
+            .folder(parents, true)
+            .map_err(|e| failed(path, e, StorageError::IoError))?;
+        let part = folder.at(format!(".{}.part", uuid::Uuid::new_v4()));
+        let write = || -> io::Result<()> {
+            let mut file = File::options().write(true).create_new(true).open(&part)?;
+            file.write_all(&bytes)?;
             // The mode as `create_file` keeps it.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let permissions = std::fs::Permissions::from_mode(volume_file_mode(mode));
-                std::fs::set_permissions(&part, permissions)?;
-            }
-            #[cfg(not(unix))]
-            let _ = mode;
-            std::fs::rename(&part, &fs_path)
+            file.set_permissions(Permissions::from_mode(volume_file_mode(mode)))?;
+            std::fs::rename(&part, folder.at(name))
         };
         write().map_err(|e| {
             let _ = std::fs::remove_file(&part);
@@ -340,45 +470,53 @@ impl StorageProvider for LocalHostStorageProvider {
     }
 
     async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
-        let fs_path = self.resolve_path(path)?;
-        std::fs::remove_file(&fs_path).map_err(|e| StorageError::IoError(e.to_string()))
+        let names = self.names(path)?;
+        self.place(&names, false)
+            .and_then(|place| std::fs::remove_file(&place.path))
+            .map_err(|e| failed(path, e, StorageError::IoError))
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
-        let from_path = self.resolve_path(from)?;
-        let to_path = self.resolve_path(to)?;
-        std::fs::rename(from_path, to_path).map_err(|e| StorageError::IoError(e.to_string()))
+        let (from_names, to_names) = (self.names(from)?, self.names(to)?);
+        let source = self
+            .place(&from_names, false)
+            .map_err(|e| failed(from, e, StorageError::IoError))?;
+        self.place(&to_names, false)
+            .and_then(|target| std::fs::rename(&source.path, &target.path))
+            .map_err(|e| failed(to, e, StorageError::IoError))
     }
 
     async fn truncate(&self, path: &str, size: u64) -> Result<(), StorageError> {
-        let fs_path = self.resolve_path(path)?;
-        let file = File::options()
-            .write(true)
-            .open(&fs_path)
-            .map_err(|e| StorageError::FileNotFound(e.to_string()))?;
+        let file = self
+            .open(&self.names(path)?, File::options().write(true))
+            .map_err(|e| failed(path, e, StorageError::FileNotFound))?;
         file.set_len(size)
             .map_err(|e| StorageError::IoError(e.to_string()))
     }
 
     async fn set_mode(&self, path: &str, mode: u32) -> Result<(), StorageError> {
-        let fs_path = self.resolve_path(path)?;
-        let metadata =
-            std::fs::metadata(&fs_path).map_err(|e| StorageError::FileNotFound(e.to_string()))?;
-        if metadata.is_dir() {
+        let not_there = |e| failed(path, e, StorageError::FileNotFound);
+        let file = self
+            .open(&self.names(path)?, File::options().read(true))
+            .map_err(not_there)?;
+        if file.metadata().map_err(not_there)?.is_dir() {
             return Err(StorageError::IsDirectory(path.to_string()));
         }
         // The file keeps its new mode as one of git's two (ADR-036 Update
         // `file-modes-2026-12-22`, M5).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = std::fs::Permissions::from_mode(volume_file_mode(mode));
-            std::fs::set_permissions(&fs_path, permissions)
-                .map_err(|e| StorageError::IoError(e.to_string()))?;
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        Ok(())
+        file.set_permissions(Permissions::from_mode(volume_file_mode(mode)))
+            .map_err(|e| StorageError::IoError(e.to_string()))
+    }
+}
+
+/// The kind of the entry `metadata` was read of, a link's own when it is one.
+fn file_type_of(metadata: &std::fs::Metadata) -> FileType {
+    if metadata.is_symlink() {
+        FileType::Symlink
+    } else if metadata.is_dir() {
+        FileType::Directory
+    } else {
+        FileType::File
     }
 }
 
@@ -484,6 +622,190 @@ mod tests {
             scratch.path().join("secret.txt").exists(),
             "a file outside the root was removed"
         );
+    }
+
+    /// A storage root with one volume, `/aegis/volumes/t/v`, and a directory
+    /// `beside` the root that holds `kept.txt`. The volume holds three links:
+    /// `folder` to `beside`, `file` to `beside/kept.txt` and `gone` to a name
+    /// in `beside` that is not there.
+    fn a_volume_with_links() -> (tempfile::TempDir, LocalHostStorageProvider) {
+        use std::os::unix::fs::symlink;
+        let scratch = tempfile::tempdir().expect("scratch");
+        let beside = scratch.path().join("beside");
+        std::fs::create_dir(&beside).expect("beside");
+        std::fs::write(beside.join("kept.txt"), b"kept").expect("kept.txt");
+        let root = scratch.path().join("root");
+        let volume = root.join("aegis/volumes/t/v");
+        std::fs::create_dir_all(&volume).expect("volume");
+        symlink(&beside, volume.join("folder")).expect("folder");
+        symlink(beside.join("kept.txt"), volume.join("file")).expect("file");
+        symlink(beside.join("new.txt"), volume.join("gone")).expect("gone");
+        let provider = LocalHostStorageProvider::new(&root).expect("provider");
+        (scratch, provider)
+    }
+
+    /// What `beside` holds: `kept.txt` alone, as it was made.
+    fn assert_beside_is_as_it_was(scratch: &tempfile::TempDir) {
+        let beside = scratch.path().join("beside");
+        let names: Vec<_> = std::fs::read_dir(&beside)
+            .expect("beside")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, ["kept.txt"]);
+        assert_eq!(std::fs::read(beside.join("kept.txt")).unwrap(), b"kept");
+    }
+
+    /// A link is an entry of its own: it is listed and reported as a link, and
+    /// no operation goes through it, as a path's last name or on the way.
+    #[tokio::test]
+    async fn a_link_in_a_volume_is_an_entry_of_its_own() {
+        let (scratch, provider) = a_volume_with_links();
+        let at = |name: &str| format!("/aegis/volumes/t/v/{name}");
+        let refused = |what: &str, answer: Result<(), StorageError>| {
+            assert!(
+                matches!(answer, Err(StorageError::InvalidPath(_))),
+                "{what}: {answer:?}"
+            );
+        };
+
+        let mut listed: Vec<_> = provider
+            .readdir("/aegis/volumes/t/v")
+            .await
+            .expect("the volume is listed")
+            .into_iter()
+            .map(|entry| (entry.name, entry.file_type))
+            .collect();
+        listed.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            listed,
+            ["file", "folder", "gone"].map(|name| (name.to_string(), FileType::Symlink))
+        );
+        for name in ["file", "folder", "gone"] {
+            let there = provider.stat(&at(name)).await.expect("stat of a link");
+            assert_eq!(there.file_type, FileType::Symlink, "{name}");
+        }
+
+        for name in ["file", "folder/kept.txt"] {
+            let path = at(name);
+            let handle = FileHandle(path.as_bytes().to_vec());
+            for mode in [
+                OpenMode::ReadOnly,
+                OpenMode::WriteOnly,
+                OpenMode::ReadWrite,
+                OpenMode::Create,
+            ] {
+                refused(name, provider.open_file(&path, mode).await.map(drop));
+            }
+            refused(name, provider.read_at(&handle, 0, 4).await.map(drop));
+            refused(name, provider.write_at(&handle, 0, b"new").await.map(drop));
+            refused(name, provider.truncate(&path, 0).await);
+            refused(name, provider.set_mode(&path, 0o755).await);
+            refused(name, provider.create_file(&path, 0o755).await.map(drop));
+        }
+        refused(
+            "create at a link that leads nowhere",
+            provider.create_file(&at("gone"), 0o644).await.map(drop),
+        );
+
+        let new = bytes::Bytes::from_static(b"new");
+        std::fs::write(scratch.path().join("root/aegis/volumes/t/v/own"), b"own").unwrap();
+        for (what, answer) in [
+            ("stat", provider.stat(&at("folder/kept.txt")).await.map(drop)),
+            ("readdir", provider.readdir(&at("folder")).await.map(drop)),
+            (
+                "create_directory",
+                provider.create_directory(&at("folder/a/b")).await,
+            ),
+            (
+                "write_new_file",
+                provider
+                    .write_new_file(&at("folder/new.txt"), 0o644, new)
+                    .await,
+            ),
+            (
+                "delete_file",
+                provider.delete_file(&at("folder/kept.txt")).await,
+            ),
+            (
+                "delete_directory",
+                provider.delete_directory(&at("folder/kept.txt")).await,
+            ),
+            (
+                "rename from",
+                provider.rename(&at("folder/kept.txt"), &at("taken")).await,
+            ),
+            (
+                "rename to",
+                provider.rename(&at("own"), &at("folder/own")).await,
+            ),
+        ] {
+            refused(what, answer);
+        }
+        assert_beside_is_as_it_was(&scratch);
+    }
+
+    /// A link is removed, moved and replaced itself, and a directory that
+    /// holds links is deleted without what they name.
+    #[tokio::test]
+    async fn a_link_is_removed_and_replaced_itself() {
+        let (scratch, provider) = a_volume_with_links();
+        let volume = scratch.path().join("root/aegis/volumes/t/v");
+
+        provider
+            .delete_file("/aegis/volumes/t/v/file")
+            .await
+            .expect("delete a link");
+        assert!(volume.join("file").symlink_metadata().is_err());
+
+        provider
+            .write_new_file(
+                "/aegis/volumes/t/v/gone",
+                0o644,
+                bytes::Bytes::from_static(b"new"),
+            )
+            .await
+            .expect("write in a link's place");
+        assert!(volume.join("gone").symlink_metadata().unwrap().is_file());
+
+        provider
+            .rename("/aegis/volumes/t/v/folder", "/aegis/volumes/t/v/moved")
+            .await
+            .expect("move a link");
+        assert!(volume.join("moved").symlink_metadata().unwrap().is_symlink());
+
+        provider
+            .delete_directory("/aegis/volumes/t/v")
+            .await
+            .expect("delete the volume");
+        assert!(!volume.exists());
+        assert_beside_is_as_it_was(&scratch);
+    }
+
+    /// The storage root and the volumes' root are the node owner's to place:
+    /// either may be a link to another disk.
+    #[tokio::test]
+    async fn the_roots_may_lie_behind_a_link() {
+        use std::os::unix::fs::symlink;
+        let scratch = tempfile::tempdir().expect("scratch");
+        let disk = scratch.path().join("disk");
+        std::fs::create_dir_all(disk.join("root/aegis")).expect("root");
+        std::fs::create_dir(disk.join("volumes")).expect("volumes");
+        symlink(disk.join("volumes"), disk.join("root/aegis/volumes")).expect("volumes link");
+        symlink(disk.join("root"), scratch.path().join("root")).expect("root link");
+        let provider =
+            LocalHostStorageProvider::new(scratch.path().join("root")).expect("provider");
+
+        let volume = "/aegis/volumes/t/v";
+        provider.create_directory(volume).await.expect("create");
+        let handle = provider
+            .create_file(&format!("{volume}/f"), 0o644)
+            .await
+            .expect("create f");
+        provider.write_at(&handle, 0, b"f").await.expect("write f");
+        assert_eq!(std::fs::read(disk.join("volumes/t/v/f")).unwrap(), b"f");
+        assert_eq!(provider.read_at(&handle, 0, 9).await.unwrap(), b"f");
+        provider.delete_directory(volume).await.expect("delete");
+        assert!(!disk.join("volumes/t/v").exists());
     }
 
     /// ITEM-1418: a file is created on the host with the mode it is created

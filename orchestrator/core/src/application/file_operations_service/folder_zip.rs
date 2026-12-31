@@ -225,7 +225,7 @@ impl FileOperationsService {
     }
 
     /// All that is below `folder`, itself a path below `root`: each folder
-    /// before what it holds. An error once `held` is past its limits. One
+    /// before what it holds. A link is left out. An error once `held` is past its limits. One
     /// folder is listed at a time: a listing is whole in memory before it can
     /// be counted.
     async fn find_below(
@@ -241,6 +241,9 @@ impl FileOperationsService {
         while let Some(folder) = folders.pop() {
             let entries = self.listing_for_zip(volume, owner, root, &folder).await?;
             for entry in entries {
+                if entry.file_type == FileType::Symlink {
+                    continue;
+                }
                 let below = format!("{folder}/{}", entry.name);
                 held.add(&below)?;
                 let is_folder = entry.file_type == FileType::Directory;
@@ -310,9 +313,8 @@ impl FileOperationsService {
                 if attrs.file_type == FileType::Directory {
                     let bytes = zip.zip.folder(name, modified);
                     if !is_folder {
-                        // A link to a folder is listed as a file, and a file
-                        // may have become a folder: what it holds is found
-                        // now, and counts as the rest does.
+                        // A file may have become a folder: what it holds is
+                        // found now, and counts as the rest does.
                         let more = self
                             .find_below(&zip.volume, &zip.owner, &zip.root, below, &mut zip.held)
                             .await
@@ -795,6 +797,24 @@ mod tests {
         );
         assert!(held["film März.mp4"] == film, "the film came out changed");
         assert!(longest <= PART_BYTES as usize, "{longest} bytes at once");
+    }
+
+    /// A link has no bytes of its own to send: it is left out, and the ZIP
+    /// holds everything else.
+    #[tokio::test]
+    async fn a_link_is_left_out_of_the_zip() {
+        use std::os::unix::fs::symlink;
+        let person = Person::new().await;
+        std::fs::write(person.root.join("b.txt"), b"b").unwrap();
+        symlink("b.txt", person.root.join("c.txt")).unwrap();
+        symlink("Müller 1", person.root.join("d")).unwrap();
+
+        let held = unpacked(&person.zip("/").await.0);
+
+        assert_eq!(
+            held.keys().collect::<Vec<_>>(),
+            ["Müller 1/", "Müller 1/leer/", "b.txt"]
+        );
     }
 
     #[tokio::test]
