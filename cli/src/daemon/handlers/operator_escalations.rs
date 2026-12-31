@@ -24,6 +24,11 @@
 //! ADR-129 — Updates, V5) answers every redemption 503 `unavailable`, as a
 //! node without the service does.
 //!
+//! The two routes under `/v1/admin/operator-escalations` that end an
+//! escalation save the end and its `admin_audit_log` row together (AEGIS
+//! ADR-073, clause 10); when that fails they answer 500 `not_ended`, and the
+//! same request may be made again.
+//!
 //! Errors carry `{"error": <code>, "message": <text>}`; the codes are the
 //! ones Zaru ADR-0050 D3 relays: `invalid_code`, `code_expired`,
 //! `escalation_requires_api_key`.
@@ -112,6 +117,16 @@ fn service_or_503(
 }
 
 fn internal(e: OperatorEscalationError) -> Response {
+    if matches!(e, OperatorEscalationError::NotEnded(_)) {
+        tracing::error!(error = %e, "An operator escalation's end and its record were not saved");
+        return refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "not_ended",
+            "the escalation may still be active: its end is saved together with the record of \
+             who ended it, and that failed. Try again. While records cannot be written, no tool \
+             call under an escalation is let through",
+        );
+    }
     refuse(
         StatusCode::INTERNAL_SERVER_ERROR,
         "internal_error",
@@ -371,7 +386,10 @@ async fn end_for_operator_handler(
         Ok(s) => s,
         Err(r) => return *r,
     };
-    match service.end_for_operator(system_sub).await {
+    match service
+        .end_for_operator(system_sub, &session.system_sub)
+        .await
+    {
         Ok(ended) => (StatusCode::OK, Json(json!({ "ended": ended.len() }))).into_response(),
         Err(e) => internal(e),
     }
@@ -873,6 +891,17 @@ mod tests {
             (200, Some(1)),
             "{answer}"
         );
+        // The row names the admin who ended it, and whose it was (AEGIS
+        // ADR-073, clause 10; aa ITEM-235).
+        let rows = h.repo.audit_entries().await;
+        let ended = rows.last().unwrap();
+        assert_eq!(ended.action, audit_action::ENDED);
+        assert_eq!(ended.actor_id, "op-aegis:admin");
+        assert_eq!(
+            ended.after_state.as_ref().unwrap()["operator"],
+            "op-aegis:operator"
+        );
+        assert!(ended.before_state.as_ref().unwrap()["ended_at"].is_null());
         let (status, _) = send(
             &h.base,
             &Method::DELETE,

@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgPool, PgRow};
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -23,6 +23,7 @@ use crate::domain::operator_escalation::{
     OperatorEscalationRepository,
 };
 use crate::domain::repository::RepositoryError;
+use crate::infrastructure::admin_audit::append_admin_audit;
 
 const CODE_COLUMNS: &str = "id, code_hash, consumer_sub, system_sub, aegis_role, created_at, \
      expires_at, consumed_at, failed_attempts, invalidated_at";
@@ -89,6 +90,22 @@ fn hydrate_escalation(row: &PgRow) -> Result<OperatorEscalation, RepositoryError
         ended_at: column(row, "ended_at")?,
         end_reason,
     })
+}
+
+async fn append_entry(
+    connection: &mut PgConnection,
+    entry: &AdminAuditEntry,
+) -> Result<(), RepositoryError> {
+    append_admin_audit(
+        connection,
+        &entry.actor_id,
+        &entry.action,
+        &entry.target_resource,
+        entry.before_state.clone(),
+        entry.after_state.clone(),
+    )
+    .await?;
+    Ok(())
 }
 
 #[async_trait]
@@ -259,7 +276,9 @@ impl OperatorEscalationRepository for PostgresOperatorEscalationRepository {
         id: Uuid,
         now: DateTime<Utc>,
         reason: EscalationEndReason,
+        ended_by: &str,
     ) -> Result<Option<OperatorEscalation>, RepositoryError> {
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query(&format!(
             "UPDATE operator_escalations SET ended_at = $2, end_reason = $3 \
              WHERE id = $1 AND ended_at IS NULL AND expires_at > $2 \
@@ -268,9 +287,43 @@ impl OperatorEscalationRepository for PostgresOperatorEscalationRepository {
         .bind(id)
         .bind(now)
         .bind(reason.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        row.as_ref().map(hydrate_escalation).transpose()
+        let ended = row.as_ref().map(hydrate_escalation).transpose()?;
+        if let Some(e) = &ended {
+            append_entry(&mut tx, &AdminAuditEntry::ended(e, ended_by)).await?;
+        }
+        tx.commit().await?;
+        Ok(ended)
+    }
+
+    async fn end_active_for_system_sub_by(
+        &self,
+        system_sub: &str,
+        now: DateTime<Utc>,
+        reason: EscalationEndReason,
+        ended_by: &str,
+    ) -> Result<Vec<OperatorEscalation>, RepositoryError> {
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(&format!(
+            "UPDATE operator_escalations SET ended_at = $2, end_reason = $3 \
+             WHERE system_sub = $1 AND ended_at IS NULL AND expires_at > $2 \
+             RETURNING {ESCALATION_COLUMNS}"
+        ))
+        .bind(system_sub)
+        .bind(now)
+        .bind(reason.as_str())
+        .fetch_all(&mut *tx)
+        .await?;
+        let ended = rows
+            .iter()
+            .map(hydrate_escalation)
+            .collect::<Result<Vec<_>, _>>()?;
+        for e in &ended {
+            append_entry(&mut tx, &AdminAuditEntry::ended(e, ended_by)).await?;
+        }
+        tx.commit().await?;
+        Ok(ended)
     }
 
     async fn end_active_for_api_key(
@@ -326,17 +379,8 @@ impl OperatorEscalationRepository for PostgresOperatorEscalationRepository {
     }
 
     async fn append_audit(&self, entry: &AdminAuditEntry) -> Result<(), RepositoryError> {
-        sqlx::query(
-            "INSERT INTO admin_audit_log (actor_id, action, target_resource, after_state) \
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(&entry.actor_id)
-        .bind(&entry.action)
-        .bind(&entry.target_resource)
-        .bind(&entry.after_state)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut connection = self.pool.acquire().await?;
+        append_entry(&mut connection, entry).await
     }
 }
 
@@ -358,6 +402,21 @@ impl InMemoryOperatorEscalationRepository {
     /// Every audit row appended, oldest first.
     pub async fn audit_entries(&self) -> Vec<AdminAuditEntry> {
         self.audit.read().await.clone()
+    }
+
+    async fn end_recorded(
+        &self,
+        now: DateTime<Utc>,
+        reason: EscalationEndReason,
+        ended_by: &str,
+        matches: impl Fn(&OperatorEscalation) -> bool,
+    ) -> Vec<OperatorEscalation> {
+        let ended = end_all(&mut *self.escalations.write().await, now, reason, matches);
+        self.audit
+            .write()
+            .await
+            .extend(ended.iter().map(|e| AdminAuditEntry::ended(e, ended_by)));
+        ended
     }
 }
 
@@ -522,11 +581,25 @@ impl OperatorEscalationRepository for InMemoryOperatorEscalationRepository {
         id: Uuid,
         now: DateTime<Utc>,
         reason: EscalationEndReason,
+        ended_by: &str,
     ) -> Result<Option<OperatorEscalation>, RepositoryError> {
-        let mut escalations = self.escalations.write().await;
-        Ok(end_all(&mut escalations, now, reason, |e| e.id == id)
+        Ok(self
+            .end_recorded(now, reason, ended_by, |e| e.id == id)
+            .await
             .into_iter()
             .next())
+    }
+
+    async fn end_active_for_system_sub_by(
+        &self,
+        system_sub: &str,
+        now: DateTime<Utc>,
+        reason: EscalationEndReason,
+        ended_by: &str,
+    ) -> Result<Vec<OperatorEscalation>, RepositoryError> {
+        Ok(self
+            .end_recorded(now, reason, ended_by, |e| e.system_sub == system_sub)
+            .await)
     }
 
     async fn end_active_for_api_key(

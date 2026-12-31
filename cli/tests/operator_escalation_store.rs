@@ -363,7 +363,9 @@ async fn active_system_subs_names_each_active_operator_once() {
         };
         svc.redeem(&key, &minted.code).await.unwrap();
     }
-    svc.end_for_operator("system-c").await.unwrap();
+    svc.end_for_operator("system-c", "system-admin")
+        .await
+        .unwrap();
     assert_eq!(
         repo.active_system_subs(chrono::Utc::now()).await.unwrap(),
         vec!["system-a".to_string(), "system-b".to_string()]

@@ -662,16 +662,17 @@ mod tests {
     async fn save(db: &TestDb, tenant: Option<&str>, user: Option<&str>, limits: &[(&str, i64)]) {
         let repo = RateLimitOverrideRepository::new(db.pool.clone());
         for (bucket, limit) in limits {
-            repo.upsert(&CreateOverrideRequest {
+            let request = CreateOverrideRequest {
                 tenant_id: tenant.map(str::to_owned),
                 user_id: user.map(str::to_owned),
                 resource_type: "agent_execution".into(),
                 bucket: (*bucket).into(),
                 limit_value: *limit,
                 burst_value: None,
-            })
-            .await
-            .expect("save the override");
+            };
+            repo.upsert(&request, "op-1")
+                .await
+                .expect("save the override");
         }
     }
 

@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use crate::infrastructure::admin_audit::append_admin_audit;
+
 // ── Row Types ────────────────────────────────────────────────────────────────
 
 /// A single row from `rate_limit_overrides`.
@@ -61,6 +63,16 @@ pub struct CreateOverrideRequest {
     pub bucket: String,
     pub limit_value: i64,
     pub burst_value: Option<i64>,
+}
+
+/// The `admin_audit_log.action` of setting an override.
+const PUT_ACTION: &str = "rate_limit_override.put";
+
+/// The `admin_audit_log.action` of deleting one.
+const DELETE_ACTION: &str = "rate_limit_override.delete";
+
+fn audited(row: &RateLimitOverrideRow) -> Result<serde_json::Value, sqlx::Error> {
+    serde_json::to_value(row).map_err(|e| sqlx::Error::Encode(Box::new(e)))
 }
 
 // ── Repository ───────────────────────────────────────────────────────────────
@@ -131,13 +143,35 @@ impl RateLimitOverrideRepository {
         Ok(rows.iter().map(Self::map_override_row).collect())
     }
 
-    /// Insert or update an override.  The unique constraint is
+    /// Insert or update an override for `actor`, with its `admin_audit_log`
+    /// row in the same transaction.  The unique constraint is
     /// `(tenant_id, user_id, resource_type, bucket)`, with NULLs
     /// equal (migration 185).
     pub async fn upsert(
         &self,
         req: &CreateOverrideRequest,
+        actor: &str,
     ) -> Result<RateLimitOverrideRow, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        // What the change replaces, if the override is there.
+        let held = sqlx::query(
+            r#"
+            SELECT id, tenant_id, user_id, resource_type, bucket,
+                   limit_value, burst_value, created_at, updated_at
+            FROM rate_limit_overrides
+            WHERE tenant_id IS NOT DISTINCT FROM $1
+              AND user_id IS NOT DISTINCT FROM $2
+              AND resource_type = $3 AND bucket = $4
+            FOR UPDATE
+            "#,
+        )
+        .bind(&req.tenant_id)
+        .bind(&req.user_id)
+        .bind(&req.resource_type)
+        .bind(&req.bucket)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let before = held.as_ref().map(Self::map_override_row);
         let row = sqlx::query(
             r#"
             INSERT INTO rate_limit_overrides
@@ -158,20 +192,51 @@ impl RateLimitOverrideRepository {
         .bind(&req.bucket)
         .bind(req.limit_value)
         .bind(req.burst_value)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        let row = Self::map_override_row(&row);
+        append_admin_audit(
+            &mut tx,
+            actor,
+            PUT_ACTION,
+            &format!("rate_limit_override:{}", row.id),
+            before.as_ref().map(audited).transpose()?,
+            Some(audited(&row)?),
+        )
+        .await?;
+        tx.commit().await?;
 
-        Ok(Self::map_override_row(&row))
+        Ok(row)
     }
 
-    /// Delete an override by `id`.  Returns `true` if a row was actually removed.
-    pub async fn delete(&self, id: Uuid) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM rate_limit_overrides WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+    /// Delete an override by `id` for `actor`, with its `admin_audit_log` row
+    /// in the same transaction.  Returns `true` if a row was actually
+    /// removed; when none was, nothing is recorded.
+    pub async fn delete(&self, id: Uuid, actor: &str) -> Result<bool, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let removed = sqlx::query(
+            "DELETE FROM rate_limit_overrides WHERE id = $1 \
+             RETURNING id, tenant_id, user_id, resource_type, bucket, \
+                       limit_value, burst_value, created_at, updated_at",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(removed) = removed.as_ref().map(Self::map_override_row) else {
+            return Ok(false);
+        };
+        append_admin_audit(
+            &mut tx,
+            actor,
+            DELETE_ACTION,
+            &format!("rate_limit_override:{id}"),
+            Some(audited(&removed)?),
+            None,
+        )
+        .await?;
+        tx.commit().await?;
 
-        Ok(result.rows_affected() > 0)
+        Ok(true)
     }
 
     /// Return current counter rows for a given scope (e.g. `scope_type = "user"`,
@@ -273,8 +338,12 @@ mod tests {
         };
         let repo = RateLimitOverrideRepository::new(db.pool.clone());
         for (tenant, user) in [(Some("aegis-system"), None), (None, Some("person-1"))] {
-            let first = repo.upsert(&request(tenant, user, 100)).await.unwrap();
-            let second = repo.upsert(&request(tenant, user, 900)).await.unwrap();
+            let save = |limit| {
+                let repo = &repo;
+                async move { repo.upsert(&request(tenant, user, limit), "op-1").await }
+            };
+            let first = save(100).await.unwrap();
+            let second = save(900).await.unwrap();
             assert_eq!(first.id, second.id, "the second save updates the row");
             let rows = repo.list(tenant, user).await.unwrap();
             assert_eq!(rows.len(), 1, "one row for {tenant:?} {user:?}");

@@ -35,6 +35,7 @@
 //! | [`sensor`] | `SensorService` + `StdinSensor` — always-on stimulus listeners (ADR-021) |
 //! | [`iam`] | `StandardIamService` — JWKS-based JWT validation | ADR-041 |
 
+pub mod admin_audit;
 pub mod aegis_cluster_proto;
 pub mod aegis_cortex_proto;
 pub mod aegis_edge_run_proto;

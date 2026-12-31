@@ -65,6 +65,10 @@ pub enum OperatorEscalationError {
     /// and the escalation is left active: an outage is not a demotion.
     #[error("{0}")]
     RoleLookupFailed(String),
+    /// An operator's or an admin's end of an escalation was not saved, and
+    /// so neither was its row: the same request may be made again.
+    #[error("not_ended: {0}")]
+    NotEnded(String),
     #[error("repository: {0}")]
     Repository(String),
 }
@@ -159,6 +163,7 @@ impl OperatorEscalationService {
                 actor_id: actor_id.to_string(),
                 action: action.to_string(),
                 target_resource: target.to_string(),
+                before_state: None,
                 after_state: Some(after_state),
             })
             .await?;
@@ -464,7 +469,8 @@ impl OperatorEscalationService {
             .await?)
     }
 
-    /// End one of the operator's own escalations from the web page (U5).
+    /// End one of the operator's own escalations from the web page (U5). The
+    /// end and its row are saved together, as in [`Self::end_for_operator`].
     pub async fn end_by_operator(
         &self,
         system_sub: &str,
@@ -476,11 +482,15 @@ impl OperatorEscalationService {
         }
         let ended = self
             .repo
-            .end_escalation(escalation_id, self.now(), EscalationEndReason::OperatorWeb)
-            .await?
-            .ok_or(OperatorEscalationError::NotFound)?;
-        self.audit_ended(&ended).await?;
-        Ok(ended)
+            .end_escalation(
+                escalation_id,
+                self.now(),
+                EscalationEndReason::OperatorWeb,
+                system_sub,
+            )
+            .await
+            .map_err(|e| OperatorEscalationError::NotEnded(e.to_string()))?;
+        ended.ok_or(OperatorEscalationError::NotFound)
     }
 
     /// End every active escalation of a key: the agent's release (U5) or
@@ -500,19 +510,31 @@ impl OperatorEscalationService {
         Ok(ended)
     }
 
-    /// End every active escalation of an operator, at demotion (U6).
+    /// End every active escalation of an operator, at demotion (U6). Each
+    /// `ended` row names `ended_by`, the admin who did it, and the operator
+    /// whose escalation it was.
+    ///
+    /// The ends and their rows are saved together or not at all
+    /// ([`OperatorEscalationError::NotEnded`]), so a second try finds the
+    /// escalations still active and names who ends them. An escalation left
+    /// active because its row could not be written gives nothing meanwhile:
+    /// each call made under it is refused when that call's own row cannot be
+    /// written. The role check at dispatch and in the sweep does not wait for
+    /// a row ([`Self::confirm_role`]).
     pub async fn end_for_operator(
         &self,
         system_sub: &str,
+        ended_by: &str,
     ) -> Result<Vec<OperatorEscalation>, OperatorEscalationError> {
-        let ended = self
-            .repo
-            .end_active_for_system_sub(system_sub, self.now(), EscalationEndReason::OperatorDemoted)
-            .await?;
-        for e in &ended {
-            self.audit_ended(e).await?;
-        }
-        Ok(ended)
+        self.repo
+            .end_active_for_system_sub_by(
+                system_sub,
+                self.now(),
+                EscalationEndReason::OperatorDemoted,
+                ended_by,
+            )
+            .await
+            .map_err(|e| OperatorEscalationError::NotEnded(e.to_string()))
     }
 
     /// End and audit every escalation past its `expires_at` (D19). Returns
@@ -922,7 +944,11 @@ mod tests {
             .unwrap();
         f.service.redeem(&consumer_key(), &a.code).await.unwrap();
         f.service.redeem(&consumer_key(), &b.code).await.unwrap();
-        let ended = f.service.end_for_operator(SYSTEM).await.unwrap();
+        let ended = f
+            .service
+            .end_for_operator(SYSTEM, "system-admin")
+            .await
+            .unwrap();
         assert_eq!(ended.len(), 2);
         assert!(ended
             .iter()

@@ -37,14 +37,14 @@ fn postgres_url() -> Option<String> {
     }
 }
 
-struct TestDb {
+pub(super) struct TestDb {
     server: PgPool,
     name: String,
-    pool: PgPool,
+    pub(super) pool: PgPool,
 }
 
 impl TestDb {
-    async fn create() -> Option<Self> {
+    pub(super) async fn create() -> Option<Self> {
         let url = postgres_url()?;
         let server = PgPoolOptions::new()
             .max_connections(1)
@@ -69,7 +69,7 @@ impl TestDb {
         Some(Self { server, name, pool })
     }
 
-    async fn remove(self) {
+    pub(super) async fn remove(self) {
         self.pool.close().await;
         sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
             .execute(&self.server)

@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -159,7 +159,35 @@ pub struct AdminAuditEntry {
     pub actor_id: String,
     pub action: String,
     pub target_resource: String,
+    pub before_state: Option<Value>,
     pub after_state: Option<Value>,
+}
+
+impl AdminAuditEntry {
+    /// The `ended` row of `ended`, an escalation `actor` has just ended: the
+    /// key that held it, and the escalation before and after. Only an
+    /// escalation not yet ended can be ended, so before it had no end.
+    pub fn ended(ended: &OperatorEscalation, actor: &str) -> Self {
+        let state = |ended_at: Option<DateTime<Utc>>, reason: Option<EscalationEndReason>| {
+            json!({
+                "escalation_id": ended.id,
+                "operator": ended.system_sub,
+                "consumer_sub": ended.consumer_sub,
+                "aegis_role": ended.aegis_role.as_claim_str(),
+                "started_at": ended.started_at,
+                "expires_at": ended.expires_at,
+                "ended_at": ended_at,
+                "end_reason": reason.map(|r| r.as_str()),
+            })
+        };
+        Self {
+            actor_id: actor.to_string(),
+            action: audit_action::ENDED.to_string(),
+            target_resource: ended.api_key_id.to_string(),
+            before_state: Some(state(None, None)),
+            after_state: Some(state(ended.ended_at, ended.end_reason)),
+        }
+    }
 }
 
 /// The attribute of an operator's federated record in the system realm that
@@ -283,13 +311,26 @@ pub trait OperatorEscalationRepository: Send + Sync {
     /// — Updates, V2: the sweep reads each operator's record once).
     async fn active_system_subs(&self, now: DateTime<Utc>) -> Result<Vec<String>, RepositoryError>;
 
-    /// End one active escalation; `None` when it was not active.
+    /// End one active escalation for `ended_by`, with its row
+    /// ([`AdminAuditEntry::ended`]): both are kept or neither is. `None`, and
+    /// no row, when it was not active.
     async fn end_escalation(
         &self,
         id: Uuid,
         now: DateTime<Utc>,
         reason: EscalationEndReason,
+        ended_by: &str,
     ) -> Result<Option<OperatorEscalation>, RepositoryError>;
+
+    /// End every active escalation of `system_sub` for `ended_by`, each with
+    /// its row ([`AdminAuditEntry::ended`]): all of it is kept or none is.
+    async fn end_active_for_system_sub_by(
+        &self,
+        system_sub: &str,
+        now: DateTime<Utc>,
+        reason: EscalationEndReason,
+        ended_by: &str,
+    ) -> Result<Vec<OperatorEscalation>, RepositoryError>;
 
     async fn end_active_for_api_key(
         &self,
@@ -298,6 +339,8 @@ pub trait OperatorEscalationRepository: Send + Sync {
         reason: EscalationEndReason,
     ) -> Result<Vec<OperatorEscalation>, RepositoryError>;
 
+    /// End every active escalation of `system_sub` and write no row: the role
+    /// check ends them whether or not a row can be written.
     async fn end_active_for_system_sub(
         &self,
         system_sub: &str,

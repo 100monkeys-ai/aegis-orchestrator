@@ -5,7 +5,8 @@
 //!
 //! A grant is a row of `network_any_public_host_grants` pairing a security
 //! context with a workflow. An operator narrows one by deleting its row;
-//! each deletion is logged with the operator who made it. The routes:
+//! each deletion leaves one `admin_audit_log` row naming the operator who made
+//! it (AEGIS ADR-073, clause 10). The routes:
 //!
 //! - `GET /v1/admin/network/any-public-host-grants`: every grant, for any
 //!   operator;
@@ -23,6 +24,7 @@ use axum::{Extension, Json, Router};
 use sqlx::{PgPool, Row};
 
 use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
+use aegis_orchestrator_core::infrastructure::admin_audit::append_admin_audit;
 
 /// One grant, as the routes answer it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -85,6 +87,7 @@ impl AnyPublicHostGrantStore for PostgresAnyPublicHostGrants {
         workflow_id: uuid::Uuid,
         deleted_by: &str,
     ) -> Result<Option<GrantRow>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             "DELETE FROM network_any_public_host_grants \
              WHERE context_name = $1 AND workflow_id = $2 \
@@ -92,10 +95,23 @@ impl AnyPublicHostGrantStore for PostgresAnyPublicHostGrants {
         )
         .bind(context)
         .bind(workflow_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let deleted = row.as_ref().map(grant_of);
         if let Some(grant) = &deleted {
+            append_admin_audit(
+                &mut tx,
+                deleted_by,
+                "network_any_public_host_grant.delete",
+                &format!(
+                    "network_any_public_host_grant:{}/{}",
+                    grant.context_name, grant.workflow_id
+                ),
+                Some(serde_json::to_value(grant).map_err(|e| sqlx::Error::Encode(Box::new(e)))?),
+                None,
+            )
+            .await?;
+            tx.commit().await?;
             tracing::warn!(
                 context = %grant.context_name,
                 workflow_id = %grant.workflow_id,

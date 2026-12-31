@@ -43,11 +43,15 @@ pub(crate) trait RateLimitOverrideStore: Send + Sync {
         tenant_id: Option<&str>,
         user_id: Option<&str>,
     ) -> Result<Vec<RateLimitOverrideRow>, sqlx::Error>;
+    /// Set an override for `actor`, with the change's `admin_audit_log` row
+    /// (AEGIS ADR-073, clause 10).
     async fn upsert(
         &self,
         req: &CreateOverrideRequest,
+        actor: &str,
     ) -> Result<RateLimitOverrideRow, sqlx::Error>;
-    async fn delete(&self, id: uuid::Uuid) -> Result<bool, sqlx::Error>;
+    /// Delete an override for `actor`, with the change's row likewise.
+    async fn delete(&self, id: uuid::Uuid, actor: &str) -> Result<bool, sqlx::Error>;
     async fn get_usage(
         &self,
         scope_type: &str,
@@ -67,11 +71,12 @@ impl RateLimitOverrideStore for RateLimitOverrideRepository {
     async fn upsert(
         &self,
         req: &CreateOverrideRequest,
+        actor: &str,
     ) -> Result<RateLimitOverrideRow, sqlx::Error> {
-        RateLimitOverrideRepository::upsert(self, req).await
+        RateLimitOverrideRepository::upsert(self, req, actor).await
     }
-    async fn delete(&self, id: uuid::Uuid) -> Result<bool, sqlx::Error> {
-        RateLimitOverrideRepository::delete(self, id).await
+    async fn delete(&self, id: uuid::Uuid, actor: &str) -> Result<bool, sqlx::Error> {
+        RateLimitOverrideRepository::delete(self, id, actor).await
     }
     async fn get_usage(
         &self,
@@ -158,7 +163,7 @@ enum RateLimitAdminAccess {
 fn authorize_rate_limit_admin(
     identity: Option<&UserIdentity>,
     access: RateLimitAdminAccess,
-) -> Result<(), axum::response::Response> {
+) -> Result<&UserIdentity, axum::response::Response> {
     let Some(identity) = identity else {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -167,13 +172,13 @@ fn authorize_rate_limit_admin(
             .into_response());
     };
     match (&identity.identity_kind, access) {
-        (IdentityKind::Operator { .. }, RateLimitAdminAccess::Read) => Ok(()),
+        (IdentityKind::Operator { .. }, RateLimitAdminAccess::Read) => Ok(identity),
         (
             IdentityKind::Operator {
                 aegis_role: AegisRole::Admin | AegisRole::Operator,
             },
             RateLimitAdminAccess::Write,
-        ) => Ok(()),
+        ) => Ok(identity),
         (IdentityKind::Operator { .. }, RateLimitAdminAccess::Write) => Err((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({"error": "Operator or Admin role required"})),
@@ -299,12 +304,13 @@ pub(crate) async fn upsert_rate_limit_override_handler(
     identity: Option<Extension<UserIdentity>>,
     payload: Result<Json<CreateOverrideRequest>, JsonRejection>,
 ) -> axum::response::Response {
-    if let Err(refusal) = authorize_rate_limit_admin(
+    let operator = match authorize_rate_limit_admin(
         identity.as_ref().map(|Extension(id)| id),
         RateLimitAdminAccess::Write,
     ) {
-        return refusal;
-    }
+        Ok(operator) => operator,
+        Err(refusal) => return refusal,
+    };
     let Json(payload) = match payload {
         Ok(p) => p,
         Err(rejection) => return rejection.into_response(),
@@ -332,7 +338,7 @@ pub(crate) async fn upsert_rate_limit_override_handler(
             .into_response();
     }
 
-    match store.upsert(&payload).await {
+    match store.upsert(&payload, &operator.sub).await {
         Ok(row) => (
             StatusCode::OK,
             Json(serde_json::to_value(&row).unwrap_or(serde_json::json!({"status": "upserted"}))),
@@ -347,12 +353,13 @@ pub(crate) async fn delete_rate_limit_override_handler(
     identity: Option<Extension<UserIdentity>>,
     id: Result<Path<uuid::Uuid>, PathRejection>,
 ) -> axum::response::Response {
-    if let Err(refusal) = authorize_rate_limit_admin(
+    let operator = match authorize_rate_limit_admin(
         identity.as_ref().map(|Extension(id)| id),
         RateLimitAdminAccess::Write,
     ) {
-        return refusal;
-    }
+        Ok(operator) => operator,
+        Err(refusal) => return refusal,
+    };
     let Path(id) = match id {
         Ok(p) => p,
         Err(rejection) => return rejection.into_response(),
@@ -361,7 +368,7 @@ pub(crate) async fn delete_rate_limit_override_handler(
         return store_not_configured();
     };
 
-    match store.delete(id).await {
+    match store.delete(id, &operator.sub).await {
         Ok(true) => (
             StatusCode::OK,
             Json(serde_json::json!({"status": "deleted", "id": id.to_string()})),
@@ -865,6 +872,10 @@ fn resource_type_to_db_str(rt: &RateLimitResourceType) -> String {
 mod usage_meter_tests;
 
 #[cfg(test)]
+#[path = "admin_change_record_tests.rs"]
+mod admin_change_record_tests;
+
+#[cfg(test)]
 mod tests {
     // ------------------------------------------------------------------
     // Operator-only gate on `/v1/admin/rate-limits/*` (ADR-072, ADR-073
@@ -916,6 +927,7 @@ mod tests {
         async fn upsert(
             &self,
             req: &CreateOverrideRequest,
+            _actor: &str,
         ) -> Result<RateLimitOverrideRow, sqlx::Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let now = chrono::Utc::now();
@@ -931,7 +943,7 @@ mod tests {
                 updated_at: now,
             })
         }
-        async fn delete(&self, _id: uuid::Uuid) -> Result<bool, sqlx::Error> {
+        async fn delete(&self, _id: uuid::Uuid, _actor: &str) -> Result<bool, sqlx::Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(true)
         }
