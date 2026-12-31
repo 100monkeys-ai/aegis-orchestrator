@@ -149,7 +149,36 @@ async fn the_platform_cloudflare_registration_maps_every_generated_kind() {
     }
     // Running the migrations again changes nothing.
     MIGRATOR.run(&db.pool).await.expect("idempotent");
-    assert_eq!(repo.list(&tenant("a")).await.unwrap().len(), 1);
+    let names: Vec<String> = repo
+        .list(&tenant("a"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.spec.name)
+        .collect();
+    for name in ["cloudflare", "github"] {
+        assert_eq!(names.iter().filter(|n| *n == name).count(), 1, "{names:?}");
+    }
+    db.remove().await;
+}
+
+/// What the row holds is checked in `github_provider_registration.rs`.
+#[tokio::test]
+async fn the_platform_github_registration_is_offered_to_every_workspace() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PgProviderRegistrationRepository::new(db.pool.clone());
+    for t in ["a", "b"] {
+        let github = repo
+            .get(&tenant(t), "github")
+            .await
+            .unwrap()
+            .expect("the seeded registration");
+        assert_eq!(github.scope(), "platform");
+        assert_eq!(github.spec.connection.as_deref(), Some("github-app"));
+        assert_eq!(github.spec.problems(), Vec::<String>::new());
+    }
     db.remove().await;
 }
 
@@ -201,13 +230,11 @@ async fn a_workspace_registration_is_its_own_and_replaced_in_place() {
         .into_iter()
         .map(|r| (r.spec.name.clone(), r.scope()))
         .collect();
-    assert_eq!(
-        names,
-        [
-            ("cloudflare".to_string(), "platform"),
-            ("gh-labels".to_string(), "workspace")
-        ]
-    );
+    // The platform's first, then the workspace's one.
+    let (own, platform) = names.split_last().expect("registrations");
+    assert_eq!(own, &("gh-labels".to_string(), "workspace"));
+    assert!(platform.iter().all(|(_, scope)| *scope == "platform"));
+    assert!(platform.iter().any(|(name, _)| name == "cloudflare"));
     assert!(!repo.remove(&a, "cloudflare").await.unwrap());
     assert!(repo.remove(&a, "gh-labels").await.unwrap());
     assert!(repo.get(&a, "gh-labels").await.unwrap().is_none());

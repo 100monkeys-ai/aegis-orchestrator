@@ -1,0 +1,35 @@
+# GitHub's REST API, only the operations that the platform's provider
+# registration `github` uses (AEGIS ADR-157, Update of 2026-12-30, R9;
+# aegis-orchestrator, github_provider_registration.sql). Whatever stands here can be called, so
+# nothing here deletes, and nothing is added before it is needed.
+# runner-groups/list-runners is there for a kind to come: none names it, so no
+# plan and no apply calls it, and nothing shows yet which runners a group holds.
+#
+# The gateway reads each path, its method and its operationId. An operationId
+# is a name of ours and is never sent to GitHub. The names in braces are the
+# registration's fields. Paths and methods were compared with GitHub's pages
+# on 2026-12-30. Lists come in pages: the registration names `page` and
+# `per_page`, and asks for 100 entries, the most GitHub gives. The gateway
+# sends no X-GitHub-Api-Version, so GitHub answers in its default version.
+#
+# The gateway stores this text under the id in seal-gateway-config.yaml, once.
+# A change is a new file with a new name and a new id there, and a migration
+# that gives the registration that id; an edit here is not loaded.
+openapi: 3.0.3
+info:
+  title: GitHub REST API, the operations of the provider registration github
+  version: "1"
+paths:
+  /orgs/{org}/actions/runner-groups:
+    get: { operationId: runner-groups/list }
+    post: { operationId: runner-groups/create }
+  /orgs/{org}/actions/runner-groups/{runner_group_id}:
+    get: { operationId: runner-groups/get }
+    patch: { operationId: runner-groups/update }
+  /orgs/{org}/actions/runner-groups/{runner_group_id}/repositories:
+    get: { operationId: runner-groups/list-repositories }
+    put: { operationId: runner-groups/set-repositories }
+  /orgs/{org}/actions/runner-groups/{runner_group_id}/runners:
+    get: { operationId: runner-groups/list-runners }
+  /repos/{owner}/{repo}:
+    get: { operationId: repos/get }

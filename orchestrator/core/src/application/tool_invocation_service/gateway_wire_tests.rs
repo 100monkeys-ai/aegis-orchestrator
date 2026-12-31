@@ -9121,3 +9121,6 @@ async fn a_persons_new_binding_is_listed_at_once() {
     );
     assert_eq!(stub.bound_listings(), 2, "the new binding was not listed");
 }
+
+#[path = "github_registration_tests.rs"]
+mod github_registration_tests;
