@@ -444,6 +444,24 @@ async fn an_encrypted_value_is_answered_503_when_the_key_cannot_be_read() {
     );
 }
 
+/// A body that could not be read is refused with what is expected, does not
+/// come back in the answer and stores nothing.
+#[tokio::test]
+async fn a_body_that_could_not_be_read_is_not_repeated() {
+    let w = world(true);
+    for body in [
+        serde_json::json!("Mk7-bare"),
+        serde_json::json!({ "fields": "Mk7-bare" }),
+        serde_json::json!({ "sealed_fields": "Mk7-bare" }),
+    ] {
+        let (status, text) = answer(&w, Some("owner"), body.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(text.contains("fields"), "{text}");
+        assert!(!text.contains("Mk7"), "{text}");
+    }
+    assert_eq!(stored(&w).await, None);
+}
+
 #[tokio::test]
 async fn a_team_write_fails_closed_without_the_membership_store() {
     let w = world(false);

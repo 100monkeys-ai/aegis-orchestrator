@@ -2465,8 +2465,18 @@ async fn put_host_state_secret(
     identity: Option<Extension<UserIdentity>>,
     Extension(tenant): Extension<TenantId>,
     Path(path): Path<String>,
-    Json(body): Json<HostStateSecretBody>,
+    body: Result<Json<HostStateSecretBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
+    // The rejection's own text can quote the body, so it is not answered.
+    let Json(body) = body.map_err(|rejection| {
+        ApiError::new(
+            rejection.status(),
+            "bad_request",
+            "The body must be JSON, sent as application/json: an object with \"fields\", an \
+             object of names and texts, or \"sealed_fields\", an object of names and encrypted \
+             values.",
+        )
+    })?;
     let actor = identity
         .as_ref()
         .map(|e| e.0.sub.as_str())

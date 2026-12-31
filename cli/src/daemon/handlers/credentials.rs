@@ -638,6 +638,23 @@ struct RotateRequest {
 // Parsing helpers
 // ============================================================================
 
+/// The 400 for a body that carries a value and could not be read: where it
+/// went wrong and the fields expected. serde's message can quote the body,
+/// so it is not answered.
+fn body_refused(e: &serde_json::Error, fields: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": format!(
+                "Invalid JSON at line {} column {}: expected {fields}",
+                e.line(),
+                e.column()
+            )
+        })),
+    )
+        .into_response()
+}
+
 #[allow(clippy::result_large_err)]
 /// A provider is the name the request gives, as given (AEGIS ADR-125,
 /// Update of 2026-10-04, clause 1): no provider name is known here.
@@ -773,13 +790,21 @@ pub(crate) async fn list_credentials_handler(
     State(state): State<Arc<AppState>>,
     request: axum::extract::Request,
 ) -> Response {
+    list_credentials_answer(state.credential_service.clone(), request).await
+}
+
+/// The answer of `GET /v1/credentials` over `credential_service`.
+pub(crate) async fn list_credentials_answer(
+    credential_service: Option<Arc<dyn CredentialManagementService>>,
+    request: axum::extract::Request,
+) -> Response {
     let (user_id, tenant_id) =
         match require_credential_scope(request.extensions(), ApiScope::CredentialList) {
             Ok(v) => v,
             Err(r) => return r,
         };
 
-    let svc = match &state.credential_service {
+    let svc = match &credential_service {
         Some(s) => s.clone(),
         None => {
             return (
@@ -853,11 +878,10 @@ pub(crate) async fn store_api_key_answer(
     let payload: StoreApiKeyRequest = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("Invalid JSON: {e}")})),
-            )
-                .into_response();
+            return body_refused(
+                &e,
+                "the fields provider, label, value and credential_type, and optionally scope",
+            );
         }
     };
 
@@ -978,11 +1002,10 @@ pub(crate) async fn store_own_mcp_server_handler(
     let payload: StoreOwnMcpRequest = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("Invalid JSON: {e}")})),
-            )
-                .into_response();
+            return body_refused(
+                &e,
+                "the fields name, label, url and scope, and token, or credential_template and secret",
+            );
         }
     };
     let scope = match own_mcp_scope(&payload.scope, payload.team_id) {
@@ -1167,11 +1190,10 @@ pub(crate) async fn update_own_mcp_server_handler(
     let payload: UpdateOwnMcpRequest = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("Invalid JSON: {e}")})),
-            )
-                .into_response();
+            return body_refused(
+                &e,
+                "the fields name, label, url, scope, team_id and credential_template, each optional",
+            );
         }
     };
     let scope = match payload.scope.as_deref() {
@@ -1927,13 +1949,7 @@ pub(crate) async fn rotate_credential_handler(
 
     let payload: RotateRequest = match serde_json::from_slice(&body) {
         Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("Invalid JSON: {e}")})),
-            )
-                .into_response();
-        }
+        Err(e) => return body_refused(&e, "the field value"),
     };
 
     let svc = match &state.credential_service {
@@ -2840,13 +2856,7 @@ pub(crate) async fn write_secret_handler(
 
     let payload: WriteSecretRequest = match serde_json::from_slice(&body) {
         Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("Invalid JSON: {e}")})),
-            )
-                .into_response();
-        }
+        Err(e) => return body_refused(&e, "the field data"),
     };
 
     let data_obj = match payload.data.as_object() {
@@ -2944,6 +2954,10 @@ mod binding_labels_tests;
 #[cfg(test)]
 #[path = "credential_scope_tests.rs"]
 mod credential_scope_tests;
+
+#[cfg(test)]
+#[path = "credential_values_tests.rs"]
+mod credential_values_tests;
 
 #[cfg(test)]
 mod tests {
