@@ -25,7 +25,9 @@ use serde_json::json;
 use tracing::{error, info, warn};
 
 use aegis_orchestrator_core::application::tenant_provisioning::ProvisioningError;
-use aegis_orchestrator_core::domain::billing::{SubscriptionStatus, TenantSubscription};
+use aegis_orchestrator_core::domain::billing::{
+    SubscriptionStatus, SubscriptionTerms, TenantSubscription,
+};
 use aegis_orchestrator_core::domain::events::DriftEvent;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::node_config::{resolve_env_value, BillingConfig};
@@ -3046,19 +3048,30 @@ pub(crate) async fn get_subscription_handler(
     };
 
     match billing_repo.get_subscription(&tenant_id).await {
-        Ok(Some(sub)) => (
-            StatusCode::OK,
-            Json(json!({
-                "tenant_id": sub.tenant_id.as_str(),
-                "tier": tier_to_str(&sub.tier),
-                "status": sub.status.as_str(),
-                "stripe_subscription_id": sub.stripe_subscription_id,
-                "current_period_end": sub.current_period_end,
-                "cancel_at_period_end": sub.cancel_at_period_end,
-                "seat_count": sub.seat_count,
-            })),
-        )
-            .into_response(),
+        Ok(Some(sub)) => {
+            let stripe = state
+                .billing_config
+                .as_ref()
+                .and_then(stripe_client_from_config);
+            let terms = terms_of(stripe.as_ref(), &*billing_repo, &sub).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "tenant_id": sub.tenant_id.as_str(),
+                    "tier": tier_to_str(&sub.tier),
+                    "status": sub.status.as_str(),
+                    "stripe_subscription_id": sub.stripe_subscription_id,
+                    "current_period_end": terms.current_period_end,
+                    "cancel_at_period_end": terms.cancelled,
+                    // The day a cancelled plan ends.
+                    "ends_at": terms.ends_at,
+                    // `month` or `year`; null when it is not known.
+                    "billing_interval": terms.billing_interval,
+                    "seat_count": sub.seat_count,
+                })),
+            )
+                .into_response()
+        }
         Ok(None) => (
             StatusCode::OK,
             Json(json!({
@@ -3076,6 +3089,99 @@ pub(crate) async fn get_subscription_handler(
             Json(json!({"error": e.to_string()})),
         )
             .into_response(),
+    }
+}
+
+/// How long a person's page waits for Stripe to tell the terms of their plan.
+const TERMS_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How the subscription `sub` is paid and when it ends. A paid one stored
+/// before its interval was kept is read from Stripe once and kept (aa
+/// ITEM-375). When Stripe does not answer at once, what is stored is told.
+async fn terms_of(
+    stripe: Option<&stripe::Client>,
+    billing_repo: &dyn BillingRepository,
+    sub: &TenantSubscription,
+) -> SubscriptionTerms {
+    let stored = match billing_repo.subscription_terms(&sub.tenant_id).await {
+        Ok(Some(terms)) => SubscriptionTerms {
+            // A cancellation stored before its day was kept.
+            ends_at: terms
+                .ends_at
+                .or(terms.current_period_end.filter(|_| terms.cancelled)),
+            ..terms
+        },
+        Ok(None) => row_terms(sub),
+        Err(e) => {
+            warn!(error = %e, tenant_id = %sub.tenant_id, "Failed to read subscription terms");
+            return row_terms(sub);
+        }
+    };
+    let runs = sub.status.is_active_or_trialing() || sub.status == SubscriptionStatus::PastDue;
+    if stored.billing_interval.is_some() || !runs || sub.tier == TenantTier::Free {
+        return stored;
+    }
+    let (Some(stripe), Some(id)) = (stripe, sub.stripe_subscription_id.as_deref()) else {
+        return stored;
+    };
+    let read = read_terms(stripe, billing_repo, &sub.tenant_id, id);
+    match tokio::time::timeout(TERMS_TIME_LIMIT, read).await {
+        Ok(Ok(Some(terms))) => terms,
+        Ok(Ok(None)) => {
+            warn!(tenant_id = %sub.tenant_id, "Stripe does not find a stored subscription");
+            stored
+        }
+        Ok(Err(e)) => {
+            warn!(error = %e, tenant_id = %sub.tenant_id, "A subscription's terms were not read");
+            stored
+        }
+        Err(_) => {
+            warn!(tenant_id = %sub.tenant_id, "Stripe did not tell a subscription's terms in time");
+            stored
+        }
+    }
+}
+
+/// The terms of a subscription as Stripe has them now, kept; `None` when
+/// Stripe has none of that id. It takes its turn with the events, so that it
+/// does not write over what a later one said.
+async fn read_terms(
+    stripe: &stripe::Client,
+    billing_repo: &dyn BillingRepository,
+    tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+    subscription_id: &str,
+) -> Result<Option<SubscriptionTerms>, Unfinished> {
+    let _turn = ONE_EVENT_AT_A_TIME.lock().await;
+    let Some(now) = subscription_now(stripe, subscription_id).await? else {
+        return Ok(None);
+    };
+    keep_terms(billing_repo, tenant_id, subscription_id, &now)
+        .await
+        .map(Some)
+}
+
+/// Keep how a subscription is paid and when it ends, read from `obj`.
+async fn keep_terms(
+    billing_repo: &dyn BillingRepository,
+    tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+    subscription_id: &str,
+    obj: &serde_json::Value,
+) -> Result<SubscriptionTerms, Unfinished> {
+    let terms = SubscriptionTerms::from_stripe(obj);
+    billing_repo
+        .keep_subscription_terms(tenant_id, subscription_id, &terms)
+        .await
+        .map_err(Unfinished::at("storing a subscription's terms"))?;
+    Ok(terms)
+}
+
+/// What the row itself says of the subscription's end.
+fn row_terms(sub: &TenantSubscription) -> SubscriptionTerms {
+    SubscriptionTerms {
+        billing_interval: None,
+        current_period_end: sub.current_period_end,
+        cancelled: sub.cancel_at_period_end,
+        ends_at: sub.current_period_end.filter(|_| sub.cancel_at_period_end),
     }
 }
 
@@ -3384,6 +3490,7 @@ fn as_in_an_event(sub: &stripe_billing::Subscription) -> serde_json::Value {
         "status": sub.status.as_str(),
         "current_period_end": current_sub_items_from(sub).current_period_end,
         "cancel_at_period_end": sub.cancel_at_period_end,
+        "cancel_at": sub.cancel_at,
         "metadata": sub.metadata,
         "items": {"data": items},
     })
@@ -3479,6 +3586,7 @@ async fn handle_subscription_begun(
     let Some((tenant_id, tier)) = recorded else {
         return Ok(());
     };
+    keep_terms(events.rows, &tenant_id, subscription_id, obj).await?;
 
     events.follows.follow(&tenant_id, &tier).await?;
 
@@ -3654,7 +3762,9 @@ impl HeldSubscription {
         use SubscriptionStatus::{Active, PastDue, Trialing};
         let (tier, seats) = plan_from_lines(&plan_lines_from_typed(sub))?;
         let status = SubscriptionStatus::from_stripe(sub.status.as_str());
-        matches!(status, Active | Trialing | PastDue).then(|| Self {
+        // `unpaid` is read as past due, but Stripe no longer asks for it.
+        let runs = matches!(status, Active | Trialing | PastDue);
+        (runs && sub.status.as_str() != "unpaid").then(|| Self {
             id: sub.id.to_string(),
             tier,
             seats,
@@ -3714,6 +3824,11 @@ async fn end_stored_subscription(
         let (tier, status) = (TenantTier::Free, SubscriptionStatus::Canceled);
         billing_repo
             .update_tier(&sub.tenant_id, &tier, &status, None)
+            .await?;
+        // It is over: there is no end left to tell.
+        let ended = sub.stripe_subscription_id.as_deref().unwrap_or_default();
+        billing_repo
+            .keep_subscription_terms(&sub.tenant_id, ended, &SubscriptionTerms::default())
             .await?;
         return Ok(tier);
     };
@@ -3895,6 +4010,7 @@ async fn handle_subscription_changed(
         .update_tier(&sub.tenant_id, &tier, &status, period_end)
         .await
         .map_err(Unfinished::at("storing the tier"))?;
+    keep_terms(billing_repo, &sub.tenant_id, subscription_id, obj).await?;
 
     // The new tier reaches the person's sign-in at once (e.g. Pro → Business
     // upgrades via the Stripe portal), and a team whose tier dropped below
@@ -5898,7 +6014,9 @@ mod tests {
         use crate::daemon::billing_service::StripeBillingService;
         use crate::daemon::handlers::test_support::{Memberships, Teams};
         use aegis_orchestrator_core::application::billing_service::BillingService;
-        use aegis_orchestrator_core::domain::billing::{SubscriptionStatus, TenantSubscription};
+        use aegis_orchestrator_core::domain::billing::{
+            SubscriptionStatus, SubscriptionTerms, TenantSubscription,
+        };
         use aegis_orchestrator_core::domain::events::DriftEvent;
         use aegis_orchestrator_core::domain::repository::RepositoryError;
         use aegis_orchestrator_core::domain::team::{Membership, MembershipRole, Team};
@@ -5914,6 +6032,7 @@ mod tests {
         #[derive(Default)]
         pub(crate) struct InMemoryBillingRepo {
             pub(super) by_tenant: Mutex<HashMap<String, TenantSubscription>>,
+            terms: Mutex<HashMap<String, SubscriptionTerms>>,
             /// The database does not answer a read, or a write.
             pub(crate) reads_fail: AtomicBool,
             pub(crate) writes_fail: AtomicBool,
@@ -5981,6 +6100,28 @@ mod tests {
                     .values()
                     .find(|s| s.stripe_subscription_id.as_deref() == Some(stripe_subscription_id))
                     .cloned())
+            }
+            async fn subscription_terms(
+                &self,
+                tenant_id: &TenantId,
+            ) -> Result<Option<SubscriptionTerms>, RepositoryError> {
+                let terms = self.terms.lock().unwrap();
+                Ok(terms.get(tenant_id.as_str()).cloned())
+            }
+            async fn keep_subscription_terms(
+                &self,
+                tenant_id: &TenantId,
+                _subscription_id: &str,
+                terms: &SubscriptionTerms,
+            ) -> Result<(), RepositoryError> {
+                unless(&self.writes_fail)?;
+                let tenant = tenant_id.as_str();
+                if let Some(row) = self.by_tenant.lock().unwrap().get_mut(tenant) {
+                    row.cancel_at_period_end = terms.cancelled;
+                }
+                let mut kept = self.terms.lock().unwrap();
+                kept.insert(tenant.to_string(), terms.clone());
+                Ok(())
             }
             async fn clear_stripe_subscription_id(
                 &self,

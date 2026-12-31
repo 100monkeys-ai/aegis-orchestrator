@@ -113,6 +113,11 @@ impl Core {
         self.rows.get_subscription(&tenant).await.unwrap()
     }
 
+    async fn terms(&self) -> Option<SubscriptionTerms> {
+        let tenant = TenantId::from_string(TENANT).unwrap();
+        self.rows.subscription_terms(&tenant).await.unwrap()
+    }
+
     async fn plan(&self) -> (String, TenantTier, SubscriptionStatus) {
         let row = self.row().await.expect("the row");
         let id = row.stripe_subscription_id.expect("a subscription");
@@ -232,6 +237,81 @@ async fn an_event_that_comes_twice_changes_nothing_more() {
         let end = core.row().await.expect("the row").current_period_end;
         assert_eq!(end, unix_to_utc(PERIOD_END), "{event}");
     }
+}
+
+/// A plan cancelled in either of Stripe's two ways is kept as cancelled, with
+/// the day it ends; one whose cancellation was taken back is not, and neither
+/// is one that has ended (aa ITEM-375).
+#[tokio::test]
+async fn a_cancellation_is_kept_with_the_day_the_plan_ends() {
+    let chosen = PERIOD_END - 86_400;
+    let core = Core::keeping("sub_1", TenantTier::Pro, SubscriptionStatus::Active).await;
+    for (change, ends_at) in [
+        (json!({"cancel_at_period_end": true}), Some(PERIOD_END)),
+        (json!({"cancel_at": chosen}), Some(chosen)),
+        (json!({}), None),
+        (json!({"cancel_at_period_end": true}), Some(PERIOD_END)),
+    ] {
+        let case = change.to_string();
+        let at_stripe = with(pro("active"), change);
+        core.stripe.answers(READ, Answer::ok(at_stripe));
+        core.receives(UPDATED).await.expect("finished");
+        let expected = SubscriptionTerms {
+            billing_interval: Some("month".to_string()),
+            current_period_end: unix_to_utc(PERIOD_END),
+            cancelled: ends_at.is_some(),
+            ends_at: ends_at.and_then(unix_to_utc),
+        };
+        assert_eq!(core.terms().await, Some(expected), "{case}");
+        let row = core.row().await.expect("the row");
+        assert_eq!(row.cancel_at_period_end, ends_at.is_some(), "{case}");
+    }
+
+    core.stripe
+        .answers(READ, Answer::ok(pro("canceled")))
+        .answers(LIST, Answer::ok(list(vec![])));
+    core.receives(DELETED).await.expect("finished");
+    let ended = core.terms().await.expect("kept");
+    assert_eq!((ended.cancelled, ended.ends_at), (false, None));
+}
+
+/// The terms of a subscription stored before they were kept are read from
+/// Stripe once, when its person's page asks. While Stripe does not answer,
+/// the page is told what the row says (aa ITEM-375).
+#[tokio::test]
+async fn terms_that_are_not_known_are_read_from_stripe_once() {
+    let core = Core::keeping("sub_1", TenantTier::Pro, SubscriptionStatus::Active).await;
+    let row = core.row().await.expect("the row");
+    assert_eq!(terms_of(None, &core.rows, &row).await, row_terms(&row));
+
+    core.stripe.answers(READ, Answer::fault());
+    let told = terms_of(Some(&core.stripe.client), &core.rows, &row).await;
+    assert_eq!(told, row_terms(&row));
+
+    let cancelled = with(pro("active"), json!({"cancel_at_period_end": true}));
+    core.stripe.answers(READ, Answer::ok(cancelled));
+    let before = core.stripe.received().len();
+    for _ in 0..2 {
+        let told = terms_of(Some(&core.stripe.client), &core.rows, &row).await;
+        assert_eq!(told.billing_interval.as_deref(), Some("month"));
+        assert_eq!(told.ends_at, unix_to_utc(PERIOD_END));
+        assert!(told.cancelled);
+    }
+    assert_eq!(core.stripe.received().len(), before + 1);
+}
+
+/// A subscription Stripe has stopped asking payment for is not what is left
+/// to a person whose other one ended (aa ITEM-375).
+#[tokio::test]
+async fn an_unpaid_subscription_does_not_take_the_place_of_an_ended_one() {
+    let core = Core::keeping("sub_1", TenantTier::Pro, SubscriptionStatus::Active).await;
+    let unpaid = with(business(), json!({"status": "unpaid"}));
+    core.stripe
+        .answers(READ, Answer::ok(pro("canceled")))
+        .answers(LIST, Answer::ok(list(vec![unpaid])));
+    core.receives(DELETED).await.expect("finished");
+    let ended = plan("sub_1", TenantTier::Free, SubscriptionStatus::Canceled);
+    assert_eq!(core.plan().await, ended);
 }
 
 /// A failed payment that was made good before its event arrived does not put

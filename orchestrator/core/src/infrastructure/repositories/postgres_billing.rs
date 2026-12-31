@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use sqlx::postgres::PgPool;
 use sqlx::Row;
 
-use crate::domain::billing::{SubscriptionStatus, TenantSubscription};
+use crate::domain::billing::{SubscriptionStatus, SubscriptionTerms, TenantSubscription};
 use crate::domain::repository::RepositoryError;
 use crate::domain::tenancy::TenantTier;
 use crate::domain::tenant::TenantId;
@@ -79,6 +79,27 @@ pub trait BillingRepository: Send + Sync {
     /// from a store that is not asked for it (a test's table).
     async fn all_subscriptions(&self) -> Result<Vec<TenantSubscription>, RepositoryError> {
         Ok(Vec::new())
+    }
+
+    /// How the subscription is paid and when it ends, as last kept. `None`
+    /// from a store that keeps no terms (a test's table).
+    async fn subscription_terms(
+        &self,
+        _tenant_id: &TenantId,
+    ) -> Result<Option<SubscriptionTerms>, RepositoryError> {
+        Ok(None)
+    }
+
+    /// Keep what Stripe said last of `subscription_id`, unless the tenant's
+    /// row is another subscription's by now. A date or an interval it left out
+    /// does not erase the one kept.
+    async fn keep_subscription_terms(
+        &self,
+        _tenant_id: &TenantId,
+        _subscription_id: &str,
+        _terms: &SubscriptionTerms,
+    ) -> Result<(), RepositoryError> {
+        Ok(())
     }
 
     /// Update the `seat_count` column for a subscription identified by Stripe
@@ -160,6 +181,14 @@ impl BillingRepository for PostgresBillingRepository {
                 status = EXCLUDED.status,
                 current_period_end = EXCLUDED.current_period_end,
                 cancel_at_period_end = EXCLUDED.cancel_at_period_end,
+                billing_interval = CASE
+                    WHEN tenant_subscriptions.stripe_subscription_id
+                        IS NOT DISTINCT FROM EXCLUDED.stripe_subscription_id
+                    THEN tenant_subscriptions.billing_interval END,
+                ends_at = CASE
+                    WHEN tenant_subscriptions.stripe_subscription_id
+                        IS NOT DISTINCT FROM EXCLUDED.stripe_subscription_id
+                    THEN tenant_subscriptions.ends_at END,
                 updated_at = EXCLUDED.updated_at,
                 seat_count = EXCLUDED.seat_count,
                 user_sub = EXCLUDED.user_sub
@@ -362,6 +391,59 @@ impl BillingRepository for PostgresBillingRepository {
         .await
         .map_err(|e| RepositoryError::Database(format!("Failed to list subscriptions: {e}")))?;
         rows.iter().map(row_to_subscription).collect()
+    }
+
+    async fn subscription_terms(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<SubscriptionTerms>, RepositoryError> {
+        let row = sqlx::query(
+            r#"
+            SELECT billing_interval, current_period_end, cancel_at_period_end, ends_at
+            FROM tenant_subscriptions
+            WHERE tenant_id = $1
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(format!("Failed to read subscription terms: {e}")))?;
+        Ok(row.map(|row| SubscriptionTerms {
+            billing_interval: row.get("billing_interval"),
+            current_period_end: row.get("current_period_end"),
+            cancelled: row.get("cancel_at_period_end"),
+            ends_at: row.get("ends_at"),
+        }))
+    }
+
+    async fn keep_subscription_terms(
+        &self,
+        tenant_id: &TenantId,
+        subscription_id: &str,
+        terms: &SubscriptionTerms,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            r#"
+            UPDATE tenant_subscriptions
+            SET billing_interval = COALESCE($3, billing_interval),
+                current_period_end = COALESCE($4, current_period_end),
+                cancel_at_period_end = $5,
+                ends_at = $6,
+                updated_at = NOW()
+            WHERE tenant_id = $1
+              AND (stripe_subscription_id = $2 OR stripe_subscription_id IS NULL)
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(subscription_id)
+        .bind(&terms.billing_interval)
+        .bind(terms.current_period_end)
+        .bind(terms.cancelled)
+        .bind(terms.ends_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(format!("Failed to keep subscription terms: {e}")))?;
+        Ok(())
     }
 
     async fn update_seat_count_by_customer(
