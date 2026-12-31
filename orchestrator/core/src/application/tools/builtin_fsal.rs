@@ -2401,11 +2401,68 @@ mod tests {
         assert!(!fixture.on_disk("sub").exists(), "sub/ is still there");
     }
 
+    /// ITEM-558: on a host-path volume a new file is made in a folder that
+    /// is already there, a second one beside it, and one in the volume's own
+    /// top folder. The local provider answers `AlreadyExists` for a folder
+    /// that is there, and `create_file` took that for a failure.
+    #[tokio::test]
+    async fn fs_write_makes_new_files_in_a_folder_that_is_already_there() {
+        let (fixture, registry) = directory_fixture().await;
+        let on_disk = |file: &str| std::fs::read_to_string(fixture.on_disk(file));
+
+        for (file, content) in [
+            ("sub/one.txt", "one\n"),
+            ("sub/two.txt", "two\n"),
+            ("top.txt", "top\n"),
+        ] {
+            answer_of(
+                &fixture,
+                &registry,
+                "fs.write",
+                json!({"path": format!("/workspace/{file}"), "content": content}),
+            )
+            .await;
+            assert_eq!(on_disk(file).expect("the new file"), content, "{file} was not written");
+        }
+        assert_eq!(on_disk("sub/kept.txt").expect("sub/kept.txt"), "kept\n");
+    }
+
+    /// ITEM-558: `fs.create_dir` of a folder that is already there is still
+    /// refused as a conflict, and the folder is left as it was.
+    #[tokio::test]
+    async fn fs_create_dir_of_a_folder_that_is_already_there_is_refused() {
+        let (fixture, registry) = directory_fixture().await;
+        let path = "/workspace/sub";
+
+        let answer = invoke_fs_tool(
+            "fs.create_dir",
+            &json!({"path": path}),
+            fixture.context.execution_id,
+            &fixture.fsal,
+            &registry,
+        )
+        .await;
+
+        let refused = match answer {
+            Err(refused) => refused,
+            Ok(_) => panic!("fs.create_dir of the existing folder {path} was run"),
+        };
+        let refusal = refused.refusal();
+        assert_eq!(
+            (refusal.http_status, refusal.message.as_str()),
+            (409, "Conflict: '/workspace/sub' already exists."),
+            "fs.create_dir of an existing folder was not refused as a conflict"
+        );
+        assert_eq!(
+            std::fs::read(fixture.on_disk("sub/kept.txt")).expect("sub/kept.txt"),
+            b"kept\n",
+            "the file in sub/ changed"
+        );
+    }
+
     /// A run's volumes as a workflow's agent state holds them: the agent's own
     /// volume at `/workspace` and, when `repository` is set, the run's
     /// repository `app` at `/workspace/app`. Each volume holds `x` ("kept\n").
-    /// A new file is written into a new directory: the local provider refuses
-    /// to create a parent directory that already exists.
     struct RunFixture {
         root: tempfile::TempDir,
         execution: ExecutionId,

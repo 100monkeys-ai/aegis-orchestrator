@@ -2134,12 +2134,14 @@ impl AegisFSAL {
                 .await;
         }
 
-        // 6. Ensure parent directory exists (SeaweedFS does not auto-create parent dirs)
+        // 6. Ensure the parent directory exists (SeaweedFS does not create
+        // parent directories). One that is already there is no error: the
+        // local provider answers `AlreadyExists` for it (ITEM-558).
         if let Some(parent) = parent.as_deref() {
-            self.storage_provider
-                .create_directory(parent)
-                .await
-                .map_err(FsalError::Storage)?;
+            match self.storage_provider.create_directory(parent).await {
+                Ok(()) | Err(StorageError::AlreadyExists(_)) => {}
+                Err(e) => return Err(FsalError::Storage(e)),
+            }
         }
 
         // 7. Create file via storage provider, with the mode it keeps (ADR-036
