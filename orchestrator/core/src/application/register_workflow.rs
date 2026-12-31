@@ -332,44 +332,51 @@ impl StandardRegisterWorkflowUseCase {
             )
             .context("Failed to map workflow to Temporal definition")?;
 
-        // AEGIS ITEM-93 (ADR-076): a Subworkflow naming its child by a literal
-        // id names one the parent's scope sees: under a tenant parent the
-        // tenant's own workflow or a global one, under a global parent a
-        // global one only. A template is resolved at run time, where the
-        // worker loads the child within the run's tenant.
-        for (state_name, state) in temporal_definition.states.iter() {
+        // AEGIS ITEM-93 (ADR-076): a Subworkflow names a child the parent's
+        // scope sees: under a tenant parent the tenant's own workflow or a
+        // global one, under a global parent a global one only. A child named
+        // by its name is the newest active version of it, and the worker, who
+        // loads a child by its id, is given that id, as it is an agent's
+        // (ADR-065). A template is resolved at run time, where the worker
+        // loads the child within the run's tenant.
+        for (state_name, state) in temporal_definition.states.iter_mut() {
             if state.kind != "Subworkflow" {
                 continue;
             }
-            let Some(child) = state.subworkflow_id.as_deref() else {
+            let Some(child) = state.subworkflow_id.clone() else {
                 continue;
             };
             if child.contains("{{") {
                 continue;
             }
-            let Ok(child_id) = WorkflowId::from_string(child) else {
-                continue;
-            };
-            let visible = if workflow.scope == WorkflowScope::Global {
-                self.workflow_repository
-                    .find_by_id_for_tenant(&TenantId::system(), child_id)
-                    .await
-            } else {
-                self.workflow_repository
-                    .find_by_id_visible(tenant_id, child_id)
-                    .await
+            let repository = &self.workflow_repository;
+            let is_global = workflow.scope == WorkflowScope::Global;
+            let visible = match WorkflowId::from_string(&child) {
+                Ok(id) if is_global => {
+                    repository
+                        .find_by_id_for_tenant(&TenantId::system(), id)
+                        .await
+                }
+                Ok(id) => repository.find_by_id_visible(tenant_id, id).await,
+                Err(_) if is_global => {
+                    repository
+                        .find_by_name_for_tenant(&TenantId::system(), &child)
+                        .await
+                }
+                Err(_) => repository.find_by_name_visible(tenant_id, &child).await,
             }
             .with_context(|| {
                 RegistryReadFailed(format!(
                     "Failed to resolve subworkflow '{child}' in state '{state_name}'"
                 ))
             })?;
-            if visible.is_none() {
+            let Some(visible) = visible else {
                 anyhow::bail!(
                     "Subworkflow '{child}' referenced in state '{state_name}' not found; \
                      register the child workflow before this one"
                 );
-            }
+            };
+            state.subworkflow_id = Some(visible.id.to_string());
         }
 
         // Agent name references become UUIDs in all Agent states. Workflow
@@ -1410,6 +1417,116 @@ spec:
             calls[0].states["CALL"].subworkflow_id.as_deref(),
             Some(own_id.as_str())
         );
+    }
+
+    /// Registers a parent of `tenant` in `scope` whose child is named
+    /// `child`; answers the child's id as the worker was given it.
+    async fn child_given_to_the_worker(
+        repo: Arc<InMemoryWorkflowRepository>,
+        tenant: &TenantId,
+        scope: WorkflowScope,
+        child: &str,
+    ) -> Result<Option<String>> {
+        let engine = Arc::new(RecordingEngine::new());
+        let registered = StandardRegisterWorkflowUseCase::new(
+            repo,
+            Arc::new(tokio::sync::RwLock::new(Some(engine.clone()))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        )
+        .register_workflow_for_tenant(
+            tenant,
+            &SUBWORKFLOW_PARENT_YAML.replace("CHILD_ID", child),
+            false,
+            scope,
+            &RegistrationConsent::default(),
+        )
+        .await;
+        let calls = engine.calls();
+        if let Err(e) = registered {
+            assert!(calls.is_empty(), "the worker was given the parent");
+            return Err(e);
+        }
+        Ok(calls[0].states["CALL"].subworkflow_id.clone())
+    }
+
+    const CHILD_NAME: &str = "registration-test-workflow";
+
+    /// ADR-065: a child is named by its name or its id, and the worker loads
+    /// it by its id only. A tenant's own workflow comes before a global one
+    /// of the name (ADR-076).
+    #[tokio::test]
+    async fn a_subworkflow_named_by_its_name_reaches_the_worker_as_its_id() {
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let tenant = TenantId::from_string("tenant-a").unwrap();
+        let global_id = stored_child(&repo, &TenantId::system()).await;
+        let given = child_given_to_the_worker(
+            repo.clone(),
+            &tenant,
+            WorkflowScope::Tenant,
+            CHILD_NAME,
+        )
+        .await
+        .expect("a global child registers");
+        assert_eq!(given, Some(global_id));
+
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        stored_child(&repo, &TenantId::system()).await;
+        let own_id = stored_child(&repo, &tenant).await;
+        let given = child_given_to_the_worker(repo, &tenant, WorkflowScope::Tenant, CHILD_NAME)
+            .await
+            .expect("the tenant's own child registers");
+        assert_eq!(given, Some(own_id));
+    }
+
+    /// ADR-076: a global parent's child is a global workflow, whatever a
+    /// tenant calls its own.
+    #[tokio::test]
+    async fn a_global_parents_child_is_named_among_global_workflows_only() {
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let tenant = TenantId::from_string("tenant-a").unwrap();
+        stored_child(&repo, &tenant).await;
+        let refused = child_given_to_the_worker(
+            repo.clone(),
+            &tenant,
+            WorkflowScope::Global,
+            CHILD_NAME,
+        )
+        .await
+        .expect_err("a tenant's workflow is no global parent's child");
+        assert!(format!("{refused:#}").contains("not found"), "{refused:#}");
+
+        let global_id = stored_child(&repo, &TenantId::system()).await;
+        let given = child_given_to_the_worker(repo, &tenant, WorkflowScope::Global, CHILD_NAME)
+            .await
+            .expect("the global child registers");
+        assert_eq!(given, Some(global_id));
+    }
+
+    /// A name nobody has registered, or only another tenant, is refused; a
+    /// template is left for the run.
+    #[tokio::test]
+    async fn a_subworkflow_name_the_tenant_does_not_see_is_refused() {
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let tenant = TenantId::from_string("tenant-a").unwrap();
+        stored_child(&repo, &TenantId::from_string("tenant-b").unwrap()).await;
+        for name in [CHILD_NAME, "no-such-workflow"] {
+            let refused =
+                child_given_to_the_worker(repo.clone(), &tenant, WorkflowScope::Tenant, name)
+                    .await
+                    .expect_err("an unseen child must be refused");
+            let sentence = format!("{refused:#}");
+            assert!(
+                sentence.contains(name) && sentence.contains("not found"),
+                "{sentence}"
+            );
+        }
+
+        let given =
+            child_given_to_the_worker(repo, &tenant, WorkflowScope::Tenant, "{{input.child}}")
+                .await
+                .expect("a template registers");
+        assert_eq!(given.as_deref(), Some("{{input.child}}"));
     }
 
     /// Answers a name the way the Postgres repository does
