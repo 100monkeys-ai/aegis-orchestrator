@@ -2696,6 +2696,14 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         workflow_execution_repo.clone(),
     ));
 
+    // AEGIS ADR-169 D5: a run's start event says what its presets stood for.
+    if let Some(layer) = &config.spec.network_layer {
+        use aegis_orchestrator_core::domain::network_policy::PresetCatalog;
+        let presets = PresetCatalog::with_operator(&layer.presets)
+            .map_err(|e| anyhow::anyhow!("spec.network_layer.presets: {e}"))?;
+        temporal_event_listener.set_network_presets(workflow_repo.clone(), presets);
+    }
+
     info!("Temporal event listener initialized");
 
     let register_workflow_use_case = Arc::new(

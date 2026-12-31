@@ -2169,6 +2169,7 @@ impl StandardStartWorkflowExecutionUseCase {
                 workflow_id: workflow.id,
                 started_at: Utc::now(),
                 connections_dropped,
+                network_presets: Vec::new(),
             },
         );
 

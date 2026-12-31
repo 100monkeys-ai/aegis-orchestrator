@@ -2468,6 +2468,50 @@ fn validate_networks(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
     Ok(())
 }
 
+impl WorkflowSpec {
+    /// What each preset that a network of this workflow names stands for in
+    /// `catalog`, by the preset's name (AEGIS ADR-169 D5). One the catalogue
+    /// does not hold is left out: the step that names it is refused.
+    pub fn preset_expansions(
+        &self,
+        catalog: &crate::domain::network_policy::PresetCatalog,
+    ) -> Vec<crate::domain::network_policy::PresetExpansion> {
+        use crate::domain::network_policy::{EgressTarget, NetworkPolicy, PresetExpansion};
+        let mut networks: Vec<&NetworkPolicy> = self.network.iter().collect();
+        for state in self.states.values() {
+            match &state.kind {
+                StateKind::ContainerRun { network, .. } | StateKind::ImageBuild { network, .. } => {
+                    networks.extend(network.as_deref());
+                }
+                StateKind::ParallelContainerRun { steps, .. } => {
+                    networks.extend(steps.iter().filter_map(|step| step.network.as_ref()));
+                }
+                _ => {}
+            }
+            let services = state.services.iter();
+            networks.extend(services.filter_map(|service| service.network.as_ref()));
+        }
+        let named: std::collections::BTreeSet<&str> = networks
+            .into_iter()
+            .flat_map(|network| &network.egress)
+            .filter_map(|rule| match &rule.target {
+                EgressTarget::Preset(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        named
+            .into_iter()
+            .filter_map(|name| {
+                let hosts = catalog.hosts(name)?;
+                Some(PresetExpansion {
+                    preset: name.to_string(),
+                    hosts: hosts.iter().map(ToString::to_string).collect(),
+                })
+            })
+            .collect()
+    }
+}
+
 /// The variables that hold a secret, with their values, by the step or
 /// service that may reach any public host, as `<STATE>`, `<STATE>.<step>` and
 /// `<STATE>.<service>` (AEGIS ADR-169, Update of 2026-12-24, item 7). A step

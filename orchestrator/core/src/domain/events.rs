@@ -972,6 +972,11 @@ pub enum WorkflowEvent {
         /// As `ExecutionStarted`'s: the bindings this start left out.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         connections_dropped: Vec<crate::domain::execution::DroppedConnection>,
+        /// The hosts that each network preset the run's workflow names stands
+        /// for on this node (AEGIS ADR-169 D5). On the event the run's record
+        /// keeps; the start's own, published before it, names none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        network_presets: Vec<crate::domain::network_policy::PresetExpansion>,
     },
     WorkflowStateEntered {
         execution_id: ExecutionId,

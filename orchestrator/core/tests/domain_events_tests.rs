@@ -121,6 +121,7 @@ fn execution_id_returns_some_for_workflow_execution_started() {
         workflow_id: wid,
         started_at: Utc::now(),
         connections_dropped: Vec::new(),
+        network_presets: Vec::new(),
     });
     assert_eq!(event.execution_id(), Some(eid));
 }

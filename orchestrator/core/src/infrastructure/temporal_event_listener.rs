@@ -62,7 +62,8 @@ use crate::application::complete_workflow_execution::{
 use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason, WorkflowEvent};
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
 use crate::domain::execution_event_receipt::MissingEvents;
-use crate::domain::repository::WorkflowExecutionRepository;
+use crate::domain::network_policy::{PresetCatalog, PresetExpansion};
+use crate::domain::repository::{WorkflowExecutionRepository, WorkflowRepository};
 use crate::domain::workflow::{StateName, WorkflowId};
 use crate::infrastructure::event_bus::EventBus;
 use anyhow::{anyhow, Context, Result};
@@ -210,6 +211,12 @@ pub struct TemporalEventPayload {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_events: Vec<MissingEvents>,
 
+    /// The hosts that each network preset the run's workflow names stands for
+    /// on this node (`WorkflowExecutionStarted`, AEGIS ADR-169 D5). Set by
+    /// the orchestrator, never by the worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_presets: Vec<PresetExpansion>,
+
     /// The concurrency group the run waits for, rendered against its input
     /// (`WorkflowConcurrencyWaiting`, AEGIS ADR-050 Update E4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +320,7 @@ impl TemporalEventMapper {
                 workflow_id,
                 started_at: timestamp,
                 connections_dropped: Vec::new(),
+                network_presets: payload.network_presets.clone(),
             }),
 
             "WorkflowStateEntered" => {
@@ -578,6 +586,9 @@ pub struct TemporalEventListener {
     /// ADR-147 Update `execution-token-2026-10-17` X4); unset, the token's
     /// expiry ends it.
     execution_tokens: std::sync::OnceLock<Arc<dyn crate::domain::execution_token::ExecutionTokens>>,
+    /// The workflows and the node's network presets, for a run's start event;
+    /// unset, a start event names no preset.
+    network_presets: std::sync::OnceLock<(Arc<dyn WorkflowRepository>, PresetCatalog)>,
 }
 
 impl TemporalEventListener {
@@ -589,7 +600,52 @@ impl TemporalEventListener {
             event_bus,
             execution_repository,
             execution_tokens: std::sync::OnceLock::new(),
+            network_presets: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Keep with each run's start event what the presets its workflow names
+    /// expand to in `catalog` (AEGIS ADR-169 D5). Wired once at startup; a
+    /// second call is ignored.
+    pub fn set_network_presets(
+        &self,
+        workflows: Arc<dyn WorkflowRepository>,
+        catalog: PresetCatalog,
+    ) {
+        let _ = self.network_presets.set((workflows, catalog));
+    }
+
+    /// What the presets of the run `execution_id` expand to. A record that
+    /// cannot be read fails the event, which the worker sends again.
+    async fn presets_of(&self, execution_id: &str) -> Result<Vec<PresetExpansion>> {
+        let Some((workflows, catalog)) = self.network_presets.get() else {
+            return Ok(Vec::new());
+        };
+        let run = Uuid::parse_str(execution_id)
+            .context("Invalid execution_id format (expected UUID)")
+            .map(ExecutionId)?;
+        let runs = &self.execution_repository;
+        let Some(tenant_id) = runs
+            .find_tenant_id_by_execution(run)
+            .await
+            .context("Failed to resolve workflow execution tenant")?
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(record) = runs
+            .find_by_id_for_tenant(&tenant_id, run)
+            .await
+            .context("Failed to load workflow execution")?
+        else {
+            return Ok(Vec::new());
+        };
+        let workflow = workflows
+            .find_by_id_visible(&tenant_id, record.workflow_id)
+            .await
+            .context("Failed to load the run's workflow")?;
+        Ok(workflow.map_or_else(Vec::new, |workflow| {
+            workflow.spec.preset_expansions(catalog)
+        }))
     }
 
     /// Release a run's execution token through `tokens` on its terminal
@@ -968,7 +1024,12 @@ impl TemporalEventListener {
     /// - Invalid event format
     /// - Unrecognized event type
     /// - Missing required fields
-    pub async fn handle_event(&self, payload: TemporalEventPayload) -> Result<String> {
+    pub async fn handle_event(&self, mut payload: TemporalEventPayload) -> Result<String> {
+        payload.network_presets = match payload.event_type.as_str() {
+            "WorkflowExecutionStarted" => self.presets_of(&payload.execution_id).await?,
+            _ => Vec::new(),
+        };
+
         // Special case for RefinementApplied execution event
         if payload.event_type == EVENT_TYPE_REFINEMENT_APPLIED {
             let execution_id = ExecutionId(uuid::Uuid::parse_str(&payload.execution_id)?);
@@ -1669,6 +1730,98 @@ mod tests {
             .to_string()
             .contains("Failed to persist execution event"));
         assert!(receiver.try_recv().is_err());
+    }
+
+    /// AEGIS ADR-169 D5: the hosts a run's presets stand for on this node are
+    /// kept with its start event, each preset once. What a worker says of them
+    /// is not taken.
+    #[tokio::test]
+    async fn the_start_event_keeps_what_the_runs_presets_expand_to() {
+        use crate::domain::network_policy::{PresetCatalog, PresetExpansion};
+        use crate::domain::repository::WorkflowRepository;
+        use crate::infrastructure::repositories::InMemoryWorkflowRepository;
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+
+        let workflow = WorkflowParser::parse_yaml(
+            r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: with-presets
+spec:
+  initial_state: ONE
+  network:
+    egress:
+      - preset: mirror
+      - preset: apt-debian
+  states:
+    ONE:
+      kind: ContainerRun
+      name: one
+      image: "alpine:3.20"
+      command: ["true"]
+      network:
+        egress:
+          - preset: mirror
+          - preset: not-of-this-node
+      transitions: []
+"#,
+        )
+        .unwrap();
+        let tenant_id = TenantId::from_string("tenant-blue").unwrap();
+        let workflows = Arc::new(InMemoryWorkflowRepository::new());
+        workflows
+            .save_for_tenant(&tenant_id, &workflow)
+            .await
+            .unwrap();
+        let execution_id = ExecutionId::new();
+        let run = WorkflowExecution::new(&workflow, execution_id, json!({}), "ci".to_string());
+        let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        runs.save_for_tenant(&tenant_id, &run).await.unwrap();
+
+        let event_bus = Arc::new(EventBus::new(16));
+        let listener = TemporalEventListener::new(event_bus.clone(), runs.clone());
+        let operator = HashMap::from([(
+            "mirror".to_string(),
+            vec!["packages.example.com".to_string()],
+        )]);
+        let catalog = PresetCatalog::with_operator(&operator).unwrap();
+        listener.set_network_presets(workflows, catalog);
+        let mut receiver = event_bus.subscribe();
+
+        listener
+            .handle_event(TemporalEventPayload {
+                event_type: "WorkflowExecutionStarted".to_string(),
+                execution_id: execution_id.to_string(),
+                temporal_sequence_number: 1,
+                workflow_id: Some(workflow.id.to_string()),
+                network_presets: vec![PresetExpansion {
+                    preset: "mirror".to_string(),
+                    hosts: vec!["said-by-the-worker.example.com".to_string()],
+                }],
+                timestamp: "2026-12-31T12:00:00Z".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let expected = json!([
+            { "preset": "apt-debian", "hosts": ["deb.debian.org", "security.debian.org"] },
+            { "preset": "mirror", "hosts": ["packages.example.com"] },
+        ]);
+        let kept = runs
+            .find_events_by_execution(execution_id, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].payload["network_presets"], expected);
+        match receiver.recv().await.unwrap() {
+            DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionStarted {
+                network_presets,
+                ..
+            }) => assert_eq!(serde_json::to_value(network_presets).unwrap(), expected),
+            other => panic!("expected the run's start, got {other:?}"),
+        }
     }
 
     fn build_test_workflow(name: &str) -> Workflow {
