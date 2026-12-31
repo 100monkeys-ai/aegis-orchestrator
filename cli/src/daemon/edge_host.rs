@@ -1700,6 +1700,25 @@ mod tests {
         }
     }
 
+    /// A file of another size than the content is told by its size alone: this
+    /// one, all hole and no data, is larger than any memory that would hold it.
+    #[tokio::test]
+    async fn a_file_check_does_not_read_a_file_of_another_size() {
+        const SIZE: u64 = 1 << 42;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large");
+        std::fs::File::create(&path).unwrap().set_len(SIZE).unwrap();
+        let state = json!({ "resources": [
+            { "id": "x", "kind": "file", "path": &path, "content": "abc" },
+        ]});
+
+        let report = apply(&state, true).await;
+        let answer = &report["resources"][0];
+        assert_eq!(answer["status"], "changed", "{report}");
+        assert_eq!(answer["diff"], format!("content {SIZE} -> 3 bytes"));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), SIZE);
+    }
+
     /// A command marked as a read answers with what it prints, and is no
     /// failure and no change; the run goes on, and a plan does not run it.
     #[tokio::test]
