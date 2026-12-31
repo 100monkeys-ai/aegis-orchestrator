@@ -26,6 +26,16 @@
 //! | the CA is for a terminating container only | `only_a_container_with_a_terminate_rule_is_given_the_runs_ca` |
 //! | events name the header and the path, never the value | `no_event_holds_the_secrets_value` |
 //! | admission | `inject_is_refused_where_it_could_send_the_secret_elsewhere` |
+//!
+//! AEGIS ADR-169 D12: a host the node lists in `seal_audiences` is told which
+//! run a request comes from.
+//!
+//! | Clause | Test |
+//! |---|---|
+//! | the attestation is added, and the node's published key verifies it | `a_listed_host_is_sent_the_runs_attestation_which_the_published_key_verifies` |
+//! | nothing is added for another host | `a_host_the_node_does_not_list_is_sent_no_attestation` |
+//! | the attestation is not read back | `a_trace_to_a_listed_host_is_refused` |
+//! | the node's setting | `a_node_lists_its_seal_audiences_by_name` |
 
 use std::collections::HashMap;
 use std::io;
@@ -38,6 +48,7 @@ use aegis_orchestrator_core::domain::network_event::{
     NetworkEvent, NetworkEventContext, NetworkEventSink,
 };
 use aegis_orchestrator_core::domain::network_policy::NetworkPolicy;
+use aegis_orchestrator_core::domain::node_config::{NetworkLayerConfig, SealConfig};
 use aegis_orchestrator_core::domain::secrets::SensitiveString;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workspace_secrets::{RunSecrets, SecretRef};
@@ -45,8 +56,9 @@ use aegis_orchestrator_core::infrastructure::network_layer::nal::{
     ContainerBinding, Dialer, Frontend, Resolver, RunNal, Upstream,
 };
 use aegis_orchestrator_core::infrastructure::network_layer::terminate::{
-    NodeTermination, RunTermination,
+    NodeTermination, RunAttestationClaims, RunTermination, RUN_ATTESTATION_TYP,
 };
+use aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer;
 use http_body_util::{BodyExt, Empty, Full};
 use rcgen::{
     BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
@@ -439,6 +451,169 @@ async fn the_containers_own_header_of_the_name_never_reaches_the_upstream() {
     assert_eq!(header(&head, "x-api-key"), vec![KEY]);
     assert!(header(&head, "proxy-authorization").is_empty(), "{head}");
     assert!(header(&head, "connection").is_empty(), "{head}");
+}
+
+const FORGE: &str = "forge.example.com";
+const SEAL_ISSUER: &str = "https://aegis.example.test";
+const SEAL_PEM: &str = include_str!("fixtures/seal-test-rsa.pem");
+
+const ATTESTED: &str = r#"
+egress:
+  - host: forge.example.com
+    ports: [443]
+    protocol: http
+    tls: terminate
+  - host: api.model.example
+    ports: [443]
+    protocol: http
+    tls: terminate
+"#;
+
+/// A run on a node that lists `forge.example.com` in `seal_audiences`, and
+/// the node's SEAL issuer.
+fn attesting_run() -> (Run, Arc<SecurityTokenIssuer>) {
+    let ca = TestCa::new();
+    let events = Arc::new(Events::default());
+    let dialer = Arc::new(Loopback::default());
+    let vault = Arc::new(Vault {
+        value: Some(KEY),
+        reads: Mutex::new(0),
+    });
+    let nal = RunNal::new(
+        NAL,
+        Arc::new(Names),
+        dialer.clone(),
+        InternalHosts::default(),
+        events.clone(),
+    );
+    let issuer = Arc::new(
+        SecurityTokenIssuer::new(SEAL_PEM, SEAL_ISSUER, &SealConfig::default()).unwrap(),
+    );
+    let node = NodeTermination::new(Some(ca.pem.as_bytes()), Some(vault.clone()))
+        .unwrap()
+        .with_seal_audiences([FORGE], issuer.clone());
+    nal.set_termination(RunTermination::mint(uuid::Uuid::nil(), node).unwrap());
+    nal.bind_container(STEP, binding(ATTESTED));
+    let run = Run {
+        nal,
+        events,
+        dialer,
+        vault,
+        ca,
+    };
+    (run, issuer)
+}
+
+#[tokio::test]
+async fn a_listed_host_is_sent_the_runs_attestation_which_the_published_key_verifies() {
+    let (run, issuer) = attesting_run();
+    let heads = upstream(&run, run.ca.server(FORGE, &[b"http/1.1"])).await;
+    let stream = connect(&run, Frontend::Tls, 443);
+    let mut tls = step_tls(&run, stream, "forge.example.com", &[b"http/1.1"])
+        .await
+        .unwrap();
+    // What the container sends under the name never reaches the host.
+    let answer = exchange(
+        &mut tls,
+        "GET /api/mcp HTTP/1.1\r\nHost: forge.example.com\r\nSeal-Attestation: forged\r\n\r\n",
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let head = heads.lock().unwrap()[0].clone();
+    let sent = header(&head, "seal-attestation");
+    assert_eq!(sent.len(), 1, "{head}");
+
+    // The receiver's side: the key as the node publishes it.
+    let published: jsonwebtoken::jwk::JwkSet = serde_json::from_value(issuer.jwks()).unwrap();
+    let signed = jsonwebtoken::decode_header(sent[0]).unwrap();
+    assert_eq!(signed.typ.as_deref(), Some(RUN_ATTESTATION_TYP));
+    let kid = signed.kid.as_deref().expect("a key is named");
+    let key = published.find(kid).expect("the key is published");
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_audience(&["https://forge.example.com"]);
+    validation.set_issuer(&[SEAL_ISSUER]);
+    let claims = jsonwebtoken::decode::<RunAttestationClaims>(
+        sent[0],
+        &jsonwebtoken::DecodingKey::from_jwk(key).unwrap(),
+        &validation,
+    )
+    .expect("the published key verifies the attestation")
+    .claims;
+    assert_eq!(claims.tenant_id, "u-test");
+    assert_eq!(claims.exec_id, uuid::Uuid::nil().to_string());
+    assert!(claims.exp > claims.iat && claims.exp - claims.iat <= 300);
+    assert!(!claims.jti.is_empty());
+    // The container is answered, and is not given what was sent for it.
+    assert!(!answer.contains(sent[0]), "{answer}");
+}
+
+#[tokio::test]
+async fn a_host_the_node_does_not_list_is_sent_no_attestation() {
+    let (run, _) = attesting_run();
+    let heads = upstream(&run, run.ca.server("api.model.example", &[b"http/1.1"])).await;
+    let stream = connect(&run, Frontend::Tls, 443);
+    let mut tls = step_tls(&run, stream, "api.model.example", &[b"http/1.1"])
+        .await
+        .unwrap();
+    let answer = exchange(
+        &mut tls,
+        "GET /v1/models HTTP/1.1\r\nHost: api.model.example\r\n\r\n",
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let head = heads.lock().unwrap()[0].clone();
+    assert!(header(&head, "seal-attestation").is_empty(), "{head}");
+}
+
+#[tokio::test]
+async fn a_trace_to_a_listed_host_is_refused() {
+    // TRACE answers with the request's own headers, the attestation among
+    // them.
+    let (run, _) = attesting_run();
+    let heads = upstream(&run, run.ca.server(FORGE, &[b"http/1.1"])).await;
+    let stream = connect(&run, Frontend::Tls, 443);
+    let mut tls = step_tls(&run, stream, "forge.example.com", &[b"http/1.1"])
+        .await
+        .unwrap();
+    let answer = exchange(
+        &mut tls,
+        "TRACE / HTTP/1.1\r\nHost: forge.example.com\r\n\r\n",
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert!(heads.lock().unwrap().is_empty());
+    assert_eq!(run.events.denials(), vec![DenyReason::NotInPolicy]);
+}
+
+#[test]
+fn a_node_lists_its_seal_audiences_by_name() {
+    let read = |audiences: &str| {
+        serde_yaml::from_str::<NetworkLayerConfig>(&format!(
+            "subnet_pool: 10.128.0.0/16\nattach: {{container: {{container: core}}}}\n{audiences}"
+        ))
+        .unwrap()
+    };
+    let config = read("seal_audiences: [forge.example.com, aegis-core]\n");
+    config.validate().unwrap();
+    assert_eq!(
+        config.seal_audiences,
+        vec!["forge.example.com", "aegis-core"]
+    );
+    assert!(read("").seal_audiences.is_empty());
+    for bad in [
+        "https://forge.example.com",
+        "forge.example.com:443",
+        "forge.example.com/api",
+        "*.example.com",
+        "93.184.215.14",
+        "",
+    ] {
+        let e = read(&format!("seal_audiences: [{bad:?}]\n"))
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("spec.network_layer.seal_audiences"), "{e}");
+    }
 }
 
 #[tokio::test]

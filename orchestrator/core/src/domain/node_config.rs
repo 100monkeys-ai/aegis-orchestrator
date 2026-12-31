@@ -1210,6 +1210,12 @@ pub struct NetworkLayerConfig {
     /// 2026-12-24, item 5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own_addresses: Vec<std::net::IpAddr>,
+    /// The hosts that are told which run a request comes from, by name: the
+    /// network layer adds the run's SEAL attestation to each request it
+    /// carries to one of them under a `tls: terminate` rule, and to no other
+    /// host (D12).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seal_audiences: Vec<String>,
 }
 
 /// How the network layer joins a run's networks (D8, Amended 2026-12-19).
@@ -1250,6 +1256,25 @@ impl NetworkLayerConfig {
         for (name, hosts) in &self.presets {
             if hosts.is_empty() {
                 anyhow::bail!("spec.network_layer.presets.{name} names no host");
+            }
+        }
+        let label = |part: &str| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        for audience in &self.seal_audiences {
+            let name = audience.strip_suffix('.').unwrap_or(audience);
+            if name.len() > 253
+                || name.parse::<std::net::IpAddr>().is_ok()
+                || !name.split('.').all(label)
+            {
+                anyhow::bail!(
+                    "spec.network_layer.seal_audiences: {audience:?} is not a host name; write \
+                     the name alone, with no scheme, port, path or wildcard"
+                );
             }
         }
         Ok(())

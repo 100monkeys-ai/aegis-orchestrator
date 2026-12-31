@@ -55,6 +55,7 @@ use aegis_orchestrator_core::infrastructure::network_layer::{
     EngineRunNetworkProvider, EngineSidecars,
 };
 use aegis_orchestrator_core::infrastructure::runtime::ContainerRuntime;
+use aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer;
 use anyhow::{anyhow, Context, Result};
 use bollard::Docker;
 use sqlx::{PgPool, Row};
@@ -342,6 +343,7 @@ pub async fn wire(
     services: &Arc<StateServicesUseCase>,
     edge_runs: &EdgeRunsHere,
     agents: Agents,
+    seal: Arc<SecurityTokenIssuer>,
 ) -> Result<Arc<dyn StepNetworks>> {
     // AEGIS ADR-169 D8: no network layer, no step and no agent.
     let Some(config) = config else {
@@ -377,8 +379,11 @@ pub async fn wire(
     }
     // A `tls: terminate` rule's secret is read as a step's own is (D3, AEGIS
     // ADR-172 D3).
+    // D12: a host of `seal_audiences` is told which run a request comes from,
+    // in an attestation `seal` signs.
     let termination = NodeTermination::new(node_ca_bundle()?.as_deref(), steps.run_secrets())
-        .map_err(|e| anyhow!("the network layer's TLS termination: {e}"))?;
+        .map_err(|e| anyhow!("the network layer's TLS termination: {e}"))?
+        .with_seal_audiences(&config.seal_audiences, seal);
     layer.set_termination(termination.clone());
     let presets = PresetCatalog::with_operator(&config.presets)
         .map_err(|e| anyhow!("spec.network_layer.presets: {e}"))?;

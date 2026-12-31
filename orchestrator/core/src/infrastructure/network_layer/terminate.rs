@@ -17,6 +17,11 @@
 //!   header of the same name the container sent is dropped, and is in no
 //!   event and no log line. A response header that repeats it is dropped.
 //!   A response body is streamed as it is.
+//! - **The run's attestation** (D12) is added to every request to a host the
+//!   node lists in `spec.network_layer.seal_audiences`, and to no other. It
+//!   is signed for each request by the node's SEAL key, which the published
+//!   key verifies; whatever the container sent under the header's name is
+//!   dropped.
 
 use super::nal::{Dialer, Upstream};
 use crate::domain::network_decision::DenyReason;
@@ -37,7 +42,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose, SanType, SerialNumber, PKCS_ECDSA_P256_SHA256,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
@@ -74,6 +79,14 @@ type Answer = BoxBody<Bytes, hyper::Error>;
 pub struct NodeTermination {
     client: ClientConfig,
     secrets: Option<Arc<dyn RunSecrets>>,
+    seal: Option<SealAudiences>,
+}
+
+/// The hosts a node tells which run a request comes from, and what signs it.
+#[derive(Clone)]
+struct SealAudiences {
+    hosts: Arc<HashSet<String>>,
+    signer: Arc<dyn RunAttestor>,
 }
 
 impl NodeTermination {
@@ -102,7 +115,38 @@ impl NodeTermination {
             .with_no_client_auth();
         // One run's connection never resumes another's session.
         client.resumption = Resumption::disabled();
-        Ok(Self { client, secrets })
+        Ok(Self {
+            client,
+            secrets,
+            seal: None,
+        })
+    }
+
+    /// Add the run's attestation, signed by `signer`, to every request to one
+    /// of `audiences` (`spec.network_layer.seal_audiences`, D12). With no
+    /// audience, nothing is added to any request.
+    pub fn with_seal_audiences<I, S>(mut self, audiences: I, signer: Arc<dyn RunAttestor>) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let hosts: HashSet<String> = audiences
+            .into_iter()
+            .map(|host| audience(host.as_ref()))
+            .collect();
+        self.seal = (!hosts.is_empty()).then(|| SealAudiences {
+            hosts: Arc::new(hosts),
+            signer,
+        });
+        self
+    }
+
+    /// What signs a run's attestation for `host`, where the node lists it.
+    fn attestor_for(&self, host: &str) -> Option<Arc<dyn RunAttestor>> {
+        let seal = self.seal.as_ref()?;
+        seal.hosts
+            .contains(&audience(host))
+            .then(|| seal.signer.clone())
     }
 
     /// Whether `run` may run under `policy`: every secret its rules inject
@@ -140,6 +184,74 @@ impl NodeTermination {
         }
         Ok(values)
     }
+}
+
+// ─── The run's attestation ──────────────────────────────────────────────────
+
+/// The JWS `typ` of a run's SEAL attestation (AEGIS ADR-169 D12): it keeps the
+/// attestation and every other token the SEAL key signs from being presented
+/// as each other.
+pub const RUN_ATTESTATION_TYP: &str = "seal-run+jwt";
+
+/// The request header that carries it to a host the node lists.
+pub const RUN_ATTESTATION_HEADER: &str = "seal-attestation";
+
+/// How long an attestation lives, `iat` to `exp`, in seconds. One is signed
+/// for every request.
+pub const RUN_ATTESTATION_LIFETIME_SECONDS: i64 = 300;
+
+/// What the node signs for one request of one run to one listed host.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunAttestationClaims {
+    /// The deployment's SEAL issuer, as its security tokens name it.
+    pub iss: String,
+    /// The host the request goes to, as an origin: `https://host`, with the
+    /// port where it is not 443.
+    pub aud: String,
+    pub iat: i64,
+    pub exp: i64,
+    pub jti: String,
+    pub tenant_id: String,
+    /// The run.
+    pub exec_id: String,
+}
+
+/// Signs a run's attestation. The key stays with the signer: the network
+/// layer holds only what was signed, and a container neither.
+pub trait RunAttestor: Send + Sync {
+    /// The attestation of `run` of `tenant_id` for `audience`, as a compact
+    /// JWS.
+    fn attest(&self, tenant_id: &str, run: uuid::Uuid, audience: &str) -> Result<String, String>;
+}
+
+impl RunAttestor for crate::infrastructure::seal::signature::SecurityTokenIssuer {
+    fn attest(&self, tenant_id: &str, run: uuid::Uuid, audience: &str) -> Result<String, String> {
+        let now = chrono::Utc::now().timestamp();
+        let claims = RunAttestationClaims {
+            iss: self.issuer().to_string(),
+            aud: audience.to_string(),
+            iat: now,
+            exp: now + RUN_ATTESTATION_LIFETIME_SECONDS,
+            jti: uuid::Uuid::new_v4().to_string(),
+            tenant_id: tenant_id.to_string(),
+            exec_id: run.to_string(),
+        };
+        self.sign_typed(RUN_ATTESTATION_TYP, &claims)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// A host's name as `seal_audiences` are compared: without a trailing dot, in
+/// lower case.
+fn audience(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Whose attestation a connection's requests carry.
+struct Attest {
+    signer: Arc<dyn RunAttestor>,
+    tenant_id: String,
+    execution_id: uuid::Uuid,
 }
 
 // ─── The run's CA ───────────────────────────────────────────────────────────
@@ -288,6 +400,13 @@ impl Terminated {
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let rules = self.injections().await?;
+        // D12: a host the node lists is told which run each request comes from.
+        let signer = self.run.node.attestor_for(&self.host);
+        let attest = signer.map(|signer| Attest {
+            signer,
+            tenant_id: self.tenant_id.clone(),
+            execution_id: self.execution_id,
+        });
         let accepting = LazyConfigAcceptor::new(
             Acceptor::default(),
             Replayed {
@@ -331,6 +450,7 @@ impl Terminated {
             host: self.host,
             rules,
             denied: self.denied,
+            attest,
             upstream,
             sender: tokio::sync::Mutex::new(sender),
         });
@@ -476,6 +596,8 @@ struct Requests {
     authority: String,
     rules: Vec<ServedRule>,
     denied: Arc<dyn Fn(DenyReason) + Send + Sync>,
+    /// Set where the node lists `host` in its `seal_audiences`.
+    attest: Option<Attest>,
     upstream: UpstreamHost,
     sender: tokio::sync::Mutex<Sender>,
 }
@@ -512,6 +634,26 @@ impl Requests {
         if let Some((name, value)) = &served.header {
             parts.headers.remove(name);
             parts.headers.insert(name.clone(), value.clone());
+        }
+        let mut attested = None;
+        if let Some(attest) = &self.attest {
+            let unsigned = |e: &str| {
+                Refused(
+                    StatusCode::BAD_GATEWAY,
+                    format!("the run's attestation for {} could not be made: {e}", self.host),
+                )
+            };
+            let audience = format!("https://{}", self.authority);
+            let token = attest
+                .signer
+                .attest(&attest.tenant_id, attest.execution_id, &audience)
+                .map_err(|e| unsigned(&e))?;
+            let mut value = HeaderValue::from_str(&token)
+                .map_err(|_| unsigned("it does not fit in a header"))?;
+            value.set_sensitive(true);
+            // Whatever the container sent under the name is dropped with it.
+            parts.headers.insert(RUN_ATTESTATION_HEADER, value);
+            attested = Some(token);
         }
         let path = parts
             .uri
@@ -567,6 +709,9 @@ impl Requests {
         let (mut parts, body) = response.into_parts();
         strip_hop_by_hop(&mut parts.headers);
         drop_repeated_secrets(&mut parts.headers, &served.values);
+        if let Some(token) = &attested {
+            drop_repeated_attestation(&mut parts.headers, token);
+        }
         parts.version = Version::HTTP_11;
         Ok(Response::from_parts(parts, body.boxed()))
     }
@@ -599,7 +744,10 @@ impl Requests {
             .find(|served| served.rule.admits_request(method, path));
         match served {
             // TRACE answers with the request's own headers.
-            Some(served) if served.header.is_none() || request.method() != Method::TRACE => {
+            Some(served)
+                if (served.header.is_none() && self.attest.is_none())
+                    || request.method() != Method::TRACE =>
+            {
                 Ok(served)
             }
             _ => {
@@ -660,6 +808,18 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
     headers.remove("keep-alive");
     headers.remove("proxy-connection");
+}
+
+/// Drop every response header that repeats `token`, the attestation sent.
+fn drop_repeated_attestation(headers: &mut HeaderMap, token: &str) {
+    let repeats: Vec<HeaderName> = headers
+        .iter()
+        .filter(|(_, value)| String::from_utf8_lossy(value.as_bytes()).contains(token))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in repeats {
+        headers.remove(name);
+    }
 }
 
 /// Drop every response header that repeats a value of `values`.

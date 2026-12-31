@@ -3356,6 +3356,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             agents: agent_repo.clone(),
             dispatch,
         },
+        seal_issuer.clone(),
     )
     .await?;
     info!("Container step runner initialized");
