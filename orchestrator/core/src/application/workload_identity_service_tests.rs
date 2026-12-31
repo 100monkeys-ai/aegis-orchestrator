@@ -295,6 +295,74 @@ async fn a_publish_binding_is_put_listed_and_deleted_by_its_person() {
     assert_eq!(repo.audit_rows().len(), 2);
 }
 
+/// One image has one tree: a binding that would let a second tree push it is
+/// refused, by name or through a folder, as the call arrives and again when
+/// it is applied (Update of 2026-12-24, zaru ITEM-1436).
+#[tokio::test]
+async fn an_image_another_tree_may_push_is_refused() {
+    let repo = Arc::new(crate::domain::publish_binding::InMemoryPublishBindingRepository::new());
+    let f = fixture().await;
+    let service = f.service.with_publish_bindings(repo.clone());
+    let named = |name: &str, tree: &str, images: &[&str]| {
+        let mut args = publish_binding();
+        args.as_object_mut().unwrap().remove("destination_prefix");
+        args["name"] = json!(name);
+        args["tree_id"] = json!(tree);
+        args["images"] = json!(images);
+        args
+    };
+    let (one, two) = (
+        "8c44e100-2bd2-4804-bace-6d5520584440",
+        "0ad43190-2682-4d51-aebc-b83443577434",
+    );
+    let put = RegistryChangeKind::PublishBindingPut;
+    for first in [
+        named("one", one, &["aegis-runtime", "shop/app"]),
+        // The same tree may name its image in two bindings; a run then asks
+        // which. Its own binding is replaced, never in its own way.
+        named("one", one, &["aegis-runtime", "shop/app", "aegis-git"]),
+        named("two", two, &["aegis-cortex", "aegis-runtime-x"]),
+    ] {
+        service
+            .apply(put, &f.tenant, PERSON, &first)
+            .await
+            .unwrap_or_else(|e| panic!("{first}: {e}"));
+    }
+    let mut folder = named("folder", two, &[]);
+    folder.as_object_mut().unwrap().remove("images");
+    folder["destination_prefix"] = json!("shop/");
+    for taken in [
+        named("three", two, &["aegis-runtime"]),
+        named("two", two, &["aegis-cortex", "aegis-git"]),
+        folder,
+    ] {
+        let refused = service
+            .admit(put, &f.tenant, PERSON, &taken)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("\"one\""), "{refused}");
+        assert!(service
+            .apply(put, &f.tenant, PERSON, &taken)
+            .await
+            .is_err());
+    }
+    let mut disabled = named("one", one, &["aegis-runtime"]);
+    disabled["status"] = json!("disabled");
+    service
+        .apply(put, &f.tenant, PERSON, &disabled)
+        .await
+        .expect("disabled");
+    service
+        .apply(
+            put,
+            &f.tenant,
+            PERSON,
+            &named("three", two, &["aegis-runtime"]),
+        )
+        .await
+        .expect("a disabled binding holds no image");
+}
+
 /// Only the workspace's person changes its publish bindings; a malformed
 /// binding, one carrying a credential, or a caller-given `current` is
 /// refused as the call arrives; a node with no store refuses every change.

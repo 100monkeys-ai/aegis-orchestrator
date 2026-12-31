@@ -4,7 +4,7 @@
 //! ADR-174 D6, Update of 2026-12-22)
 //!
 //! Bindings live in `publish_bindings`, renders in `run_archive_renders`
-//! (migration 109). Every change of a binding locks the row it replaces,
+//! (migration 109; `images`, migration 199). Every change of a binding locks the row it replaces,
 //! writes the record and appends its `admin_audit_log` row with the whole
 //! record before and after, in one transaction: neither is written without
 //! the other. A put moves the binding's `revision` on by one.
@@ -23,7 +23,7 @@ use crate::domain::shared_kernel::TenantId;
 use crate::domain::workload_identity::{RegistryChange, RegistryStatus};
 
 const COLUMNS: &str = "id, tenant_id, name, instance_id, workspace_id, tree_id, registry, \
-     destination_prefix, vault_path, status, revision, created_by, created_at, updated_at";
+     destination_prefix, images, vault_path, status, revision, created_by, created_at, updated_at";
 
 fn corrupt(what: &str) -> RepositoryError {
     RepositoryError::Serialization(format!("a stored publish binding's {what} is malformed"))
@@ -41,7 +41,11 @@ fn from_row(row: &PgRow) -> Result<PublishBindingRecord, RepositoryError> {
             workspace_id: row.try_get("workspace_id")?,
             tree_id: row.try_get("tree_id")?,
             registry: row.try_get("registry")?,
-            destination_prefix: row.try_get("destination_prefix")?,
+            images: row.try_get("images")?,
+            // Null when the binding names its images.
+            destination_prefix: row
+                .try_get::<Option<String>, _>("destination_prefix")?
+                .unwrap_or_default(),
             vault_path: row.try_get("vault_path")?,
             status: RegistryStatus::parse(&status).ok_or_else(|| corrupt("status"))?,
         },
@@ -50,6 +54,12 @@ fn from_row(row: &PgRow) -> Result<PublishBindingRecord, RepositoryError> {
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+/// The folder column: null for a binding that names its images, never an
+/// empty text, which would be a folder that holds everything.
+fn folder(spec: &PublishBindingSpec) -> Option<&str> {
+    Some(spec.destination_prefix.as_str()).filter(|p| !p.is_empty())
 }
 
 async fn append_audit(
@@ -133,7 +143,7 @@ impl PublishBindingRepository for PostgresPublishBindingRepository {
                 sqlx::query(&format!(
                     "UPDATE publish_bindings SET instance_id = $2, workspace_id = $3, \
                      tree_id = $4, registry = $5, destination_prefix = $6, vault_path = $7, \
-                     status = $8, revision = revision + 1, updated_at = now() \
+                     status = $8, images = $9, revision = revision + 1, updated_at = now() \
                      WHERE id = $1 RETURNING {COLUMNS}"
                 ))
                 .bind(old.id)
@@ -141,9 +151,10 @@ impl PublishBindingRepository for PostgresPublishBindingRepository {
                 .bind(spec.workspace_id)
                 .bind(spec.tree_id)
                 .bind(&spec.registry)
-                .bind(&spec.destination_prefix)
+                .bind(folder(spec))
                 .bind(&spec.vault_path)
                 .bind(spec.status.as_str())
+                .bind(&spec.images)
                 .fetch_one(&mut *tx)
                 .await?
             }
@@ -151,8 +162,8 @@ impl PublishBindingRepository for PostgresPublishBindingRepository {
                 sqlx::query(&format!(
                     "INSERT INTO publish_bindings (id, tenant_id, name, instance_id, \
                      workspace_id, tree_id, registry, destination_prefix, vault_path, status, \
-                     revision, created_by) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, $11) \
+                     revision, created_by, images) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, $11, $12) \
                      RETURNING {COLUMNS}"
                 ))
                 .bind(Uuid::new_v4())
@@ -162,10 +173,11 @@ impl PublishBindingRepository for PostgresPublishBindingRepository {
                 .bind(spec.workspace_id)
                 .bind(spec.tree_id)
                 .bind(&spec.registry)
-                .bind(&spec.destination_prefix)
+                .bind(folder(spec))
                 .bind(&spec.vault_path)
                 .bind(spec.status.as_str())
                 .bind(actor)
+                .bind(&spec.images)
                 .fetch_one(&mut *tx)
                 .await?
             }

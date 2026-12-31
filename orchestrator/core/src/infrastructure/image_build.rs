@@ -936,7 +936,7 @@ impl PublishBindings for NoPublishBindings {
 /// - never to a proposed run (Carbon Forge ADR-0217 D2.4), nor to a run that
 ///   carries a lane's code, which nobody reviewed ([`carries_lane_code`];
 ///   that ADR's Update of 2026-12-23): trunk and cut runs push;
-/// - only for a destination under the binding's prefix; a destination
+/// - only for a destination the binding admits; a destination
 ///   outside it refuses the build.
 ///
 /// The credential is read from the workspace's own `secrets/` at the

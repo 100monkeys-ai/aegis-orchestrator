@@ -806,11 +806,12 @@ impl ToolRouter {
                     "workspace_id": { "type": "string", "description": "The id of the Carbon Forge workspace of the tree." },
                     "tree_id": { "type": "string", "description": "The id of the Carbon Forge tree whose pipeline runs may push." },
                     "registry": { "type": "string", "description": "The registry: host[/namespace], with no scheme, e.g. ghcr.io/100monkeys-ai." },
-                    "destination_prefix": { "type": "string", "description": "The path an image.build state's destination must start with, ending in '/', e.g. nuclear-notes/." },
+                    "images": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 64, "description": "The images the tree may push, each by its whole name in the registry, e.g. aegis-runtime. Give this or destination_prefix. No other name is admitted, longer ones included." },
+                    "destination_prefix": { "type": "string", "description": "Instead of images, a folder of the registry, ending in '/', e.g. nuclear-notes/: the tree may push every image in it." },
                     "vault_path": { "type": "string", "description": "A path in your workspace's secrets whose username and password fields are the push credential." },
                     "status": { "type": "string", "enum": ["active", "disabled"], "description": "Default active." }
                 },
-                "required": ["name", "instance_id", "workspace_id", "tree_id", "registry", "destination_prefix", "vault_path"]
+                "required": ["name", "instance_id", "workspace_id", "tree_id", "registry", "vault_path"]
             }),
             "aegis.publish.binding.delete" => json!({
                 "type": "object",

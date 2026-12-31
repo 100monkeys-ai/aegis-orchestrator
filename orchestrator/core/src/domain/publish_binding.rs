@@ -13,8 +13,10 @@
 //!   tree's pipeline runs (Carbon Forge ADR-0217,
 //!   `carbon-forge:instance:<id>:workspace:<id>:tree:<id>:pipeline:<name>`);
 //! - the registry, `host[/namespace]` (`ghcr.io/100monkeys-ai`);
-//! - the destination prefix the tree's images are pushed under
-//!   (`nuclear-notes/`);
+//! - what the tree may push there: its images, each by its whole name
+//!   (`aegis-runtime`; Update of 2026-12-24), or the folder its images are
+//!   under (`nuclear-notes/`), never both. The credential may write every
+//!   image of the registry, so this is the only wall between them;
 //! - the vault path, in the tenant's own `secrets/`, whose `username` and
 //!   `password` fields are the push credential. The record holds the path,
 //!   never a value.
@@ -24,7 +26,7 @@
 //! Which runs it is given to is the build host's to decide
 //! ([`choose_publish_binding`] and the build host's binding source): a
 //! workload run whose attested `sub` names the tree, never a proposed run,
-//! never a run on a lane, and only for a destination under its prefix.
+//! never a run on a lane, and only for a destination it admits.
 //!
 //! The push of a run's images also carries its cut's archive commit as a
 //! tag ([`source_tag`]): the one Carbon Forge signed into the run's token,
@@ -74,7 +76,13 @@ pub struct PublishBindingSpec {
     pub tree_id: Uuid,
     /// `host[/namespace]`, with no scheme and no credentials.
     pub registry: String,
-    /// The destinations it admits start with this, which ends in `/`.
+    /// The destinations it admits, each a whole name. Empty when it names a
+    /// folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    /// The folder of the destinations it admits, ending in `/`. Empty when it
+    /// names its images.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub destination_prefix: String,
     /// A path in the tenant's `secrets/` whose `username` and `password`
     /// fields are the push credential.
@@ -103,12 +111,60 @@ impl PublishBindingSpec {
             .is_some_and(|pipeline| !pipeline.is_empty())
     }
 
-    /// Whether `destination`, a state's, is under its prefix and names an
-    /// image there.
+    /// Whether `destination`, a state's, is one of its images by its whole
+    /// name, or names an image in its folder. A binding that names neither
+    /// admits nothing.
     pub fn admits(&self, destination: &str) -> bool {
         let destination = destination.trim_matches('/');
-        destination.len() > self.destination_prefix.len()
-            && destination.starts_with(self.destination_prefix.as_str())
+        let in_folder = !self.destination_prefix.is_empty()
+            && destination.len() > self.destination_prefix.len()
+            && destination.starts_with(self.destination_prefix.as_str());
+        in_folder || self.images.iter().any(|image| image == destination)
+    }
+
+    /// What it admits, as a sentence lists it.
+    fn admitted(&self) -> impl Iterator<Item = &str> {
+        self.images
+            .iter()
+            .map(String::as_str)
+            .chain(Some(self.destination_prefix.as_str()).filter(|p| !p.is_empty()))
+    }
+
+    /// The first place both bindings admit, by its full name in the
+    /// registry. A folder ends in `/` and holds what starts with it.
+    fn shares(&self, other: &Self) -> Option<String> {
+        let places = |spec: &Self| -> Vec<String> {
+            spec.admitted()
+                .map(|place| format!("{}/{place}", spec.registry))
+                .collect()
+        };
+        let holds = |a: &str, b: &str| a == b || (a.ends_with('/') && b.starts_with(a));
+        let theirs = places(other);
+        places(self)
+            .into_iter()
+            .find(|mine| theirs.iter().any(|t| holds(mine, t) || holds(t, mine)))
+    }
+}
+
+/// Refuse `spec` when it would let its tree push an image that an active
+/// binding of another tree admits: one image has one tree.
+pub fn refuse_a_shared_image(
+    spec: &PublishBindingSpec,
+    bindings: &[PublishBindingRecord],
+) -> Result<(), String> {
+    if spec.status != RegistryStatus::Active {
+        return Ok(());
+    }
+    let taken = bindings
+        .iter()
+        .map(|b| &b.spec)
+        .filter(|b| b.status == RegistryStatus::Active && b.subject() != spec.subject())
+        .find_map(|b| spec.shares(b).map(|place| (place, &b.name)));
+    match taken {
+        None => Ok(()),
+        Some((place, name)) => Err(format!(
+            "{place:?} is admitted by the publish binding {name:?}, which serves another tree; one image has one tree, so nothing was changed"
+        )),
     }
 }
 
@@ -190,16 +246,75 @@ pub fn validate_destination_prefix(prefix: &str) -> Result<(), String> {
     let Some(path) = prefix.strip_suffix('/') else {
         return refused("does not end in '/'");
     };
-    let segment_ok = |s: &str| {
-        !s.is_empty()
-            && s != "."
-            && s != ".."
-            && s.chars().all(|c| {
-                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_')
-            })
-    };
     if !path.split('/').all(segment_ok) {
         return refused("has an empty, '.' or '..' segment, or a character outside [a-z0-9._-]");
+    }
+    Ok(())
+}
+
+/// Whether `segment` may stand in an image's path.
+fn segment_ok(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
+}
+
+/// The most images one binding names.
+const IMAGES_MAX: usize = 64;
+
+/// The images a binding names: each a whole name, relative to the registry,
+/// of lower-case segments, with no tag, no digest and no pattern, and once.
+pub fn validate_images(images: &[String]) -> Result<(), String> {
+    if images.len() > IMAGES_MAX {
+        return Err(format!(
+            "`images` names {} images, and at most {IMAGES_MAX}",
+            images.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for image in images {
+        if image.len() > 255 || !image.split('/').all(segment_ok) {
+            return Err(format!(
+                "`images` {image:?} is no image's name; give the whole name without the registry and without a tag, e.g. aegis-runtime"
+            ));
+        }
+        if !seen.insert(image) {
+            return Err(format!("`images` names {image:?} twice"));
+        }
+    }
+    Ok(())
+}
+
+/// Registries whose first folder is an owner: that folder alone is every
+/// image the owner has.
+const OWNER_REGISTRIES: [&str; 3] = ["ghcr.io", "docker.io", "quay.io"];
+
+/// What a binding admits: named images or one folder, one of the two, and
+/// never everything an owner has.
+fn validate_admitted(spec: &PublishBindingSpec) -> Result<(), String> {
+    if !spec.images.is_empty() {
+        if !spec.destination_prefix.is_empty() {
+            return Err(
+                "a publish binding names its `images` or a `destination_prefix`, not both".into(),
+            );
+        }
+        return validate_images(&spec.images);
+    }
+    if spec.destination_prefix.is_empty() {
+        return Err(
+            "a publish binding with no `images` and no `destination_prefix` allows nothing; name each image the tree may push".into(),
+        );
+    }
+    validate_destination_prefix(&spec.destination_prefix)?;
+    let one_folder = spec.destination_prefix.matches('/').count() == 1;
+    if one_folder && OWNER_REGISTRIES.contains(&spec.registry.as_str()) {
+        return Err(format!(
+            "`destination_prefix` {:?} on {} is every image of that owner; name the tree's `images`, or a folder of the owner's",
+            spec.destination_prefix, spec.registry
+        ));
     }
     Ok(())
 }
@@ -241,7 +356,7 @@ pub fn validate_publish_binding(spec: &PublishBindingSpec) -> Result<(), String>
         }
     }
     validate_registry(&spec.registry)?;
-    validate_destination_prefix(&spec.destination_prefix)?;
+    validate_admitted(spec)?;
     validate_vault_path(&spec.vault_path)
 }
 
@@ -269,13 +384,10 @@ pub fn choose_publish_binding<'a>(
     match admitting.as_slice() {
         [one] => Ok(Some(*one)),
         [] => {
-            let prefixes: BTreeSet<&str> = serving
-                .iter()
-                .map(|b| b.spec.destination_prefix.as_str())
-                .collect();
+            let admitted: BTreeSet<&str> = serving.iter().flat_map(|b| b.spec.admitted()).collect();
             Err(format!(
-                "destination {destination:?} is under none of the prefixes this tree's publish binding allows ({}), so nothing was built",
-                prefixes.into_iter().collect::<Vec<_>>().join(", ")
+                "destination {destination:?} is none of the images or folders this tree's publish binding allows ({}), so nothing was built",
+                admitted.into_iter().collect::<Vec<_>>().join(", ")
             ))
         }
         many => {

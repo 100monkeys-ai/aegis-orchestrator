@@ -87,7 +87,7 @@ fn a_registry_with_a_scheme_credentials_a_path_tail_or_capitals_is_refused() {
             "{registry:?}: {refused:?}"
         );
     }
-    for registry in ["ghcr.io", "ghcr.io/100monkeys-ai", "localhost:5000/ci"] {
+    for registry in ["registry.example", "ghcr.io/100monkeys-ai", "localhost:5000/ci"] {
         let mut s = spec();
         s.registry = registry.to_string();
         validate_publish_binding(&s).unwrap_or_else(|e| panic!("{registry}: {e}"));
@@ -181,6 +181,97 @@ fn a_binding_admits_only_destinations_under_its_prefix() {
     ] {
         assert!(!spec.admits(other), "{other}");
     }
+}
+
+/// A binding that names its images instead of a folder (Update of
+/// 2026-12-24, zaru ITEM-1436).
+fn by_name(tree: &str, images: &[&str]) -> Result<PublishBindingSpec, serde_json::Error> {
+    serde_json::from_value(json!({
+        "name": format!("images-{}", &tree[..4]),
+        "instance_id": INSTANCE,
+        "workspace_id": WORKSPACE,
+        "tree_id": tree,
+        "registry": "ghcr.io/100monkeys-ai",
+        "images": images,
+        "vault_path": "github/ghcr-write",
+    }))
+}
+
+/// The credential may write every image of the registry, so this check is
+/// the only wall: a name is matched whole, never as a beginning.
+#[test]
+fn an_image_is_admitted_by_its_whole_name_only() {
+    let spec = by_name(TREE, &["aegis-runtime", "aegis-git"]).expect("read");
+    validate_publish_binding(&spec).expect("accepted");
+    for named in ["aegis-runtime", "aegis-git", "/aegis-git/"] {
+        assert!(spec.admits(named), "{named}");
+    }
+    for other in [
+        "aegis-runtime-x",
+        "aegis-runtime/x",
+        "aegis-runtime:latest",
+        "aegis-runtim",
+        "x/aegis-runtime",
+        "aegis-cortex",
+        "Aegis-Runtime",
+        "",
+        "/",
+    ] {
+        assert!(!spec.admits(other), "{other:?}");
+    }
+    let bound = vec![record(spec)];
+    let refused = choose_publish_binding(&bound, &sub("ci"), "aegis-cortex").unwrap_err();
+    assert!(refused.contains("aegis-runtime"), "{refused}");
+}
+
+/// A list with nothing in it allows nothing, and is refused when it is put.
+#[test]
+fn an_empty_list_allows_nothing() {
+    let spec = by_name(TREE, &[]).expect("read");
+    for destination in ["aegis-runtime", "nuclear-notes/app", "x", ""] {
+        assert!(!spec.admits(destination), "{destination:?}");
+    }
+    let refused = validate_publish_binding(&spec).unwrap_err();
+    assert!(refused.contains("allows nothing"), "{refused}");
+}
+
+#[test]
+fn a_binding_names_images_or_a_folder_and_never_both() {
+    let mut both = by_name(TREE, &["aegis-runtime"]).expect("read");
+    both.destination_prefix = "nuclear-notes/".into();
+    assert!(validate_publish_binding(&both).is_err());
+    for bad in [
+        "aegis-runtime/",
+        "/aegis-runtime",
+        "aegis-runtime:latest",
+        "aegis-runtime@sha256:00",
+        "aegis-*",
+        "../aegis-runtime",
+        "Aegis-Runtime",
+        "",
+    ] {
+        let spec = by_name(TREE, &["aegis-git", bad]).expect("read");
+        let refused = validate_publish_binding(&spec);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("images")),
+            "{bad:?}: {refused:?}"
+        );
+    }
+    let twice = by_name(TREE, &["aegis-git", "aegis-git"]).expect("read");
+    assert!(validate_publish_binding(&twice).is_err());
+}
+
+/// On a registry whose first folder is an owner, that folder holds every
+/// image the owner has.
+#[test]
+fn a_folder_is_never_everything_an_owner_has() {
+    let mut whole = spec();
+    whole.registry = "ghcr.io".into();
+    whole.destination_prefix = "100monkeys-ai/".into();
+    let refused = validate_publish_binding(&whole).unwrap_err();
+    assert!(refused.contains("every image"), "{refused}");
+    whole.destination_prefix = "100monkeys-ai/nuclear-notes/".into();
+    validate_publish_binding(&whole).expect("one folder of the owner's");
 }
 
 /// None for a subject no active binding serves; the one binding for a

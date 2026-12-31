@@ -25,7 +25,8 @@ use crate::domain::deploy_environment::{
 };
 use crate::domain::profile::{ProfileId, ProfileRepository};
 use crate::domain::publish_binding::{
-    validate_publish_binding, PublishBindingRecord, PublishBindingRepository, PublishBindingSpec,
+    refuse_a_shared_image, validate_publish_binding, PublishBindingRecord,
+    PublishBindingRepository, PublishBindingSpec,
 };
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::team::{MembershipRepository, MembershipStatus, TeamRepository};
@@ -218,12 +219,23 @@ impl WorkloadIdentityService {
             .ok_or_else(|| NO_PUBLISH_BINDINGS.to_string())
     }
 
-    /// A publish binding as a put gives it, every rule checked.
-    fn parse_publish_binding(&self, args: &Value) -> Result<PublishBindingSpec, String> {
+    /// A publish binding as a put gives it, every rule checked: no image of
+    /// it is another tree's.
+    async fn parse_publish_binding(
+        &self,
+        tenant: &TenantId,
+        args: &Value,
+    ) -> Result<PublishBindingSpec, String> {
         let spec: PublishBindingSpec =
             serde_json::from_value(without(args, &[CURRENT_ARGUMENT]))
                 .map_err(|e| format!("The publish binding is malformed: {e}"))?;
         validate_publish_binding(&spec)?;
+        let bindings = self
+            .publish_repo()?
+            .list(tenant)
+            .await
+            .map_err(store_failed)?;
+        refuse_a_shared_image(&spec, &bindings)?;
         Ok(spec)
     }
 
@@ -405,7 +417,7 @@ impl WorkloadIdentityService {
                 Some(json!(binding))
             }
             RegistryChangeKind::PublishBindingPut => {
-                let spec = self.parse_publish_binding(args)?;
+                let spec = self.parse_publish_binding(tenant, args).await?;
                 self.publish_repo()?
                     .find(tenant, &spec.name)
                     .await
@@ -501,7 +513,7 @@ impl WorkloadIdentityService {
                 json!({ "deleted": true, "before": change.before })
             }
             RegistryChangeKind::PublishBindingPut => {
-                let spec = self.parse_publish_binding(args)?;
+                let spec = self.parse_publish_binding(tenant, args).await?;
                 let change = self
                     .publish_repo()?
                     .put(tenant, &spec, user_sub)
