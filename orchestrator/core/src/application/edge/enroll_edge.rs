@@ -30,6 +30,8 @@ pub enum EnrollEdgeError {
     Expired,
     #[error("token audience mismatch (expected edge-enrollment)")]
     AudienceMismatch,
+    #[error("token issued for another server")]
+    WrongIssuer,
     #[error("token already redeemed")]
     AlreadyRedeemed,
     #[error("invalid tenant id: {0}")]
@@ -88,11 +90,7 @@ impl EnrollEdgeService {
         }
         // Issuer check.
         if claims.iss != self.expected_issuer {
-            return Err(EnrollEdgeError::Other(anyhow!(
-                "issuer mismatch: got {}, expected {}",
-                claims.iss,
-                self.expected_issuer
-            )));
+            return Err(EnrollEdgeError::WrongIssuer);
         }
         // Time window.
         let now = Utc::now().timestamp();
@@ -708,6 +706,28 @@ mod tests {
         assert!(refused.contains("aegis edge logout"), "{refused}");
         assert!(edge_repo.last.lock().await.is_none());
         assert!(!*token_repo.called.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_token_of_another_server_is_refused_as_that() {
+        let svc = EnrollEdgeService::new(
+            std::sync::Arc::new(CapturingEdgeRepo::default()),
+            std::sync::Arc::new(AcceptOnceTokenRepo {
+                called: StdMutex::new(false),
+            }),
+            std::sync::Arc::new(AlwaysVerifyStore),
+            "transit/keys/test".into(),
+            "issuer.other".into(),
+        );
+        let answer = svc
+            .enroll(
+                &enrollment_jwt("t-owner"),
+                NodeId::new(),
+                vec![2u8; 32],
+                EdgeCapabilities::default(),
+            )
+            .await;
+        assert!(matches!(answer, Err(EnrollEdgeError::WrongIssuer)));
     }
 
     /// Re-enrolling an edge under the tenant that already owns it stays allowed.

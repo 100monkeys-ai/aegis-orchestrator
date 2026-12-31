@@ -1,6 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 
+use crate::application::cluster::refusal::refused;
 use crate::domain::agent::AgentId;
 use crate::domain::cluster::{
     ExecutionRoute, NodeCapabilityAdvertisement, NodeCluster, NodeClusterRepository, NodeId,
@@ -76,7 +77,7 @@ impl RouteExecutionUseCase {
         let route = self
             .router
             .select_worker(&req.required_capabilities, &cluster)
-            .map_err(|e| anyhow!(e))?;
+            .map_err(|e| refused(e.to_string()))?;
 
         Ok(route)
     }

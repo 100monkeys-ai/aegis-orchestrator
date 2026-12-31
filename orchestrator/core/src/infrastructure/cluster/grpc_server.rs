@@ -35,6 +35,7 @@ use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::application::cluster::membership::NodeMembership;
+use crate::application::cluster::refusal::told;
 use crate::application::edge::connect_edge::ConnectEdgeService;
 use crate::application::edge::issue_enrollment_token::IssueEnrollmentToken;
 use crate::application::edge::rotate_edge_key::RotateEdgeKeyService;
@@ -499,7 +500,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
                 } else if msg.starts_with(crate::application::cluster::ATTESTED_FIELD_REFUSAL) {
                     Status::invalid_argument(msg)
                 } else {
-                    Status::internal(msg)
+                    Status::internal(told("attesting a node", &e))
                 }
             })?;
 
@@ -543,7 +544,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
                 if msg.starts_with(crate::application::cluster::DECOMMISSIONED_REFUSAL) {
                     Status::permission_denied(msg)
                 } else {
-                    Status::unauthenticated(msg)
+                    Status::unauthenticated(told("a node's challenge", &e))
                 }
             })?;
 
@@ -597,7 +598,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
                 if msg.starts_with(crate::application::cluster::DECOMMISSIONED_REFUSAL) {
                     Status::permission_denied(msg)
                 } else {
-                    Status::internal(msg)
+                    Status::internal(told("registering a node", &e))
                 }
             })?;
 
@@ -639,7 +640,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .heartbeat_use_case
             .execute(app_req)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| Status::internal(told("a heartbeat", &e)))?;
 
         use crate::application::cluster::NodeCommand as AppCommand;
         use crate::infrastructure::aegis_cluster_proto::{
@@ -681,7 +682,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
         self.cluster_repo
             .deregister(&node_id, &inner.reason)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| Status::internal(told("deregistering a node", &e)))?;
 
         Ok(Response::new(DeregisterNodeResponse { accepted: true }))
     }
@@ -720,7 +721,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .route_execution_use_case
             .execute(app_req)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| Status::internal(told("routing an execution", &e)))?;
 
         Ok(Response::new(RouteExecutionResponse {
             target_node_id: resp.target_node_id.0.to_string(),
@@ -925,7 +926,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
         let live = leases
             .leases()
             .await
-            .map_err(|e| Status::unavailable(format!("reading the cluster's leases: {e}")))?
+            .map_err(|e| Status::unavailable(told("reading the cluster's leases", &e)))?
             .into_iter()
             .any(|l| l.node_id == from && l.live);
         if !live {
@@ -963,7 +964,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
             {
                 Status::unavailable("this node is draining")
             } else {
-                Status::internal(e.to_string())
+                Status::internal(told("a forwarded start", &e))
             }
         })?;
         tracing::info!(
@@ -992,7 +993,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .sync_config_use_case
             .execute(&node_id, tenant_id, &inner.current_config_version)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| Status::internal(told("reading a node's configuration", &e)))?;
 
         match result {
             SyncConfigResult::UpToDate => Ok(Response::new(SyncConfigResponse {
@@ -1032,7 +1033,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .push_config_use_case
             .execute(&target_node_id, &inner.config_version, &payload_str)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| Status::internal(told("storing a node's configuration", &e)))?;
 
         Ok(Response::new(PushConfigResponse { accepted }))
     }
@@ -1051,7 +1052,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
             self.cluster_repo
                 .list_all_peers()
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?
+                .map_err(|e| Status::internal(told("listing the nodes", &e)))?
         } else {
             let mut collected = Vec::new();
             for s in &inner.filter_status {
@@ -1072,7 +1073,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
                     .cluster_repo
                     .list_peers_by_status(domain_status)
                     .await
-                    .map_err(|e| Status::internal(e.to_string()))?;
+                    .map_err(|e| Status::internal(told("listing the nodes", &e)))?;
                 collected.extend(batch);
             }
             collected
@@ -1293,7 +1294,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
         let issued = signer
             .issue(&tenant, &inner.issued_to, Some(&issued_by), &machine)
             .await
-            .map_err(|e| Status::internal(format!("issue enrollment token: {e}")))?;
+            .map_err(|e| Status::internal(told("issuing an enrollment token", &e)))?;
 
         // Recorded before it is given out: a token nobody can account for is
         // not handed over.

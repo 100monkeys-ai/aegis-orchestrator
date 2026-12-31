@@ -81,6 +81,7 @@ pub mod schedule_service;
 pub mod schema_registry;
 pub mod scope_requester;
 pub mod secret_write_service;
+pub mod told;
 pub mod tool_approval_service;
 pub mod tool_catalog;
 pub mod tool_invocation_service;

@@ -21,13 +21,16 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 use crate::application::cluster::node_token::NODE_TOKEN_TTL;
+use crate::application::cluster::refusal::refused;
 use crate::domain::edge::{EdgeDaemonRepository, EdgeStatus};
 use crate::domain::secrets::SecretStore;
 use crate::domain::shared_kernel::NodeId;
 use crate::infrastructure::aegis_cluster_proto::{
     RotateEdgeKeyInner, RotateEdgeKeyRequest, RotateEdgeKeyResponse,
 };
-use crate::infrastructure::cluster::node_envelope::{node_token_id, NodeTokenVerifier};
+use crate::infrastructure::cluster::node_envelope::{
+    node_token_id, EnvelopeError, NodeTokenVerifier,
+};
 
 /// Default `exp - iat` for minted NodeSecurityTokens (seconds). Callers that
 /// want non-default behaviour use [`RotateEdgeKeyService::new`]; most use
@@ -84,17 +87,18 @@ impl RotateEdgeKeyService {
     pub async fn rotate(&self, req: RotateEdgeKeyRequest) -> Result<RotateEdgeKeyResponse> {
         let envelope = req
             .current_envelope
-            .ok_or_else(|| anyhow!("missing current envelope"))?;
+            .ok_or_else(|| refused("missing current envelope"))?;
         let inner: RotateEdgeKeyInner = RotateEdgeKeyInner::decode(envelope.payload.as_ref())
-            .map_err(|e| anyhow!("decode inner: {e}"))?;
+            .map_err(|e| refused(format!("decode inner: {e}")))?;
         let node_id = NodeId(
-            uuid::Uuid::parse_str(&inner.node_id).map_err(|e| anyhow!("invalid node_id: {e}"))?,
+            uuid::Uuid::parse_str(&inner.node_id)
+                .map_err(|e| refused(format!("invalid node_id: {e}")))?,
         );
         if inner.new_public_key != req.new_public_key {
-            return Err(anyhow!("inner.new_public_key != request.new_public_key"));
+            return Err(refused("inner.new_public_key != request.new_public_key"));
         }
         if inner.new_public_key.len() != 32 {
-            return Err(anyhow!("new_public_key must be 32 bytes"));
+            return Err(refused("new_public_key must be 32 bytes"));
         }
 
         // Old-key signature: verify envelope.signature over envelope.payload using
@@ -103,11 +107,11 @@ impl RotateEdgeKeyService {
             .edge_repo
             .get(&node_id)
             .await?
-            .ok_or_else(|| anyhow!("unknown edge {node_id}"))?;
+            .ok_or_else(|| refused(format!("unknown edge {node_id}")))?;
         // ADR-117 §C: a revoked edge, or a token already blacklisted, cannot
         // rotate.
         if self.edge_repo.edge_status(&node_id).await? != Some(EdgeStatus::Enrolled) {
-            return Err(anyhow!("edge {node_id} is revoked"));
+            return Err(refused(format!("edge {node_id} is revoked")));
         }
         // The token a rotation presents is the one it replaces, blacklisted
         // with the new key (CLAUSE-935). A daemon built before ITEM-318
@@ -125,7 +129,7 @@ impl RotateEdgeKeyService {
                 .is_token_blacklisted(&node_id, token_id)
                 .await?
             {
-                return Err(anyhow!("the presented node security token is revoked"));
+                return Err(refused("the presented node security token is revoked"));
             }
         }
         let old_pk_bytes: [u8; 32] = edge
@@ -136,10 +140,10 @@ impl RotateEdgeKeyService {
         let old_pk = VerifyingKey::from_bytes(&old_pk_bytes)
             .map_err(|e| anyhow!("invalid stored public_key: {e}"))?;
         let old_sig = Signature::from_slice(&envelope.signature)
-            .map_err(|e| anyhow!("invalid old-key signature: {e}"))?;
+            .map_err(|e| refused(format!("invalid old-key signature: {e}")))?;
         old_pk
             .verify(&envelope.payload, &old_sig)
-            .map_err(|_| anyhow!("old-key signature invalid"))?;
+            .map_err(|_| refused("old-key signature invalid"))?;
 
         // New-key signature: verify signature_with_new_key over the deterministic
         // rotation challenge.
@@ -147,7 +151,7 @@ impl RotateEdgeKeyService {
             .new_public_key
             .clone()
             .try_into()
-            .map_err(|_| anyhow!("new_public_key not 32 bytes"))?;
+            .map_err(|_| refused("new_public_key not 32 bytes"))?;
         // Same-key rotations are intentionally permitted: this is the
         // degenerate case used by `aegis edge token refresh` (T5), where the
         // daemon re-attests with its existing keypair to obtain a fresh
@@ -156,13 +160,13 @@ impl RotateEdgeKeyService {
         // possession of the (single) private key, and `signature_with_new_key`
         // proves the same possession over the deterministic challenge.
         let new_pk = VerifyingKey::from_bytes(&new_pk_bytes)
-            .map_err(|e| anyhow!("invalid new public_key: {e}"))?;
+            .map_err(|e| refused(format!("invalid new public_key: {e}")))?;
         let challenge = Self::rotation_challenge(&node_id, &inner.new_public_key, &inner.nonce);
         let new_sig = Signature::from_slice(&req.signature_with_new_key)
-            .map_err(|e| anyhow!("invalid new-key signature: {e}"))?;
+            .map_err(|e| refused(format!("invalid new-key signature: {e}")))?;
         new_pk
             .verify(&challenge, &new_sig)
-            .map_err(|_| anyhow!("new-key signature invalid"))?;
+            .map_err(|_| refused("new-key signature invalid"))?;
 
         // Asked only once both key signatures verified: the presented token
         // is signed by the cluster's Transit key for this edge, in its
@@ -173,16 +177,19 @@ impl RotateEdgeKeyService {
             let presented = verifier
                 .verify_signature(&envelope.node_security_token)
                 .await
-                .map_err(|e| anyhow!("the presented node security token: {e}"))?;
+                .map_err(|e| match e {
+                    EnvelopeError::Unavailable(_) => anyhow::Error::from(e),
+                    e => refused(format!("the presented node security token: {e}")),
+                })?;
             if presented.node_id != node_id {
-                return Err(anyhow!(
-                    "the presented node security token is another edge's"
+                return Err(refused(
+                    "the presented node security token is another edge's",
                 ));
             }
             let tenant = presented.tenant_id.as_deref();
             if tenant.is_some_and(|tid| tid != edge.tenant_id.as_str()) {
-                return Err(anyhow!(
-                    "the presented node security token is another tenant's"
+                return Err(refused(
+                    "the presented node security token is another tenant's",
                 ));
             }
         }
@@ -686,7 +693,24 @@ mod tests {
                     || msg.contains("unexpected transit_sign format"),
                 "unexpected error for {malformed:?}: {msg}"
             );
+            let refusal = err.downcast_ref::<crate::domain::for_people::ForPeople>();
+            assert!(refusal.is_none(), "a fault of ours is no refusal: {msg}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_edge_that_is_not_known_is_told_so() {
+        use ed25519_dalek::rand_core::UnwrapErr;
+        use getrandom::SysRng;
+        let key = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let svc = make_service_and_seed(&key, NodeId(uuid::Uuid::new_v4())).await;
+        let another = NodeId(uuid::Uuid::new_v4());
+        let Err(error) = svc.rotate(build_request(&key, &key, &another)).await else {
+            panic!("there is no such edge");
+        };
+        let refusal = error.downcast_ref::<crate::domain::for_people::ForPeople>();
+        let told = refusal.map_or("", |refusal| refusal.0.as_str());
+        assert!(told.contains("unknown edge"), "{error}");
     }
 
     /// Regression: ADR-117 audit pass 3 SEV-2-B — token TTL must be configurable

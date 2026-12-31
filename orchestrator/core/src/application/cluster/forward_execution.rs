@@ -11,8 +11,9 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 
+use crate::application::cluster::refusal::refused;
 use crate::application::execution::ExecutionService;
 use crate::domain::agent::AgentId;
 use crate::domain::execution::{ExecutionId, ExecutionInput};
@@ -36,7 +37,7 @@ pub struct ForwardExecutionRequest {
 pub fn require_vouched_caller(caller: Option<&UserIdentity>) -> Result<()> {
     caller
         .map(|_| ())
-        .ok_or_else(|| anyhow!("a forwarded execution names no caller"))
+        .ok_or_else(|| refused("a forwarded execution names no caller"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,9 +55,9 @@ pub fn require_authorised_tenant(input: &ExecutionInput, authorised: &TenantId) 
     if named == Some(authorised.as_str()) {
         Ok(())
     } else {
-        Err(anyhow!(
+        Err(refused(format!(
             "the input names tenant {named:?}, not the tenant the forwarding node authorised"
-        ))
+        )))
     }
 }
 
@@ -71,7 +72,7 @@ impl ForwardExecutionUseCase {
 
     pub async fn execute(&self, req: ForwardExecutionRequest) -> Result<ForwardOutcome> {
         let input: ExecutionInput = serde_json::from_str(&req.input)
-            .map_err(|e| anyhow!("invalid execution input: {e}"))?;
+            .map_err(|e| refused(format!("invalid execution input: {e}")))?;
         require_authorised_tenant(&input, &req.tenant_id)?;
         require_vouched_caller(req.caller.as_ref())?;
         if self

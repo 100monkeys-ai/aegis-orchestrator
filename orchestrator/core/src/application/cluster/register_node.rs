@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 use crate::application::cluster::decommission::refuse_decommissioned;
+use crate::application::cluster::refusal::refused;
 use crate::domain::cluster::{
     ClusterId, ConfigScope, ConfigType, NodeCapabilityAdvertisement, NodeClusterRepository,
     NodeConfigAssignment, NodeId, NodePeer, NodePeerStatus, NodeRegistryRepository, RegisteredNode,
     RuntimeRegistryAssignment,
 };
 use crate::domain::cluster_membership::DutyFence;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -61,7 +62,7 @@ impl RegisterNodeUseCase {
             None => {
                 // In some cases we might allow auto-registration if security is handled by gRPC interceptor
                 // but ADR says attestation must come first.
-                return Err(anyhow!("Node not attested. Handshake required."));
+                return Err(refused("Node not attested. Handshake required."));
             }
         };
 

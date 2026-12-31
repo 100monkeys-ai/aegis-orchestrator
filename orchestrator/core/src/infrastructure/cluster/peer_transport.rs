@@ -21,6 +21,7 @@ use tonic::transport::Channel;
 
 use crate::application::cluster::node_token::{NodeTokenIssuer, NODE_TOKEN_TTL};
 use crate::application::cluster::peer_prober::{FenceAnswer, PeerTransport, ProbeAnswer};
+use crate::application::cluster::refusal::told;
 use crate::application::cluster::LeftBelow;
 use crate::domain::cluster::{NodeId, NodeRole, NodeTokenClaims};
 use crate::domain::cluster_membership::{MemberState, NodeIncarnation, NodeProcess};
@@ -250,7 +251,7 @@ pub(crate) fn cancel_refusal(error: &anyhow::Error) -> tonic::Status {
             "cancelled, but not every run below it",
             named.into(),
         ),
-        None => tonic::Status::internal(format!("cancel: {error}")),
+        None => tonic::Status::internal(told("a forwarded cancel", error)),
     }
 }
 
@@ -601,6 +602,14 @@ mod cancel_answer_tests {
     use super::{cancel_failure, cancel_refusal};
     use crate::application::cluster::LeftBelow;
     use crate::domain::execution::ExecutionId;
+
+    #[test]
+    fn a_fault_that_stopped_a_cancel_is_told_in_one_sentence() {
+        let status = cancel_refusal(&anyhow::anyhow!("db-1 timed out"));
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(status.message().contains("request id"), "{status}");
+        assert!(!status.message().contains("db-1"), "{status}");
+    }
 
     /// The owner's word that a run has stopped and what is left below it
     /// reaches the caller as it was; any other failure stays one.

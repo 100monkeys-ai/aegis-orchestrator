@@ -4,6 +4,7 @@
 //!
 //! Controller pushes config update to a specific node.
 
+use crate::application::cluster::refusal::refused;
 use crate::domain::cluster::{ConfigLayerRepository, ConfigScope, ConfigType, NodeId};
 use crate::domain::node_config::{
     check_node_layer_sets_no_contexts, check_stored_security_contexts,
@@ -25,10 +26,11 @@ impl PushConfigUseCase {
         _config_version: &str,
         config_payload: &str,
     ) -> anyhow::Result<bool> {
-        let payload: serde_json::Value = serde_json::from_str(config_payload)?;
+        let payload: serde_json::Value = serde_json::from_str(config_payload)
+            .map_err(|e| refused(format!("the configuration is not valid JSON: {e}")))?;
         // The node would refuse every call under a context it cannot read.
-        check_stored_security_contexts(&payload)?;
-        check_node_layer_sets_no_contexts(&payload)?;
+        check_stored_security_contexts(&payload).map_err(|e| refused(e.to_string()))?;
+        check_node_layer_sets_no_contexts(&payload).map_err(|e| refused(e.to_string()))?;
 
         // Store as node-scoped override
         self.config_repo
@@ -129,6 +131,25 @@ mod tests {
 
         let (stored, _) = push(serde_json::json!({ "security_contexts": "none" })).await;
         assert!(!stored, "contexts that are no list were stored");
+    }
+
+    /// The node that pushed is told why its layer was refused, and nothing of
+    /// a store that failed.
+    #[tokio::test]
+    async fn only_a_refusal_is_meant_for_the_node_that_pushed() {
+        for (payload, is_refusal) in [
+            ("{", true),
+            (r#"{ "security_contexts": "none" }"#, true),
+            (r#"{ "security_contexts": [] }"#, true),
+            ("{}", false),
+        ] {
+            let error = PushConfigUseCase::new(Arc::new(Store::default()))
+                .execute(&NodeId(uuid::Uuid::new_v4()), "v1", payload)
+                .await
+                .expect_err("the store keeps nothing");
+            let refusal = error.downcast_ref::<crate::domain::for_people::ForPeople>();
+            assert_eq!(refusal.is_some(), is_refusal, "{payload}: {error}");
+        }
     }
 
     #[tokio::test]

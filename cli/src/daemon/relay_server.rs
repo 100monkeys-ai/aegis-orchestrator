@@ -768,10 +768,7 @@ mod tests {
             .await
             .expect_err("the test store cannot sign an enrollment token");
         assert_eq!(reached.code(), tonic::Code::Internal, "{reached}");
-        assert!(
-            reached.message().contains("issue enrollment token"),
-            "{reached}"
-        );
+        assert!(reached.message().contains("request id"), "{reached}");
     }
 
     /// The relay's handler over `pool`, for an administrator holding
@@ -880,10 +877,7 @@ mod tests {
                 // The call reaches the signer, where it ends here: the test
                 // store's signature is not in the form the issuer reads.
                 assert_eq!(answer.code(), tonic::Code::Internal, "{tenant}: {answer}");
-                assert!(
-                    answer.message().contains("issue enrollment token"),
-                    "{tenant}: {answer}"
-                );
+                assert!(answer.message().contains("request id"), "{tenant}: {answer}");
             } else {
                 assert_eq!(
                     answer.code(),

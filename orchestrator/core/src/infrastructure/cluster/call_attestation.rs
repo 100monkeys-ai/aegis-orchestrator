@@ -41,6 +41,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use tonic::metadata::{BinaryMetadataValue, MetadataMap};
 
+use crate::application::told::fault_sentence;
 use crate::domain::cluster::{NodeClusterRepository, NodeId, NodeRole};
 use crate::domain::edge_enrollment::MachineChoice;
 use crate::domain::shared_kernel::TenantId;
@@ -211,7 +212,7 @@ impl From<AttestationRefusal> for tonic::Status {
         let message = format!("refused: {refusal}");
         match refusal {
             AttestationRefusal::Envelope(EnvelopeError::Unavailable(_)) => {
-                tonic::Status::unavailable(message)
+                tonic::Status::unavailable(fault_sentence("opening an attestation", &refusal))
             }
             AttestationRefusal::Envelope(EnvelopeError::BadStoredKey) => {
                 tonic::Status::internal(message)
@@ -663,6 +664,15 @@ mod tests {
             matches!(refused, Err(AttestationRefusal::IssuedToMismatch { .. })),
             "{refused:?}"
         );
+    }
+
+    #[test]
+    fn a_fault_while_an_attestation_is_opened_is_told_in_one_sentence() {
+        let fault = EnvelopeError::Unavailable("node key lookup: db-1 timed out".to_string());
+        let status = tonic::Status::from(AttestationRefusal::from(fault));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(status.message().contains("request id"), "{status}");
+        assert!(!status.message().contains("db-1"), "{status}");
     }
 
     #[tokio::test]

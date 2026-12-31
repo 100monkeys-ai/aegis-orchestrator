@@ -3,6 +3,7 @@
 
 use crate::application::cluster::decommission::refuse_decommissioned;
 use crate::application::cluster::node_token::{NodeTokenIssuer, NODE_TOKEN_TTL};
+use crate::application::cluster::refusal::refused;
 use crate::application::edge::enroll_edge::{EnrollEdgeError, EnrollEdgeService};
 use crate::domain::cluster::{
     NodeChallengeRepository, NodeClusterRepository, NodeId, NodePeer, NodePeerStatus,
@@ -85,14 +86,14 @@ impl ChallengeNodeUseCase {
             .challenge_repo
             .get_challenge(&req.challenge_id)
             .await?
-            .ok_or_else(|| anyhow!("Challenge not found or expired"))?;
+            .ok_or_else(|| refused("Challenge not found or expired"))?;
 
         if challenge.node_id != req.node_id {
-            return Err(anyhow!("Node ID mismatch"));
+            return Err(refused("Node ID mismatch"));
         }
 
         if challenge.is_expired() {
-            return Err(anyhow!("Challenge expired"));
+            return Err(refused("Challenge expired"));
         }
 
         // 2. Verify Ed25519 signature
@@ -102,16 +103,16 @@ impl ChallengeNodeUseCase {
                 .public_key
                 .clone()
                 .try_into()
-                .map_err(|_| anyhow!("Invalid public key length"))?,
+                .map_err(|_| refused("Invalid public key length"))?,
         )
-        .map_err(|e| anyhow!("Invalid public key: {}", e))?;
+        .map_err(|e| refused(format!("Invalid public key: {e}")))?;
 
         let signature = Signature::from_slice(&req.challenge_signature)
-            .map_err(|e| anyhow!("Invalid signature: {}", e))?;
+            .map_err(|e| refused(format!("Invalid signature: {e}")))?;
 
         verifying_key
             .verify(&challenge.nonce, &signature)
-            .map_err(|e| anyhow!("Signature verification failed: {}", e))?;
+            .map_err(|e| refused(format!("Signature verification failed: {e}")))?;
 
         // Again here: the node may have been decommissioned since it attested.
         refuse_decommissioned(self.registry_repo.as_ref(), &req.node_id).await?;
@@ -123,12 +124,12 @@ impl ChallengeNodeUseCase {
             let proof = req
                 .bootstrap_proof
                 .as_ref()
-                .ok_or_else(|| anyhow!("Edge role requires bootstrap_proof::enrollment_token"))?;
+                .ok_or_else(|| refused("Edge role requires bootstrap_proof::enrollment_token"))?;
             let BootstrapProof::EnrollmentToken(jwt) = proof;
             let svc = self
                 .enroll_edge_service
                 .as_ref()
-                .ok_or_else(|| anyhow!("Edge enrollment not enabled on this controller"))?;
+                .ok_or_else(|| refused("Edge enrollment not enabled on this controller"))?;
 
             // The capability hash on the challenge encodes the worker-style
             // NodeCapabilityAdvertisement; for edge daemons we accept the same
@@ -148,27 +149,30 @@ impl ChallengeNodeUseCase {
             {
                 Ok(claims) => (Some(claims.tid), Some(claims.cep)),
                 Err(EnrollEdgeError::AlreadyRedeemed) => {
-                    return Err(anyhow!("Enrollment token already redeemed"));
+                    return Err(refused("Enrollment token already redeemed"));
                 }
                 Err(EnrollEdgeError::Expired) => {
-                    return Err(anyhow!("Enrollment token expired"));
+                    return Err(refused("Enrollment token expired"));
                 }
                 Err(EnrollEdgeError::AudienceMismatch) => {
-                    return Err(anyhow!("Enrollment token audience mismatch"));
+                    return Err(refused("Enrollment token audience mismatch"));
+                }
+                Err(EnrollEdgeError::WrongIssuer) => {
+                    return Err(refused("Enrollment token was issued for another server"));
                 }
                 Err(EnrollEdgeError::InvalidSignature) => {
-                    return Err(anyhow!("Enrollment token signature invalid"));
+                    return Err(refused("Enrollment token signature invalid"));
                 }
                 Err(EnrollEdgeError::InvalidTokenFormat) => {
-                    return Err(anyhow!("Enrollment token malformed"));
+                    return Err(refused("Enrollment token malformed"));
                 }
                 Err(EnrollEdgeError::InvalidTenant(e)) => {
-                    return Err(anyhow!("Enrollment token tenant invalid: {e}"));
+                    return Err(refused(format!("Enrollment token tenant invalid: {e}")));
                 }
                 Err(EnrollEdgeError::NodeEnrolledToAnotherTenant) => {
-                    return Err(anyhow!(
+                    return Err(refused(
                         "Node is already enrolled under another tenant; run `aegis edge logout` \
-                         on the host, then enroll it again"
+                         on the host, then enroll it again",
                     ));
                 }
                 // Kept as the error's cause, so that the host is told by the
@@ -178,7 +182,7 @@ impl ChallengeNodeUseCase {
                     return Err(anyhow::Error::new(held).context(said));
                 }
                 Err(EnrollEdgeError::KeyRevoked(revoked)) => {
-                    return Err(anyhow!("{revoked}. This token was not used"));
+                    return Err(refused(format!("{revoked}. This token was not used")));
                 }
                 Err(EnrollEdgeError::Other(e)) => {
                     return Err(anyhow!("Edge enrollment failed: {e}"));
@@ -390,6 +394,63 @@ mod tests {
                 for_node: u64::from(live.is_some_and(|c| &c.node_id == node_id)),
                 total: u64::from(live.is_some()),
             })
+        }
+    }
+
+    /// A repository that is not reached.
+    struct UnreachedChallengeRepo;
+
+    #[async_trait]
+    impl NodeChallengeRepository for UnreachedChallengeRepo {
+        async fn save_challenge(&self, _: &NodeChallenge) -> anyhow::Result<()> {
+            Err(anyhow!("db-1 timed out"))
+        }
+        async fn get_challenge(&self, _: &Uuid) -> anyhow::Result<Option<NodeChallenge>> {
+            Err(anyhow!("db-1 timed out"))
+        }
+        async fn delete_challenge(&self, _: &Uuid) -> anyhow::Result<()> {
+            Err(anyhow!("db-1 timed out"))
+        }
+        async fn delete_expired_challenges(&self) -> anyhow::Result<u64> {
+            Err(anyhow!("db-1 timed out"))
+        }
+        async fn count_pending_challenges(
+            &self,
+            _: &NodeId,
+        ) -> anyhow::Result<crate::domain::cluster::PendingChallengeCounts> {
+            Err(anyhow!("db-1 timed out"))
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_is_meant_for_the_node_that_asked() {
+        let none = InMemoryChallengeRepo {
+            challenge: Mutex::new(None),
+        };
+        let repos: [(Arc<dyn NodeChallengeRepository>, bool); 2] = [
+            (Arc::new(none), true),
+            (Arc::new(UnreachedChallengeRepo), false),
+        ];
+        for (repo, is_refusal) in repos {
+            let answer = ChallengeNodeUseCase::new(
+                repo,
+                Arc::new(InMemoryClusterRepo),
+                Arc::new(RegistryHolding(None)),
+                Arc::new(CapturingSecretStore::new()),
+                EDGE_ENROLLMENT_SIGNING_KEY.to_string(),
+            )
+            .execute(ChallengeNodeRequest {
+                challenge_id: Uuid::new_v4(),
+                node_id: NodeId::new(),
+                challenge_signature: Vec::new(),
+                bootstrap_proof: None,
+            })
+            .await;
+            let Err(error) = answer else {
+                panic!("there is no challenge to answer");
+            };
+            let refusal = error.downcast_ref::<crate::domain::for_people::ForPeople>();
+            assert_eq!(refusal.is_some(), is_refusal, "{error}");
         }
     }
 

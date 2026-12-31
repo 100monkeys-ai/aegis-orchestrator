@@ -33,6 +33,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 
+use crate::application::told::fault_sentence;
 use crate::domain::cluster::{NodeClusterRepository, NodeId};
 use crate::domain::edge::{EdgeDaemonRepository, EdgeStatus};
 use crate::domain::secrets::SecretStore;
@@ -159,7 +160,9 @@ pub enum EnvelopeError {
 impl From<EnvelopeError> for tonic::Status {
     fn from(e: EnvelopeError) -> Self {
         match e {
-            EnvelopeError::Unavailable(_) => tonic::Status::unavailable(e.to_string()),
+            EnvelopeError::Unavailable(_) => {
+                tonic::Status::unavailable(fault_sentence("opening a node's envelope", &e))
+            }
             EnvelopeError::BadStoredKey => tonic::Status::internal(e.to_string()),
             _ => tonic::Status::unauthenticated(e.to_string()),
         }
@@ -486,6 +489,18 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const KEY: &str = "node-token-key";
+
+    #[test]
+    fn a_fault_is_told_in_one_sentence_and_a_refusal_in_its_own() {
+        let fault = EnvelopeError::Unavailable("node key lookup: db-1 timed out".to_string());
+        let status = tonic::Status::from(fault);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(status.message().contains("request id"), "{status}");
+        assert!(!status.message().contains("db-1"), "{status}");
+
+        let status = tonic::Status::from(EnvelopeError::Expired);
+        assert_eq!(status.message(), "node security token expired");
+    }
 
     /// A Transit stand-in: signs with a keyed digest under a fixed key
     /// version, and verifies only that version's signatures.

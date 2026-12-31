@@ -13,6 +13,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::application::cluster::refusal::told;
 use crate::application::edge::connect_edge::ConnectEdgeService;
 use crate::application::edge::rotate_edge_key::RotateEdgeKeyService;
 use crate::infrastructure::aegis_cluster_proto::{
@@ -72,7 +73,7 @@ pub async fn handle_rotate_edge_key(
     let resp = service
         .rotate(req)
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::internal(told("rotating an edge's key", &e)))?;
     Ok(Response::new(resp))
 }
 
