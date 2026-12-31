@@ -1574,7 +1574,9 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         server: &str,
         chosen: Option<CredentialBindingId>,
     ) -> anyhow::Result<Option<crate::domain::own_mcp::OwnMcpHandover>> {
-        use crate::domain::own_mcp::{substitute, OwnMcpHandover};
+        use crate::domain::own_mcp::{
+            bearer_header, check_handed_total, substitute, OwnMcpHandover, OwnMcpRefusal,
+        };
         if !self.carries_connections_in(tenant_id, user_id).await {
             return Ok(None);
         }
@@ -1623,6 +1625,7 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         let Some(value) = self.binding_secret(binding, ValueReader::Platform).await? else {
             return Ok(None);
         };
+        let named = |r: OwnMcpRefusal| anyhow::Error::new(r.of_stored_server(&label, server));
         let (headers, query) = if let Some(template) = template.as_ref() {
             let parsed: serde_json::Value = serde_json::from_str(value.expose())
                 .map_err(|e| anyhow!("own MCP secret is not JSON: {e}"))?;
@@ -1636,14 +1639,10 @@ impl ToolCredentialSource for StandardCredentialManagementService {
                 };
                 strings.insert(key.clone(), text.to_string());
             }
-            substitute(template, &strings)
-                .map_err(|refusal| anyhow!(refusal.sentence().to_string()))?
+            substitute(template, &strings).map_err(named)?
         } else {
             (
-                vec![(
-                    "Authorization".to_string(),
-                    format!("Bearer {}", value.expose()),
-                )],
+                vec![bearer_header(value.expose()).map_err(named)?],
                 Vec::new(),
             )
         };
@@ -1661,6 +1660,7 @@ impl ToolCredentialSource for StandardCredentialManagementService {
             }
             parsed.to_string()
         };
+        check_handed_total(&headers, &server_url).map_err(named)?;
         Ok(Some(OwnMcpHandover {
             binding_id,
             label,

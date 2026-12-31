@@ -6892,6 +6892,60 @@ async fn a_chosen_own_server_that_cannot_be_listed_is_answered_unlisted_with_its
     );
 }
 
+/// A server stored with more headers than are sent: its listing and its call
+/// answer the person which server it is and what to change, and nothing is
+/// dialled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_server_stored_past_the_size_is_named_to_its_person_and_not_dialled() {
+    use crate::domain::own_mcp::OwnMcpListing;
+
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    h.service.admit_own_servers(CONTEXT);
+    let mut owner = store_acme(&vault, &h.tenant, USER, "whoami").await;
+    let apply: Vec<_> = (0..17)
+        .map(|n| json!({"header": format!("X-Part-{n}"), "value": "{{token}}"}))
+        .collect();
+    owner.metadata.credential_template =
+        Some(serde_json::from_value(json!({ "apply": apply })).unwrap());
+    vault.bindings.save(&owner).await.unwrap();
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
+        .await;
+    let meta = json!({ "contexts": { "acme": owner.id.0.to_string() } });
+    let sentence = format!("The server '{USER}'s Acme' (acme) was not called: The template places 17 headers and query parameters, and at most 16 are sent; take out the ones the server does not need. Change it on the server's page in the Vault.");
+
+    let answered = h
+        .listing_with_meta(&token, Some(meta.clone()), "own-past-the-size")
+        .await
+        .expect("the conversation's listing answers");
+    let unlisted: Vec<_> = answered
+        .unlisted
+        .iter()
+        .map(|u| (u.server.as_str(), u.code.as_str(), u.message.as_str()))
+        .collect();
+    assert_eq!(unlisted, vec![("acme", "CONFLICT", sentence.as_str())]);
+
+    let refusal = h
+        .route_with_meta(&token, "acme.whoami", Some(meta))
+        .await
+        .expect_err("a server past the size was called")
+        .refusal();
+    assert_eq!(refusal.code, "CONFLICT");
+    assert_eq!(refusal.message, sentence);
+    assert!(own_server_listings(&stub).is_empty());
+    assert!(stub.received.lock().unwrap().tools.is_empty());
+}
+
 /// AEGIS ADR-137 R6, R8, Zaru ADR-0085 W3 (Zaru conversations 028bd229 and
 /// 0811e115, 2026-12-05 19:21Z and 19:37Z, context7 and Stripe chosen in a
 /// team workspace): a chosen own server whose binding this session cannot

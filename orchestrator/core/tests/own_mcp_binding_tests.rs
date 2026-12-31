@@ -1114,3 +1114,148 @@ async fn a_label_edit_changes_no_family_and_dials_nothing() {
     assert_eq!(edited.provider, binding.provider);
     assert_eq!(vault.listing.calls.load(Ordering::SeqCst), dialled);
 }
+
+// ------------------------------------------------------------------------
+// The size of an own server's credential.
+
+/// A template of `count` headers, each holding the secret's `token`.
+fn template_of(count: usize) -> CredentialTemplate {
+    let apply: Vec<_> = (0..count)
+        .map(|n| serde_json::json!({"header": format!("X-Part-{n}"), "value": "{{token}}"}))
+        .collect();
+    serde_json::from_value(serde_json::json!({ "apply": apply })).unwrap()
+}
+
+fn templated(count: usize) -> StoreOwnMcpServer {
+    let mut secret = serde_json::Map::new();
+    secret.insert("token".to_string(), serde_json::json!("sekret"));
+    StoreOwnMcpServer {
+        token: None,
+        template: Some(template_of(count)),
+        secret: Some(secret),
+        ..personal(ALICE, "acme", None)
+    }
+}
+
+#[tokio::test]
+async fn a_template_of_seventeen_headers_is_neither_listed_nor_stored() {
+    let vault = vault();
+    let err = vault
+        .service
+        .store_own_mcp_server(templated(17))
+        .await
+        .expect_err("seventeen headers were stored");
+    assert!(
+        err.sentence()
+            .starts_with("The template places 17 headers and query parameters"),
+        "{}",
+        err.sentence()
+    );
+    assert_eq!(vault.listing.calls.load(Ordering::SeqCst), 0);
+    assert!(vault.bindings.0.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_replaced_token_past_the_size_is_neither_listed_nor_kept() {
+    let vault = vault();
+    let binding = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("stored");
+    let dialled = vault.listing.calls.load(Ordering::SeqCst);
+    let err = vault
+        .service
+        .rotate_credential(
+            &alice(),
+            &binding.id,
+            SensitiveString::new("s".repeat(16 * 1024)),
+        )
+        .await
+        .expect_err("a token past the size was kept");
+    assert!(
+        err.to_string().starts_with("Paste the token the server gave you"),
+        "{err}"
+    );
+    assert_eq!(vault.listing.calls.load(Ordering::SeqCst), dialled);
+    assert_eq!(stored_value(&vault, binding.id).await, "sekret");
+}
+
+/// A server stored before the size was held: its use is refused with its
+/// name and what to change, it stays stored, and a smaller template mends it.
+#[tokio::test]
+async fn a_stored_server_past_the_size_is_named_kept_and_mended_by_an_edit() {
+    let vault = vault();
+    let mut binding = vault
+        .service
+        .store_own_mcp_server(templated(1))
+        .await
+        .expect("stored");
+    binding.metadata.credential_template = Some(template_of(17));
+    vault.bindings.save(&binding).await.unwrap();
+    let acme = family(ALICE, "acme");
+
+    let err = vault
+        .service
+        .own_mcp_handover(&tenant_of(ALICE), ALICE, &acme, None)
+        .await
+        .expect_err("seventeen headers were handed over");
+    let refusal = err
+        .downcast_ref::<OwnMcpRefusal>()
+        .expect("the refusal is one a person reads");
+    assert_eq!(
+        refusal.sentence(),
+        format!("The server 'Notes' ({acme}) was not called: The template places 17 headers and query parameters, and at most 16 are sent; take out the ones the server does not need. Change it on the server's page in the Vault.")
+    );
+    assert!(vault
+        .bindings
+        .find_by_id(&binding.id)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(stored_value(&vault, binding.id).await.contains("sekret"));
+
+    vault
+        .service
+        .update_own_mcp_server(
+            &alice(),
+            &binding.id,
+            UpdateOwnMcpServer {
+                template: Some(template_of(2)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a smaller template is kept");
+    let handover = vault
+        .service
+        .own_mcp_handover(&tenant_of(ALICE), ALICE, &acme, None)
+        .await
+        .unwrap()
+        .expect("the mended server is handed over");
+    assert_eq!(handover.headers.len(), 2);
+
+    // Sixteen headers are as many as are sent, but these are too long in all.
+    let apply: Vec<_> = (0..16)
+        .map(|n| {
+            serde_json::json!({
+                "header": format!("X-Part-{n}"),
+                "value": format!("{}{{{{token}}}}", "p".repeat(2 * 1024)),
+            })
+        })
+        .collect();
+    binding.metadata.credential_template =
+        Some(serde_json::from_value(serde_json::json!({ "apply": apply })).unwrap());
+    vault.bindings.save(&binding).await.unwrap();
+    let err = vault
+        .service
+        .own_mcp_handover(&tenant_of(ALICE), ALICE, &acme, None)
+        .await
+        .expect_err("more than the total was handed over");
+    assert_eq!(
+        err.downcast_ref::<OwnMcpRefusal>()
+            .expect("the refusal is one a person reads")
+            .sentence(),
+        format!("The server 'Notes' ({acme}) was not called: The template's headers and query parameters are, with the address, longer than 32768 bytes, the most that is sent; take out the ones the server does not need, or use a shorter secret. Change it on the server's page in the Vault.")
+    );
+}

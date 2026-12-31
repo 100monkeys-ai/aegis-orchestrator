@@ -515,9 +515,7 @@ impl ToolInvocationService {
                 crate::domain::own_mcp::binding_required_sentence(family),
                 None,
             )),
-            Err(e) => Err(SealSessionError::InternalError(format!(
-                "resolving the server '{tool_name}' failed: {e}"
-            ))),
+            Err(e) => Err(super::gateway::own_server_unresolved(tool_name, &e)),
         }
     }
 
@@ -2695,9 +2693,7 @@ impl ToolInvocationService {
                         }
                         Ok(some) => some,
                         Err(e) => {
-                            return Err(SealSessionError::InternalError(format!(
-                                "resolving the server '{tool_name}' failed: {e}"
-                            )));
+                            return Err(super::gateway::own_server_unresolved(&tool_name, &e));
                         }
                     }
                 }

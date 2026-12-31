@@ -109,6 +109,17 @@ impl OwnMcpRefusal {
             Self::Unavailable => UNAVAILABLE.to_string(),
         }
     }
+
+    /// The refusal of a stored server's credential when it is used, which
+    /// names the server and where its person changes it.
+    pub fn of_stored_server(self, label: &str, family: &str) -> Self {
+        match self {
+            Self::Unprocessable(sentence) => Self::Unprocessable(format!(
+                "The server '{label}' ({family}) was not called: {sentence} Change it on the server's page in the Vault."
+            )),
+            other => other,
+        }
+    }
 }
 
 impl std::fmt::Display for OwnMcpRefusal {
@@ -143,6 +154,59 @@ pub fn gateway_unreachable(stage: OwnMcpStage) -> String {
 
 pub const EMPTY_TOKEN: &str =
     "Paste the token the server gave you; a server that needs no token cannot be added yet.";
+
+/// The most headers and query parameters a template places. Known servers ask
+/// for one to four.
+pub const MAX_PLACEMENTS: usize = 16;
+
+/// The longest name of a placement, in bytes.
+pub const MAX_PLACEMENT_NAME_BYTES: usize = 256;
+
+/// The longest value of one header or query parameter once the secret is
+/// placed, in bytes. Web servers commonly take 8 KiB to 16 KiB in one header
+/// line. The SEAL gateway holds a handed call to the same sizes.
+pub const MAX_PLACED_VALUE_BYTES: usize = 16 * 1024;
+
+/// The most bytes one call hands over in all: the names and values of its
+/// headers, and the address with the template's query parameters. The SEAL
+/// gateway holds a call to the same total.
+pub const MAX_HANDED_TOTAL_BYTES: usize = 32 * 1024;
+
+/// Holds `headers` and `dial_url`, the address the gateway dials, to
+/// [`MAX_HANDED_TOTAL_BYTES`]. One token and an address cannot reach it.
+pub fn check_handed_total(
+    headers: &[(String, String)],
+    dial_url: &str,
+) -> Result<(), OwnMcpRefusal> {
+    let in_headers: usize = headers
+        .iter()
+        .map(|(name, value)| name.len() + value.len())
+        .sum();
+    if in_headers + dial_url.len() > MAX_HANDED_TOTAL_BYTES {
+        return Err(OwnMcpRefusal::Unprocessable(format!(
+            "The template's headers and query parameters are, with the address, longer than {MAX_HANDED_TOTAL_BYTES} bytes, the most that is sent; take out the ones the server does not need, or use a shorter secret."
+        )));
+    }
+    Ok(())
+}
+
+fn too_many_placements_refusal(count: usize) -> String {
+    format!(
+        "The template places {count} headers and query parameters, and at most {MAX_PLACEMENTS} are sent; take out the ones the server does not need."
+    )
+}
+
+fn placed_value_refusal(name: &str) -> String {
+    format!(
+        "The template's value for '{name}' is longer than {MAX_PLACED_VALUE_BYTES} bytes, the most that is sent; use a shorter pattern or secret."
+    )
+}
+
+fn token_size_refusal() -> String {
+    format!(
+        "Paste the token the server gave you, and nothing else; at most {MAX_PLACED_VALUE_BYTES} bytes are sent, 'Bearer ' included."
+    )
+}
 
 pub const EMPTY_LABEL: &str = "Give the server a label you will recognise in the context list.";
 
@@ -378,7 +442,7 @@ pub fn prepare_own_mcp(
             }
             (
                 SensitiveString::new(token),
-                vec![("Authorization".to_string(), format!("Bearer {token}"))],
+                vec![bearer_header(token)?],
                 Vec::new(),
                 None,
             )
@@ -405,7 +469,7 @@ pub fn prepare_own_mcp(
         }
     };
 
-    Ok(PreparedOwnMcp {
+    let prepared = PreparedOwnMcp {
         name: name.to_string(),
         label: label.to_string(),
         url: url.to_string(),
@@ -414,7 +478,9 @@ pub fn prepare_own_mcp(
         headers,
         query,
         template: stored_template,
-    })
+    };
+    check_handed_total(&prepared.headers, &prepared.dial_url())?;
+    Ok(prepared)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -476,19 +542,35 @@ fn string_secret(secret: &Map<String, Value>) -> Result<BTreeMap<String, String>
 /// the secret JSON.
 pub type SubstitutedCredential = (Vec<(String, String)>, Vec<(String, String)>);
 
+/// The header of a server whose credential is one token.
+pub fn bearer_header(token: &str) -> Result<(String, String), OwnMcpRefusal> {
+    let value = format!("Bearer {token}");
+    if value.len() > MAX_PLACED_VALUE_BYTES {
+        return Err(OwnMcpRefusal::Unprocessable(token_size_refusal()));
+    }
+    Ok(("Authorization".to_string(), value))
+}
+
 /// Substitute `{{key}}` with the secret's text for that key. No other
-/// substitution. The JSON object itself is not a header value.
+/// substitution. The JSON object itself is not a header value. Held to
+/// [`MAX_PLACEMENTS`], [`MAX_PLACEMENT_NAME_BYTES`] and
+/// [`MAX_PLACED_VALUE_BYTES`], for a server being stored and for a stored one.
 pub fn substitute(
     template: &CredentialTemplate,
     secret: &BTreeMap<String, String>,
 ) -> Result<SubstitutedCredential, OwnMcpRefusal> {
+    if template.apply.len() > MAX_PLACEMENTS {
+        return Err(OwnMcpRefusal::Unprocessable(too_many_placements_refusal(
+            template.apply.len(),
+        )));
+    }
     let mut headers = Vec::new();
     let mut query = Vec::new();
     for placement in &template.apply {
-        let value = apply_pattern(&placement.value, secret)?;
         match (&placement.header, &placement.query) {
             (Some(name), None) => {
                 check_field_name(name)?;
+                let value = apply_pattern(name, &placement.value, secret)?;
                 if value.chars().any(|c| c == '\r' || c == '\n') {
                     return Err(OwnMcpRefusal::Unprocessable(
                         "A header value must not contain a line break.".to_string(),
@@ -498,6 +580,7 @@ pub fn substitute(
             }
             (None, Some(name)) => {
                 check_field_name(name)?;
+                let value = apply_pattern(name, &placement.value, secret)?;
                 query.push((name.clone(), value));
             }
             _ => {
@@ -517,10 +600,19 @@ fn check_field_name(name: &str) -> Result<(), OwnMcpRefusal> {
             "A template placement's name must be a single token.".to_string(),
         ));
     }
+    if name.len() > MAX_PLACEMENT_NAME_BYTES {
+        return Err(OwnMcpRefusal::Unprocessable(format!(
+            "A template placement's name is longer than {MAX_PLACEMENT_NAME_BYTES} bytes; use the header or query parameter the server documents."
+        )));
+    }
     Ok(())
 }
 
+/// `pattern` with the secret placed, for the placement `name`. It stops at
+/// the first byte past [`MAX_PLACED_VALUE_BYTES`], so a pattern that places a
+/// key many times is not built whole.
 fn apply_pattern(
+    name: &str,
     pattern: &str,
     secret: &BTreeMap<String, String>,
 ) -> Result<String, OwnMcpRefusal> {
@@ -550,6 +642,9 @@ fn apply_pattern(
             let ch = pattern[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
+        }
+        if out.len() > MAX_PLACED_VALUE_BYTES {
+            return Err(OwnMcpRefusal::Unprocessable(placed_value_refusal(name)));
         }
     }
     Ok(out)
@@ -823,6 +918,152 @@ mod tests {
             err.sentence(),
             "The template places '{{api_key}}', and the secret has no such key.",
             "the refusal printed the placeholder's pattern, not the key the template places"
+        );
+    }
+
+    fn header(name: &str, value: &str) -> CredentialPlacement {
+        CredentialPlacement {
+            header: Some(name.to_string()),
+            query: None,
+            value: value.to_string(),
+        }
+    }
+
+    fn prepare_with(
+        apply: Vec<CredentialPlacement>,
+        token: &str,
+    ) -> Result<PreparedOwnMcp, OwnMcpRefusal> {
+        let secret = json!({ "token": token }).as_object().unwrap().clone();
+        prepare_own_mcp(
+            "linear",
+            "Work",
+            "https://mcp.example.com/mcp",
+            None,
+            Some(&CredentialTemplate { apply }),
+            Some(&secret),
+            &reserved(),
+        )
+    }
+
+    #[test]
+    fn a_template_places_up_to_sixteen_headers_and_query_parameters() {
+        let mut apply: Vec<_> = (0..15)
+            .map(|n| header(&format!("X-Part-{n}"), "{{token}}"))
+            .collect();
+        apply.push(CredentialPlacement {
+            header: None,
+            query: Some("team".to_string()),
+            value: "{{token}}".to_string(),
+        });
+        let prepared = prepare_with(apply.clone(), "sekret").expect("sixteen are kept");
+        assert_eq!(prepared.headers.len() + prepared.query.len(), 16);
+
+        apply.push(header("X-Part-15", "{{token}}"));
+        assert_eq!(
+            prepare_with(apply, "sekret").unwrap_err().sentence(),
+            "The template places 17 headers and query parameters, and at most 16 are sent; take out the ones the server does not need."
+        );
+    }
+
+    #[test]
+    fn a_placed_value_is_at_most_16_kib() {
+        let longest = "s".repeat(16 * 1024);
+        let prepared = prepare_with(vec![header("X-Api-Key", "{{token}}")], &longest)
+            .expect("a value of 16 KiB is kept");
+        assert_eq!(prepared.headers[0].1, longest);
+
+        let refusal = "The template's value for 'X-Api-Key' is longer than 16384 bytes, the most that is sent; use a shorter pattern or secret.";
+        let too_long = "s".repeat(16 * 1024 + 1);
+        assert_eq!(
+            prepare_with(vec![header("X-Api-Key", "{{token}}")], &too_long)
+                .unwrap_err()
+                .sentence(),
+            refusal
+        );
+        // The pattern counts too, and so does a key it places many times.
+        for pattern in [
+            format!("{}{{{{token}}}}", "p".repeat(16 * 1024)),
+            "{{token}}".repeat(100),
+        ] {
+            assert_eq!(
+                prepare_with(vec![header("X-Api-Key", &pattern)], &"s".repeat(1024))
+                    .unwrap_err()
+                    .sentence(),
+                refusal
+            );
+        }
+    }
+
+    #[test]
+    fn a_placements_name_is_at_most_256_bytes() {
+        prepare_with(vec![header(&"N".repeat(256), "{{token}}")], "sekret")
+            .expect("a name of 256 bytes is kept");
+        assert_eq!(
+            prepare_with(vec![header(&"N".repeat(257), "{{token}}")], "sekret")
+                .unwrap_err()
+                .sentence(),
+            "A template placement's name is longer than 256 bytes; use the header or query parameter the server documents."
+        );
+    }
+
+    #[test]
+    fn a_token_is_held_to_the_same_size_as_a_placed_value() {
+        let longest = "s".repeat(16 * 1024 - "Bearer ".len());
+        let prepared = prepare("linear", "Work", "https://mcp.example.com/mcp", Some(&longest))
+            .expect("a bearer header of 16 KiB is kept");
+        assert_eq!(prepared.headers[0].1.len(), 16 * 1024);
+
+        let too_long = format!("{longest}s");
+        assert_eq!(
+            prepare("linear", "Work", "https://mcp.example.com/mcp", Some(&too_long))
+                .unwrap_err()
+                .sentence(),
+            "Paste the token the server gave you, and nothing else; at most 16384 bytes are sent, 'Bearer ' included."
+        );
+    }
+
+    #[test]
+    fn the_address_and_what_a_template_places_are_at_most_32_kib_in_all() {
+        let refusal = "The template's headers and query parameters are, with the address, longer than 32768 bytes, the most that is sent; take out the ones the server does not need, or use a shorter secret.";
+        let longest = "s".repeat(16 * 1024);
+        let known = "https://mcp.example.com/mcp".len() + "X-A".len() + longest.len() + "X-B".len();
+        let two = |rest: usize| {
+            vec![
+                header("X-A", "{{token}}"),
+                header("X-B", &"p".repeat(rest)),
+            ]
+        };
+        prepare_with(two(32 * 1024 - known), &longest).expect("32 KiB in all is kept");
+        assert_eq!(
+            prepare_with(two(32 * 1024 - known + 1), &longest)
+                .unwrap_err()
+                .sentence(),
+            refusal
+        );
+
+        // No header is near its own limit here.
+        let many = (0..16)
+            .map(|n| header(&format!("X-Part-{n}"), "{{token}}"))
+            .collect();
+        assert_eq!(
+            prepare_with(many, &"s".repeat(2 * 1024))
+                .unwrap_err()
+                .sentence(),
+            refusal
+        );
+
+        // A query parameter counts as the address carries it: each `%` is
+        // three bytes there.
+        let query = vec![CredentialPlacement {
+            header: None,
+            query: Some("key".to_string()),
+            value: "{{token}}".to_string(),
+        }];
+        assert_eq!(
+            prepare_with(query, &"%".repeat(11 * 1024))
+                .unwrap_err()
+                .sentence(),
+            refusal
         );
     }
 }

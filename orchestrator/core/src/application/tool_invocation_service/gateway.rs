@@ -97,6 +97,19 @@ pub(super) fn binding_required_needing(
         .answered(CallerAnswer::CredentialBindingRequired { message }.needing(needs))
 }
 
+/// The error of an own server, or of its tool, `name` whose credential could
+/// not be made ready. A refusal of what its person stored is theirs to read
+/// and to change; any other failure is internal.
+pub(super) fn own_server_unresolved(name: &str, error: &anyhow::Error) -> SealSessionError {
+    match error.downcast_ref::<crate::domain::own_mcp::OwnMcpRefusal>() {
+        Some(refusal) => SealSessionError::NotFound(refusal.sentence())
+            .answered(CallerAnswer::Conflict(refusal.sentence())),
+        None => SealSessionError::InternalError(format!(
+            "resolving the server '{name}' failed: {error}"
+        )),
+    }
+}
+
 /// Connect timeout for SEAL Tooling Gateway gRPC connections.
 ///
 /// Built-in tool dispatch must not hang waiting for the SEAL Tooling Gateway
@@ -1862,7 +1875,7 @@ impl ToolInvocationService {
                         answer.unlisted.push(unlisted_server(
                             server,
                             &id,
-                            &SealSessionError::InternalError(e.to_string()),
+                            &own_server_unresolved(server, &e),
                         ));
                         continue;
                     }
