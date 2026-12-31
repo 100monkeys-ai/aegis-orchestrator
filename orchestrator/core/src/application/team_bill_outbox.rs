@@ -12,6 +12,10 @@
 //! keeps the row and retries it after the backoff of
 //! [`super::vault_delete_outbox`].
 //!
+//! Stripe's own event of a subscription owes the same bill when it shows a
+//! seat line that is not what the team's members make it
+//! ([`TeamBillQueue::owe`]): a quantity edited at Stripe is put back.
+//!
 //! A team that is gone is billed nothing more: its own subscription is
 //! cancelled, and its owner's seats are lowered to what their other teams
 //! use.
@@ -26,7 +30,7 @@ use uuid::Uuid;
 
 use crate::application::billing_service::BillingService;
 use crate::application::vault_delete_outbox::{backoff, CLAIM_LEASE};
-use crate::domain::team::{MembershipRepository, TeamRepository};
+use crate::domain::team::{MembershipRepository, TeamId, TeamRepository};
 use crate::domain::tenant::TenantId;
 
 /// The most teams one drain bills. With [`BILL_TIMEOUT`] it ends well within
@@ -63,6 +67,11 @@ pub trait TeamBillQueue: Send + Sync {
     async fn complete(&self, id: Uuid) -> anyhow::Result<()>;
     /// Not done: kept, released, and due again at `next`.
     async fn retry_later(&self, id: Uuid, error: &str, next: DateTime<Utc>) -> anyhow::Result<()>;
+    /// Owe the bill of `team` apart from a change of its members: Stripe
+    /// holds another number of seats than they make. As a change owes it:
+    /// one row for a team, and none while it has no running Stripe
+    /// subscription.
+    async fn owe(&self, team: &TeamId) -> anyhow::Result<()>;
 }
 
 /// What one drain did.

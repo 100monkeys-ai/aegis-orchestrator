@@ -26,6 +26,7 @@ use stripe::StripeRequest;
 use tracing::{error, info, warn};
 
 use aegis_orchestrator_core::application::person_tier::paid_tier_of_team;
+use aegis_orchestrator_core::application::team_bill_outbox::TeamBillQueue;
 use aegis_orchestrator_core::application::tenant_provisioning::ProvisioningError;
 use aegis_orchestrator_core::domain::billing::{
     SubscriptionStatus, SubscriptionTerms, TenantSubscription,
@@ -38,6 +39,7 @@ use aegis_orchestrator_core::domain::team::{
 };
 use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::infrastructure::iam::keycloak_admin_client::KeycloakAdminError;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_team_bill_queue::PgTeamBillQueue;
 use aegis_orchestrator_core::infrastructure::repositories::BillingRepository;
 
 use stripe_billing::billing_portal_session::CreateBillingPortalSession;
@@ -979,6 +981,14 @@ async fn seats_after_subscription_update(
         .await
         .map_err(Unfinished::at("counting a team's members"))?;
     Ok((members, Some(team.id)))
+}
+
+/// Whether the seat line Stripe reports in `obj` is another than a team's
+/// `members` make on a plan of `tier` (ADR-111, DEC-111 clause 4). A plan
+/// that includes no seats sells none, so its line is never another.
+fn seat_line_differs(obj: &serde_json::Value, tier: &str, members: u32) -> bool {
+    let included = included_seats_for_tier(tier);
+    included > 0 && seats_paid_for(obj, tier) != members.max(included)
 }
 
 /// The tier a `customer.subscription.updated` payload leaves the tenant on
@@ -3514,6 +3524,8 @@ struct StripeEvents<'a> {
     rows: &'a dyn BillingRepository,
     teams: Option<&'a dyn TeamRepository>,
     memberships: Option<&'a dyn MembershipRepository>,
+    /// Where a team's bill is owed; `None` on a node with no database.
+    bills: Option<&'a dyn TeamBillQueue>,
     event_bus: &'a Arc<aegis_orchestrator_core::infrastructure::event_bus::EventBus>,
     follows: &'a dyn PlanFollows,
 }
@@ -3562,12 +3574,15 @@ async fn settle_event(
         return Err(not_set_up("this node has no Stripe key"));
     };
 
+    let bills = state.db_pool.clone().map(PgTeamBillQueue::new);
+
     let _turn = ONE_EVENT_AT_A_TIME.lock().await;
     let events = StripeEvents {
         stripe: &stripe,
         rows,
         teams: state.team_repo.as_deref(),
         memberships: state.membership_repo.as_deref(),
+        bills: bills.as_ref().map(|queue| queue as &dyn TeamBillQueue),
         event_bus: &state.event_bus,
         follows: state,
     };
@@ -4189,6 +4204,18 @@ async fn handle_subscription_changed(
                 },
             );
         }
+    }
+
+    // A team's seat line that Stripe holds otherwise than its members make
+    // it, edited in the dashboard for one, is put back: the bill is owed
+    // here and sent by the drain, as after a join (DEC-111 clause 4). The
+    // event that follows finds the line as it should be and owes nothing.
+    let edited = seat_line_differs(obj, tier_to_str(&tier), new_seats_u32);
+    if let (Some(team_id), Some(bills), true) = (team_id, events.bills, edited) {
+        bills
+            .owe(&team_id)
+            .await
+            .map_err(Unfinished::at("owing a team's bill"))?;
     }
 
     // ── Seat add-on tier migration ─────────────────────────────────────────

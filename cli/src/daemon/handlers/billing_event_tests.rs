@@ -6,6 +6,8 @@
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Mutex;
 
+use aegis_orchestrator_core::application::team_bill_outbox::PendingTeamBill;
+use aegis_orchestrator_core::domain::team::{Membership, MembershipRole, Team};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
 use serde_json::Value;
@@ -16,6 +18,7 @@ use crate::daemon::handlers::payment_notice::{PaymentNotice, PaymentNoticeKind};
 use crate::daemon::handlers::stripe_stand_in::{
     line, list, price, subscription, with, Answer, StripeStandIn, PERIOD_END,
 };
+use crate::daemon::handlers::test_support::{Memberships, Teams};
 
 const PERSON: &str = "d7f81700-35d3-49b6-b237-c391ccc19035";
 const TENANT: &str = "u-d7f8170035d349b6b237c391ccc19035";
@@ -113,6 +116,7 @@ impl Core {
             rows: &self.rows,
             teams: None,
             memberships: None,
+            bills: None,
             event_bus: &self.bus,
             follows: &self.reached,
         };
@@ -532,6 +536,95 @@ async fn an_event_that_can_never_be_stored_is_not_asked_for_again() {
         core.receives(event).await.expect("finished");
         assert!(core.row().await.is_none(), "{event}");
         assert!(core.reached().is_empty(), "{event}");
+    }
+}
+
+/// The bills events owe, in place of the queue.
+#[derive(Default)]
+struct Owed(Mutex<Vec<TeamId>>);
+
+#[async_trait::async_trait]
+impl TeamBillQueue for Owed {
+    async fn claim(
+        &self,
+        _: &str,
+        _: i64,
+        _: std::time::Duration,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<PendingTeamBill>> {
+        Ok(Vec::new())
+    }
+    async fn complete(&self, _: uuid::Uuid) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn retry_later(
+        &self,
+        _: uuid::Uuid,
+        _: &str,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn owe(&self, team: &TeamId) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push(*team);
+        Ok(())
+    }
+}
+
+/// A team of seven has a Business plan of its own, which includes five seats.
+/// A seat line that Stripe holds otherwise than the members make it, edited
+/// in the dashboard or taken away, owes the bill that puts it back: by the
+/// event itself, not only at the next join. A line that is as the members
+/// make it owes nothing, and neither does a person's, who pays for the seats
+/// they chose (aa ITEM-32).
+#[tokio::test]
+async fn a_seat_line_edited_at_stripe_owes_the_bill_that_puts_it_back() {
+    use SubscriptionStatus::Active;
+    let team = Team::provision("Acme".into(), "owner-1".into(), TenantTier::Business).unwrap();
+    let members: Vec<_> = (1..=7)
+        .map(|n| Membership::new_active(team.id, format!("kc-{n}"), MembershipRole::Member))
+        .collect();
+    let seats = |extra: Option<u64>| {
+        let base = price("base", "business", "month", 9_900);
+        let mut lines = vec![line("si_base", base, 1)];
+        if let Some(quantity) = extra {
+            let seat = price("seat", "business", "month", 1_500);
+            lines.push(line("si_seat", seat, quantity));
+        }
+        subscription(lines)
+    };
+    let of_team = team.tenant_id.as_str();
+    for (payer, extra, owes) in [
+        (of_team, Some(2), false),
+        (of_team, Some(4), true),
+        (of_team, None, true),
+        (TENANT, Some(4), false),
+    ] {
+        let case = format!("{payer} {extra:?}");
+        let mut core = Core::keeping("sub_1", TenantTier::Business, Active).await;
+        let mut row = core.row().await.expect("the row");
+        row.tenant_id = TenantId::from_string(payer).unwrap();
+        row.user_sub = None;
+        core.rows = InMemoryBillingRepo::default();
+        core.rows.insert(row);
+        core.stripe.answers(READ, Answer::ok(seats(extra)));
+        let teams = Teams(vec![team.clone()]);
+        let memberships = Memberships(members.clone());
+        let owed = Owed::default();
+        let events = StripeEvents {
+            stripe: &core.stripe.client,
+            rows: &core.rows,
+            teams: Some(&teams),
+            memberships: Some(&memberships),
+            bills: Some(&owed),
+            event_bus: &core.bus,
+            follows: &core.reached,
+        };
+
+        events.settle(UPDATED, "sub_1").await.expect("finished");
+
+        let expected: Vec<TeamId> = owes.then_some(team.id).into_iter().collect();
+        assert_eq!(*owed.0.lock().unwrap(), expected, "{case}");
     }
 }
 

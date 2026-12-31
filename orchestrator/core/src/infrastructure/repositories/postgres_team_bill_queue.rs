@@ -156,4 +156,12 @@ impl TeamBillQueue for PgTeamBillQueue {
             .await?;
         Ok(())
     }
+
+    async fn owe(&self, team: &TeamId) -> anyhow::Result<()> {
+        sqlx::query(ENQUEUE_SQL)
+            .bind(team.0)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
