@@ -436,6 +436,22 @@ pub(crate) fn create_router(
         reader: app_state.run_steps.clone(),
     }));
 
+    // A team's repositories whose person is no longer a member, for its
+    // owner and admins (AEGIS ADR-136, second Update of 2026-12-30), over
+    // their own narrow state.
+    let router = router.merge(
+        crate::daemon::handlers::git_left_behind::git_left_behind_router(
+            crate::daemon::handlers::git_left_behind::GitLeftBehindState {
+                repositories: app_state.git_repo_service.clone().map(|service| {
+                    service
+                        as Arc<
+                            dyn crate::daemon::handlers::git_left_behind::LeftBehindRepositories,
+                        >
+                }),
+            },
+        ),
+    );
+
     // Tool approvals (AEGIS ADR-126 D4): a user answers a gated tool call
     // and manages "always allow". Over their own narrow state: the gate's
     // service and the tool invocation service, which runs an approved call.

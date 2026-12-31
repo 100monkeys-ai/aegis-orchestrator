@@ -48,9 +48,9 @@ use chrono::Utc;
 
 use crate::application::credential_service::{CredentialError, CredentialManagementService};
 use crate::application::git_clone_executor::{
-    clone_credential, credential_secrets, redact_git_output, server_of, strip_remote_user_info,
-    CloneError, GitCloneExecutor, ResolvedCredential, WorkBranchCheckout, GIT_STEP_KILL_AFTER,
-    GIT_STEP_TIMEOUT, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
+    clone_credential, redact_git_output, remote_secrets, said_of_remote, server_of,
+    strip_remote_user_info, CloneError, GitCloneExecutor, ResolvedCredential, WorkBranchCheckout,
+    GIT_STEP_KILL_AFTER, GIT_STEP_TIMEOUT, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
 };
 use crate::application::git_own_repository::{only_for, OwnRepository};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key};
@@ -81,6 +81,9 @@ use crate::domain::volume::{
 };
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::secrets_manager::SecretsManager;
+
+mod left_behind;
+pub use left_behind::{LeftBehindError, LeftBehindRepository};
 
 // ============================================================================
 // Command Types
@@ -326,6 +329,12 @@ pub enum GitRepoError {
     /// any push (AEGIS ADR-141 F8).
     #[error("a run lands only on a branch; '{git_ref}' is not one")]
     NotABranch { git_ref: String },
+
+    /// What was asked was done, as the text held here says, and the
+    /// repository's entry had gone when it was to be stored. Maps to HTTP
+    /// `409 Conflict` and the tool path's Conflict.
+    #[error("{0}, but this repository has since been removed from this workspace.")]
+    DoneThenRemoved(&'static str),
 }
 
 impl From<UserVolumeError> for GitRepoError {
@@ -466,6 +475,10 @@ pub struct GitRepoService {
         Arc<dyn crate::domain::team::TeamRepository>,
         Arc<dyn crate::domain::team::MembershipRepository>,
     )>,
+    /// Keeps on record which run uses a team's repository, and lists and
+    /// removes those whose person is no longer a member. The daemon always
+    /// sets it; absent, none is listed or removed.
+    left_behind_store: Option<Arc<dyn crate::domain::left_behind_repository::LeftBehindStore>>,
     /// Answers an `OAuth2` binding's access token. Absent, a git binding
     /// naming an `OAuth2` credential is refused as not implemented.
     access_tokens: Option<Arc<dyn OAuthAccessTokens>>,
@@ -522,6 +535,7 @@ impl GitRepoService {
             clone_executor,
             secret_manager,
             credential_repo: None,
+            left_behind_store: None,
             team_members: None,
             access_tokens: None,
             person_profiles: None,
@@ -615,6 +629,16 @@ impl GitRepoService {
         memberships: Arc<dyn crate::domain::team::MembershipRepository>,
     ) -> Self {
         self.team_members = Some((teams, memberships));
+        self
+    }
+
+    /// Inject the store that lists and removes a team's repositories whose
+    /// person is no longer a member.
+    pub fn with_left_behind_store(
+        mut self,
+        store: Arc<dyn crate::domain::left_behind_repository::LeftBehindStore>,
+    ) -> Self {
+        self.left_behind_store = Some(store);
         self
     }
 
@@ -823,7 +847,10 @@ impl GitRepoService {
             .ok_or(GitRepoError::BindingNotFound)?;
 
         binding.start_clone();
-        self.repo.save(&binding).await?;
+        // Its entry can have gone since it was read; it is not made again.
+        if !self.repo.begin_step(&binding).await? {
+            return Err(GitRepoError::BindingNotFound);
+        }
         self.drain_and_publish(&mut binding);
 
         let volume = match self
@@ -896,7 +923,7 @@ impl GitRepoService {
             Ok(sha) => {
                 let duration_ms = started.elapsed().as_millis() as u64;
                 binding.complete_clone(sha.clone(), duration_ms);
-                self.repo.save(&binding).await?;
+                self.store_change(&binding).await?;
                 self.drain_and_publish(&mut binding);
                 info!(commit_sha = %sha, duration_ms, "clone completed");
                 Ok(())
@@ -945,7 +972,10 @@ impl GitRepoService {
             .unwrap_or_else(|| "unknown".to_string());
 
         binding.start_refresh();
-        self.repo.save(binding).await?;
+        // As in `clone_repo`.
+        if !self.repo.begin_step(binding).await? {
+            return Err(GitRepoError::BindingNotFound);
+        }
         self.drain_and_publish(binding);
 
         let volume = match self
@@ -1003,7 +1033,7 @@ impl GitRepoService {
             Ok(new_sha) => {
                 let duration_ms = started.elapsed().as_millis() as u64;
                 binding.complete_refresh(old_sha, new_sha.clone(), duration_ms);
-                self.repo.save(binding).await?;
+                self.store_change(binding).await?;
                 self.drain_and_publish(binding);
                 info!(new_commit_sha = %new_sha, duration_ms, "refresh completed");
                 Ok(())
@@ -1355,7 +1385,7 @@ impl GitRepoService {
         let mut binding = self.get_binding(id, tenant_id, owner).await?;
         binding.note = crate::domain::git_repo::checked_note(note.as_deref());
         binding.updated_at = chrono::Utc::now();
-        self.repo.save(&binding).await?;
+        self.store_change(&binding).await?;
         Ok(binding)
     }
 
@@ -1555,7 +1585,7 @@ impl GitRepoService {
             }
             Tree::Volume(volume) => self
                 .clone_executor
-                .commit_ephemeral(&volume, message, author_name, author_email)
+                .commit_ephemeral(&binding, &volume, message, author_name, author_email)
                 .await
                 .map_err(step_error)?
                 .ok_or(GitRepoError::NothingToCommit)?,
@@ -1566,8 +1596,7 @@ impl GitRepoService {
             commit_sha: commit_sha.clone(),
             committed_at: Utc::now(),
         });
-        self.repo.save(&binding).await?;
-        self.drain_and_publish(&mut binding);
+        self.store_done(&mut binding, "The commit was made").await?;
 
         info!(%commit_sha, "commit created on canvas git binding");
         Ok(commit_sha)
@@ -1694,8 +1723,8 @@ impl GitRepoService {
                 pushed_at: now,
             });
         }
-        self.repo.save(&binding).await?;
-        self.drain_and_publish(&mut binding);
+        self.store_done(&mut binding, "The branch was landed")
+            .await?;
         info!(%commit_sha, git_ref = %git_ref, "a run's work branch landed on its binding's ref");
         let remote_url = crate::domain::secrets::RedactedUrl::new(binding.repo_url.expose())
             .as_str()
@@ -1731,7 +1760,7 @@ impl GitRepoService {
             }
             Tree::Volume(volume) => self
                 .clone_executor
-                .head_and_status_ephemeral(&volume)
+                .head_and_status_ephemeral(&binding, &volume)
                 .await
                 .map_err(step_error)?,
         };
@@ -1810,8 +1839,8 @@ impl GitRepoService {
             ref_name: resolved_ref.clone(),
             pushed_at: Utc::now(),
         });
-        self.repo.save(&binding).await?;
-        self.drain_and_publish(&mut binding);
+        self.store_done(&mut binding, "The branch was pushed")
+            .await?;
 
         info!("push completed on canvas git binding");
         let remote_url = crate::domain::secrets::RedactedUrl::new(binding.repo_url.expose())
@@ -1849,7 +1878,7 @@ impl GitRepoService {
             }
             Tree::Volume(volume) => self
                 .clone_executor
-                .diff_ephemeral(&volume, staged)
+                .diff_ephemeral(&binding, &volume, staged)
                 .await
                 .map_err(step_error)?,
         };
@@ -2120,10 +2149,35 @@ impl GitRepoService {
             .map_err(|_| GitRepoError::WebhookRejected(NO_WEBHOOKS_NOW.to_string()))
     }
 
+    /// Store a change of `binding`. Its entry can have gone since it was
+    /// read; only [`Self::create_binding`] makes one.
+    async fn store_change(&self, binding: &GitRepoBinding) -> Result<(), GitRepoError> {
+        match self.repo.update(binding).await? {
+            true => Ok(()),
+            false => Err(GitRepoError::BindingNotFound),
+        }
+    }
+
+    /// [`Self::store_change`] after a git step that cannot be taken back,
+    /// and publish what it did. When the entry has gone meanwhile, the
+    /// answer says what was `done`.
+    async fn store_done(
+        &self,
+        binding: &mut GitRepoBinding,
+        done: &'static str,
+    ) -> Result<(), GitRepoError> {
+        let stored = self.repo.update(binding).await?;
+        self.drain_and_publish(binding);
+        match stored {
+            true => Ok(()),
+            false => Err(GitRepoError::DoneThenRemoved(done)),
+        }
+    }
+
     async fn fail(&self, binding: &mut GitRepoBinding, error: String) {
         warn!(binding_id = %binding.id, %error, "marking binding as Failed (clone)");
         binding.fail_clone(error);
-        if let Err(e) = self.repo.save(binding).await {
+        if let Err(e) = self.store_change(binding).await {
             error!(?e, "failed to persist Failed binding state");
         }
         self.drain_and_publish(binding);
@@ -2132,7 +2186,7 @@ impl GitRepoService {
     async fn fail_refresh(&self, binding: &mut GitRepoBinding, error: String) {
         warn!(binding_id = %binding.id, %error, "marking binding as Failed (refresh)");
         binding.fail_refresh(error);
-        if let Err(e) = self.repo.save(binding).await {
+        if let Err(e) = self.store_change(binding).await {
             error!(?e, "failed to persist Failed binding state");
         }
         self.drain_and_publish(binding);
@@ -2821,9 +2875,13 @@ pub struct RunTreeStatus {
 /// The host's page of `branch` for a repository URL that holds no user info
 /// (AEGIS ADR-136 G8b): an `http(s)` URL without `.git`, plus
 /// `/tree/<branch>`; an scp-style or `ssh://` URL becomes
-/// `https://<host>/<path>/tree/<branch>`.
+/// `https://<host>/<path>/tree/<branch>`. The branch is percent-encoded. An
+/// address that is not shown has no page: it is answered as it is.
 pub fn branch_url(remote_url: &str, branch: &str) -> String {
     let url = remote_url.trim();
+    if url == crate::domain::secrets::UNPARSEABLE_URL {
+        return url.to_string();
+    }
     let base = if url.starts_with("https://") || url.starts_with("http://") {
         url.to_string()
     } else if let Some(rest) = url.strip_prefix("ssh://") {
@@ -2842,6 +2900,11 @@ pub fn branch_url(remote_url: &str, branch: &str) -> String {
     };
     let base = base.trim_end_matches('/');
     let base = base.strip_suffix(".git").unwrap_or(base);
+    let branch = branch
+        .split('/')
+        .map(|part| url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("/");
     format!("{base}/tree/{branch}")
 }
 
@@ -3041,6 +3104,7 @@ impl RunRepositories for GitRepoService {
                 }
             }
         }
+        let held: Vec<_> = checked.iter().map(|(binding, _)| binding.id).collect();
         let owner = person.unwrap_or_default();
         // The author is the platform's: any an entry carried is replaced by
         // the person's own, or removed when there is none (G5d).
@@ -3048,6 +3112,12 @@ impl RunRepositories for GitRepoService {
         let mut prepared = Vec::with_capacity(checked.len());
         let mut preparations = Vec::with_capacity(checked.len());
         for ((binding, branch), entry) in checked.into_iter().zip(entries) {
+            // On record before each git step, for the other nodes and for
+            // this one after a restart.
+            if let Err(e) = self.record_hold(tenant_id, run, &held).await {
+                self.give_up_holds(tenant_id, run, &taken).await;
+                return Err(RunRepositoryError::Failed(e));
+            }
             let tree = RunTreePreparation {
                 tree_reset: entry.tree_reset.unwrap_or_default(),
                 purge: entry.purge.clone().unwrap_or_default(),
@@ -3107,7 +3177,7 @@ impl RunRepositories for GitRepoService {
                     });
                 }
                 Err(e) => {
-                    self.release_ids(run, &taken);
+                    self.give_up_holds(tenant_id, run, &taken).await;
                     return Err(RunRepositoryError::Failed(e));
                 }
             }
@@ -3129,6 +3199,13 @@ impl RunRepositories for GitRepoService {
         let checked = self
             .checked_entries(tenant_id, person, run, entries)
             .await?;
+        // Each state of a run mounts again, so each is held to the team and
+        // the membership as they are now.
+        for (binding, _) in &checked {
+            if let Err(e) = self.refuse_unless_usable_now(binding, person).await {
+                return Err(self.refusal_at_mount(tenant_id, person, e).await);
+            }
+        }
         let mut mounts = Vec::with_capacity(checked.len());
         for (binding, _) in &checked {
             self.hold_for_run(binding, run)
@@ -3272,9 +3349,12 @@ fn work_branch_in_dir(
     ssh_host_keys: &[crate::domain::git_host_keys::SshHostKey],
 ) -> Result<WorkBranchCheckout, GitRepoError> {
     let (url, credential) = clone_credential(repo_url.expose(), credential);
-    let secrets = credential_secrets(credential.as_ref());
-    let git = |e: git2::Error| GitRepoError::GitFailed(redact_git_output(e.message(), &secrets));
-    let keys = host_keys_for(&url, ssh_host_keys).map_err(GitRepoError::GitFailed)?;
+    let secrets = remote_secrets(&url, credential.as_ref());
+    let failed = |said: &str| {
+        GitRepoError::GitFailed(said_of_remote(repo_url, redact_git_output(said, &secrets)))
+    };
+    let git = |e: git2::Error| failed(e.message());
+    let keys = host_keys_for(&url, ssh_host_keys).map_err(|m| failed(&m))?;
     let callbacks = || -> Result<_, GitRepoError> {
         let mut callbacks = git2::RemoteCallbacks::new();
         if let Some(keys) = keys.clone() {
@@ -3855,7 +3935,7 @@ pub(crate) fn push_to_remote(
     ssh_host_keys: &[crate::domain::git_host_keys::SshHostKey],
 ) -> Result<String, GitRepoError> {
     let (url, credential) = clone_credential(repo_url.expose(), credential);
-    let secrets = credential_secrets(credential.as_ref());
+    let secrets = remote_secrets(&url, credential.as_ref());
     let pushed = (|| {
         if remote_name != "origin" {
             return Err(GitRepoError::GitFailed(
@@ -3867,7 +3947,9 @@ pub(crate) fn push_to_remote(
     })();
     forget_remote_user_info(target_dir);
     pushed.map_err(|e| match e {
-        GitRepoError::GitFailed(m) => GitRepoError::GitFailed(redact_git_output(&m, &secrets)),
+        GitRepoError::GitFailed(m) => {
+            GitRepoError::GitFailed(said_of_remote(repo_url, redact_git_output(&m, &secrets)))
+        }
         other => other,
     })
 }
@@ -4062,7 +4144,7 @@ pub(crate) fn land_to_remote(
     ssh_host_keys: &[crate::domain::git_host_keys::SshHostKey],
 ) -> Result<String, GitRepoError> {
     let (url, credential) = clone_credential(repo_url.expose(), credential);
-    let secrets = credential_secrets(credential.as_ref());
+    let secrets = remote_secrets(&url, credential.as_ref());
     let landed = (|| {
         let own = OwnRepository::beside(target_dir, &url)
             .map_err(|e| GitRepoError::GitFailed(e.to_string()))?;
@@ -4094,7 +4176,9 @@ pub(crate) fn land_to_remote(
     })();
     forget_remote_user_info(target_dir);
     landed.map_err(|e| match e {
-        GitRepoError::GitFailed(m) => GitRepoError::GitFailed(redact_git_output(&m, &secrets)),
+        GitRepoError::GitFailed(m) => {
+            GitRepoError::GitFailed(said_of_remote(repo_url, redact_git_output(&m, &secrets)))
+        }
         other => other,
     })
 }
@@ -4478,6 +4562,57 @@ mod tests {
                 // fail the regression assertion on this — the point
                 // is that `NotYetImplemented` no longer fires.
             }
+        }
+    }
+
+    /// What git took for the host of an address that can be read as naming two
+    /// is in no error of a push, a landing or a work-branch checkout in this
+    /// process.
+    #[test]
+    fn a_failed_in_process_act_names_no_host_of_an_address_that_names_two() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workdir = tmp.path();
+        let repo = git2::Repository::init_opts(
+            workdir,
+            git2::RepositoryInitOptions::new().initial_head("main"),
+        )
+        .expect("git init");
+        let sig = git2::Signature::now("Tester", "test@aegis.test").unwrap();
+        let empty = repo.treebuilder(None).unwrap().write().unwrap();
+        let empty = repo.find_tree(empty).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "initial", &empty, &[])
+            .unwrap();
+
+        // Nothing listens on port 1.
+        let url = SensitiveUrl::new("http://localhost:1/x@host.example/o/r.git");
+        let main = GitRef::Branch("main".to_string());
+        let tree = RunTreePreparation::default();
+        let pushed = push_to_remote(workdir, &url, "origin", Some("main".into()), None, &[]);
+        let landed = land_to_remote(workdir, &url, "main", "other", None, &[]);
+        let branched = work_branch_in_dir(workdir, &url, &main, "work", &tree, None, &[]);
+        for (act, error) in [
+            ("push", pushed.err()),
+            ("landing", landed.err()),
+            ("branch", branched.err()),
+        ] {
+            let error = error.expect(act).to_string();
+            assert!(!error.contains("localhost"), "{act}: {error}");
+            assert!(error.contains("not shown"), "{act}: {error}");
+        }
+
+        // Nor is an address's query in one.
+        let url = format!("file://{}/none.git?any=mark-1", workdir.display());
+        let url = SensitiveUrl::new(url);
+        let pushed = push_to_remote(workdir, &url, "origin", Some("main".into()), None, &[]);
+        let landed = land_to_remote(workdir, &url, "main", "other", None, &[]);
+        let branched = work_branch_in_dir(workdir, &url, &main, "work", &tree, None, &[]);
+        for (act, error) in [
+            ("push", pushed.err()),
+            ("landing", landed.err()),
+            ("branch", branched.err()),
+        ] {
+            let error = error.expect(act).to_string();
+            assert!(!error.contains("mark-1"), "{act}: {error}");
         }
     }
 

@@ -31,7 +31,7 @@
 use crate::domain::credential::CredentialBindingId;
 use crate::domain::git_host_keys::SshHostKey;
 use crate::domain::repository::RepositoryError;
-use crate::domain::secrets::{RedactedUrl, SensitiveString, SensitiveUrl};
+use crate::domain::secrets::{names_two_hosts, RedactedUrl, SensitiveString, SensitiveUrl};
 use crate::domain::shared_kernel::{TenantId, VolumeId};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -194,6 +194,10 @@ pub enum GitRepoEvent {
         id: GitRepoBindingId,
         volume_id: VolumeId,
         deleted_at: DateTime<Utc>,
+        /// The team's owner or admin who removed it, when it was not its own
+        /// person (AEGIS ADR-136, second and third Update of 2026-12-30).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        removed_by: Option<String>,
     },
     /// Canvas git-write: a commit was created on the bound working tree
     /// (Wave B2 — extends ADR-081 for the Vibe-Code Canvas).
@@ -457,6 +461,16 @@ impl GitRepoBinding {
     /// The associated volume is cascaded by the infrastructure layer's
     /// `ON DELETE CASCADE` and the application service.
     pub fn mark_deleted(&mut self) {
+        self.deleted_by(None);
+    }
+
+    /// [`Self::mark_deleted`], by `manager`, an owner or admin of the
+    /// binding's team, whom the event names.
+    pub fn mark_removed_by(&mut self, manager: &str) {
+        self.deleted_by(Some(manager.to_string()));
+    }
+
+    fn deleted_by(&mut self, removed_by: Option<String>) {
         let now = Utc::now();
         self.status = GitRepoStatus::Deleted;
         self.updated_at = now;
@@ -464,6 +478,7 @@ impl GitRepoBinding {
             id: self.id,
             volume_id: self.volume_id,
             deleted_at: now,
+            removed_by,
         });
     }
 
@@ -603,6 +618,28 @@ pub trait GitRepoBindingRepository: Send + Sync {
     /// for interrupted ([`GitRepoBindingRepository::find_interrupted`]) while
     /// the process running it lives. Answers whether it was in progress.
     async fn renew_lease(&self, id: &GitRepoBindingId) -> Result<bool, RepositoryError>;
+
+    /// Store `binding` as it is now. Unlike
+    /// [`GitRepoBindingRepository::save`] it never makes the binding. Answers
+    /// whether the binding was there.
+    async fn update(&self, binding: &GitRepoBinding) -> Result<bool, RepositoryError> {
+        if self.find_by_id(&binding.id).await?.is_none() {
+            return Ok(false);
+        }
+        self.save(binding).await?;
+        Ok(true)
+    }
+
+    /// Store that `binding`'s clone or refresh begins: its status and the
+    /// time of it. Unlike [`GitRepoBindingRepository::save`] it never makes
+    /// the binding. Answers whether the binding was there.
+    async fn begin_step(&self, binding: &GitRepoBinding) -> Result<bool, RepositoryError> {
+        if self.find_by_id(&binding.id).await?.is_none() {
+            return Ok(false);
+        }
+        self.save(binding).await?;
+        Ok(true)
+    }
 }
 
 /// The bindings whose volume is deleted or in deletion, of all tenants, as
@@ -1161,12 +1198,24 @@ pub fn default_work_branch(run: Uuid) -> String {
 /// - `https://host/path` where `host` is a hostname (not a raw IP address).
 /// - `git@host:path` SSH-style shortcut.
 ///
+/// Either is refused when it can be read as naming two hosts: with an `@`
+/// after a `?`, `#` or `\`, or in the path of an `https://` host without a
+/// dot. So is a host in brackets, which is an IP address.
+///
 /// Rejects all other schemes (`file://`, `ftp://`, `http://`, …) to prevent
 /// SSRF and exfiltration attacks. Also rejects IP-address hosts since allowing
 /// them would bypass the hostname allow-list of downstream policies.
 pub fn validate_repo_url(url: &str) -> Result<(), String> {
     if url.is_empty() {
         return Err("repo URL must not be empty".to_string());
+    }
+
+    if names_two_hosts(url) {
+        return Err(
+            "repo URL must not have an '@' after a '?', '#' or '\\', nor in the path of a host \
+             without a dot; percent-encode them"
+                .to_string(),
+        );
     }
 
     // SSH shortcut form: user@host:path — only `git@` is accepted.
@@ -1177,7 +1226,11 @@ pub fn validate_repo_url(url: &str) -> Result<(), String> {
         if host.is_empty() || path.is_empty() {
             return Err("SSH URL host and path must both be non-empty".to_string());
         }
-        if is_ip_address(host) {
+        if host.contains(['@', '/']) {
+            return Err("SSH URL must be of the form git@host:path".to_string());
+        }
+        // The first ':' of an address in brackets is inside them.
+        if host.contains(['[', ']']) || is_ip_address(host) {
             return Err("IP addresses are not allowed in repo URLs".to_string());
         }
         return Ok(());
@@ -1185,19 +1238,16 @@ pub fn validate_repo_url(url: &str) -> Result<(), String> {
 
     // HTTPS form.
     if let Some(rest) = url.strip_prefix("https://") {
-        // Strip optional userinfo (`user:pass@`) before extracting the host.
-        let after_userinfo = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
-        // Bracketed IPv6 literal per RFC-3986: `[…]` may contain `:` and
-        // must be handled before the generic `/:`-split. Anything else is
-        // a hostname or IPv4 literal where the first `/` or `:` ends it.
-        let host = if let Some(bracket_body) = after_userinfo.strip_prefix('[') {
-            let end = bracket_body
-                .find(']')
-                .ok_or_else(|| "HTTPS URL has unterminated IPv6 bracket".to_string())?;
-            &bracket_body[..end]
-        } else {
-            after_userinfo.split(['/', ':']).next().unwrap_or("")
-        };
+        // The first of these ends the authority, which alone holds the
+        // optional userinfo (`user:pass@`), the host and the port.
+        let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+        let after_userinfo = authority.rsplit('@').next().unwrap_or(authority);
+        // Only an IP address stands in brackets (RFC 3986), in more spellings
+        // than `IpAddr` reads: one with a zone, for example.
+        if after_userinfo.contains(['[', ']']) {
+            return Err("IP addresses are not allowed in repo URLs".to_string());
+        }
+        let host = after_userinfo.split(':').next().unwrap_or("");
         if host.is_empty() {
             return Err("HTTPS URL must have a non-empty host".to_string());
         }
@@ -1224,14 +1274,10 @@ pub fn validate_repo_url(url: &str) -> Result<(), String> {
     })
 }
 
-/// Return `true` if `host` parses as a bare IPv4 or IPv6 address.
-///
-/// IPv6 hosts in URLs are normally wrapped in `[…]` per RFC-3986; we accept
-/// either the wrapped or unwrapped form here because both are hostile for
-/// the purposes of ADR-081's SSRF guard.
+/// Return `true` if `host`, which holds no brackets, parses as a bare IPv4 or
+/// IPv6 address.
 fn is_ip_address(host: &str) -> bool {
-    let stripped = host.trim_start_matches('[').trim_end_matches(']');
-    stripped.parse::<std::net::IpAddr>().is_ok()
+    host.parse::<std::net::IpAddr>().is_ok()
 }
 
 // ============================================================================

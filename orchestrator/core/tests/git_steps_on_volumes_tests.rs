@@ -19,6 +19,7 @@
 //! | Diff, unstaged and staged | `diff_on_a_seaweedfs_volume_shows_unstaged_and_staged_changes` |
 //! | Diff at the output cap | `diff_on_a_seaweedfs_volume_at_the_output_cap_is_refused` |
 //! | Refresh | `refresh_on_a_seaweedfs_volume_fetches_and_checks_out` |
+//! | A refresh that fails | `a_failed_refresh_keeps_no_query_of_the_address` |
 //! | A run's tree reset `hard` (ADR-141 R1) | `a_hard_tree_reset_on_a_volume_removes_ignored_and_untracked_paths` |
 //! | A run's tree reset `list` (ADR-141 R1) | `a_list_tree_reset_on_a_volume_removes_what_the_purge_patterns_match` |
 //! | A run's tree reset `none` (ADR-141 R1) | `no_tree_reset_on_a_volume_keeps_ignored_paths` |
@@ -769,6 +770,31 @@ async fn refresh_on_a_seaweedfs_volume_fetches_and_checks_out() {
     assert!(fx.runner.seen.lock().unwrap().len() >= 2);
 }
 
+/// Neither the answer to a refresh that fails nor the reason stored with the
+/// repository holds the query of its address, which git repeats.
+#[tokio::test]
+async fn a_failed_refresh_keeps_no_query_of_the_address() {
+    let fx = cloned_fixture().await;
+    let mut binding = fx.binding().await;
+    let address = format!("file://{}?any=mark-1", fx.bare.display());
+    binding.repo_url = aegis_orchestrator_core::domain::secrets::SensitiveUrl::new(address);
+    fx.bindings.save(&binding).await.unwrap();
+
+    let refused = fx
+        .service
+        .refresh_repo(&fx.binding_id, &fx.tenant, OWNER)
+        .await
+        .expect_err("there is no repository at that address")
+        .to_string();
+    let GitRepoStatus::Failed { error: stored } = fx.binding().await.status else {
+        panic!("the refresh is not stored as failed");
+    };
+    for said in [refused, stored] {
+        assert!(!said.contains("mark-1"), "{said}");
+        assert!(said.contains("remote.git[REDACTED]"), "{said}");
+    }
+}
+
 /// `storage-faults`, 2026-12-12: the refresh the Zaru UI asked for ran in
 /// its HTTP request, and when the request was given up after 120 s the
 /// refresh was dropped mid-step: the binding stayed `Refreshing` and its
@@ -1033,7 +1059,13 @@ async fn step_networks(network: Option<String>) -> Vec<(String, Option<String>)>
         .await
         .expect("fetch step");
     executor
-        .commit_ephemeral(&volume, "message", "Jane Person", "jane@example.invalid")
+        .commit_ephemeral(
+            &binding,
+            &volume,
+            "message",
+            "Jane Person",
+            "jane@example.invalid",
+        )
         .await
         .expect("commit step");
     executor
@@ -1041,7 +1073,7 @@ async fn step_networks(network: Option<String>) -> Vec<(String, Option<String>)>
         .await
         .expect("push step");
     executor
-        .diff_ephemeral(&volume, false)
+        .diff_ephemeral(&binding, &volume, false)
         .await
         .expect("diff step");
     let seen = runner.seen.lock().unwrap();

@@ -508,6 +508,7 @@ async fn create_session_ephemeral_free_tier_succeeds() {
 
     // Session should be persisted.
     assert!(h.sessions.find_by_id(&session.id).await.unwrap().is_some());
+    assert_eq!(session.person.as_deref(), Some("user-1"));
 }
 
 #[tokio::test]

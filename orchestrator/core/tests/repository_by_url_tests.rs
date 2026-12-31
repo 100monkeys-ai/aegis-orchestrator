@@ -1955,6 +1955,10 @@ async fn a_workflow_start_whose_url_is_refused_prepares_nothing_and_starts_nothi
 #[path = "deny_by_default_orchestrator_2/repository.rs"]
 mod deny_by_default_orchestrator_2;
 
+// A team's repository whose person has gone, with this file's fixture.
+#[path = "team_repositories/left_behind.rs"]
+mod left_behind;
+
 // A repository in a team's workspace, with this file's fixture.
 #[path = "team_repositories/use_in_a_team.rs"]
 mod use_in_a_team;

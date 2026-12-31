@@ -231,7 +231,7 @@ const SENSITIVE_QUERY_PARAMS: &[&str] = &[
 /// What [`redact_url`] prints for a value it cannot read as a URL. The value
 /// itself is never printed, because a string that is not a URL may be a
 /// credential put in the wrong field.
-const UNPARSEABLE_URL: &str = "[unparseable-url]";
+pub(crate) const UNPARSEABLE_URL: &str = "[unparseable-url]";
 
 /// Renders a URL for output with its credentials removed.
 ///
@@ -243,23 +243,26 @@ const UNPARSEABLE_URL: &str = "[unparseable-url]";
 ///
 /// A value with no `://` is read as `[user:password@]host:port` (the form of
 /// a Temporal address or a bare DSN authority) and printed without the user
-/// info. Anything that is neither is printed as `[unparseable-url]`.
+/// info. Anything that is neither is printed as `[unparseable-url]`, and so is
+/// an address that can be read as naming two hosts.
 pub fn redact_url(raw: &str) -> String {
     let raw = raw.trim();
-    if raw.contains("://") {
-        match url::Url::parse(raw) {
-            Ok(parsed) => render_redacted(&parsed, true),
-            Err(_) => UNPARSEABLE_URL.to_string(),
-        }
+    let with_scheme = raw.contains("://");
+    // `[user:password@]host:port` is read through a scheme that has an
+    // authority, then printed without that scheme.
+    let read = if with_scheme {
+        raw.to_string()
     } else {
-        // Read `[user:password@]host:port` through a scheme that has an
-        // authority, then print it without that scheme.
-        match url::Url::parse(&format!("tcp://{raw}")) {
-            Ok(parsed) if parsed.host_str().is_some() && parsed.port().is_some() => {
-                render_redacted(&parsed, false)
-            }
-            _ => UNPARSEABLE_URL.to_string(),
+        format!("tcp://{raw}")
+    };
+    if names_two_hosts(&read) {
+        return UNPARSEABLE_URL.to_string();
+    }
+    match url::Url::parse(&read) {
+        Ok(parsed) if with_scheme || (parsed.host_str().is_some() && parsed.port().is_some()) => {
+            render_redacted(&parsed, with_scheme)
         }
+        _ => UNPARSEABLE_URL.to_string(),
     }
 }
 
@@ -384,7 +387,8 @@ impl std::fmt::Display for SensitiveUrl {
 /// secret query parameters (the rule of [`redact_url`]); nothing else of the
 /// URL can be held, so nothing else can be serialised. A value read back
 /// through serde is made the same way. An SSH address written
-/// `user@host:path` keeps `host:path`.
+/// `user@host:path` keeps `host:path`, up to a '?' or a '#'. Of one that can
+/// be read as naming two hosts, nothing is held.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct RedactedUrl(String);
@@ -401,8 +405,51 @@ impl RedactedUrl {
     }
 }
 
+/// Whether what stands where `raw` has its host can be a part of the user
+/// info: an '@' follows, behind a '?', a '#' or a '\', at the first of which
+/// whoever parses an address ends its host; or, in an address with a scheme,
+/// an '@' follows in the path and [`host_can_be_user_info`].
+pub(crate) fn names_two_hosts(raw: &str) -> bool {
+    if raw
+        .split_once(['?', '#', '\\'])
+        .is_some_and(|(_, rest)| rest.contains('@'))
+    {
+        return true;
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    path.contains('@') && host_can_be_user_info(scheme, authority)
+}
+
+/// Whether, in an address with an '@' in its path, what stands before the
+/// path can be a part of the user info: its host has no dot, or it has none
+/// where a web address needs one, whose readers then take it from the path.
+/// `before` ends with the scheme; `authority` stands between "://" and the
+/// path.
+pub(crate) fn host_can_be_user_info(before: &str, authority: &str) -> bool {
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    if !host.is_empty() {
+        return !host.contains('.');
+    }
+    let scheme = before
+        .rsplit(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or(before);
+    ["https", "http", "ftp"]
+        .iter()
+        .any(|web| scheme.eq_ignore_ascii_case(web))
+}
+
 fn without_user_info(raw: &str) -> String {
     let raw = raw.trim();
+    if names_two_hosts(raw) {
+        return UNPARSEABLE_URL.to_string();
+    }
     if raw.contains("://") {
         match url::Url::parse(raw) {
             Ok(mut parsed) => {
@@ -414,10 +461,12 @@ fn without_user_info(raw: &str) -> String {
             }
             Err(_) => UNPARSEABLE_URL.to_string(),
         }
-    } else if let Some((_, rest)) = raw.rsplit_once('@') {
-        rest.to_string()
     } else {
-        raw.to_string()
+        // An SSH address has no query and no fragment: what looks like one can
+        // hold a secret under any name.
+        let place = raw.split(['?', '#']).next().unwrap_or(raw);
+        let shown = place.rsplit_once('@').map_or(place, |(_, rest)| rest);
+        shown.to_string()
     }
 }
 
@@ -1106,6 +1155,85 @@ mod tests {
     use super::*;
 
     // ── The redacted view ────────────────────────────────────────────────────
+
+    /// An address with an '@' behind a '?', a '#' or a '\' can be read as
+    /// naming two hosts: a published record holds none of it. An '@' in the
+    /// path is kept.
+    #[test]
+    fn redacted_url_keeps_no_address_that_names_two_hosts() {
+        const KEPT: &str = "https://git.example.invalid/o/r@v1.git?ref=main";
+        for (raw, expected) in [
+            ("https://Mk7?x@h.example/o/r.git", UNPARSEABLE_URL),
+            ("https://Mk7#x@h.example/o/r.git", UNPARSEABLE_URL),
+            ("https://Mk7\\x@h.example/o/r.git", UNPARSEABLE_URL),
+            ("git@h.example:o/r.git?x=y@Mk7", UNPARSEABLE_URL),
+            (KEPT, KEPT),
+        ] {
+            let read_back: RedactedUrl =
+                serde_json::from_str(&serde_json::to_string(raw).unwrap()).unwrap();
+            assert_eq!(RedactedUrl::new(raw).as_str(), expected, "new: {raw}");
+            assert_eq!(read_back.as_str(), expected, "serde: {raw}");
+        }
+    }
+
+    /// In an address with a scheme, a host without a dot before an '@' in the
+    /// path can be a part of the user info, and so can the path itself where
+    /// a web address has no host.
+    #[test]
+    fn redacted_url_keeps_nothing_when_the_host_can_be_user_info() {
+        for raw in [
+            "https://Mk7/x@h.example/o/r.git",
+            "https://u:Mk7/x@h.example/o/r.git",
+            "https:///Mk7@h.example/o/r.git",
+            "HTTP:///u:Mk7@h.example/o/r.git",
+            "https://:443/Mk7@h.example/o/r.git",
+        ] {
+            assert_eq!(RedactedUrl::new(raw).as_str(), UNPARSEABLE_URL, "{raw}");
+        }
+        let plain = "file:///srv/o/r@v1.git";
+        assert_eq!(RedactedUrl::new(plain).as_str(), plain);
+    }
+
+    /// An SSH address has no query and no fragment, so what looks like one is
+    /// not shown.
+    #[test]
+    fn redacted_url_keeps_the_host_and_the_path_of_an_ssh_address() {
+        for raw in [
+            "git@h.example:o/r.git",
+            "git@h.example:o/r.git?token=Mk7",
+            "git@h.example:o/r.git?any=Mk7",
+            "git@h.example:o/r.git#Mk7",
+        ] {
+            let made = RedactedUrl::new(raw);
+            assert_eq!(made.as_str(), "h.example:o/r.git", "{raw}");
+        }
+    }
+
+    /// A log line holds none of an address that a published record holds
+    /// nothing of.
+    #[test]
+    fn redact_url_shows_no_address_that_names_two_hosts() {
+        for raw in [
+            "https://Mk7?x@h.example/o/r.git",
+            "https://Mk7#x@h.example/o/r.git",
+            "https://Mk7\\x@h.example/o/r.git",
+            "https://Mk7/x@h.example/o/r.git",
+            "postgres://u:1/Mk7@db.internal/aegis",
+            "Mk7:1?x@db.internal:5432",
+            "u:1/Mk7@db.internal:5432",
+        ] {
+            assert_eq!(redact_url(raw), UNPARSEABLE_URL, "{raw}");
+            let logged = SensitiveUrl::new(raw).to_string();
+            assert_eq!(logged, UNPARSEABLE_URL, "{raw}");
+        }
+        for raw in [
+            "https://h.example/o/r@v1.git?ref=main",
+            "postgres://db.internal:5432/aegis?sslmode=require",
+            "http://localhost:8888/a/b",
+        ] {
+            assert_eq!(redact_url(raw), raw);
+        }
+    }
 
     /// A value of a secret type is shown as its reference when it is one and
     /// never as a literal, wherever it sits: a field, an option, a list or a

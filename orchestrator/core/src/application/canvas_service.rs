@@ -356,7 +356,8 @@ impl CanvasService for StandardCanvasService {
             git_binding_id,
             cmd.name,
         )
-        .map_err(CanvasError::InvalidCommand)?;
+        .map_err(CanvasError::InvalidCommand)?
+        .opened_by(&cmd.owner);
 
         self.session_repo.save(&session).await?;
 

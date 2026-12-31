@@ -197,6 +197,7 @@ impl IntoRefusal for GitRepoError {
             GitRepoError::NotUsableNow => CallerAnswer::Conflict(self.to_string()),
             // AEGIS ADR-136 G4a: a binding a run holds, in the run's words.
             GitRepoError::HeldByRun { .. } => CallerAnswer::Conflict(self.to_string()),
+            GitRepoError::DoneThenRemoved(_) => CallerAnswer::Conflict(self.to_string()),
             GitRepoError::VolumeAttached => CallerAnswer::Conflict(self.to_string()),
             // AEGIS ADR-136 G7c, G8a: a clean tree and a push the remote
             // refused as not a fast-forward, each in its own sentence alone.
@@ -1304,6 +1305,7 @@ fn step_sentence(e: &GitRepoError) -> Option<String> {
         | GitRepoError::RefAhead { .. }
         | GitRepoError::NotABranch { .. }
         | GitRepoError::HeldByRun { .. }
+        | GitRepoError::DoneThenRemoved(_)
         | GitRepoError::CredentialNotYours
         | GitRepoError::GitHubCredentialElsewhere
         | GitRepoError::CredentialInAnotherWorkspace
@@ -2212,6 +2214,24 @@ mod tests {
             Some(sentence)
         );
         match GitRepoError::NotUsableNow.into_refusal() {
+            SealSessionError::Answered {
+                answer: CallerAnswer::Conflict(message),
+                ..
+            } => assert_eq!(message, sentence),
+            other => panic!("not answered CONFLICT with the sentence: {other:?}"),
+        }
+    }
+
+    /// What was done although its repository has gone is answered `CONFLICT`
+    /// with its sentence alone, and a workflow's repository step answers it
+    /// too.
+    #[test]
+    fn what_was_done_in_a_repository_that_has_gone_is_answered_with_the_sentence() {
+        let done = || GitRepoError::DoneThenRemoved("The branch was pushed");
+        let sentence =
+            "The branch was pushed, but this repository has since been removed from this workspace.";
+        assert_eq!(step_sentence(&done()).as_deref(), Some(sentence));
+        match done().into_refusal() {
             SealSessionError::Answered {
                 answer: CallerAnswer::Conflict(message),
                 ..

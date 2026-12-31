@@ -23,6 +23,7 @@ pub(crate) mod daemon_release;
 pub(crate) mod db_query;
 pub(crate) mod dispatch;
 pub(crate) mod executions;
+pub(crate) mod git_left_behind;
 pub(crate) mod git_repo;
 pub(crate) mod health;
 pub(crate) mod identity;

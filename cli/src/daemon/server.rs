@@ -4294,6 +4294,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             event_bus.clone(),
         )
         .with_credential_repo(credential_repo)
+        // Which run uses a team's repository, and the removal of one whose
+        // person is no longer a member.
+        .with_left_behind_store(Arc::new(
+            aegis_orchestrator_core::infrastructure::repositories::PostgresLeftBehindStore::new(
+                pool.clone(),
+            ),
+        ))
         // A repository in a team's workspace is used while the team is
         // active and the repository's person is a member, read each time.
         .with_team_members(
@@ -7414,6 +7421,38 @@ models:
             1,
             "the credential service is not given its teams and members once"
         );
+    }
+
+    /// The daemon gives the git repository service the store that lists and
+    /// removes a team's repositories whose person is no longer a member.
+    /// Read from its own source; what the service and the store do is proved
+    /// in core by `left_behind` and `left_behind_repositories_postgres`.
+    #[test]
+    fn the_daemon_gives_the_git_repository_service_the_left_behind_store() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        let built = &body[body
+            .find("application::git_repo_service::GitRepoService::new(")
+            .expect("the daemon builds the git repository service")..];
+        let built = &built[..built
+            .find("service.shared()")
+            .expect("the daemon shares the git repository service")];
+        // Without white space, so a reformatting does not change it.
+        let built: String = built.split_whitespace().collect();
+        for wiring in [
+            ".with_left_behind_store(Arc::new(",
+            "PostgresLeftBehindStore::new(pool.clone()",
+        ] {
+            assert_eq!(
+                built.matches(wiring).count(),
+                1,
+                "the git repository service is not given its left-behind store once: {wiring}"
+            );
+        }
     }
 
     /// AEGIS ADR-147 Update execution-token-2026-10-17 X4: the daemon gives

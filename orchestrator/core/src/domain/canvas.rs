@@ -311,6 +311,9 @@ pub struct CanvasSession {
     pub workspace_volume_id: VolumeId,
     pub git_binding_id: Option<GitRepoBindingId>,
     pub workspace_mode: WorkspaceMode,
+    /// The subject of the person who opened the session; `None` for one
+    /// stored before that was recorded.
+    pub person: Option<String>,
     pub status: CanvasSessionStatus,
     /// Optional human-readable name for the session. When `None`, the UI
     /// may auto-generate a name from the first user message or a timestamp.
@@ -381,6 +384,7 @@ impl CanvasSession {
             workspace_volume_id,
             git_binding_id,
             workspace_mode: workspace_mode.clone(),
+            person: None,
             status: CanvasSessionStatus::Initializing,
             name,
             archived: false,
@@ -396,6 +400,12 @@ impl CanvasSession {
             created_at: now,
         });
         Ok(session)
+    }
+
+    /// The session, opened by `person`.
+    pub fn opened_by(mut self, person: &str) -> Self {
+        self.person = Some(person.to_string());
+        self
     }
 
     /// Transition status → [`CanvasSessionStatus::Ready`] and touch

@@ -215,6 +215,24 @@ fn mark_deleted_emits_binding_deleted() {
 }
 
 #[test]
+fn a_deletion_names_the_manager_who_removed_it_and_nobody_otherwise() {
+    for manager in [None, Some("admin-sub")] {
+        let mut binding = make_binding();
+        let _ = binding.take_events();
+        match manager {
+            Some(manager) => binding.mark_removed_by(manager),
+            None => binding.mark_deleted(),
+        }
+        match binding.take_events().as_slice() {
+            [GitRepoEvent::BindingDeleted { removed_by, .. }] => {
+                assert_eq!(removed_by.as_deref(), manager);
+            }
+            other => panic!("expected one BindingDeleted, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn take_events_drains_buffer() {
     let mut binding = make_binding();
     let first = binding.take_events();
@@ -306,4 +324,85 @@ fn url_validation_rejects_empty_string() {
 #[test]
 fn url_validation_rejects_ssh_with_ip_host() {
     assert!(validate_repo_url("git@10.0.0.1:foo/bar.git").is_err());
+}
+
+/// The host is the one git connects to, and an '@' in the path is part of the
+/// path.
+#[test]
+fn url_validation_reads_the_host_and_the_path_apart() {
+    for url in [
+        "https://127.0.0.1/x@github.com/org/repo.git",
+        "https://[::1]/x@github.com/org/repo.git",
+        "https://127.0.0.1?ref=main",
+        "https://127.0.0.1#main",
+        "git@x@127.0.0.1:org/repo.git",
+    ] {
+        assert!(validate_repo_url(url).is_err(), "{url}");
+    }
+    for url in [
+        "https://github.com/org/repo@v1.git",
+        "https://user:part@github.com:443/org/repo@v1.git",
+        "git@github.com:org/repo@v1.git",
+    ] {
+        assert!(validate_repo_url(url).is_ok(), "{url}");
+    }
+}
+
+/// Only an IP address stands in brackets, or a host with a port in the SSH
+/// form, which `git@host:path` does not have.
+#[test]
+fn url_validation_rejects_a_host_in_brackets() {
+    for url in [
+        "git@[::1]:org/repo.git",
+        "git@[fe80::1%25eth0]:org/repo.git",
+        "git@[github.com:22]:org/repo.git",
+        "https://[fe80::1%25eth0]/org/repo.git",
+        "https://user:part@[::1]:8443/org/repo.git",
+        "https://[::1",
+    ] {
+        assert!(validate_repo_url(url).is_err(), "{url}");
+    }
+}
+
+/// What stands before the first '/' is then as likely a part of the user info
+/// as a host.
+#[test]
+fn url_validation_rejects_an_at_sign_in_the_path_of_a_host_without_a_dot() {
+    for url in [
+        "https://Qx7/part@github.com/org/repo.git",
+        "https://user:Qx7/part@github.com/org/repo.git",
+    ] {
+        let error = validate_repo_url(url).expect_err(url);
+        assert!(!error.contains("Qx7"), "the refusal repeats it: {error}");
+    }
+    for url in [
+        "https://github.com/org/repo@v1.git",
+        "https://forge/org/repo.git",
+        "https://user:part@forge:8443/org/repo.git",
+        "https://forge/org/repo%40v1.git",
+    ] {
+        assert!(validate_repo_url(url).is_ok(), "{url}");
+    }
+}
+
+/// A '?', a '#' and a '\' each end the host for whoever parses the address,
+/// so with an '@' behind one it names two hosts.
+#[test]
+fn url_validation_rejects_an_at_sign_after_the_end_of_the_host() {
+    for url in [
+        "https://Qx7-part?x@github.com/org/repo.git",
+        "https://Qx7-part#x@github.com/org/repo.git",
+        "https://Qx7\\part@github.com/org/repo.git",
+        "git@Qx7-part?x@github.com:org/repo.git",
+        "git@github.com:org/repo.git?token=Qx7@part",
+    ] {
+        let error = validate_repo_url(url).expect_err(url);
+        assert!(!error.contains("Qx7"), "the refusal repeats it: {error}");
+    }
+    for url in [
+        "https://user:Qx7-part@github.com/org/repo.git",
+        "https://github.com/org/repo.git?ref=main",
+    ] {
+        assert!(validate_repo_url(url).is_ok(), "{url}");
+    }
 }

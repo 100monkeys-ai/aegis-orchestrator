@@ -31,7 +31,7 @@ use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::{TenantId, VolumeId};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::postgres::PgPool;
+use sqlx::postgres::{PgConnection, PgPool};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -125,7 +125,9 @@ fn db_to_clone_strategy(s: &str) -> Result<CloneStrategy, RepositoryError> {
 }
 
 /// Hydrate a [`GitRepoBinding`] from a `git_repo_bindings` row.
-fn hydrate_binding(row: &sqlx::postgres::PgRow) -> Result<GitRepoBinding, RepositoryError> {
+pub(super) fn hydrate_binding(
+    row: &sqlx::postgres::PgRow,
+) -> Result<GitRepoBinding, RepositoryError> {
     let id: Uuid = row
         .try_get("id")
         .map_err(|e| RepositoryError::Serialization(format!("id: {e}")))?;
@@ -241,9 +243,12 @@ fn hydrate_binding(row: &sqlx::postgres::PgRow) -> Result<GitRepoBinding, Reposi
 // Repository implementation
 // ============================================================================
 
-#[async_trait]
-impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
-    async fn save(&self, binding: &GitRepoBinding) -> Result<(), RepositoryError> {
+impl PostgresGitRepoBindingRepository {
+    /// Insert `binding` on `conn`, or update its own tenant's row of it.
+    async fn upsert(
+        conn: &mut PgConnection,
+        binding: &GitRepoBinding,
+    ) -> Result<(), RepositoryError> {
         let (git_ref_type, git_ref_value) = git_ref_to_db(&binding.git_ref);
         let (status_text, status_error) = status_to_db(&binding.status);
         let clone_strategy_text = clone_strategy_to_db(&binding.clone_strategy);
@@ -319,7 +324,7 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         .bind(ssh_host_keys_json)
         .bind(binding.shallow)
         .bind(binding.note.as_deref())
-        .execute(&self.pool)
+        .execute(conn)
         .await
         .map_err(|e| {
             RepositoryError::Database(format!(
@@ -338,6 +343,44 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         }
 
         Ok(())
+    }
+}
+
+#[async_trait]
+impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
+    async fn save(&self, binding: &GitRepoBinding) -> Result<(), RepositoryError> {
+        let mut conn = self.pool.acquire().await.map_err(|e| {
+            RepositoryError::Database(format!(
+                "Failed to save git_repo_binding {}: {e}",
+                binding.id
+            ))
+        })?;
+        Self::upsert(&mut conn, binding).await
+    }
+
+    async fn update(&self, binding: &GitRepoBinding) -> Result<bool, RepositoryError> {
+        let failed = |e: sqlx::Error| {
+            RepositoryError::Database(format!(
+                "Failed to update git_repo_binding {}: {e}",
+                binding.id
+            ))
+        };
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // The row's lock keeps a removal out until this is stored.
+        let there: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM git_repo_bindings WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+        )
+        .bind(binding.id.0)
+        .bind(binding.tenant_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if there.is_none() {
+            return Ok(false);
+        }
+        Self::upsert(&mut tx, binding).await?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
     }
 
     async fn find_interrupted(
@@ -400,6 +443,28 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
             ))
         })?;
         Ok(renewed.rows_affected() == 1)
+    }
+
+    async fn begin_step(&self, binding: &GitRepoBinding) -> Result<bool, RepositoryError> {
+        let (status_text, status_error) = status_to_db(&binding.status);
+        let begun = sqlx::query(
+            "UPDATE git_repo_bindings SET status = $3, status_error = $4, updated_at = $5 \
+             WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(binding.id.0)
+        .bind(binding.tenant_id.as_str())
+        .bind(status_text)
+        .bind(status_error)
+        .bind(binding.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            RepositoryError::Database(format!(
+                "Failed to begin a step of git_repo_binding {}: {e}",
+                binding.id
+            ))
+        })?;
+        Ok(begun.rows_affected() == 1)
     }
 
     async fn find_by_id(

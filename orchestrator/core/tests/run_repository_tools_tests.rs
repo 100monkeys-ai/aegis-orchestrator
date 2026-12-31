@@ -787,6 +787,26 @@ async fn the_preparation_is_taken_once_and_released_with_the_run() {
     );
 }
 
+/// A branch may be named with characters that mean something else in a URL.
+#[test]
+fn the_branch_url_holds_the_branch_as_it_is_named() {
+    for (branch, want) in [
+        ("fix#12@home", "https://github.com/o/r/tree/fix%2312%40home"),
+        ("feat/a+b%c", "https://github.com/o/r/tree/feat/a%2Bb%25c"),
+    ] {
+        let got = branch_url("https://github.com/o/r.git", branch);
+        assert_eq!(got, want);
+        let published = aegis_orchestrator_core::domain::secrets::RedactedUrl::new(&got);
+        assert_eq!(published.as_str(), want);
+    }
+}
+
+#[test]
+fn an_address_that_is_not_shown_has_no_branch_url() {
+    let not_shown = "[unparseable-url]";
+    assert_eq!(branch_url(not_shown, "main"), not_shown);
+}
+
 #[test]
 fn the_branch_url_is_the_hosts_page_of_the_branch() {
     let mut wrong = Vec::new();

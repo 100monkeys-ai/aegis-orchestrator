@@ -177,6 +177,7 @@ fn git_repo_error_response(e: GitRepoError) -> (StatusCode, Json<serde_json::Val
         GitRepoError::NoHeadBranch => (StatusCode::BAD_REQUEST, e.to_string()),
         // AEGIS ADR-136 G4a: a binding a run holds.
         GitRepoError::HeldByRun { .. } => (StatusCode::CONFLICT, e.to_string()),
+        GitRepoError::DoneThenRemoved(_) => (StatusCode::CONFLICT, e.to_string()),
         GitRepoError::VolumeAttached => (StatusCode::CONFLICT, e.to_string()),
         // AEGIS ADR-136 G8a: the remote refused the push as not a fast-forward.
         GitRepoError::RemoteAhead { .. } => (StatusCode::CONFLICT, e.to_string()),
@@ -851,6 +852,23 @@ mod request_tests {
                 StatusCode::CONFLICT,
                 serde_json::json!({
                     "error": "This repository cannot be used in this workspace now."
+                })
+            )
+        );
+    }
+
+    /// What was done although its repository has gone is answered 409 with
+    /// its sentence, not as a repository that was never there.
+    #[test]
+    fn what_was_done_in_a_repository_that_has_gone_is_answered_409_with_the_sentence() {
+        let (status, Json(body)) =
+            git_repo_error_response(GitRepoError::DoneThenRemoved("The commit was made"));
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": "The commit was made, but this repository has since been removed from this workspace."
                 })
             )
         );

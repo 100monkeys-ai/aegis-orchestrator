@@ -58,7 +58,10 @@ use crate::domain::runtime::{
     ContainerResources, ContainerStepConfig, ContainerStepError, ContainerStepResult,
     ContainerStepRunner, ContainerVolumeMount,
 };
-use crate::domain::secrets::{SensitiveBytes, SensitiveString};
+use crate::domain::secrets::{
+    host_can_be_user_info, names_two_hosts, SensitiveBytes, SensitiveString, SensitiveUrl,
+    UNPARSEABLE_URL,
+};
 use crate::domain::shared_kernel::ImagePullPolicy;
 use crate::domain::step_output::KeptOutput;
 use crate::domain::volume::{Volume, VolumeBackend, VolumeId};
@@ -224,7 +227,7 @@ impl EphemeralCliEngine {
         shallow: bool,
     ) -> Result<String, CloneError> {
         let (clone_url, credential) = clone_credential(binding.repo_url.expose(), credential);
-        let secrets = credential_secrets(credential.as_ref());
+        let secrets = remote_secrets(&clone_url, credential.as_ref());
         // Refused here, before a container starts, when an SSH host has no
         // known key.
         let host_keys =
@@ -264,7 +267,7 @@ impl EphemeralCliEngine {
         credential: Option<ResolvedCredential>,
     ) -> Result<String, CloneError> {
         let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
-        let secrets = credential_secrets(credential.as_ref());
+        let secrets = remote_secrets(&url, credential.as_ref());
         let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
         let step = sync_step(
             &self.paths,
@@ -305,7 +308,7 @@ impl EphemeralCliEngine {
         credential: Option<ResolvedCredential>,
     ) -> Result<WorkBranchCheckout, CloneError> {
         let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
-        let secrets = credential_secrets(credential.as_ref());
+        let secrets = remote_secrets(&url, credential.as_ref());
         let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
         let step = work_branch_step(
             &self.paths,
@@ -355,6 +358,7 @@ impl EphemeralCliEngine {
         message: &str,
         author_name: &str,
         author_email: &str,
+        secrets: &[SensitiveString],
     ) -> Result<Option<String>, CloneError> {
         let step = commit_step(&self.paths, message, author_name, author_email);
         let result = self
@@ -364,13 +368,13 @@ impl EphemeralCliEngine {
                 "commit",
                 "GIT_COMMIT",
                 step,
-                &[],
+                secrets,
             )
             .await?;
         if result.exit_code == NOTHING_TO_COMMIT_EXIT {
             return Ok(None);
         }
-        head_sha(&result, &[]).map(Some)
+        head_sha(&result, secrets).map(Some)
     }
 
     /// Push the tree on `volume` to `origin`, pointed at the binding's URL
@@ -384,7 +388,7 @@ impl EphemeralCliEngine {
         credential: Option<ResolvedCredential>,
     ) -> Result<String, CloneError> {
         let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
-        let secrets = credential_secrets(credential.as_ref());
+        let secrets = remote_secrets(&url, credential.as_ref());
         let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
         let step = push_step(
             &self.paths,
@@ -444,7 +448,7 @@ impl EphemeralCliEngine {
         credential: Option<ResolvedCredential>,
     ) -> Result<VolumeLanding, CloneError> {
         let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
-        let secrets = credential_secrets(credential.as_ref());
+        let secrets = remote_secrets(&url, credential.as_ref());
         let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
         let step = land_step(
             &self.paths,
@@ -482,7 +486,12 @@ impl EphemeralCliEngine {
     /// The unified diff of the tree on `volume`: index to working tree, or
     /// HEAD to index when `staged`. A diff whose output reaches the step's
     /// output cap is refused rather than answered cut off.
-    async fn diff_in_volume(&self, volume: &Volume, staged: bool) -> Result<String, CloneError> {
+    async fn diff_in_volume(
+        &self,
+        volume: &Volume,
+        staged: bool,
+        secrets: &[SensitiveString],
+    ) -> Result<String, CloneError> {
         let step = diff_step(&self.paths, staged);
         let result = self
             .run_git_step(
@@ -491,11 +500,11 @@ impl EphemeralCliEngine {
                 "diff",
                 "GIT_DIFF",
                 step,
-                &[],
+                secrets,
             )
             .await?;
         if result.exit_code != 0 {
-            return Err(step_failed(&result, &[]));
+            return Err(step_failed(&result, secrets));
         }
         if result.stdout.len() >= STEP_OUTPUT_CAP {
             return Err(CloneError::Git(DIFF_TOO_LARGE.to_string()));
@@ -508,6 +517,7 @@ impl EphemeralCliEngine {
     async fn head_and_status_in_volume(
         &self,
         volume: &Volume,
+        secrets: &[SensitiveString],
     ) -> Result<(bool, String), CloneError> {
         let step = head_and_status_step(&self.paths);
         let result = self
@@ -517,10 +527,10 @@ impl EphemeralCliEngine {
                 "status",
                 "GIT_STATUS",
                 step,
-                &[],
+                secrets,
             )
             .await?;
-        let sha = head_sha(&result, &[])?;
+        let sha = head_sha(&result, secrets)?;
         let clean = match result.stdout.lines().rev().nth(1).map(str::trim) {
             Some("clean") => true,
             Some("changed") => false,
@@ -983,27 +993,30 @@ pub(crate) fn server_of(url: &str) -> Option<String> {
 
 /// The address of a remote as a log line names it: scheme, host, port and
 /// path, or `git@host:path`. User info, a query and a fragment can hold a
-/// credential and are left out; so is an address that cannot be read.
+/// credential and are left out; so is an address that cannot be read, or that
+/// can be read as naming two hosts.
 pub(crate) fn address_for_log(address: &str) -> String {
-    const UNREADABLE: &str = "[unparseable-url]";
+    if names_two_hosts(address) {
+        return UNPARSEABLE_URL.to_string();
+    }
     if address.contains("://") {
         let Ok(mut url) = url::Url::parse(address) else {
-            return UNREADABLE.to_string();
+            return UNPARSEABLE_URL.to_string();
         };
         url.set_query(None);
         url.set_fragment(None);
         let user_info = !url.username().is_empty() || url.password().is_some();
         if user_info && (url.set_username("").is_err() || url.set_password(None).is_err()) {
-            return UNREADABLE.to_string();
+            return UNPARSEABLE_URL.to_string();
         }
         return url.to_string();
     }
     let named = address.split(['?', '#']).next().unwrap_or_default();
     let Some((login, path)) = named.split_once(':') else {
-        return UNREADABLE.to_string();
+        return UNPARSEABLE_URL.to_string();
     };
     if login.contains('/') || path.contains('@') {
-        return UNREADABLE.to_string();
+        return UNPARSEABLE_URL.to_string();
     }
     match login.rsplit_once('@') {
         Some((user, host)) if user != "git" => format!("{host}:{path}"),
@@ -1624,6 +1637,38 @@ pub(crate) fn credential_secrets(credential: Option<&ResolvedCredential>) -> Vec
     out
 }
 
+/// The values the output of a call to the remote `url` must never show: its
+/// credential's ([`credential_secrets`]), and the address's query and
+/// fragment, each with the mark before it, so that a short one is found
+/// nowhere else. Those of an address that can be read as naming two hosts are
+/// left out: nothing is shown of it at all ([`said_of_remote`],
+/// [`address_for_log`]), and it is known by what stands behind its marks.
+pub(crate) fn remote_secrets(
+    url: &str,
+    credential: Option<&ResolvedCredential>,
+) -> Vec<SensitiveString> {
+    let mut out = credential_secrets(credential);
+    if names_two_hosts(url) {
+        return out;
+    }
+    let (address, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let (_, query) = address.split_at(address.find('?').unwrap_or(address.len()));
+    for part in [query, fragment] {
+        if part.len() > 1 {
+            out.push(SensitiveString::new(part));
+        }
+    }
+    out.sort_by_key(|s| std::cmp::Reverse(s.expose().len()));
+    out
+}
+
+/// The values the output of a step on the binding's tree must never show when
+/// the step is handed no credential: the tree's `origin` holds the address
+/// without its user info.
+fn tree_secrets(binding: &GitRepoBinding) -> Vec<SensitiveString> {
+    remote_secrets(&split_repo_url(binding.repo_url.expose()).0, None)
+}
+
 /// Text from git (an error, its output) made fit to store or show: every
 /// value in `secrets` is replaced, and so is the user info of any URL in it.
 pub(crate) fn redact_git_output(text: &str, secrets: &[SensitiveString]) -> String {
@@ -1634,17 +1679,63 @@ pub(crate) fn redact_git_output(text: &str, secrets: &[SensitiveString]) -> Stri
     redact_user_info_in_text(&out)
 }
 
-/// Replace the user info of every `scheme://user[:password]@host` in `text`.
+/// What a caller reads in place of what git said of an address that can be
+/// read as naming two hosts.
+const SAID_NOT_SHOWN: &str = "git failed. What it said is not shown, because the repository's \
+     address can be read as naming two hosts; percent-encode any '@', '?', '#' or '\\' that is \
+     part of a name or a password in it";
+
+/// `said`, a text of git's about the remote `repo_url`, or
+/// [`SAID_NOT_SHOWN`]: what git took for the host can be a part of the user
+/// info, and git names it by itself too, outside any URL.
+pub(crate) fn said_of_remote(repo_url: &SensitiveUrl, said: String) -> String {
+    if names_two_hosts(repo_url.expose()) {
+        SAID_NOT_SHOWN.to_string()
+    } else {
+        said
+    }
+}
+
+/// Replace the user info of every `scheme://user[:password]@host` in `text`,
+/// and what stands before the last '@' of a URL that can be read as naming
+/// two hosts.
 fn redact_user_info_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find("://") {
-        let (head, tail) = rest.split_at(i + 3);
-        out.push_str(head);
-        let end = tail
-            .find(|c: char| c.is_whitespace() || "/?#'\"<>`".contains(c))
-            .unwrap_or(tail.len());
-        let authority = &tail[..end];
+    // No URL goes on past a space, a quote or an angle bracket.
+    for run in text.split_inclusive(|c: char| c.is_whitespace() || "'\"<>`".contains(c)) {
+        redact_user_info_in_run(run, &mut out);
+    }
+    out
+}
+
+/// [`redact_user_info_in_text`] of one run of text without a space, added to
+/// `out`. A run can be as long as a step's whole output and full of "://", so
+/// what is asked of all that follows an address is found once, before the
+/// first: where the last '@' is, and the last mark before it that ends a
+/// host. With those it answers for each address as `names_two_hosts` does.
+fn redact_user_info_in_run(run: &str, out: &mut String) {
+    let Some(last_at) = run.rfind('@') else {
+        out.push_str(run);
+        return;
+    };
+    let last_mark = run[..last_at].rfind(['?', '#', '\\']);
+    let mut done = 0;
+    while let Some(i) = run[done..last_at].find("://") {
+        let before = &run[done..done + i];
+        let start = done + i + 3;
+        let end = run[start..]
+            .find(['/', '?', '#'])
+            .map_or(run.len(), |n| start + n);
+        let authority = &run[start..end];
+        out.push_str(&run[done..start]);
+        if last_at < end
+            || last_mark.is_some_and(|mark| mark >= start)
+            || host_can_be_user_info(before, authority)
+        {
+            out.push_str("[REDACTED]");
+            out.push_str(&run[last_at..]);
+            return;
+        }
         match authority.rfind('@') {
             Some(at) => {
                 out.push_str("[REDACTED]");
@@ -1652,10 +1743,9 @@ fn redact_user_info_in_text(text: &str) -> String {
             }
             None => out.push_str(authority),
         }
-        rest = &tail[end..];
+        done = end;
     }
-    out.push_str(rest);
-    out
+    out.push_str(&run[done..]);
 }
 
 fn shell_escape(s: &str) -> String {
@@ -1709,6 +1799,16 @@ impl CloneError {
         match self {
             Self::Git(m) => Self::Git(redact_git_output(&m, secrets)),
             Self::Io(m) => Self::Io(redact_git_output(&m, secrets)),
+            other => other,
+        }
+    }
+
+    /// The same error as it may be shown for the remote `repo_url`
+    /// ([`said_of_remote`]).
+    fn of_remote(self, repo_url: &SensitiveUrl) -> Self {
+        match self {
+            Self::Git(m) => Self::Git(said_of_remote(repo_url, m)),
+            Self::Io(m) => Self::Io(said_of_remote(repo_url, m)),
             other => other,
         }
     }
@@ -1842,9 +1942,9 @@ impl GitCloneExecutor {
         shallow: bool,
     ) -> Result<String, CloneError> {
         let (repo_url, credential) = clone_credential(binding.repo_url.expose(), credential);
-        let secrets = credential_secrets(credential.as_ref());
-        let host_keys =
-            host_keys_for(&repo_url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
+        let secrets = remote_secrets(&repo_url, credential.as_ref());
+        let host_keys = host_keys_for(&repo_url, &binding.ssh_host_keys)
+            .map_err(|m| CloneError::Git(m).of_remote(&binding.repo_url))?;
         let target_dir: PathBuf = target_dir.to_path_buf();
         let sparse_paths = binding.sparse_paths.clone();
 
@@ -1866,7 +1966,11 @@ impl GitCloneExecutor {
         })
         .await
         .map_err(|e| CloneError::Io(format!("clone task panicked: {e}")))?
-        .map_err(|e| e.redacted(&secrets))?;
+        .map_err(|e| {
+            let error = e.redacted(&secrets).of_remote(&binding.repo_url);
+            warn!(%error, "libgit2 clone failed");
+            error
+        })?;
 
         debug!(commit_sha = %sha, "clone completed");
         Ok(sha)
@@ -1886,6 +1990,7 @@ impl GitCloneExecutor {
         self.engine()?
             .clone_into_volume(binding, volume, credential, shallow)
             .await
+            .map_err(|e| e.of_remote(&binding.repo_url))
     }
 
     /// Fetch and check out the binding's ref in its tree on a non-HostPath
@@ -1900,6 +2005,7 @@ impl GitCloneExecutor {
         self.engine()?
             .fetch_and_checkout_in_volume(binding, volume, credential)
             .await
+            .map_err(|e| e.of_remote(&binding.repo_url))
     }
 
     /// Check out the run's work branch in the tree on a non-HostPath
@@ -1917,21 +2023,25 @@ impl GitCloneExecutor {
         self.engine()?
             .check_out_work_branch_in_volume(binding, volume, branch, tree, credential)
             .await
+            .map_err(|e| e.of_remote(&binding.repo_url))
     }
 
-    /// Commit every change of the tree on a non-HostPath `volume`, through
-    /// a git step. `None` when there is nothing to commit.
-    #[instrument(skip(self, volume, message), fields(volume_id = %volume.id))]
+    /// Commit every change of the binding's tree on a non-HostPath `volume`,
+    /// through a git step. `None` when there is nothing to commit.
+    #[instrument(skip(self, binding, volume, message), fields(binding_id = %binding.id, volume_id = %volume.id))]
     pub async fn commit_ephemeral(
         &self,
+        binding: &GitRepoBinding,
         volume: &Volume,
         message: &str,
         author_name: &str,
         author_email: &str,
     ) -> Result<Option<String>, CloneError> {
+        let secrets = tree_secrets(binding);
         self.engine()?
-            .commit_in_volume(volume, message, author_name, author_email)
+            .commit_in_volume(volume, message, author_name, author_email, &secrets)
             .await
+            .map_err(|e| e.of_remote(&binding.repo_url))
     }
 
     /// Push the tree on a non-HostPath `volume` to `origin`, pointed at the
@@ -1947,6 +2057,7 @@ impl GitCloneExecutor {
         self.engine()?
             .push_in_volume(binding, volume, ref_name, credential)
             .await
+            .map_err(|e| e.of_remote(&binding.repo_url))
     }
 
     /// Land the work branch `branch` of the tree on a non-HostPath `volume`
@@ -1964,27 +2075,36 @@ impl GitCloneExecutor {
         self.engine()?
             .land_in_volume(binding, volume, branch, git_ref, credential)
             .await
+            .map_err(|e| e.of_remote(&binding.repo_url))
     }
 
-    /// The unified diff of the tree on a non-HostPath `volume`, through a
-    /// git step.
-    #[instrument(skip(self, volume), fields(volume_id = %volume.id, staged))]
+    /// The unified diff of the binding's tree on a non-HostPath `volume`,
+    /// through a git step.
+    #[instrument(skip(self, binding, volume), fields(binding_id = %binding.id, volume_id = %volume.id, staged))]
     pub async fn diff_ephemeral(
         &self,
+        binding: &GitRepoBinding,
         volume: &Volume,
         staged: bool,
     ) -> Result<String, CloneError> {
-        self.engine()?.diff_in_volume(volume, staged).await
+        self.engine()?
+            .diff_in_volume(volume, staged, &tree_secrets(binding))
+            .await
+            .map_err(|e| e.of_remote(&binding.repo_url))
     }
 
-    /// Whether the tree on a non-HostPath `volume` is clean, and its HEAD,
-    /// through a git step (AEGIS ADR-136 G7c).
-    #[instrument(skip(self, volume), fields(volume_id = %volume.id))]
+    /// Whether the binding's tree on a non-HostPath `volume` is clean, and its
+    /// HEAD, through a git step (AEGIS ADR-136 G7c).
+    #[instrument(skip(self, binding, volume), fields(binding_id = %binding.id, volume_id = %volume.id))]
     pub async fn head_and_status_ephemeral(
         &self,
+        binding: &GitRepoBinding,
         volume: &Volume,
     ) -> Result<(bool, String), CloneError> {
-        self.engine()?.head_and_status_in_volume(volume).await
+        self.engine()?
+            .head_and_status_in_volume(volume, &tree_secrets(binding))
+            .await
+            .map_err(|e| e.of_remote(&binding.repo_url))
     }
 
     /// The git step engine, or `NotYetImplemented` when none was injected.
@@ -2013,16 +2133,16 @@ impl GitCloneExecutor {
         let target_dir: PathBuf = target_dir.to_path_buf();
         let git_ref = binding.git_ref.clone();
         let (repo_url, credential) = clone_credential(binding.repo_url.expose(), credential);
-        let secrets = credential_secrets(credential.as_ref());
-        let host_keys =
-            host_keys_for(&repo_url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
+        let secrets = remote_secrets(&repo_url, credential.as_ref());
+        let host_keys = host_keys_for(&repo_url, &binding.ssh_host_keys)
+            .map_err(|m| CloneError::Git(m).of_remote(&binding.repo_url))?;
 
         let sha = tokio::task::spawn_blocking(move || -> Result<String, CloneError> {
             blocking_fetch_and_checkout(&repo_url, &target_dir, &git_ref, credential, host_keys)
         })
         .await
         .map_err(|e| CloneError::Io(format!("fetch task panicked: {e}")))?
-        .map_err(|e| e.redacted(&secrets))?;
+        .map_err(|e| e.redacted(&secrets).of_remote(&binding.repo_url))?;
 
         Ok(sha)
     }
@@ -2251,10 +2371,8 @@ fn blocking_clone(
     let mut builder = git2::build::RepoBuilder::new();
     builder.fetch_options(fetch_opts);
 
-    let repo: Repository = builder.clone(repo_url, target_dir).map_err(|e| {
-        warn!(error = %e, "libgit2 clone failed");
-        CloneError::from(e)
-    })?;
+    // The caller logs a failure, once its text is fit to show.
+    let repo: Repository = builder.clone(repo_url, target_dir)?;
 
     if let Some(paths) = sparse_paths.as_ref() {
         if !paths.is_empty() {
@@ -2853,7 +2971,7 @@ mod credential_tests {
         });
         let engine = EphemeralCliEngine::new(runner.clone(), registry);
         engine
-            .commit_in_volume(&seaweed_volume(), "m", "A", "a@example.invalid")
+            .commit_in_volume(&seaweed_volume(), "m", "A", "a@example.invalid", &[])
             .await
             .expect("the captured step answers");
         let cfg = runner.captured.lock().unwrap().clone().expect("a step ran");
@@ -2960,7 +3078,7 @@ mod credential_tests {
             remote_path: "/aegis/seaweedfs/app/repo".to_string(),
         });
         engine
-            .commit_in_volume(&volume, "m", "A", "a@example.invalid")
+            .commit_in_volume(&volume, "m", "A", "a@example.invalid", &[])
             .await
             .expect("the captured step answers");
         match registry.lookup(volume.id) {
@@ -2974,7 +3092,7 @@ mod credential_tests {
 
         let unregistered = seaweed_volume();
         engine
-            .commit_in_volume(&unregistered, "m", "A", "a@example.invalid")
+            .commit_in_volume(&unregistered, "m", "A", "a@example.invalid", &[])
             .await
             .expect("the captured step answers");
         assert!(
@@ -3008,7 +3126,7 @@ mod credential_tests {
         });
 
         engine
-            .commit_in_volume(&volume, "m", "A", "a@example.invalid")
+            .commit_in_volume(&volume, "m", "A", "a@example.invalid", &[])
             .await
             .expect("the captured step answers");
 
@@ -3748,7 +3866,13 @@ mod credential_tests {
             assert!(checkout.success(), "{arm}: the branch checkout failed");
             std::fs::write(tree.join("pushed.txt"), "pushed\n").unwrap();
             let committed = engine
-                .commit_in_volume(&volume, "pushed", "Jane Person", "jane@example.invalid")
+                .commit_in_volume(
+                    &volume,
+                    "pushed",
+                    "Jane Person",
+                    "jane@example.invalid",
+                    &[],
+                )
                 .await;
             let pushed = engine
                 .push_in_volume(&b, &volume, Some("main"), credential(&secret))
@@ -3886,7 +4010,7 @@ mod credential_tests {
 
             std::fs::write(tree.join("one.txt"), "one\n").unwrap();
             let commit = engine
-                .commit_in_volume(&volume, "one", "Jane Person", "jane@example.invalid")
+                .commit_in_volume(&volume, "one", "Jane Person", "jane@example.invalid", &[])
                 .await
                 .unwrap_or_else(|e| panic!("{arm}: the commit failed: {e}"))
                 .expect("a change to commit");
@@ -4200,6 +4324,247 @@ mod credential_tests {
             ("file:///srv/r.git", "file:///srv/r.git"),
         ] {
             assert_eq!(address_for_log(address), logged);
+        }
+    }
+
+    /// An address that can be read as naming two hosts is not logged at all.
+    #[test]
+    fn a_logged_address_that_names_two_hosts_is_not_shown() {
+        for address in [
+            "https://mark-1?x@host.example/o/r.git",
+            "https://mark-1#x@host.example/o/r.git",
+            "https://mark-1\\x@host.example/o/r.git",
+            "https://mark-1/x@host.example/o/r.git",
+            "git@host.example:o/r.git?x=y@mark-1",
+        ] {
+            assert_eq!(address_for_log(address), "[unparseable-url]", "{address}");
+        }
+        let plain = "https://host.example/o/r@v1.git";
+        assert_eq!(address_for_log(plain), plain);
+    }
+
+    /// The same for an address inside a text of git's, up to its last '@';
+    /// the rest of the text is kept.
+    #[test]
+    fn an_address_that_names_two_hosts_is_taken_out_of_a_text() {
+        for address in [
+            "https://mark-1?x@host.example/o/r.git",
+            "https://mark-1/x@host.example/o/r.git",
+            "https://u:mark-1@mark-2/x@host.example/o/r.git",
+            "https:///mark-1@host.example/o/r.git",
+        ] {
+            let text = format!("fatal: unable to access '{address}/': no answer");
+            assert_eq!(
+                redact_git_output(&text, &[]),
+                "fatal: unable to access 'https://[REDACTED]@host.example/o/r.git/': no answer",
+                "{address}"
+            );
+        }
+        assert_eq!(
+            redact_git_output("at http://localhost:5173/@vite/client:1", &[]),
+            "at http://[REDACTED]@vite/client:1"
+        );
+        for plain in [
+            "see https://host.example/o/r@v1.git and http://localhost:81/r.git",
+            "at file:///srv/r@v1/a.js, webpack:///./@scope/b.js",
+            "a :// b://, c@d ://",
+        ] {
+            assert_eq!(redact_git_output(plain, &[]), plain);
+        }
+    }
+
+    /// Every address in one run of text is looked at, not only the first.
+    #[test]
+    fn each_address_of_a_run_of_text_loses_its_user_info() {
+        let text = "https://u:mark-1@a.example/x,https://b.example/y,https://mark-2@c.example/z";
+        let shown = redact_git_output(text, &[]);
+        assert_eq!(
+            shown,
+            "https://[REDACTED]@a.example/x,https://b.example/y,https://[REDACTED]@c.example/z"
+        );
+    }
+
+    /// A long text that is one run without a space is read once, however many
+    /// addresses it could hold.
+    #[test]
+    fn a_long_run_of_text_is_read_once() {
+        const LENGTH: usize = 256 * 1024;
+        let colons = "://".repeat(LENGTH / 3);
+        let hosts = "a.b://".repeat(LENGTH / 6);
+        for (text, expected) in [
+            (colons.clone(), colons),
+            (format!("{hosts}@"), format!("{hosts}[REDACTED]@")),
+        ] {
+            let started = std::time::Instant::now();
+            let shown = redact_git_output(&text, &[]);
+            let took = started.elapsed();
+            assert!(shown == expected, "another text came back");
+            assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        }
+    }
+
+    /// A git step's runner whose git reached no host.
+    struct NoHostRunner;
+
+    #[async_trait::async_trait]
+    impl ContainerStepRunner for NoHostRunner {
+        async fn run_step(
+            &self,
+            _config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            Ok(ContainerStepResult {
+                exit_code: 128,
+                stdout: String::new(),
+                stderr: "fatal: Could not resolve host: mark-1\n".to_string(),
+                duration_ms: 1,
+                collected: Vec::new(),
+            })
+        }
+    }
+
+    /// A git step's runner whose git repeats this address and was refused.
+    struct RefusedRunner(&'static str);
+
+    #[async_trait::async_trait]
+    impl ContainerStepRunner for RefusedRunner {
+        async fn run_step(
+            &self,
+            _config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            Ok(ContainerStepResult {
+                exit_code: 128,
+                stdout: String::new(),
+                stderr: format!("fatal: unable to access '{}/': error 403\n", self.0),
+                duration_ms: 1,
+                collected: Vec::new(),
+            })
+        }
+    }
+
+    /// What each git step of a repository at `address` says when it fails as
+    /// `runner` does.
+    async fn step_errors(
+        runner: Arc<dyn ContainerStepRunner>,
+        address: &str,
+    ) -> Vec<(&'static str, String)> {
+        let dirs = tempfile::tempdir().unwrap();
+        let engine = EphemeralCliEngine::new(runner, Arc::new(NfsVolumeRegistry::new()));
+        let executor = GitCloneExecutor {
+            cli_engine: Some(Arc::new(engine)),
+            ..test_executor(dirs.path())
+        };
+        let volume = seaweed_volume();
+        let tree = RunTreePreparation::default();
+        let b = binding(address, &volume, ephemeral());
+        let cloned = executor.clone_ephemeral(&b, &volume, None, true).await;
+        let fetched = executor.fetch_ephemeral(&b, &volume, None).await;
+        let branched = executor
+            .work_branch_ephemeral(&b, &volume, "work", &tree, None)
+            .await;
+        let pushed = executor
+            .push_ephemeral(&b, &volume, Some("work"), None)
+            .await;
+        let landed = executor
+            .land_ephemeral(&b, &volume, "work", "main", None)
+            .await;
+        let committed = executor
+            .commit_ephemeral(&b, &volume, "m", "A", "a@example.invalid")
+            .await;
+        let compared = executor.diff_ephemeral(&b, &volume, false).await;
+        let looked_at = executor.head_and_status_ephemeral(&b, &volume).await;
+        [
+            ("clone", cloned.err()),
+            ("fetch", fetched.err()),
+            ("branch", branched.err()),
+            ("push", pushed.err()),
+            ("landing", landed.err()),
+            ("commit", committed.err()),
+            ("diff", compared.err()),
+            ("status", looked_at.err()),
+        ]
+        .into_iter()
+        .map(|(act, error)| (act, error.expect(act).to_string()))
+        .collect()
+    }
+
+    /// What git took for the host of an address that names two is in no error
+    /// of a git step; for any other address the error says what git said.
+    #[tokio::test]
+    async fn a_failed_git_step_names_no_host_of_an_address_that_names_two() {
+        for (address, shown) in [
+            ("https://mark-1?x@host.example/o/r.git", false),
+            ("https://mark-1/x@host.example/o/r.git", false),
+            ("https://mark-1.example/o/r.git", true),
+        ] {
+            for (act, error) in step_errors(Arc::new(NoHostRunner), address).await {
+                assert_eq!(error.contains("mark-1"), shown, "{act}, {address}: {error}");
+                assert_eq!(error.contains("not shown"), !shown, "{act}: {error}");
+            }
+        }
+    }
+
+    /// The error of a git step names the address without its query and its
+    /// fragment.
+    #[tokio::test]
+    async fn a_failed_git_step_names_its_address_without_query_and_fragment() {
+        for (address, given) in [
+            (
+                "https://host.example/o/r.git?access_token=mark-1",
+                "https://host.example/o/r.git?access_token=mark-1",
+            ),
+            (
+                "https://host.example/o/r.git?any=mark-1#mark-2",
+                "https://host.example/o/r.git?any=mark-1#mark-2",
+            ),
+            (
+                "https://user:word@host.example/o/r.git?any=mark-1",
+                "https://host.example/o/r.git?any=mark-1",
+            ),
+            (
+                "git@host.example:o/r.git?any=mark-1",
+                "git@host.example:o/r.git?any=mark-1",
+            ),
+        ] {
+            for (act, error) in step_errors(Arc::new(RefusedRunner(given)), address).await {
+                assert!(!error.contains("mark-"), "{act}, {address}: {error}");
+                assert!(error.contains("o/r.git[REDACTED]"), "{act}: {error}");
+            }
+        }
+    }
+
+    /// The same for a clone and a refresh in this process.
+    #[tokio::test]
+    async fn a_failed_in_process_call_names_its_address_without_its_query() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (tree, target) = (dirs.path().join("tree"), dirs.path().join("clone"));
+        Repository::init(&tree).unwrap();
+        let address = format!("file://{}/none.git?any=mark-1", dirs.path().display());
+        let b = binding(&address, &seaweed_volume(), CloneStrategy::Libgit2);
+        let executor = test_executor(dirs.path());
+        let cloned = executor.clone_libgit2(&b, &target, None, false).await;
+        let fetched = executor.fetch_and_checkout(&b, &tree, None).await;
+        for (act, error) in [("clone", cloned.err()), ("fetch", fetched.err())] {
+            let error = error.expect(act).to_string();
+            assert!(!error.contains("mark-1"), "{act}: {error}");
+        }
+    }
+
+    /// The same for a clone and a refresh in this process.
+    #[tokio::test]
+    async fn a_failed_in_process_call_names_no_host_of_an_address_that_names_two() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (tree, target) = (dirs.path().join("tree"), dirs.path().join("clone"));
+        Repository::init(&tree).unwrap();
+        // Nothing listens on port 1.
+        let address = "http://localhost:1/x@host.example/o/r.git";
+        let b = binding(address, &seaweed_volume(), CloneStrategy::Libgit2);
+        let executor = test_executor(dirs.path());
+        let cloned = executor.clone_libgit2(&b, &target, None, false).await;
+        let fetched = executor.fetch_and_checkout(&b, &tree, None).await;
+        for (act, error) in [("clone", cloned.err()), ("fetch", fetched.err())] {
+            let error = error.expect(act).to_string();
+            assert!(!error.contains("localhost"), "{act}: {error}");
+            assert!(error.contains("not shown"), "{act}: {error}");
         }
     }
 

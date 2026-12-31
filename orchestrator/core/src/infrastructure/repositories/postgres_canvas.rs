@@ -132,6 +132,9 @@ fn hydrate_session(row: &sqlx::postgres::PgRow) -> Result<CanvasSession, Reposit
     let workspace_mode_label: Option<String> = row
         .try_get("workspace_mode_label")
         .map_err(|e| RepositoryError::Serialization(format!("workspace_mode_label: {e}")))?;
+    let person: Option<String> = row
+        .try_get("person")
+        .map_err(|e| RepositoryError::Serialization(format!("person: {e}")))?;
     let status_text: String = row
         .try_get("status")
         .map_err(|e| RepositoryError::Serialization(format!("status: {e}")))?;
@@ -162,6 +165,7 @@ fn hydrate_session(row: &sqlx::postgres::PgRow) -> Result<CanvasSession, Reposit
         workspace_volume_id: VolumeId(workspace_volume_id),
         git_binding_id,
         workspace_mode,
+        person,
         status: db_to_status(&status_text)?,
         name,
         archived,
@@ -186,9 +190,9 @@ impl CanvasSessionRepository for PostgresCanvasSessionRepository {
             INSERT INTO canvas_sessions (
                 id, tenant_id, conversation_id, workspace_volume_id,
                 git_binding_id, workspace_mode_kind, workspace_mode_label,
-                status, name, archived, created_at, last_active_at
+                status, name, archived, created_at, last_active_at, person
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             ON CONFLICT (id) DO UPDATE SET
                 conversation_id       = EXCLUDED.conversation_id,
                 workspace_volume_id   = EXCLUDED.workspace_volume_id,
@@ -214,6 +218,8 @@ impl CanvasSessionRepository for PostgresCanvasSessionRepository {
         .bind(session.archived)
         .bind(session.created_at)
         .bind(session.last_active_at)
+        // Who opened it does not change, so an update leaves it.
+        .bind(session.person.as_deref())
         .execute(&self.pool)
         .await
         .map_err(|e| {
