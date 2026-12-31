@@ -57,7 +57,7 @@ impl HostStateService {
                 .await?;
             (Some(pin), run)
         } else {
-            let known = self.read_secrets(tenant, &active.manifest.spec).await?;
+            let known = self.known_secrets(tenant, &active.manifest.spec).await?;
             let proposed = HostState {
                 version: active.version + 1,
                 manifest_yaml: yaml.to_string(),

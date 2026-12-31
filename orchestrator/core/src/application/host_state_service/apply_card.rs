@@ -4,7 +4,7 @@
 //! reach now and the secrets its resources use. The stored call carries the
 //! hosts, and the approved apply reaches those and no other.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,9 @@ pub struct ApplyCard {
     pub hosts: String,
     /// The same for each secret: its name and its place, never its value.
     pub secrets: String,
+    /// One line for each host with the values that are its own; none when the
+    /// state gives no host any.
+    pub host_vars: Option<String>,
     pub approved: Vec<ApprovedHost>,
 }
 
@@ -120,7 +123,9 @@ impl HostStateService {
                 one_line(&format!("{name} ({place}): used by {users}"))
             })
             .collect();
+        let host_vars = host_values(spec, &named)?;
         Ok(ApplyCard {
+            host_vars,
             hosts: counted("host", &hosts),
             secrets: if secrets.is_empty() {
                 "none".into()
@@ -219,6 +224,47 @@ impl HostStateService {
     }
 }
 
+/// The values each host is given, one line for each. All of them are shown,
+/// or nobody is asked: a yes would cover a value its person did not see.
+fn host_values(
+    spec: &HostStateSpec,
+    named: &[NamedHost],
+) -> Result<Option<String>, HostStateError> {
+    if spec.host_vars.is_empty() {
+        return Ok(None);
+    }
+    let refused = |why: String| Err(HostStateError::Invalid(vec![why]));
+    for host in named {
+        if !spec.host_vars.contains_key(&host.id.to_string()) {
+            return refused(format!(
+                "spec.host_vars has no entry for {} ({}), which the state targets; nobody was asked",
+                cut(&host.name, NAME_CHARS),
+                host.id
+            ));
+        }
+    }
+    let line = |(id, own): (&String, &BTreeMap<String, String>)| {
+        let host = named.iter().find(|h| h.id.to_string() == *id);
+        let host = host.map_or("not in its target now".to_string(), |h| {
+            cut(&h.name, NAME_CHARS)
+        });
+        let own = own.iter().map(|(name, value)| format!("{name}={value:?}"));
+        flat(&format!(
+            "{host} ({id}): {}",
+            own.collect::<Vec<_>>().join(", ")
+        ))
+    };
+    let shown = spec.host_vars.iter().map(line).collect::<Vec<_>>();
+    let shown = shown.join("\n");
+    if shown.chars().count() > SUMMARY_ARGUMENT_CHARS {
+        return refused(format!(
+            "the values of its hosts are longer than the {SUMMARY_ARGUMENT_CHARS} characters one \
+             card shows, so nobody was asked; give fewer hosts or shorter values"
+        ));
+    }
+    Ok(Some(shown))
+}
+
 /// `lines`, each a `thing`, under a line that counts them, in as many
 /// characters as the gate shows. That line also counts those left out.
 fn counted(thing: &str, lines: &[String]) -> String {
@@ -255,10 +301,15 @@ fn cut(text: &str, max: usize) -> String {
     format!("{kept}…")
 }
 
-/// `text` on one line, cut when it is long: a name is whatever its owner wrote, and must not read
+/// `text` on one line: a name is whatever its owner wrote, and must not read
 /// as a line of its own.
-fn one_line(text: &str) -> String {
+fn flat(text: &str) -> String {
     let breaks =
         |c: char| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    cut(&text.replace(breaks, " "), LINE_CHARS)
+    text.replace(breaks, " ")
+}
+
+/// [`flat`], cut when it is long.
+fn one_line(text: &str) -> String {
+    cut(&flat(text), LINE_CHARS)
 }

@@ -525,6 +525,7 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
             "path",
             "vars",
             "hosts",
+            "host_vars",
             "secrets",
             "plan",
             "files",

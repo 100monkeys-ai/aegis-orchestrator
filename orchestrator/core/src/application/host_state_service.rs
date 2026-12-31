@@ -44,6 +44,7 @@ mod compare;
 pub use compare::Comparison;
 mod errors_told;
 mod facts_reads;
+mod per_host;
 mod taken_up;
 use taken_up::ApplyAs;
 pub use taken_up::TakenUp;
@@ -711,10 +712,35 @@ impl HostStateService {
     async fn run_state(
         &self,
         tenant: &TenantId,
-        mut state: HostState,
+        state: HostState,
         check: bool,
         principal: &HostStatePrincipal,
         card: Option<&[ApprovedHost]>,
+        proposed: Option<BTreeMap<String, String>>,
+    ) -> Result<HostStateRun, HostStateError> {
+        let target = &state.manifest.spec.target;
+        let targets = self.targets_of(tenant, target).await?;
+        let mut skipped = self.unreached(tenant, target, &targets).await?;
+        let (targets, not_approved) = self.only_approved(tenant, targets, card).await?;
+        skipped.extend(not_approved);
+        let reached = (targets, skipped);
+        if state.manifest.spec.host_vars.is_empty() {
+            self.run_over(tenant, state, reached, check, principal, proposed)
+                .await
+        } else {
+            self.run_each(tenant, &state, reached, check, principal, proposed)
+                .await
+        }
+    }
+
+    /// [`Self::run_state`] over the hosts it found. Each is sent the same.
+    async fn run_over(
+        &self,
+        tenant: &TenantId,
+        mut state: HostState,
+        (targets, mut skipped): per_host::Reached,
+        check: bool,
+        principal: &HostStatePrincipal,
         proposed: Option<BTreeMap<String, String>>,
     ) -> Result<HostStateRun, HostStateError> {
         let secret_checks = if check {
@@ -746,10 +772,6 @@ impl HostStateService {
             Some(known) => known,
             None => self.read_secrets(tenant, spec).await?,
         };
-        let targets = self.targets_of(tenant, &spec.target).await?;
-        let mut skipped = self.unreached(tenant, &spec.target, &targets).await?;
-        let (targets, not_approved) = self.only_approved(tenant, targets, card).await?;
-        skipped.extend(not_approved);
         let routes = self.routes_of(&targets);
         if !check {
             self.refuse_own_host(&format!("host state {name}"), &targets)?;
@@ -762,7 +784,7 @@ impl HostStateService {
                 spec.secrets.is_empty() || self.approved_on_each(tenant, &state, &targets).await?;
             spec.plan_state(&secrets, &self.platform, approved)
         } else {
-            (spec.apply_state(&secrets, &self.platform), Vec::new())
+            (self.sent_by_an_apply(spec, &secrets), Vec::new())
         };
         // A text nobody approved is approved for no host.
         let approvable: &[ResolvedHost] = if unapproved { &[] } else { &targets };
@@ -964,12 +986,12 @@ impl HostStateService {
         let unavailable = |e: anyhow::Error| HostStateError::Unavailable(e.to_string());
         let state = self.active(tenant, name, pin).await?;
         let spec = &state.manifest.spec;
-        let mut secrets = self.read_secrets(tenant, spec).await?;
         let targets = self.targets_of(tenant, &spec.target).await?;
         let mut skipped = self.unreached(tenant, &spec.target, &targets).await?;
         let (targets, not_approved) = self.only_approved(tenant, targets, card).await?;
         skipped.extend(not_approved);
         let routes = self.routes_of(&targets);
+        let prepared = self.prepare(tenant, spec, &targets).await?;
         let members = h.store.live_member_hosts().await.map_err(unavailable)?;
         // Of an approved apply: every host it is for, kept on each row, and,
         // when it is taken up, those it still has to come to.
@@ -985,7 +1007,6 @@ impl HostStateService {
         };
         let who = principal_name(principal);
         self.check_platform_values(spec)?;
-        let state_arg = spec.apply_state(&secrets, &self.platform);
         let enrolled = self
             .resolver
             .enrolments(tenant)
@@ -1054,6 +1075,10 @@ impl HostStateService {
                     .await
                     .map_err(unavailable)?;
             if mine {
+                let key = per_host::vars_key(&target);
+                let (state_arg, mut secrets) = prepared.get(&key).cloned().ok_or_else(|| {
+                    HostStateError::Unavailable(format!("what {key} is sent was not prepared"))
+                })?;
                 let (id, run) = self
                     .run_host(
                         tenant,
@@ -1224,7 +1249,6 @@ impl HostStateService {
             )));
         }
         let spec = &state.manifest.spec;
-        let mut secrets = self.read_secrets(&row.tenant_id, spec).await?;
         let target = self
             .resolver
             .resolve_hosts(&row.tenant_id, &spec.target)
@@ -1254,7 +1278,9 @@ impl HostStateService {
             reference: row.apply_id.to_string(),
         };
         self.check_platform_values(spec)?;
-        let state_arg = spec.apply_state(&secrets, &self.platform);
+        let spec = &Self::spec_for(spec, &target)?;
+        let mut secrets = self.read_secrets(&row.tenant_id, spec).await?;
+        let state_arg = self.sent_by_an_apply(spec, &secrets);
         let (_, run) = self
             .run_host(
                 &row.tenant_id,
@@ -1890,6 +1916,13 @@ impl HostStateService {
         tenant: &TenantId,
         spec: &crate::domain::host_state::HostStateSpec,
     ) -> Result<BTreeMap<String, String>, HostStateError> {
+        // The paths of its secrets may name a host's value, and are not known
+        // before that host's are filled in.
+        if !spec.host_vars.is_empty() {
+            return Err(HostStateError::Unavailable(
+                "this state's secrets are read for one host at a time".into(),
+            ));
+        }
         let refs = spec.secret_refs();
         let mut values = BTreeMap::new();
         if refs.is_empty() {
@@ -2599,6 +2632,8 @@ mod tests {
             Ok(vec![])
         }
     }
+
+    mod per_host_tests;
 
     fn world() -> World {
         let edges = Arc::new(Edges::default());

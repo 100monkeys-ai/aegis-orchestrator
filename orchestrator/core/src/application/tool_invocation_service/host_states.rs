@@ -176,6 +176,10 @@ fn show_card(args: &mut Value, card: ApplyCard) {
     if let Some(map) = args.as_object_mut() {
         map.insert("hosts".to_string(), json!(card.hosts));
         map.insert("secrets".to_string(), json!(card.secrets));
+        match card.host_vars {
+            Some(values) => map.insert("host_vars".to_string(), json!(values)),
+            None => map.remove("host_vars"),
+        };
         map.insert(APPROVED_HOSTS.to_string(), json!(card.approved));
     }
 }
@@ -3509,6 +3513,28 @@ mod host_action_tests {
     use crate::domain::workflow::ActionName;
 
     /// A person who says yes to a plan must see that a part of it is missing.
+    /// What a card says of the values per host is AEGIS's word, never the
+    /// step's.
+    #[test]
+    fn a_cards_values_stand_over_any_the_step_gave() {
+        let card = |host_vars: Option<&str>| ApplyCard {
+            hosts: "1 host".into(),
+            secrets: "none".into(),
+            host_vars: host_vars.map(str::to_string),
+            approved: Vec::new(),
+        };
+        let mut args = json!({ "name": "core", "host_vars": "what the step says" });
+        show_card(&mut args, card(Some("one: member_name=\"one\"")));
+        assert_eq!(args["host_vars"], "one: member_name=\"one\"");
+        show_card(&mut args, card(None));
+        assert!(args.get("host_vars").is_none(), "{args}");
+        assert!(crate::domain::mcp::APPROVAL_DECLARATIONS
+            .iter()
+            .find(|d| d.tool == "aegis.host_state.apply")
+            .and_then(|d| d.approval_summary)
+            .is_some_and(|shown| shown.contains(&"host_vars")));
+    }
+
     #[test]
     fn a_long_diff_says_how_much_of_it_is_not_shown() {
         let whole = "é".repeat(super::MAX_DIFF_CHARS);

@@ -86,9 +86,15 @@ pub struct HostStateSpec {
     /// Plain values a resource names as `((vars.NAME))`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
+    /// Plain values of one host each, by its edge's node id, named as those
+    /// of `vars` are (ADR-157 Update `values-per-server-2026-12-23`). Never a
+    /// secret: they are shown on the approval card.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_vars: BTreeMap<String, BTreeMap<String, String>>,
     /// Secrets a resource names as `((secret.NAME))`, each `path#field` in
     /// the tenant's `host-states/` store in OpenBao. The orchestrator reads
     /// them when it plans or applies, and the state holds only their names.
+    /// The path may name a value, as `((vars.NAME))/core#role_id`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, String>,
 }
@@ -226,6 +232,21 @@ fn placeholders(s: &str) -> Vec<(std::ops::Range<usize>, &str, &str)> {
         }
         from = close + 2;
     }
+    out
+}
+
+/// `s` with each `((vars.NAME))` that `vars` holds replaced.
+fn fill_vars(s: &str, vars: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    for (range, scope, name) in placeholders(s) {
+        if let Some(value) = vars.get(name).filter(|_| scope == "vars") {
+            out.push_str(&s[last..range.start]);
+            out.push_str(value);
+            last = range.end;
+        }
+    }
+    out.push_str(&s[last..]);
     out
 }
 
@@ -546,8 +567,64 @@ impl HostStateSpec {
     pub fn secret_refs(&self) -> Vec<(String, SecretRef)> {
         self.secrets
             .iter()
-            .filter_map(|(name, r)| SecretRef::parse(r).map(|r| (name.clone(), r)))
+            .filter_map(|(name, r)| {
+                SecretRef::parse(&fill_vars(r, &self.vars)).map(|r| (name.clone(), r))
+            })
             .collect()
+    }
+
+    /// The state as `host` is given it, its own values among `vars`; itself
+    /// when no host has any. None when others have and `host` has none.
+    pub fn for_host(&self, host: &str) -> Option<Self> {
+        let mut own = self.clone();
+        if !self.host_vars.is_empty() {
+            own.vars.extend(self.host_vars.get(host)?.clone());
+            own.host_vars.clear();
+        }
+        Some(own)
+    }
+
+    /// `vars` as each host sees them.
+    fn vars_of_hosts(&self) -> Vec<BTreeMap<String, String>> {
+        if self.host_vars.is_empty() {
+            return vec![self.vars.clone()];
+        }
+        let own = self.host_vars.values();
+        own.map(|own| {
+            let mut vars = self.vars.clone();
+            vars.extend(own.clone());
+            vars
+        })
+        .collect()
+    }
+
+    /// What is wrong with `host_vars`.
+    fn host_vars_problems(&self) -> Vec<String> {
+        let mut p = Vec::new();
+        let Some(first) = self.host_vars.values().next() else {
+            return p;
+        };
+        for (host, own) in &self.host_vars {
+            let at = format!("spec.host_vars.{host}");
+            if !uuid::Uuid::parse_str(host).is_ok_and(|id| id.to_string() == *host) {
+                p.push(format!("{at}: a host is named by an edge's node id"));
+            }
+            if !own.keys().eq(first.keys()) {
+                p.push(format!("{at}: every host must have the same names"));
+            }
+            for (name, value) in own {
+                if !ident_ok(name) {
+                    p.push(format!("{at}: {name:?} must be letters, digits and '_', not starting with a digit"));
+                }
+                if self.vars.contains_key(name) {
+                    p.push(format!("{at}: {name} is also in spec.vars"));
+                }
+                if value.contains("((") {
+                    p.push(format!("{at}: {name} must be a plain value"));
+                }
+            }
+        }
+        p
     }
 }
 
@@ -646,11 +723,17 @@ impl HostStateManifest {
                 p.push(format!("spec.vars: {name:?} must be letters, digits and '_', not starting with a digit"));
             }
         }
+        p.extend(self.spec.host_vars_problems());
+        p.extend(crate::domain::pod_health::problems(&self.spec.resources));
+        let vars_of_hosts = self.spec.vars_of_hosts();
         for (name, reference) in &self.spec.secrets {
             if !ident_ok(name) {
                 p.push(format!("spec.secrets: {name:?} must be letters, digits and '_', not starting with a digit"));
             }
-            if SecretRef::parse(reference).is_none() {
+            if vars_of_hosts
+                .iter()
+                .any(|vars| SecretRef::parse(&fill_vars(reference, vars)).is_none())
+            {
                 p.push(format!(
                     "spec.secrets.{name}: {reference:?} must be path#field, the path under host-states/ (segments of letters, digits, '-', '_', '.'; no '..')"
                 ));
@@ -664,7 +747,7 @@ impl HostStateManifest {
                 for (_, scope, name) in placeholders(s) {
                     let declared = match scope {
                         "secret" => self.spec.secrets.contains_key(name),
-                        _ => self.spec.vars.contains_key(name),
+                        _ => vars_of_hosts.iter().any(|vars| vars.contains_key(name)),
                     };
                     let key = if scope == "secret" { "secrets" } else { "vars" };
                     let problem = format!(
@@ -922,6 +1005,59 @@ spec:
                 .len(),
             3
         );
+    }
+
+    const PER_HOST: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: HostState
+metadata: { name: core }
+spec:
+  target: All
+  vars: { port: "8080" }
+  host_vars:
+    "00000000-0000-0000-0000-000000000001": { member_name: one, builds: "null" }
+    "00000000-0000-0000-0000-000000000002": { member_name: two, builds: "all" }
+  secrets:
+    role: "((vars.member_name))/core#role_id"
+  resources:
+    - { id: conf, kind: file, path: /srv/core.yaml, content: "((vars.member_name)):((vars.port))" }
+"#;
+
+    /// Each host has its own values, in the text and in a secret's path.
+    #[test]
+    fn a_host_is_given_its_own_values_beside_the_ones_all_share() {
+        let spec = HostStateManifest::parse(PER_HOST).expect("valid").spec;
+        for (n, member) in [(1, "one"), (2, "two")] {
+            let own = spec
+                .for_host(&format!("00000000-0000-0000-0000-00000000000{n}"))
+                .expect("it has an entry");
+            let state = own.apply_state(&BTreeMap::new(), &Default::default());
+            assert_eq!(state["resources"][0]["content"], format!("{member}:8080"));
+            assert_eq!(own.secret_refs()[0].1.path, format!("{member}/core"));
+        }
+        assert!(spec
+            .for_host("00000000-0000-0000-0000-000000000003")
+            .is_none());
+        let shared = HostStateManifest::parse(OK).unwrap().spec;
+        assert_eq!(shared.for_host("any").as_ref(), Some(&shared));
+    }
+
+    #[test]
+    fn values_per_host_that_differ_in_name_repeat_a_shared_one_or_break_a_path_are_refused() {
+        for (from, to, needle) in [
+            (", builds: \"all\"", "", "the same names"),
+            ("port: \"8080\"", "port: \"8080\", builds: x", "also in spec.vars"),
+            ("member_name: two", "member_name: ../two", "must be path#field"),
+            ("member_name: two", "member_name: \"((secret.role))\"", "a plain value"),
+            ("-000000000002\"", "-2\"", "an edge's node id"),
+            ("((vars.port))", "((vars.nope))", "does not declare nope"),
+        ] {
+            assert!(PER_HOST.contains(from), "{from}");
+            let all = HostStateManifest::parse(&PER_HOST.replace(from, to))
+                .unwrap_err()
+                .join("\n");
+            assert!(all.contains(needle), "{needle:?} is not in:\n{all}");
+        }
     }
 
     #[test]
