@@ -580,6 +580,144 @@ fn entry_workspace<'a>(
 /// The most links one path is followed through, as Linux's `MAXSYMLINKS`.
 const MAX_LINKS: usize = 40;
 
+/// The most files, and links on the way to them, that a tree's links may
+/// stand for together.
+const MAX_LINKED_ENTRIES: usize = 50_000;
+
+/// The most bytes of paths written while a tree's links are followed, the
+/// paths the linked files come from among them.
+const MAX_LINKED_PATH_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most entries a tree and its submodules may list together: twice the
+/// 50,000 Carbon SCM lets one tree hold, so any one tree fits beside as many
+/// entries again of its submodules.
+const MAX_LISTED_ENTRIES: usize = 100_000;
+
+/// The longest target of a link that is read: a path's most on Linux, and
+/// the most Carbon SCM R3.31 answers in a listing.
+const MAX_TARGET_BYTES: u64 = 4096;
+
+/// The most bytes the targets of a tree's links may come to, each kept once
+/// for each link: over 300 for each of [`MAX_LINKED_ENTRIES`] links.
+const MAX_TARGETS_BYTES: u64 = 16 * 1024 * 1024;
+
+/// What the links of a tree may still stand for, counted down while they are
+/// followed: a link to a directory of links stands for more at every step.
+struct LinkRoom {
+    entries: usize,
+    path_bytes: usize,
+    /// The files' own bytes: what the run's volume holds beside the tree.
+    bytes: u64,
+    bytes_at_first: u64,
+}
+
+impl LinkRoom {
+    fn beside(manifest: &[ManifestEntry]) -> Self {
+        let tree = manifest
+            .iter()
+            .filter_map(|entry| entry.size)
+            .fold(0, u64::saturating_add);
+        let least = TREE_VOLUME_MIN_MB * 1024 * 1024;
+        let bytes = tree.max(least.saturating_sub(tree));
+        Self {
+            entries: MAX_LINKED_ENTRIES,
+            path_bytes: MAX_LINKED_PATH_BYTES,
+            bytes,
+            bytes_at_first: bytes,
+        }
+    }
+
+    fn entry(&mut self) -> Result<(), RunTreeError> {
+        let left = self.entries.checked_sub(1);
+        self.entries = left.ok_or_else(|| {
+            RunTreeError::Refused(format!(
+                "the tree's links stand for more than {MAX_LINKED_ENTRIES} files and links; point fewer links at its folders"
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// One more file, the path it comes from counted; its size is listed
+    /// ([`judge_listing`]).
+    fn file(&mut self, entry: &ManifestEntry) -> Result<(), RunTreeError> {
+        self.entry()?;
+        self.path_kept(&entry.path)?;
+        let left = self.bytes.checked_sub(entry.size.unwrap_or(0));
+        self.bytes = left.ok_or_else(|| {
+            RunTreeError::Refused(format!(
+                "the tree's links stand for more than {} bytes of files; point fewer links at its large files and folders",
+                self.bytes_at_first
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// [`joined`], its bytes counted.
+    fn path(&mut self, dir: &str, path: &str) -> Result<String, RunTreeError> {
+        let path = joined(dir, path);
+        self.path_kept(&path)?;
+        Ok(path)
+    }
+
+    fn path_kept(&mut self, path: &str) -> Result<(), RunTreeError> {
+        let left = self.path_bytes.checked_sub(path.len());
+        self.path_bytes = left.ok_or_else(|| {
+            RunTreeError::Refused(format!(
+                "the tree's links stand for more than {MAX_LINKED_PATH_BYTES} bytes of paths; point fewer links at its folders, or shorten their files' paths"
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+/// Add `listed`, a page of a tree's listing, to the `entries` read before it.
+/// More than [`MAX_LISTED_ENTRIES`] together are refused, and no further page
+/// is asked for.
+fn take_listed(
+    entries: &mut Vec<ManifestEntry>,
+    listed: Vec<ManifestEntry>,
+) -> Result<(), SealSessionError> {
+    if entries.len().saturating_add(listed.len()) > MAX_LISTED_ENTRIES {
+        let sentence = format!(
+            "the tree and its submodules hold more than {MAX_LISTED_ENTRIES} entries together; start the run on a tree with fewer or smaller submodules"
+        );
+        return Err(SealSessionError::InvalidArguments(sentence.clone())
+            .answered(CallerAnswer::RemoteToolError(sentence)));
+    }
+    entries.extend(listed);
+    Ok(())
+}
+
+/// Judge a tree by its listing, before any blob of it is read: each file and
+/// link has a size, and the links' targets are no longer than
+/// [`MAX_TARGET_BYTES`] each and [`MAX_TARGETS_BYTES`] together.
+fn judge_listing(manifest: &[ManifestEntry]) -> Result<(), RunTreeError> {
+    let mut targets_left = MAX_TARGETS_BYTES;
+    for entry in manifest.iter().filter(|e| e.is_file() || e.is_symlink()) {
+        let Some(size) = entry.size else {
+            return Err(RunTreeError::Refused(format!(
+                "the tree's listing gives no size for '{}', so nothing was read; start the run again, and if it is refused again, write that entry to the tree anew",
+                entry.path
+            )));
+        };
+        if !entry.is_symlink() {
+            continue;
+        }
+        if size > MAX_TARGET_BYTES {
+            return Err(RunTreeError::Refused(format!(
+                "the tree's link '{}' has a target of {size} bytes, and the most is {MAX_TARGET_BYTES}; give the link a shorter target",
+                entry.path
+            )));
+        }
+        targets_left = targets_left.checked_sub(size).ok_or_else(|| {
+            RunTreeError::Refused(format!(
+                "the targets of the tree's links come to more than {MAX_TARGETS_BYTES} bytes together; give the tree fewer links, or shorter targets"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// The tree path that the link at `link`, whose target is `target`, names:
 /// the target resolved against the link's directory. `None` when it leaves
 /// the tree: an absolute target, or `..` above the tree's root.
@@ -610,19 +748,21 @@ fn joined(dir: &str, path: &str) -> String {
     }
 }
 
-/// What the link `link` stands for in `manifest` (AEGIS ADR-147 Update
+/// What the link `link` stands for in the tree of `entries` (AEGIS ADR-147 Update
 /// `tree-modes-and-links-2026-12-22`, L2, L3): each file it is written as,
 /// by its path under the link's own (empty for the link itself), with the
 /// entry whose bytes and mode it takes. `targets` holds each link's target
 /// and `followed` the links on the way to this one. A link that leaves the
 /// tree, names nothing in it, or loops is refused, naming it and its
-/// target.
+/// target; so is a tree whose links stand for more than `room` holds.
 fn follow_link<'a>(
-    manifest: &'a [ManifestEntry],
+    entries: &BTreeMap<&'a str, &'a ManifestEntry>,
     targets: &BTreeMap<String, String>,
     link: &ManifestEntry,
     followed: &mut Vec<String>,
+    room: &mut LinkRoom,
 ) -> Result<Vec<(String, &'a ManifestEntry)>, RunTreeError> {
+    use std::ops::Bound;
     let target = targets
         .get(&link.path)
         .map(String::as_str)
@@ -639,26 +779,34 @@ fn follow_link<'a>(
     let Some(named) = link_target(&link.path, target) else {
         return Err(refused("leaves the tree"));
     };
+    room.entry()?;
     followed.push(link.path.clone());
     let mut files = Vec::new();
-    match manifest.iter().find(|e| e.path == named) {
-        Some(entry) if entry.is_file() => files.push((String::new(), entry)),
+    match entries.get(named.as_str()).copied() {
+        Some(entry) if entry.is_file() => {
+            room.file(entry)?;
+            files.push((String::new(), entry));
+        }
         Some(entry) if entry.is_symlink() => {
-            files = follow_link(manifest, targets, entry, followed)?;
+            files = follow_link(entries, targets, entry, followed, room)?;
         }
         Some(_) => return Err(refused("is a submodule link")),
         None => {
             let under = format!("{named}/");
-            for entry in manifest {
-                let Some(rest) = entry.path.strip_prefix(&under) else {
-                    continue;
+            let after = (Bound::Excluded(under.as_str()), Bound::Unbounded);
+            for (path, entry) in entries.range::<str, _>(after) {
+                let Some(rest) = path.strip_prefix(under.as_str()) else {
+                    break;
                 };
                 if entry.is_file() {
-                    files.push((rest.to_string(), entry));
+                    room.file(entry)?;
+                    files.push((room.path("", rest)?, *entry));
                 } else if entry.is_symlink() {
-                    for (below, file) in follow_link(manifest, targets, entry, followed)? {
-                        files.push((joined(rest, &below), file));
+                    for (below, file) in follow_link(entries, targets, entry, followed, room)? {
+                        files.push((room.path(rest, &below)?, file));
                     }
+                } else {
+                    room.entry()?;
                 }
             }
         }
@@ -679,12 +827,19 @@ fn tree_files<'a>(
     targets: &BTreeMap<String, String>,
 ) -> Result<Vec<(String, &'a ManifestEntry)>, RunTreeError> {
     let mut files = Vec::new();
+    let mut entries = BTreeMap::new();
+    for entry in manifest {
+        entries.entry(entry.path.as_str()).or_insert(entry);
+    }
+    let mut room = LinkRoom::beside(manifest);
     for entry in manifest {
         if entry.is_file() {
             files.push((entry.path.clone(), entry));
         } else if entry.is_symlink() {
-            for (under, file) in follow_link(manifest, targets, entry, &mut Vec::new())? {
-                files.push((joined(&entry.path, &under), file));
+            for (under, file) in
+                follow_link(&entries, targets, entry, &mut Vec::new(), &mut room)?
+            {
+                files.push((room.path(&entry.path, &under)?, file));
             }
         }
     }
@@ -1155,7 +1310,7 @@ impl ToolInvocationService {
             let (listed, next) = self
                 .tree_page(run, tenant_id, acting, tree, recurse, offset, &turn)
                 .await?;
-            entries.extend(listed);
+            take_listed(&mut entries, listed)?;
             from = next;
         }
         Ok(entries)
@@ -1591,6 +1746,7 @@ impl ToolInvocationService {
                 entry.path
             )));
         }
+        judge_listing(&manifest)?;
         let total: u64 = manifest.iter().filter_map(|e| e.size).sum();
         let began = std::time::Instant::now();
         tracing::info!(
@@ -3768,6 +3924,163 @@ mod tests {
             refusal(&[("a", "b"), ("b", "a")]),
             "the tree's link 'a' points at 'b', which loops"
         );
+    }
+
+    /// `levels` directories, each with two links to the next, and a file in
+    /// the last: its links stand for the file twice as often at each level.
+    fn doubling(levels: usize) -> (Vec<ManifestEntry>, BTreeMap<String, String>) {
+        let mut manifest = vec![entry(&format!("d{levels}/f"), "100644")];
+        let mut targets = BTreeMap::new();
+        for level in 0..levels {
+            for name in ["a", "b"] {
+                let link = format!("d{level}/{name}");
+                manifest.push(entry(&link, "120000"));
+                targets.insert(link, format!("../d{}", level + 1));
+            }
+        }
+        (manifest, targets)
+    }
+
+    fn refused_for(manifest: &[ManifestEntry], targets: &BTreeMap<String, String>) -> String {
+        match tree_files(manifest, targets) {
+            Err(RunTreeError::Refused(sentence)) => sentence,
+            Err(other) => panic!("not refused but {other:?}"),
+            Ok(files) => panic!("not refused: {} files", files.len()),
+        }
+    }
+
+    /// The links of a tree stand for only so many files, counted while they
+    /// are followed.
+    #[test]
+    fn the_links_of_a_tree_stand_for_only_so_many_files() {
+        let (manifest, targets) = doubling(3);
+        let files = tree_files(&manifest, &targets).unwrap();
+        assert_eq!(files.len(), 1 + 2 + 4 + 8);
+        assert!(files.iter().any(|(path, _)| path == "d0/a/b/a/f"));
+
+        let (manifest, targets) = doubling(16);
+        let refused = refused_for(&manifest, &targets);
+        assert!(refused.contains("50000 files"), "{refused}");
+    }
+
+    /// They stand for no more bytes than the run's volume holds beside the
+    /// tree itself, and for paths of only so many bytes.
+    #[test]
+    fn the_links_of_a_tree_stand_for_only_so_many_bytes() {
+        let links_to = |target: &str, n: usize| -> BTreeMap<String, String> {
+            let link = |i| (format!("l{i}"), target.to_string());
+            (0..n).map(link).collect()
+        };
+        let with_links = |mut manifest: Vec<ManifestEntry>, targets: &BTreeMap<String, String>| {
+            manifest.extend(targets.keys().map(|link| entry(link, "120000")));
+            manifest
+        };
+        let mut large = entry("large", "100644");
+        large.size = Some(100 * 1024 * 1024);
+        let targets = links_to("large", 1);
+        assert!(tree_files(&with_links(vec![large.clone()], &targets), &targets).is_ok());
+        let targets = links_to("large", 2);
+        let refused = refused_for(&with_links(vec![large], &targets), &targets);
+        assert!(refused.contains("bytes of files"), "{refused}");
+
+        let long = |i: usize| entry(&format!("d/{i:04}{}", "x".repeat(4000)), "100644");
+        let files: Vec<ManifestEntry> = (0..2000).map(long).collect();
+        let targets = links_to("d", 2);
+        assert!(tree_files(&with_links(files.clone(), &targets), &targets).is_ok());
+        let targets = links_to("d", 5);
+        let refused = refused_for(&with_links(files, &targets), &targets);
+        assert!(refused.contains("bytes of paths"), "{refused}");
+    }
+
+    /// The path a linked file comes from is kept with each file written, so
+    /// it counts too, however short the links' own names are.
+    #[test]
+    fn the_paths_linked_files_come_from_are_counted() {
+        let linked = |links: usize| {
+            let long = "x".repeat(1024 * 1024);
+            let mut manifest = vec![entry(&long, "100644"), entry("s", "120000")];
+            let mut targets = BTreeMap::from([("s".to_string(), long)]);
+            for i in 0..links {
+                let link = format!("l{i}");
+                manifest.push(entry(&link, "120000"));
+                targets.insert(link, "s".to_string());
+            }
+            (manifest, targets)
+        };
+        let (manifest, targets) = linked(50);
+        assert_eq!(tree_files(&manifest, &targets).unwrap().len(), 52);
+        let (manifest, targets) = linked(70);
+        let refused = refused_for(&manifest, &targets);
+        assert!(refused.contains("bytes of paths"), "{refused}");
+    }
+
+    fn sized(path: &str, mode: &str, size: u64) -> ManifestEntry {
+        ManifestEntry {
+            size: Some(size),
+            ..entry(path, mode)
+        }
+    }
+
+    fn listing_refused(manifest: &[ManifestEntry]) -> String {
+        match judge_listing(manifest) {
+            Err(RunTreeError::Refused(sentence)) => sentence,
+            other => panic!("the listing was not refused: {other:?}"),
+        }
+    }
+
+    /// A link's target is as long as a path may be, by its listed size.
+    #[test]
+    fn a_link_with_a_target_longer_than_a_path_is_refused_by_its_listing() {
+        let within = [
+            sized("README.md", "100644", 5000),
+            sized("l", "120000", 4096),
+            entry("vendor/proto", "160000"),
+        ];
+        assert!(judge_listing(&within).is_ok());
+        let refused = listing_refused(&[sized("l", "120000", 4097)]);
+        assert!(
+            refused.contains("'l'") && refused.contains("4096"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_file_or_a_link_listed_with_no_size_is_refused() {
+        for mode in ["100644", "100755", "120000"] {
+            let refused = listing_refused(&[entry("unsized", mode)]);
+            assert!(refused.contains("'unsized'"), "{mode}: {refused}");
+        }
+    }
+
+    /// The targets kept are counted together, once for each link.
+    #[test]
+    fn the_targets_of_a_trees_links_are_counted_together() {
+        let mut links: Vec<ManifestEntry> = (0..4096)
+            .map(|i| sized(&format!("l{i}"), "120000", 4096))
+            .collect();
+        assert!(judge_listing(&links).is_ok());
+        links.push(sized("last", "120000", 1));
+        let refused = listing_refused(&links);
+        assert!(refused.contains("16777216 bytes"), "{refused}");
+    }
+
+    /// A tree's entries and its submodules' are counted as each page comes.
+    #[test]
+    fn the_entries_of_a_tree_and_its_submodules_are_counted_page_by_page() {
+        let page = |link: usize, files: usize| -> Vec<ManifestEntry> {
+            let file = |i| entry(&format!("m{link}/{i}"), "100644");
+            (0..files).map(file).collect()
+        };
+        let mut entries = Vec::new();
+        for link in 0..10 {
+            assert!(take_listed(&mut entries, page(link, 10_000)).is_ok());
+        }
+        let Err(refused) = take_listed(&mut entries, page(10, 1)) else {
+            panic!("not refused: {} entries", entries.len());
+        };
+        let refused = step_refusal(&refused).expect("a sentence for the run's person");
+        assert!(refused.contains("100000 entries"), "{refused}");
+        assert_eq!(entries.len(), 100_000);
     }
 
     #[test]
