@@ -2063,6 +2063,107 @@ mod rotation {
     }
 }
 
+/// Write the files of a host that is enrolled at `endpoint` with the key made
+/// from `seed`.
+fn write_enrolled_host(dir: &Path, endpoint: &str, seed: [u8; 32]) {
+    let node_id = Uuid::new_v4().to_string();
+    let config = format!(
+        "spec:\n  node:\n    id: \"{node_id}\"\n  cluster:\n    controller:\n      endpoint: \"{endpoint}\"\n"
+    );
+    std::fs::create_dir_all(dir).expect("the state directory");
+    std::fs::write(dir.join("node.key"), seed).expect("node.key");
+    std::fs::write(
+        dir.join("node.token"),
+        make_node_security_token(&node_id, "tenant-a"),
+    )
+    .expect("node.token");
+    std::fs::write(dir.join("aegis-config.yaml"), config).expect("the config");
+}
+
+/// A controller that takes the connection and never answers counts as one whose
+/// answer was lost: the command ends, and the next one has its turn. The clock
+/// is paused, so the test does not wait.
+#[tokio::test(start_paused = true)]
+async fn a_command_ends_when_the_controller_never_answers() {
+    use aegis_orchestrator::commands::edge::token::refresh_in;
+    let limit = std::time::Duration::from_secs(100);
+    // The system takes the connection; nobody reads from it.
+    let silent = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let endpoint = silent.local_addr().expect("an address").to_string();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let enrolled = tmp.path().join("enrolled");
+    write_enrolled_host(&enrolled, &endpoint, [3u8; 32]);
+    for turn in ["first", "second"] {
+        let renewal = tokio::time::timeout(limit, refresh_in(&enrolled))
+            .await
+            .unwrap_or_else(|_| panic!("the {turn} renewal does not end"));
+        let said = format!("{:#}", renewal.expect_err("no answer"));
+        assert!(said.contains("did not answer"), "{turn}: {said}");
+    }
+
+    let new = tmp.path().join("new");
+    let token = make_enrollment_jwt("BEASTLY1", "tenant-a", &endpoint);
+    let enrollment = enroll_run(enroll_args(token, &new), OutputFormat::Text);
+    let enrollment = tokio::time::timeout(limit, enrollment)
+        .await
+        .expect("the enrollment does not end");
+    let said = format!("{:#}", enrollment.expect_err("no answer"));
+    assert!(said.contains("did not answer"), "{said}");
+    assert!(!new.join("node.token").exists());
+}
+
+/// A logout lets a renewal that waits for its answer end first, so that the
+/// renewal does not write its files back into the removed directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_logout_during_a_renewal_leaves_nothing_behind() {
+    use aegis_orchestrator::commands::edge::{logout, token::refresh_in};
+    let seed = [5u8; 32];
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let stub = ScriptedStub::default();
+    stub.state.lock().holds = Some(key.verifying_key().to_bytes().to_vec());
+    let (controller, _shutdown) = spawn_scripted_server(stub).await;
+
+    // In front of the controller: it says when the host has asked, and lets
+    // the answer through when it is told to.
+    let front = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let endpoint = front.local_addr().expect("an address").to_string();
+    let (asked, was_asked) = tokio::sync::oneshot::channel::<()>();
+    let (answer, may_answer) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut host, _) = front.accept().await.expect("the host");
+        let _ = asked.send(());
+        let _ = may_answer.await;
+        let mut controller = tokio::net::TcpStream::connect(controller)
+            .await
+            .expect("the controller");
+        let _ = tokio::io::copy_bidirectional(&mut host, &mut controller).await;
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("edge");
+    write_enrolled_host(&dir, &endpoint, seed);
+
+    let args = logout::LogoutArgs {
+        state_dir: Some(dir.clone()),
+        no_server: true,
+        force: false,
+        no_service: true,
+    };
+    let logout_meanwhile = async {
+        was_asked.await.expect("the renewal asks");
+        let answer_late = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let _ = answer.send(());
+        };
+        tokio::join!(logout::run(args, "127.0.0.1", 0), answer_late).0
+    };
+    let (renewed, removed) = tokio::join!(refresh_in(&dir), logout_meanwhile);
+    renewed.expect("the renewal");
+    removed.expect("the logout");
+    assert!(!dir.exists(), "the renewal wrote its files back");
+}
+
 /// Persistence contract: a re-enroll on the same host MUST reuse the
 /// previously-minted `node_id`. The bootstrap step reads back the existing
 /// `spec.node.id` rather than minting a new one — so the daemon's identity

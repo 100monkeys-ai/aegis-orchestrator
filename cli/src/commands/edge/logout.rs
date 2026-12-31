@@ -116,7 +116,23 @@ pub async fn run(args: LogoutArgs, host: &str, port: u16) -> Result<()> {
         }
     }
 
+    // A command that is changing this host's key or token ends first: it would
+    // write its files back into the removed directory.
+    let held = if state_dir.is_dir() {
+        match super::keys::hold(&state_dir).await {
+            Ok(held) => Some(held),
+            // Logout means logout, also where the lock cannot be had at all.
+            Err(e) if e.is::<std::io::Error>() => {
+                eprintln!("aegis edge logout: {e:#}; removing the local state all the same");
+                None
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
     let message = logout(&state_dir)?;
+    drop(held);
     println!("{message}");
     Ok(())
 }

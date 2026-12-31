@@ -137,8 +137,24 @@ fn decode_issued_token(jwt: &str) -> Result<(String, String)> {
 /// issued `NodeSecurityToken` and decoded metadata.
 ///
 /// The function does NOT touch disk — persisting the issued token is the
-/// caller's responsibility.
+/// caller's responsibility. It ends with an error when the controller does not
+/// answer in time.
 pub async fn run_attest_and_challenge(
+    controller_endpoint: &str,
+    node_id: &str,
+    signing_key: &SigningKey,
+    enrollment_jwt: &str,
+) -> Result<HandshakeOutcome> {
+    super::grpc::answered(attest_and_challenge(
+        controller_endpoint,
+        node_id,
+        signing_key,
+        enrollment_jwt,
+    ))
+    .await
+}
+
+async fn attest_and_challenge(
     controller_endpoint: &str,
     node_id: &str,
     signing_key: &SigningKey,

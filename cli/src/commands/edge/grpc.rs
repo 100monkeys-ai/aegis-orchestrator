@@ -466,18 +466,41 @@ pub fn edge_daemon_appears_running() -> bool {
     }
 }
 
+/// How long a command waits for the controller, the connection included. It
+/// keeps every other command that changes the key or the token waiting.
+const ANSWER_LIMIT: Duration = Duration::from_secs(30);
+
+/// The answer to `asked`, or an error once [`ANSWER_LIMIT`] has passed. The
+/// controller may have done what it was asked all the same, as when its answer
+/// is lost.
+pub(super) async fn answered<T>(
+    asked: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(ANSWER_LIMIT, asked).await {
+        Ok(answer) => answer,
+        Err(_) => Err(anyhow!(
+            "the controller did not answer within {} seconds",
+            ANSWER_LIMIT.as_secs()
+        )),
+    }
+}
+
 /// Issue a `RotateEdgeKey` RPC against the controller. Answers the response
 /// and the controller keys it offers in its metadata, if any.
 pub async fn call_rotate(
     endpoint: &str,
     req: RotateEdgeKeyRequest,
 ) -> Result<(RotateEdgeKeyResponse, Option<String>)> {
-    let channel = connect_controller(endpoint).await?;
-    let mut client = NodeClusterServiceClient::new(channel);
-    let resp = client
-        .rotate_edge_key(tonic::Request::new(req))
-        .await
-        .context("RotateEdgeKey RPC failed")?;
+    let resp = answered(async {
+        let channel = connect_controller(endpoint).await?;
+        let mut client = NodeClusterServiceClient::new(channel);
+        let resp = client
+            .rotate_edge_key(tonic::Request::new(req))
+            .await
+            .context("RotateEdgeKey RPC failed")?;
+        Ok(resp)
+    })
+    .await?;
     let offered = super::handshake::controller_keys_from_metadata(resp.metadata());
     Ok((resp.into_inner(), offered))
 }
