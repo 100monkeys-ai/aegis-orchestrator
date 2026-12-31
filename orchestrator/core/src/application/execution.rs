@@ -8540,6 +8540,45 @@ mod tests {
         );
     }
 
+    /// A prompt's template is its author's text: it renders apart from the
+    /// thread that serves the start, a child's too.
+    #[tokio::test]
+    async fn a_prompt_renders_apart_from_the_serving_thread() {
+        use crate::infrastructure::template_rendering::rendered_on_this_thread;
+        let before = rendered_on_this_thread();
+
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("worker", None, None);
+        let (service, _runtime, _repo, _bus) = refusal_service(&tenant_id, &[&agent], &[]).await;
+        service
+            .start_execution(
+                agent.id,
+                input_with(serde_json::json!({
+                    "topic": "units",
+                    "tenant_id": tenant_id.as_str()
+                })),
+                "test-ctx".to_string(),
+                None,
+            )
+            .await
+            .expect("the start");
+        assert_eq!(rendered_on_this_thread(), before, "a start");
+
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let parent = make_parent_execution_with_tenant(agent.id, "u-abc123");
+        let child = make_agent("child-worker", None, None);
+        let (service, _repo) = build_child_spawn_service(&tenant, &agent, &child, &parent).await;
+        service
+            .start_child_execution(
+                child.id,
+                input_with(serde_json::json!({ "task": "read" })),
+                parent.id,
+            )
+            .await
+            .expect("the child's start");
+        assert_eq!(rendered_on_this_thread(), before, "a child's start");
+    }
+
     /// The conversation a run was started from (AEGIS ADR-126, Update of
     /// 2026-10-07 (2), clause 3).
     const RUN_CONVERSATION: &str = "6c1f0b52-8a3e-4d7b-9f21-0e5d4c3b2a19";
@@ -12376,6 +12415,17 @@ impl StandardExecutionService {
         }
     }
 
+    /// [`Self::prepare_execution_input`] in `tenant`'s turn, apart from the
+    /// threads that serve everybody: the template is its author's text.
+    async fn prepare_input_apart(
+        tenant: &TenantId,
+        input: ExecutionInput,
+        agent: &crate::domain::agent::Agent,
+    ) -> Result<(ExecutionInput, ExecutionInput)> {
+        let agent = agent.clone();
+        work_apart::run(tenant, move || Self::prepare_execution_input(input, &agent)).await?
+    }
+
     pub(crate) fn prepare_execution_input(
         input: ExecutionInput,
         agent: &crate::domain::agent::Agent,
@@ -13568,7 +13618,8 @@ impl StandardExecutionService {
         // `persisted_input` carries the caller's untouched intent and is what
         // the Execution aggregate stores; `runtime_input` carries the
         // rendered prompt and is handed to the supervisor only.
-        let (persisted_input, runtime_input) = Self::prepare_execution_input(input, &agent)?;
+        let (persisted_input, runtime_input) =
+            Self::prepare_input_apart(&tenant_id, input, &agent).await?;
         let (program_files, program_input) = Self::program_for(&agent, &persisted_input.input);
 
         // 3. Create Execution Record: its cap is the agent's tries (AEGIS
@@ -15186,7 +15237,8 @@ impl ExecutionService for StandardExecutionService {
         // 3. Prepare input (render judge's prompt template). The persisted
         // copy preserves the caller's intent; the runtime copy carries the
         // rendered prompt for the supervisor.
-        let (persisted_input, runtime_input) = Self::prepare_execution_input(input, &agent)?;
+        let (persisted_input, runtime_input) =
+            Self::prepare_input_apart(&tenant_id, input, &agent).await?;
         let (program_files, program_input) = Self::program_for(&agent, &persisted_input.input);
 
         // 4. Create child execution record with hierarchy; its cap is the

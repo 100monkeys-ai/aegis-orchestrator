@@ -653,7 +653,8 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 e.security_context_name, e.initiating_user_sub, e.timeout_seconds,
                 e.initiating_user_kind, e.workload_initiator
             FROM executions e
-            INNER JOIN workflow_executions we ON e.workflow_execution_id = we.id
+            INNER JOIN workflow_executions we
+                ON e.input->>'workflow_execution_id' = we.id::text
             WHERE e.tenant_id = $1 AND we.workflow_id = $2
             ORDER BY e.started_at DESC
             LIMIT $3 OFFSET $4
@@ -844,7 +845,8 @@ impl ExecutionRepository for PostgresExecutionRepository {
               AND ($3::uuid IS NULL OR e.agent_id = $3)
               AND ($4::uuid[] IS NULL OR EXISTS (
                   SELECT 1 FROM workflow_executions we
-                  WHERE we.id = e.workflow_execution_id AND we.workflow_id = ANY($4)
+                  WHERE we.id::text = e.input->>'workflow_execution_id'
+                    AND we.workflow_id = ANY($4)
               ))
             ORDER BY e.started_at DESC, e.id DESC
             LIMIT $5 OFFSET $6
@@ -992,7 +994,10 @@ impl ExecutionRepository for PostgresExecutionRepository {
     }
 
     /// The columns a list shows: of the input the beginning of its intent,
-    /// and only where asked; of the iterations their recorded number.
+    /// and only where asked; of the iterations their recorded number. A
+    /// workflow's executions are those whose input names one of its runs (the
+    /// column `workflow_execution_id` is never written), by migration 176's
+    /// index.
     async fn list_rows(
         &self,
         of: &ExecutionsOf,
@@ -1005,14 +1010,14 @@ impl ExecutionRepository for PostgresExecutionRepository {
             ExecutionsOf::Tenant(_) => "tenant_id = $4",
             ExecutionsOf::Agent(..) => "tenant_id = $4 AND agent_id = $5",
             ExecutionsOf::Workflows(..) => {
-                "tenant_id = $4 AND workflow_execution_id IN \
-                 (SELECT id FROM workflow_executions WHERE workflow_id = ANY($5))"
+                "tenant_id = $4 AND input->>'workflow_execution_id' IN \
+                 (SELECT id::text FROM workflow_executions WHERE workflow_id = ANY($5))"
             }
             ExecutionsOf::StartedBy { .. } => {
                 "tenant_id = $4 AND initiating_user_sub = $5 \
                  AND ($6::uuid IS NULL OR agent_id = $6) \
-                 AND ($7::uuid[] IS NULL OR workflow_execution_id IN \
-                 (SELECT id FROM workflow_executions WHERE workflow_id = ANY($7)))"
+                 AND ($7::uuid[] IS NULL OR input->>'workflow_execution_id' IN \
+                 (SELECT id::text FROM workflow_executions WHERE workflow_id = ANY($7)))"
             }
         };
         let sql = format!(

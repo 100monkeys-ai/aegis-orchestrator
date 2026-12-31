@@ -2778,8 +2778,9 @@ fn judge_payload_for(task: String, tool_name: &str, arguments: &Value) -> Value 
     )
 }
 
-#[test]
-fn inner_loop_judge_objective_is_the_rendered_task_for_a_task_keyed_input() {
+#[tokio::test]
+async fn inner_loop_judge_objective_is_the_rendered_task_for_a_task_keyed_input() {
+    use crate::infrastructure::template_rendering::rendered_on_this_thread;
     let agent = agent_from_manifest_yaml(HELLO_WORLD_AGENT_TEMPLATE);
     let (persisted, _runtime) =
         crate::application::execution::StandardExecutionService::prepare_execution_input(
@@ -2788,9 +2789,20 @@ fn inner_loop_judge_objective_is_the_rendered_task_for_a_task_keyed_input() {
         )
         .unwrap();
 
-    let execution_id = ExecutionId::new();
-    let task =
-        ToolInvocationService::semantic_judge_task(execution_id, &persisted, &agent).unwrap();
+    let before = rendered_on_this_thread();
+    let task = ToolInvocationService::semantic_judge_task(
+        &crate::domain::tenant::TenantId::consumer(),
+        ExecutionId::new(),
+        persisted,
+        &agent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rendered_on_this_thread(),
+        before,
+        "it renders apart from the serving thread"
+    );
     let payload = judge_payload_for(
         task,
         "fs.write",
@@ -2804,8 +2816,8 @@ fn inner_loop_judge_objective_is_the_rendered_task_for_a_task_keyed_input() {
     );
 }
 
-#[test]
-fn inner_loop_judge_objective_equals_outer_judge_task() {
+#[tokio::test]
+async fn inner_loop_judge_objective_equals_outer_judge_task() {
     let agent = agent_from_manifest_yaml(HELLO_WORLD_AGENT_TEMPLATE);
     let inputs = [
         hello_world_task_input(),
@@ -2832,9 +2844,14 @@ fn inner_loop_judge_objective_equals_outer_judge_task() {
         // The supervisor's `ValidationContext.task` is the runtime intent
         // (`domain/supervisor.rs`: `input.intent.clone().unwrap_or_default()`).
         let outer_task = runtime.intent.clone().unwrap_or_default();
-        let inner_task =
-            ToolInvocationService::semantic_judge_task(ExecutionId::new(), &persisted, &agent)
-                .unwrap();
+        let inner_task = ToolInvocationService::semantic_judge_task(
+            &crate::domain::tenant::TenantId::consumer(),
+            ExecutionId::new(),
+            persisted,
+            &agent,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             inner_task, outer_task,
             "the inner-loop judge must read the text the worker and the outer judges read"

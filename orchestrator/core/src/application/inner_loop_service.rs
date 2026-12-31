@@ -13,6 +13,7 @@ use tokio::sync::RwLock;
 
 use crate::application::execution::ExecutionService;
 use crate::application::tool_invocation_service::ToolInvocationService;
+use crate::application::work_apart;
 use crate::domain::agent::{AgentId, ToolCallRequirement};
 use crate::domain::dispatch::{
     AgentMessage, ConversationMessage, DispatchAction, DispatchId, OrchestratorMessage, ToolCall,
@@ -460,20 +461,17 @@ struct DoneCheck {
     count: usize,
 }
 
-/// Render `done_when` against the execution's `context_overrides` (the
-/// workflow's blackboard): `None`, with a warning, when a template does not
-/// render or its count is not a whole number, so the try ends as without it.
+/// Render `done_when` against `context`, the execution's `context_overrides`
+/// (the workflow's blackboard): `None`, with a warning, when a template does
+/// not render or its count is not a whole number, so the try ends as without
+/// it.
 fn render_done_when(
     done_when: &crate::domain::agent::DoneWhen,
-    input: &Value,
+    context: &Value,
 ) -> Option<DoneCheck> {
-    let context = input
-        .get("context_overrides")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Default::default()));
     let render = |template: &str| {
         use crate::infrastructure::template_rendering::{render, MissingKey};
-        render(template, &context, MissingKey::IsBlank)
+        render(template, context, MissingKey::IsBlank)
     };
     let new_files = &done_when.new_files;
     match (render(&new_files.under), render(&new_files.count)) {
@@ -968,14 +966,29 @@ impl InnerLoopService {
                             "loading agent {} for its done_when: {e}",
                             parsed_agent_id.0
                         )
-                    })?
-                    .and_then(|done_when| {
-                        let input = match exec_record {
-                            Ok(ref e) => e.input.input.clone(),
-                            Err(_) => Value::Null,
-                        };
-                        render_done_when(&done_when, &input)
-                    });
+                    })?;
+                // Its templates are the agent's author's text, so they render
+                // apart from the threads that serve everybody.
+                let done_when = match done_when {
+                    Some(done_when) => {
+                        let context = exec_record
+                            .as_ref()
+                            .ok()
+                            .and_then(|e| e.input.input.get("context_overrides").cloned())
+                            .unwrap_or_else(|| Value::Object(Default::default()));
+                        let render = move || render_done_when(&done_when, &context);
+                        work_apart::run(&tenant_id, render)
+                            .await
+                            .unwrap_or_else(|error| {
+                                tracing::warn!(
+                                    %error,
+                                    "done_when did not render; the try ends as without it"
+                                );
+                                None
+                            })
+                    }
+                    None => None,
+                };
                 let answer_schema = self
                     .tool_invocation_service
                     .agent_answer_schema(&tenant_id, parsed_agent_id)

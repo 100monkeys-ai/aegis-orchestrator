@@ -3108,10 +3108,12 @@ impl ToolInvocationService {
                                     ))
                                 })?;
                             let execution_objective = Self::semantic_judge_task(
+                                tenant_id,
                                 execution_id,
-                                &worker_execution.input,
+                                worker_execution.input,
                                 agent,
-                            )?;
+                            )
+                            .await?;
                             let available_tools = self
                                 .get_available_tools_for_agent(tenant_id, *agent_id)
                                 .await

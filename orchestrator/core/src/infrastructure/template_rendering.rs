@@ -80,12 +80,25 @@ pub fn render<T: Serialize>(
     render_until(template, data, missing, Instant::now() + MAX_TIME)
 }
 
+#[cfg(test)]
+thread_local! {
+    static RENDERED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many templates the thread that asks has rendered.
+#[cfg(test)]
+pub(crate) fn rendered_on_this_thread() -> usize {
+    RENDERED_HERE.with(std::cell::Cell::get)
+}
+
 fn render_until<T: Serialize>(
     template: &str,
     data: &T,
     missing: MissingKey,
     until: Instant,
 ) -> Result<String, NotRendered> {
+    #[cfg(test)]
+    RENDERED_HERE.with(|rendered| rendered.set(rendered.get() + 1));
     if let Some(refusal) = crate::domain::template_shape::refusal(template) {
         return Err(NotRendered::Refused(refusal));
     }

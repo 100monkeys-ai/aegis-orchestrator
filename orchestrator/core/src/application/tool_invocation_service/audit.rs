@@ -359,21 +359,28 @@ impl ToolInvocationService {
     /// and the outer-loop judges' `task`
     /// ([`StandardExecutionService::render_task`]). An execution whose task
     /// cannot be rendered, or renders empty, fails the judged call rather
-    /// than being judged without its objective.
+    /// than being judged without its objective. It renders in `tenant_id`'s
+    /// turn, apart from the threads that serve everybody.
     ///
     /// [`StandardExecutionService::render_task`]: crate::application::execution::StandardExecutionService::render_task
-    pub(super) fn semantic_judge_task(
+    pub(super) async fn semantic_judge_task(
+        tenant_id: &TenantId,
         execution_id: crate::domain::execution::ExecutionId,
-        input: &ExecutionInput,
+        input: ExecutionInput,
         agent: &crate::domain::agent::Agent,
     ) -> Result<String, SealSessionError> {
-        let task =
-            crate::application::execution::StandardExecutionService::render_task(input, agent)
-                .map_err(|e| {
-                    SealSessionError::InternalError(format!(
+        use crate::application::{execution::StandardExecutionService, work_apart};
+        let agent = agent.clone();
+        let render = move || StandardExecutionService::render_task(&input, &agent);
+        let task = match work_apart::run(tenant_id, render).await {
+            Ok(task) => task,
+            Err(not_done) => Err(not_done.into()),
+        }
+        .map_err(|e| {
+            SealSessionError::InternalError(format!(
                 "Inner-loop semantic judge: cannot render the task of execution {execution_id}: {e}"
             ))
-                })?;
+        })?;
         match task {
             Some(task) if !task.trim().is_empty() => Ok(task),
             _ => Err(SealSessionError::InternalError(format!(

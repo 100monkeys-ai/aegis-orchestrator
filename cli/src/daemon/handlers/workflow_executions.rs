@@ -509,13 +509,36 @@ pub(crate) async fn workflow_execution_temporal_linkage(
     }))
 }
 
+/// The part of the daemon's state that the list of runs is read from.
+#[derive(Clone)]
+pub(crate) struct RunListState {
+    workflow_execution_repo: Arc<dyn WorkflowExecutionRepository>,
+    workflow_repo: Arc<dyn aegis_orchestrator_core::domain::repository::WorkflowRepository>,
+    /// The most runs one page answers.
+    max_list_limit: usize,
+}
+
+impl axum::extract::FromRef<Arc<AppState>> for RunListState {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        Self {
+            workflow_execution_repo: state.workflow_execution_repo.clone(),
+            workflow_repo: state.workflow_repo.clone(),
+            max_list_limit: state
+                .config
+                .spec
+                .max_execution_list_limit
+                .unwrap_or(DEFAULT_MAX_EXECUTION_LIST_LIMIT),
+        }
+    }
+}
+
 /// GET /v1/workflows/executions - List workflow executions (paginated, newest first)
 ///
 /// `limit` (20 when absent) is held to the node's `max_execution_list_limit`;
 /// a page that others follow names the next one's offset in `x-next-offset`.
 /// `active=true` lists the pending and the running ones alone.
 pub(crate) async fn list_workflow_executions_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RunListState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
     workspace: Option<Extension<TenantId>>,
@@ -528,13 +551,7 @@ pub(crate) async fn list_workflow_executions_handler(
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(20)
-        .min(
-            state
-                .config
-                .spec
-                .max_execution_list_limit
-                .unwrap_or(DEFAULT_MAX_EXECUTION_LIST_LIMIT),
-        );
+        .min(state.max_list_limit);
     let offset = params
         .get("offset")
         .and_then(|v| v.parse::<usize>().ok())
@@ -2589,6 +2606,10 @@ spec:
 #[cfg(test)]
 #[path = "run_steps_routes_tests.rs"]
 mod run_steps_routes_tests;
+
+#[cfg(test)]
+#[path = "run_list_route_tests.rs"]
+mod run_list_route_tests;
 
 #[cfg(test)]
 #[path = "run_output_scope_tests.rs"]

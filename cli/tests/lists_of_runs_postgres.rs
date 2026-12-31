@@ -264,6 +264,15 @@ async fn the_pages_of_a_persons_own_executions_hold_nobody_elses() {
     let other_agent = insert_agent(&db.pool, &shared).await;
     let agent_elsewhere = insert_agent(&db.pool, &elsewhere).await;
 
+    // One of mine and the colleague's run in a workflow, which a save stores
+    // in their input.
+    let workflow = insert_workflow(&db.pool, &shared, "outreach").await;
+    let in_run = workflow_run(&shared, workflow, 1, serde_json::json!({}));
+    PostgresWorkflowExecutionRepository::new(db.pool.clone())
+        .save_for_tenant(&shared, &in_run)
+        .await
+        .unwrap();
+
     let mut mine = Vec::new();
     for (tenant, agent, starter, second) in [
         (&shared, other_agent, Some("me"), 9),
@@ -275,6 +284,7 @@ async fn the_pages_of_a_persons_own_executions_hold_nobody_elses() {
     ] {
         let mut run = execution(tenant, agent, second, "work");
         run.initiating_user_sub = starter.map(str::to_string);
+        run.input.workflow_execution_id = matches!(second, 7 | 8).then_some(in_run.id.0);
         repo.save_for_tenant(tenant, &run).await.unwrap();
         if starter == Some("me") && tenant == &shared {
             mine.push(run);
@@ -295,26 +305,28 @@ async fn the_pages_of_a_persons_own_executions_hold_nobody_elses() {
     let of_agent = of_me(Some(agent), Vec::new());
     assert_eq!(each_page_of_executions(&repo, &of_agent).await, ids[1..]);
 
-    // One of mine and the colleague's ran in a workflow.
-    let workflow = insert_workflow(&db.pool, &shared, "outreach").await;
-    let run = workflow_run(&shared, workflow, 1, serde_json::json!({}));
-    PostgresWorkflowExecutionRepository::new(db.pool.clone())
-        .save_for_tenant(&shared, &run)
-        .await
-        .unwrap();
-    sqlx::query(
-        "UPDATE executions SET workflow_execution_id = $1 \
-         WHERE id = $2 OR initiating_user_sub = 'colleague'",
-    )
-    .bind(run.id.0)
-    .bind(ids[1].0)
-    .execute(&db.pool)
-    .await
-    .unwrap();
     let of_workflow = of_me(None, vec![workflow]);
     assert_eq!(each_page_of_executions(&repo, &of_workflow).await, ids[1..2]);
     let of_another = of_me(None, vec![WorkflowId::new()]);
     assert!(each_page_of_executions(&repo, &of_another).await.is_empty());
+    let whole = repo
+        .find_started_by_for_tenant(&shared, "me", None, &[workflow], 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(whole.iter().map(|e| e.id).collect::<Vec<_>>(), ids[1..2]);
+
+    // The workflow's own list has the colleague's too, the newer of the two.
+    let everyones = ExecutionsOf::Workflows(shared.clone(), vec![workflow]);
+    let listed = each_page_of_executions(&repo, &everyones).await;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[1], ids[1]);
+    let whole = repo
+        .find_by_workflow_for_tenant(&shared, workflow, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(whole.iter().map(|e| e.id).collect::<Vec<_>>(), listed);
+    let elsewheres = ExecutionsOf::Workflows(elsewhere.clone(), vec![workflow]);
+    assert!(each_page_of_executions(&repo, &elsewheres).await.is_empty());
 
     db.drop().await;
 }

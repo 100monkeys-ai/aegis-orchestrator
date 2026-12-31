@@ -28,6 +28,7 @@
 
 use crate::application::agent::AgentLifecycleService;
 use crate::application::execution::ExecutionService;
+use crate::application::work_apart;
 use crate::domain::events::ExecutionEvent;
 use crate::domain::execution::{ExecutionId, ExecutionInput, ExecutionStatus};
 use crate::domain::output_handler::OutputHandlerConfig;
@@ -182,6 +183,7 @@ impl StandardOutputHandlerService {
             body_template,
             final_output,
             timeout_seconds,
+            tenant_id,
         )
         .await
         .map_err(|e| {
@@ -559,7 +561,7 @@ async fn invoke_agent_handler(
             "output": final_output,
             "intent": intent.unwrap_or(""),
         });
-        render_handler_template(template, &ctx)?
+        render_handler_template(tenant_id, template, ctx).await?
     } else {
         final_output.to_string()
     };
@@ -642,17 +644,24 @@ async fn invoke_agent_handler(
 /// `template` rendered with `data`. A missing key fails (AEGIS DEC-31 c3,
 /// CLAUSE-474), and the handler is handed the error placeholder, never a blank
 /// or the raw output. A template over a limit ([`template_rendering`]) fails
-/// the handler.
-fn render_handler_template(template: &str, data: &serde_json::Value) -> anyhow::Result<String> {
-    match template_rendering::render(template, data, MissingKey::Fails) {
+/// the handler. It renders in `tenant_id`'s turn, apart from the threads that
+/// serve everybody.
+async fn render_handler_template(
+    tenant_id: &TenantId,
+    template: &str,
+    data: serde_json::Value,
+) -> anyhow::Result<String> {
+    let template = template.to_string();
+    let render = move || match template_rendering::render(&template, &data, MissingKey::Fails) {
         Ok(text) => Ok(text),
         Err(NotRendered::Refused(refusal)) => Err(anyhow!(
             "the output handler's template cannot be used: {refusal}"
         )),
         Err(NotRendered::Failed(e)) => Ok(
-            crate::infrastructure::prompt_template_engine::render_error_placeholder(template, &e),
+            crate::infrastructure::prompt_template_engine::render_error_placeholder(&template, &e),
         ),
-    }
+    };
+    work_apart::run(tenant_id, render).await?
 }
 
 /// POST final output to a webhook URL using `reqwest`.
@@ -663,11 +672,12 @@ async fn invoke_webhook_handler(
     body_template: Option<&str>,
     final_output: &str,
     timeout_seconds: Option<u64>,
+    tenant_id: &TenantId,
 ) -> anyhow::Result<Option<String>> {
     // Render the body template if provided.
     let body = if let Some(template) = body_template {
         let ctx = serde_json::json!({ "output": final_output });
-        render_handler_template(template, &ctx)?
+        render_handler_template(tenant_id, template, ctx).await?
     } else {
         final_output.to_string()
     };
@@ -1867,6 +1877,48 @@ mod tests {
         }
     }
 
+    /// A handler's template is its author's text: it renders apart from the
+    /// thread that serves the handler.
+    #[tokio::test]
+    async fn a_handlers_template_renders_apart_from_the_serving_thread() {
+        use crate::infrastructure::template_rendering::rendered_on_this_thread;
+        let before = rendered_on_this_thread();
+
+        let lifecycle: Arc<dyn AgentLifecycleService> = Arc::new(OneAgentLifecycle {
+            agent: test_agent("test-formatter"),
+            only_for: None,
+        });
+        let tenant = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");
+        let exec_svc: Arc<dyn ExecutionService> =
+            Arc::new(CapturingExecutionService::new(tenant.clone()));
+        invoke_agent_handler(
+            &exec_svc,
+            &lifecycle,
+            "test-formatter",
+            Some("Format this: {{output}}"),
+            "the output",
+            None,
+            Some(5),
+            None,
+            &tenant,
+            None,
+        )
+        .await
+        .expect("the handler runs");
+        assert_eq!(rendered_on_this_thread(), before, "an agent's input");
+
+        let (service, tenant, parent) = webhook_service(Some(vec!["hooks.allowed.test"]));
+        let mut config = webhook("https://hooks.allowed.test/aegis", &[]);
+        if let OutputHandlerConfig::Webhook { body_template, .. } = &mut config {
+            *body_template = Some("{{output}}".to_string());
+        }
+        service
+            .invoke(&config, "the output", Some(&parent), &tenant, None, None)
+            .await
+            .expect_err("the name is nobody's");
+        assert_eq!(rendered_on_this_thread(), before, "a webhook's body");
+    }
+
     /// A handler whose template is not taken fails with the sentence: no agent
     /// is started and no address is looked up.
     #[tokio::test]
@@ -1905,6 +1957,7 @@ mod tests {
             Some(PARTS),
             "the output",
             Some(2),
+            &tenant,
         )
         .await
         .expect_err("a template with parts fails the handler");
@@ -1975,9 +2028,16 @@ mod webhook_destination_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/hook", listener.local_addr().unwrap());
 
-        let result =
-            invoke_webhook_handler(&url, "POST", &HashMap::new(), None, "the output", Some(2))
-                .await;
+        let result = invoke_webhook_handler(
+            &url,
+            "POST",
+            &HashMap::new(),
+            None,
+            "the output",
+            Some(2),
+            &TenantId::consumer(),
+        )
+        .await;
 
         let err = result.expect_err("a webhook to a loopback address must be refused");
         assert!(err.to_string().contains("refused"), "{err}");

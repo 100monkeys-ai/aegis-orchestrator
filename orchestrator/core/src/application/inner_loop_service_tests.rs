@@ -3103,6 +3103,25 @@ async fn done_when_ends_the_try_with_the_files_written() {
     assert!(complaints.is_empty(), "{}", complaints.join("\n"));
 }
 
+/// `done_when` is its agent's author's text: it renders apart from the thread
+/// that serves the try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn done_when_renders_apart_from_the_serving_thread() {
+    use crate::infrastructure::template_rendering::rendered_on_this_thread;
+    let w = world(
+        agent_executing(DONE_WHEN_TWO_UNDER_THE_REPOSITORY),
+        vec![answer("nothing to write")],
+    )
+    .await
+    .with_a_writable_workspace()
+    .await
+    .on_a_blackboard_naming_the_repository()
+    .with_the_first_try_started();
+    let before = rendered_on_this_thread();
+    w.generate().await.expect("the try ends");
+    assert_eq!(rendered_on_this_thread(), before);
+}
+
 /// R3: a file written then deleted does not count; the try ends when two
 /// files the execution created exist, and the answer names those two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
