@@ -33,6 +33,7 @@ pub(crate) mod mcp_connections;
 pub(crate) mod network_grants;
 pub(crate) mod observability;
 pub(crate) mod operator_escalations;
+pub(crate) mod payment_notice;
 pub(crate) mod price_list;
 pub(crate) mod profiles;
 pub(crate) mod schedules;

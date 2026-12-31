@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use super::tests::webhook_self_healing::InMemoryBillingRepo;
 use super::*;
+use crate::daemon::handlers::payment_notice::{PaymentNotice, PaymentNoticeKind};
 use crate::daemon::handlers::stripe_stand_in::{
     line, list, price, subscription, with, Answer, StripeStandIn, PERIOD_END,
 };
@@ -48,6 +49,8 @@ fn business() -> Value {
 struct Reached {
     fails: AtomicBool,
     by: Mutex<Vec<(String, TenantTier)>>,
+    notices_fail: AtomicBool,
+    notices: Mutex<Vec<PaymentNotice>>,
 }
 
 #[async_trait::async_trait]
@@ -58,6 +61,14 @@ impl PlanFollows for Reached {
         }
         let told = (tenant_id.as_str().to_string(), *tier);
         self.by.lock().unwrap().push(told);
+        Ok(())
+    }
+
+    async fn tell_of_payment(&self, notice: &PaymentNotice) -> Result<(), Unfinished> {
+        if self.notices_fail.load(SeqCst) {
+            return Err(Unfinished::at("telling a person")("no connection"));
+        }
+        self.notices.lock().unwrap().push(notice.clone());
         Ok(())
     }
 }
@@ -126,6 +137,21 @@ impl Core {
 
     fn reached(&self) -> Vec<(String, TenantTier)> {
         self.reached.by.lock().unwrap().clone()
+    }
+
+    fn notices(&self) -> Vec<PaymentNotice> {
+        self.reached.notices.lock().unwrap().clone()
+    }
+}
+
+/// What the person of `sub_1`, a Pro plan, is told.
+fn notice(kind: PaymentNoticeKind) -> PaymentNotice {
+    PaymentNotice {
+        user_id: PERSON.to_string(),
+        kind,
+        plan: "pro",
+        subscription_id: "sub_1".to_string(),
+        period_end: Some(PERIOD_END),
     }
 }
 
@@ -334,6 +360,58 @@ async fn a_failed_payment_counts_only_while_the_stored_subscription_is_behind() 
             plan(stored, TenantTier::Pro, expected),
             "{case}"
         );
+    }
+}
+
+/// A person whose payment is due is told, and so is one whose plan ends while
+/// it still is. A payment that was made, a plan its person ended, and a plan
+/// followed by another one are nothing to tell (zaru ITEM-2016).
+#[tokio::test]
+async fn a_person_is_told_of_a_payment_that_is_due_and_of_the_end_it_brings() {
+    use PaymentNoticeKind::{Due, Ended};
+    use SubscriptionStatus::{Active, PastDue};
+    for (event, at_stripe, stored, held, told) in [
+        (PAYMENT_FAILED, "past_due", Active, vec![], Some(Due)),
+        (UPDATED, "past_due", Active, vec![], Some(Due)),
+        (PAYMENT_FAILED, "active", Active, vec![], None),
+        (DELETED, "canceled", PastDue, vec![], Some(Ended)),
+        (DELETED, "canceled", Active, vec![], None),
+        (DELETED, "canceled", PastDue, vec![business()], None),
+    ] {
+        let case = format!("{event} {at_stripe} {stored:?} {}", held.len());
+        let core = Core::keeping("sub_1", TenantTier::Pro, stored).await;
+        core.stripe
+            .answers(READ, Answer::ok(pro(at_stripe)))
+            .answers(LIST, Answer::ok(list(held)));
+        core.receives(event).await.expect("finished");
+        let told: Vec<_> = told.map(notice).into_iter().collect();
+        assert_eq!(core.notices(), told, "{case}");
+    }
+}
+
+/// A person who could not be told is told when the event comes again; the plan
+/// is what it would be without the notice.
+#[tokio::test]
+async fn a_person_who_could_not_be_told_is_told_when_the_event_comes_again() {
+    use PaymentNoticeKind::{Due, Ended};
+    use SubscriptionStatus::{Active, Canceled, PastDue};
+    use TenantTier::{Free, Pro};
+    for (event, at_stripe, stored, kind, left) in [
+        (PAYMENT_FAILED, "past_due", Active, Due, (Pro, PastDue)),
+        (DELETED, "canceled", PastDue, Ended, (Free, Canceled)),
+    ] {
+        let core = Core::keeping("sub_1", Pro, stored).await;
+        for _ in 0..2 {
+            core.stripe
+                .answers(READ, Answer::ok(pro(at_stripe)))
+                .answers(LIST, Answer::ok(list(vec![])));
+        }
+        core.reached.notices_fail.store(true, SeqCst);
+        assert!(core.receives(event).await.is_err(), "{event}");
+        core.reached.notices_fail.store(false, SeqCst);
+        core.receives(event).await.expect("finished");
+        assert_eq!(core.notices(), [notice(kind)], "{event}");
+        assert_eq!(core.plan().await, plan("sub_1", left.0, left.1), "{event}");
     }
 }
 

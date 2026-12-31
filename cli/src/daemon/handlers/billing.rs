@@ -73,6 +73,7 @@ use stripe_product::product::ListProduct;
 use stripe_product::RecurringInterval;
 
 use crate::daemon::handlers::billing_time_limit::STRIPE_TIME_LIMIT;
+use crate::daemon::handlers::payment_notice::{self, PaymentNotice, PaymentNoticeKind};
 use crate::daemon::handlers::price_list::PriceList;
 use crate::daemon::state::AppState;
 
@@ -3399,6 +3400,10 @@ trait PlanFollows: Send + Sync {
         tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
         tier: &TenantTier,
     ) -> Result<(), Unfinished>;
+
+    /// The person is told of their payment. May be done again: they are told
+    /// once.
+    async fn tell_of_payment(&self, notice: &PaymentNotice) -> Result<(), Unfinished>;
 }
 
 #[async_trait::async_trait]
@@ -3413,6 +3418,38 @@ impl PlanFollows for AppState {
         let team = reconcile_team_suspension(self, tenant_id, tier).await;
         sign_in.and(team)
     }
+
+    async fn tell_of_payment(&self, notice: &PaymentNotice) -> Result<(), Unfinished> {
+        let url = self.zaru_url.as_deref();
+        let secret = self.zaru_internal_secret.as_deref();
+        payment_notice::send(url, secret, notice).await
+    }
+}
+
+/// Tell the person who pays for `sub`, on the plan `tier`, of their payment.
+/// Nothing is owed on Free.
+async fn tell_of_payment(
+    events: &StripeEvents<'_>,
+    sub: &TenantSubscription,
+    obj: &serde_json::Value,
+    tier: &TenantTier,
+    kind: PaymentNoticeKind,
+) -> Result<(), Unfinished> {
+    let person = sub
+        .user_sub
+        .clone()
+        .or_else(|| consumer_tenant_id_to_user_sub(&sub.tenant_id));
+    let Some(user_id) = person.filter(|_| *tier != TenantTier::Free) else {
+        return Ok(());
+    };
+    let notice = PaymentNotice {
+        user_id,
+        kind,
+        plan: tier_to_str(tier),
+        subscription_id: obj["id"].as_str().unwrap_or_default().to_string(),
+        period_end: obj["current_period_end"].as_i64(),
+    };
+    events.follows.tell_of_payment(&notice).await
 }
 
 /// What the events of subscriptions read and write.
@@ -4112,6 +4149,11 @@ async fn handle_subscription_changed(
         .await
         .map_err(Unfinished::at("moving the seat add-on"))??;
 
+    // Last, so that a mail that cannot be sent holds nothing else up.
+    if status == SubscriptionStatus::PastDue {
+        tell_of_payment(events, &sub, obj, &tier, PaymentNoticeKind::Due).await?;
+    }
+
     info!(
         tenant_id = %sub.tenant_id,
         status = status_str,
@@ -4270,6 +4312,11 @@ async fn handle_subscription_ended(
 
     // Down to what the person still pays for at Stripe, or to Free.
     let other = held_beside(events.stripe, &sub.stripe_customer_id, subscription_id).await?;
+    // Before the end is stored: after it the row no longer says that a payment
+    // was due, and an event that comes again would tell nobody.
+    if other.is_none() && sub.status == SubscriptionStatus::PastDue {
+        tell_of_payment(events, &sub, obj, &sub.tier, PaymentNoticeKind::Ended).await?;
+    }
     let tier = end_stored_subscription(events.rows, &sub, other)
         .await
         .map_err(Unfinished::at("storing the end of a subscription"))?;
