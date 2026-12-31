@@ -22,6 +22,7 @@ pub mod init;
 pub mod nal_forward;
 pub mod node;
 pub mod platform;
+mod private_file;
 pub mod profile;
 pub mod restart;
 pub mod seal;

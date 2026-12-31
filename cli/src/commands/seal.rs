@@ -17,6 +17,7 @@ use chrono::Utc;
 use clap::Subcommand;
 use serde_json::Value;
 
+use super::private_file::write_private;
 use crate::daemon::seal_client::{person_session, post_envelope, SealSession};
 use crate::daemon::DaemonClient;
 use crate::output::{render_serialized, OutputFormat};
@@ -104,28 +105,9 @@ fn answer_of(status: reqwest::StatusCode, body: Value) -> Result<Value> {
 /// Write `envelope` to `path`, readable and writable by its owner alone: it
 /// holds the session's token.
 fn write_envelope(path: &Path, envelope: &Value) -> Result<()> {
-    use std::io::Write;
     let text =
         serde_json::to_string_pretty(envelope).context("Failed to serialize the envelope")?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("Failed to open {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // A file that was already there keeps its mode unless it is set.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("Failed to restrict {}", path.display()))?;
-    }
-    file.write_all(text.as_bytes())
-        .with_context(|| format!("Failed to write {}", path.display()))
+    write_private(path, &text)
 }
 
 fn show(output: OutputFormat, answer: &Value) -> Result<()> {

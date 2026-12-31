@@ -23,6 +23,7 @@ use colored::Colorize;
 use dialoguer::Confirm;
 
 use super::init::{self, compose::ComposeRunner, InitArgs};
+use super::private_file::env_file_warning;
 use super::update::{persist_image_tag, refresh_compose, resolve_image_tag};
 
 /// Arguments for `aegis up`
@@ -113,6 +114,9 @@ pub async fn run(args: UpArgs) -> Result<()> {
     // Stack already installed — refresh the requested image tag, then bring it up.
     println!();
     println!("{}", "Starting AEGIS stack...".bold());
+    if let Some(warning) = env_file_warning(&dir) {
+        println!("  {} {warning}", "⚠".yellow());
+    }
 
     let image_tag = resolve_image_tag(&config_file_path, args.tag.as_deref());
     refresh_compose(&dir, &image_tag, false).await?;

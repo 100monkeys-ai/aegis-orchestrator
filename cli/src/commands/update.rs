@@ -90,6 +90,10 @@ pub async fn execute(
         );
     }
 
+    if let Some(warning) = super::private_file::env_file_warning(&dir) {
+        println!("  {} {warning}", "⚠".yellow());
+    }
+
     // ─── Resolve image tag ────────────────────────────────────────────────────
     let config_file_path = config_path
         .clone()
