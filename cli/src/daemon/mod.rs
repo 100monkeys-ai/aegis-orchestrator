@@ -60,6 +60,7 @@ pub mod handlers;
 #[cfg(unix)]
 pub mod install;
 pub mod later_indexes;
+pub(crate) mod listeners;
 pub(crate) mod log_sanitize;
 #[cfg(test)]
 mod migration_start_tests;

@@ -506,6 +506,7 @@ async fn start_platform_listener(
     ca: Arc<aegis_orchestrator_core::infrastructure::platform_tls::ca::PlatformCa>,
     intake: Arc<aegis_orchestrator_core::application::execution_events::ExecutionEventIntake>,
     seal_issuer: Arc<aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer>,
+    listeners: &crate::daemon::listeners::Listeners,
 ) -> Result<()> {
     use aegis_orchestrator_core::domain::node_config::FirstCertificatesConfig;
     use aegis_orchestrator_core::infrastructure::platform_tls::token_review::{
@@ -570,7 +571,7 @@ async fn start_platform_listener(
         ),
     );
     report_platform_listener(true);
-    tokio::spawn(async move {
+    listeners.spawn("platform", async move {
         let services = PlatformServices {
             execution_events: Some(ExecutionEventsService::new(intake)),
             platform_identity,
@@ -2770,6 +2771,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let platform_ca = open_platform_ca(&config, secrets_manager.transit())
         .await
         .context("the orchestrator does not start")?;
+    // The end of any gRPC listener from here on stops the daemon.
+    let listeners = crate::daemon::listeners::Listeners::new();
     start_platform_listener(
         &config,
         platform_ca.clone(),
@@ -2789,6 +2792,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ),
         ),
         seal_issuer.clone(),
+        &listeners,
     )
     .await
     .context("the orchestrator does not start")?;
@@ -5674,7 +5678,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         )
         .with_context(|| format!("spec.runtime.file_service_socket: cannot listen on {path}"))?;
         let fsal = nfs_gateway.fsal().clone();
-        tokio::spawn(async move {
+        listeners.spawn("file service", async move {
             tracing::info!(%path, "Serving the file service on its socket");
             if let Err(e) = aegis_orchestrator_core::presentation::grpc::server::serve_file_service(
                 fsal,
@@ -5688,7 +5692,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         });
     }
 
-    tokio::spawn(async move {
+    listeners.spawn("runtime", async move {
         tracing::info!(address = %grpc_addr, "Starting gRPC server");
         if let Err(e) = aegis_orchestrator_core::presentation::grpc::server::start_grpc_server(
             aegis_orchestrator_core::presentation::grpc::server::GrpcServerConfig {
@@ -6144,7 +6148,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     .context("configuring cluster gRPC server TLS")?;
             }
             let cluster_mtls = cluster_tls.is_some();
-            tokio::spawn(async move {
+            listeners.spawn("cluster", async move {
                 tracing::info!(address = %cluster_addr, mtls = cluster_mtls, "Starting cluster gRPC server on port {cluster_grpc_port}");
                 let cluster_server = NodeClusterServiceServer::new(handler);
                 let storage_server = RemoteStorageServiceServer::new(RemoteStorageServiceHandler);
@@ -6782,6 +6786,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             .unwrap_or(25),
     );
     let (joined, executions) = (joined_cluster.as_ref(), &execution_service);
+    let stop = {
+        let listeners = listeners.clone();
+        async move { listeners.stop_signal(shutdown_signal()).await }
+    };
     crate::daemon::stop::serve_until_stopped(
         listener,
         app,
@@ -6789,7 +6797,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             config.spec.http_connections.clone(),
             http_proxies,
         ),
-        shutdown_signal(),
+        stop,
         stop_time,
         |share| async move {
             // An approved call runs in a task of its own, which no open
@@ -6839,6 +6847,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .shutdown_within(aegis_orchestrator_core::domain::node_config::HAND_OVER_WITHIN)
         .await;
 
+    if let Some(listener) = listeners.ended() {
+        anyhow::bail!("the {listener} gRPC listener ended; the daemon stopped to be started again");
+    }
     Ok(())
 }
 
