@@ -3738,6 +3738,29 @@ impl ToolInvocationService {
         }
     }
 
+    /// Why a profile of `chain` does not let the own step of `run` call
+    /// `tool_name`, read now as `person`'s; `None` when every one does (AEGIS
+    /// ADR-140 D7; Updates, 2026-12-13). `contexts` are the run's choices.
+    pub(super) async fn step_profile_refusal(
+        &self,
+        tenant_id: &TenantId,
+        person: Option<&str>,
+        chain: &crate::domain::execution::ProfileChain,
+        tool_name: &str,
+        run: crate::domain::execution::ExecutionId,
+        contexts: &crate::domain::execution::ExecutionContexts,
+    ) -> Option<String> {
+        for profile in chain.all() {
+            if let Err(refused) = self
+                .admit_by_profile(tenant_id, person, profile, tool_name, run, Some(contexts))
+                .await
+            {
+                return Some(refused.sentence(true));
+            }
+        }
+        None
+    }
+
     /// A `contexts` map with each server read by its own name (Carbon
     /// Forge ADR-0198, Update of 2026-10-21, R3 step 1); a server named
     /// twice with a `null` beside a choice is refused before anything runs.

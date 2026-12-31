@@ -232,8 +232,8 @@ pub trait ApprovedCallRunner: Send + Sync {
 
     /// The person's connections the run of a waiting call may act through,
     /// for its card to name: those its choice holds for the remote server its
-    /// tool belongs to, empty where that names none or cannot be read. `None`
-    /// for a tool of no remote server.
+    /// tool belongs to, empty where that names none. `None` for a tool of no
+    /// remote server, and where the choice cannot be read.
     async fn connections_of(
         &self,
         _request: &ToolApprovalRequest,
@@ -378,6 +378,13 @@ impl ToolApprovalService {
             profile_bounds: call.profile_bounds.to_vec(),
             admitted_by: None,
         };
+        // A workflow's `tool_call` is stored as its step, `tool` and `args`;
+        // its person reads the arguments the tool is called with.
+        if request.is_workflow_tool_call() {
+            request.summary = call
+                .contract
+                .summarize(call.tool_name, &call.arguments["args"]);
+        }
         if let Some(run) = call
             .run_approval
             .as_ref()

@@ -25,6 +25,11 @@ impl ApprovedCallRunner for ToolInvocationService {
         if let Some(outcome) = self.workflow_host_action_on_approval(request).await {
             return outcome;
         }
+        // So does a workflow's own `tool_call`: its run's record says which
+        // connections it chose.
+        if let Some(outcome) = self.workflow_tool_call_on_approval(request).await {
+            return outcome;
+        }
         // An agent's registration of a manifest declaring `unattended`: the
         // person's approval of its card registers that manifest (AEGIS
         // ADR-164, Update of 2026-12-16, item 3).
@@ -205,28 +210,43 @@ impl ApprovedCallRunner for ToolInvocationService {
     }
 
     /// Read as the run reads it (`gateway_acting`): the choice of the
-    /// execution's record where it has one, else the stored call's own.
+    /// execution's record where it has one, else the stored call's own. A
+    /// workflow's own step has its run's; of a run that is gone, as of a
+    /// record that cannot be read, nothing is said.
     async fn connections_of(
         &self,
         request: &ToolApprovalRequest,
     ) -> Option<Vec<crate::domain::credential::CredentialBindingId>> {
         let (server, _) = self.remote_tool_of(&request.tool_name)?;
-        let choice = match self.execution_record(request.execution_id).await {
-            Ok(Some(execution)) => Ok(Some(
-                self.remote_tool_former_names
-                    .execution_contexts(execution.input.contexts()),
-            )),
-            Ok(None) => self.stored_choice(request, &stored_chain(request)).await,
-            Err(e) => Err(e),
+        let choice = if request.is_workflow_tool_call() {
+            let of_run = self
+                .contexts_of_run(&request.tenant_id, request.execution_id)
+                .await;
+            if matches!(of_run, Ok(None)) {
+                return None;
+            }
+            of_run
+        } else {
+            match self.execution_record(request.execution_id).await {
+                Ok(Some(execution)) => Ok(Some(
+                    self.remote_tool_former_names
+                        .execution_contexts(execution.input.contexts()),
+                )),
+                Ok(None) => self.stored_choice(request, &stored_chain(request)).await,
+                Err(e) => Err(e),
+            }
         };
-        let contexts = choice.unwrap_or_else(|e| {
-            tracing::warn!(
-                approval_id = %request.id,
-                error = %e,
-                "The connections of a waiting call could not be read"
-            );
-            None
-        });
+        let contexts = match choice {
+            Ok(contexts) => contexts,
+            Err(e) => {
+                tracing::warn!(
+                    approval_id = %request.id,
+                    error = %e,
+                    "The connections of a waiting call could not be read"
+                );
+                return None;
+            }
+        };
         Some(match contexts.unwrap_or_default().server(server) {
             crate::domain::execution::ServerChoice::Bindings(ids) => ids,
             _ => Vec::new(),

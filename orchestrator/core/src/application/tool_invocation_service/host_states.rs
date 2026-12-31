@@ -880,7 +880,7 @@ impl ToolInvocationService {
             return http_check(&args).await;
         }
         if action == "tool_call" {
-            return self.tool_call(tenant, run, &args).await;
+            return self.tool_call(tenant, run, &args, StepGate::Asks).await;
         }
         if action == "provider_state_plan" || action == "provider_state_apply" {
             return self
@@ -2119,6 +2119,120 @@ impl ToolInvocationService {
     }
 }
 
+/// Where a run's own step stands at the approval gate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepGate {
+    /// The step comes from the run: a gated tool waits for its person.
+    Asks,
+    /// Its person approved the step's stored card.
+    Approved,
+}
+
+/// Why an approved card that does not say it is a workflow step's is not run.
+const STEP_CARD_NOT_MARKED: &str = "nothing was called: this approval does not say that it is \
+     for a workflow's step, because its card was made before cards said so; run the step again";
+
+/// Why an approved step is not run when its person has no such run.
+const STEP_RUN_NOT_FOUND: &str = "nothing was called: the run this approval is for was not found";
+
+/// Why an approved step of a run that has ended is not run.
+const STEP_RUN_ENDED: &str = "nothing was called: the run this step is part of has ended";
+
+impl ToolInvocationService {
+    /// A workflow's own `tool_call`, run on its person's approval as that
+    /// run's step ([`Self::tool_call`]). `None` for any other stored call, an
+    /// agent's call of the same tool inside a workflow included.
+    pub(super) async fn workflow_tool_call_on_approval(
+        &self,
+        request: &crate::domain::tool_approval::ToolApprovalRequest,
+    ) -> Option<Result<Value, String>> {
+        if !request.is_workflow_tool_call() {
+            // The platform calls a remote server's tool at the gate for a
+            // step alone, so such a card is an older step's, whether its run
+            // is still there or not.
+            let an_older_steps = request.agent_id.0.is_nil()
+                && request.security_context_name == super::storage::LANDING_SECURITY_CONTEXT
+                && tool_call_target(&request.tool_name).is_ok();
+            return an_older_steps.then(|| Err(STEP_CARD_NOT_MARKED.to_string()));
+        }
+        let found = match self.workflow_execution_repo.as_ref() {
+            Some(runs) => {
+                runs.find_by_id_for_tenant(&request.tenant_id, request.execution_id)
+                    .await
+            }
+            None => Ok(None),
+        };
+        match found {
+            Ok(Some(run))
+                if run.initiating_user_sub.as_deref() == Some(request.user_sub.as_str()) => {}
+            Ok(_) => return Some(Err(STEP_RUN_NOT_FOUND.to_string())),
+            Err(e) => {
+                tracing::warn!(error = %e, "the run of an approved step could not be read");
+                return Some(Err(APPROVED_RUN_NOT_READ.to_string()));
+            }
+        }
+        let Some(step) = request.arguments.as_object() else {
+            return Some(Err(STEP_CARD_NOT_MARKED.to_string()));
+        };
+        let (tenant, run) = (&request.tenant_id, request.execution_id.0);
+        let answer = self.tool_call(tenant, run, step, StepGate::Approved).await;
+        Some(if answer.ok {
+            Ok(answer.result)
+        } else {
+            Err(answer.sentence.unwrap_or_default())
+        })
+    }
+
+    /// `contexts`, the choices of `execution`, without the connections that a
+    /// profile of the run, its own or one bounding it, does not hold now
+    /// (AEGIS ADR-140 D6; Updates, 2026-12-13); as they are for a run on no
+    /// profile. A workload's run reads its profiles as their owner, as its
+    /// start does (AEGIS ADR-164 W6). `Err` says why they could not be read.
+    async fn contexts_still_held(
+        &self,
+        tenant: &TenantId,
+        execution: &crate::domain::workflow::WorkflowExecution,
+        contexts: &crate::domain::execution::ExecutionContexts,
+    ) -> Result<crate::domain::execution::ExecutionContexts, String> {
+        let chain = crate::domain::execution::ProfileChain::from_input(&execution.input)?;
+        let Some(primary) = chain.primary() else {
+            return Ok(contexts.clone());
+        };
+        let person = match (&execution.workload_initiator, self.run_profiles.as_ref()) {
+            (Some(_), Some(profiles)) => profiles.owner_of(tenant, primary).await,
+            _ => execution.initiating_user_sub.clone(),
+        };
+        let held = self
+            .chain_contexts(tenant, person.as_deref(), &chain)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(contexts.narrowed_by(&held))
+    }
+
+    /// The connections the workflow run `run` chose, from its record; `None`
+    /// when there is no such run.
+    pub(super) async fn contexts_of_run(
+        &self,
+        tenant: &TenantId,
+        run: crate::domain::execution::ExecutionId,
+    ) -> Result<Option<crate::domain::execution::ExecutionContexts>, SealSessionError> {
+        let Some(runs) = self.workflow_execution_repo.as_ref() else {
+            return Ok(None);
+        };
+        let found = runs
+            .find_by_id_for_tenant(tenant, run)
+            .await
+            .map_err(|e| SealSessionError::InternalError(e.to_string()))?;
+        Ok(found.map(|run| {
+            self.remote_tool_former_names.execution_contexts(
+                crate::domain::execution::ExecutionContexts::from_value(
+                    run.input.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
+                ),
+            )
+        }))
+    }
+}
+
 impl ToolInvocationService {
     /// A workflow's `tool_call` (AEGIS ADR-157 D11): `tool` on its remote
     /// server, with `args`, as the run's person and with the binding the
@@ -2127,12 +2241,18 @@ impl ToolInvocationService {
     /// Forge, the run's tree server, is called with the run's execution
     /// token as every run's Carbon Forge call is. A tool the configuration
     /// gates waits at the approval gate as the run's person, or runs at once
-    /// on their standing "always allow".
+    /// where the run's registered manifest declares it `unattended`; a
+    /// person's standing "always allow" is not asked for a run's step (AEGIS
+    /// ADR-164, Update of 2026-12-16, item 3). Approved, the step comes here
+    /// again with its stored arguments, so it is held to its run's record in
+    /// the same way, and to the run's profiles, their tools and their
+    /// connections, as they are then. A run that has ended calls nothing.
     async fn tool_call(
         &self,
         tenant: &TenantId,
         run: uuid::Uuid,
         args: &serde_json::Map<String, Value>,
+        gate: StepGate,
     ) -> HostActionAnswer {
         let Some(tool) = args.get("tool").and_then(Value::as_str) else {
             return HostActionAnswer::refused("`tool` is required");
@@ -2167,6 +2287,26 @@ impl ToolInvocationService {
             contexts,
         );
         let tree_server = self.run_tree_server() == Some(server);
+        let mut acting = acting;
+        if gate == StepGate::Approved {
+            use crate::domain::execution::ExecutionStatus;
+            if !matches!(
+                execution.status,
+                ExecutionStatus::Pending | ExecutionStatus::Running
+            ) {
+                return HostActionAnswer::refused(STEP_RUN_ENDED);
+            }
+            // The tree server takes the run's token, never a connection.
+            if !tree_server && acting.contexts.is_filled(server) {
+                acting.contexts = match self
+                    .contexts_still_held(tenant, &execution, &acting.contexts)
+                    .await
+                {
+                    Ok(contexts) => contexts,
+                    Err(sentence) => return HostActionAnswer::refused(sentence),
+                };
+            }
+        }
         let call = || async {
             if tree_server {
                 self.invoke_remote_tool_for_run(
@@ -2190,8 +2330,36 @@ impl ToolInvocationService {
                 .await
             }
         };
+        if gate == StepGate::Approved {
+            let chain = match crate::domain::execution::ProfileChain::from_input(&execution.input) {
+                Ok(chain) => chain,
+                Err(sentence) => return HostActionAnswer::refused(sentence),
+            };
+            let refused = self
+                .step_profile_refusal(
+                    tenant,
+                    Some(person.as_str()),
+                    &chain,
+                    tool,
+                    execution.id,
+                    &acting.contexts,
+                )
+                .await;
+            if let Some(sentence) = refused {
+                return HostActionAnswer::refused(sentence);
+            }
+            return match call().await {
+                Ok(result) => HostActionAnswer {
+                    ok: true,
+                    result,
+                    sentence: None,
+                },
+                Err(e) => HostActionAnswer::refused(e.to_string()),
+            };
+        }
         let gated = self
-            .land_at_gate(
+            .land_at_gate_as(
+                crate::domain::tool_approval::WORKFLOW_TOOL_CALL_CONTEXT,
                 tenant,
                 crate::domain::execution::ExecutionId(run),
                 &person,

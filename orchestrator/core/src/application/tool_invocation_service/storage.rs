@@ -1946,6 +1946,35 @@ impl ToolInvocationService {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Value, SealSessionError>>,
     {
+        self.land_at_gate_as(
+            LANDING_SECURITY_CONTEXT,
+            tenant_id,
+            execution_id,
+            person,
+            tool,
+            arguments,
+            land,
+        )
+        .await
+    }
+
+    /// [`Self::land_at_gate`], its card stored under `stored_under`, by which
+    /// the run of the approved call knows whose step it is.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn land_at_gate_as<F, Fut>(
+        &self,
+        stored_under: &str,
+        tenant_id: &crate::domain::tenant::TenantId,
+        execution_id: crate::domain::execution::ExecutionId,
+        person: &str,
+        tool: &str,
+        arguments: Value,
+        land: F,
+    ) -> Result<GatedLanding, RepositoryActionError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Value, SealSessionError>>,
+    {
         use crate::application::tool_approval_service::{GateOutcome, GatedCall};
         use crate::domain::tool_approval::ToolApprovalStatus;
 
@@ -1972,7 +2001,7 @@ impl ToolInvocationService {
                         agent_id: crate::domain::agent::AgentId(uuid::Uuid::nil()),
                         tool_name: tool,
                         arguments: &arguments,
-                        security_context_name: LANDING_SECURITY_CONTEXT,
+                        security_context_name: stored_under,
                         conversation_id: None,
                         // The run's profile (AEGIS ADR-140 D9; Updates,
                         // 2026-12-13, D-b revised item 1 (f)).

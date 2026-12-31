@@ -203,7 +203,8 @@ fn request_view(request: &ToolApprovalRequest) -> Value {
 
 /// A request's view for its own person: while it waits, with the
 /// `connections` its run may act through, by id, for its card to name; empty
-/// where its choice names none, and null for a tool of no remote server.
+/// where its choice names none, and null for a tool of no remote server or a
+/// choice that cannot be read.
 async fn person_view(state: &ToolApprovalsState, request: &ToolApprovalRequest) -> Value {
     let mut view = request_view(request);
     if request.status == ToolApprovalStatus::Pending {

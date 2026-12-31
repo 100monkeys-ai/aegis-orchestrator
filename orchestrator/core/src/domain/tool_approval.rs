@@ -77,6 +77,11 @@ pub const REGISTRATION_CONSENT_TOOL: &str = "aegis.workflow.register_unattended"
 /// is, so nothing runs the card's call but its own run's step.
 pub const TEAM_HOST_ADMIN_STEP_CONTEXT: &str = "aegis-system-team-host-admin-step";
 
+/// The security context the card of a workflow's `tool_call` is stored under
+/// (AEGIS ADR-157 D11). Only the platform writes it, and it names no context
+/// there is, so nothing runs the card's call but its own run's step.
+pub const WORKFLOW_TOOL_CALL_CONTEXT: &str = "aegis-system-workflow-tool-call";
+
 /// The refusal of an answer to a team's `host-admin` step by anyone but the
 /// team's owner or an admin.
 pub const HOST_ADMIN_STEP_IS_A_MANAGERS: &str =
@@ -428,6 +433,12 @@ impl ToolApprovalRequest {
     /// ([`TEAM_HOST_ADMIN_STEP_CONTEXT`]).
     pub fn is_team_host_admin_step(&self) -> bool {
         self.security_context_name == TEAM_HOST_ADMIN_STEP_CONTEXT
+    }
+
+    /// Whether a workflow's own `tool_call` waits on this request
+    /// ([`WORKFLOW_TOOL_CALL_CONTEXT`]). An agent's call has its agent.
+    pub fn is_workflow_tool_call(&self) -> bool {
+        self.security_context_name == WORKFLOW_TOOL_CALL_CONTEXT && self.agent_id.0.is_nil()
     }
 
     /// Whether the tenant's approvers read this request and answer it: a

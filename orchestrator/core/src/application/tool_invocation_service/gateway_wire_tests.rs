@@ -41,6 +41,9 @@ use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
 use tokio::sync::oneshot;
 
+#[path = "answered_step_tests.rs"]
+mod answered_step_tests;
+
 const CONTEXT: &str = "wire-test-context";
 const USER: &str = "user-1";
 
