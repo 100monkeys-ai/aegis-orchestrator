@@ -702,10 +702,18 @@ impl HostStateManifest {
                 "pod" => need(&["name", "spec", "user"], &mut p),
                 "command" => {
                     need(&["run"], &mut p);
-                    if ["creates", "unless", "onlyif"]
-                        .iter()
-                        .all(|g| r.get(*g).is_none())
-                    {
+                    let guards = ["creates", "unless", "onlyif"];
+                    let guarded = guards.iter().any(|g| r.get(*g).is_some());
+                    let read = r.get("read").map(|v| v.as_bool());
+                    if read == Some(None) {
+                        p.push(format!("{at} (command): read must be true or false"));
+                    } else if read == Some(Some(true)) {
+                        if guarded {
+                            p.push(format!(
+                                "{at} (command) is a read, which takes no creates, unless or onlyif"
+                            ));
+                        }
+                    } else if !guarded {
                         p.push(format!(
                             "{at} (command) needs creates, unless or onlyif, so it is idempotent"
                         ));
@@ -892,6 +900,43 @@ spec:
         ] {
             assert!(all.contains(needle), "missing {needle:?} in:\n{all}");
         }
+    }
+
+    /// A command marked as a read needs no guard, since it changes nothing,
+    /// and takes none: a guard would leave it with no answer.
+    #[test]
+    fn a_read_needs_no_guard_and_takes_none() {
+        let state = |command: &str| {
+            format!(
+                "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: look }}\n\
+                 spec:\n  target: All\n  resources:\n    - {{ id: a, kind: command, {command} }}\n"
+            )
+        };
+        HostStateManifest::parse(&state("run: [uptime], read: true")).expect("a read is valid");
+        for (command, needle) in [
+            ("run: [uptime], read: false", "idempotent"),
+            ("run: [uptime], read: true, unless: [\"false\"]", "takes no"),
+            ("run: [uptime], read: yes-please", "true or false"),
+        ] {
+            let problems = HostStateManifest::parse(&state(command)).unwrap_err();
+            assert!(
+                problems.join("\n").contains(needle),
+                "{command}: {problems:?}"
+            );
+        }
+    }
+
+    /// A read's answer goes the way of every other word in a report.
+    #[test]
+    fn a_secret_in_a_reads_answer_is_masked() {
+        let report = serde_json::json!({ "resources": [
+            { "id": "look", "status": "ok", "output": "login app\nkey line-1\nline-2\n" },
+        ]});
+        let secrets = BTreeMap::from([("DB".to_string(), "line-1\nline-2".to_string())]);
+        assert_eq!(
+            redact_secrets(&report, &secrets)["resources"][0]["output"],
+            "login app\nkey [secret DB]\n"
+        );
     }
 
     const WITH_SECRETS: &str = r#"

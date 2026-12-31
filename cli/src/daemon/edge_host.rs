@@ -14,6 +14,11 @@
 //! `group`, `sysctl`, `firewall`, `command`, `pod`, `certificate`. A
 //! `service` or a `pod` with `watch: [ids]` is restarted or replaced when any
 //! of them changed earlier in the run.
+//!
+//! A `command` with `read: true` is a question, not a change: an apply runs
+//! it and reports what it printed as `output`, with the status `ok`. That it
+//! changes nothing is its author's word, which nothing here enforces: so a
+//! plan never runs it, and the apply waits for approval like any other.
 
 use std::collections::HashSet;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -637,6 +642,105 @@ async fn firewall(r: &Value, check: bool) -> Report {
     } else {
         failed(err)
     }
+}
+
+/// The most of a read's output, in bytes, that a report carries.
+const READ_MAX: usize = 16 * 1024;
+/// How long a read may take.
+const READ_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `r` is a command marked as a read.
+fn is_read(r: &Value) -> bool {
+    r.get("read").and_then(Value::as_bool) == Some(true)
+}
+
+/// Run a command marked as a read, for at most `limit`: its report, and what
+/// it printed.
+async fn read(r: &Value, check: bool, limit: std::time::Duration) -> (Report, Option<String>) {
+    let Some(cmd) = r.get("run").and_then(argv) else {
+        return (failed("command needs run"), None);
+    };
+    if check {
+        let would = format!("would read with {}; a plan runs no read", cmd.join(" "));
+        return (ok(would), None);
+    }
+    let (code, mut out, err) = match tokio::time::timeout(limit, answer_of(&cmd)).await {
+        Ok(Ok(said)) => said,
+        Ok(Err(why)) => return (failed(why), None),
+        Err(_) => {
+            let why = format!("it did not end within {} seconds", limit.as_secs());
+            return (failed_at("its command, which did not end", None, why), None);
+        }
+    };
+    let cut = out.len() > READ_MAX;
+    if !cut && code != Some(0) {
+        let why = err.lines().last().unwrap_or("failed");
+        return (failed_at("its command", code, why), None);
+    }
+    if cut {
+        // Core masks a secret's whole value; a part of one would be shown. So
+        // a cut answer is told only when core says that nothing is private.
+        let private = r["report"]["private"].as_array();
+        if private.is_none_or(|p| !p.is_empty()) {
+            let step = "its answer, which is longer than 16 KiB";
+            return (failed_at(step, None, "ask for less"), None);
+        }
+        out.truncate(READ_MAX);
+        if let Some(end) = out.iter().rposition(|b| *b == b'\n') {
+            out.truncate(end + 1);
+        }
+    }
+    let mut said = String::from_utf8_lossy(&out).replace('\0', " ");
+    if cut {
+        if !said.ends_with('\n') {
+            said.push('\n');
+        }
+        said.push_str("(cut)");
+    }
+    (ok("read"), Some(said))
+}
+
+/// Run `argv` and answer (exit code, stdout, stderr): of stdout one byte more
+/// than a report carries, after which it is closed, and of stderr the end.
+async fn answer_of(argv: &[String]) -> Result<(Option<i32>, Vec<u8>, String), String> {
+    use tokio::io::AsyncReadExt;
+    let Some((prog, rest)) = argv.split_first() else {
+        return Err("empty command".into());
+    };
+    let mut child = Command::new(prog)
+        .args(rest)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("spawn {prog}: {e}"))?;
+    let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(format!("{prog} has no output to read"));
+    };
+    let answer = async move {
+        let mut out = Vec::new();
+        let mut stdout = stdout.take(READ_MAX as u64 + 1);
+        let read = stdout.read_to_end(&mut out).await;
+        read.map(|_| out)
+    };
+    let words = async move {
+        let (mut kept, mut chunk) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
+            kept.extend_from_slice(&chunk[..n]);
+            if kept.len() > 2 * READ_MAX {
+                kept.drain(..kept.len() - READ_MAX);
+            }
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    };
+    let (out, err) = tokio::join!(answer, words);
+    let out = out.map_err(|e| format!("read what {prog} printed: {e}"))?;
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("wait for {prog}: {e}"))?;
+    Ok((status.code(), out, err))
 }
 
 async fn command(r: &Value, check: bool) -> Report {
@@ -1361,6 +1465,7 @@ pub async fn apply(state: &Value, check: bool) -> Value {
         let kept = Path::new(HOST_STATE_DIR);
         let path = s(r, "path").filter(|_| kind == "file").map(Path::new);
         let word = path.and_then(|path| edge_host_report::on_server(kept, path));
+        let mut output = None;
         let report = if !seen.insert(id.clone()) {
             failed(format!("duplicate id {id}"))
         } else {
@@ -1373,6 +1478,11 @@ pub async fn apply(state: &Value, check: bool) -> Value {
                 "group" => group(r, check).await,
                 "sysctl" => sysctl(r, check).await,
                 "firewall" => firewall(r, check).await,
+                "command" if is_read(r) => {
+                    let (report, said) = read(r, check, READ_TIME).await;
+                    output = said;
+                    report
+                }
                 "command" => command(r, check).await,
                 "pod" => pod(r, check, watched(r, &changed_ids)).await,
                 "certificate" => certificate(r, check).await,
@@ -1390,6 +1500,9 @@ pub async fn apply(state: &Value, check: bool) -> Value {
         let mut told = json!({ "id": id, "kind": kind, "status": report.outcome.as_str(), "diff": report.diff });
         let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         edge_host_report::tell(&mut told, r, look, report.at, detailed, took_ms);
+        if let Some(output) = output {
+            told["output"] = Value::String(output);
+        }
         if let (Some(word), true) = (word, r.get("report").is_some()) {
             told["on_server"] = json!(word);
         }
@@ -1644,6 +1757,98 @@ mod tests {
             let diff = answer["diff"].as_str().unwrap();
             assert!(diff.contains("not a regular file"), "{diff}");
         }
+    }
+
+    /// A command marked as a read answers with what it prints, and is no
+    /// failure and no change; the run goes on, and a plan does not run it.
+    #[tokio::test]
+    async fn a_read_answers_with_its_output_and_a_plan_does_not_run_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let look = format!(
+            "touch {}; echo '3 here, 1 away'; echo why >&2",
+            ran.display()
+        );
+        let state = json!({ "resources": [
+            { "id": "look", "kind": "command", "read": true, "run": ["sh", "-c", look] },
+            { "id": "after", "kind": "directory", "path": dir.path() },
+        ]});
+
+        let planned = apply(&state, true).await;
+        assert_eq!(planned["resources"][0]["status"], "ok", "{planned}");
+        assert!(planned["resources"][0].get("output").is_none(), "{planned}");
+        assert!(!ran.exists(), "a plan ran the read");
+
+        let read = apply(&state, false).await;
+        assert_eq!(
+            (&read["changed"], &read["failed"]),
+            (&json!(0), &json!(0)),
+            "{read}"
+        );
+        assert_eq!(read["resources"][0]["status"], "ok", "{read}");
+        assert_eq!(read["resources"][0]["output"], "3 here, 1 away\n");
+        assert_eq!(read["resources"][1]["id"], "after", "the run goes on");
+    }
+
+    fn a_read(run: &str) -> Value {
+        json!({ "id": "look", "kind": "command", "read": true, "run": ["sh", "-c", run] })
+    }
+
+    #[tokio::test]
+    async fn a_read_that_fails_says_so() {
+        let state = json!({ "resources": [a_read("echo half; echo 'no database' >&2; exit 3")] });
+        let failed = apply(&state, false).await;
+        assert_eq!(failed["failed"], 1, "{failed}");
+        assert_eq!(failed["resources"][0]["diff"], "no database");
+        assert!(failed["resources"][0].get("output").is_none(), "{failed}");
+    }
+
+    /// An answer is cut at the end of a line, one that never ends is not
+    /// waited for, and it holds no character that a database refuses.
+    #[tokio::test]
+    async fn a_read_is_bounded() {
+        for endless in ["yes answer | head -c 40000", "yes answer"] {
+            let mut look = a_read(endless);
+            look["report"] = json!({ "private": [], "secret_lines": [] });
+            let long = apply(&json!({ "resources": [look] }), false).await;
+            assert_eq!(long["resources"][0]["status"], "ok", "{long}");
+            let said = long["resources"][0]["output"].as_str().unwrap();
+            assert!(said.len() <= READ_MAX + 10, "{}", said.len());
+            assert!(said.ends_with("answer\n(cut)"), "{endless}");
+        }
+        let odd = json!({ "resources": [a_read("printf 'a\\000b'")] });
+        let odd = apply(&odd, false).await;
+        assert_eq!(odd["resources"][0]["output"], "a b", "{odd}");
+
+        let limit = std::time::Duration::from_millis(200);
+        let (slow, said) = read(&a_read("exec sleep 30"), false, limit).await;
+        assert_eq!(slow.outcome, Outcome::Failed);
+        assert!(slow.diff.contains("did not end"), "{}", slow.diff);
+        assert!(said.is_none());
+    }
+
+    /// Core takes a secret's value out of an answer. It cannot take out a
+    /// part of one, so an answer that would be cut is not told.
+    #[tokio::test]
+    async fn an_answer_to_a_command_that_holds_a_secret_is_told_whole_or_not() {
+        let marked = |run: &str, private: Value| {
+            let mut r = a_read(run);
+            r["report"] = json!({ "private": private, "secret_lines": [] });
+            json!({ "resources": [r] })
+        };
+        let whole = apply(&marked("echo 4 rows", json!(["run"])), false).await;
+        assert_eq!(whole["resources"][0]["output"], "4 rows\n", "{whole}");
+        for unsure in [json!(["run"]), json!("run")] {
+            let long = apply(&marked("yes marker-value", unsure), false).await;
+            assert_eq!(long["resources"][0]["status"], "failed", "{long}");
+            assert!(!long.to_string().contains("marker-value\\n"), "{long}");
+        }
+        // A core that sends no marks has not said that nothing is private.
+        let unmarked = json!({ "resources": [a_read("yes marker-value")] });
+        let long = apply(&unmarked, false).await;
+        assert_eq!(long["resources"][0]["status"], "failed", "{long}");
+        assert_eq!(long["resources"][0]["diff"], "ask for less", "{long}");
+        assert!(!long.to_string().contains("marker-value\\n"), "{long}");
     }
 
     #[tokio::test]
