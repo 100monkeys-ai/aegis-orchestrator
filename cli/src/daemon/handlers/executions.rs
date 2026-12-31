@@ -15,7 +15,7 @@ use uuid::Uuid;
 use aegis_orchestrator_core::application::cluster::LeftBelow;
 use aegis_orchestrator_core::application::execution::ExecutionService;
 use aegis_orchestrator_core::application::file_operations_service::{
-    FileContent, FileOperationsError, FileOperationsService,
+    FileOperationsError, FileOperationsService, OpenedRunFile, RUN_FILE_PART_BYTES,
 };
 use aegis_orchestrator_core::application::goal_service::{
     cancel_ending_its_goal, CancelPathError, GoalService,
@@ -968,6 +968,11 @@ pub(crate) struct ExecutionFileQuery {
 /// caller can fetch the execution's file from: `kept` in their own files, when
 /// they started it, `temporary` until its run's volume is deleted, or `gone`.
 ///
+/// The file is sent as it is read from storage, a part at a time. A `Range`
+/// of bytes is answered 206 with that part and its `Content-Range`, one the
+/// file does not have 416, and every answer says `Accept-Ranges: bytes`
+/// (AEGIS ADR-108 D3).
+///
 /// A person who named a team they are a member of is answered from that team.
 /// Where several people share the tenant, a run's files are read by its
 /// starter and, in a team, by its owners and admins (AEGIS ADR-087, Update of
@@ -977,6 +982,7 @@ pub(crate) async fn get_execution_file_handler(
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
     workspace: Option<Extension<TenantId>>,
+    headers: HeaderMap,
     Path((execution_id, file_path)): Path<(Uuid, String)>,
     Query(query): Query<ExecutionFileQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, axum::Json<serde_json::Value>)> {
@@ -1015,12 +1021,13 @@ pub(crate) async fn get_execution_file_handler(
             .map_err(execution_file_error);
     }
     execution_file(
-        state.files.as_ref(),
+        &state.files,
         &tenant_id,
         person,
         ExecutionId(execution_id),
         &file_path,
         query.volume_id.map(VolumeId),
+        range_asked(&headers),
     )
     .await
 }
@@ -1045,49 +1052,157 @@ fn execution_file_error(e: FileOperationsError) -> (StatusCode, axum::Json<serde
     )
 }
 
-/// The files route past its scope check: the file's bytes from `volume_id`
-/// when the query names one (tenant-checked: another tenant's volume is
-/// answered as one that does not exist), otherwise from the execution.
+/// What a `Range` header asks of a file (RFC 9110, section 14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskedRange {
+    /// No range, or one this route does not read: the whole file.
+    Whole,
+    /// The bytes from `first` to `last`, both within the file.
+    Part { first: u64, last: u64 },
+    /// A range that begins at or past the file's end.
+    Unsatisfiable,
+}
+
+/// The `Range` a request asks for. One sent with an `If-Range` is not read:
+/// the route gives a file no validator, so none can match, and the whole file
+/// is the answer.
+fn range_asked(headers: &HeaderMap) -> Option<&str> {
+    if headers.contains_key(axum::http::header::IF_RANGE) {
+        return None;
+    }
+    headers.get(axum::http::header::RANGE)?.to_str().ok()
+}
+
+/// What `range`, a `Range` header, asks of a file of `size` bytes. One range
+/// of bytes is read; several ranges, another unit and a range that is not
+/// well formed are answered with the whole file, as RFC 9110 allows.
+fn asked_range(range: Option<&str>, size: u64) -> AskedRange {
+    let Some(spec) = range.and_then(|range| range.trim().strip_prefix("bytes=")) else {
+        return AskedRange::Whole;
+    };
+    let Some((first, last)) = spec.split_once('-') else {
+        return AskedRange::Whole;
+    };
+    let number = |text: &str| {
+        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        digits.then(|| text.parse::<u64>().ok()).flatten()
+    };
+    match (first, last) {
+        // The last bytes of the file.
+        ("", suffix) => match number(suffix) {
+            None => AskedRange::Whole,
+            Some(0) => AskedRange::Unsatisfiable,
+            Some(_) if size == 0 => AskedRange::Unsatisfiable,
+            Some(count) => AskedRange::Part {
+                first: size.saturating_sub(count),
+                last: size - 1,
+            },
+        },
+        // From a byte to the file's end.
+        (first, "") => match number(first) {
+            None => AskedRange::Whole,
+            Some(first) if first >= size => AskedRange::Unsatisfiable,
+            Some(first) => AskedRange::Part {
+                first,
+                last: size - 1,
+            },
+        },
+        (first, last) => match (number(first), number(last)) {
+            (Some(first), Some(last)) if first > last => AskedRange::Whole,
+            (Some(first), Some(_)) if first >= size => AskedRange::Unsatisfiable,
+            (Some(first), Some(last)) => AskedRange::Part {
+                first,
+                last: last.min(size - 1),
+            },
+            _ => AskedRange::Whole,
+        },
+    }
+}
+
+/// The files route past its scope check: the file from `volume_id` when the
+/// query names one (tenant-checked: another tenant's volume is answered as
+/// one that does not exist), otherwise from the execution. It is opened once,
+/// and what `range` asks of it is sent as it is read (AEGIS ADR-108 D3).
 async fn execution_file(
-    file_operations: &FileOperationsService,
+    file_operations: &Arc<FileOperationsService>,
     tenant_id: &TenantId,
     person: Option<&str>,
     execution_id: ExecutionId,
     file_path: &str,
     volume_id: Option<VolumeId>,
+    range: Option<&str>,
 ) -> Result<axum::response::Response, (StatusCode, axum::Json<serde_json::Value>)> {
     let normalized = below_workspace(file_path);
 
-    let read = match volume_id {
+    let opened = match volume_id {
         Some(volume_id) => {
             file_operations
-                .read_file_in_volume_for_tenant(&volume_id, tenant_id, person, normalized)
+                .open_file_in_volume_for_tenant(&volume_id, tenant_id, person, normalized)
                 .await
         }
         None => {
             file_operations
-                .read_file_for_execution(execution_id, tenant_id, person, normalized)
+                .open_file_for_execution(execution_id, tenant_id, person, normalized)
                 .await
         }
     };
-    read.map(execution_file_response)
-        .map_err(execution_file_error)
+    let file = opened.map_err(execution_file_error)?;
+    let asked = asked_range(range, file.size_bytes);
+    Ok(execution_file_response(file_operations.clone(), file, asked))
 }
 
-/// The files route's answer: the bytes, their content type, and their
-/// `Content-Length` from the storage stat (AEGIS ADR-005 I8).
-fn execution_file_response(content: FileContent) -> axum::response::Response {
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, content.content_type),
-            (
-                axum::http::header::CONTENT_LENGTH,
-                content.size_bytes.to_string(),
-            ),
-        ],
-        content.data,
-    )
-        .into_response()
+/// The files route's answer: the part of `file` that was `asked` for, with
+/// its content type, its `Content-Length` from the storage stat (AEGIS
+/// ADR-005 I8) and, for a part, where it lies in the file. The file is read
+/// from storage a part at a time, as the client takes it, and is never whole
+/// in memory. A part that cannot be read breaks the answer off before its
+/// announced length, so the client sees a failure and not a shorter file.
+fn execution_file_response(
+    files: Arc<FileOperationsService>,
+    file: OpenedRunFile,
+    asked: AskedRange,
+) -> axum::response::Response {
+    use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE};
+
+    let size = file.size_bytes;
+    let (status, first, end) = match asked {
+        AskedRange::Whole => (StatusCode::OK, 0, size),
+        AskedRange::Part { first, last } => (StatusCode::PARTIAL_CONTENT, first, last + 1),
+        AskedRange::Unsatisfiable => {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [
+                    (ACCEPT_RANGES, "bytes".to_string()),
+                    (CONTENT_RANGE, format!("bytes */{size}")),
+                ],
+            )
+                .into_response();
+        }
+    };
+    let mut headers = vec![
+        (CONTENT_TYPE, file.content_type.clone()),
+        (CONTENT_LENGTH, (end - first).to_string()),
+        (ACCEPT_RANGES, "bytes".to_string()),
+    ];
+    if status == StatusCode::PARTIAL_CONTENT {
+        headers.push((CONTENT_RANGE, format!("bytes {first}-{}/{size}", end - 1)));
+    }
+
+    let file = Arc::new(file);
+    let parts = futures::stream::try_unfold(first, move |offset| {
+        let (files, file) = (files.clone(), file.clone());
+        async move {
+            if offset >= end {
+                return Ok::<_, FileOperationsError>(None);
+            }
+            let length = (end - offset).min(RUN_FILE_PART_BYTES);
+            let part = files.read_run_file_part(&file, offset, length).await?;
+            Ok(Some((axum::body::Bytes::from(part), offset + length)))
+        }
+    });
+    let headers = axum::response::AppendHeaders(headers);
+    let body = axum::body::Body::from_stream(parts);
+    (status, headers, body).into_response()
 }
 
 #[cfg(test)]
@@ -1096,8 +1211,8 @@ mod workspace_tests;
 
 #[cfg(test)]
 mod file_response_tests {
-    //! AEGIS ADR-005 I8: the files route answers `Content-Length` from the
-    //! FSAL stat, so a download names its size before its first byte.
+    //! What the files route reads of its request: the query that asks for a
+    //! file's place, and the `Range` header (AEGIS ADR-108 D3).
 
     use super::*;
 
@@ -1115,32 +1230,52 @@ mod file_response_tests {
         assert_eq!(gone, serde_json::json!({"place": "gone"}));
     }
 
+    /// AEGIS ADR-108 D3 (aegis-architecture ITEM-27): what a `Range` asks of
+    /// a file of 300 bytes. A range this route does not read is answered
+    /// with the whole file, as RFC 9110 allows.
     #[test]
-    fn the_files_route_answers_content_length_from_the_stat() {
-        let response = execution_file_response(FileContent {
-            data: b"%PDF-1.7 the report".to_vec(),
-            content_type: "application/pdf".to_string(),
-            size_bytes: 19,
-        });
-        let headers = response.headers();
-        println!(
-            "files route headers: content-type {:?}, content-length {:?}",
-            headers.get(axum::http::header::CONTENT_TYPE),
-            headers.get(axum::http::header::CONTENT_LENGTH)
-        );
+    fn a_range_names_the_part_of_the_file_it_asks_for() {
+        let part = |first, last| AskedRange::Part { first, last };
+        assert_eq!(asked_range(None, 300), AskedRange::Whole);
+        assert_eq!(asked_range(Some("bytes=0-99"), 300), part(0, 99));
+        assert_eq!(asked_range(Some(" bytes=0-99 "), 300), part(0, 99));
+        assert_eq!(asked_range(Some("bytes=250-"), 300), part(250, 299));
+        assert_eq!(asked_range(Some("bytes=-20"), 300), part(280, 299));
+        assert_eq!(asked_range(Some("bytes=-500"), 300), part(0, 299));
+        assert_eq!(asked_range(Some("bytes=100-9999"), 300), part(100, 299));
+        assert_eq!(asked_range(Some("bytes=299-299"), 300), part(299, 299));
+
         assert_eq!(
-            headers
-                .get(axum::http::header::CONTENT_TYPE)
-                .map(|v| v.as_bytes()),
-            Some(&b"application/pdf"[..]),
+            asked_range(Some("bytes=300-"), 300),
+            AskedRange::Unsatisfiable
         );
-        assert_eq!(
-            headers
-                .get(axum::http::header::CONTENT_LENGTH)
-                .map(|v| v.as_bytes()),
-            Some(&b"19"[..]),
-            "I8: the files route answers no Content-Length from the stat"
-        );
+        assert_eq!(asked_range(Some("bytes=-0"), 300), AskedRange::Unsatisfiable);
+        assert_eq!(asked_range(Some("bytes=0-"), 0), AskedRange::Unsatisfiable);
+        assert_eq!(asked_range(Some("bytes=-5"), 0), AskedRange::Unsatisfiable);
+
+        for unread in [
+            "bytes=0-9,20-29",
+            "lines=1-2",
+            "bytes=9-3",
+            "bytes=a-b",
+            "bytes=-",
+            "bytes=5",
+            "bytes=1-2-3",
+        ] {
+            assert_eq!(asked_range(Some(unread), 300), AskedRange::Whole, "{unread}");
+        }
+    }
+
+    /// A `Range` sent with an `If-Range` is not read: the route gives a file
+    /// no validator, so none can match, and the whole file is the answer.
+    #[test]
+    fn a_range_under_a_condition_is_not_read() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(range_asked(&headers), None);
+        headers.insert(axum::http::header::RANGE, "bytes=0-99".parse().unwrap());
+        assert_eq!(range_asked(&headers), Some("bytes=0-99"));
+        headers.insert(axum::http::header::IF_RANGE, "\"v1\"".parse().unwrap());
+        assert_eq!(range_asked(&headers), None);
     }
 }
 
@@ -1182,7 +1317,7 @@ mod file_volume_tests {
     /// `chat-attachments` volume in `tenant` with [`JPEG`] at [`PATH`].
     async fn person_volume(
         tenant: &TenantId,
-    ) -> (tempfile::TempDir, FileOperationsService, VolumeId) {
+    ) -> (tempfile::TempDir, Arc<FileOperationsService>, VolumeId) {
         let root = tempfile::tempdir().expect("scratch root");
         let volumes = Arc::new(InMemoryVolumeRepository::new());
         let fsal = Arc::new(AegisFSAL::new(
@@ -1210,11 +1345,11 @@ mod file_volume_tests {
         let on_disk = root.path().join(format!("hosts/{}", volume.id)).join(PATH);
         std::fs::create_dir_all(on_disk.parent().expect("a parent")).expect("dirs");
         std::fs::write(on_disk, JPEG).expect("written");
-        let service = FileOperationsService::new(
+        let service = Arc::new(FileOperationsService::new(
             fsal,
             Arc::new(InMemoryExecutionRepository::new()) as Arc<dyn ExecutionRepository>,
             Arc::new(InMemoryAgentRepository::new()),
-        );
+        ));
         (root, service, volume.id)
     }
 
@@ -1231,6 +1366,7 @@ mod file_volume_tests {
             ExecutionId(volume.0),
             PATH,
             Some(volume),
+            None,
         )
         .await
         .expect("the file is answered");
@@ -1249,6 +1385,43 @@ mod file_volume_tests {
         assert_eq!(
             headers[axum::http::header::CONTENT_LENGTH],
             JPEG.len().to_string()
+        );
+    }
+
+    /// AEGIS ADR-005 I8: the route answers `Content-Length` from the storage
+    /// stat, so a download names its size before its first byte.
+    #[tokio::test]
+    async fn the_files_route_answers_content_length_from_the_stat() {
+        let tenant = TenantId::for_consumer_user("image-person").expect("tenant");
+        let (root, files, volume) = person_volume(&tenant).await;
+        let on_disk = root
+            .path()
+            .join(format!("hosts/{volume}"))
+            .join("report.pdf");
+        std::fs::write(on_disk, b"%PDF-1.7 the report").expect("written");
+
+        let response = execution_file(
+            &files,
+            &tenant,
+            Some("image-person"),
+            ExecutionId(volume.0),
+            "report.pdf",
+            Some(volume),
+            None,
+        )
+        .await
+        .expect("the file is answered");
+        let headers = response.headers();
+        println!(
+            "files route headers: content-type {:?}, content-length {:?}",
+            headers.get(axum::http::header::CONTENT_TYPE),
+            headers.get(axum::http::header::CONTENT_LENGTH)
+        );
+        assert_eq!(headers[axum::http::header::CONTENT_TYPE], "application/pdf");
+        assert_eq!(
+            headers[axum::http::header::CONTENT_LENGTH],
+            "19",
+            "I8: the files route answers no Content-Length from the stat"
         );
     }
 
@@ -1271,6 +1444,7 @@ mod file_volume_tests {
                     ExecutionId::new(),
                     PATH,
                     Some(volume),
+                    None,
                 )
                 .await
                 {
@@ -1310,6 +1484,7 @@ mod file_volume_tests {
                 ExecutionId::new(),
                 PATH,
                 Some(volume),
+                None,
             )
             .await
             {
@@ -1331,6 +1506,7 @@ mod file_volume_tests {
             ExecutionId::new(),
             PATH,
             Some(volume),
+            None,
         )
         .await
         .expect("the owner's file is answered");
@@ -1338,6 +1514,134 @@ mod file_volume_tests {
             .await
             .expect("the body");
         assert_eq!(body.as_ref(), JPEG);
+    }
+
+    /// What the route answered: its status, one header's text, its body.
+    struct Answered {
+        status: axum::http::StatusCode,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    }
+
+    impl Answered {
+        fn header(&self, name: axum::http::HeaderName) -> Option<&str> {
+            self.headers.get(name).and_then(|value| value.to_str().ok())
+        }
+    }
+
+    /// `path` of `volume` as its owner asks for it, with `range`.
+    async fn asked(
+        files: &Arc<FileOperationsService>,
+        tenant: &TenantId,
+        volume: VolumeId,
+        path: &str,
+        range: Option<&str>,
+    ) -> Answered {
+        let response = execution_file(
+            files,
+            tenant,
+            Some("image-person"),
+            ExecutionId(volume.0),
+            path,
+            Some(volume),
+            range,
+        )
+        .await
+        .expect("the file is answered");
+        Answered {
+            status: response.status(),
+            headers: response.headers().clone(),
+            body: axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("the body"),
+        }
+    }
+
+    /// AEGIS ADR-108 D3 (aegis-architecture ITEM-27): `Range: bytes=0-99`
+    /// is answered 206 with those 100 bytes and where they lie in the file;
+    /// a range the file does not have, 416 with the file's length; no
+    /// range, the whole file and that ranges are taken. Red before the fix:
+    /// the route had no `Range`.
+    #[tokio::test]
+    async fn the_route_answers_a_range_of_the_file_as_a_part() {
+        use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE};
+        use axum::http::StatusCode;
+
+        let tenant = TenantId::for_consumer_user("image-person").expect("tenant");
+        let (root, files, volume) = person_volume(&tenant).await;
+        let film: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        let on_disk = root.path().join(format!("hosts/{volume}")).join("film.mp4");
+        std::fs::write(on_disk, &film).expect("written");
+
+        let whole = asked(&files, &tenant, volume, "film.mp4", None).await;
+        assert_eq!(whole.status, StatusCode::OK);
+        assert_eq!(whole.header(ACCEPT_RANGES), Some("bytes"));
+        assert_eq!(whole.header(CONTENT_LENGTH), Some("300"));
+        assert_eq!(whole.header(CONTENT_RANGE), None);
+        assert_eq!(whole.body.as_ref(), film);
+
+        for (range, first, last) in [
+            ("bytes=0-99", 0usize, 99usize),
+            ("bytes=250-", 250, 299),
+            ("bytes=-20", 280, 299),
+            ("bytes=100-9999", 100, 299),
+        ] {
+            let part = asked(&files, &tenant, volume, "film.mp4", Some(range)).await;
+            println!(
+                "files route, Range: {range}: {} {:?}, {} bytes",
+                part.status,
+                part.header(CONTENT_RANGE),
+                part.body.len()
+            );
+            assert_eq!(part.status, StatusCode::PARTIAL_CONTENT, "{range}");
+            assert_eq!(
+                part.header(CONTENT_RANGE),
+                Some(format!("bytes {first}-{last}/300").as_str()),
+                "{range}"
+            );
+            assert_eq!(
+                part.header(CONTENT_LENGTH),
+                Some((last - first + 1).to_string().as_str()),
+                "{range}"
+            );
+            assert_eq!(part.header(ACCEPT_RANGES), Some("bytes"), "{range}");
+            assert_eq!(part.body.as_ref(), &film[first..=last], "{range}");
+        }
+
+        let outside = asked(&files, &tenant, volume, "film.mp4", Some("bytes=300-")).await;
+        assert_eq!(outside.status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(outside.header(CONTENT_RANGE), Some("bytes */300"));
+
+        let unread = asked(&files, &tenant, volume, "film.mp4", Some("bytes=0-9,20-29")).await;
+        assert_eq!(unread.status, StatusCode::OK);
+        assert_eq!(unread.body.as_ref(), film);
+    }
+
+    /// A file larger than one part is read from storage in parts and is
+    /// answered whole, and a range across two parts is the file's bytes.
+    #[tokio::test]
+    async fn the_route_answers_a_large_file_in_parts_and_whole() {
+        use aegis_orchestrator_core::application::file_operations_service::RUN_FILE_PART_BYTES;
+
+        let tenant = TenantId::for_consumer_user("image-person").expect("tenant");
+        let (root, files, volume) = person_volume(&tenant).await;
+        let size = RUN_FILE_PART_BYTES as usize + 3;
+        let film: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let on_disk = root.path().join(format!("hosts/{volume}")).join("film.mp4");
+        std::fs::write(on_disk, &film).expect("written");
+
+        let whole = asked(&files, &tenant, volume, "film.mp4", None).await;
+        assert_eq!(
+            whole.header(axum::http::header::CONTENT_LENGTH),
+            Some(size.to_string().as_str())
+        );
+        assert!(whole.body.as_ref() == film, "the parts are not the file");
+
+        let (first, last) = (size - 10, size - 1);
+        let range = format!("bytes={first}-{last}");
+        let end = asked(&files, &tenant, volume, "film.mp4", Some(&range)).await;
+        assert_eq!(end.status, axum::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(end.body.as_ref(), &film[first..=last]);
     }
 }
 

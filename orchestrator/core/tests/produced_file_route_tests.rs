@@ -517,3 +517,61 @@ async fn a_plain_path_reads_the_volume_mounted_at_workspace_not_the_first_found(
     }
     assert!(complaints.is_empty(), "{}", complaints.join("\n"));
 }
+
+/// (f) AEGIS ADR-108 D3 (aegis-architecture ITEM-27): a run's file is opened
+/// once and a part of it is read by itself, so the route answers a `Range`
+/// without reading the rest. Another tenant's run is not opened.
+#[tokio::test]
+async fn a_part_of_a_runs_file_is_read_by_itself() {
+    let w = World::new();
+    let own = tenant("route-owner");
+    let execution_id = uuid::Uuid::new_v4();
+    let workspace = w
+        .volume(
+            "workspace",
+            &own,
+            VolumeOwnership::execution(ExecutionId(execution_id)),
+        )
+        .await;
+    let film: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+    w.put(workspace, "/film.mp4", &film);
+    let agent = w.agent(&own, &[("workspace", "/workspace")]).await;
+    let mut exec = Execution::new(agent.id, input(None, None), 3, "ctx".to_string());
+    exec.id = ExecutionId(execution_id);
+    exec.tenant_id = own.clone();
+    exec.start();
+    exec.complete();
+    w.executions.save_for_tenant(&own, &exec).await.unwrap();
+
+    let file = w
+        .service
+        .open_file_for_execution(ExecutionId(execution_id), &own, None, "film.mp4")
+        .await
+        .expect("D3: the run's file was not opened");
+    assert_eq!(file.size_bytes, 300, "D3: not the stat's size");
+    assert_eq!(file.content_type, "video/mp4");
+
+    let part = w
+        .service
+        .read_run_file_part(&file, 100, 50)
+        .await
+        .expect("D3: the part was not read");
+    println!("(f) bytes 100-149 of 300: {} bytes", part.len());
+    assert_eq!(part, film[100..150], "D3: not the bytes of the part");
+
+    let past = w.service.read_run_file_part(&file, 280, 50).await;
+    assert!(
+        past.is_err(),
+        "D3: a part that ends past the file's end was answered"
+    );
+
+    let other = tenant("route-someone-else");
+    let foreign = w
+        .service
+        .open_file_for_execution(ExecutionId(execution_id), &other, None, "film.mp4")
+        .await;
+    assert!(
+        matches!(foreign, Err(FileOperationsError::NotFound(_))),
+        "D3: another tenant's run was opened"
+    );
+}

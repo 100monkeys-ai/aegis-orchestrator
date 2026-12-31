@@ -3,14 +3,21 @@
 //! # Builtin `aegis.execution.file` Tool
 //!
 //! Reads a single file of a completed execution post-mortem, through
-//! `FileOperationsService::read_file_for_execution`: a produced file from the
+//! `FileOperationsService::open_file_for_execution`: a produced file from the
 //! volume the supervisor read it in, any other path from the volume mounted
 //! at `/workspace`, both through the FSAL (AEGIS ADR-005 I8). Given a
 //! `volume_id`, it reads the file from that volume of the caller's tenant
-//! instead (`FileOperationsService::read_file_in_volume_for_tenant`): the
+//! instead (`FileOperationsService::open_file_in_volume_for_tenant`): the
 //! volume and path an `aegis.image.generate` answer names.
+//!
+//! Every answer names the file's type, its size and where its bytes are
+//! fetched. Only a file of a text type is read, and its content rides the
+//! answer when its bytes are text; nothing else does (AEGIS ADR-108 D1, D2
+//! and D5).
 
-use crate::application::file_operations_service::{FileOperationsError, FileOperationsService};
+use crate::application::file_operations_service::{
+    FileOperationsError, FileOperationsService, OpenedRunFile,
+};
 use crate::application::tool_invocation_service::ToolInvocationResult;
 use crate::domain::execution::ExecutionId;
 use crate::domain::seal_session::SealSessionError;
@@ -21,11 +28,29 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 /// Returns `true` if the MIME content type represents text-like content that
-/// can be safely rendered as a UTF-8 string.
+/// can be rendered as a UTF-8 string: `text/*`, JSON, XML, YAML and TOML
+/// (AEGIS ADR-108 D2).
 fn is_text_content_type(content_type: &str) -> bool {
     content_type.starts_with("text/")
         || content_type == "application/json"
         || content_type == "application/xml"
+        || content_type == "application/yaml"
+        || content_type == "application/x-yaml"
+        || content_type == "application/toml"
+}
+
+/// The content of `file` as text: `None` for a file whose type is not text,
+/// which is not read, and for one named as text whose bytes are none (`.ts`
+/// is also a video format).
+async fn text_of(
+    file_ops: &FileOperationsService,
+    file: &OpenedRunFile,
+) -> Result<Option<String>, FileOperationsError> {
+    if !is_text_content_type(&file.content_type) {
+        return Ok(None);
+    }
+    let content = file_ops.read_whole(file).await?;
+    Ok(String::from_utf8(content.data).ok())
 }
 
 /// Normalize a file path by stripping the `/workspace/` or `/workspace` prefix
@@ -117,23 +142,29 @@ pub async fn invoke_execution_file_tool(
         "aegis.execution.file: reading file"
     );
 
-    let read = match &source {
+    let opened = match &source {
         Source::Execution(execution_id) => {
             file_ops
-                .read_file_for_execution(*execution_id, tenant_id, person, path)
+                .open_file_for_execution(*execution_id, tenant_id, person, path)
                 .await
         }
         Source::Volume { volume_id, .. } => {
             file_ops
-                .read_file_in_volume_for_tenant(volume_id, tenant_id, person, path)
+                .open_file_in_volume_for_tenant(volume_id, tenant_id, person, path)
                 .await
         }
     };
+    // Only a file of a text type is read; any other is answered from its
+    // stat, and its bytes are the route's to send.
+    let read = match opened {
+        Ok(file) => text_of(file_ops, &file).await.map(|text| (file, text)),
+        Err(error) => Err(error),
+    };
 
     match read {
-        Ok(content) => {
-            let size_bytes = content.data.len();
-            let is_binary = !is_text_content_type(&content.content_type);
+        Ok((file, text)) => {
+            let size_bytes = file.size_bytes;
+            let is_binary = text.is_none();
             // The route reads by the volume its query names; with no
             // execution named, its id segment carries the volume's id and is
             // not read.
@@ -158,14 +189,14 @@ pub async fn invoke_execution_file_tool(
                 path,
                 size_bytes,
                 is_binary,
-                content_type = %content.content_type,
+                content_type = %file.content_type,
                 "aegis.execution.file: success"
             );
 
             let mut result = json!({
                 "status": "success",
                 "path": raw_path,
-                "content_type": content.content_type,
+                "content_type": file.content_type,
                 "is_binary": is_binary,
                 "size_bytes": size_bytes,
                 "download_url": download_url,
@@ -177,8 +208,7 @@ pub async fn invoke_execution_file_tool(
                     Value::String(volume_id.to_string()),
                 );
             }
-            if !is_binary {
-                let text = String::from_utf8_lossy(&content.data).to_string();
+            if let Some(text) = text {
                 fields.insert("content".to_string(), Value::String(text));
             }
 
@@ -193,9 +223,9 @@ pub async fn invoke_execution_file_tool(
             })))
         }
         // Another tenant's execution is answered exactly as one with no
-        // workspace volume (`read_file_for_execution`'s not-found text), and
+        // workspace volume (`open_file_for_execution`'s not-found text), and
         // another tenant's volume exactly as one that does not exist
-        // (`read_file_in_volume_for_tenant`'s), so the answer never tells
+        // (`open_file_in_volume_for_tenant`'s), so the answer never tells
         // that it exists (AEGIS ADR-035 R5, NOT_FOUND: "existence is not
         // told"). Only the operator's log tells them apart.
         Err(FileOperationsError::Unauthorized) => {
@@ -331,6 +361,7 @@ mod tests {
     struct Files {
         root: tempfile::TempDir,
         volumes: Arc<InMemoryVolumeRepository>,
+        executions: Arc<InMemoryExecutionRepository>,
         service: Arc<FileOperationsService>,
     }
 
@@ -343,14 +374,16 @@ mod tests {
             Arc::new(parking_lot::RwLock::new(HashMap::new())),
             Arc::new(NoStorageEvents),
         ));
+        let executions = Arc::new(InMemoryExecutionRepository::new());
         let service = Arc::new(FileOperationsService::new(
             fsal,
-            Arc::new(InMemoryExecutionRepository::new()) as Arc<dyn ExecutionRepository>,
+            executions.clone() as Arc<dyn ExecutionRepository>,
             Arc::new(InMemoryAgentRepository::new()),
         ));
         Files {
             root,
             volumes,
+            executions,
             service,
         }
     }
@@ -521,5 +554,186 @@ mod tests {
         let owned = call(&files, &team, Some(OWNER), answer(theirs)).await;
         assert_eq!(owned["status"], "success", "answer: {owned}");
         assert_eq!(owned["content"], "another member's words");
+    }
+
+    // ---------------------------------------------------------------------
+    // AEGIS ADR-108 D1, D2 and D5 (aegis-architecture ITEM-27): a file's
+    // type is read from its extension, text rides the answer and nothing
+    // else does, by `volume_id` and by `execution_id` alike.
+    // ---------------------------------------------------------------------
+
+    /// The first bytes of a PNG file.
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+    impl Files {
+        /// A finished run of `tenant` whose volume at `/workspace` holds
+        /// `files` at their paths.
+        async fn run(&self, tenant: &TenantId, files: &[(&str, &[u8])]) -> ExecutionId {
+            use crate::domain::agent::AgentId;
+            use crate::domain::execution::{Execution, ExecutionInput};
+
+            let mut run = Execution::new(
+                AgentId::new(),
+                ExecutionInput {
+                    intent: Some("make files".to_string()),
+                    input: json!({}),
+                    workspace_volume_id: None,
+                    workspace_volume_mount_path: Some(std::path::PathBuf::from("/workspace")),
+                    workspace_remote_path: None,
+                    workflow_execution_id: None,
+                    attachments: Vec::new(),
+                },
+                3,
+                "ctx".to_string(),
+            );
+            let mut volume = Volume::new(
+                "workspace".to_string(),
+                tenant.clone(),
+                StorageClass::persistent(),
+                VolumeBackend::HostPath {
+                    path: std::path::PathBuf::from("/placeholder"),
+                },
+                64 * 1024 * 1024,
+                VolumeOwnership::execution(run.id),
+            )
+            .expect("volume");
+            volume.backend = VolumeBackend::HostPath {
+                path: std::path::PathBuf::from(format!("/hosts/{}", volume.id)),
+            };
+            volume.mark_available().expect("available");
+            self.volumes.save(&volume).await.expect("saved");
+            for (path, bytes) in files {
+                let on_disk = self
+                    .root
+                    .path()
+                    .join(format!("hosts/{}", volume.id))
+                    .join(path);
+                std::fs::create_dir_all(on_disk.parent().expect("a parent")).expect("dirs");
+                std::fs::write(on_disk, bytes).expect("written");
+            }
+            run.input.workspace_volume_id = Some(volume.id);
+            run.tenant_id = tenant.clone();
+            run.start();
+            run.complete();
+            self.executions
+                .save_for_tenant(tenant, &run)
+                .await
+                .expect("saved");
+            run.id
+        }
+    }
+
+    /// XML, YAML, CSV, TOML and source files are text and carry their
+    /// content; an extension nobody knows is binary and carries none. Red
+    /// before the fix: `.xml`, `.csv`, `.py` and `.ts` were
+    /// `application/octet-stream`.
+    #[tokio::test]
+    async fn text_files_carry_their_content_and_an_unknown_extension_is_binary() {
+        let files = files();
+        let tenant = TenantId::for_consumer_user("image-person").expect("tenant");
+        let texts: [(&str, &[u8]); 6] = [
+            ("out/feed.xml", b"<feed/>"),
+            ("out/config.yaml", b"a: 1\n"),
+            ("out/rows.csv", b"a,b\n1,2\n"),
+            ("out/Cargo.toml", b"[package]\n"),
+            ("out/main.py", b"print(1)\n"),
+            ("out/index.ts", b"export const a = 1;\n"),
+        ];
+        let unknown: (&str, &[u8]) = ("out/data.zzunknown", b"who knows");
+        let mut all = texts.to_vec();
+        all.push(unknown);
+        let volume = files.person_volume(&tenant, &all).await;
+        let read = |path: &str| json!({"volume_id": volume.to_string(), "path": path});
+
+        for (path, bytes) in texts {
+            let answer = call(&files, &tenant, Some(OWNER), read(path)).await;
+            println!("aegis.execution.file, {path}: {answer}");
+            assert_eq!(answer["status"], "success", "{path}: {answer}");
+            assert_eq!(answer["is_binary"], false, "{path}: {answer}");
+            assert_eq!(
+                answer["content"],
+                std::str::from_utf8(bytes).expect("text"),
+                "{path}: {answer}"
+            );
+        }
+
+        let answer = call(&files, &tenant, Some(OWNER), read(unknown.0)).await;
+        println!("aegis.execution.file, {}: {answer}", unknown.0);
+        assert_eq!(answer["status"], "success", "answer: {answer}");
+        assert_eq!(answer["content_type"], "application/octet-stream");
+        assert_eq!(answer["is_binary"], true);
+        assert!(answer.get("content").is_none(), "answer: {answer}");
+    }
+
+    /// D5: a file named as text whose bytes are none (`.ts` is also a video
+    /// format) is answered as binary, with no content.
+    #[tokio::test]
+    async fn bytes_that_are_no_text_never_ride_the_answer() {
+        let files = files();
+        let tenant = TenantId::for_consumer_user("image-person").expect("tenant");
+        let clip: &[u8] = b"\x47\xff\xfe\x00\x80 a transport stream";
+        let volume = files.person_volume(&tenant, &[("clip.ts", clip)]).await;
+
+        let answer = call(
+            &files,
+            &tenant,
+            Some(OWNER),
+            json!({"volume_id": volume.to_string(), "path": "clip.ts"}),
+        )
+        .await;
+        println!("aegis.execution.file, bytes that are no text: {answer}");
+        assert_eq!(answer["status"], "success", "answer: {answer}");
+        assert_eq!(answer["is_binary"], true, "answer: {answer}");
+        assert_eq!(answer["size_bytes"], clip.len());
+        assert!(answer.get("content").is_none(), "answer: {answer}");
+    }
+
+    /// A text file and an image of a run, read by its `execution_id`: the
+    /// text with its content, the image with metadata and a download URL
+    /// only.
+    #[tokio::test]
+    async fn a_runs_text_and_image_are_answered_by_its_execution_id() {
+        let files = files();
+        let tenant = TenantId::for_consumer_user("image-person").expect("tenant");
+        let run = files
+            .run(&tenant, &[("notes.md", b"# Notes\n"), ("chart.png", PNG)])
+            .await;
+
+        let text = call(
+            &files,
+            &tenant,
+            Some(OWNER),
+            json!({"execution_id": run.0.to_string(), "path": "/workspace/notes.md"}),
+        )
+        .await;
+        println!("aegis.execution.file, execution_id and a text path: {text}");
+        assert_eq!(text["status"], "success", "answer: {text}");
+        assert_eq!(text["content"], "# Notes\n");
+        assert_eq!(text["content_type"], "text/markdown");
+        assert_eq!(text["is_binary"], false);
+        assert_eq!(text["size_bytes"], 8);
+        assert!(text.get("volume_id").is_none(), "answer: {text}");
+        assert_eq!(
+            text["download_url"],
+            format!("/v1/executions/{}/files//workspace/notes.md", run.0)
+        );
+
+        let picture = call(
+            &files,
+            &tenant,
+            Some(OWNER),
+            json!({"execution_id": run.0.to_string(), "path": "chart.png"}),
+        )
+        .await;
+        println!("aegis.execution.file, execution_id and an image path: {picture}");
+        assert_eq!(picture["status"], "success", "answer: {picture}");
+        assert_eq!(picture["content_type"], "image/png");
+        assert_eq!(picture["is_binary"], true);
+        assert_eq!(picture["size_bytes"], PNG.len());
+        assert!(picture.get("content").is_none(), "answer: {picture}");
+        assert_eq!(
+            picture["download_url"],
+            format!("/v1/executions/{}/files/chart.png", run.0)
+        );
     }
 }

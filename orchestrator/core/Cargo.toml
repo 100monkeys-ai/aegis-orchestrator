@@ -143,6 +143,9 @@ handlebars = "6.4"
 # Compares a whole number with a fraction as `handlebars` does, which brings it
 # along already.
 num-order = "1.2"
+# A file's content type by its extension (AEGIS ADR-108 D2). Already in
+# Cargo.lock as a transitive dependency; this names it directly.
+mime_guess = "2.0"
 async-trait = "0.1"
 futures = { workspace = true }
 sha2 = "0.10"

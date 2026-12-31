@@ -16,9 +16,13 @@ use chrono::{DateTime, TimeZone, Utc};
 use crate::domain::fsal::{AegisFSAL, FsalError};
 use crate::domain::path_sanitizer::PathSanitizer;
 use crate::domain::repository::{AgentRepository, ExecutionRepository};
-use crate::domain::storage::{FileType, OpenMode, StorageError};
+use crate::domain::storage::{FileType, StorageError};
 use crate::domain::tenant::TenantId;
 use crate::domain::volume::VolumeId;
+
+mod in_parts;
+
+pub use in_parts::{OpenedRunFile, RUN_FILE_PART_BYTES};
 
 mod pieces;
 
@@ -773,61 +777,10 @@ impl FileOperationsService {
         person: Option<&str>,
         path: &str,
     ) -> Result<FileContent, FileOperationsError> {
-        use crate::domain::volume::VolumeStatus;
-
-        let no_file =
-            || FileOperationsError::NotFound(format!("no file {path} in volume {}", volume_id.0));
-        let volume = self
-            .fsal
-            .volume_repository()
-            .find_by_id(*volume_id)
-            .await
-            .map_err(|e| FileOperationsError::Repository(e.to_string()))?
-            .ok_or_else(no_file)?;
-        // A run's volume is detached once the run ends and keeps its files
-        // until its expiry; one being made, deleted or failed has none.
-        if &volume.tenant_id != tenant_id
-            || !open_to(&volume, person)
-            || !matches!(
-                volume.status,
-                VolumeStatus::Available | VolumeStatus::Attached | VolumeStatus::Detached
-            )
-        {
-            return Err(no_file());
-        }
-        let full_path = self.sanitize_and_resolve(path, &volume)?;
-
-        let storage = self.fsal.storage_provider();
-        let attrs = storage.stat(&full_path).await.map_err(|e| match e {
-            StorageError::FileNotFound(_) | StorageError::NotFound(_) => no_file(),
-            other => FileOperationsError::Fsal(other.to_string()),
-        })?;
-        if attrs.file_type != FileType::File {
-            return Err(no_file());
-        }
-        let length = usize::try_from(attrs.size).map_err(|_| FileOperationsError::FileTooLarge)?;
-        let handle = storage
-            .open_file(&full_path, OpenMode::ReadOnly)
-            .await
-            .map_err(|e| match e {
-                StorageError::FileNotFound(_) | StorageError::NotFound(_) => no_file(),
-                other => FileOperationsError::Fsal(other.to_string()),
-            })?;
-        let read = storage.read_at(&handle, 0, length).await;
-        let _ = storage.close_file(&handle).await;
-        let data = read.map_err(|e| FileOperationsError::Fsal(e.to_string()))?;
-        if data.len() as u64 != attrs.size {
-            return Err(FileOperationsError::Fsal(format!(
-                "{path} changed while it was read: {} bytes of {}",
-                data.len(),
-                attrs.size
-            )));
-        }
-        Ok(FileContent {
-            data,
-            content_type: guess_content_type(path),
-            size_bytes: attrs.size,
-        })
+        let file = self
+            .open_file_in_volume_for_tenant(volume_id, tenant_id, person, path)
+            .await?;
+        self.read_whole(&file).await
     }
 
     /// Whose the volume `volume_id` of `tenant_id` is; `None` when the
@@ -847,24 +800,9 @@ impl FileOperationsService {
             .map(|volume| volume.ownership))
     }
 
-    /// Read a file of an execution post-mortem: the route
-    /// `GET /v1/executions/:id/files/*path` and `aegis.execution.file`
-    /// (AEGIS ADR-005 I8, choices P2 and P3).
-    ///
-    /// `path` is relative to the container's `/workspace` (the route and the
-    /// tool strip that prefix). The execution is loaded for `tenant_id`.
-    /// A path its record lists among its produced files is read from the
-    /// volume and the path the supervisor read it at; any other path is read
-    /// from the volume mounted at `/workspace`: the workflow's workspace when
-    /// the execution is a workflow step, otherwise the execution's volume the
-    /// agent's current manifest mounts there. Reads go through the FSAL as
-    /// the execution, then as its workflow execution when refused. Another
-    /// tenant's execution, a missing execution, a missing volume and another
-    /// tenant's volume are all answered as not found, never telling which.
-    ///
-    /// `person` is the caller. The copy kept in the starter's own files, and
-    /// a file on a person's persistent volume, are read for that person alone
-    /// (DEC-79 CLAUSE-722; aegis-architecture ITEM-330).
+    /// Read a file of an execution post-mortem, whole: what
+    /// [`Self::open_file_for_execution`] opens, for a caller that hands its
+    /// content on.
     pub async fn read_file_for_execution(
         &self,
         execution_id: crate::domain::execution::ExecutionId,
@@ -872,73 +810,10 @@ impl FileOperationsService {
         person: Option<&str>,
         path: &str,
     ) -> Result<FileContent, FileOperationsError> {
-        let no_workspace = || {
-            FileOperationsError::NotFound(format!(
-                "no workspace volume for execution {}",
-                execution_id.0
-            ))
-        };
-        let execution = self
-            .executions
-            .find_by_id_for_tenant(tenant_id, execution_id)
-            .await
-            .map_err(|e| FileOperationsError::Repository(e.to_string()))?
-            .ok_or_else(no_workspace)?;
-
-        let sanitized = self.sanitize(path)?;
-        let container_path = if sanitized == "/" {
-            "/workspace".to_string()
-        } else {
-            format!("/workspace{sanitized}")
-        };
-
-        let recorded = execution
-            .produced_files()
-            .iter()
-            .find(|file| file.path == container_path)
-            .and_then(|file| Some((file.volume_id?, file.path_in_volume.clone()?)));
-        if let Some((volume_id, path_in_volume)) = recorded {
-            let no_file = || {
-                FileOperationsError::NotFound(format!(
-                    "no file {container_path} in execution {}",
-                    execution_id.0
-                ))
-            };
-            // The copy in the person's own files is what was handed over, and
-            // stays when the run's volume is deleted.
-            if let Ok(Some((volume, owner, kept))) =
-                self.kept_file(&execution, person, &container_path).await
-            {
-                return self.read_file(&volume.id, tenant_id, &owner, &kept).await;
-            }
-            return self
-                .read_in_volume(
-                    &execution,
-                    tenant_id,
-                    person,
-                    volume_id,
-                    &path_in_volume,
-                    path,
-                )
-                .await
-                .map_err(|error| match error {
-                    FileOperationsError::NotFound(_) | FileOperationsError::Unauthorized => {
-                        no_file()
-                    }
-                    other => other,
-                });
-        }
-
-        let volume_id = self
-            .workspace_volume(&execution, tenant_id)
-            .await?
-            .ok_or_else(no_workspace)?;
-        self.read_in_volume(&execution, tenant_id, person, volume_id, &sanitized, path)
-            .await
-            .map_err(|error| match error {
-                FileOperationsError::Unauthorized => no_workspace(),
-                other => other,
-            })
+        let file = self
+            .open_file_for_execution(execution_id, tenant_id, person, path)
+            .await?;
+        self.read_whole(&file).await
     }
 
     /// The volume an execution mounted at `/workspace` (I8, P2): the
@@ -994,27 +869,6 @@ impl FileOperationsService {
             .into_iter()
             .find(|volume| volume.name == spec.name)
             .map(|volume| volume.id))
-    }
-
-    /// Read `path_in_volume` from `volume_id` whole, as [`Self::open_run_file`]
-    /// and [`Self::read_run_part`] have it.
-    async fn read_in_volume(
-        &self,
-        execution: &crate::domain::execution::Execution,
-        tenant_id: &TenantId,
-        person: Option<&str>,
-        volume_id: VolumeId,
-        path_in_volume: &str,
-        requested: &str,
-    ) -> Result<FileContent, FileOperationsError> {
-        let file = self
-            .open_run_file(execution, tenant_id, person, volume_id, path_in_volume)
-            .await?;
-        Ok(FileContent {
-            data: self.read_run_part(&file, 0, file.size_bytes).await?,
-            content_type: guess_content_type(requested),
-            size_bytes: file.size_bytes,
-        })
     }
 
     /// The file at `path_in_volume` of `volume_id`, to be read as `execution`.
@@ -1116,6 +970,7 @@ impl FileOperationsService {
 
 /// A file a run left in a volume, opened to be read in parts
 /// ([`FileOperationsService::read_run_part`]).
+#[derive(Debug, Clone)]
 struct RunFile {
     execution_id: crate::domain::execution::ExecutionId,
     workflow_execution_id: Option<uuid::Uuid>,
@@ -1210,23 +1065,31 @@ mod made_files;
 
 pub use made_files::{made_folder, made_path, FilePlace, KeepsMadeFiles, MadeFiles, MADE_FOLDER};
 
+/// A file's content type, by its extension (AEGIS ADR-108 D2): the registry
+/// of `mime_guess`, and plain text for the source and script files that the
+/// registry does not know or gives another meaning (`.ts` is a video stream
+/// there, `.sh` an application). An extension nobody knows, and a name
+/// without one, is `application/octet-stream`.
 pub(crate) fn guess_content_type(path: &str) -> String {
-    let ext = std::path::Path::new(path)
+    let extension = std::path::Path::new(path)
         .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    match ext {
-        "json" => "application/json",
-        "txt" | "log" | "md" | "rs" | "toml" | "yaml" | "yml" => "text/plain",
-        "html" | "htm" => "text/html",
-        "js" => "text/javascript",
-        "css" => "text/css",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "pdf" => "application/pdf",
-        _ => "application/octet-stream",
-    }
-    .to_string()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let known = match extension.as_str() {
+        // Shells.
+        "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" => Some("text/plain"),
+        // The web's languages the registry lacks or reads otherwise.
+        "ts" | "tsx" | "mjs" | "cjs" | "vue" | "svelte" => Some("text/plain"),
+        // Compiled languages.
+        "go" | "java" | "kt" | "kts" | "scala" | "swift" | "dart" => Some("text/plain"),
+        // Scripts, queries and schemas.
+        "rb" | "php" | "pl" | "sql" | "proto" | "tf" => Some("text/plain"),
+        // JSON, one value a line.
+        "jsonl" | "ndjson" => Some("text/plain"),
+        _ => mime_guess::from_ext(&extension).first_raw(),
+    };
+    known.unwrap_or("application/octet-stream").to_string()
 }
 
 // ============================================================================
@@ -1246,6 +1109,33 @@ mod tests {
         assert!(s.canonicalize("../foo", Some("/")).is_err());
         assert!(s.canonicalize("/etc/passwd", Some("/workspace")).is_err());
         assert!(s.canonicalize("foo/../../bar", Some("/")).is_err());
+    }
+
+    /// AEGIS ADR-108 D2 (aegis-architecture ITEM-27): a file's type is read
+    /// from its extension, by the registry of `mime_guess`; a source file is
+    /// text, and an extension nobody knows is binary.
+    #[test]
+    fn a_files_type_is_read_from_its_extension() {
+        for (path, content_type) in [
+            ("out/feed.xml", "text/xml"),
+            ("config.yaml", "text/x-yaml"),
+            ("config.yml", "text/x-yaml"),
+            ("Cargo.toml", "text/x-toml"),
+            ("rows.csv", "text/csv"),
+            ("notes.md", "text/markdown"),
+            ("main.py", "text/plain"),
+            ("index.ts", "text/plain"),
+            ("run.sh", "text/plain"),
+            ("report.json", "application/json"),
+            ("page.HTML", "text/html"),
+            ("anim.gif", "image/gif"),
+            ("photo.JPG", "image/jpeg"),
+            ("report.pdf", "application/pdf"),
+            ("data.zzunknown", "application/octet-stream"),
+            ("Makefile", "application/octet-stream"),
+        ] {
+            assert_eq!(super::guess_content_type(path), content_type, "{path}");
+        }
     }
 
     /// ITEM-1516: the check behind the sanitizer reads a routed path as a

@@ -235,6 +235,18 @@ impl FileOperationsService {
             .size_bytes
             .saturating_sub(offset)
             .min(DOWNLOAD_PART_BYTES);
+        self.read_span(file, owner, offset, length).await
+    }
+
+    /// The `length` bytes of `file` at `offset`. Fewer are an error, never a
+    /// short answer: the file has become shorter.
+    pub(super) async fn read_span(
+        &self,
+        file: &OpenedFile,
+        owner: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, FileOperationsError> {
         let read = self
             .fsal
             .read_for_user(&file.volume, owner, &file.path, offset, length as usize)
