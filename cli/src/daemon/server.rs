@@ -104,6 +104,7 @@ impl aegis_orchestrator_core::application::ports::ScheduleEnginePort for Contain
 // Helper to establish a Temporal client connection with retry logic.
 // Extracted to module scope for improved testability and separation of concerns.
 async fn connect_temporal_with_retry(
+    connection: &Arc<TemporalConnection>,
     temporal_address: &str,
     temporal_namespace: &str,
     temporal_task_queue: &str,
@@ -114,8 +115,8 @@ async fn connect_temporal_with_retry(
     let mut retries: i32 = 0;
 
     loop {
-        match TemporalClient::new(
-            temporal_address,
+        match TemporalClient::over(
+            connection.clone(),
             temporal_namespace,
             temporal_task_queue,
             worker_http_endpoint,
@@ -158,6 +159,7 @@ use aegis_orchestrator_core::domain::secrets::SensitiveUrl;
 use aegis_orchestrator_core::infrastructure::seal::worker_calls::{
     WorkerCallSigner, WorkerCallSignerSlot,
 };
+use aegis_orchestrator_core::infrastructure::temporal_connection::TemporalConnection;
 use aegis_orchestrator_core::presentation::grpc::health::{
     postgres_readiness, service_name, GrpcHealth, ReadinessCheck,
 };
@@ -2156,6 +2158,14 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     info!("Initializing workflow engine...");
 
+    // The platform CA (AEGIS ADR-171), whose key is where
+    // `spec.platform.ca_key` names it; a key that cannot be read stops the
+    // start with the reason. It signs this node's certificate for Temporal
+    // and those of the platform listener below.
+    let platform_ca = open_platform_ca(&config, secrets_manager.transit())
+        .await
+        .context("the orchestrator does not start")?;
+
     // Initialize Temporal Client — read from config (spec.temporal)
     let temporal_required = config.spec.temporal.is_some();
     let temporal_config = config.spec.temporal.clone().unwrap_or_default();
@@ -2193,7 +2203,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let worker_http_endpoint_clone = worker_http_endpoint.clone();
 
     if temporal_required {
+        let connection = Arc::new(TemporalConnection::configured(
+            &temporal_address,
+            temporal_config.tls.as_ref(),
+            Some(platform_ca.clone()),
+        )?);
+        if temporal_config.tls.is_some() {
+            crate::daemon::temporal_helpers::keep_secured_connection(connection.clone());
+        }
         let client = connect_temporal_with_retry(
+            &connection,
             &temporal_address_clone,
             &temporal_namespace,
             &temporal_task_queue,
@@ -2765,12 +2784,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     > = Arc::new(attestation_service_builder);
 
     // The platform listener (AEGIS ADR-171): mutual TLS under the platform
-    // CA, where the temporal worker publishes run events (ADR-170). Its CA
-    // key is where `spec.platform.ca_key` names it; a key that cannot be read,
-    // or a listener that cannot start, stops the start with the reason.
-    let platform_ca = open_platform_ca(&config, secrets_manager.transit())
-        .await
-        .context("the orchestrator does not start")?;
+    // CA, where the temporal worker publishes run events (ADR-170). A
+    // listener that cannot start stops the start with the reason.
     // The end of any gRPC listener from here on stops the daemon.
     let listeners = crate::daemon::listeners::Listeners::new();
     start_platform_listener(

@@ -65,6 +65,7 @@ use crate::application::ports::{
 use crate::domain::schedule::{Timing, CATCHUP_WINDOW_SECONDS, FIRE_WORKFLOW_TYPE};
 use crate::domain::secrets::SensitiveUrl;
 use crate::infrastructure::seal::worker_calls::WorkerCallSignerSlot;
+use crate::infrastructure::temporal_connection::TemporalConnection;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use reqwest::Client as HttpClient;
@@ -82,7 +83,7 @@ use crate::infrastructure::temporal_proto::temporal::api::common::v1::{WorkflowT
 
 #[derive(Clone)]
 pub struct TemporalClient {
-    client: WorkflowServiceClient<Channel>,
+    connection: Arc<TemporalConnection>,
     http_client: HttpClient,
     namespace: String,
     task_queue: String,
@@ -104,35 +105,37 @@ impl TemporalClient {
         task_queue: &str,
         worker_http_endpoint: &str,
     ) -> Result<Self> {
-        // Ensure address has scheme
-        let addr = if address.contains("://") {
-            address.to_string()
-        } else {
-            format!("http://{address}")
-        };
+        let connection = Arc::new(TemporalConnection::plaintext(address)?);
+        Self::over(connection, namespace, task_queue, worker_http_endpoint).await
+    }
 
-        let endpoint = Channel::from_shared(addr.clone())
-            .context("Invalid Temporal address")?
-            .timeout(Duration::from_secs(10));
-
-        let channel = endpoint
-            .connect()
-            .await
-            .context("Failed to connect to Temporal server")?;
-
-        let client = WorkflowServiceClient::new(channel);
+    /// A client that makes its calls over `connection`, which is opened if it
+    /// is not yet.
+    pub async fn over(
+        connection: Arc<TemporalConnection>,
+        namespace: &str,
+        task_queue: &str,
+        worker_http_endpoint: &str,
+    ) -> Result<Self> {
+        connection.channel().await?;
+        let temporal_endpoint = connection.uri().to_string();
         let http_client = HttpClient::new();
 
         Ok(Self {
-            client,
+            connection,
             http_client,
             namespace: namespace.to_string(),
             task_queue: task_queue.to_string(),
-            temporal_endpoint: address.to_string(),
+            temporal_endpoint,
             worker_http_endpoint: worker_http_endpoint.to_string(),
             worker_signer: WorkerCallSignerSlot::default(),
             worker_unavailable: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Temporal's workflow service, over the connection as it is now.
+    async fn client(&self) -> Result<WorkflowServiceClient<Channel>> {
+        Ok(WorkflowServiceClient::new(self.connection.channel().await?))
     }
 
     /// Sign the calls to the worker's HTTP API with the signer `signer`
@@ -210,7 +213,7 @@ impl TemporalClient {
             ..Default::default()
         };
 
-        let mut client = self.client.clone();
+        let mut client = self.client().await?;
         let response = client
             .start_workflow_execution(request)
             .await
@@ -241,7 +244,7 @@ impl TemporalClient {
             ..Default::default()
         };
 
-        let mut client = self.client.clone();
+        let mut client = self.client().await?;
         let response = client
             .get_workflow_execution_history(request)
             .await
@@ -309,7 +312,7 @@ impl TemporalClient {
             ..Default::default()
         };
 
-        let mut client = self.client.clone();
+        let mut client = self.client().await?;
         client
             .signal_workflow_execution(request)
             .await
@@ -529,8 +532,8 @@ impl WorkflowEnginePort for TemporalClient {
             }),
         };
         match self
-            .client
-            .clone()
+            .client()
+            .await?
             .describe_workflow_execution(request)
             .await
         {
@@ -674,8 +677,8 @@ impl ScheduleEnginePort for TemporalClient {
             request_id: Uuid::new_v4().to_string(),
             ..Default::default()
         };
-        self.client
-            .clone()
+        self.client()
+            .await?
             .create_schedule(request)
             .await
             .context("Temporal CreateSchedule failed")?;
@@ -691,8 +694,8 @@ impl ScheduleEnginePort for TemporalClient {
             request_id: Uuid::new_v4().to_string(),
             ..Default::default()
         };
-        self.client
-            .clone()
+        self.client()
+            .await?
             .update_schedule(request)
             .await
             .context("Temporal UpdateSchedule failed")?;
@@ -719,8 +722,8 @@ impl ScheduleEnginePort for TemporalClient {
             identity: SCHEDULE_IDENTITY.to_string(),
             request_id: Uuid::new_v4().to_string(),
         };
-        self.client
-            .clone()
+        self.client()
+            .await?
             .patch_schedule(request)
             .await
             .context("Temporal PatchSchedule failed")?;
@@ -733,7 +736,7 @@ impl ScheduleEnginePort for TemporalClient {
             schedule_id: temporal_schedule_id.to_string(),
             identity: SCHEDULE_IDENTITY.to_string(),
         };
-        match self.client.clone().delete_schedule(request).await {
+        match self.client().await?.delete_schedule(request).await {
             Ok(_) => Ok(()),
             Err(status) if status.code() == tonic::Code::NotFound => Ok(()),
             Err(status) => Err(anyhow::anyhow!("Temporal DeleteSchedule failed: {status}")),
@@ -748,7 +751,7 @@ impl ScheduleEnginePort for TemporalClient {
             namespace: self.namespace.clone(),
             schedule_id: temporal_schedule_id.to_string(),
         };
-        match self.client.clone().describe_schedule(request).await {
+        match self.client().await?.describe_schedule(request).await {
             Ok(response) => {
                 let response = response.into_inner();
                 let paused = response

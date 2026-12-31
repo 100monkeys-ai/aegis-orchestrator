@@ -529,6 +529,10 @@ spec:
   # temporal:
   #   # Temporal gRPC server address (default: "temporal:7233")
   #   address: "temporal:7233"
+  #   # Show the server this node's platform certificate, and trust only this CA
+  #   # tls:
+  #   #   ca_cert: "/etc/aegis/temporal/ca.crt"
+  #   #   server_name: "frontend.temporal"
   #   # HTTP endpoint for Temporal worker callbacks (default: "http://localhost:3000")
   #   worker_http_endpoint: "http://localhost:3000"
   #   # Temporal namespace (default: "default")

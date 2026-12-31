@@ -84,6 +84,9 @@ pub mod storage;
 pub mod telemetry;
 pub mod template_rendering;
 pub mod temporal_client;
+pub mod temporal_connection;
+#[cfg(test)]
+mod temporal_connection_tests;
 pub mod temporal_event_listener;
 pub mod temporal_proto;
 #[cfg(test)]

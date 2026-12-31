@@ -1575,6 +1575,20 @@ pub struct DatabaseConfig {
     pub connect_timeout_seconds: u64,
 }
 
+/// TLS to the Temporal server (`spec.temporal.tls`). The certificate shown is
+/// the orchestrator's own from the platform CA (`spec.platform.ca_key`), so
+/// none is named here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TemporalTlsConfig {
+    /// Path to the CA the Temporal server's certificate is checked against,
+    /// PEM.
+    pub ca_cert: String,
+    /// The name the server's certificate carries, when it is not the host of
+    /// `address`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+}
+
 /// Temporal workflow engine configuration (ADR-022).
 ///
 /// Configures the connection to the Temporal server used for durable workflow
@@ -1587,6 +1601,11 @@ pub struct TemporalConfig {
     /// Example: `"temporal:7233"` (Docker), `"localhost:7233"` (local dev)
     #[serde(default = "default_temporal_address")]
     pub address: SensitiveUrl,
+
+    /// Speak TLS to the Temporal server, showing the orchestrator's platform
+    /// certificate (ADR-171). Absent, the connection is plaintext.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TemporalTlsConfig>,
 
     /// HTTP endpoint of the Temporal worker service.
     /// Used for workflow activity callbacks.
@@ -1612,6 +1631,7 @@ impl Default for TemporalConfig {
     fn default() -> Self {
         Self {
             address: default_temporal_address(),
+            tls: None,
             worker_http_endpoint: default_temporal_worker_http_endpoint(),
             namespace: default_temporal_namespace(),
             task_queue: default_temporal_task_queue(),
