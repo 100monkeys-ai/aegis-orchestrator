@@ -62,6 +62,7 @@ use aegis_orchestrator_core::domain::git_repo::{
     GitRepoBindingRepository, RunAuthor, RunRepository, RunTreePreparation, TreeReset,
 };
 use aegis_orchestrator_core::domain::repository::{RepositoryError, VolumeRepository};
+use aegis_orchestrator_core::domain::run_hold::{RefreshClaim, RunHold, RunHoldStore, Taken};
 use aegis_orchestrator_core::domain::runtime::{
     ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner, InstanceId,
 };
@@ -2127,4 +2128,215 @@ async fn a_purge_pattern_outside_the_repository_is_refused_before_anything_is_he
             "a refused run holds the binding"
         );
     }
+}
+
+// ===========================================================================
+// Several nodes: the hold is on record (ADR-136, fourth Update of 2026-12-31)
+// ===========================================================================
+
+/// The holds every node reads, as the database keeps them: shared by the
+/// nodes of a test, with the runs on record as ended.
+#[derive(Default)]
+struct SharedHolds {
+    holds: Mutex<HashMap<GitRepoBindingId, RunHold>>,
+    ended: Mutex<Vec<uuid::Uuid>>,
+}
+
+impl SharedHolds {
+    /// Who holds `binding`, but for `except` and for runs that have ended.
+    fn held(&self, binding: &GitRepoBindingId, except: Option<uuid::Uuid>) -> Option<RunHold> {
+        let ended = self.ended.lock().unwrap();
+        self.holds
+            .lock()
+            .unwrap()
+            .get(binding)
+            .filter(|hold| Some(hold.run) != except && !ended.contains(&hold.run))
+            .cloned()
+    }
+}
+
+#[async_trait]
+impl RunHoldStore for SharedHolds {
+    async fn take(
+        &self,
+        binding: &GitRepoBindingId,
+        run: uuid::Uuid,
+    ) -> Result<Taken, RepositoryError> {
+        if let Some(hold) = self.held(binding, Some(run)) {
+            return Ok(Taken::ByAnother(hold));
+        }
+        let mut holds = self.holds.lock().unwrap();
+        if holds.get(binding).is_some_and(|hold| hold.run == run) {
+            return Ok(Taken::Renewed);
+        }
+        holds.insert(
+            *binding,
+            RunHold {
+                run,
+                name: None,
+                began: chrono::Utc::now(),
+            },
+        );
+        Ok(Taken::New)
+    }
+
+    async fn holder(
+        &self,
+        binding: &GitRepoBindingId,
+        except: Option<uuid::Uuid>,
+    ) -> Result<Option<RunHold>, RepositoryError> {
+        Ok(self.held(binding, except))
+    }
+
+    async fn release_run(&self, run: uuid::Uuid) -> Result<u64, RepositoryError> {
+        let mut holds = self.holds.lock().unwrap();
+        let before = holds.len();
+        holds.retain(|_, hold| hold.run != run);
+        Ok((before - holds.len()) as u64)
+    }
+
+    async fn release(
+        &self,
+        run: uuid::Uuid,
+        bindings: &[GitRepoBindingId],
+    ) -> Result<(), RepositoryError> {
+        self.holds
+            .lock()
+            .unwrap()
+            .retain(|id, hold| hold.run != run || !bindings.contains(id));
+        Ok(())
+    }
+
+    async fn begin_refresh(
+        &self,
+        binding: &GitRepoBindingId,
+        _retried: bool,
+    ) -> Result<RefreshClaim, RepositoryError> {
+        Ok(match self.held(binding, None) {
+            Some(hold) => RefreshClaim::ByRun(hold),
+            None => RefreshClaim::Begun,
+        })
+    }
+}
+
+/// One more node over the fixture's bindings and volumes, reading `holds`.
+/// It shares no memory with any other.
+fn node(fx: &Fixture, holds: &Arc<SharedHolds>) -> Arc<GitRepoService> {
+    let event_bus = Arc::new(EventBus::new(64));
+    let volume_repo = fx.volume_repo.clone() as Arc<dyn VolumeRepository>;
+    let user_volume_service = Arc::new(UserVolumeService::new(
+        volume_repo.clone(),
+        Arc::new(UnusedVolumeService) as Arc<dyn VolumeService>,
+        event_bus.clone(),
+        aegis_orchestrator_core::domain::volume::StorageTierLimits::default(),
+    ));
+    let secrets_manager = Arc::new(SecretsManager::from_store(
+        Arc::new(TestSecretStore::new()),
+        event_bus.clone(),
+    ));
+    let fsal = Arc::new(AegisFSAL::new(
+        unused_storage_provider(),
+        volume_repo,
+        Arc::new(parking_lot::RwLock::new(HashMap::new())),
+        Arc::new(NoEvents),
+    ));
+    let clone_executor = Arc::new(GitCloneExecutor::new(secrets_manager.clone(), fsal, None));
+    GitRepoService::new(
+        fx.bindings.clone() as Arc<dyn GitRepoBindingRepository>,
+        user_volume_service,
+        clone_executor,
+        secrets_manager,
+        event_bus,
+    )
+    .with_run_holds(holds.clone() as Arc<dyn RunHoldStore>)
+    .shared()
+}
+
+/// A second run that starts on another node is refused and told which run
+/// holds the repository, and what the first run has not committed is still
+/// in the tree.
+#[tokio::test]
+async fn a_second_run_on_another_node_is_refused_and_the_first_runs_file_stays() {
+    let fx = fixture().await;
+    let holds = Arc::new(SharedHolds::default());
+    let (one, other) = (node(&fx, &holds), node(&fx, &holds));
+    let (id, tree) = fx.host_binding("app", OWNER).await;
+    let first = uuid::Uuid::new_v4();
+    one.prepare_for_run(&fx.tenant, Some(OWNER), first, &[entry(id, None)])
+        .await
+        .unwrap_or_else(|e| panic!("the first run was not prepared: {e}"));
+    let uncommitted = tree.join("uncommitted.txt");
+    std::fs::write(&uncommitted, "the first run's work\n").unwrap();
+
+    let result = other
+        .prepare_for_run(
+            &fx.tenant,
+            Some(OWNER),
+            uuid::Uuid::new_v4(),
+            &[entry(id, None)],
+        )
+        .await;
+
+    let sentence = refusal(result);
+    assert!(
+        sentence.starts_with(&format!(
+            "repository 'app' is in use by another run (run {first}, begun "
+        )),
+        "{sentence}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&uncommitted).unwrap(),
+        "the first run's work\n"
+    );
+    // A state of the first run mounts on the other node, under its hold.
+    other
+        .mounts_for_run(&fx.tenant, Some(OWNER), first, &[entry(id, None)])
+        .await
+        .unwrap_or_else(|e| panic!("the first run's state was not mounted: {e}"));
+    // A refresh from outside the run is refused there too, and names it.
+    match other.refresh_repo(&id, &fx.tenant, OWNER).await {
+        Err(e @ GitRepoError::HeldByRun { .. }) => assert!(
+            e.to_string().starts_with(&format!(
+                "repository 'app' is in use by a run (run {first}, begun "
+            )),
+            "{e}"
+        ),
+        other => panic!("the refresh was answered {other:?}"),
+    }
+}
+
+/// A node that starts while a run goes on still refuses another run; once
+/// the run is on record as ended, another run starts, on whichever node.
+#[tokio::test]
+async fn a_node_started_anew_refuses_until_the_run_is_on_record_as_ended() {
+    let fx = fixture().await;
+    let holds = Arc::new(SharedHolds::default());
+    let (id, _) = fx.host_binding("app", OWNER).await;
+    let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    {
+        let before = node(&fx, &holds);
+        before
+            .prepare_for_run(&fx.tenant, Some(OWNER), first, &[entry(id, None)])
+            .await
+            .unwrap_or_else(|e| panic!("the first run was not prepared: {e}"));
+    }
+
+    let anew = node(&fx, &holds);
+    let result = anew
+        .prepare_for_run(&fx.tenant, Some(OWNER), second, &[entry(id, None)])
+        .await;
+    assert!(
+        refusal(result).starts_with("repository 'app' is in use by another run (run "),
+        "a node started anew let another run in"
+    );
+
+    holds.ended.lock().unwrap().push(first);
+    anew.prepare_for_run(&fx.tenant, Some(OWNER), second, &[entry(id, None)])
+        .await
+        .unwrap_or_else(|e| panic!("the second run was not prepared: {e}"));
+    assert_eq!(
+        holds.held(&id, None).map(|hold| hold.run),
+        Some(second),
+        "the second run does not hold the repository"
+    );
 }

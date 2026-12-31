@@ -54,6 +54,7 @@ use crate::domain::git_host_keys::{host_keys_for, known_hosts_file, SshHostKey};
 use crate::domain::git_repo::{
     CloneStrategy, GitRef, GitRepoBinding, RunTreePreparation, TreeReset,
 };
+use crate::domain::run_hold::GitStepLocks;
 use crate::domain::runtime::{
     ContainerResources, ContainerStepConfig, ContainerStepError, ContainerStepResult,
     ContainerStepRunner, ContainerVolumeMount,
@@ -94,6 +95,10 @@ pub struct EphemeralCliEngine {
     /// registration per volume, and the first step to end would otherwise
     /// deregister a second one still running (AEGIS ADR-136 G11b).
     volume_locks: Mutex<HashMap<VolumeId, Arc<tokio::sync::Mutex<()>>>>,
+    /// The same lock where every node reads it, so no two nodes run a git
+    /// step on one volume (AEGIS ADR-136, fourth Update of 2026-12-31). The
+    /// daemon always sets it; absent, this process's lock is all there is.
+    step_locks: Option<Arc<dyn GitStepLocks>>,
     /// How many paths one checkout writes before it records them
     /// ([`CHECKOUT_BATCH`]).
     checkout_batch: usize,
@@ -251,6 +256,7 @@ impl EphemeralCliEngine {
             paths: EphemeralCliPaths::default(),
             step_network: None,
             volume_locks: Mutex::new(HashMap::new()),
+            step_locks: None,
             checkout_batch: CHECKOUT_BATCH,
         }
     }
@@ -265,6 +271,13 @@ impl EphemeralCliEngine {
             warn!("{GIT_STEPS_WITHOUT_NETWORK}");
         }
         self.step_network = network;
+        self
+    }
+
+    /// Take each volume's step lock where every node reads it, beside this
+    /// process's own.
+    pub fn with_step_locks(mut self, locks: Arc<dyn GitStepLocks>) -> Self {
+        self.step_locks = Some(locks);
         self
     }
 
@@ -735,6 +748,12 @@ impl EphemeralCliEngine {
         let remote_path = volume_remote_path(volume)?;
         let lock = self.volume_lock(volume.id);
         let _held = lock.lock().await;
+        // On every node as well: no other node runs a git step on this
+        // volume until this one has ended.
+        let held_on_every_node = match &self.step_locks {
+            Some(locks) => Some(StepLockHeld::take(locks.clone(), volume.id).await?),
+            None => None,
+        };
 
         // Register with NFS gateway so FUSE mount is authorised for the
         // ephemeral container's scope.
@@ -823,6 +842,9 @@ impl EphemeralCliEngine {
         // Always remove the step's own registration, and only its own, even
         // on error.
         self.volume_registry.deregister_execution(execution_id);
+        if let Some(held) = held_on_every_node {
+            held.release().await;
+        }
         let mut result = result?;
         let address = take_remote_line(&mut result.stderr)
             .map(|remote| address_for_log(&remote));
@@ -840,6 +862,80 @@ impl EphemeralCliEngine {
             answer: result,
             remote_used: address.as_deref().map(RedactedUrl::new),
         })
+    }
+}
+
+/// How often a git step asks again for its volume's lock while another node
+/// holds it.
+const STEP_LOCK_ASKED_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A volume's git step lock on every node. It is given back when the step
+/// ends, also when the step's task is dropped. One whose process died lapses
+/// a margin after [`GIT_STEP_KILL_AFTER`], when its step's container can no
+/// longer be running.
+struct StepLockHeld {
+    locks: Arc<dyn GitStepLocks>,
+    volume: VolumeId,
+    holder: uuid::Uuid,
+    released: bool,
+}
+
+impl StepLockHeld {
+    /// Wait for the lock of `volume`, for no longer than a git step may run.
+    async fn take(locks: Arc<dyn GitStepLocks>, volume: VolumeId) -> Result<Self, CloneError> {
+        let holder = uuid::Uuid::new_v4();
+        let lapse = GIT_STEP_KILL_AFTER.saturating_add(std::time::Duration::from_secs(60));
+        let asked = tokio::time::Instant::now();
+        loop {
+            match locks.take(volume, holder, lapse).await {
+                Ok(true) => {
+                    return Ok(Self {
+                        locks,
+                        volume,
+                        holder,
+                        released: false,
+                    });
+                }
+                Ok(false) if asked.elapsed() < GIT_STEP_TIMEOUT => {
+                    tokio::time::sleep(STEP_LOCK_ASKED_EVERY).await;
+                }
+                Ok(false) => {
+                    return Err(CloneError::Io(
+                        "another git step on this repository is still running; try again when it has ended"
+                            .to_string(),
+                    ));
+                }
+                Err(e) => {
+                    return Err(CloneError::Io(format!(
+                        "the lock of the repository's git steps could not be taken: {e}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Give the lock back now, so the next step need not wait for it.
+    async fn release(mut self) {
+        self.released = true;
+        if let Err(error) = self.locks.release(self.volume, self.holder).await {
+            warn!(volume_id = %self.volume, %error, "a git step's lock stays until it lapses");
+        }
+    }
+}
+
+impl Drop for StepLockHeld {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let (locks, volume, holder) = (self.locks.clone(), self.volume, self.holder);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(error) = locks.release(volume, holder).await {
+                    warn!(volume_id = %volume, %error, "a git step's lock stays until it lapses");
+                }
+            });
+        }
     }
 }
 

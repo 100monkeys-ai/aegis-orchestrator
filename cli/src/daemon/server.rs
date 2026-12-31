@@ -4539,7 +4539,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 container_step_runner.clone(),
                 Arc::new(nfs_gateway.volume_registry().clone()),
             )
-            .with_step_network(git_step_network.clone()),
+            .with_step_network(git_step_network.clone())
+            // One git step on a volume at a time, on every node.
+            .with_step_locks(Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PostgresGitStepLocks::new(
+                    pool.clone(),
+                ),
+            )),
         );
 
         let clone_executor = Arc::new(
@@ -4570,6 +4576,14 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_left_behind_store(Arc::new(
             aegis_orchestrator_core::infrastructure::repositories::PostgresLeftBehindStore::new(
                 pool.clone(),
+            ),
+        ))
+        // Which run holds a repository, as every node reads it, so two runs
+        // that start on two nodes never work in one tree.
+        .with_run_holds(Arc::new(
+            aegis_orchestrator_core::infrastructure::repositories::PostgresRunHoldStore::new(
+                pool.clone(),
+                aegis_orchestrator_core::application::git_repo_service::INTERRUPTED_AFTER,
             ),
         ))
         // A repository in a team's workspace is used while the team is
@@ -7989,6 +8003,34 @@ models:
                 built.matches(wiring).count(),
                 1,
                 "the git repository service is not given its left-behind store once: {wiring}"
+            );
+        }
+    }
+
+    /// The daemon gives the git repository service the store of runs' holds
+    /// that every node reads, and the git step engine its lock there. Read
+    /// from its own source; what the stores do is proved in core by
+    /// `run_holds_postgres`.
+    #[test]
+    fn the_daemon_gives_the_git_repository_service_the_holds_every_node_reads() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        // Without white space, so a reformatting does not change it.
+        let body: String = body.split_whitespace().collect();
+        for wiring in [
+            ".with_run_holds(Arc::new(",
+            "PostgresRunHoldStore::new(pool.clone()",
+            ".with_step_locks(Arc::new(",
+            "PostgresGitStepLocks::new(pool.clone()",
+        ] {
+            assert_eq!(
+                body.matches(wiring).count(),
+                1,
+                "the git repository service is not given its holds once: {wiring}"
             );
         }
     }

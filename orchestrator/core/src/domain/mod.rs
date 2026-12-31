@@ -116,6 +116,7 @@ pub mod provider_state;
 pub mod publish_binding;
 pub mod rate_limit;
 pub mod repository;
+pub mod run_hold;
 pub mod run_start;
 pub mod run_tree;
 pub mod runner_choice;

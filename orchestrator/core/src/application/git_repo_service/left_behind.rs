@@ -162,7 +162,7 @@ impl GitRepoService {
         run: uuid::Uuid,
         taken: &[GitRepoBindingId],
     ) {
-        self.release_ids(run, taken);
+        self.release_ids(run, taken).await;
         let Some(store) = self.left_behind_store.as_deref() else {
             return;
         };

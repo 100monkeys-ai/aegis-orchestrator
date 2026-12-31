@@ -76,6 +76,7 @@ use crate::domain::git_repo::{
 use crate::domain::git_repo_tier_limits::GitRepoTierLimits;
 use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use crate::domain::repository::RepositoryError;
+use crate::domain::run_hold::{RefreshClaim, RunHold, RunHoldStore, Taken};
 use crate::domain::secrets::{AccessContext, SensitiveString, SensitiveUrl};
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::volume::{
@@ -304,8 +305,11 @@ pub enum GitRepoError {
     /// The binding is mounted in a run, which holds it until the run ends;
     /// refresh, delete, commit and push from outside that run are refused
     /// (AEGIS ADR-136 G4, G4a). Maps to HTTP `409 Conflict`.
-    #[error("repository '{label}' is in use by a run; try again when it has ended")]
-    HeldByRun { label: String },
+    ///
+    /// `by` is "a run", with the holder named after it where the record every
+    /// node reads was asked (fourth Update of 2026-12-31).
+    #[error("repository '{label}' is in use by {by}; try again when it has ended")]
+    HeldByRun { label: String, by: String },
 
     /// The binding's volume is attached, so the binding is not removed. Maps
     /// to HTTP `409 Conflict` and the tool path's Conflict.
@@ -515,9 +519,14 @@ pub struct GitRepoService {
     /// Orchestrator identifier used in [`AccessContext`] audit rows.
     orchestrator_id: String,
     /// The run each held binding is mounted in (AEGIS ADR-136 G4a): the
-    /// workflow execution, or the root agent execution. Kept in memory, as
-    /// the per-volume step locks are: a restart clears it.
+    /// workflow execution, or the root agent execution. What this process
+    /// mounts, kept in memory: a restart clears it. Who holds a binding is
+    /// what `run_hold_store` says, where one is set.
     run_holds: std::sync::Mutex<std::collections::HashMap<GitRepoBindingId, uuid::Uuid>>,
+    /// The holds as every node reads them, and where a refresh begins (AEGIS
+    /// ADR-136, fourth Update of 2026-12-31). The daemon always sets it;
+    /// absent, the holds are this process's own.
+    run_hold_store: Option<Arc<dyn RunHoldStore>>,
     /// What each run's preparation did, kept until its first agent execution
     /// publishes it as narrative rows (AEGIS ADR-136 G5b, G13a) or the run
     /// is released.
@@ -564,6 +573,7 @@ impl GitRepoService {
             event_bus,
             orchestrator_id: "git-repo-service".to_string(),
             run_holds: std::sync::Mutex::new(std::collections::HashMap::new()),
+            run_hold_store: None,
             run_preparations: std::sync::Mutex::new(std::collections::HashMap::new()),
             this: std::sync::Weak::new(),
             lease_every: LEASE_EVERY,
@@ -617,7 +627,7 @@ impl GitRepoService {
         };
         tokio::spawn(async move {
             let mut binding = binding;
-            this.do_refresh(&mut binding).await
+            this.do_refresh(&mut binding, false).await
         })
         .await
         .map_err(|e| GitRepoError::Internal(format!("the refresh task ended: {e}")))?
@@ -660,6 +670,13 @@ impl GitRepoService {
         store: Arc<dyn crate::domain::left_behind_repository::LeftBehindStore>,
     ) -> Self {
         self.left_behind_store = Some(store);
+        self
+    }
+
+    /// Inject the store of runs' holds that every node reads, so two runs
+    /// that start on two nodes never work in one tree.
+    pub fn with_run_holds(mut self, store: Arc<dyn RunHoldStore>) -> Self {
+        self.run_hold_store = Some(store);
         self
     }
 
@@ -990,8 +1007,16 @@ impl GitRepoService {
     /// Internal refresh entry point that bypasses the ownership gate.
     /// Invoked by the webhook handler once the HMAC signature has been
     /// verified.
-    async fn do_refresh(&self, binding: &mut GitRepoBinding) -> Result<(), GitRepoError> {
-        self.refuse_if_held(binding, None)?;
+    ///
+    /// `retried` is a refresh a process left `Refreshing` that this one took
+    /// up ([`Self::reconcile_interrupted`]).
+    async fn do_refresh(
+        &self,
+        binding: &mut GitRepoBinding,
+        retried: bool,
+    ) -> Result<(), GitRepoError> {
+        self.refuse_if_held(binding, None).await?;
+        self.begin_refresh_on_record(binding, retried).await?;
         let old_sha = binding
             .last_commit_sha
             .clone()
@@ -1150,7 +1175,7 @@ impl GitRepoService {
             }
             info!(binding_id = %binding.id, refreshing, "retrying a clone or refresh whose process died");
             let retried = if refreshing {
-                self.do_refresh(&mut binding).await
+                self.do_refresh(&mut binding, true).await
             } else {
                 self.clone_repo(&binding.id).await
             };
@@ -1459,7 +1484,7 @@ impl GitRepoService {
         owner: &str,
     ) -> Result<VolumeDeletion, GitRepoError> {
         let mut binding = self.owned_binding_to_delete(id, tenant_id, owner).await?;
-        self.refuse_if_held(&binding, None)?;
+        self.refuse_if_held(&binding, None).await?;
         match self.repo.begin_removal(&binding.id).await? {
             RemovalStart::Begun => {}
             RemovalStart::Busy(status) => {
@@ -1612,7 +1637,7 @@ impl GitRepoService {
     ) -> Result<String, GitRepoError> {
         let mut binding = self.get_binding(id, tenant_id, owner).await?;
         ensure_binding_ready(&binding)?;
-        self.refuse_if_held(&binding, acting_run)?;
+        self.refuse_if_held(&binding, acting_run).await?;
         // A commit calls no host, but it is a use of the repository.
         self.refuse_unless_usable_now(&binding, Some(owner)).await?;
         // A commit reads no credential, but a binding naming one that is not
@@ -1697,7 +1722,7 @@ impl GitRepoService {
     ) -> Result<PushToShow, GitRepoError> {
         let binding = self.get_binding(id, tenant_id, owner).await?;
         ensure_binding_ready(&binding)?;
-        self.refuse_if_held(&binding, acting_run)?;
+        self.refuse_if_held(&binding, acting_run).await?;
         let commits = match self.resolve_tree(&binding).await? {
             Tree::Host(target_dir) => {
                 let repo_url = binding.repo_url.clone();
@@ -1840,7 +1865,7 @@ impl GitRepoService {
     ) -> Result<RunLanding, GitRepoError> {
         let mut binding = self.get_binding(id, tenant_id, owner).await?;
         ensure_binding_ready(&binding)?;
-        self.refuse_if_held(&binding, Some(run))?;
+        self.refuse_if_held(&binding, Some(run)).await?;
         let git_ref = landing_ref(&binding.git_ref)?.to_string();
         let tree = self.resolve_tree(&binding).await?;
         let credential = self.resolve_credential(&binding, Some(owner)).await?;
@@ -1925,7 +1950,7 @@ impl GitRepoService {
     ) -> Result<RunTreeStatus, GitRepoError> {
         let binding = self.get_binding(id, tenant_id, owner).await?;
         ensure_binding_ready(&binding)?;
-        self.refuse_if_held(&binding, Some(run))?;
+        self.refuse_if_held(&binding, Some(run)).await?;
         let (clean, head) = match self.resolve_tree(&binding).await? {
             Tree::Host(target_dir) => {
                 tokio::task::spawn_blocking(move || blocking_head_and_status(&target_dir))
@@ -1951,7 +1976,7 @@ impl GitRepoService {
         staged: bool,
     ) -> Result<String, GitRepoError> {
         let binding = self.get_binding(id, tenant_id, owner).await?;
-        self.refuse_if_held(&binding, Some(run))?;
+        self.refuse_if_held(&binding, Some(run)).await?;
         self.diff(id, tenant_id, owner, staged).await
     }
 
@@ -1971,7 +1996,7 @@ impl GitRepoService {
     ) -> Result<(Reached<String>, String), GitRepoError> {
         let mut binding = self.get_binding(id, tenant_id, owner).await?;
         ensure_binding_ready(&binding)?;
-        self.refuse_if_held(&binding, acting_run)?;
+        self.refuse_if_held(&binding, acting_run).await?;
 
         let tree = self.resolve_tree(&binding).await?;
         // A push goes only where the binding's credential belongs: origin,
@@ -2554,21 +2579,44 @@ impl GitRepoService {
 
     /// Refuse an act on a binding a run holds, from outside that run (G4a):
     /// `acting_run` may act on a binding it holds itself (G7b).
-    fn refuse_if_held(
+    /// Asked of the record every node reads, where there is one.
+    async fn refuse_if_held(
         &self,
         binding: &GitRepoBinding,
         acting_run: Option<uuid::Uuid>,
     ) -> Result<(), GitRepoError> {
-        let holds = self.run_holds.lock().expect("run holds lock");
-        if holds
-            .get(&binding.id)
-            .is_some_and(|holder| Some(*holder) != acting_run)
-        {
-            return Err(GitRepoError::HeldByRun {
-                label: binding.label.clone(),
-            });
+        if let Some(store) = self.run_hold_store.as_deref() {
+            return match store.holder(&binding.id, acting_run).await? {
+                Some(hold) => Err(held_by(binding, Some(&hold))),
+                None => Ok(()),
+            };
+        }
+        let holder = self.run_holding(&binding.id);
+        if holder.is_some_and(|holder| Some(holder) != acting_run) {
+            return Err(held_by(binding, None));
         }
         Ok(())
+    }
+
+    /// Begin a refresh of `binding` where every node reads it: refused while
+    /// a clone or another refresh is going, and while a run holds it. Without
+    /// such a record there is nothing to ask.
+    async fn begin_refresh_on_record(
+        &self,
+        binding: &GitRepoBinding,
+        retried: bool,
+    ) -> Result<(), GitRepoError> {
+        let Some(store) = self.run_hold_store.as_deref() else {
+            return Ok(());
+        };
+        match store.begin_refresh(&binding.id, retried).await? {
+            RefreshClaim::Begun => Ok(()),
+            RefreshClaim::ByRun(hold) => Err(held_by(binding, Some(&hold))),
+            RefreshClaim::Going => Err(GitRepoError::BindingBusy(
+                "cloning or refreshing".to_string(),
+            )),
+            RefreshClaim::Gone => Err(GitRepoError::BindingNotFound),
+        }
     }
 
     /// The run holding `id`, if any.
@@ -2582,7 +2630,53 @@ impl GitRepoService {
 
     /// Hold `binding` for `run`, or refuse when another run holds it.
     /// Answers whether this call took the hold.
-    fn hold_for_run(&self, binding: &GitRepoBinding, run: uuid::Uuid) -> Result<bool, String> {
+    /// Taken on the record every node reads, where there is one: in one
+    /// step there, and only when no other run holds the binding or that run
+    /// has ended (fourth Update of 2026-12-31).
+    async fn hold_for_run(
+        &self,
+        binding: &GitRepoBinding,
+        run: uuid::Uuid,
+    ) -> Result<bool, RunRepositoryError> {
+        let Some(store) = self.run_hold_store.as_deref() else {
+            return self
+                .hold_here(binding, run)
+                .map_err(RunRepositoryError::Refused);
+        };
+        let taken = store
+            .take(&binding.id, run)
+            .await
+            .map_err(|e| RunRepositoryError::Failed(e.into()))?;
+        let new = match taken {
+            Taken::New => true,
+            Taken::Renewed => false,
+            Taken::ByAnother(hold) => {
+                return Err(RunRepositoryError::Refused(format!(
+                    "repository '{}' is in use by another run ({})",
+                    binding.label,
+                    hold.named()
+                )));
+            }
+            Taken::Busy(status) => {
+                return Err(RunRepositoryError::Refused(format!(
+                    "repository '{}' is not ready (it is {status}); start the run when its clone has finished",
+                    binding.label
+                )));
+            }
+            Taken::Gone => return Err(RunRepositoryError::Failed(GitRepoError::BindingNotFound)),
+        };
+        // What this node mounts for the run, for its own comparison with the
+        // runs' records. Who holds the binding is what the store says.
+        self.run_holds
+            .lock()
+            .expect("run holds lock")
+            .insert(binding.id, run);
+        Ok(new)
+    }
+
+    /// [`Self::hold_for_run`] in this process alone, where no record that
+    /// every node reads is set.
+    fn hold_here(&self, binding: &GitRepoBinding, run: uuid::Uuid) -> Result<bool, String> {
         let mut holds = self.run_holds.lock().expect("run holds lock");
         match holds.get(&binding.id) {
             Some(holder) if *holder == run => Ok(false),
@@ -2608,6 +2702,20 @@ impl GitRepoService {
         holds.retain(|_, holder| *holder != run);
         if holds.len() != before {
             info!(run = %run, released = before - holds.len(), "a run's repositories released");
+        }
+        drop(holds);
+        // On the record every node reads as well. A hold that could not be
+        // deleted holds nothing once its run is on record as ended, or once
+        // it has lapsed.
+        if let (Some(store), Ok(runtime)) = (
+            self.run_hold_store.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            runtime.spawn(async move {
+                if let Err(error) = store.release_run(run).await {
+                    warn!(%run, %error, "a run's holds on repositories could not be released on record");
+                }
+            });
         }
     }
 
@@ -3397,12 +3505,12 @@ impl RunRepositories for GitRepoService {
             .await?;
         let mut taken = Vec::new();
         for (binding, _) in &checked {
-            match self.hold_for_run(binding, run) {
+            match self.hold_for_run(binding, run).await {
                 Ok(true) => taken.push(binding.id),
                 Ok(false) => {}
-                Err(sentence) => {
-                    self.release_ids(run, &taken);
-                    return Err(RunRepositoryError::Refused(sentence));
+                Err(refused) => {
+                    self.release_ids(run, &taken).await;
+                    return Err(refused);
                 }
             }
         }
@@ -3512,8 +3620,7 @@ impl RunRepositories for GitRepoService {
         }
         let mut mounts = Vec::with_capacity(checked.len());
         for (binding, _) in &checked {
-            self.hold_for_run(binding, run)
-                .map_err(RunRepositoryError::Refused)?;
+            self.hold_for_run(binding, run).await?;
             mounts.push(RunMount {
                 label: binding.label.clone(),
                 mount: self.tree_mount(binding).await?,
@@ -3564,12 +3671,23 @@ impl Drop for RunHoldGuard {
 
 impl GitRepoService {
     /// Release the holds `run` took in a call that is now refused.
-    fn release_ids(&self, run: uuid::Uuid, ids: &[GitRepoBindingId]) {
-        let mut holds = self.run_holds.lock().expect("run holds lock");
-        for id in ids {
-            if holds.get(id) == Some(&run) {
-                holds.remove(id);
+    async fn release_ids(&self, run: uuid::Uuid, ids: &[GitRepoBindingId]) {
+        {
+            let mut holds = self.run_holds.lock().expect("run holds lock");
+            for id in ids {
+                if holds.get(id) == Some(&run) {
+                    holds.remove(id);
+                }
             }
+        }
+        let Some(store) = self.run_hold_store.as_deref() else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        if let Err(error) = store.release(run, ids).await {
+            warn!(%run, %error, "the hold of a run that was not prepared stays on record until it lapses");
         }
     }
 }
@@ -3584,6 +3702,18 @@ fn refusal_of(e: GitRepoError) -> RunRepositoryError {
         | GitRepoError::SecretResolutionFailed(_)
         | GitRepoError::Internal(_) => RunRepositoryError::Failed(e),
         other => RunRepositoryError::Refused(other.to_string()),
+    }
+}
+
+/// The refusal of an act on `binding` from outside the run that holds it,
+/// which names that run where it was read (`hold`).
+fn held_by(binding: &GitRepoBinding, hold: Option<&RunHold>) -> GitRepoError {
+    GitRepoError::HeldByRun {
+        label: binding.label.clone(),
+        by: match hold {
+            Some(hold) => format!("a run ({})", hold.named()),
+            None => "a run".to_string(),
+        },
     }
 }
 
