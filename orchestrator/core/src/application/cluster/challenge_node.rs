@@ -211,13 +211,25 @@ impl ChallengeNodeUseCase {
         //    are persisted in EdgeDaemonRepository by EnrollEdgeService above
         //    and intentionally never appear in the worker NodePeer set.
         if challenge.role != NodeRole::Edge {
+            // ADR-059, Update of 2026-12-23: attesting makes no node
+            // routable, `RegisterNode` does. A peer that attests again with
+            // the key and role it was admitted with keeps its status; any
+            // other is a new admission, out of routing until it registers.
+            let status = self
+                .cluster_repo
+                .find_peer(&req.node_id)
+                .await?
+                .filter(|peer| {
+                    peer.role == challenge.role && peer.public_key == challenge.public_key
+                })
+                .map_or(NodePeerStatus::Unhealthy, |peer| peer.status);
             let peer = NodePeer {
                 node_id: req.node_id,
                 role: challenge.role,
                 public_key: challenge.public_key,
                 capabilities: challenge.capabilities,
                 grpc_address: challenge.grpc_address,
-                status: NodePeerStatus::Active,
+                status,
                 last_heartbeat_at: Utc::now(),
                 registered_at: Utc::now(),
             };

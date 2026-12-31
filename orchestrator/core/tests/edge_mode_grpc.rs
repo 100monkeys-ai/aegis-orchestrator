@@ -929,10 +929,10 @@ mod prod_handler_stubs {
             unimplemented!("test stub")
         }
         async fn upsert_registered_node(&self, _node: &RegisteredNode) -> anyhow::Result<()> {
-            unimplemented!("test stub")
+            Ok(())
         }
         async fn assign_config(&self, _assignment: &NodeConfigAssignment) -> anyhow::Result<()> {
-            unimplemented!("test stub")
+            Ok(())
         }
         async fn get_config_assignments(
             &self,
@@ -944,13 +944,13 @@ mod prod_handler_stubs {
             &self,
             _assignment: &RuntimeRegistryAssignment,
         ) -> anyhow::Result<()> {
-            unimplemented!("test stub")
+            Ok(())
         }
         async fn get_runtime_registry_assignments(
             &self,
             _node_id: &NodeId,
         ) -> anyhow::Result<Vec<RuntimeRegistryAssignment>> {
-            unimplemented!("test stub")
+            Ok(vec![])
         }
     }
 
@@ -2179,20 +2179,23 @@ mod worker_token_refresh {
 
     use aegis_orchestrator_core::application::cluster::{
         AttestNodeUseCase, ChallengeNodeUseCase, ForwardExecutionUseCase, HeartbeatUseCase,
-        PushConfigUseCase, RegisterNodeUseCase, RouteExecutionUseCase, SyncConfigUseCase,
+        PushConfigUseCase, RegisterNodeUseCase, RouteExecutionRequest, RouteExecutionUseCase,
+        SyncConfigUseCase,
     };
+    use aegis_orchestrator_core::domain::agent::AgentId;
     use aegis_orchestrator_core::domain::cluster::{
-        ClusterEnrolmentTokenError, ClusterEnrolmentTokenRepository, NodeChallengeRepository,
-        NodeClusterRepository, NodePeer, NodePeerStatus, NodeRole, NodeSecurityToken,
-        ResourceSnapshot,
+        ClusterEnrolmentTokenError, ClusterEnrolmentTokenRepository, NodeCapabilityAdvertisement,
+        NodeChallengeRepository, NodeClusterRepository, NodePeer, NodePeerStatus, NodeRole,
+        NodeSecurityToken, ResourceSnapshot,
     };
-    use aegis_orchestrator_core::domain::shared_kernel::NodeId;
+    use aegis_orchestrator_core::domain::execution::ExecutionId;
+    use aegis_orchestrator_core::domain::shared_kernel::{NodeId, TenantId};
     use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
         node_cluster_service_server::NodeClusterServiceServer,
         NodeCapabilities as ProtoNodeCapabilities, NodeRole as ProtoNodeRole,
     };
     use aegis_orchestrator_core::infrastructure::cluster::{
-        NodeClusterClient, NodeClusterServiceHandler,
+        NodeClusterClient, NodeClusterServiceHandler, RoundRobinNodeRouter,
     };
 
     use super::node_role_mapping_stubs::InMemoryChallengeRepo;
@@ -2216,6 +2219,14 @@ mod worker_token_refresh {
                 .find(|p| &p.node_id == node_id)
                 .map(|p| p.public_key.clone())
         }
+
+        fn set_status(&self, node_id: &NodeId, status: NodePeerStatus) {
+            for peer in self.peers.lock().iter_mut() {
+                if &peer.node_id == node_id {
+                    peer.status = status;
+                }
+            }
+        }
     }
 
     #[async_trait]
@@ -2236,9 +2247,14 @@ mod worker_token_refresh {
         }
         async fn list_peers_by_status(
             &self,
-            _status: NodePeerStatus,
+            status: NodePeerStatus,
         ) -> anyhow::Result<Vec<NodePeer>> {
-            Ok(vec![])
+            let peers = self.peers.lock();
+            Ok(peers
+                .iter()
+                .filter(|p| p.status == status)
+                .cloned()
+                .collect())
         }
         async fn record_heartbeat(
             &self,
@@ -2489,6 +2505,91 @@ mod worker_token_refresh {
             format!("{err:#}").contains("missing enrolment_token"),
             "another key is a new admission and needs a token, got: {err:#}"
         );
+    }
+
+    /// Whether the controller's router gives `node_id` work now.
+    async fn is_given_work(controller: &Controller, node_id: NodeId) -> bool {
+        RouteExecutionUseCase::new(
+            controller.peers.clone(),
+            Arc::new(RoundRobinNodeRouter::new()),
+            NodeId::new(),
+        )
+        .execute(RouteExecutionRequest {
+            execution_id: ExecutionId::new(),
+            agent_id: AgentId::new(),
+            required_capabilities: NodeCapabilityAdvertisement::default(),
+            preferred_tags: vec![],
+            tenant_id: TenantId::consumer(),
+        })
+        .await
+        .is_ok_and(|route| route.target_node_id == node_id)
+    }
+
+    async fn refresh(worker: &mut NodeClusterClient) {
+        worker
+            .refresh_token(
+                ProtoNodeRole::Worker as i32,
+                ProtoNodeCapabilities::default(),
+                WORKER_ADDRESS.to_string(),
+            )
+            .await
+            .expect("the pinned key refreshes the token");
+    }
+
+    async fn register(worker: &mut NodeClusterClient) {
+        worker
+            .register(ProtoNodeCapabilities::default(), WORKER_ADDRESS.to_string())
+            .await
+            .expect("an attested worker registers");
+    }
+
+    /// zaru ITEM-1849 (ADR-059, Update of 2026-12-23): a node is given work
+    /// only once `RegisterNode` accepted it. Attesting, attesting again and
+    /// heartbeats do not make it routable, and a registered node that attests
+    /// again to refresh its token stays routable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_is_given_work_only_once_it_has_registered() {
+        let node_id = NodeId::new();
+        let controller = spawn_controller(node_id).await;
+        let key = worker_key(31);
+        let mut worker = connected_client(&controller, key.clone(), node_id).await;
+
+        admit(&mut worker, &key).await;
+        assert!(!is_given_work(&controller, node_id).await, "attested only");
+        worker.heartbeat(0.0, 0).await.expect("a heartbeat");
+        refresh(&mut worker).await;
+        assert!(
+            !is_given_work(&controller, node_id).await,
+            "attested twice, with a heartbeat, and never registered"
+        );
+
+        register(&mut worker).await;
+        assert!(is_given_work(&controller, node_id).await, "registered");
+        refresh(&mut worker).await;
+        assert!(
+            is_given_work(&controller, node_id).await,
+            "a refresh took a registered node out of routing"
+        );
+    }
+
+    /// zaru ITEM-1849: a registered node keeps its status when it attests
+    /// again, so one the health sweep took out comes back by registering.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unhealthy_node_comes_back_by_registering_not_by_attesting() {
+        let node_id = NodeId::new();
+        let controller = spawn_controller(node_id).await;
+        let key = worker_key(32);
+        let mut worker = connected_client(&controller, key.clone(), node_id).await;
+        admit(&mut worker, &key).await;
+        register(&mut worker).await;
+
+        controller
+            .peers
+            .set_status(&node_id, NodePeerStatus::Unhealthy);
+        refresh(&mut worker).await;
+        assert!(!is_given_work(&controller, node_id).await, "attested again");
+        register(&mut worker).await;
+        assert!(is_given_work(&controller, node_id).await, "registered again");
     }
 
     /// ITEM-76: a worker with no peer row has no pinned key, so its refresh,

@@ -18,7 +18,8 @@
 //!    a `NodeSecurityToken` JWT.
 //! 3. **Register** — Advertise `NodeCapabilityAdvertisement` to the controller.
 //! 4. **Heartbeat loop** — Periodically send status; process any pending
-//!    `NodeCommand`s returned in the response.
+//!    `NodeCommand`s returned in the response. Before the token expires,
+//!    attest and register again.
 //! 5. **Deregister** — Gracefully leave the cluster on shutdown.
 
 use std::sync::Arc;
@@ -123,6 +124,7 @@ impl WorkerLifecycle {
 
         // Step 4: Enter the heartbeat loop
         let mut interval = tokio::time::interval(self.heartbeat_interval);
+        let mut registered = true;
         loop {
             tokio::select! {
                 _ = interval.tick() => {
@@ -145,13 +147,34 @@ impl WorkerLifecycle {
                                 self.capabilities.clone(),
                                 self.grpc_address.clone(),
                             ).await {
-                                Ok(_) => tracing::info!(node_id = %self.node_id, "Token refreshed successfully"),
+                                Ok(_) => {
+                                    tracing::info!(node_id = %self.node_id, "Token refreshed successfully");
+                                    registered = false;
+                                }
                                 Err(e) => tracing::warn!(
                                     error = %e,
                                     node_id = %self.node_id,
                                     "Token refresh failed, will retry on next interval"
                                 ),
                             }
+                        }
+                    }
+
+                    // Attesting again leaves this node's place in routing as
+                    // it was (ADR-059, Update of 2026-12-23): registering is
+                    // what brings back a node the health sweep took out.
+                    if !registered {
+                        match self
+                            .client
+                            .register(self.capabilities.clone(), self.grpc_address.clone())
+                            .await
+                        {
+                            Ok(_) => registered = true,
+                            Err(e) => tracing::warn!(
+                                error = %e,
+                                node_id = %self.node_id,
+                                "Registering after a token refresh failed, will retry on next interval"
+                            ),
                         }
                     }
 

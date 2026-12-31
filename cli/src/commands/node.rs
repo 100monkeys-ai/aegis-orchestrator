@@ -56,7 +56,8 @@ pub enum NodeCommand {
         #[arg(long)]
         dev: bool,
     },
-    /// Runs the two-step attestation/registration handshake with a controller
+    /// Attests this node with a controller, which gives it no work until its
+    /// daemon has registered it
     Join {
         /// Controller gRPC endpoint (e.g., https://controller:50056)
         endpoint: String,
@@ -118,6 +119,7 @@ struct NodeJoinOutput {
     endpoint: String,
     node_id: String,
     token_issued: bool,
+    registered: bool,
 }
 
 #[derive(Serialize)]
@@ -436,15 +438,20 @@ async fn join_cluster(
                 endpoint,
                 node_id: config.spec.node.id.clone(),
                 token_issued: true,
+                registered: false,
             },
         );
     }
 
-    println!("{} Successfully joined cluster!", "✓".green());
+    println!("{} Attested with the controller", "✓".green());
     println!("{} NodeSecurityToken issued (expires in 1h)", "ℹ".blue());
+    println!(
+        "{} The node is not registered yet and is given no work. Its daemon registers it when it starts.",
+        "ℹ".blue()
+    );
 
     // Persisting or forwarding the issued token belongs to the daemon/runtime
-    // integration path. This CLI command stops after the registration handshake.
+    // integration path. This CLI command stops after the attestation handshake.
 
     Ok(())
 }
