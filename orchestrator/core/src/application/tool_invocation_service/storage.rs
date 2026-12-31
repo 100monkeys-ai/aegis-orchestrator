@@ -585,6 +585,7 @@ impl ToolInvocationService {
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
         let repo_url = require_str(args, "repo_url")?;
         let label = require_str(args, "label")?;
+        let git_ref = clone_git_ref(args)?;
         let owner = user_sub(caller);
         let tier = user_tier(caller);
 
@@ -615,20 +616,6 @@ impl ToolInvocationService {
                 }
             }),
         };
-
-        let git_ref = args
-            .get("git_ref")
-            .and_then(|v| {
-                let kind = v.get("kind").and_then(|k| k.as_str())?;
-                let value = v.get("value").and_then(|k| k.as_str())?;
-                match kind {
-                    "branch" => Some(crate::domain::git_repo::GitRef::Branch(value.to_string())),
-                    "tag" => Some(crate::domain::git_repo::GitRef::Tag(value.to_string())),
-                    "commit" => Some(crate::domain::git_repo::GitRef::Commit(value.to_string())),
-                    _ => None,
-                }
-            })
-            .unwrap_or_default();
 
         let sparse_paths = args.get("sparse_paths").and_then(|v| {
             v.as_array().map(|arr| {
@@ -1330,6 +1317,32 @@ fn parse_volume_id(s: &str) -> Result<crate::domain::volume::VolumeId, SealSessi
     let uuid = uuid::Uuid::parse_str(s)
         .map_err(|e| SealSessionError::InvalidArguments(format!("invalid volume_id '{s}': {e}")))?;
     Ok(crate::domain::volume::VolumeId(uuid))
+}
+
+/// The ref a clone's `git_ref` names, the default one when none is given. One
+/// that cannot be read is refused: the caller named a ref, and another in its
+/// place would be cloned without a word.
+fn clone_git_ref(args: &Value) -> Result<crate::domain::git_repo::GitRef, SealSessionError> {
+    use crate::domain::git_repo::GitRef;
+    let named = match args.get("git_ref") {
+        None | Some(Value::Null) => return Ok(GitRef::default()),
+        Some(named) => named,
+    };
+    let text = |key: &str| named.get(key).and_then(Value::as_str);
+    match (text("kind"), text("value")) {
+        (Some("branch"), Some(name)) if !name.trim().is_empty() => {
+            Ok(GitRef::Branch(name.to_string()))
+        }
+        (Some("tag"), Some(name)) if !name.trim().is_empty() => Ok(GitRef::Tag(name.to_string())),
+        (Some("commit"), Some(sha)) if !sha.trim().is_empty() => {
+            Ok(GitRef::Commit(sha.to_string()))
+        }
+        _ => Err(SealSessionError::InvalidArguments(
+            "'git_ref' cannot be read: it is {\"kind\": \"branch\", \"value\": \"<name>\"}, \
+             and 'kind' is \"branch\", \"tag\" or \"commit\"; nothing was cloned"
+                .to_string(),
+        )),
+    }
 }
 
 fn parse_binding_id(

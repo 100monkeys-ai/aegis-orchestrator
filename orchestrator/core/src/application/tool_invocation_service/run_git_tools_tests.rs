@@ -953,6 +953,80 @@ async fn a_persons_own_clone_outside_a_run_takes_their_credential() {
 }
 
 // ---------------------------------------------------------------------------
+// A clone's git_ref
+// ---------------------------------------------------------------------------
+
+/// An address nothing answers at, so a clone that is started ends at once.
+const NOBODY_ANSWERS: &str = "https://localhost:1/o/r.git";
+
+/// A `git_ref` the clone tool cannot read is refused with the form it takes,
+/// and no repository is made: it does not become `main`.
+#[tokio::test]
+async fn a_clone_whose_git_ref_cannot_be_read_is_refused_and_makes_nothing() {
+    let harness = Harness::choosing(None).await;
+    let mut wrong = Vec::new();
+    for git_ref in [
+        json!({"type": "branch", "value": "develop"}),
+        json!({"kind": "Branch", "value": "develop"}),
+        json!({"kind": "branch"}),
+        json!({"kind": "tag", "value": 1}),
+        json!({"kind": "branch", "value": " "}),
+        json!({"Branch": "develop"}),
+        json!("develop"),
+        json!({}),
+    ] {
+        let cloned = harness
+            .call(
+                "aegis.git.clone",
+                json!({ "repo_url": NOBODY_ANSWERS, "label": "r", "git_ref": git_ref }),
+            )
+            .await;
+        let answer = told(&cloned);
+        if answer
+            != "'git_ref' cannot be read: it is {\"kind\": \"branch\", \"value\": \"<name>\"}, \
+                and 'kind' is \"branch\", \"tag\" or \"commit\"; nothing was cloned"
+        {
+            wrong.push(format!("{git_ref}: {answer}"));
+        }
+        let made = harness.bindings.bindings.read().unwrap().len();
+        if made != 1 {
+            wrong.push(format!(
+                "{git_ref}: the person holds {made} repositories, not the run's one"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Each form the clone tool takes is the repository's own ref.
+#[tokio::test]
+async fn a_clone_takes_the_branch_tag_or_commit_its_git_ref_names() {
+    for (git_ref, kept) in [
+        (
+            json!({"kind": "branch", "value": "develop"}),
+            json!({"Branch": "develop"}),
+        ),
+        (
+            json!({"kind": "tag", "value": "v1.0.0"}),
+            json!({"Tag": "v1.0.0"}),
+        ),
+        (
+            json!({"kind": "commit", "value": "0123abc"}),
+            json!({"Commit": "0123abc"}),
+        ),
+    ] {
+        let harness = Harness::choosing(None).await;
+        let cloned = harness
+            .call(
+                "aegis.git.clone",
+                json!({ "repo_url": NOBODY_ANSWERS, "label": "r", "git_ref": git_ref }),
+            )
+            .await;
+        assert_eq!(direct(&cloned)["git_ref"], kept, "{git_ref}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // At the approval gate (AEGIS ADR-126, ADR-151)
 // ---------------------------------------------------------------------------
 
