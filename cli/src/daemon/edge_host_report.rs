@@ -13,6 +13,10 @@
 //! counted and placed, and its text stays there. What a program said when a
 //! resource with a secret failed stays there too. Marks that cannot be read
 //! leave only "changed" or "failed". Without `report` nothing is added.
+//!
+//! A pod compares itself and brings its own entries; the same rules hold for
+//! them. With a private `spec` only its images, its network and its containers'
+//! states are told with both sides, and every other difference by its name.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -38,6 +42,8 @@ const PAIRS_MAX: usize = 1_000_000;
 pub(super) struct Look {
     changes: Vec<Value>,
     equal: Vec<&'static str>,
+    /// A resource this one watches changed.
+    again: bool,
 }
 
 impl Look {
@@ -95,7 +101,10 @@ fn told_as_secret(r: &Value, private: &HashSet<&str>) -> bool {
 /// Look at the host for what `r` would change. `restart`: a resource it
 /// watches changed.
 pub(super) async fn look(r: &Value, restart: bool) -> Look {
-    let mut look = Look::default();
+    let mut look = Look {
+        again: restart,
+        ..Look::default()
+    };
     match marks(r) {
         Some(Ok(private)) if !told_as_secret(r, &private) => {}
         _ => return look,
@@ -473,8 +482,12 @@ async fn user(r: &Value, look: &mut Look) {
     }
 }
 
-/// Which guard let a command run: the resource asks them in this order.
-fn guard(r: &Value) -> Option<Value> {
+/// Which guard let a command run: the resource asks them in this order, and
+/// none of them when one it watches changed.
+fn guard(r: &Value, again: bool) -> Option<Value> {
+    if again {
+        return Some(json!({ "what": "guard", "name": "watch", "change": "changed", "to": "a watched resource changed" }));
+    }
     let (name, to) = [
         ("creates", "does not exist"),
         ("unless", "did not hold"),
@@ -495,18 +508,34 @@ pub(super) fn tell(
     detailed: bool,
     took_ms: u64,
 ) {
+    // A resource that compares itself has told its own: taken out here, and
+    // put back only as far as core's marks allow.
+    let mut own = match told.as_object_mut().and_then(|t| t.remove("changes")) {
+        Some(Value::Array(own)) => own,
+        _ => Vec::new(),
+    };
     let Some(marks) = marks(r) else {
         return;
     };
     let unsure = marks.is_err();
     let private = marks.unwrap_or_default();
+    if unsure {
+        own.clear();
+    }
+    if private.contains("spec") {
+        for change in own.iter_mut().filter_map(Value::as_object_mut) {
+            let what = change.get("what").and_then(Value::as_str);
+            if !matches!(what, Some("image" | "network" | "container")) {
+                change.remove("from");
+                change.remove("to");
+            }
+        }
+    }
     let whole = unsure || told_as_secret(r, &private);
     let kind = s(r, "kind").unwrap_or_default();
-    // A resource that compares itself has told its own.
-    let own = told["changes"].as_array().cloned().unwrap_or_default();
     let mut changes = [own, look.changes].concat();
     if told["status"] != "ok" && kind == "command" && !unsure {
-        changes.extend(guard(r));
+        changes.extend(guard(r, look.again));
     }
     let words = told["diff"].as_str().unwrap_or_default();
     let words = match told["status"].as_str() {
@@ -584,6 +613,51 @@ fn without_sizes(diff: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is told of the pod `r` when it compared itself.
+    fn told_of_a_pod(r: &Value, status: &str, at: Option<FailedAt>) -> Value {
+        let mut told = json!({ "status": status, "diff": "in its own words", "changes": [
+            { "what": "image", "name": "app", "change": "changed", "from": "app:1", "to": "app:2" },
+            { "what": "label", "name": "key", "change": "changed", "from": "held-before", "to": "now" },
+        ]});
+        tell(&mut told, r, Look::default(), at, false, 0);
+        told
+    }
+
+    /// Core knows a secret of today and not the one a label held before.
+    #[test]
+    fn a_pod_with_a_private_spec_tells_its_images_and_only_names_the_rest() {
+        let open = json!({ "kind": "pod", "report": { "private": [] } });
+        let told = told_of_a_pod(&open, "changed", None);
+        assert_eq!(told["changes"][1]["from"], "held-before");
+        let private = json!({ "kind": "pod", "report": { "private": ["spec"] } });
+        let told = told_of_a_pod(&private, "changed", None);
+        assert_eq!(
+            told["changes"],
+            json!([
+                { "what": "image", "name": "app", "change": "changed", "from": "app:1", "to": "app:2" },
+                { "what": "label", "name": "key", "change": "changed" },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_pods_own_differences_go_where_the_look_of_others_would() {
+        let unmarked = json!({ "kind": "pod" });
+        let unreadable = json!({ "kind": "pod", "report": { "private": "spec" } });
+        for r in [unmarked, unreadable] {
+            let told = told_of_a_pod(&r, "changed", None);
+            assert!(told.get("changes").is_none(), "{told}");
+        }
+        let private = json!({ "kind": "pod", "report": { "private": ["spec"] } });
+        let at = FailedAt {
+            step: "podman kube play",
+            code: Some(125),
+        };
+        let told = told_of_a_pod(&private, "failed", Some(at));
+        assert!(told.get("changes").is_none(), "{told}");
+        assert!(!told.to_string().contains("in its own words"), "{told}");
+    }
 
     /// The word says whether the file is as this daemon last wrote it, and
     /// nothing of what it holds.

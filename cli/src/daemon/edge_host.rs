@@ -13,7 +13,8 @@
 //! Resource kinds: `file`, `directory`, `package`, `service`, `user`,
 //! `group`, `sysctl`, `firewall`, `command`, `pod`, `certificate`. A
 //! `service` or a `pod` with `watch: [ids]` is restarted or replaced when any
-//! of them changed earlier in the run.
+//! of them changed earlier in the run, and a `command` runs then although its
+//! guard holds. A `pod` is in `edge_pod.rs`.
 //!
 //! A `command` with `read: true` is a question, not a change: an apply runs
 //! it and reports what it printed as `output`, with the status `ok`. That it
@@ -25,7 +26,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use super::bounded_output::{each_piece, LastLines, Whole};
@@ -51,11 +51,36 @@ impl Outcome {
     }
 }
 
-struct Report {
-    outcome: Outcome,
-    diff: String,
+/// One difference between what a state asks for and what its host has. A
+/// secret, or whatever may hold one, is named and never given in `from` or
+/// `to`, nor its length or a hash of it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct Change {
+    /// What differs: `image`, `environment`, `mount`, `port`.
+    pub(super) what: &'static str,
+    pub(super) name: String,
+    /// `added`, `removed` or `changed`.
+    pub(super) change: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) to: Option<String>,
+}
+
+pub(super) struct Report {
+    pub(super) outcome: Outcome,
+    pub(super) diff: String,
     /// The program that failed, when `diff` is what it said.
-    at: Option<FailedAt>,
+    pub(super) at: Option<FailedAt>,
+    /// The differences one by one, for a resource that compares itself.
+    pub(super) changes: Vec<Change>,
+}
+
+impl Report {
+    pub(super) fn with(mut self, changes: Vec<Change>) -> Self {
+        self.changes = changes;
+        self
+    }
 }
 
 /// Which step of a resource failed, in words of our own, and its exit code.
@@ -65,28 +90,35 @@ pub(super) struct FailedAt {
     pub(super) code: Option<i32>,
 }
 
-fn ok(diff: impl Into<String>) -> Report {
+pub(super) fn ok(diff: impl Into<String>) -> Report {
     Report {
         outcome: Outcome::Ok,
         diff: diff.into(),
         at: None,
+        changes: Vec::new(),
     }
 }
-fn changed(diff: impl Into<String>) -> Report {
+pub(super) fn changed(diff: impl Into<String>) -> Report {
     Report {
         outcome: Outcome::Changed,
         diff: diff.into(),
         at: None,
+        changes: Vec::new(),
     }
 }
-fn failed(diff: impl Into<String>) -> Report {
+pub(super) fn failed(diff: impl Into<String>) -> Report {
     Report {
         outcome: Outcome::Failed,
         diff: diff.into(),
         at: None,
+        changes: Vec::new(),
     }
 }
-fn failed_at(step: &'static str, code: Option<i32>, diff: impl Into<String>) -> Report {
+pub(super) fn failed_at(
+    step: &'static str,
+    code: Option<i32>,
+    diff: impl Into<String>,
+) -> Report {
     Report {
         at: Some(FailedAt { step, code }),
         ..failed(diff)
@@ -103,7 +135,7 @@ pub(super) async fn run(argv: &[String]) -> (bool, Result<String, String>, Strin
 /// Run a command, answering (exit code, stdout, stderr); no code when it did
 /// not start or a signal ended it. It may print any amount: stdout is all of
 /// it, or a sentence that it was too much to read, and stderr its last lines.
-async fn run_coded(argv: &[String]) -> (Option<i32>, Result<String, String>, String) {
+pub(super) async fn run_coded(argv: &[String]) -> (Option<i32>, Result<String, String>, String) {
     let Some((prog, rest)) = argv.split_first() else {
         return (None, Ok(String::new()), "empty command".into());
     };
@@ -743,23 +775,26 @@ async fn answer_of(argv: &[String]) -> Result<(Option<i32>, Vec<u8>, String), St
     Ok((status.code(), out, err))
 }
 
-async fn command(r: &Value, check: bool) -> Report {
+async fn command(r: &Value, check: bool, again: bool) -> Report {
     let Some(cmd) = r.get("run").and_then(argv) else {
         return failed("command needs run");
     };
-    if let Some(path) = s(r, "creates") {
-        if Path::new(path).exists() {
-            return ok(format!("{path} exists"));
+    // A watched resource changed: what the guard saw before it may be gone.
+    if !again {
+        if let Some(path) = s(r, "creates") {
+            if Path::new(path).exists() {
+                return ok(format!("{path} exists"));
+            }
         }
-    }
-    if let Some(guard) = r.get("unless").and_then(argv) {
-        if run(&guard).await.0 {
-            return ok("unless guard held");
+        if let Some(guard) = r.get("unless").and_then(argv) {
+            if run(&guard).await.0 {
+                return ok("unless guard held");
+            }
         }
-    }
-    if let Some(guard) = r.get("onlyif").and_then(argv) {
-        if !run(&guard).await.0 {
-            return ok("onlyif guard did not hold");
+        if let Some(guard) = r.get("onlyif").and_then(argv) {
+            if !run(&guard).await.0 {
+                return ok("onlyif guard did not hold");
+            }
         }
     }
     if r.get("creates").is_none() && r.get("unless").is_none() && r.get("onlyif").is_none() {
@@ -776,7 +811,6 @@ async fn command(r: &Value, check: bool) -> Report {
     }
 }
 
-/// A Podman kube play, applied as `user` when the rendered pod changed.
 /// How long before its end a leaf is issued again, unless the resource
 /// names `renew_before_hours`: a third of the 720h the PKI roles issue for.
 const RENEW_BEFORE_HOURS: u64 = 240;
@@ -883,7 +917,7 @@ fn write_beside(path: &Path, content: &str, mode: u32) -> Result<PathBuf, String
 
 /// Write `content` to `path`: a new file made 0600 before any byte is in
 /// it, given to `uid` and `gid`, then renamed into place.
-fn write_private(
+pub(super) fn write_private(
     path: &Path,
     content: &str,
     uid: Option<u32>,
@@ -1201,7 +1235,7 @@ fn watched(r: &Value, changed_ids: &HashSet<String>) -> bool {
 /// pod's user reaches its text and nobody lists the others; every file in it
 /// is 0600, and `text` belongs to `uid`. A folder a state closed further, to
 /// one group, is kept so. The changes needed, made unless `check`.
-fn keep_pods_private(
+pub(super) fn keep_pods_private(
     dir: &Path,
     text: &Path,
     uid: u32,
@@ -1262,7 +1296,7 @@ fn keep_pods_private(
 /// What podman said of a pod's text, without the values in it: those of its
 /// environment and of its secrets. Of a text that cannot be read, nothing
 /// podman said is passed on.
-fn without_pod_values(said: &str, spec: &str) -> String {
+pub(super) fn without_pod_values(said: &str, spec: &str) -> String {
     use serde::Deserialize;
     fn values(v: &serde_yaml::Value, inside: bool, found: &mut Vec<String>) {
         match v {
@@ -1299,123 +1333,8 @@ fn without_pod_values(said: &str, spec: &str) -> String {
     })
 }
 
-async fn pod(r: &Value, check: bool, restart: bool) -> Report {
-    pod_in(&Path::new(HOST_STATE_DIR).join("pods"), r, check, restart).await
-}
-
-/// [`pod`], its text and its fingerprint kept in `dir`.
-async fn pod_in(dir: &Path, r: &Value, check: bool, restart: bool) -> Report {
-    let (Some(name), Some(spec), Some(as_user)) = (s(r, "name"), s(r, "spec"), s(r, "user")) else {
-        return failed("pod needs name, spec and user");
-    };
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return failed(format!("pod name {name:?} is not a name"));
-    }
-    let network = s(r, "network");
-    if let Some(n) = network {
-        if n.is_empty()
-            || !n
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-        {
-            return failed(format!("pod network {n:?} is not a network name"));
-        }
-    }
-    let uid = match uid_of(as_user).await {
-        Ok(Some(uid)) => uid,
-        Ok(None) => return failed(format!("no user {as_user}")),
-        Err(e) => return failed(e),
-    };
-    // The network is part of what the pod is: a change replaces it.
-    let fingerprint = hex::encode(Sha256::digest(
-        format!("{}\0{}", network.unwrap_or(""), spec).as_bytes(),
-    ));
-    let marker = dir.join(format!("{name}.sha256"));
-    let spec_path = dir.join(format!("{name}.yaml"));
-    let mut diffs = match keep_pods_private(dir, &spec_path, uid, check) {
-        Ok(diffs) => diffs,
-        Err(e) => return failed(e),
-    };
-    let running = run(&[
-        "runuser".into(),
-        "-u".into(),
-        as_user.into(),
-        "--".into(),
-        "env".into(),
-        format!("XDG_RUNTIME_DIR=/run/user/{uid}"),
-        "podman".into(),
-        "pod".into(),
-        "exists".into(),
-        name.into(),
-    ])
-    .await
-    .0;
-    if running
-        && !restart
-        && std::fs::read_to_string(&marker).ok().as_deref() == Some(fingerprint.as_str())
-    {
-        return if diffs.is_empty() {
-            ok("pod unchanged")
-        } else {
-            changed(format!("pod unchanged; {}", diffs.join("; ")))
-        };
-    }
-    if check {
-        diffs.insert(
-            0,
-            if !running {
-                "would start"
-            } else if restart {
-                "would replace (a watched resource changed)"
-            } else {
-                "would replace (spec changed)"
-            }
-            .to_string(),
-        );
-        return changed(diffs.join("; "));
-    }
-    if let Err(e) = write_private(&spec_path, spec, Some(uid), None) {
-        return failed(e);
-    }
-    let (code, _, err) = run_coded(
-        &[
-            "runuser".into(),
-            "-u".into(),
-            as_user.into(),
-            "--".into(),
-            "env".into(),
-            format!("XDG_RUNTIME_DIR=/run/user/{uid}"),
-            "podman".into(),
-            "kube".into(),
-            "play".into(),
-            "--replace".into(),
-        ]
-        .into_iter()
-        .chain(
-            network
-                .into_iter()
-                .flat_map(|n| ["--network".to_string(), n.to_string()]),
-        )
-        .chain([spec_path.display().to_string()])
-        .collect::<Vec<String>>(),
-    )
-    .await;
-    if code != Some(0) {
-        let words = err.lines().last().unwrap_or("kube play failed");
-        return failed_at("podman kube play", code, without_pod_values(words, spec));
-    }
-    if let Err(e) = write_private(&marker, &fingerprint, None, None) {
-        return failed(format!("record fingerprint: {e}"));
-    }
-    diffs.insert(0, if running { "replaced" } else { "started" }.to_string());
-    changed(diffs.join("; "))
-}
-
 /// Apply a state: `{"resources": [ {"id", "kind", ...} ]}`. Resources run in
-/// order; a `service` with `watch: [ids]` restarts when any of them changed.
+/// order; a resource with `watch: [ids]` acts again when any of them changed.
 /// The first failure stops the run unless `continue_on_failure` is set.
 pub async fn apply(state: &Value, check: bool) -> Value {
     let mut resources = state
@@ -1483,8 +1402,8 @@ pub async fn apply(state: &Value, check: bool) -> Value {
                     output = said;
                     report
                 }
-                "command" => command(r, check).await,
-                "pod" => pod(r, check, watched(r, &changed_ids)).await,
+                "command" => command(r, check, watched(r, &changed_ids)).await,
+                "pod" => super::edge_pod::pod(r, check, watched(r, &changed_ids)).await,
                 "certificate" => certificate(r, check).await,
                 other => failed(format!("unknown kind {other:?}")),
             }
@@ -1498,6 +1417,9 @@ pub async fn apply(state: &Value, check: bool) -> Value {
             Outcome::Ok => {}
         }
         let mut told = json!({ "id": id, "kind": kind, "status": report.outcome.as_str(), "diff": report.diff });
+        if !report.changes.is_empty() {
+            told["changes"] = json!(report.changes);
+        }
         let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         edge_host_report::tell(&mut told, r, look, report.at, detailed, took_ms);
         if let Some(output) = output {
@@ -1664,6 +1586,7 @@ pub async fn facts() -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::edge_pod::pod_in;
     use super::*;
 
     #[test]
@@ -2291,6 +2214,46 @@ mod tests {
             1,
             "the run stops at the first failure"
         );
+    }
+
+    /// A command that watches a resource runs when that one changed, although
+    /// its guard holds, and is guarded as ever when it did not.
+    #[tokio::test]
+    async fn a_command_that_watches_runs_again_after_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (conf, log) = (dir.path().join("conf"), dir.path().join("log"));
+        let again = format!("echo x >>{}", log.display());
+        let state = json!({ "resources": [
+            { "id": "conf", "kind": "file", "path": conf, "content": "a" },
+            { "id": "again", "kind": "command", "run": again, "unless": ["true"], "watch": ["conf"] },
+        ]});
+        let plan = apply(&state, true).await;
+        assert_eq!(plan["resources"][1]["status"], "changed", "{plan}");
+        assert!(!log.exists(), "a plan runs nothing");
+        for _ in 0..2 {
+            apply(&state, false).await;
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), "x\n");
+        }
+    }
+
+    /// Its guard was not asked, so the report does not say what it answered.
+    #[tokio::test]
+    async fn a_command_that_runs_again_names_the_watch_and_not_its_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        for private in [json!([]), json!(["run"])] {
+            let state = json!({ "resources": [
+                { "id": "conf", "kind": "file", "path": dir.path().join("conf"), "content": "a" },
+                { "id": "again", "kind": "command", "run": ["true"], "unless": ["true"],
+                  "watch": ["conf"], "report": { "private": private } },
+            ]});
+            let plan = apply(&state, true).await;
+            assert_eq!(
+                plan["resources"][1]["changes"],
+                json!([{ "what": "guard", "name": "watch", "change": "changed",
+                         "to": "a watched resource changed" }]),
+                "{plan}"
+            );
+        }
     }
 
     #[tokio::test]

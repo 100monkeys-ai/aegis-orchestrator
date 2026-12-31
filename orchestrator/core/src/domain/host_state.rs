@@ -723,7 +723,22 @@ impl HostStateManifest {
                 "package" | "service" | "user" | "group" => need(&["name"], &mut p),
                 "sysctl" => need(&["key", "value"], &mut p),
                 "firewall" => need(&["rule"], &mut p),
-                "pod" => need(&["name", "spec", "user"], &mut p),
+                "pod" => {
+                    need(&["name", "spec", "user"], &mut p);
+                    let within =
+                        |v: &Value, most: u64| v.as_u64().is_some_and(|n| (1..=most).contains(&n));
+                    if r.get("healthy_within").is_some_and(|v| !within(v, 300)) {
+                        p.push(format!("{at} (pod): healthy_within must be 1 to 300 seconds"));
+                    }
+                    if let Some(w) = r.get("wait_for") {
+                        let named = str_field(w, "containers").is_some_and(|c| !c.is_empty());
+                        if !named || w.get("seconds").is_some_and(|v| !within(v, 240)) {
+                            p.push(format!(
+                                "{at} (pod): wait_for needs containers, the start of their names, and at most 240 seconds"
+                            ));
+                        }
+                    }
+                }
                 "command" => {
                     need(&["run"], &mut p);
                     let guards = ["creates", "unless", "onlyif"];
@@ -797,9 +812,9 @@ impl HostStateManifest {
                 _ => {}
             }
             if let Some(w) = r.get("watch") {
-                if kind != "service" && kind != "pod" {
+                if !matches!(kind, "service" | "pod" | "command") {
                     p.push(format!(
-                        "{at}: only a service or a pod may watch other resources"
+                        "{at}: only a service, a pod or a command may watch other resources"
                     ));
                 } else if let Some(ids) = w.as_array() {
                     for id in ids.iter().filter_map(Value::as_str) {
@@ -1194,13 +1209,47 @@ spec:
     }
 
     #[test]
-    fn only_a_service_or_a_pod_may_watch() {
+    fn only_a_service_a_pod_or_a_command_may_watch() {
         let bad = WITH_CERTIFICATE.replace(
             "      owner: aegis\n    - id: pod",
             "      owner: aegis\n    - { id: d, kind: directory, path: /srv/x, watch: [tls] }\n    - id: pod",
         );
         let all = HostStateManifest::parse(&bad).unwrap_err().join("\n");
-        assert!(all.contains("only a service or a pod may watch"), "{all}");
+        assert!(
+            all.contains("only a service, a pod or a command may watch"),
+            "{all}"
+        );
+        let command = bad.replace(
+            "{ id: d, kind: directory, path: /srv/x, watch: [tls] }",
+            "{ id: d, kind: command, run: [\"true\"], unless: [\"true\"], watch: [tls] }",
+        );
+        HostStateManifest::parse(&command).expect("a command may watch");
+    }
+
+    #[test]
+    fn a_pods_waits_are_whole_seconds_within_their_limits() {
+        let with = |keys: &str| {
+            HostStateManifest::parse(
+                &WITH_CERTIFICATE.replace("      watch: [tls]\n", &format!("      {keys}\n")),
+            )
+            .map_err(|p| p.join("\n"))
+        };
+        for good in [
+            "healthy_within: 300",
+            "wait_for: { containers: aegis-step- }",
+            "wait_for: { containers: aegis-step-, seconds: 180 }",
+        ] {
+            with(good).expect(good);
+        }
+        for (bad, says) in [
+            ("healthy_within: 301", "healthy_within must be 1 to 300 seconds"),
+            ("healthy_within: \"60\"", "healthy_within must be 1 to 300 seconds"),
+            ("wait_for: { seconds: 5 }", "wait_for needs containers"),
+            ("wait_for: { containers: a, seconds: 0 }", "at most 240 seconds"),
+        ] {
+            let all = with(bad).unwrap_err();
+            assert!(all.contains(says), "{bad}: {all}");
+        }
     }
 
     #[test]

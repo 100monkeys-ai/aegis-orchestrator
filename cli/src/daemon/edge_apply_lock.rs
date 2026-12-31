@@ -154,8 +154,8 @@ fn holder(file: &mut File) -> Value {
     Value::Object(name)
 }
 
-/// A version, also when the command that carried it made it a decimal.
-fn whole(number: &Value) -> Option<u64> {
+/// A whole number, also when the command that carried it made it a decimal.
+pub(super) fn whole(number: &Value) -> Option<u64> {
     let decimal = || {
         let n = number.as_f64()?;
         (n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&n)).then_some(n as u64)
