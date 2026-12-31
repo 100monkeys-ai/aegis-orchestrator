@@ -107,11 +107,7 @@ pub(crate) fn verify_stripe_signature(
 
 /// What Stripe is told of an event. On anything but a success it sends the
 /// event again, for up to three days; why is for our log.
-fn stripe_answer(
-    event_type: &str,
-    event_id: &str,
-    outcome: Result<(), Unfinished>,
-) -> Response {
+fn stripe_answer(event_type: &str, event_id: &str, outcome: Result<(), Unfinished>) -> Response {
     match outcome {
         Ok(()) => (StatusCode::OK, Json(json!({ "received": true }))).into_response(),
         Err(e) => {

@@ -327,7 +327,10 @@ pub enum GitRepoError {
     /// The branch to push no longer ends at the commit its person was shown
     /// before approving (AEGIS ADR-151). Nothing was pushed. Maps to HTTP
     /// `409 Conflict` and the tool path's Conflict.
-    #[error("{}", crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED)]
+    #[error(
+        "{}",
+        crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED
+    )]
     ChangedSinceShown,
 
     /// A landing's ref moved on the remote: its branch has commits the
@@ -4700,10 +4703,9 @@ mod tests {
         };
         use crate::domain::secrets::SecretPath;
         let here = TenantId::for_consumer_user("user-1").unwrap();
-        for (credential_type, told) in [
-            (CredentialType::Secret, true),
-            (CredentialType::App, false),
-        ] {
+        for (credential_type, told) in
+            [(CredentialType::Secret, true), (CredentialType::App, false)]
+        {
             let binding = UserCredentialBinding {
                 id: crate::domain::credential::CredentialBindingId::new(),
                 owner_user_id: "user-1".to_string(),

@@ -432,7 +432,10 @@ impl Connections {
             updated_at: now,
         };
         settle(&mut binding);
-        self.bindings.save(&binding).await.expect("the binding is kept");
+        self.bindings
+            .save(&binding)
+            .await
+            .expect("the binding is kept");
         id
     }
 
@@ -540,7 +543,9 @@ async fn a_connection_is_carried_in_a_team_only_while_the_team_and_the_person_ar
         }
         let reads = connections.bindings.reads.load(Ordering::SeqCst);
         if reads != 0 {
-            failures.push(format!("after {change:?}: bindings were read {reads} times"));
+            failures.push(format!(
+                "after {change:?}: bindings were read {reads} times"
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

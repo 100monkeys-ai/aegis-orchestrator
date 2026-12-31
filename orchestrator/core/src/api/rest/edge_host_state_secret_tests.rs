@@ -528,10 +528,7 @@ async fn read(
             }
         },
     ));
-    let req = HttpRequest::builder()
-        .uri(uri)
-        .body(Body::empty())
-        .unwrap();
+    let req = HttpRequest::builder().uri(uri).body(Body::empty()).unwrap();
     let answer = app.oneshot(req).await.unwrap();
     let status = answer.status();
     let note = answer

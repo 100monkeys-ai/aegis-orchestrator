@@ -564,7 +564,10 @@ mod tests {
         let f = fake.lock().unwrap();
         assert_eq!(f.calls.len(), 2);
         for (params, _) in &f.calls {
-            assert_eq!(params["arguments"], json!({"name": "dns", "connection": id}));
+            assert_eq!(
+                params["arguments"],
+                json!({"name": "dns", "connection": id})
+            );
         }
         let mut run = provider_run(true);
         run["connection"] = json!({"id": id, "label": "The App"});

@@ -233,14 +233,7 @@ async fn a_second_try_finishes_what_the_first_left() {
 async fn a_late_event_does_not_bring_an_ended_plan_back() {
     use SubscriptionStatus::{Active, Canceled};
     let core = Core::keeping("sub_1", TenantTier::Pro, Active).await;
-    for event in [
-        DELETED,
-        UPDATED,
-        CREATED,
-        CHECKOUT,
-        PAYMENT_FAILED,
-        DELETED,
-    ] {
+    for event in [DELETED, UPDATED, CREATED, CHECKOUT, PAYMENT_FAILED, DELETED] {
         core.stripe
             .answers(READ, Answer::ok(pro("canceled")))
             .answers(LIST, Answer::ok(list(vec![])));

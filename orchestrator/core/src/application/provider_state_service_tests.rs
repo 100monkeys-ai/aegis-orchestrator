@@ -220,7 +220,8 @@ async fn an_api_of_a_workspace_is_read_only_after_an_approved_apply() {
     assert!(svc.set_api_catalogue(Arc::downgrade(&catalogue)));
     svc.save_provider(&a, sites("get"), "alice").await.unwrap();
     let state = svc.register(&a, SITES, "alice").await.unwrap();
-    let waits = |calls: &[(String, ProviderCall)]| matches!(calls[0].1, ProviderCall::NotChecked(_));
+    let waits =
+        |calls: &[(String, ProviderCall)]| matches!(calls[0].1, ProviderCall::NotChecked(_));
 
     // Neither the plain way nor the way of an own server skips it.
     let (_, plan) = svc.calls(&a, &state, Some("alice"), true).await.unwrap();
@@ -369,7 +370,10 @@ mod confirmed_reads {
         }
     }
 
-    fn confirming() -> (ProviderStateService, Arc<InMemoryReadConfirmationRepository>) {
+    fn confirming() -> (
+        ProviderStateService,
+        Arc<InMemoryReadConfirmationRepository>,
+    ) {
         let store = Arc::new(InMemoryReadConfirmationRepository::default());
         (service().with_read_confirmations(store.clone()), store)
     }

@@ -396,7 +396,10 @@ async fn a_confirmation_of_reads_ends_with_what_it_was_given_for() {
     .unwrap();
     teams.save(&team).await.unwrap();
     let t = team.tenant_id.clone();
-    for (sub, role) in [("alice", MembershipRole::Owner), ("bob", MembershipRole::Member)] {
+    for (sub, role) in [
+        ("alice", MembershipRole::Owner),
+        ("bob", MembershipRole::Member),
+    ] {
         members
             .save(&Membership::new_active(team.id, sub.into(), role))
             .await
@@ -418,13 +421,7 @@ async fn a_confirmation_of_reads_ends_with_what_it_was_given_for() {
     let of = registration.id;
     let stands = |sub: &'static str| {
         let (confirmations, t) = (&confirmations, &t);
-        async move {
-            confirmations
-                .find(t, sub, of)
-                .await
-                .unwrap()
-                .map(|c| c.id)
-        }
+        async move { confirmations.find(t, sub, of).await.unwrap().map(|c| c.id) }
     };
 
     // The later yes of one person stands alone.
@@ -435,7 +432,11 @@ async fn a_confirmation_of_reads_ends_with_what_it_was_given_for() {
     assert_eq!(stands("alice").await, Some(second.id));
     assert_eq!(stands("bob").await, Some(bobs.id));
     assert_eq!(
-        confirmations.list_for_user(&t, "alice").await.unwrap().len(),
+        confirmations
+            .list_for_user(&t, "alice")
+            .await
+            .unwrap()
+            .len(),
         1
     );
 
@@ -446,8 +447,14 @@ async fn a_confirmation_of_reads_ends_with_what_it_was_given_for() {
         .withdraw(&elsewhere, "alice", second.id)
         .await
         .unwrap());
-    assert!(confirmations.withdraw(&t, "alice", second.id).await.unwrap());
-    assert!(!confirmations.withdraw(&t, "alice", second.id).await.unwrap());
+    assert!(confirmations
+        .withdraw(&t, "alice", second.id)
+        .await
+        .unwrap());
+    assert!(!confirmations
+        .withdraw(&t, "alice", second.id)
+        .await
+        .unwrap());
     assert_eq!(stands("alice").await, None);
 
     // Leaving ends it, and coming back does not bring it back.

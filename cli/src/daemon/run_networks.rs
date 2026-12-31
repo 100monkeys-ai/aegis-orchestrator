@@ -32,6 +32,7 @@ use aegis_orchestrator_core::domain::node_config::{
 use aegis_orchestrator_core::domain::repository::{
     WorkflowExecutionRepository, WorkflowRepository,
 };
+use aegis_orchestrator_core::infrastructure::cluster::run_records_repo::PgRunRecords;
 use aegis_orchestrator_core::infrastructure::edge::edge_runs::EdgeRuns;
 use aegis_orchestrator_core::infrastructure::edge::placed_runs::{
     EdgeRunsHere, NetworksOfHost, PlacedNetworks, RunNetworks,
@@ -39,7 +40,6 @@ use aegis_orchestrator_core::infrastructure::edge::placed_runs::{
 use aegis_orchestrator_core::infrastructure::event_bus::{
     DomainEvent, EventBus, EventBusError, EventReceiver,
 };
-use aegis_orchestrator_core::infrastructure::cluster::run_records_repo::PgRunRecords;
 use aegis_orchestrator_core::infrastructure::image_build::NoStepNetworks;
 use aegis_orchestrator_core::infrastructure::network_layer::nal::SystemResolver;
 use aegis_orchestrator_core::infrastructure::network_layer::run::{NalAttachment, RunNetworkLayer};
@@ -408,7 +408,9 @@ pub async fn wire(
     let on_host: NetworksOfHost = {
         let (here, config, peers) = (edge_runs.clone(), config.clone(), services.peers());
         Box::new(move |edge| {
-            let runs = here.get().ok_or("this server holds no run on an edge host")?;
+            let runs = here
+                .get()
+                .ok_or("this server holds no run on an edge host")?;
             let layer = edge_run_layer(&config, runs.clone(), edge).map_err(|e| e.to_string())?;
             layer.set_termination(termination.clone());
             let networks = RunStepNetworks::new(

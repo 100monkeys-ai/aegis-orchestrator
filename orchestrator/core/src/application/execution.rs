@@ -5843,7 +5843,10 @@ mod tests {
         let mut defs = serde_json::Map::new();
         for n in 0..40 {
             let next = serde_json::json!({ "$ref": format!("#/$defs/d{}", n + 1) });
-            defs.insert(format!("d{n}"), serde_json::json!({ "allOf": [next, next] }));
+            defs.insert(
+                format!("d{n}"),
+                serde_json::json!({ "allOf": [next, next] }),
+            );
         }
         defs.insert("d40".to_string(), serde_json::json!({ "type": "string" }));
         agent.manifest.spec.input_schema =
@@ -10128,7 +10131,10 @@ mod tests {
         }));
         started_by_its_agent.input[crate::domain::execution::STARTED_FROM_INPUT_KEY] =
             serde_json::json!({ "as": "proposed", "run": workflow_execution_id.to_string() });
-        for (what, input) in [("a state", state), ("an agent's agent", started_by_its_agent)] {
+        for (what, input) in [
+            ("a state", state),
+            ("an agent's agent", started_by_its_agent),
+        ] {
             let refused = match service
                 .start_execution(
                     agent.id,
@@ -10141,7 +10147,10 @@ mod tests {
                 Ok(_) => panic!("{what} of a proposed run started with a persistent volume"),
                 Err(e) => e.to_string(),
             };
-            assert!(refused.contains("no persistent volume"), "{what}: {refused}");
+            assert!(
+                refused.contains("no persistent volume"),
+                "{what}: {refused}"
+            );
             assert!(refused.contains("state-worker"), "{what}: {refused}");
         }
         assert!(
@@ -13491,19 +13500,18 @@ impl StandardExecutionService {
             .volumes
             .iter()
             .any(crate::domain::proposed_run::outlasts_its_run);
-        let workspace_is_not_the_runs = match input.workspace_volume_id {
-            None => false,
-            Some(volume_id) => !self
-                .volume_service
-                .get_volume(volume_id)
-                .await
-                .is_ok_and(|volume| match volume.ownership {
-                    VolumeOwnership::WorkflowExecution {
-                        workflow_execution_id,
-                    } => Some(workflow_execution_id) == input.workflow_execution_id,
-                    _ => false,
-                }),
-        };
+        let workspace_is_not_the_runs =
+            match input.workspace_volume_id {
+                None => false,
+                Some(volume_id) => !self.volume_service.get_volume(volume_id).await.is_ok_and(
+                    |volume| match volume.ownership {
+                        VolumeOwnership::WorkflowExecution {
+                            workflow_execution_id,
+                        } => Some(workflow_execution_id) == input.workflow_execution_id,
+                        _ => false,
+                    },
+                ),
+            };
         if declares_one || workspace_is_not_the_runs {
             let held = self
                 .held_run(

@@ -42,7 +42,10 @@ async fn an_apply_gives_the_host_its_name_and_a_plan_gives_none() {
 
     drop(guard);
     let sent = sent.await.unwrap();
-    assert!(sent[0].1["state"].get("apply").is_none(), "a plan holds nothing");
+    assert!(
+        sent[0].1["state"].get("apply").is_none(),
+        "a plan holds nothing"
+    );
     assert_eq!(
         sent[1].1["state"]["apply"],
         serde_json::json!({ "id": run.apply_id, "state": "motd", "version": 1 })

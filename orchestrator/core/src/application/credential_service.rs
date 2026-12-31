@@ -3413,12 +3413,7 @@ impl StandardCredentialManagementService {
             CredentialActor::Operator { .. } => &binding.owner_user_id,
         };
         let Some(handover) = self
-            .own_mcp_handover(
-                &binding.tenant_id,
-                asks,
-                &server,
-                Some(binding.id),
-            )
+            .own_mcp_handover(&binding.tenant_id, asks, &server, Some(binding.id))
             .await?
         else {
             return Err(unreachable("SERVICE_UNAVAILABLE").into());

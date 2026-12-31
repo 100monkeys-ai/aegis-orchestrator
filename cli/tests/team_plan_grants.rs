@@ -297,15 +297,14 @@ async fn every_act_writes_one_audit_row_and_none_happens_without_it() {
         .unwrap()
         .is_none());
 
-    let rows: Vec<(String, String, Option<serde_json::Value>, serde_json::Value)> =
-        sqlx::query_as(
-            "SELECT action, actor_id, before_state, after_state FROM admin_audit_log \
+    let rows: Vec<(String, String, Option<serde_json::Value>, serde_json::Value)> = sqlx::query_as(
+        "SELECT action, actor_id, before_state, after_state FROM admin_audit_log \
              WHERE target_resource = $1 ORDER BY created_at",
-        )
-        .bind(format!("team-plan:{TEAM}"))
-        .fetch_all(&db.pool)
-        .await
-        .unwrap();
+    )
+    .bind(format!("team-plan:{TEAM}"))
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
     let actions: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
     assert_eq!(
         actions,

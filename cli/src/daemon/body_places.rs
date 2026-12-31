@@ -235,11 +235,7 @@ fn webhook_delivery(parts: &request::Parts) -> Option<String> {
         short(value.and_then(|value| value.to_str().ok()).unwrap_or(""))
     };
     let event = first_of(["x-github-event", "x-gitlab-event", "x-event-key"]);
-    let delivery = first_of([
-        "x-github-delivery",
-        "x-gitlab-event-uuid",
-        "x-request-uuid",
-    ]);
+    let delivery = first_of(["x-github-delivery", "x-gitlab-event-uuid", "x-request-uuid"]);
     Some(format!(
         "{} event={event:?} delivery={delivery:?}",
         short(path)

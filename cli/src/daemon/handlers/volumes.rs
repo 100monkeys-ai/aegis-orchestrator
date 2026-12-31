@@ -21,10 +21,11 @@ use aegis_orchestrator_core::application::file_operations_service::{
     UPLOAD_PIECE_MAX_BYTES,
 };
 use aegis_orchestrator_core::application::user_volume_service::{
-    QuotaReading, UserVolumeError, UserVolumeService, VolumeWithUsage,
-    CHAT_ATTACHMENTS_VOLUME_NAME,
+    QuotaReading, UserVolumeError, UserVolumeService, VolumeWithUsage, CHAT_ATTACHMENTS_VOLUME_NAME,
 };
-use aegis_orchestrator_core::application::volume_manager::{CreateUserVolumeCommand, VolumeDeletion};
+use aegis_orchestrator_core::application::volume_manager::{
+    CreateUserVolumeCommand, VolumeDeletion,
+};
 use aegis_orchestrator_core::domain::fsal::FsalError;
 use aegis_orchestrator_core::domain::iam::{UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::storage::USAGE_UNREADABLE;

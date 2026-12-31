@@ -1651,7 +1651,8 @@ async fn app_form<T: serde::de::DeserializeOwned>(
     scope: ApiScope,
     request: axum::extract::Request,
 ) -> Result<(String, TenantId, Arc<dyn CredentialManagementService>, T), Response> {
-    let refused = |status: StatusCode, body: serde_json::Value| (status, Json(body)).into_response();
+    let refused =
+        |status: StatusCode, body: serde_json::Value| (status, Json(body)).into_response();
     let (user_id, tenant_id) = require_credential_scope(request.extensions(), scope)?;
     let client = request
         .extensions()
@@ -6403,7 +6404,10 @@ mod own_mcp_route_tests {
                 (refused.0, refused.1.to_string().replace(&missing, "<id>")),
                 "a member's {method} {suffix}"
             );
-            assert!(!(200..300).contains(&status), "a member's {method} {suffix}");
+            assert!(
+                !(200..300).contains(&status),
+                "a member's {method} {suffix}"
+            );
         }
         assert!(row(&vault, &id).await.grants.is_empty());
 

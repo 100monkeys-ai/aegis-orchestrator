@@ -306,7 +306,10 @@ async fn the_pages_of_a_persons_own_executions_hold_nobody_elses() {
     assert_eq!(each_page_of_executions(&repo, &of_agent).await, ids[1..]);
 
     let of_workflow = of_me(None, vec![workflow]);
-    assert_eq!(each_page_of_executions(&repo, &of_workflow).await, ids[1..2]);
+    assert_eq!(
+        each_page_of_executions(&repo, &of_workflow).await,
+        ids[1..2]
+    );
     let of_another = of_me(None, vec![WorkflowId::new()]);
     assert!(each_page_of_executions(&repo, &of_another).await.is_empty());
     let whole = repo
@@ -403,8 +406,14 @@ async fn a_listed_run_says_where_it_came_from() {
                 "run_id": 7, "event": null, "lane": "", "revision_id": "42"
             }}),
         ),
-        (None, serde_json::json!({"carbon_pipeline": {"revision_id": 1e30}})),
-        (None, serde_json::json!({"carbon_pipeline": {"revision_id": 4.5}})),
+        (
+            None,
+            serde_json::json!({"carbon_pipeline": {"revision_id": 1e30}}),
+        ),
+        (
+            None,
+            serde_json::json!({"carbon_pipeline": {"revision_id": 4.5}}),
+        ),
         (
             None,
             serde_json::json!({"carbon_pipeline": {"tree": "x".repeat(100_000)}}),
@@ -477,8 +486,18 @@ async fn a_list_of_workflow_runs_holds_what_it_shows() {
 
     let mut runs = Vec::new();
     for (tenant, workflow, second, input) in [
-        (&mine, first, 9, serde_json::json!({"intent": "Plan the week"})),
-        (&mine, second, 5, serde_json::json!({"intent": {"not": "text"}})),
+        (
+            &mine,
+            first,
+            9,
+            serde_json::json!({"intent": "Plan the week"}),
+        ),
+        (
+            &mine,
+            second,
+            5,
+            serde_json::json!({"intent": {"not": "text"}}),
+        ),
         (&mine, first, 5, serde_json::json!([1, 2, 3])),
         (&theirs, foreign, 7, serde_json::json!({"intent": "theirs"})),
     ] {

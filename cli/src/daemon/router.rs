@@ -48,12 +48,11 @@ use crate::daemon::handlers::cortex::{
 };
 use crate::daemon::handlers::credentials::{
     credentials_api_keys_router, credentials_apps_router, credentials_by_id_router,
-    credentials_calendars_router, credentials_mailboxes_router,
-    credentials_oauth_providers_router, get_secret_handler, list_credentials_handler,
-    oauth_callback_handler, oauth_initiate_handler, secrets_by_path_router, secrets_list_router,
-    CredentialsApiKeysState, CredentialsAppsState, CredentialsByIdState, CredentialsCalendarsState,
-    CredentialsMailboxesState, CredentialsOAuthProvidersState, SecretsByPathState,
-    SecretsListState,
+    credentials_calendars_router, credentials_mailboxes_router, credentials_oauth_providers_router,
+    get_secret_handler, list_credentials_handler, oauth_callback_handler, oauth_initiate_handler,
+    secrets_by_path_router, secrets_list_router, CredentialsApiKeysState, CredentialsAppsState,
+    CredentialsByIdState, CredentialsCalendarsState, CredentialsMailboxesState,
+    CredentialsOAuthProvidersState, SecretsByPathState, SecretsListState,
 };
 use crate::daemon::handlers::daemon_release::daemon_release_router;
 use crate::daemon::handlers::dispatch::dispatch_gateway_handler;
@@ -455,9 +454,7 @@ pub(crate) fn create_router(
             crate::daemon::handlers::git_left_behind::GitLeftBehindState {
                 repositories: app_state.git_repo_service.clone().map(|service| {
                     service
-                        as Arc<
-                            dyn crate::daemon::handlers::git_left_behind::LeftBehindRepositories,
-                        >
+                        as Arc<dyn crate::daemon::handlers::git_left_behind::LeftBehindRepositories>
                 }),
             },
         ),

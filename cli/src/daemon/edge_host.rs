@@ -265,7 +265,9 @@ fn compare(path: &Path, content: &[u8]) -> Result<Option<(u64, bool)>, String> {
         Err(e) => return Err(unread(e)),
     };
     // Looked at before it is opened: opening some devices already acts.
-    if ["/dev", "/proc", "/sys"].iter().any(|d| real.starts_with(d))
+    if ["/dev", "/proc", "/sys"]
+        .iter()
+        .any(|d| real.starts_with(d))
         || !std::fs::metadata(&real).map_err(unread)?.is_file()
     {
         return Err(refused());

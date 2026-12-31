@@ -134,7 +134,10 @@ fn holder(file: &mut File) -> Value {
         Err(_) => Value::Null,
     };
     let mut name = Map::new();
-    if let Some(id) = said["id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok()) {
+    if let Some(id) = said["id"]
+        .as_str()
+        .and_then(|s| s.parse::<uuid::Uuid>().ok())
+    {
         name.insert("id".into(), json!(id.to_string()));
     }
     let state = said["state"].as_str().filter(|s| {

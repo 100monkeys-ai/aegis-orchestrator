@@ -173,8 +173,7 @@ async fn run_in(
 
 async fn world() -> World {
     let dir = tempfile::tempdir().expect("a scratch root");
-    let team =
-        Team::provision("Runs".into(), OWNER.into(), TenantTier::Business).expect("a team");
+    let team = Team::provision("Runs".into(), OWNER.into(), TenantTier::Business).expect("a team");
     let tenant = team.tenant_id.clone();
     let memberships = Arc::new(ChangingMemberships::new(
         [
@@ -946,9 +945,7 @@ async fn a_non_member_who_names_the_team_is_refused_on_every_route() {
         (Method::POST, cancel(run)),
         (Method::DELETE, path(run)),
     ] {
-        let (status, body) = w
-            .ask(method.clone(), &path, OUTSIDER, Some(&w.team))
-            .await;
+        let (status, body) = w.ask(method.clone(), &path, OUTSIDER, Some(&w.team)).await;
         assert_eq!(status, 403, "{method} {path}: {body}");
     }
     assert_eq!(
@@ -971,12 +968,16 @@ async fn in_a_companys_tenant_a_run_is_its_starters() {
         (Method::POST, cancel(run)),
         (Method::DELETE, path(run)),
     ] {
-        let (status, body) = w.ask(method.clone(), &path, "company-colleague", None).await;
+        let (status, body) = w
+            .ask(method.clone(), &path, "company-colleague", None)
+            .await;
         assert_eq!(status, 404, "{method} {path}: {body}");
     }
     assert!(w.listed("company-colleague", None).await.is_empty());
 
-    let (status, body) = w.ask(Method::GET, &path(run), "company-starter", None).await;
+    let (status, body) = w
+        .ask(Method::GET, &path(run), "company-starter", None)
+        .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         w.listed("company-starter", None).await,
@@ -1037,8 +1038,7 @@ async fn in_a_companys_tenant_each_page_holds_its_readers_runs_alone() {
 #[tokio::test]
 async fn a_member_pages_through_all_runs_of_the_team() {
     let w = world().await;
-    let mut of_the_team =
-        [w.in_team, w.nobodys, w.of_one_who_left].map(|run| run.id.0.to_string());
+    let mut of_the_team = [w.in_team, w.nobodys, w.of_one_who_left].map(|run| run.id.0.to_string());
     of_the_team.sort();
     for member in [STARTER, COLLEAGUE, ADMIN, OWNER] {
         let pages = w.pages("", member, Some(&w.team)).await;

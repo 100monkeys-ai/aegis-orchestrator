@@ -401,7 +401,9 @@ impl WaitingRuns {
         let Some(record) = record.await? else {
             return Ok(None);
         };
-        let workflow = self.workflows.find_by_id_visible(tenant, record.workflow_id);
+        let workflow = self
+            .workflows
+            .find_by_id_visible(tenant, record.workflow_id);
         let Some(workflow) = workflow.await? else {
             return Ok(None);
         };

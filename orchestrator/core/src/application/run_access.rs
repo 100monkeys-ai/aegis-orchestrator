@@ -160,12 +160,7 @@ mod tests {
     use crate::presentation::tenant_middleware::tests::{InMemoryMembershipRepo, InMemoryTeamRepo};
 
     const STARTER: &str = "starter";
-    const ACTS: [RunAct; 4] = [
-        RunAct::See,
-        RunAct::ReadFiles,
-        RunAct::Stop,
-        RunAct::Delete,
-    ];
+    const ACTS: [RunAct; 4] = [RunAct::See, RunAct::ReadFiles, RunAct::Stop, RunAct::Delete];
     const EVERYTHING: [&str; 4] = ["allowed"; 4];
     const NOTHING: [&str; 4] = ["not found"; 4];
 

@@ -127,7 +127,9 @@ impl AppToken {
     /// may do.
     fn refusal(&self, asked: &TokenKey) -> Option<&'static str> {
         let Some(given) = &self.permissions else {
-            return Some("the provider did not say which rights its token has, and it was not used");
+            return Some(
+                "the provider did not say which rights its token has, and it was not used",
+            );
         };
         if exceeds(given, &asked.rights) {
             return Some(
@@ -595,13 +597,8 @@ impl StandardCredentialManagementService {
                 value
             }
         };
-        self.record_act(
-            VaultAction::ToolValueUsed,
-            &binding,
-            call.run,
-            call.user_id,
-        )
-        .await;
+        self.record_act(VaultAction::ToolValueUsed, &binding, call.run, call.user_id)
+            .await;
         Ok(token)
     }
 

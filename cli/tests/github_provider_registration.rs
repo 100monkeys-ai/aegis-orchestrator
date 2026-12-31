@@ -208,12 +208,26 @@ fn a_runner_group_is_always_limited_to_repositories_and_workflows() {
     // A group is made with its repositories, so it is never there without.
     assert!(set.rule.in_create);
 
-    refused("runner_group", &format!("{GROUP}, {WORKFLOWS}"), "needs repositories");
-    refused("runner_group", &format!("{GROUP}, repositories: [web]"), "needs workflows");
+    refused(
+        "runner_group",
+        &format!("{GROUP}, {WORKFLOWS}"),
+        "needs repositories",
+    );
+    refused(
+        "runner_group",
+        &format!("{GROUP}, repositories: [web]"),
+        "needs workflows",
+    );
     for (more, needle) in [
         ("visibility: all", "visibility is not a field"),
-        ("allows_public_repositories: true", "allows_public_repositories is not a field"),
-        ("restricted_to_workflows: false", "restricted_to_workflows is not a field"),
+        (
+            "allows_public_repositories: true",
+            "allows_public_repositories is not a field",
+        ),
+        (
+            "restricted_to_workflows: false",
+            "restricted_to_workflows is not a field",
+        ),
         ("state: absent", "no delete tool"),
     ] {
         refused("runner_group", &format!("{whole}, {more}"), needle);

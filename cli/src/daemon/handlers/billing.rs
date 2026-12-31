@@ -390,8 +390,8 @@ async fn create_and_persist(
         gone,
         now,
     );
-    let key = stripe::IdempotencyKey::new(key.as_str())
-        .map_err(|e| format!("create_customer: {e:?}"))?;
+    let key =
+        stripe::IdempotencyKey::new(key.as_str()).map_err(|e| format!("create_customer: {e:?}"))?;
     let customer = create
         .customize()
         .request_strategy(stripe::RequestStrategy::Idempotent(key))
@@ -1008,7 +1008,11 @@ async fn seat_price(
     tier: &str,
     interval: &str,
 ) -> Result<Option<String>, stripe::StripeError> {
-    let prices = ListPrice::new().active(true).limit(100).send(client).await?;
+    let prices = ListPrice::new()
+        .active(true)
+        .limit(100)
+        .send(client)
+        .await?;
     for p in prices.data {
         if p.metadata.get("kind").map(String::as_str) != Some("seat") {
             continue;
@@ -4097,14 +4101,8 @@ async fn handle_subscription_changed(
     // ADR-111 §Billing Model: a team's seat_count follows its members, a
     // person's the seats they pay for. SeatCountChanged is published for a
     // team whenever the stored value was another.
-    let (new_seats_u32, team_id) = seats_after_subscription_update(
-        events.teams,
-        events.memberships,
-        &sub,
-        obj,
-        &tier,
-    )
-    .await?;
+    let (new_seats_u32, team_id) =
+        seats_after_subscription_update(events.teams, events.memberships, &sub, obj, &tier).await?;
 
     if new_seats_u32 != sub.seat_count {
         let drift = (new_seats_u32 as i64 - sub.seat_count as i64).abs();
@@ -5914,9 +5912,8 @@ mod tests {
             let team = mk_active_business_team();
             let tenant_id = team.tenant_id.clone();
             let bus = std::sync::Arc::new(EventBus::new(16));
-            let cache = std::sync::Arc::new(TeamAccessCache::new(
-                std::time::Duration::from_secs(3600),
-            ));
+            let cache =
+                std::sync::Arc::new(TeamAccessCache::new(std::time::Duration::from_secs(3600)));
             cache.remember_colony(
                 &tenant_id,
                 Some((team.id, TeamStatus::Active)),

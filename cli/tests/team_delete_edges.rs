@@ -367,10 +367,7 @@ async fn a_machine_names_who_enrolled_it_until_it_is_revoked_or_enrolled_again()
         .update_display_name(&edge.node_id, "person-2")
         .await
         .expect("rename");
-    assert_eq!(
-        edges.enrolled_by(&edge.node_id).await.unwrap(),
-        Some(first)
-    );
+    assert_eq!(edges.enrolled_by(&edge.node_id).await.unwrap(), Some(first));
 
     edges
         .enroll(&edge, Some(&second), false)

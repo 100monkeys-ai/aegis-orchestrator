@@ -66,16 +66,20 @@ pub async fn build_missing(pool: &PgPool) -> Result<Vec<&'static str>, sqlx::Err
     }
     let mut built = Vec::new();
     for index in &LATER_INDEXES {
-        let valid: Option<bool> =
-            sqlx::query_scalar("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)")
-                .bind(index.name)
-                .fetch_optional(pool)
-                .await?;
+        let valid: Option<bool> = sqlx::query_scalar(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
+        )
+        .bind(index.name)
+        .fetch_optional(pool)
+        .await?;
         match valid {
             Some(true) => continue,
             Some(false) if is_being_built(pool, index).await? => continue,
             Some(false) => {
-                info!(index = index.name, "Dropping an index whose build broke off");
+                info!(
+                    index = index.name,
+                    "Dropping an index whose build broke off"
+                );
                 let remove = format!("DROP INDEX CONCURRENTLY IF EXISTS {}", index.name);
                 pool.execute(remove.as_str()).await?;
             }

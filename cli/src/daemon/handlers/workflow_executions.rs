@@ -818,10 +818,8 @@ const EVENT_RENDERED: [(&str, Rendered); 3] = [
 const EVENT_RENDERED_BY_PARENT: [(&str, Rendered); 1] =
     [("child_workflow_id", Rendered::ChildWorkflow)];
 /// The same of a try of a step.
-const TRY_RENDERED: [(&str, Rendered); 2] = [
-    ("step", Rendered::StepName),
-    ("image", Rendered::StepImage),
-];
+const TRY_RENDERED: [(&str, Rendered); 2] =
+    [("step", Rendered::StepName), ("image", Rendered::StepImage)];
 
 /// Take `fields` out of the object `of`.
 fn take_out(of: &mut serde_json::Value, fields: &[&str]) {
@@ -994,9 +992,8 @@ async fn get_run_steps_handler(
         .reader
         .steps_and_workflow(&tenant_id, ExecutionId(execution_id))
         .await;
-    let answer = |(steps, workflow): (_, Option<_>)| {
-        steps_for(&scope_guard, steps, workflow.as_ref())
-    };
+    let answer =
+        |(steps, workflow): (_, Option<_>)| steps_for(&scope_guard, steps, workflow.as_ref());
     Ok(run_read(read.map(|found| found.map(answer))))
 }
 
@@ -2653,7 +2650,9 @@ spec:
       transitions: []
 "#;
 
-    async fn log_of(status: ExecutionStatus) -> (Arc<InMemoryWorkflowExecutionRepository>, LiveLog) {
+    async fn log_of(
+        status: ExecutionStatus,
+    ) -> (Arc<InMemoryWorkflowExecutionRepository>, LiveLog) {
         let tenant_id = TenantId::for_consumer_user("owner-sub").unwrap();
         let workflow = WorkflowParser::parse_yaml(WORKFLOW).expect("the workflow parses");
         let mut execution = WorkflowExecution::new(

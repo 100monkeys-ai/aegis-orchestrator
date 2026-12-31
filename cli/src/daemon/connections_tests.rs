@@ -98,7 +98,9 @@ async fn one_address_holds_only_so_many_connections() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    timeout(SOON, again).await.expect("no room after one closed");
+    timeout(SOON, again)
+        .await
+        .expect("no room after one closed");
 }
 
 #[test]

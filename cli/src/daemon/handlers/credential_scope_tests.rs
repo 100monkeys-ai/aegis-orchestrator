@@ -9,10 +9,9 @@
 use super::tests::InMemoryBindings;
 use super::{
     credentials_api_keys_router, credentials_apps_router, credentials_by_id_router,
-    credentials_calendars_router, credentials_mailboxes_router,
-    credentials_oauth_providers_router, CredentialsApiKeysState, CredentialsAppsState,
-    CredentialsByIdState, CredentialsCalendarsState, CredentialsMailboxesState,
-    CredentialsOAuthProvidersState,
+    credentials_calendars_router, credentials_mailboxes_router, credentials_oauth_providers_router,
+    CredentialsApiKeysState, CredentialsAppsState, CredentialsByIdState, CredentialsCalendarsState,
+    CredentialsMailboxesState, CredentialsOAuthProvidersState,
 };
 use crate::daemon::handlers::test_support::{
     consumer, identity_provider, identity_provider_with_claims, operator, send, serve,
@@ -577,9 +576,7 @@ async fn an_apps_key_is_stored_and_replaced_by_its_owner_on_the_web_alone() {
         None,
     )
     .await;
-    let of = |installation: &str| {
-        json!({ "app_id": "11", "installation_id": installation, "private_key": key })
-    };
+    let of = |installation: &str| json!({ "app_id": "11", "installation_id": installation, "private_key": key });
     let mut new = of("22");
     new["label"] = json!("The App");
     let store = "/v1/credentials/apps";
@@ -589,8 +586,7 @@ async fn an_apps_key_is_stored_and_replaced_by_its_owner_on_the_web_alone() {
         assert_eq!(status, 403, "{token}: {answer}");
         assert_eq!(answer["error"], "web_only", "{token}: {answer}");
     }
-    let (status, stored) =
-        send(&base, &Method::POST, store, &Some(new.clone()), Some("web")).await;
+    let (status, stored) = send(&base, &Method::POST, store, &Some(new.clone()), Some("web")).await;
     assert_eq!(status, 201, "{stored}");
     assert!(!stored.to_string().contains(&line));
     let replace = format!("/v1/credentials/{}/app", stored["id"].as_str().unwrap());

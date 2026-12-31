@@ -38,7 +38,10 @@ async fn a_second_apply_on_the_host_changes_nothing_and_names_the_first() {
     assert_eq!(report["busy"], named("web", 7), "{report}");
     let words = report["resources"][0]["diff"].as_str().unwrap();
     assert!(words.contains("web version 7"), "{words}");
-    assert!(words.contains("3f0c1a52-6f5e-4c39-9d0e-0b8f5a3f7f11"), "{words}");
+    assert!(
+        words.contains("3f0c1a52-6f5e-4c39-9d0e-0b8f5a3f7f11"),
+        "{words}"
+    );
     assert!(words.contains("nothing was changed"), "{words}");
 }
 
@@ -115,7 +118,11 @@ async fn a_version_that_came_as_a_decimal_is_told_as_a_whole_number() {
 
     let report = apply_at(&lock, SOON, &writes(&dir.path().join("m"), "hi\n"), false).await;
 
-    assert_eq!(report["busy"], json!({ "state": "web", "version": 7 }), "{report}");
+    assert_eq!(
+        report["busy"],
+        json!({ "state": "web", "version": 7 }),
+        "{report}"
+    );
 }
 
 /// The name comes from a file on the host: only what a name can be is told.

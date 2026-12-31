@@ -75,8 +75,8 @@ impl Served {
                 } else {
                     ExecutionStatus::Completed
                 };
-                run.started_at = chrono::DateTime::from_timestamp(1_760_000_000 - at, 0)
-                    .expect("an instant");
+                run.started_at =
+                    chrono::DateTime::from_timestamp(1_760_000_000 - at, 0).expect("an instant");
                 stored.save_for_tenant(&tenant, &run).await.unwrap();
                 if owner == OWNER {
                     runs.push(run.id.0.to_string());

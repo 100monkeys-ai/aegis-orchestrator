@@ -188,11 +188,10 @@ mod tests {
 
     impl OneRepository {
         fn note(&self, what: &str, tenant: &TenantId, person: &str) -> Result<(), LeftBehindError> {
-            self.asked.lock().unwrap().push((
-                what.to_string(),
-                tenant.clone(),
-                person.to_string(),
-            ));
+            self.asked
+                .lock()
+                .unwrap()
+                .push((what.to_string(), tenant.clone(), person.to_string()));
             match tenant.is_team() {
                 true => Ok(()),
                 false => Err(LeftBehindError::NotTeamManager),
@@ -231,12 +230,8 @@ mod tests {
     /// The routes beneath the daemon's authentication, with a team the
     /// manager is an admin of; answers the base URL and the team's workspace.
     async fn served(repositories: Arc<OneRepository>) -> (String, TenantId) {
-        let team = Team::provision(
-            "Platform".into(),
-            "owner-sub".into(),
-            TenantTier::Business,
-        )
-        .expect("a team");
+        let team = Team::provision("Platform".into(), "owner-sub".into(), TenantTier::Business)
+            .expect("a team");
         let tenant = team.tenant_id.clone();
         let admin = Membership::new_active(team.id, MANAGER.into(), MembershipRole::Admin);
         let base = serve_with_teams(

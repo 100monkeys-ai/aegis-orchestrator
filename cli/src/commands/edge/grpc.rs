@@ -473,9 +473,7 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 /// The answer to `asked`, or an error once [`ANSWER_LIMIT`] has passed. The
 /// controller may have done what it was asked all the same, as when its answer
 /// is lost.
-pub(super) async fn answered<T>(
-    asked: impl std::future::Future<Output = Result<T>>,
-) -> Result<T> {
+pub(super) async fn answered<T>(asked: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     match tokio::time::timeout(ANSWER_LIMIT, asked).await {
         Ok(answer) => answer,
         Err(_) => Err(anyhow!(

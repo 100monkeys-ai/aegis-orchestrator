@@ -199,8 +199,8 @@ pub async fn enroll_with(
     // A host that is enrolled already (`--force`) stores its new config once
     // the answer has passed every check: until then it stays as it was.
     let replaces = node_token_path.exists();
-    let held_key = grpc::load_signing_key(&resolved_state_dir)
-        .context("load node.key after bootstrap")?;
+    let held_key =
+        grpc::load_signing_key(&resolved_state_dir).context("load node.key after bootstrap")?;
     let next_key = super::keys::next_key(&resolved_state_dir)?;
 
     // The cep claim of the enrollment JWT pins which controller to dial.

@@ -2321,11 +2321,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .as_ref()
         .and_then(|c| c.grpc_url.as_ref())
         .and_then(|url| resolve_env_value(url.expose()).ok());
-    let configured_cortex_key = config
-        .spec
-        .cortex
-        .as_ref()
-        .and_then(|c| c.api_key.as_ref());
+    let configured_cortex_key = config.spec.cortex.as_ref().and_then(|c| c.api_key.as_ref());
     let cortex_api_key: Option<String> = match configured_cortex_key {
         Some(key) => secrets_manager
             .resolve_config_value(

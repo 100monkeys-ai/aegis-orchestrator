@@ -1978,7 +1978,10 @@ pub enum CloneError {
 
     /// The branch to push no longer ends at the commit its person was shown
     /// (AEGIS ADR-151).
-    #[error("{}", crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED)]
+    #[error(
+        "{}",
+        crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED
+    )]
     ChangedSinceShown,
 }
 
@@ -4681,9 +4684,7 @@ mod credential_tests {
                 .expect("the push of the work branch");
 
             match file {
-                "shallow" => {
-                    std::fs::write(tree.join(".git/shallow"), format!("{two}\n")).unwrap()
-                }
+                "shallow" => std::fs::write(tree.join(".git/shallow"), format!("{two}\n")).unwrap(),
                 _ => graph_without_parent(&tree, two),
             }
 

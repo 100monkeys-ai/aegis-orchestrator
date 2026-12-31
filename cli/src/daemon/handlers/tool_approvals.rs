@@ -597,8 +597,7 @@ pub(crate) async fn withdraw_read_confirmation_handler(
 ) -> Result<StatusCode, Refusal> {
     scope_guard.require("tool_approval:decide")?;
     let (tenant_id, sub) = user(caller(identity.as_deref(), tenant.as_deref())?)?;
-    let id =
-        uuid::Uuid::parse_str(&id).map_err(|_| refusal(StatusCode::NOT_FOUND, "Not found"))?;
+    let id = uuid::Uuid::parse_str(&id).map_err(|_| refusal(StatusCode::NOT_FOUND, "Not found"))?;
     provider_states(&state)?
         .withdraw_reads(&tenant_id, &sub, id)
         .await
@@ -746,7 +745,8 @@ mod tests {
                 runner: runner.clone(),
                 running: RunningCalls::default(),
                 provider_states: None,
-                web_client_id: aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID.to_string(),
+                web_client_id: aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID
+                    .to_string(),
             }),
             Some(identity_provider(callers)),
             None,
@@ -1354,7 +1354,8 @@ mod tests {
                 runner: runner.clone(),
                 running: RunningCalls::default(),
                 provider_states: None,
-                web_client_id: aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID.to_string(),
+                web_client_id: aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID
+                    .to_string(),
             }),
             Some(identity_provider(&[
                 ("owner", owner(), SCOPES),
@@ -2026,7 +2027,8 @@ mod tests {
                 runner: Arc::new(RecordingRunner::default()),
                 running: RunningCalls::default(),
                 provider_states: Some(states.clone()),
-                web_client_id: aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID.to_string(),
+                web_client_id: aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID
+                    .to_string(),
             }),
             Some(identity_provider(&[
                 ("owner", owner(), SCOPES),

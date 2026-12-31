@@ -366,8 +366,8 @@ impl Served {
     /// holds `held`. Where [`OTHER_KINDS`] follow, the run has been in them.
     async fn of(state: &str, held: Held) -> Self {
         let tenant = TenantId::for_consumer_user(OWNER).expect("the owner's tenant");
-        let workflow = WorkflowParser::parse_yaml(&format!("{WORKFLOW}{state}"))
-            .expect("the fixture parses");
+        let workflow =
+            WorkflowParser::parse_yaml(&format!("{WORKFLOW}{state}")).expect("the fixture parses");
         let mut run = WorkflowExecution::new(
             &workflow,
             ExecutionId::new(),

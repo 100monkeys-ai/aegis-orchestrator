@@ -3317,12 +3317,8 @@ mod tests {
         ] {
             let said = format!("{given} {workload:?}");
             let run = uuid::Uuid::new_v4();
-            let mut execution = WorkflowExecution::new(
-                &workflow,
-                ExecutionId(run),
-                given,
-                "zaru-pro".to_string(),
-            );
+            let mut execution =
+                WorkflowExecution::new(&workflow, ExecutionId(run), given, "zaru-pro".to_string());
             execution.tenant_id = team.clone();
             execution.edge_id = Some(uuid::Uuid::nil());
             execution.initiating_user_sub = Some("admin-1".to_string());
@@ -3660,7 +3656,10 @@ spec:
                 let ran = uc.run(input).await;
                 let started = runner.recorded_configs();
                 if given {
-                    assert!(ran.is_ok(), "{declared} beside {last}, open {open}, is refused");
+                    assert!(
+                        ran.is_ok(),
+                        "{declared} beside {last}, open {open}, is refused"
+                    );
                     assert_eq!(started[0].env["TOKEN"], "k3y");
                 } else {
                     assert!(
@@ -4907,7 +4906,9 @@ spec:
             claims: serde_json::Value,
             input: serde_json::Value,
         ) -> uuid::Uuid {
-            use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+            use crate::domain::workload_identity_exchange::{
+                MachineTokenBinding, WorkloadInitiator,
+            };
             use crate::infrastructure::workflow_parser::WorkflowParser;
             let mut src = serde_json::json!({
                 "iss": "https://carbonforge.dev",
@@ -6071,7 +6072,10 @@ spec:
     async fn end_of_a_step_that_makes_a_file(
         filer: &Arc<FakeFiler>,
         exit_code: i32,
-    ) -> (Result<RunContainerStepOutput, RunContainerStepError>, VolumeId) {
+    ) -> (
+        Result<RunContainerStepOutput, RunContainerStepError>,
+        VolumeId,
+    ) {
         let leases = Arc::new(VolumeLeases::new(
             Arc::new(InMemoryVolumeLeaseRepository::new()),
             LeaseHolder {
@@ -6185,7 +6189,10 @@ spec:
     }
 
     /// How a step ended, and what was done to its container.
-    type Ended = (Result<RunContainerStepOutput, RunContainerStepError>, Vec<String>);
+    type Ended = (
+        Result<RunContainerStepOutput, RunContainerStepError>,
+        Vec<String>,
+    );
 
     /// How the step `lint`, whose container the last core left with `volume`
     /// mounted, ends when it is sent again to a core with `leases`, and what

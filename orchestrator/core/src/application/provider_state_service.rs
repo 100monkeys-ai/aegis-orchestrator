@@ -188,7 +188,8 @@ impl ProviderStateService {
         person: Option<&str>,
         check: bool,
     ) -> Result<(String, Vec<(String, ProviderCall)>), ProviderStateError> {
-        self.calls_through(tenant, state, person, check, false).await
+        self.calls_through(tenant, state, person, check, false)
+            .await
     }
 
     /// [`Self::calls`] of a state whose registration names an own MCP server
@@ -224,7 +225,11 @@ impl ProviderStateService {
         let mut refused = provider.spec.owner_problems(owner);
         refused.extend(provider.spec.rights_problems());
         refused.extend(provider.spec.repository_problems());
-        let of_apis = provider.spec.kinds.iter().filter(|kind| kind.api().is_some());
+        let of_apis = provider
+            .spec
+            .kinds
+            .iter()
+            .filter(|kind| kind.api().is_some());
         refused.extend(of_apis.flat_map(|kind| kind.list_problems()));
         if !refused.is_empty() {
             return Err(ProviderStateError::Invalid(refused));

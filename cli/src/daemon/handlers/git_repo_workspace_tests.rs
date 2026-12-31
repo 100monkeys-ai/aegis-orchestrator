@@ -388,7 +388,11 @@ async fn each_route_finds_a_repository_only_in_the_workspace_the_request_names()
         ("the team's", &team, Some(&team), None),
         ("the person's own", &own, None, Some(&team)),
     ] {
-        let label = if named.is_some() { "in-the-team" } else { "own" };
+        let label = if named.is_some() {
+            "in-the-team"
+        } else {
+            "own"
+        };
         let binding = served.repository_in(kept_in, label).await;
         for (route, method, path, body) in routes_of(&binding.id) {
             let (status, answer) = served.call("member", other, method, &path, body).await;
