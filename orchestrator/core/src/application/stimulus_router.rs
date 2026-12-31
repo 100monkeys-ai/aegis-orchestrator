@@ -13,9 +13,10 @@
 //! - A key is accepted once per (tenant, source, key) for 24 hours. A repeat
 //!   answers 200 with the first answer and starts nothing.
 //! - An accepted stimulus answers 202 `{stimulus_id, workflow_execution_id,
-//!   html_url}`. A refused one answers 4xx `{error, reason}`; the 409
-//!   `in_flight` of a key whose run is still starting names that run too,
-//!   `{workflow_execution_id, html_url}`.
+//!   html_url}`. A refused one answers 4xx or 5xx `{error, reason,
+//!   retryable}`, [`retryable`] saying whether the same call can succeed
+//!   later; the 409 `in_flight` of a key whose run is still starting names
+//!   that run too, `{workflow_execution_id, html_url}`.
 //! - `proposed: true` starts the run marked proposed (Carbon Forge ADR-0217
 //!   D2.4): core holds it to a proposal's restrictions, no vault, no
 //!   environment and a read-only token (`domain::proposed_run`).
@@ -254,6 +255,24 @@ impl StimulusRefusal {
             run: None,
         }
     }
+
+    /// Whether the same stimulus, sent again, can be accepted.
+    pub fn retryable(&self) -> bool {
+        retryable(self.error)
+    }
+}
+
+/// Whether a start refused with `code` can succeed when the same call is
+/// sent again with nothing changed (ADR-173, Update of 2026-12-23, X1 and
+/// X2). Such a call started nothing and let its key go, `in_flight` excepted,
+/// which holds it. Any other code answers false, one not yet judged
+/// included: its caller then shows the refusal at once and does not wait on
+/// something that may never pass.
+pub fn retryable(code: &str) -> bool {
+    matches!(
+        code,
+        "in_flight" | "receipts_unavailable" | "registry_unavailable" | "rate_limited"
+    )
 }
 
 /// The key a receipt is held under.

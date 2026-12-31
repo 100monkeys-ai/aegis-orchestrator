@@ -405,6 +405,7 @@ impl ToolInvocationService {
                         "tool": "aegis.workflow.run",
                         "code": "in_flight",
                         "error": "A run with this idempotency key is still starting. Call again in a moment.",
+                        "retryable": true,
                     });
                     if let Some(run) = run {
                         self.name_run(&mut answer, &run.0.to_string());
@@ -499,12 +500,7 @@ impl ToolInvocationService {
         _scope: &crate::domain::iam::TenantScope,
         hold: Option<&crate::application::stimulus_router::StartHold>,
     ) -> Result<(Value, Option<(String, String)>), SealSessionError> {
-        let refused = |code: &str, sentence: String| {
-            Ok((
-                serde_json::json!({"tool": "aegis.workflow.run", "code": code, "error": sentence}),
-                None,
-            ))
-        };
+        let refused = |code: &str, sentence: String| Ok((refusal_answer(code, sentence), None));
         // U1, U2: the spec is registered for the caller, a workload's
         // session's workload included, and the run starts it by its id.
         let (name, version, shown) = match (&dispatch.inline, &self.inline_specs) {
@@ -659,15 +655,21 @@ impl ToolInvocationService {
                 let sentence = format!("Failed to start workflow: {e}");
                 // ADR-072 section 9: the refusal carries its limit and when
                 // its window closes.
-                let answer = super::start_refusals::start_refused(
+                let mut answer = super::start_refusals::start_refused(
                     "aegis.workflow.run",
                     sentence.clone(),
                     &e,
                 );
-                if answer.get("code").is_some() {
-                    Ok((answer, None))
-                } else {
-                    refused("workflow_not_started", sentence)
+                let passes = answer
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(crate::application::stimulus_router::retryable);
+                match passes {
+                    Some(passes) => {
+                        answer["retryable"] = Value::from(passes);
+                        Ok((answer, None))
+                    }
+                    None => refused("workflow_not_started", sentence),
                 }
             }
         }
@@ -2855,13 +2857,21 @@ async fn failure_reason(
     }
 }
 
-/// `aegis.workflow.run`'s refusal: its code and sentence.
+/// `aegis.workflow.run`'s refusal.
 fn run_refusal(code: &str, sentence: String) -> ToolInvocationResult {
-    ToolInvocationResult::Direct(serde_json::json!({
+    ToolInvocationResult::Direct(refusal_answer(code, sentence))
+}
+
+/// The answer of a refused `aegis.workflow.run`: its code, its sentence, and
+/// whether the same call can succeed later (ADR-173, Update of 2026-12-23,
+/// X1).
+fn refusal_answer(code: &str, sentence: String) -> Value {
+    serde_json::json!({
         "tool": "aegis.workflow.run",
         "code": code,
         "error": sentence,
-    }))
+        "retryable": crate::application::stimulus_router::retryable(code),
+    })
 }
 
 /// What an `aegis.workflow.run` call asks for: a workflow by name and
@@ -3984,6 +3994,7 @@ mod workflow_run_tests {
         for (i, args) in calls.into_iter().enumerate() {
             let answer = h.workflow_run(args).await;
             assert_eq!(answer["code"], "invalid_run", "case {i}: {answer}");
+            assert_eq!(answer["retryable"], false, "case {i}: {answer}");
             assert!(answer["error"].is_string(), "case {i}: {answer}");
             assert!(answer.get("execution_id").is_none(), "case {i}: {answer}");
         }
@@ -4047,6 +4058,9 @@ mod workflow_run_tests {
             let answer = h.workflow_run(inline(&format!("k{i}"))).await;
             assert_eq!(answer["code"], code, "case {i}: {answer}");
             assert_eq!(answer["error"], sentence, "case {i}: {answer}");
+            // Only a registry that could not be reached can pass by itself.
+            let passes = code == "registry_unavailable";
+            assert_eq!(answer["retryable"], passes, "case {i}: {answer}");
         }
         assert_eq!(h.created(), 0);
     }
@@ -4098,6 +4112,7 @@ mod workflow_run_tests {
         *h.starts.fail.lock().unwrap() = Some("the run's tree was not found".to_string());
         let answer = h.workflow_run(inline("k1")).await;
         assert_eq!(answer["code"], "workflow_not_started", "{answer}");
+        assert_eq!(answer["retryable"], false, "{answer}");
         assert_eq!(
             answer["error"], "Failed to start workflow: the run's tree was not found",
             "{answer}"
@@ -4139,6 +4154,7 @@ mod workflow_run_tests {
         *h.starts.limited.lock().unwrap() = Some(limit.clone());
         let answer = h.workflow_run(inline("k1")).await;
         assert_eq!(answer["code"], "rate_limited", "{answer}");
+        assert_eq!(answer["retryable"], true, "{answer}");
         assert_eq!(answer["retry_after_seconds"], 1_058_489, "{answer}");
         assert_eq!(answer["resource_type"], "workflow_execution", "{answer}");
         assert_eq!(answer["bucket"], "monthly", "{answer}");
@@ -4172,6 +4188,7 @@ mod workflow_run_tests {
         h.receipts.reserve(&held, holder).await.unwrap();
         let answer = h.workflow_run(inline("starting")).await;
         assert_eq!(answer["code"], "in_flight", "{answer}");
+        assert_eq!(answer["retryable"], true, "{answer}");
         let run = holder.execution_id.0;
         assert_eq!(answer["execution_id"], run.to_string(), "{answer}");
         assert_eq!(

@@ -352,7 +352,37 @@ async fn a_stimulus_whose_key_cannot_be_checked_is_refused_and_starts_nothing() 
         (refused.status, refused.error),
         (503, "receipts_unavailable")
     );
+    assert!(refused.retryable());
     assert!(workflows.started.lock().await.is_empty());
+}
+
+/// ADR-173, Update of 2026-12-23, X1 and X2: only a cause that can pass with
+/// nothing changed by the caller is worth sending again, and a code nobody
+/// has judged is not.
+#[test]
+fn only_a_cause_that_can_pass_is_retryable() {
+    for code in [
+        "in_flight",
+        "receipts_unavailable",
+        "registry_unavailable",
+        "rate_limited",
+    ] {
+        assert!(retryable(code), "{code}");
+    }
+    for code in [
+        "definition_rejected",
+        "workflow_not_started",
+        "invalid_spec",
+        "invalid_run",
+        "invalid_stimulus",
+        "name_taken",
+        "ephemeral_version_conflict",
+        "not_configured",
+        "a_code_of_tomorrow",
+        "",
+    ] {
+        assert!(!retryable(code), "{code:?}");
+    }
 }
 
 /// A key held by a stimulus that is still starting answers 409 with the run

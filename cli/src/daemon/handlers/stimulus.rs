@@ -290,7 +290,8 @@ pub(crate) async fn webhook_handler(
 ///
 /// The run acts as the token's person in the token's tenant; the body names
 /// no person. 202 for a stimulus that started its run, 200 with the first
-/// answer for a repeated key, 4xx `{error, reason}` for a refusal.
+/// answer for a repeated key, 4xx or 5xx `{error, reason, retryable}` for a
+/// refusal.
 pub(crate) async fn ingest_stimulus_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard,
@@ -318,9 +319,12 @@ pub(crate) async fn ingest_stimulus(
     workspace: Option<axum::extract::Extension<aegis_orchestrator_core::domain::tenant::TenantId>>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    use aegis_orchestrator_core::application::stimulus_router::{StimulusAnswer, StimulusRequest};
+    use aegis_orchestrator_core::application::stimulus_router::{
+        retryable, StimulusAnswer, StimulusRequest,
+    };
     let refuse = |status: StatusCode, error: &str, reason: String| {
-        (status, Json(json!({ "error": error, "reason": reason }))).into_response()
+        let body = json!({ "error": error, "reason": reason, "retryable": retryable(error) });
+        (status, Json(body)).into_response()
     };
     if let Err((status, _)) = scope_guard.require("stimulus:ingest") {
         return refuse(
@@ -364,7 +368,11 @@ pub(crate) async fn ingest_stimulus(
         }
         Ok(StimulusAnswer::Repeated(receipt)) => (StatusCode::OK, Json(receipt)).into_response(),
         Err(refusal) => {
-            let mut body = json!({ "error": refusal.error, "reason": refusal.reason });
+            let mut body = json!({
+                "error": refusal.error,
+                "reason": refusal.reason,
+                "retryable": refusal.retryable(),
+            });
             if let Some(run) = refusal.run {
                 body["workflow_execution_id"] = json!(run.workflow_execution_id);
                 body["html_url"] = json!(run.html_url);
@@ -1164,6 +1172,7 @@ mod request_auth_tests {
         let (status, body) = send(&base, &post, "/v1/stimuli", &stimulus(), Some("sender")).await;
         assert_eq!(status, 409, "{body}");
         assert_eq!(body["error"], "in_flight", "{body}");
+        assert_eq!(body["retryable"], true, "{body}");
         assert_eq!(
             body["workflow_execution_id"],
             holder.execution_id.0.to_string(),
@@ -1191,9 +1200,9 @@ mod request_auth_tests {
             ));
         }
         let (status, body) = send(&base, &post, "/v1/stimuli", &stimulus(), Some("reader")).await;
-        if status != 403 || body["error"] != "insufficient_scope" {
+        if status != 403 || body["error"] != "insufficient_scope" || body["retryable"] != false {
             complaints.push(format!(
-                "a token without stimulus:ingest answered {status} {body}, not 403 insufficient_scope"
+                "a token without stimulus:ingest answered {status} {body}, not a final 403 insufficient_scope"
             ));
         }
         if !starts.0.lock().unwrap().is_empty() {
