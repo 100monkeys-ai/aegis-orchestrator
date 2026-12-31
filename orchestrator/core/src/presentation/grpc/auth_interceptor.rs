@@ -23,7 +23,10 @@ use crate::domain::iam::{is_connection_scope, IdentityKind, IdentityProvider, Us
 use crate::domain::node_config::GrpcAuthConfig;
 use crate::domain::tenant::TenantId;
 use crate::presentation::keycloak_auth::ScopeGuard;
-use crate::presentation::tenant_middleware::derive_tenant_id;
+use crate::presentation::tenant_middleware::{
+    colony_refusal, derive_tenant_id, grpc_team_tenant, ColonyRefusal, TeamSwitchRefusal,
+    TeamTenantRefusal, TenantMiddlewareState,
+};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tonic::{Request, Status};
@@ -39,7 +42,8 @@ pub struct GrpcIamAuthInterceptor {
     exempt_methods: HashSet<String>,
     /// ADR-111: the team domain, so a consumer's forwarded team tenant is
     /// honoured when they are an active member, and refused otherwise.
-    team_access: Option<TeamAccess>,
+    /// It is what the tenant middleware decides with, so both decide alike.
+    team_access: Option<TenantMiddlewareState>,
 }
 
 impl GrpcIamAuthInterceptor {
@@ -54,13 +58,9 @@ impl GrpcIamAuthInterceptor {
 
     /// ADR-111 on gRPC: honour a consumer's `x-aegis-tenant` team tenant,
     /// forwarded by the core that already admitted the team switch, when
-    /// the caller is an active member of that team.
-    pub fn with_team_access(
-        mut self,
-        teams: Arc<dyn crate::domain::team::TeamRepository>,
-        memberships: Arc<dyn crate::domain::team::MembershipRepository>,
-    ) -> Self {
-        self.team_access = Some((teams, memberships));
+    /// the caller is an active member of that team and it is not suspended.
+    pub fn with_team_access(mut self, state: TenantMiddlewareState) -> Self {
+        self.team_access = Some(state);
         self
     }
 
@@ -175,20 +175,25 @@ pub async fn validate_grpc_request<T>(
         }
     };
 
+    // A tenant reached any other way (an administrator's override, a
+    // token's own) is held to the same suspension, as over REST.
+    if let Some(state) = interceptor.team_access.as_ref() {
+        let refusal = colony_refusal(state, &axum::http::Method::POST, method, &tenant_id).await;
+        if let Some(refusal) = refusal {
+            return Err(closed(refusal));
+        }
+    }
+
     Ok(Some((identity, tenant_id, scope_guard)))
 }
 
 /// ADR-111: a consumer or tenant user may act in a team tenant they are an
 /// active member of. A request naming any other tenant is refused, never
 /// served in the caller's own tenant: the caller asked for the team, and a
-/// result in another tenant would be wrong without saying so.
-type TeamAccess = (
-    Arc<dyn crate::domain::team::TeamRepository>,
-    Arc<dyn crate::domain::team::MembershipRepository>,
-);
-
+/// result in another tenant would be wrong without saying so. Whether they
+/// may is decided where REST decides it ([`grpc_team_tenant`]).
 async fn consumer_team_tenant(
-    team_access: Option<&TeamAccess>,
+    team_access: Option<&TenantMiddlewareState>,
     identity: &UserIdentity,
     requested: &str,
     method: &str,
@@ -200,23 +205,34 @@ async fn consumer_team_tenant(
     ) {
         return Err(refuse());
     }
-    let slug = crate::domain::team::TeamSlug::parse(requested).map_err(|_| refuse())?;
-    let Some((teams, memberships)) = team_access else {
+    let Some(state) = team_access else {
         warn!(
             method,
             "gRPC team tenant requested but the team domain is not wired here"
         );
         return Err(refuse());
     };
-    let team = match teams.find_by_slug(&slug).await {
-        Ok(Some(team)) => team,
-        Ok(None) => return Err(refuse()),
-        Err(e) => return Err(Status::internal(format!("team lookup failed: {e}"))),
-    };
-    match memberships.is_active_member(&identity.sub, &team.id).await {
-        Ok(true) => Ok(team.tenant_id),
-        Ok(false) => Err(refuse()),
-        Err(e) => Err(Status::internal(format!("membership lookup failed: {e}"))),
+    grpc_team_tenant(state, identity, requested, method)
+        .await
+        .map_err(|refusal| match refusal {
+            TeamTenantRefusal::Colony(refusal) => closed(refusal),
+            TeamTenantRefusal::Switch(TeamSwitchRefusal::Internal) => Status::internal(UNREAD),
+            TeamTenantRefusal::Switch(_) | TeamTenantRefusal::Key(_) => refuse(),
+        })
+}
+
+/// The answer to a call in a suspended team (ADR-111 clause 6).
+const SUSPENDED: &str = "This team is suspended: no plan pays for it. Its owner can open it again with their own Business or Enterprise plan.";
+
+/// The answer to a call in a team that could not be read.
+const UNREAD: &str = "The team could not be read. Try again.";
+
+/// Why a call may not act in a team now. One whose status could not be read
+/// is never told as suspended.
+fn closed(refusal: ColonyRefusal) -> Status {
+    match refusal {
+        ColonyRefusal::Suspended(_) => Status::failed_precondition(SUSPENDED),
+        ColonyRefusal::Unread => Status::internal(UNREAD),
     }
 }
 
@@ -240,6 +256,165 @@ mod tests {
 
         assert!(exempt.contains("/aegis.runtime.v1.AegisRuntime/IngestStimulus"));
         assert!(!exempt.contains("/aegis.runtime.v1.AegisRuntime/ExecuteAgent"));
+    }
+
+    fn team_access(
+        teams: Arc<crate::presentation::tenant_middleware::tests::InMemoryTeamRepo>,
+        memberships: Arc<crate::presentation::tenant_middleware::tests::InMemoryMembershipRepo>,
+    ) -> TenantMiddlewareState {
+        TenantMiddlewareState {
+            team_repo: Some(teams),
+            membership_repo: Some(memberships),
+            event_bus: Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+            team_access: Default::default(),
+        }
+    }
+
+    /// aegis-architecture ITEM-344: a suspended team is closed over gRPC as it
+    /// is over REST (AEGIS ADR-111 clause 6), and the answer says why.
+    #[tokio::test]
+    async fn a_suspended_team_is_closed_to_its_members() {
+        use crate::domain::team::{Membership, MembershipRole, Team};
+        use crate::presentation::tenant_middleware::tests::consumer_identity;
+        let mut team = Team::provision(
+            "Acme".into(),
+            "owner".into(),
+            crate::domain::tenancy::TenantTier::Business,
+        )
+        .unwrap();
+        team.suspend().unwrap();
+        let slug = team.slug.as_str().to_string();
+        let (teams, memberships) = (Arc::default(), Arc::default());
+        let access = team_access(Arc::clone(&teams), Arc::clone(&memberships));
+        memberships.insert(Membership::new_active(
+            team.id,
+            "owner".into(),
+            MembershipRole::Owner,
+        ));
+        teams.insert(team);
+
+        let refused = consumer_team_tenant(Some(&access), &consumer_identity("owner"), &slug, "m")
+            .await
+            .expect_err("a suspended team was entered");
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(refused.message().contains("suspended"), "{refused}");
+
+        // Who is not a member is told nothing of the team's state.
+        let outsider =
+            consumer_team_tenant(Some(&access), &consumer_identity("someone"), &slug, "m").await;
+        assert_eq!(outsider.unwrap_err().code(), tonic::Code::PermissionDenied);
+    }
+
+    /// Signs in an administrator, whatever the token.
+    struct AnAdministrator;
+
+    #[async_trait::async_trait]
+    impl IdentityProvider for AnAdministrator {
+        async fn validate_token(
+            &self,
+            _: &str,
+        ) -> Result<crate::domain::iam::ValidatedIdentityToken, crate::domain::iam::IamError>
+        {
+            Ok(crate::domain::iam::ValidatedIdentityToken {
+                identity: UserIdentity {
+                    sub: "op-1".into(),
+                    realm_slug: "aegis-system".into(),
+                    email: None,
+                    email_verified: false,
+                    name: None,
+                    identity_kind: IdentityKind::Operator {
+                        aegis_role: crate::domain::iam::AegisRole::Admin,
+                    },
+                },
+                issued_at: chrono::Utc::now(),
+                expires_at: chrono::Utc::now() + chrono::Duration::minutes(10),
+                raw_claims: serde_json::json!({}),
+            })
+        }
+        fn resolve_tier(
+            &self,
+            _: &crate::domain::iam::ValidatedIdentityToken,
+        ) -> Result<crate::domain::iam::ZaruTier, crate::domain::iam::IamError> {
+            Ok(crate::domain::iam::ZaruTier::Free)
+        }
+        fn resolve_role(
+            &self,
+            _: &crate::domain::iam::ValidatedIdentityToken,
+        ) -> Result<crate::domain::iam::AegisRole, crate::domain::iam::IamError> {
+            Ok(crate::domain::iam::AegisRole::Admin)
+        }
+        fn known_realms(&self) -> Vec<crate::domain::iam::IdentityRealm> {
+            Vec::new()
+        }
+    }
+
+    /// An administrator's call that names `tenant`.
+    async fn an_override_into(access: TenantMiddlewareState, tenant: &str) -> Result<(), Status> {
+        let interceptor = GrpcIamAuthInterceptor::new(Arc::new(AnAdministrator), &test_config())
+            .with_team_access(access);
+        let mut request = Request::new(());
+        let metadata = request.metadata_mut();
+        metadata.insert("authorization", "Bearer t".parse().unwrap());
+        metadata.insert("x-aegis-tenant", tenant.parse().unwrap());
+        validate_grpc_request(&interceptor, &request, "m")
+            .await
+            .map(|_| ())
+    }
+
+    /// A team whose status could not be read is one to try again, not a
+    /// suspended one. The membership is remembered, so the status is the only
+    /// read.
+    #[tokio::test]
+    async fn a_team_that_cannot_be_read_is_not_told_as_suspended() {
+        use crate::presentation::tenant_middleware::tests::{
+            consumer_identity, UnreadableTeamRepo,
+        };
+        let team = crate::domain::team::Team::provision(
+            "Acme".into(),
+            "owner".into(),
+            crate::domain::tenancy::TenantTier::Business,
+        )
+        .unwrap();
+        let mut access = team_access(Arc::default(), Arc::default());
+        access.team_repo = Some(Arc::new(UnreadableTeamRepo));
+        access.team_access.remember_member(
+            "owner",
+            team.slug.as_str(),
+            crate::application::request_context_cache::TeamAccess {
+                team_id: team.id,
+                tenant_id: team.tenant_id.clone(),
+            },
+            access.team_access.generation(),
+        );
+
+        let owner = consumer_identity("owner");
+        let member = consumer_team_tenant(Some(&access), &owner, team.slug.as_str(), "m").await;
+        assert_eq!(member.unwrap_err().code(), tonic::Code::Internal);
+
+        let administrator = an_override_into(access, team.tenant_id.as_str()).await;
+        assert_eq!(administrator.unwrap_err().code(), tonic::Code::Internal);
+    }
+
+    /// An administrator's override is held to the suspension, as over REST.
+    #[tokio::test]
+    async fn a_suspended_team_is_closed_to_an_administrators_override() {
+        let mut team = crate::domain::team::Team::provision(
+            "Acme".into(),
+            "owner".into(),
+            crate::domain::tenancy::TenantTier::Business,
+        )
+        .unwrap();
+        let tenant = team.tenant_id.clone();
+        let teams: Arc<crate::presentation::tenant_middleware::tests::InMemoryTeamRepo> =
+            Arc::default();
+        teams.insert(team.clone());
+        let open = an_override_into(team_access(teams.clone(), Arc::default()), tenant.as_str());
+        assert!(open.await.is_ok());
+
+        team.suspend().unwrap();
+        teams.insert(team);
+        let closed = an_override_into(team_access(teams, Arc::default()), tenant.as_str()).await;
+        assert_eq!(closed.unwrap_err().code(), tonic::Code::FailedPrecondition);
     }
 
     #[tokio::test]
@@ -267,7 +442,7 @@ mod tests {
             "owner".into(),
             MembershipRole::Owner,
         ));
-        let access: TeamAccess = (teams, memberships);
+        let access = team_access(teams, memberships);
 
         let got = consumer_team_tenant(Some(&access), &consumer_identity("owner"), &slug, "m")
             .await

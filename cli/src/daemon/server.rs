@@ -5284,6 +5284,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // Build HTTP router
     crate::daemon::handlers::team_plan_ends::run_every_day(&app_state);
 
+    let team_entry = app_state.tenant_middleware_state();
     let app = create_router(Arc::new(app_state), iam_service.clone(), vault_audit);
 
     // Start HTTP server. Audit 002 §4.27: when no network block is supplied
@@ -5390,14 +5391,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ),
         _ => None,
     };
-    // ADR-111: a consumer's forwarded team tenant is honoured for members.
-    let grpc_auth =
-        grpc_auth.map(
-            |auth| match (team_repo_opt.clone(), membership_repo_opt.clone()) {
-                (Some(teams), Some(memberships)) => auth.with_team_access(teams, memberships),
-                _ => auth,
-            },
-        );
+    // ADR-111: a consumer's forwarded team tenant is honoured for members of
+    // a team that is not suspended, by the REST routes' own decision.
+    let grpc_auth = grpc_auth.map(|auth| auth.with_team_access(team_entry.clone()));
 
     // AEGIS ADR-174 D1: a node whose configuration sets spec.image_builds is
     // a build host. Its image.build states run on its own engine, read their
@@ -5753,14 +5749,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     ),
                     _ => None,
                 };
-                let cluster_grpc_auth = cluster_grpc_auth.map(|auth| {
-                    match (team_repo_opt.clone(), membership_repo_opt.clone()) {
-                        (Some(teams), Some(memberships)) => {
-                            auth.with_team_access(teams, memberships)
-                        }
-                        _ => auth,
-                    }
-                });
+                let cluster_grpc_auth =
+                    cluster_grpc_auth.map(|auth| auth.with_team_access(team_entry.clone()));
                 handler = handler.with_issue_enrollment_token(
                     local_signer,
                     cluster_grpc_auth,

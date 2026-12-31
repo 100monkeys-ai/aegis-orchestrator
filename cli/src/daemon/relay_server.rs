@@ -505,20 +505,29 @@ pub(crate) fn build_relay_cluster(
         _ => None,
     };
     // ADR-111: a team owner or member issues enrollment tokens in the team
-    // tenant the core forwards, not silently in their own.
-    let cluster_grpc_auth =
-        cluster_grpc_auth.map(|auth| {
-            auth.with_team_access(
-            Arc::new(aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
-                pool.clone(),
+    // tenant the core forwards, not silently in their own. The relay hears
+    // no team event of the core's, so it remembers no membership or status;
+    // the core audited the switch, so nothing listens on this bus.
+    let team_entry =
+        aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState {
+            team_repo: Some(Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                    pool.clone(),
+                ),
             )),
-            Arc::new(
+            membership_repo: Some(Arc::new(
                 aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(
                     pool.clone(),
                 ),
+            )),
+            event_bus: Arc::new(EventBus::new(16)),
+            team_access: Arc::new(
+                aegis_orchestrator_core::application::request_context_cache::TeamAccessCache::new(
+                    std::time::Duration::ZERO,
+                ),
             ),
-        )
-        });
+        };
+    let cluster_grpc_auth = cluster_grpc_auth.map(|auth| auth.with_team_access(team_entry));
     handler = handler.with_issue_enrollment_token(
         local_signer,
         cluster_grpc_auth,

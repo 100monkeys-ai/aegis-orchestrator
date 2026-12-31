@@ -184,7 +184,7 @@ impl IntoResponse for ColonyRefusal {
 
 /// Why a request to `method` `path` outside the recovery allowlist may not
 /// act in the team colony `tenant_id`; `None` when it may.
-async fn colony_refusal(
+pub(crate) async fn colony_refusal(
     state: &TenantMiddlewareState,
     method: &Method,
     path: &str,
@@ -279,7 +279,7 @@ impl IntoResponse for TeamSwitchRefusal {
 /// from `base_tenant`. Anything else is refused, never served in the
 /// caller's own tenant.
 ///
-/// Read only through [`consumer_team_tenant`], which adds the colony
+/// Read only through [`team_tenant`], which adds the colony
 /// suspension gate.
 async fn consumer_team_switch(
     state: &TenantMiddlewareState,
@@ -396,7 +396,8 @@ impl IntoResponse for TeamTenantRefusal {
 ///
 /// The one decision for every route that honours the header: this
 /// middleware, and `/v1/seal/attest` and `/v1/seal/tools`, which are exempt
-/// from it and resolve the caller themselves.
+/// from it and resolve the caller themselves. gRPC makes the same one by
+/// [`grpc_team_tenant`].
 pub async fn consumer_team_tenant(
     state: &TenantMiddlewareState,
     identity: &UserIdentity,
@@ -405,10 +406,54 @@ pub async fn consumer_team_tenant(
     method: &Method,
     path: &str,
 ) -> Result<TenantId, TeamTenantRefusal> {
-    let target_tenant =
-        consumer_team_switch(state, identity, base_tenant, requested, "X-Tenant-Id")
-            .await
-            .map_err(TeamTenantRefusal::Switch)?;
+    team_tenant(
+        state,
+        identity,
+        base_tenant,
+        requested,
+        "X-Tenant-Id",
+        method,
+        path,
+    )
+    .await
+}
+
+/// [`consumer_team_tenant`] for a gRPC call of `grpc_method` naming
+/// `requested` in its `x-aegis-tenant` metadata. No gRPC method is in the
+/// recovery allowlist, so a suspended team is closed to every one.
+pub async fn grpc_team_tenant(
+    state: &TenantMiddlewareState,
+    identity: &UserIdentity,
+    requested: &str,
+    grpc_method: &str,
+) -> Result<TenantId, TeamTenantRefusal> {
+    let base_tenant = derive_tenant_id(identity);
+    team_tenant(
+        state,
+        identity,
+        &base_tenant,
+        requested,
+        "x-aegis-tenant",
+        &Method::POST,
+        grpc_method,
+    )
+    .await
+}
+
+/// The one way a person's request enters a team: the switch, then the
+/// suspension gate. `via` is what named the team, for the audit event.
+async fn team_tenant(
+    state: &TenantMiddlewareState,
+    identity: &UserIdentity,
+    base_tenant: &TenantId,
+    requested: &str,
+    via: &str,
+    method: &Method,
+    path: &str,
+) -> Result<TenantId, TeamTenantRefusal> {
+    let target_tenant = consumer_team_switch(state, identity, base_tenant, requested, via)
+        .await
+        .map_err(TeamTenantRefusal::Switch)?;
     if let Some(refusal) = colony_refusal(state, method, path, &target_tenant).await {
         return Err(TeamTenantRefusal::Colony(refusal));
     }
@@ -1640,6 +1685,33 @@ pub(crate) mod tests {
         let (status, body) = call(app, req).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, "u-some-tenant");
+    }
+
+    /// aegis-architecture ITEM-344: a request enters a team by
+    /// [`consumer_team_tenant`] or [`key_workspace_tenant`], which hold it to
+    /// the team's suspension. A way in that asks for the membership itself
+    /// would miss that, so no other file of the presentation layer does.
+    #[test]
+    fn no_other_way_into_a_team_reads_a_membership() {
+        fn read(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    read(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && std::fs::read_to_string(&path)
+                        .unwrap()
+                        .contains(concat!(".is_active_", "member("))
+                {
+                    found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        let presentation =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/presentation");
+        let mut found = Vec::new();
+        read(&presentation, &mut found);
+        assert_eq!(found, ["tenant_middleware.rs"]);
     }
 
     // ----- ADR-111 Phase 4 colony suspension gate -----
