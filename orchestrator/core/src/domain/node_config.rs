@@ -1581,7 +1581,8 @@ pub struct CortexConfig {
     /// API key for the 100monkeys Cortex service (Zaru SaaS).
     /// When set, every outbound Cortex RPC includes `Authorization: Bearer <key>`.
     /// Omit for self-hosted deployments.
-    /// Example: `"env:CORTEX_API_KEY"`
+    /// Example: `"env:CORTEX_API_KEY"`, or `"secret:<engine>/<path>#<field>"`,
+    /// read from the secret store at startup.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<SensitiveString>,
 }

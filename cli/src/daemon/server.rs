@@ -2296,12 +2296,30 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .as_ref()
         .and_then(|c| c.grpc_url.as_ref())
         .and_then(|url| resolve_env_value(url.expose()).ok());
-    let cortex_api_key: Option<String> = config
+    let configured_cortex_key = config
         .spec
         .cortex
         .as_ref()
-        .and_then(|c| c.api_key.as_ref())
-        .and_then(|k| resolve_env_value(k.expose()).ok());
+        .and_then(|c| c.api_key.as_ref());
+    let cortex_api_key: Option<String> = match configured_cortex_key {
+        Some(key) => secrets_manager
+            .resolve_config_value(
+                key.expose(),
+                &aegis_orchestrator_core::domain::secrets::AccessContext::system(
+                    "aegis-orchestrator",
+                ),
+            )
+            .await
+            .inspect_err(|e| {
+                tracing::warn!(
+                    error = %e,
+                    "spec.cortex.api_key could not be resolved; Cortex is called without a key"
+                );
+            })
+            .ok()
+            .map(|key| key.expose().to_string()),
+        None => None,
+    };
     let cortex_client: Option<
         std::sync::Arc<aegis_orchestrator_core::infrastructure::CortexGrpcClient>,
     > = match cortex_grpc_url {

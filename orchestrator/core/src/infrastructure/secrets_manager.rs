@@ -1519,6 +1519,26 @@ impl SecretsManager {
             .await
     }
 
+    /// Resolve a node configuration value: `env:NAME` reads the variable,
+    /// `secret:<engine>/<path>#<field>` reads the store (without `#<field>`,
+    /// the secret's one value) and anything else is a literal.
+    pub async fn resolve_config_value(
+        &self,
+        raw: &str,
+        context: &AccessContext,
+    ) -> Result<SensitiveString, SecretsError> {
+        if raw.starts_with("secret:") {
+            let reference = CredentialRef {
+                store_type: CredentialStoreType::SecretStore,
+                key: raw.to_string(),
+            };
+            return self.resolve_credential(&reference, context).await;
+        }
+        resolve_env_value(raw)
+            .map(SensitiveString::new)
+            .map_err(|e| SecretsError::CredentialResolutionError(e.to_string()))
+    }
+
     /// Resolve a [`CredentialRef`] to its sensitive value.
     ///
     /// Dispatches to the appropriate backend:

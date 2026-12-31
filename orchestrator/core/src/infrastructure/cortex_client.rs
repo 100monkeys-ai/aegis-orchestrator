@@ -759,10 +759,8 @@ pub(crate) mod cortex_bearer_tests {
         );
     }
 
-    /// A call from the Cortex client carries the API key, exactly as
-    /// configured, as its bearer token.
-    #[tokio::test]
-    async fn cortex_client_sends_the_api_key_as_configured() {
+    /// The `authorization` value a call of a client given `api_key` carries.
+    async fn authorization_sent(api_key: Option<String>) -> Option<String> {
         use crate::infrastructure::aegis_cortex_proto::cortex_service_server::CortexServiceServer;
         let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -778,21 +776,97 @@ pub(crate) mod cortex_bearer_tests {
                 .serve_with_incoming(incoming)
                 .await;
         });
-        let client = CortexGrpcClient::new(
-            format!("http://{addr}"),
-            Some("Mk7-cortex-bearer-marker".to_string()),
-        )
-        .expect("a well-formed address");
+        let client = CortexGrpcClient::new(format!("http://{addr}"), api_key)
+            .expect("a well-formed address");
 
         client
             .query_patterns(QueryPatternsRequest::default())
             .await
             .expect("served");
 
+        let sent = seen.lock().unwrap().clone();
+        sent
+    }
+
+    /// A call from the Cortex client carries the API key, exactly as
+    /// configured, as its bearer token.
+    #[tokio::test]
+    async fn cortex_client_sends_the_api_key_as_configured() {
+        let sent = authorization_sent(Some("Mk7-cortex-bearer-marker".to_string())).await;
         assert_eq!(
-            seen.lock().unwrap().clone().as_deref(),
+            sent.as_deref(),
             Some("Bearer Mk7-cortex-bearer-marker"),
             "the Cortex client presented a different bearer token than the key configured"
         );
+    }
+
+    /// `spec.cortex.api_key` as the daemon resolves it at startup: a literal,
+    /// `env:NAME` or `secret:<engine>/<path>#<field>` (ADR-086). The client
+    /// presents the value the reference names, never the reference.
+    #[tokio::test]
+    async fn the_configured_reference_is_resolved_before_it_is_sent() {
+        use crate::domain::secrets::{AccessContext, SecretStore, SensitiveString};
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+
+        let store = std::sync::Arc::new(TestSecretStore::new());
+        store
+            .write(
+                "kv",
+                "cortex/api-key",
+                std::collections::HashMap::from([(
+                    "value".to_string(),
+                    SensitiveString::new("Mk7-from-the-store"),
+                )]),
+            )
+            .await
+            .expect("stored");
+        let secrets = SecretsManager::from_store(
+            store,
+            std::sync::Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+        );
+        std::env::set_var("AEGIS_TEST_CORTEX_KEY_ITEM_131", "Mk7-from-the-variable");
+
+        for (configured, key) in [
+            ("Mk7-literal", "Mk7-literal"),
+            (
+                "env:AEGIS_TEST_CORTEX_KEY_ITEM_131",
+                "Mk7-from-the-variable",
+            ),
+            ("secret:kv/cortex/api-key#value", "Mk7-from-the-store"),
+            ("secret:kv/cortex/api-key", "Mk7-from-the-store"),
+        ] {
+            let resolved = secrets
+                .resolve_config_value(configured, &AccessContext::system("test"))
+                .await
+                .unwrap_or_else(|e| panic!("{configured} did not resolve: {e}"));
+            assert_eq!(
+                authorization_sent(Some(resolved.expose().to_string())).await,
+                Some(format!("Bearer {key}")),
+                "configured as {configured}"
+            );
+        }
+        std::env::remove_var("AEGIS_TEST_CORTEX_KEY_ITEM_131");
+    }
+
+    /// A reference to nothing is an error, never a key.
+    #[tokio::test]
+    async fn a_reference_that_names_nothing_is_an_error() {
+        use crate::domain::secrets::AccessContext;
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+
+        let secrets = SecretsManager::from_store(
+            std::sync::Arc::new(TestSecretStore::new()),
+            std::sync::Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+        );
+        for configured in [
+            "env:AEGIS_TEST_CORTEX_KEY_NEVER_SET",
+            "secret:kv/cortex/absent#value",
+            "secret:no-engine",
+        ] {
+            let resolved = secrets
+                .resolve_config_value(configured, &AccessContext::system("test"))
+                .await;
+            assert!(resolved.is_err(), "{configured} resolved to a value");
+        }
     }
 }
