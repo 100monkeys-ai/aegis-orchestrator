@@ -87,6 +87,11 @@ pub struct RunContainerStepOutput {
     /// The paths the engine read out of the container, for the plan's
     /// collect requests in order.
     pub collected: Vec<Vec<crate::domain::runtime::CollectedArchive>>,
+    /// What the network layer carried and refused for the step's container
+    /// (AEGIS ADR-169 D11), with no refused name that holds one of the
+    /// step's secret values. Empty for a step of no run, and where the
+    /// node's networks say nothing of it.
+    pub network: crate::domain::network_event::NetworkSummary,
 }
 
 /// Use case: run a single `ContainerRun` workflow state, applying retry logic.
@@ -2256,13 +2261,15 @@ impl RunContainerStepUseCase {
             output.stdout = scrub(&output.stdout, &secrets);
             output.stderr = scrub(&output.stderr, &secrets);
         }
-        // AEGIS ADR-169 D11: a failing step says in its own output what the
-        // network layer refused its container.
-        let refused = match (output.exit_code, identity.1, self.networks.get()) {
-            (code, Some(run), Some(networks)) if code != 0 => {
-                networks.step_summary(run, &place).await.said(&secrets)
-            }
-            _ => None,
+        // AEGIS ADR-169 D11: a step's result carries what the network layer
+        // carried and refused its container, and a failing step says in its
+        // own output what it was refused.
+        if let (Some(run), Some(networks)) = (identity.1, self.networks.get()) {
+            output.network = networks.step_summary(run, &place).await.shown(&secrets);
+        }
+        let refused = match output.exit_code {
+            0 => None,
+            _ => output.network.said(&secrets),
         };
         if let Some(refused) = refused {
             if !output.stderr.is_empty() && !output.stderr.ends_with('\n') {
@@ -2904,6 +2911,7 @@ impl RunContainerStepUseCase {
                         attempts: attempt,
                         files: Default::default(),
                         collected: result.collected,
+                        network: Default::default(),
                     });
                 }
                 Err(e) if attempt < max_attempts => {
@@ -4712,9 +4720,29 @@ spec:
             _endpoint: &crate::domain::runtime::RunEndpoint,
         ) -> crate::domain::network_event::NetworkSummary {
             let mut summary = crate::domain::network_event::NetworkSummary::default();
+            summary.allow();
             summary.deny(Some("registry.example.org"), Some(443));
             summary
         }
+    }
+
+    /// AEGIS ADR-169 D11: a step's output carries what the network layer
+    /// carried and refused its container, whether the step failed or not; a
+    /// step that passed keeps what it printed.
+    #[tokio::test]
+    async fn a_steps_output_carries_what_the_network_layer_carried_and_refused() {
+        let passing = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "build".to_string(),
+            vec![StubOutcome::Success(ok_result(0))],
+        )]));
+        let refused = RunContainerStepUseCase::new(passing);
+        refused.set_step_networks(Arc::new(RefusingNetwork));
+        let output = refused.run(make_input("build")).await.unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert!(!output.stderr.contains("[aegis]"), "{}", output.stderr);
+        assert_eq!(output.network.allowed, 1);
+        assert_eq!(output.network.denied, ["registry.example.org:443"]);
+        assert_eq!(output.network.denied_further, 0);
     }
 
     /// AEGIS ADR-169 D11: a failing step shows in its own output what the

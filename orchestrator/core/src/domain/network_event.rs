@@ -176,38 +176,49 @@ impl NetworkSummary {
         }
     }
 
-    /// The line a container's output ends with when it was refused
-    /// anything; `None` when it was refused nothing. A refused name that
-    /// holds the value of one of `secrets` is not shown: a container can
-    /// put a secret it was given into a name it asks for.
-    pub fn said(&self, secrets: &HashMap<SecretRef, String>) -> Option<String> {
-        if self.denied.is_empty() {
-            return None;
-        }
+    /// The summary as a container's result and output show it. A refused
+    /// name that holds the value of one of `secrets` is not shown: a
+    /// container can put a secret it was given into a name it asks for.
+    pub fn shown(&self, secrets: &HashMap<SecretRef, String>) -> NetworkSummary {
         let holds_a_secret = |entry: &str| {
             let entry = entry.to_ascii_lowercase();
             secrets
                 .values()
                 .any(|value| !value.is_empty() && entry.contains(&value.to_ascii_lowercase()))
         };
-        let mut names: Vec<&str> = Vec::new();
+        let mut denied: Vec<String> = Vec::new();
         for entry in &self.denied {
             let name = if holds_a_secret(entry) {
                 "(a name that holds a secret)"
             } else {
                 entry.as_str()
             };
-            if !names.contains(&name) {
-                names.push(name);
+            if !denied.iter().any(|shown| shown == name) {
+                denied.push(name.to_string());
             }
         }
-        let more = match self.denied_further {
+        NetworkSummary {
+            allowed: self.allowed,
+            denied,
+            denied_further: self.denied_further,
+        }
+    }
+
+    /// The line a container's output ends with when it was refused
+    /// anything; `None` when it was refused nothing. It names what
+    /// [`Self::shown`] does.
+    pub fn said(&self, secrets: &HashMap<SecretRef, String>) -> Option<String> {
+        if self.denied.is_empty() {
+            return None;
+        }
+        let shown = self.shown(secrets);
+        let more = match shown.denied_further {
             0 => String::new(),
             further => format!(" and {further} more"),
         };
         Some(format!(
             "[aegis] The network layer refused this container: {}{more}.\n",
-            names.join(", ")
+            shown.denied.join(", ")
         ))
     }
 }
@@ -264,5 +275,21 @@ mod tests {
             "[aegis] The network layer refused this container: \
              (a name that holds a secret), example.org:443.\n"
         );
+    }
+
+    #[test]
+    fn what_a_result_shows_holds_no_refused_name_with_a_secret_in_it() {
+        let secret = SecretRef::parse("deploy/key#token").unwrap();
+        let secrets = HashMap::from([(secret, "T0kenValue".to_string())]);
+        let mut summary = NetworkSummary::default();
+        summary.allow();
+        summary.deny(Some("t0kenvalue.example.org"), None);
+        summary.deny(Some("a.t0kenvalue.example.org"), Some(443));
+        summary.deny(Some("example.org"), Some(443));
+        let shown = summary.shown(&secrets);
+        assert_eq!(shown.allowed, 1);
+        assert_eq!(shown.denied, ["(a name that holds a secret)", "example.org:443"]);
+        assert_eq!(shown.denied_further, 0);
+        assert_eq!(summary.shown(&HashMap::new()), summary);
     }
 }
