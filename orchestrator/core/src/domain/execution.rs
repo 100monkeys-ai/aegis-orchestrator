@@ -172,8 +172,9 @@ pub struct Execution {
     #[serde(default = "default_container_gid")]
     pub container_gid: u32,
 
-    /// Security context name governing tool access for this execution (ADR-083).
-    #[serde(default = "default_security_context_name")]
+    /// Security context name governing tool access for this execution
+    /// (ADR-083): set when the execution is created and never changed after
+    /// it is stored. It has no default.
     pub security_context_name: String,
 
     /// The `sub` claim of the user who initiated this execution, if available.
@@ -216,10 +217,6 @@ fn default_container_uid() -> u32 {
 
 fn default_container_gid() -> u32 {
     1000
-}
-
-fn default_security_context_name() -> String {
-    "aegis-system-operator".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

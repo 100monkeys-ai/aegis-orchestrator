@@ -172,6 +172,36 @@ fn new_child_inherits_tenant_id() {
     assert_eq!(child.tenant_id, parent.tenant_id);
 }
 
+/// A child has the security context of its parent, whatever that is
+/// (ADR-083 §3).
+#[test]
+fn new_child_has_its_parents_security_context() {
+    let parent = Execution::new(
+        AgentId::new(),
+        make_input("test task"),
+        5,
+        "zaru-free".to_string(),
+    );
+    let child = Execution::new_child(AgentId::new(), make_input("child task"), 3, &parent).unwrap();
+    assert_eq!(child.security_context_name, "zaru-free");
+}
+
+/// An execution read without a security context is an error, never one in a
+/// default context (ADR-083 §1).
+#[test]
+fn an_execution_without_a_security_context_does_not_read() {
+    let mut json = serde_json::to_value(make_execution(5)).unwrap();
+    serde_json::from_value::<Execution>(json.clone()).expect("a whole execution reads");
+    json.as_object_mut()
+        .unwrap()
+        .remove("security_context_name")
+        .expect("the context is written");
+    let error = serde_json::from_value::<Execution>(json)
+        .expect_err("no context, no execution")
+        .to_string();
+    assert!(error.contains("security_context_name"), "{error}");
+}
+
 #[test]
 fn new_child_starts_pending() {
     let parent = make_execution(5);

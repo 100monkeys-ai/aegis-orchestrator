@@ -161,6 +161,37 @@ async fn an_executions_recorded_kind_round_trips_and_a_row_without_one_reads_non
     db.drop().await;
 }
 
+/// A run keeps the security context it was created with: a later save of it
+/// under another name writes the rest and leaves the context (ADR-083 §1).
+#[tokio::test]
+async fn a_later_save_leaves_an_executions_security_context() {
+    let Some(db) = Db::new().await else { return };
+    let tenant = TenantId::new("callerkind-tenant").unwrap();
+    let repo = PostgresExecutionRepository::new(db.pool.clone());
+
+    let mut run = run_of(&db.pool, &tenant, None).await;
+    run.security_context_name = "zaru-free".to_string();
+    repo.save_for_tenant(&tenant, &run).await.unwrap();
+
+    run.security_context_name = "aegis-system-operator".to_string();
+    run.initiating_user_sub = Some("another-sub".to_string());
+    repo.save_for_tenant(&tenant, &run).await.unwrap();
+
+    let read = repo
+        .find_by_id_for_tenant(&tenant, run.id)
+        .await
+        .unwrap()
+        .expect("the run is stored");
+    assert_eq!(read.security_context_name, "zaru-free");
+    assert_eq!(
+        read.initiating_user_sub.as_deref(),
+        Some("another-sub"),
+        "the second save was written"
+    );
+
+    db.drop().await;
+}
+
 fn context() -> SecurityContext {
     SecurityContext {
         name: "aegis-system-operator".to_string(),

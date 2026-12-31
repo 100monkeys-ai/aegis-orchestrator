@@ -95,6 +95,8 @@ const SAVE_INSERT: &str = r#"
 
 /// The status, the error and the time of an end already written stay: a save
 /// of a copy read before the run ended changes none of them.
+/// What a later save writes. The security context is not in it: a run keeps
+/// the one it was created with (ADR-083 §1).
 const SAVE_UPDATE: &str = r#"
             ON CONFLICT (id) DO UPDATE SET
                 status = CASE WHEN executions.status IN ('pending', 'running')
@@ -109,7 +111,6 @@ const SAVE_UPDATE: &str = r#"
                 completed_at = CASE WHEN executions.status IN ('pending', 'running')
                     THEN EXCLUDED.completed_at ELSE executions.completed_at END,
                 parent_execution_id = EXCLUDED.parent_execution_id,
-                security_context_name = EXCLUDED.security_context_name,
                 initiating_user_sub = EXCLUDED.initiating_user_sub,
                 timeout_seconds = EXCLUDED.timeout_seconds,
                 initiating_user_kind = EXCLUDED.initiating_user_kind,
