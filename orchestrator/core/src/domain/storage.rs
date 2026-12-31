@@ -294,8 +294,9 @@ pub trait StorageProvider: Send + Sync {
     /// * `path` - Remote directory path
     ///
     /// # Returns
-    /// * `Ok(Vec<DirEntry>)` - Directory entries
-    /// * `Err(StorageError)` if readdir failed
+    /// * `Ok(Vec<DirEntry>)` - All of the directory's entries, never a part
+    /// * `Err(StorageError)` if readdir failed, or the directory is too long to
+    ///   be listed whole ([`StorageError::TooManyEntries`])
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError>;
 
     /// Create a new file
@@ -488,6 +489,11 @@ pub enum StorageError {
     /// A path opened for reading as a file is a directory.
     #[error("Is a directory: {0}")]
     IsDirectory(String),
+
+    /// A directory holds more entries than one listing may, the number it
+    /// carries. It is refused, never listed in part.
+    #[error("Directory too long to list: it holds more than {0} entries; keep them in several directories")]
+    TooManyEntries(usize),
 
     #[error("IO error: {0}")]
     IoError(String),

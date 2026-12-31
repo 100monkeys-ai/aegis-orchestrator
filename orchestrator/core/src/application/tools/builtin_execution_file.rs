@@ -240,10 +240,11 @@ pub async fn invoke_execution_file_tool(
                 "message": "file exceeds the maximum allowed size",
             })))
         }
-        // A refusal of a write; a read is never held to the quota, so these
-        // are answered as the storage failure they would be.
+        // A refusal of a write or of a listing; the read of a file meets
+        // neither, so these are answered as the storage failure they would be.
         Err(
             e @ (FileOperationsError::QuotaExceeded { .. }
+            | FileOperationsError::FolderTooLong { .. }
             | FileOperationsError::UsageUnreadable(_)),
         ) => {
             warn!(execution_id = ?execution_id, volume_id = ?volume_id, path, error = %e, "aegis.execution.file: storage refusal");

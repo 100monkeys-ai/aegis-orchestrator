@@ -49,6 +49,12 @@ pub(crate) fn fsal_refusal(
                 format!("Invalid tool arguments: '{path_arg}' is not a valid path in a volume.");
             (sentence.clone(), CallerAnswer::InvalidArguments(sentence))
         }
+        FsalError::Storage(StorageError::TooManyEntries(limit)) => {
+            let sentence = format!(
+                "'{path_arg}' holds more than {limit} files and folders, too many to list: delete some of them, or keep them in several folders."
+            );
+            (sentence.clone(), CallerAnswer::InvalidArguments(sentence))
+        }
         FsalError::QuotaExceeded { .. }
         | FsalError::Storage(StorageError::QuotaExceeded { .. }) => {
             let sentence = "Quota exceeded: the volume is full.".to_string();
@@ -1925,6 +1931,11 @@ mod tests {
                 }),
                 422,
                 "Quota exceeded: the volume is full.",
+            ),
+            (
+                FsalError::Storage(StorageError::TooManyEntries(100_000)),
+                422,
+                "'/workspace/f' holds more than 100000 files and folders, too many to list: delete some of them, or keep them in several folders.",
             ),
             (
                 FsalError::PolicyViolation(storage.to_string()),

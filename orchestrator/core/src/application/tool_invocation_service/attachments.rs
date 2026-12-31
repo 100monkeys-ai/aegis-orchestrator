@@ -190,10 +190,11 @@ pub async fn invoke_aegis_attachment_read_tool(
                 "message": "file exceeds the maximum allowed size",
             })))
         }
-        // A refusal of a write; a read is never held to the quota, so these
-        // are answered as the storage failure they would be.
+        // A refusal of a write or of a listing; the read of a file meets
+        // neither, so these are answered as the storage failure they would be.
         Err(
             e @ (FileOperationsError::QuotaExceeded { .. }
+            | FileOperationsError::FolderTooLong { .. }
             | FileOperationsError::UsageUnreadable(_)),
         ) => {
             warn!(%volume_id, path, error = %e, "aegis.attachment.read: storage refusal");

@@ -82,6 +82,23 @@ const READ_TRIES: usize = 4;
 const READ_FIRST_WAIT: Duration = Duration::from_millis(100);
 const READ_ASKED_AGAIN_WITHIN: Duration = Duration::from_secs(10);
 
+/// The most entries one directory is listed with. The listing is whole in
+/// memory, so a longer directory is refused; it is never listed in part.
+///
+/// The sum, for names of 255 bytes, the longest a mount takes: an entry is
+/// 32 bytes in a vector that may have doubled (64), its name 255 and the
+/// allocator's share 16, so 335 bytes. A listing is held twice at most, by
+/// its reader and by the metadata cache's copy or the write-back queue's
+/// names: 670 bytes an entry, 67 MB for 100,000. Names of 20 bytes make it
+/// 20 MB.
+const LISTING_MAX_ENTRIES: usize = 100_000;
+
+/// Entries asked of the filer for each page of a directory's listing. The
+/// filer sends each entry whole, a small file's content with it (up to
+/// about 6 KB of JSON for a file of 4 KB), so a page is about 6 MB; the
+/// filer's own page of 100,000 would be 600 MB.
+const LISTING_PAGE_LIMIT: usize = 1000;
+
 /// Why a page of a listing could not be read.
 struct PageError {
     why: String,
@@ -409,6 +426,66 @@ impl SeaweedFSAdapter {
             .map_err(|e| passing(format!("the listing of {dir} could not be read: {e}")))?;
         serde_json::from_slice(&body)
             .map_err(|e| lasting(format!("the listing of {dir} could not be decoded: {e}")))
+    }
+
+    /// What `keep` makes of every entry of the directory at `path`, read page
+    /// after page while the filer says that there is more. An error when a
+    /// page cannot be read, or when the directory holds more than
+    /// `max_entries`, never a part that looks whole (ITEM-481).
+    async fn whole_listing<T>(
+        &self,
+        path: &str,
+        max_entries: usize,
+        keep: fn(DirectoryEntry) -> Option<T>,
+    ) -> Result<Vec<T>, StorageError> {
+        let url = self.build_url(path)?;
+        let mut kept = Vec::new();
+        let mut seen: usize = 0;
+        let mut after: Option<String> = None;
+        loop {
+            let mut query = vec![("limit", LISTING_PAGE_LIMIT.to_string())];
+            if let Some(after) = &after {
+                query.push(("lastFileName", after.clone()));
+            }
+            let (status, body) = self
+                .read_answer(path, SEAWEEDFS_MAX_RESPONSE_BYTES, || {
+                    self.client
+                        .get(&url)
+                        .header("Accept", "application/json")
+                        .query(&query)
+                })
+                .await?;
+            match status {
+                StatusCode::OK => {}
+                StatusCode::NOT_FOUND => return Err(StorageError::NotFound(path.to_string())),
+                status => {
+                    return Err(StorageError::Unknown(format!(
+                        "Failed to list {path}: HTTP {status}"
+                    )))
+                }
+            }
+            let mut page: DirectoryListing = serde_json::from_slice(&body)?;
+            drop(body);
+            let more = page.should_display_load_more;
+            let last = std::mem::take(&mut page.last_file_name);
+            let entries = page.into_entries();
+            let page_was_empty = entries.is_empty();
+            seen += entries.len();
+            if seen > max_entries {
+                return Err(StorageError::TooManyEntries(max_entries));
+            }
+            kept.extend(entries.into_iter().filter_map(keep));
+
+            if !more {
+                return Ok(kept);
+            }
+            if page_was_empty || last.is_empty() || after.as_ref() == Some(&last) {
+                return Err(StorageError::Unknown(format!(
+                    "the listing of {path} asked for another page after {last:?} and named no new last entry"
+                )));
+            }
+            after = Some(last);
+        }
     }
 
     /// The whole content of the file at `url`, for a write that splices
@@ -844,42 +921,10 @@ impl StorageProvider for SeaweedFSAdapter {
             ));
         }
 
-        let url = self.build_url(path)?;
-
-        let response = self
-            .client
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await?;
-
-        match response.status() {
-            StatusCode::OK => {
-                let listing: DirectoryListing = response
-                    .json()
-                    .await
-                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
-
-                let dirs = listing
-                    .into_entries()
-                    .into_iter()
-                    .filter(DirectoryEntry::is_directory)
-                    .map(|e| e.full_path)
-                    .collect();
-
-                Ok(dirs)
-            }
-            StatusCode::NOT_FOUND => Err(StorageError::NotFound(path.to_string())),
-            status => {
-                let error_msg = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|_| format!("HTTP {status}"));
-                Err(StorageError::Unknown(format!(
-                    "Failed to list directories in {path}: {error_msg}"
-                )))
-            }
-        }
+        self.whole_listing(path, LISTING_MAX_ENTRIES, |e| {
+            e.is_directory().then_some(e.full_path)
+        })
+        .await
     }
 
     // --- POSIX File Operations (ADR-036) ---
@@ -1156,39 +1201,17 @@ impl StorageProvider for SeaweedFSAdapter {
 
 impl SeaweedFSAdapter {
     async fn filer_readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
-        let url = self.build_url(path)?;
-
-        let (status, body) = self
-            .read_answer(path, SEAWEEDFS_MAX_RESPONSE_BYTES, || {
-                self.client.get(&url).header("Accept", "application/json")
+        self.whole_listing(path, LISTING_MAX_ENTRIES, |e| {
+            Some(DirEntry {
+                name: e.name().to_string(),
+                file_type: if e.is_directory() {
+                    FileType::Directory
+                } else {
+                    FileType::File
+                },
             })
-            .await?;
-
-        match status {
-            StatusCode::OK => {
-                let listing: DirectoryListing = serde_json::from_slice(&body)
-                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
-
-                let entries = listing
-                    .into_entries()
-                    .iter()
-                    .map(|e| DirEntry {
-                        name: e.name().to_string(),
-                        file_type: if e.is_directory() {
-                            FileType::Directory
-                        } else {
-                            FileType::File
-                        },
-                    })
-                    .collect();
-
-                Ok(entries)
-            }
-            StatusCode::NOT_FOUND => Err(StorageError::NotFound(path.to_string())),
-            status => Err(StorageError::Unknown(format!(
-                "Failed to readdir {path}: HTTP {status}"
-            ))),
-        }
+        })
+        .await
     }
 
     async fn filer_create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
@@ -1720,6 +1743,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let _mock = server
             .mock("GET", "/tenant/vol")
+            .match_query(mockito::Matcher::Exact("limit=1000".into()))
             .match_header("accept", "application/json")
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -1741,6 +1765,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let _mock = server
             .mock("GET", "/tenant/vol")
+            .match_query(mockito::Matcher::Exact("limit=1000".into()))
             .match_header("accept", "application/json")
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -2329,6 +2354,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         server
             .mock("GET", path)
+            .match_query(mockito::Matcher::Exact("limit=1000".into()))
             .match_header("accept", "application/json")
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -2514,6 +2540,128 @@ mod tests {
             vec!["/tenant/vol/repo/.git/hooks".to_string()],
             "the directories were not those whose Mode carries ModeDir"
         );
+    }
+
+    /// A filer that holds `/tenant/vol` in two pages: "a.txt" and "b.txt",
+    /// then what `second` answers for the page after "b.txt".
+    async fn filer_with_two_pages(
+        (status, body): (usize, String),
+    ) -> (mockito::ServerGuard, mockito::Mock) {
+        let mut server = mockito::Server::new_async().await;
+        let entries = [("a.txt", Some(1)), ("b.txt", Some(2))];
+        server
+            .mock("GET", "/tenant/vol")
+            .match_query(mockito::Matcher::Exact("limit=1000".into()))
+            .match_header("accept", "application/json")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(usage_listing("/tenant/vol", &entries, "b.txt", true))
+            .create_async()
+            .await;
+        let second = server
+            .mock("GET", "/tenant/vol")
+            .match_query(mockito::Matcher::UrlEncoded(
+                "lastFileName".into(),
+                "b.txt".into(),
+            ))
+            .match_header("accept", "application/json")
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await;
+        (server, second)
+    }
+
+    /// ITEM-481: the listing of a directory longer than one page of the filer
+    /// ended with its first page, and nothing said so.
+    #[tokio::test]
+    async fn a_directory_of_two_pages_is_listed_whole() {
+        let last_page = || {
+            let entries = [("c", None), ("d.txt", Some(4))];
+            (200, usage_listing("/tenant/vol", &entries, "d.txt", false))
+        };
+
+        let (server, second) = filer_with_two_pages(last_page()).await;
+        let entries = SeaweedFSAdapter::new(server.url())
+            .readdir("/tenant/vol")
+            .await
+            .expect("both pages are read");
+        let listed: Vec<(&str, FileType)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.file_type))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("a.txt", FileType::File),
+                ("b.txt", FileType::File),
+                ("c", FileType::Directory),
+                ("d.txt", FileType::File),
+            ]
+        );
+        second.assert_async().await;
+
+        let (server, second) = filer_with_two_pages(last_page()).await;
+        let directories = SeaweedFSAdapter::new(server.url())
+            .list_directories("/tenant/vol")
+            .await;
+        assert_eq!(directories, Ok(vec!["/tenant/vol/c".to_string()]));
+        second.assert_async().await;
+    }
+
+    /// A directory whose second page cannot be read is an error, never its
+    /// first page alone (ITEM-481).
+    #[tokio::test]
+    async fn a_directory_whose_second_page_fails_is_not_listed_in_part() {
+        for second in [
+            (403, "refused".to_string()),
+            (200, "not a listing".to_string()),
+            // A page that names no new last entry would be asked for again
+            // without end.
+            (
+                200,
+                usage_listing("/tenant/vol", &[("b.txt", Some(2))], "b.txt", true),
+            ),
+            // The filer says that there is more and sends nothing.
+            (200, usage_listing("/tenant/vol", &[], "", true)),
+        ] {
+            let (server, _second) = filer_with_two_pages(second).await;
+
+            let listed = SeaweedFSAdapter::new(server.url())
+                .readdir("/tenant/vol")
+                .await
+                .map(|entries| entries.len());
+
+            assert!(listed.is_err(), "listed {listed:?} entries");
+        }
+    }
+
+    /// A directory past the bound is refused, not cut (ITEM-481).
+    #[tokio::test]
+    async fn a_directory_past_the_bound_is_refused() {
+        for (max_entries, listed) in [(3, Ok(3)), (2, Err(StorageError::TooManyEntries(2)))] {
+            let last_page = usage_listing("/tenant/vol", &[("c.txt", Some(3))], "c.txt", false);
+            let (server, _second) = filer_with_two_pages((200, last_page)).await;
+
+            let names = SeaweedFSAdapter::new(server.url())
+                .whole_listing("/tenant/vol", max_entries, |e| Some(e.full_path))
+                .await;
+
+            assert_eq!(names.map(|names| names.len()), listed);
+        }
+    }
+
+    /// The longest listing stays within 100 MB: every name 255 bytes long,
+    /// each entry held twice (ITEM-481).
+    #[test]
+    fn the_longest_listing_stays_within_a_hundred_megabytes() {
+        // The vector that grew by doubling, the name, the allocator's share.
+        let entry = 2 * std::mem::size_of::<DirEntry>() + 255 + 16;
+        let listing = 2 * entry * LISTING_MAX_ENTRIES;
+
+        assert!(listing <= 100_000_000, "{listing} bytes");
     }
 
     /// An empty directory's listing: the filer writes `"Entries":null` (its
@@ -3295,7 +3443,7 @@ mod tests {
     ) -> mockito::Mock {
         server
             .mock("GET", path)
-            .match_query(mockito::Matcher::Missing)
+            .match_query(mockito::Matcher::Exact("limit=1000".into()))
             .match_header("accept", "application/json")
             .with_status(200)
             .with_header("content-type", "application/json")

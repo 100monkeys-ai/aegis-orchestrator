@@ -65,6 +65,8 @@ pub const CHUNK_SIZE: usize = 8 * 1024 * 1024;
 pub const UPLOADS_AT_ONCE: usize = 16;
 /// A queue whose oldest change is this old is due.
 pub const MAX_AGE: Duration = Duration::from_secs(2);
+/// A directory storage could not list is not listed again for this long.
+pub const UNLISTED_FOR: Duration = Duration::from_secs(30);
 /// A queue holding this many changes is due.
 pub const MAX_MUTATIONS: usize = 4096;
 /// A queue holding this many bytes is due.
@@ -183,6 +185,8 @@ struct VolumeQueue {
     files: BTreeMap<String, PendingFile>,
     /// Directories known whole under the epoch: every name in each.
     known: HashMap<String, HashMap<String, FileType>>,
+    /// Directories storage could not list, and when it was asked.
+    unlisted: HashMap<String, Instant>,
     first_at: Option<Instant>,
     bytes: u64,
     urgent: bool,
@@ -208,6 +212,7 @@ impl VolumeQueue {
 
     fn forget_knowledge(&mut self) {
         self.known.clear();
+        self.unlisted.clear();
     }
 
     /// How many changes are lost.
@@ -1018,6 +1023,25 @@ impl Gate<'_> {
     /// Whether the names of the directory at `path` are known whole.
     pub fn knows(&mut self, path: &str) -> bool {
         self.writes_back() && self.q().known.contains_key(path)
+    }
+
+    /// Whether storage is to be asked for the names of the directory at
+    /// `path`: they are not known, and no listing of it failed within
+    /// [`UNLISTED_FOR`].
+    pub fn wants_listing(&mut self, path: &str) -> bool {
+        if !self.writes_back() || self.knows(path) {
+            return false;
+        }
+        let failed_at = self.q().unlisted.get(path);
+        failed_at.is_none_or(|at| at.elapsed() >= UNLISTED_FOR)
+    }
+
+    /// Storage could not list the directory at `path`: what is made in it
+    /// goes straight to storage.
+    pub fn not_listed(&mut self, path: &str) {
+        let unlisted = &mut self.q().unlisted;
+        unlisted.retain(|_, at| at.elapsed() < UNLISTED_FOR);
+        unlisted.insert(path.to_string(), Instant::now());
     }
 
     /// The bytes at `[offset, offset + length)` of a file the queue holds.

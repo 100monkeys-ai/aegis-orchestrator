@@ -297,6 +297,63 @@ async fn making_a_directory_where_a_file_is_is_not_a_directory() {
     }
 }
 
+/// A folder of one entry more than a listing may hold is refused with the
+/// caller's path and the limit, on the SeaweedFS adapter (ITEM-481).
+#[tokio::test]
+async fn listing_a_folder_that_is_too_long_names_the_callers_path_and_the_limit() {
+    let mut filer = mockito::Server::new_async().await;
+    let volumes = Arc::new(InMemoryVolumeRepository::new());
+    let mut volume = persistent_volume(
+        &volumes,
+        VolumeBackend::SeaweedFS {
+            filer_endpoint: FilerEndpoint::new(filer.url()).unwrap(),
+            remote_path: String::new(),
+        },
+    )
+    .await;
+    let remote_path = format!("/aegis/volumes/{OWNER}/{}", volume.id);
+    volume.backend = VolumeBackend::SeaweedFS {
+        filer_endpoint: FilerEndpoint::new(filer.url()).unwrap(),
+        remote_path: remote_path.clone(),
+    };
+    volumes.save(&volume).await.unwrap();
+
+    let folder = format!("{remote_path}/photos");
+    filer
+        .mock("GET", folder.as_str())
+        .match_query(mockito::Matcher::UrlEncoded(
+            "metadata".into(),
+            "true".into(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        // `Mode` with `os.ModeDir`: a folder.
+        .with_body(r#"{"FullPath":"/photos","Mode":2147484141,"FileSize":0}"#)
+        .create_async()
+        .await;
+    let entries = vec![r#"{"FullPath":"/photos/a","Mode":420}"#; 100_001].join(",");
+    filer
+        .mock("GET", folder.as_str())
+        .match_query(mockito::Matcher::Exact("limit=1000".into()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(r#"{{"Path":"/photos","Entries":[{entries}]}}"#))
+        .create_async()
+        .await;
+
+    let service = service(Arc::new(SeaweedFSAdapter::new(filer.url())), volumes);
+    let result = service
+        .list_directory(&volume.id, &tenant(), OWNER, "/photos")
+        .await;
+
+    match result.map(|entries| entries.len()) {
+        Err(FileOperationsError::FolderTooLong { path, limit }) => {
+            assert_eq!((path.as_str(), limit), ("/photos", 100_000));
+        }
+        other => panic!("listing a folder that is too long was not refused: {other:?}"),
+    }
+}
+
 /// The filer's entry for a file: `Mode` 0o644, no `os.ModeDir`.
 const FILE_METADATA: &str = r##"{"FullPath":"/aegis/volumes/u-d7f8/vol/repo/README.md","Mtime":"2026-10-15T00:30:00Z","Crtime":"2026-10-15T00:30:00Z","Mode":420,"Uid":0,"Gid":0,"Mime":"text/markdown","FileSize":9,"Extended":null,"chunks":[]}"##;
 
@@ -320,8 +377,8 @@ async fn listing_a_file_on_seaweedfs_is_not_a_directory_and_fetches_no_content()
     volumes.save(&volume).await.unwrap();
 
     // As the filer answers for a file: its entry metadata marks a file, a
-    // HEAD answers 200 with its length, and a plain GET answers the file's
-    // own content, which is not a listing.
+    // HEAD answers 200 with its length, and a GET that asks for a listing
+    // answers the file's own content, which is not one.
     let file = format!("{remote_path}/repo/README.md");
     filer
         .mock("GET", file.as_str())
@@ -343,7 +400,7 @@ async fn listing_a_file_on_seaweedfs_is_not_a_directory_and_fetches_no_content()
         .await;
     let content = filer
         .mock("GET", file.as_str())
-        .match_query(mockito::Matcher::Missing)
+        .match_query(mockito::Matcher::Exact("limit=1000".into()))
         .with_status(200)
         .with_header("content-type", "text/markdown")
         .with_body("# readme\n")

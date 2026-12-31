@@ -152,6 +152,8 @@ fn file_refusal(e: FileOperationsError, volume_id: &str, path: &str) -> SealSess
         // The write would take the volume past its quota: the caller's own
         // limit, with the byte counts (aegis-architecture ITEM-87).
         FileOperationsError::QuotaExceeded { .. } => CallerAnswer::QuotaExceeded(e.to_string()),
+        // The sentence names the caller's own path, the limit and what to do.
+        FileOperationsError::FolderTooLong { .. } => CallerAnswer::InvalidArguments(e.to_string()),
         // The volume's usage could not be read, so the write was refused
         // (AEGIS ADR-079 clause 8): the storage the tool depends on did not
         // answer, and the sentence goes to the log.

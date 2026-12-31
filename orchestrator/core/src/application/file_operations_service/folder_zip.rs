@@ -37,8 +37,8 @@ struct ZipLimits {
     /// ZIPs at once on this core, whoever they are for.
     per_core: usize,
     /// The files and folders in one ZIP. It stays clearly below the 100,000
-    /// entries SeaweedFS lists of one folder, so that a listing of that
-    /// length is past the limit.
+    /// entries storage lists of one folder; a longer folder is refused by
+    /// the listing itself.
     entries: usize,
     /// The length of all their paths together, which the ZIP keeps until its
     /// end.
@@ -899,7 +899,7 @@ mod tests {
         assert!(another().await.is_ok(), "the core's place is still taken");
     }
 
-    /// SeaweedFS lists at most 100,000 entries of a folder: a listing of that
+    /// Storage lists a folder of at most 100,000 entries: a listing of that
     /// length must be past the limit.
     #[test]
     fn a_listing_as_long_as_the_storage_gives_is_past_the_limit() {

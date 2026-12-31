@@ -158,6 +158,7 @@ fn file_ops_error_response(
         FileOperationsError::NotADirectory(_)
         | FileOperationsError::IsDirectory(_)
         | FileOperationsError::InvalidPath(_)
+        | FileOperationsError::FolderTooLong { .. }
         | FileOperationsError::FileTooLarge => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         // The caller's own limit, answered as the volume-create quota refusal
         // is (`user_volume_error_response`); 413 stays the per-file upload
@@ -2051,6 +2052,17 @@ mod tests {
                 serde_json::json!({"error": "is a directory: /repo"})
             ),
             "a directory read as a file is not 422 with the caller's path"
+        );
+        assert_eq!(
+            answer(FileOperationsError::FolderTooLong {
+                path: "/photos".to_string(),
+                limit: 100_000,
+            }),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                serde_json::json!({"error": "the folder /photos holds more than 100000 files and folders, too many to list: delete some of them, or move them into several folders"})
+            ),
+            "a folder too long to list is not 422 with the limit and what to do"
         );
 
         let sentence = "[AEGIS] the file operation failed; the server logged the cause.";

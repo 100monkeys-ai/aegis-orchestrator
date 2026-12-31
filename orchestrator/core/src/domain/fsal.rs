@@ -604,13 +604,19 @@ impl AegisFSAL {
 
     /// Make the names of `parent` known to `gate` by one listing, so a
     /// create in it needs no lookup. A parent storage cannot list is left
-    /// unknown.
+    /// unknown, and is not listed again at every create in it.
     async fn learn_directory(&self, gate: &mut Gate<'_>, parent: &str) {
-        if gate.knows(parent) {
+        if !gate.wants_listing(parent) {
             return;
         }
-        if let Ok(entries) = self.storage_provider.readdir(parent).await {
-            gate.listed(parent, &entries);
+        match self.storage_provider.readdir(parent).await {
+            Ok(entries) => gate.listed(parent, &entries),
+            // The create that asked makes it.
+            Err(StorageError::NotFound(_) | StorageError::FileNotFound(_)) => {}
+            Err(error) => {
+                tracing::warn!(%parent, %error, "directory not listed: files made in it are written straight to storage");
+                gate.not_listed(parent);
+            }
         }
     }
 
@@ -3460,6 +3466,9 @@ mod tests {
         reads_at_start: std::sync::atomic::AtomicBool,
         /// Usage readings panic.
         panics: std::sync::atomic::AtomicBool,
+        /// What every listing is refused with, and how many were asked for.
+        listing_refused: parking_lot::Mutex<Option<fn() -> StorageError>>,
+        listings: std::sync::atomic::AtomicUsize,
     }
 
     impl CountedFiles {
@@ -3574,6 +3583,11 @@ mod tests {
             })
         }
         async fn readdir(&self, path: &str) -> Result<Vec<SDirEntry>, StorageError> {
+            self.listings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(refusal) = *self.listing_refused.lock() {
+                return Err(refusal());
+            }
             let under = format!("{path}/");
             let files = self.files.lock();
             let names = files.keys().filter_map(|p| p.strip_prefix(&under));
@@ -5001,6 +5015,28 @@ mod tests {
             sync(&counted).await;
             assert_eq!(filer.1.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert_eq!(stored(&counted, "/src/a.rs").unwrap(), b"fn main() {}");
+        }
+
+        /// A directory that storage refuses to list is not listed again for
+        /// each file made in it, and every file made in it is stored
+        /// (ITEM-481). One that is not there yet is asked for again.
+        #[tokio::test]
+        async fn a_directory_that_cannot_be_listed_is_not_listed_at_every_create() {
+            let refused: fn() -> StorageError = || StorageError::Unknown("refused".into());
+            let absent: fn() -> StorageError = || StorageError::NotFound("/src".into());
+            for (refusal, listings) in [(refused, 1), (absent, 3)] {
+                let (counted, _lease, filer) = leased(Some(1)).await;
+                *counted.storage.listing_refused.lock() = Some(refusal);
+
+                for path in ["/src/a.rs", "/src/b.rs", "/src/c.rs"] {
+                    counted.create(path).await;
+                    assert_eq!(stored(&counted, path), Some(vec![]), "{path} is stored");
+                }
+
+                let asked = &counted.storage.listings;
+                assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), listings);
+                assert_eq!(filer.1.load(std::sync::atomic::Ordering::SeqCst), 0);
+            }
         }
 
         /// ITEM-1418: a file queued under the lease keeps the mode it was

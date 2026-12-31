@@ -98,6 +98,13 @@ pub enum FileOperationsError {
     /// the routed one.
     #[error("is a directory: {0}")]
     IsDirectory(String),
+    /// The folder at the caller's path holds more than one listing may. It is
+    /// refused, never listed in part. Carries the caller's path, never the
+    /// routed one.
+    #[error(
+        "the folder {path} holds more than {limit} files and folders, too many to list: delete some of them, or move them into several folders"
+    )]
+    FolderTooLong { path: String, limit: usize },
     /// The write would take the volume past its quota (AEGIS ADR-079 SD2 and
     /// SD5; aegis-architecture ITEM-87): the caller's own limit, not a
     /// failure. Its text names byte counts only.
@@ -265,6 +272,12 @@ impl FileOperationsService {
             }
             StorageError::IsDirectory(_) => {
                 return FileOperationsError::IsDirectory(requested.to_string());
+            }
+            StorageError::TooManyEntries(limit) => {
+                return FileOperationsError::FolderTooLong {
+                    path: requested.to_string(),
+                    limit: *limit,
+                };
             }
             _ => {}
         }
