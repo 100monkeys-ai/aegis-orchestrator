@@ -50,10 +50,12 @@ fn code_of(resource: &str, check: bool) -> String {
     }
 }
 
-/// What the code answered and the requests it sent, `"METHOD path"` each.
+/// What the code answered, the requests it sent, `"METHOD path"` each, and
+/// the bodies of those that had one.
 struct Ran {
     out: Value,
     sent: Vec<String>,
+    bodies: Vec<Value>,
 }
 
 impl Ran {
@@ -78,9 +80,11 @@ impl Ran {
 const HARNESS: &str = r#"
 const rules = JSON.parse(process.argv[process.argv.length - 1]);
 const sent = [];
+const bodies = [];
 globalThis.cloudflare = {
-  request: async ({ method, path }) => {
+  request: async ({ method, path, body }) => {
     sent.push(method + " " + path);
+    if (body !== undefined) bodies.push(body);
     const url = new URL("https://api.cloudflare.com/client/v4" + path);
     const bare = url.pathname.replace("/client/v4", "");
     const rule = rules.find((r) => (r.method || "GET") === method && r.path === bare
@@ -95,7 +99,7 @@ process.stdin.on("data", (d) => (code += d));
 process.stdin.on("end", async () => {
   const fn = eval(code);
   const out = await fn();
-  console.log(JSON.stringify({ out, sent }));
+  console.log(JSON.stringify({ out, sent, bodies }));
 });
 "#;
 
@@ -130,6 +134,7 @@ fn run(code: &str, rules: Value) -> Ran {
             .iter()
             .map(|s| s.as_str().unwrap().to_string())
             .collect(),
+        bodies: answer["bodies"].as_array().unwrap().clone(),
     }
 }
 
@@ -653,6 +658,163 @@ fn a_refused_pool_list_does_not_name_the_right_for_policies() {
         assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
         assert!(!ran.diff().contains("Notifications"), "{}", ran.out);
         assert!(!ran.wrote(), "wrote {:?}", ran.sent);
+    }
+}
+
+const LIFECYCLE: &str =
+    "{ id: keep, kind: r2_bucket_lifecycle, bucket: copies, delete_after_days: { gone/: 30 } }";
+
+/// The rule Cloudflare gives every new bucket: it deletes no object.
+fn unfinished_uploads() -> Value {
+    json!({
+        "id": "Default Multipart Abort Rule", "enabled": true, "conditions": { "prefix": "" },
+        "abortMultipartUploadsTransition": { "condition": { "type": "Age", "maxAge": 604800 } }
+    })
+}
+
+fn deletes(id: &str, prefix: &str, seconds: u64) -> Value {
+    json!({
+        "id": id, "enabled": true, "conditions": { "prefix": prefix },
+        "deleteObjectsTransition": { "condition": { "type": "Age", "maxAge": seconds } }
+    })
+}
+
+/// The account's buckets, the rules of `copies` and what a write answers.
+fn lifecycle_rules(buckets: Value, rules: Value, written: Value) -> Value {
+    let path = format!("/accounts/{ACCOUNT}/r2/buckets");
+    let rules_path = format!("{path}/copies/lifecycle");
+    json!([
+        { "path": path, "query": { "name_contains": "copies" }, "answer": ok(json!({ "buckets": buckets })) },
+        { "path": rules_path, "answer": ok(json!({ "rules": rules })) },
+        { "method": "PUT", "path": rules_path, "answer": written },
+    ])
+}
+
+fn copies() -> Value {
+    json!([{ "name": "copies" }])
+}
+
+/// A bucket that deletes what is declared and nothing else is in place, by
+/// whatever name the rule goes and whatever stands beside it.
+#[test]
+fn a_buckets_declared_deletion_is_in_place() {
+    let held = json!([deletes("made by hand", "gone/", 2_592_000), unfinished_uploads()]);
+    for check in [true, false] {
+        let ran = run(
+            &code_of(LIFECYCLE, check),
+            lifecycle_rules(copies(), held.clone(), refused()),
+        );
+        assert_eq!(
+            (ran.status(), ran.diff()),
+            ("ok", "in place"),
+            "{}",
+            ran.out
+        );
+        assert!(!ran.wrote(), "wrote {:?}", ran.sent);
+    }
+}
+
+/// Cloudflare takes all of a bucket's rules at once. The declared one is
+/// added, one that would delete other objects goes, and one that deletes no
+/// object is sent back as it was; the plan names each change first.
+#[test]
+fn a_buckets_deletion_is_set_and_an_undeclared_one_is_dropped() {
+    let held = json!([unfinished_uploads(), deletes("everything", "", 86_400)]);
+    let rules = lifecycle_rules(copies(), held, ok(json!({})));
+    let change = "delete objects under gone/ after 30 days, drop the rule everything";
+    let plan = run(&code_of(LIFECYCLE, true), rules.clone());
+    assert_eq!(
+        (plan.status(), plan.diff()),
+        ("changed", format!("would {change}").as_str())
+    );
+    assert!(!plan.wrote(), "a plan wrote {:?}", plan.sent);
+
+    let apply = run(&code_of(LIFECYCLE, false), rules);
+    assert_eq!((apply.status(), apply.diff()), ("changed", change));
+    assert_eq!(
+        apply.bodies,
+        [json!({ "rules": [
+            unfinished_uploads(),
+            deletes("delete gone/ after 30 days", "gone/", 2_592_000),
+        ] })]
+    );
+}
+
+/// Another number of days, or a rule that is switched off, is not the
+/// declared one.
+#[test]
+fn a_buckets_deletion_with_another_age_or_switched_off_is_replaced() {
+    let mut off = deletes("old", "gone/", 2_592_000);
+    off["enabled"] = json!(false);
+    for old in [deletes("old", "gone/", 86_400), off] {
+        let ran = run(
+            &code_of(LIFECYCLE, true),
+            lifecycle_rules(copies(), json!([old]), refused()),
+        );
+        assert_eq!(
+            ran.diff(),
+            "would delete objects under gone/ after 30 days, drop the rule old",
+            "{}",
+            ran.out
+        );
+    }
+}
+
+/// With nothing declared to be deleted, a rule that deletes goes.
+#[test]
+fn a_bucket_that_is_to_delete_nothing_loses_its_deletions() {
+    let ran = run(
+        &code_of(
+            "{ id: keep, kind: r2_bucket_lifecycle, bucket: copies, delete_after_days: {} }",
+            false,
+        ),
+        lifecycle_rules(
+            copies(),
+            json!([deletes("old", "", 86_400)]),
+            ok(json!({})),
+        ),
+    );
+    assert_eq!(ran.diff(), "drop the rule old", "{}", ran.out);
+    assert_eq!(ran.bodies, [json!({ "rules": [] })]);
+}
+
+/// A state may declare the bucket and its rule together: the plan says the
+/// bucket is not there yet, and an apply without it fails.
+#[test]
+fn a_rule_of_a_bucket_that_is_not_there_yet() {
+    let rules = lifecycle_rules(json!([{ "name": "old-copies" }]), json!([]), refused());
+    let plan = run(&code_of(LIFECYCLE, true), rules.clone());
+    assert_eq!(
+        (plan.status(), plan.diff()),
+        (
+            "changed",
+            "no bucket copies yet; would delete objects under gone/ after 30 days"
+        )
+    );
+    let apply = run(&code_of(LIFECYCLE, false), rules);
+    assert_eq!(apply.status(), "failed", "{}", apply.out);
+    assert!(apply.diff().contains("no bucket copies"), "{}", apply.out);
+    assert!(!apply.wrote(), "wrote {:?}", apply.sent);
+}
+
+/// Rules that cannot be read are never taken for none, and a write that is
+/// refused is never answered as set.
+#[test]
+fn a_buckets_rules_that_cannot_be_read_or_written_fail() {
+    let path = format!("/accounts/{ACCOUNT}/r2/buckets");
+    let unread = json!([
+        { "path": path, "answer": ok(json!({ "buckets": copies() })) },
+        { "path": format!("{path}/copies/lifecycle"), "answer": refused() },
+    ]);
+    for (check, rules) in [
+        (true, json!([{ "path": path, "answer": refused() }])),
+        (true, unread.clone()),
+        (false, unread),
+        (false, lifecycle_rules(copies(), json!([]), refused())),
+    ] {
+        let ran = run(&code_of(LIFECYCLE, check), rules);
+        assert_eq!(ran.status(), "failed", "{}", ran.out);
+        assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
     }
 }
 

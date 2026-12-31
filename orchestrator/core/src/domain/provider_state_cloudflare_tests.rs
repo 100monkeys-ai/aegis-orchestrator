@@ -479,6 +479,44 @@ spec:
     }
 }
 
+/// A rule that would delete a whole bucket, or that no one can read back as
+/// it was meant, is refused before anything is asked.
+#[test]
+fn a_bad_bucket_lifecycle_is_refused_with_every_problem() {
+    let bad = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: bad-lifecycle }
+spec:
+  provider: cloudflare
+  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  resources:
+    - { id: a, kind: r2_bucket_lifecycle, delete_after_days: { gone/: 30 } }
+    - { id: b, kind: r2_bucket_lifecycle, bucket: "../copies", delete_after_days: { gone/: 30 } }
+    - { id: c, kind: r2_bucket_lifecycle, bucket: copies }
+    - { id: d, kind: r2_bucket_lifecycle, bucket: copies, delete_after_days: { "": 30 } }
+    - { id: e, kind: r2_bucket_lifecycle, bucket: copies, delete_after_days: { gone: 30 } }
+    - { id: f, kind: r2_bucket_lifecycle, bucket: copies, delete_after_days: { gone/: 0 } }
+    - { id: g, kind: r2_bucket_lifecycle, bucket: copies, delete_after_days: { gone/: "30" } }
+    - { id: h, kind: r2_bucket_lifecycle, bucket: copies, delete_after_days: {}, state: absent }
+    - { id: i, kind: r2_bucket_lifecycle, bucket: copies, delete_after_days: {}, prefix: gone/ }
+"#;
+    let p = parse(bad).unwrap_err();
+    for needle in [
+        "[0] (r2_bucket_lifecycle): needs bucket",
+        "[1] (r2_bucket_lifecycle): bucket \"../copies\"",
+        "[2] (r2_bucket_lifecycle): needs delete_after_days",
+        "[3] (r2_bucket_lifecycle): delete_after_days names \"\"",
+        "[4] (r2_bucket_lifecycle): delete_after_days names \"gone\"",
+        "[5] (r2_bucket_lifecycle): the days of \"gone/\"",
+        "[6] (r2_bucket_lifecycle): the days of \"gone/\"",
+        "[7] (r2_bucket_lifecycle): cannot be absent",
+        "[8] (r2_bucket_lifecycle): does not take prefix",
+    ] {
+        assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
+    }
+}
+
 #[test]
 fn bad_workers_and_pages_resources_are_refused_with_every_problem() {
     let bad = r#"

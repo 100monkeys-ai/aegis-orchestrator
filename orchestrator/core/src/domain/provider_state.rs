@@ -36,6 +36,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::domain::bucket_lifecycle::BucketLifecycle;
 use crate::domain::provider_api::ApiKind;
 use crate::domain::provider_lists::{take_sets, unordered, DeclaredSet, Lists, SetRule};
 use crate::domain::provider_registration::{
@@ -303,6 +304,9 @@ fn generate(
             "worker_route" | "worker_domain" | "worker_settings" | "pages_project" | "pages_domain"
             | "zone_setting" | "d1_database" | "r2_bucket" | "spectrum_application",
         ) => Ok(CfObject::from_resource(r, spec)?.code(check)),
+        ("cloudflare", "r2_bucket_lifecycle") => {
+            Ok(BucketLifecycle::from_resource(r, spec)?.code(check))
+        }
         _ => Err(format!(
             "generator {generator:?} does not generate {kind:?}"
         )),
@@ -785,7 +789,7 @@ fn database_ok(s: &str) -> bool {
 
 /// An R2 bucket's name: 3 to 63 lowercase letters, digits and '-', with a
 /// letter or digit at both ends.
-fn bucket_ok(s: &str) -> bool {
+pub(crate) fn bucket_ok(s: &str) -> bool {
     let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
     (3..=63).contains(&s.len())
         && edge(s.chars().next())
