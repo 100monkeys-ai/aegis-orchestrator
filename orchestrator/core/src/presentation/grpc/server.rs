@@ -234,6 +234,18 @@ fn normalize_max_attempts(value: u32) -> u32 {
     }
 }
 
+/// A ContainerRun step's security fields as its state declares them
+/// (ADR-087 D5; aegis-architecture ITEM-7): whether its root filesystem is
+/// read-only (the runner then mounts a writable tmpfs at /tmp), and the
+/// user it runs as. An empty or blank user is the image's own.
+fn container_run_security(req: &ExecuteContainerRunRequest) -> (bool, Option<String>) {
+    let user = req.run_as_user.trim();
+    (
+        req.read_only_root_filesystem,
+        (!user.is_empty()).then(|| user.to_string()),
+    )
+}
+
 /// Implementation of the AegisRuntime gRPC service
 pub struct AegisRuntimeService {
     execution_service: Arc<dyn ExecutionService>,
@@ -1319,6 +1331,7 @@ impl AegisRuntime for AegisRuntimeService {
             .filter(|call| !call.is_empty() && call.len() <= 512)
             .map(str::to_string);
         let req = request.into_inner();
+        let (read_only_root_filesystem, run_as_user) = container_run_security(&req);
 
         let use_case = self
             .run_container_step_use_case
@@ -1411,12 +1424,10 @@ impl AegisRuntime for AegisRuntimeService {
             },
             max_attempts,
             shell: req.shell,
-            // ADR-087 D5: security fields will be sent by the temporal worker once
-            // the proto is extended. Defaulting to false/None here is safe because
-            // the EXECUTE_CODE state enforces these invariants via the workflow YAML,
-            // which flows through a separate execution path.
-            read_only_root_filesystem: false,
-            run_as_user: None,
+            // ADR-087 D5: the state's declared user and read-only root, as
+            // the worker sends them (aegis-architecture ITEM-7).
+            read_only_root_filesystem,
+            run_as_user,
             // The state's policy, validated again as a manifest's is (AEGIS
             // ADR-169, Update of 2026-12-19, item 2); the run's context
             // bounds it when the step is placed.
@@ -7561,6 +7572,61 @@ mod tests {
             )))
             .code(),
             tonic::Code::PermissionDenied
+        );
+    }
+}
+
+#[cfg(test)]
+mod container_run_security_tests {
+    use super::*;
+
+    /// ADR-087 D5 (aegis-architecture ITEM-7): a ContainerRun step runs as
+    /// the user its state declares, on a read-only root when its state says
+    /// so (EXECUTE_CODE: 65534:65534, read-only).
+    #[test]
+    fn a_container_run_carries_its_declared_user_and_read_only_root() {
+        let declared = ExecuteContainerRunRequest {
+            run_as_user: "65534:65534".to_string(),
+            read_only_root_filesystem: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            container_run_security(&declared),
+            (true, Some("65534:65534".to_string()))
+        );
+    }
+
+    /// A step that declares neither keeps the image's user and a writable
+    /// root; a blank user is no user.
+    #[test]
+    fn a_container_run_that_declares_neither_keeps_the_image_user() {
+        assert_eq!(
+            container_run_security(&ExecuteContainerRunRequest::default()),
+            (false, None)
+        );
+        let blank = ExecuteContainerRunRequest {
+            run_as_user: "  ".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(container_run_security(&blank), (false, None));
+    }
+
+    /// The handler takes both from the request, not from a constant.
+    #[test]
+    fn execute_container_run_reads_the_security_fields_from_the_request() {
+        let src = include_str!("server.rs");
+        let start = src.find("async fn execute_container_run(").unwrap();
+        // In two parts, so that this line is not what is found.
+        let call = concat!("use_case.", "run_called(");
+        let end = start + src[start..].find(call).unwrap();
+        let body = &src[start..end];
+        assert!(
+            !body.contains("read_only_root_filesystem: false"),
+            "the step's read-only root is hard-coded off"
+        );
+        assert!(
+            body.contains("container_run_security(&req)"),
+            "the step's security fields are read from the request"
         );
     }
 }
