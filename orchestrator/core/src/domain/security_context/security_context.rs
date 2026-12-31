@@ -342,9 +342,11 @@ impl SecurityContext {
 ///    tier contexts are global and orthogonal to the per-user tenant slug
 ///    introduced by ADR-097, so the predicate is realm membership rather than
 ///    a literal tenant slug match.
-/// 2. `tenant-{slug}-*` → requires context name starts with `tenant-{tenant_id}-`.
-///    The slug is encoded in the name; matching against `tenant_id` is the
-///    correct check regardless of realm classification.
+/// 2. `tenant-{slug}-{name}` → requires `{slug}` to be `tenant_id`, where
+///    `{name}` is one hyphen-free word and `{slug}`, which may contain
+///    hyphens, everything before it. The slug is encoded in the name;
+///    matching against `tenant_id` is the correct check regardless of realm
+///    classification.
 /// 3. `aegis-system-*` → requires `realm == RealmKind::System`.
 /// 4. `aegis-tenant-*` → requires `realm == RealmKind::Tenant { .. }`: the
 ///    tenant users' context (AEGIS security-audits/014), the same for every
@@ -368,15 +370,19 @@ pub fn validate_context_ownership(
         return Ok(());
     }
 
-    if context_name.starts_with("tenant-") {
-        let expected_prefix = format!("tenant-{}-", tenant_id.as_str());
-        if !context_name.starts_with(&expected_prefix) {
+    if let Some(rest) = context_name.strip_prefix("tenant-") {
+        // The slug is everything before the last hyphen and the context part
+        // one word after it, so that a name has one owner.
+        let owner = rest
+            .rsplit_once('-')
+            .filter(|(slug, context)| !slug.is_empty() && !context.is_empty())
+            .map(|(slug, _)| slug);
+        if owner != Some(tenant_id.as_str()) {
             return Err(format!(
-                "SecurityContext '{}' uses the 'tenant-' prefix but does not match the \
-                 requesting tenant '{}'; expected prefix '{}'",
+                "SecurityContext '{}' uses the 'tenant-' prefix but is not the requesting \
+                 tenant's: expected 'tenant-{}-<name>' with a hyphen-free <name>",
                 context_name,
                 tenant_id.as_str(),
-                expected_prefix,
             ));
         }
         return Ok(());
@@ -762,6 +768,36 @@ mod tests {
         assert!(
             validate_context_ownership("tenant-acme-corp-research", &other, &other_realm).is_err()
         );
+    }
+
+    /// The slug in a `tenant-` name is everything before its last hyphen, and
+    /// the part after it is one word that is not empty.
+    #[test]
+    fn the_owner_of_a_tenant_context_is_everything_before_its_last_hyphen() {
+        let acme = TenantId::from_realm_slug("acme").unwrap();
+        let acme_realm = RealmKind::Tenant {
+            slug: "acme".to_string(),
+        };
+        assert!(
+            validate_context_ownership("tenant-acme-corp-default", &acme, &acme_realm).is_err()
+        );
+        assert!(
+            validate_context_entitlement("tenant-acme-corp-default", &acme, &acme_realm, None)
+                .is_err()
+        );
+        assert!(validate_context_ownership("tenant-acme-default", &acme, &acme_realm).is_ok());
+        assert!(validate_context_ownership("tenant-acme-", &acme, &acme_realm).is_err());
+
+        let acme_corp = TenantId::from_realm_slug("acme-corp").unwrap();
+        let acme_corp_realm = RealmKind::Tenant {
+            slug: "acme-corp".to_string(),
+        };
+        assert!(validate_context_ownership(
+            "tenant-acme-corp-default",
+            &acme_corp,
+            &acme_corp_realm
+        )
+        .is_ok());
     }
 
     #[test]
