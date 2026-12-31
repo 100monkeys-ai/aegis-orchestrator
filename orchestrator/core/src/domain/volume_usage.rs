@@ -19,13 +19,15 @@
 //! - **reconciled** by a fresh full reading when the count is older than the
 //!   reconcile interval, and at once after a folder was removed with what it
 //!   held. A reading that raced no change replaces the count, and a
-//!   difference is logged as drift corrected. One that raced a change only
-//!   lowers it, to what was read and every byte written since: the change may
-//!   or may not be in the reading. Writes the FSAL does not see (another
-//!   node's, the filer's own) reach the count here.
+//!   difference is logged as drift corrected. One that raced changes puts
+//!   the count between two bounds, as each change may or may not be in the
+//!   reading: at least what was read less every byte taken away since, at
+//!   most what was read and every byte added. One during which a folder moved
+//!   changes nothing, and the volume is read again soon. Writes the FSAL does
+//!   not see (another node's, the filer's own) reach the count here.
 //!
-//! The count may be too high for a while, never too low by a change the FSAL
-//! made: an empty folder removed and a folder renamed change no total, and a
+//! A change the FSAL makes keeps the count right or leaves it too high for a
+//! while: an empty folder removed and a folder renamed change no total, and a
 //! full folder's bytes come off with the reading after it. Where a size could
 //! not be read, the volume's count is dropped and the next write seeds it
 //! again.
@@ -62,6 +64,12 @@ pub const DEFAULT_IDLE_EVICTION: Duration = Duration::from_secs(60 * 60);
 /// failed reading took, within these two.
 const UNREAD_PAUSE: Duration = Duration::from_secs(5);
 const LONGEST_UNREAD_PAUSE: Duration = Duration::from_secs(60);
+
+/// How often a volume is read one time after the other while its folders move,
+/// and the least pause after that. The pause is longer after a long reading,
+/// so that most of the time the volume is not read.
+const READINGS_WHILE_FOLDERS_MOVE: usize = 3;
+const FOLDERS_MOVE_PAUSE: Duration = Duration::from_secs(30);
 
 /// How many volumes a host reads in full at a time.
 #[derive(Debug, Clone, Copy)]
@@ -100,11 +108,18 @@ struct VolumeTally {
     /// Every byte ever added, those of a file that moved included: what a
     /// reading may have missed is part of what was added since it began.
     grown: u64,
+    /// Every byte ever taken away, those of a file that moved included: what a
+    /// reading may have too much is part of what was taken since it began.
+    shrunk: u64,
     /// `grown` when a full folder was last removed, until it is read again.
     count_from: Option<u64>,
     /// Bumped when a folder moves: a reading that raced it may have missed
-    /// everything in it.
+    /// everything in it, or have it twice.
     folders_moved: u64,
+    /// Bumped when a full folder is removed, whose bytes are not known.
+    folders_removed: u64,
+    /// When to reconcile, if before the interval is over.
+    sooner: Option<Instant>,
     /// Which full reading the count is from.
     reading: u64,
     last_reconciled: Instant,
@@ -124,11 +139,44 @@ struct Unread {
 /// no change is counted against a count not yet in place.
 type Turn = tokio::sync::Mutex<Option<Unread>>;
 
+/// What a reading did to the count it was compared with.
+enum Compared {
+    /// Put in place of it, with this difference (new count minus old).
+    Corrected(i128),
+    /// Nothing.
+    Kept,
+    /// Nothing, because a folder moved during the reading, which took so long.
+    FolderMoved(Duration),
+}
+
+/// The task that reconciles a volume. However it ends, the volume can be
+/// reconciled again.
+struct Reconciling {
+    ledger: Arc<VolumeUsageLedger>,
+    path: String,
+    ended: bool,
+}
+
+impl Drop for Reconciling {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        if let Some(tally) = self.ledger.tallies.lock().get_mut(&self.path) {
+            tally.reconciling = false;
+            tally.last_reconciled = Instant::now();
+        }
+    }
+}
+
 /// The running usage count of every volume the FSAL writes, by the volume's
 /// usage path.
 pub struct VolumeUsageLedger {
     tallies: Mutex<HashMap<String, VolumeTally>>,
     turns: Mutex<HashMap<String, Arc<Turn>>>,
+    /// The volumes read for a first count, and whether anything moved in them
+    /// since the reading began. Locked after `tallies`, never before.
+    first_readings: Mutex<HashMap<String, bool>>,
     /// The places for full readings: the host's, and each customer's own.
     places: Arc<Semaphore>,
     customers: Mutex<HashMap<TenantId, Arc<Semaphore>>>,
@@ -153,6 +201,7 @@ impl VolumeUsageLedger {
         Self {
             tallies: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
+            first_readings: Mutex::new(HashMap::new()),
             places: Arc::new(Semaphore::new(limits.at_once)),
             customers: Mutex::new(HashMap::new()),
             limits,
@@ -213,12 +262,16 @@ impl VolumeUsageLedger {
         }
         let place = self.place(customer).await;
         let started = Instant::now();
+        self.first_readings
+            .lock()
+            .insert(usage_path.to_string(), false);
         let walked = self.read(provider, usage_path).await;
         drop(place);
         let now = Instant::now();
         let walked = match walked {
             Ok(walked) => walked,
             Err(error) => {
+                self.first_readings.lock().remove(usage_path);
                 let why = match &error {
                     StorageError::UsageUnreadable(why) => why.clone(),
                     other => other.to_string(),
@@ -231,23 +284,29 @@ impl VolumeUsageLedger {
         };
         *unread = None;
         let mut tallies = self.tallies.lock();
+        let moved = self.first_readings.lock().remove(usage_path);
         tallies.retain(|_, t| now.duration_since(t.last_used) < self.idle_eviction);
-        tallies.insert(
-            usage_path.to_string(),
-            VolumeTally {
-                total: walked,
-                files: HashMap::new(),
-                generation: 0,
-                grown: 0,
-                count_from: None,
-                folders_moved: 0,
-                reading: self.next_reading(),
-                last_reconciled: now,
-                last_used: now,
-                reconciling: false,
-                again: false,
-            },
-        );
+        let mut tally = VolumeTally {
+            total: walked,
+            files: HashMap::new(),
+            generation: 0,
+            grown: 0,
+            shrunk: 0,
+            count_from: None,
+            folders_moved: 0,
+            folders_removed: 0,
+            sooner: None,
+            reading: self.next_reading(),
+            last_reconciled: now,
+            last_used: now,
+            reconciling: false,
+            again: false,
+        };
+        if moved == Some(true) {
+            // The reading may have missed what moved.
+            self.count_again(&mut tally, provider, customer, usage_path);
+        }
+        tallies.insert(usage_path.to_string(), tally);
         debug!(
             usage_path,
             bytes = walked,
@@ -322,9 +381,9 @@ impl VolumeUsageLedger {
         let tally = tallies.get_mut(usage_path)?;
         let now = Instant::now();
         tally.last_used = now;
-        if !tally.reconciling
-            && now.duration_since(tally.last_reconciled) >= self.reconcile_interval
-        {
+        let due = now.duration_since(tally.last_reconciled) >= self.reconcile_interval
+            || tally.sooner.is_some_and(|at| now >= at);
+        if due && !tally.reconciling {
             self.count_again(tally, provider, customer, usage_path);
         }
         Some(tally.total)
@@ -347,19 +406,37 @@ impl VolumeUsageLedger {
             return;
         };
         tally.reconciling = true;
-        let ledger = Arc::clone(self);
         let provider = Arc::clone(provider);
         let customer = customer.clone();
+        let ledger = Arc::clone(self);
         let path = usage_path.to_string();
         runtime.spawn(async move {
+            // Not before the task runs: a runtime that stops drops it in
+            // `spawn`, where the caller holds the lock on the tallies.
+            let mut task = Reconciling {
+                ledger,
+                path,
+                ended: false,
+            };
+            let mut readings = 0;
             loop {
-                ledger.reconcile(&provider, &customer, &path).await;
+                let ledger = &task.ledger;
+                let compared = ledger.compare(&provider, &customer, &task.path).await;
+                readings += 1;
                 let mut tallies = ledger.tallies.lock();
-                let Some(tally) = tallies.get_mut(&path) else {
+                let Some(tally) = tallies.get_mut(&task.path) else {
+                    task.ended = true;
                     break;
                 };
-                tally.reconciling = std::mem::take(&mut tally.again);
-                if !tally.reconciling {
+                let mut again = std::mem::take(&mut tally.again);
+                if let Compared::FolderMoved(took) = compared {
+                    again |= readings < READINGS_WHILE_FOLDERS_MOVE;
+                    let pause = took.saturating_mul(3).max(FOLDERS_MOVE_PAUSE);
+                    tally.sooner = Some(Instant::now() + pause);
+                }
+                tally.reconciling = again;
+                if !again {
+                    task.ended = true;
                     break;
                 }
             }
@@ -367,44 +444,78 @@ impl VolumeUsageLedger {
     }
 
     /// Read the volume's usage in full and put it in place of the count,
-    /// logging any drift corrected. When a change raced the reading, the
-    /// count is only lowered, to what was read and all that was added since.
-    /// Returns the drift corrected (new count minus old), or `None` when
-    /// nothing was replaced.
+    /// logging any drift corrected. When changes raced the reading, the count
+    /// is moved between what was read less all that was taken away since, and
+    /// what was read and all that was added. Returns the drift corrected (new
+    /// count minus old), or `None` when nothing was replaced.
     pub async fn reconcile(
         &self,
         provider: &Arc<dyn StorageProvider>,
         customer: &TenantId,
         usage_path: &str,
     ) -> Option<i128> {
+        match self.compare(provider, customer, usage_path).await {
+            Compared::Corrected(drift) => Some(drift),
+            Compared::Kept | Compared::FolderMoved(_) => None,
+        }
+    }
+
+    async fn compare(
+        &self,
+        provider: &Arc<dyn StorageProvider>,
+        customer: &TenantId,
+        usage_path: &str,
+    ) -> Compared {
         let place = self.place(customer).await;
-        let (reading, generation, folders_moved, from) = {
+        let (reading, generation, folders_moved, folders_removed, from, shrunk) = {
             let mut tallies = self.tallies.lock();
-            let tally = tallies.get_mut(usage_path)?;
-            let from = tally.count_from.take().unwrap_or(tally.grown);
-            (tally.reading, tally.generation, tally.folders_moved, from)
+            let Some(tally) = tallies.get_mut(usage_path) else {
+                return Compared::Kept;
+            };
+            tally.sooner = None;
+            (
+                tally.reading,
+                tally.generation,
+                tally.folders_moved,
+                tally.folders_removed,
+                tally.count_from.take().unwrap_or(tally.grown),
+                tally.shrunk,
+            )
         };
+        let started = Instant::now();
         let walked = self.read(provider, usage_path).await;
         drop(place);
 
         let mut tallies = self.tallies.lock();
-        let tally = tallies.get_mut(usage_path)?;
+        let Some(tally) = tallies.get_mut(usage_path) else {
+            return Compared::Kept;
+        };
         if tally.reading != reading {
             // Another reading's count took its place.
-            return None;
+            return Compared::Kept;
         }
         tally.last_reconciled = Instant::now();
         let walked = match walked {
             Ok(walked) => walked,
             Err(error) => {
                 warn!(usage_path, %error, "the volume's usage could not be read to reconcile its count");
-                return None;
+                return Compared::Kept;
             }
         };
+        if tally.folders_moved != folders_moved {
+            debug!(usage_path, "a folder moved while the volume was read");
+            return Compared::FolderMoved(started.elapsed());
+        }
         let grown = tally.grown - from;
         let raced = tally.generation != generation || grown > 0;
         let most = walked.saturating_add(grown);
-        if tally.folders_moved != folders_moved || (raced && most >= tally.total) {
+        let least = if tally.folders_removed == folders_removed {
+            walked.saturating_sub(tally.shrunk - shrunk)
+        } else {
+            // How much of what was read went with the folder is not known.
+            0
+        };
+        if raced && (least..=most).contains(&tally.total) {
             // Tried again a full interval from now, not on the next change:
             // under steady writes every reading races one, and reading again
             // at once walked the whole volume end to end for as long as the
@@ -413,9 +524,10 @@ impl VolumeUsageLedger {
                 usage_path,
                 "a change raced the reconcile reading; it is tried again after the interval"
             );
-            return None;
+            return Compared::Kept;
         }
-        let drift = most as i128 - tally.total as i128;
+        let total = tally.total.clamp(least, most);
+        let drift = total as i128 - tally.total as i128;
         if drift != 0 {
             warn!(
                 usage_path,
@@ -425,10 +537,18 @@ impl VolumeUsageLedger {
                 "corrected drift in the volume's usage count"
             );
         }
-        tally.total = most;
+        tally.total = total;
         tally.files.clear();
         tally.reading = self.next_reading();
-        Some(drift)
+        Compared::Corrected(drift)
+    }
+
+    /// Have a volume that is read for its first count read again after it:
+    /// what changed now may be missing from the reading.
+    fn changed_unseen(&self, usage_path: &str) {
+        if let Some(moved) = self.first_readings.lock().get_mut(usage_path) {
+            *moved = true;
+        }
     }
 
     /// The size the file at `file_path` holds now, for counting a change to
@@ -493,6 +613,7 @@ impl VolumeUsageLedger {
         };
         let old = tally.files.remove(file_path).unwrap_or(0);
         tally.total = tally.total.saturating_sub(old);
+        tally.shrunk = tally.shrunk.saturating_add(old);
         tally.generation += 1;
     }
 
@@ -512,6 +633,7 @@ impl VolumeUsageLedger {
         };
         tally.files.retain(|path, _| !is_within(path, folder));
         tally.generation += 1;
+        tally.folders_removed += 1;
         tally.count_from = Some(tally.grown);
         self.count_again(tally, provider, customer, usage_path);
     }
@@ -529,6 +651,7 @@ impl VolumeUsageLedger {
     ) {
         let mut tallies = self.tallies.lock();
         let Some(tally) = tallies.get_mut(usage_path) else {
+            self.changed_unseen(usage_path);
             return;
         };
         tally.generation += 1;
@@ -552,6 +675,7 @@ impl VolumeUsageLedger {
         });
         tally.files.insert(to.to_string(), moved);
         tally.grown = tally.grown.saturating_add(moved);
+        tally.shrunk = tally.shrunk.saturating_add(moved.saturating_add(replaced));
     }
 
     /// Drop the volume's count; the next write seeds it again.
@@ -570,25 +694,27 @@ impl VolumeUsageLedger {
             if after(0) > 0 {
                 // How many of its bytes are new is not known.
                 self.forget(usage_path);
+                self.changed_unseen(usage_path);
             }
             return;
         };
         let mut tallies = self.tallies.lock();
         let Some(tally) = tallies.get_mut(usage_path) else {
+            if after(before) > before {
+                self.changed_unseen(usage_path);
+            }
             return;
         };
-        let (old, new) = match tally.files.get(file_path) {
-            Some(old) => (*old, after(*old)),
-            // A size kept no more: the volume was read since, perhaps with
-            // the change in it, so only bytes added count.
-            None => {
-                let new = after(before);
-                (before.min(new), new)
-            }
-        };
+        let kept = tally.files.get(file_path).copied();
+        let was = kept.unwrap_or(before);
+        let new = after(was);
+        // A size kept no more: the volume was read since, perhaps with the
+        // change in it, so only bytes added count.
+        let old = if kept.is_some() { was } else { was.min(new) };
         tally.files.insert(file_path.to_string(), new);
         tally.total = tally.total.saturating_sub(old).saturating_add(new);
         tally.grown = tally.grown.saturating_add(new.saturating_sub(old));
+        tally.shrunk = tally.shrunk.saturating_add(was.saturating_sub(new));
         tally.generation += 1;
     }
 }

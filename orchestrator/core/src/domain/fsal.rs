@@ -3453,6 +3453,13 @@ mod tests {
         unreadable: std::sync::atomic::AtomicBool,
         /// Folders that hold nothing; one with a file in it needs no entry.
         folders: parking_lot::Mutex<std::collections::HashSet<String>>,
+        /// The next usage reading passes over what is under this path, as one
+        /// does that was past the place a folder moved to.
+        unseen_once: parking_lot::Mutex<Option<String>>,
+        /// Usage readings answer what was held when they began.
+        reads_at_start: std::sync::atomic::AtomicBool,
+        /// Usage readings panic.
+        panics: std::sync::atomic::AtomicBool,
     }
 
     impl CountedFiles {
@@ -3488,11 +3495,21 @@ mod tests {
         async fn get_usage(&self, root: &str) -> Result<u64, StorageError> {
             self.usage_readings
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.panics.load(std::sync::atomic::Ordering::SeqCst) {
+                panic!("a usage reading broke off");
+            }
+            let at_start = self.held_under(root);
             let millis = self
                 .reading_millis
                 .load(std::sync::atomic::Ordering::SeqCst);
             if millis > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+            }
+            if self.reads_at_start.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(at_start);
+            }
+            if let Some(unseen) = self.unseen_once.lock().take() {
+                return Ok(self.held_under(root) - self.held_under(&unseen));
             }
             let stuck = self.stuck_under.lock().clone();
             if stuck.is_some_and(|under| root.starts_with(&under)) {
@@ -4393,6 +4410,133 @@ mod tests {
         counted.write("/g", 100, &[2; 50]).await.unwrap();
         counted.comes_to(200).await;
         assert_eq!(counted.storage.held_under(VOLUME_ROOT), 150);
+    }
+
+    /// A folder that moves while the volume is read for the first time can be
+    /// passed over. It is counted soon after, though small writes go on.
+    #[tokio::test]
+    async fn a_folder_moved_during_the_first_reading_is_counted() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        counted.create("/f").await;
+        let old = format!("{VOLUME_ROOT}/old/g");
+        counted.storage.files.lock().insert(old, vec![1; 500]);
+        *counted.storage.unseen_once.lock() = Some(format!("{VOLUME_ROOT}/new"));
+        counted.storage.reading_millis.store(100, Ordering::SeqCst);
+
+        let moving = async {
+            while counted.storage.readings() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            counted.rename("/old", "/new").await;
+        };
+        let (first, ()) = tokio::join!(counted.write("/f", 0, &[1; 10]), moving);
+        first.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut offset = 10;
+        while counted.counted().await < counted.storage.held_under(VOLUME_ROOT) {
+            let now = tokio::time::Instant::now();
+            assert!(now < deadline, "the folder is still not counted");
+            counted.write("/f", offset, &[1; 1]).await.unwrap();
+            offset += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_count_too_low_is_raised_by_a_reading_that_a_write_raced() {
+        use std::sync::atomic::Ordering;
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        counted.create("/f").await;
+        counted.write("/f", 0, &[1; 10]).await.unwrap();
+        let elsewhere = format!("{VOLUME_ROOT}/elsewhere");
+        counted.storage.files.lock().insert(elsewhere, vec![0; 64]);
+        counted.storage.reading_millis.store(200, Ordering::SeqCst);
+
+        let (ledger, provider) = (&counted.fsal.usage, &counted.fsal.storage_provider);
+        let reading = ledger.reconcile(provider, &counted.volume.tenant_id, VOLUME_ROOT);
+        let write = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            counted.write("/f", 10, &[1; 10]).await.unwrap();
+        };
+        let (drift, ()) = tokio::join!(reading, write);
+        assert_eq!(drift, Some(64));
+        assert_eq!(counted.counted().await, 84);
+    }
+
+    /// What was read may still have a file in it that was removed meanwhile.
+    #[tokio::test]
+    async fn a_file_removed_during_a_reading_is_not_counted_again() {
+        use std::sync::atomic::Ordering;
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        for path in ["/f", "/g"] {
+            counted.create(path).await;
+            counted.write(path, 0, &[1; 100]).await.unwrap();
+        }
+        counted.storage.reads_at_start.store(true, Ordering::SeqCst);
+        counted.storage.reading_millis.store(200, Ordering::SeqCst);
+
+        let (ledger, provider) = (&counted.fsal.usage, &counted.fsal.storage_provider);
+        let reading = ledger.reconcile(provider, &counted.volume.tenant_id, VOLUME_ROOT);
+        let removal = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let path = format!("{VOLUME_ROOT}/g");
+            let size = ledger.size_before(provider, VOLUME_ROOT, &path).await;
+            assert_eq!(size, Some(100));
+            counted.storage.files.lock().remove(&path);
+            ledger.record_removed(VOLUME_ROOT, &path);
+        };
+        let (drift, ()) = tokio::join!(reading, removal);
+        assert_eq!(drift, None);
+        assert_eq!(counted.counted().await, 100);
+    }
+
+    /// Folders that go on moving do not have the volume read without a pause.
+    #[tokio::test]
+    async fn a_volume_whose_folders_go_on_moving_is_read_a_few_times_at_once() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let interval = Duration::from_secs(1);
+        let ledger = VolumeUsageLedger::new(interval, Duration::from_secs(3600));
+        let counted = Counted::new(10_000_000, ledger).await;
+        counted.create("/a/f").await;
+        counted.write("/a/f", 0, &[1; 10]).await.unwrap(); // reading 1
+        counted.storage.reading_millis.store(50, Ordering::SeqCst);
+        tokio::time::sleep(interval).await;
+        counted.counted().await; // due
+
+        let mut names = ("/a", "/b");
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        while tokio::time::Instant::now() < deadline {
+            counted.rename(names.0, names.1).await;
+            names = (names.1, names.0);
+            counted.counted().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(counted.storage.readings(), 4, "three, then a pause");
+        assert_eq!(counted.counted().await, 10);
+    }
+
+    #[tokio::test]
+    async fn a_volume_is_read_again_after_a_reading_that_broke_off() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let ledger = VolumeUsageLedger::new(Duration::ZERO, Duration::from_secs(3600));
+        let counted = Counted::new(10_000_000, ledger).await;
+        counted.create("/f").await;
+        counted.write("/f", 0, &[1; 10]).await.unwrap(); // reading 1
+        counted.storage.panics.store(true, Ordering::SeqCst);
+        counted.counted().await; // due: reading 2 breaks off
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        counted.storage.panics.store(false, Ordering::SeqCst);
+        let broken_off = counted.storage.readings();
+        assert!(broken_off >= 2);
+
+        counted.counted().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(counted.storage.readings() > broken_off, "not read again");
     }
 
     /// A change made before a reading and told after it is not counted
