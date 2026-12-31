@@ -697,19 +697,6 @@ impl UserVolumeService {
         }
     }
 
-    /// The quota usage, the sum over the volumes whose usage could be read.
-    /// [`Self::get_quota_reading`] also says whether any could not.
-    pub async fn get_quota_usage(
-        &self,
-        tenant_id: &TenantId,
-        owner: &str,
-        tier: &ZaruTier,
-    ) -> Result<QuotaUsage, UserVolumeError> {
-        self.get_quota_reading(tenant_id, owner, tier)
-            .await
-            .map(|reading| reading.usage)
-    }
-
     /// The quota usage and whether any volume's usage could not be read: a
     /// volume whose probe fails adds nothing to `total_bytes_used` and marks
     /// the reading incomplete, never zero bytes read as exact.
@@ -1363,16 +1350,16 @@ mod tests {
         }
     }
 
-    /// Regression (ADR-079): `list_volumes` MUST exclude `VolumeStatus::Deleted`.
-    /// `Deleted` is a transient pipeline state during hard-delete and must
-    /// never appear in user-facing inventory queries.
+    /// Regression (ADR-079): `list_volumes` MUST exclude
+    /// `VolumeStatus::Deleting` and `VolumeStatus::Deleted`, the states of a
+    /// hard delete, which never appear in user-facing inventory queries.
     #[tokio::test]
     async fn list_volumes_excludes_deleted_status() {
         let (svc, repo) = make_svc();
         let tenant = TenantId::consumer();
         let owner = "user-list-excl".to_string();
 
-        // Seed three volumes directly via the repo: Available, Detached, Deleted.
+        // Seed four volumes directly via the repo, two of them in a deletion.
         let mk = |status: VolumeStatus, name: &str| Volume {
             id: VolumeId::new(),
             name: name.to_string(),
@@ -1399,6 +1386,9 @@ mod tests {
         repo.save(&avail).await.unwrap();
         repo.save(&detached).await.unwrap();
         repo.save(&deleted).await.unwrap();
+        repo.save(&mk(VolumeStatus::Deleting, "vol-deleting"))
+            .await
+            .unwrap();
 
         let listed = svc.list_volumes(&tenant, &owner).await.unwrap();
         let names: Vec<&str> = listed.iter().map(|v| v.name.as_str()).collect();
@@ -1469,9 +1459,10 @@ mod tests {
         mock.set_usage(v2.id, actual_v2);
 
         let usage = svc
-            .get_quota_usage(&tenant, &owner, &ZaruTier::Pro)
+            .get_quota_reading(&tenant, &owner, &ZaruTier::Pro)
             .await
-            .unwrap();
+            .unwrap()
+            .usage;
 
         let allocation_sum = v1.size_limit_bytes + v2.size_limit_bytes;
         let actual_sum = actual_v1 + actual_v2;

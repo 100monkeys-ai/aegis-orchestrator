@@ -12,7 +12,7 @@ use crate::application::git_repo_service::{
 };
 use crate::application::script_service::ScriptServiceError;
 use crate::application::tool_invocation_service::ToolInvocationResult;
-use crate::application::user_volume_service::UserVolumeError;
+use crate::application::user_volume_service::{QuotaReading, UserVolumeError};
 use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use crate::domain::seal_session::{CallerAnswer, InternalFailure, SealSessionError};
 use crate::domain::tool_approval::SUMMARY_ARGUMENT_CHARS;
@@ -569,18 +569,12 @@ impl ToolInvocationService {
         };
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
 
-        let usage = svc
-            .get_quota_usage(&tenant_id, &owner, &tier)
+        let reading = svc
+            .get_quota_reading(&tenant_id, &owner, &tier)
             .await
             .map_err(IntoRefusal::into_refusal)?;
 
-        ok_direct(json!({
-            "volume_count": usage.volume_count,
-            "total_bytes_used": usage.total_bytes_used,
-            "max_volumes": usage.tier_limit.max_volumes,
-            "total_storage_bytes": usage.tier_limit.total_storage_bytes,
-            "max_file_size_bytes": usage.tier_limit.max_file_size_bytes,
-        }))
+        ok_direct(quota_answer(&reading))
     }
 
     // ========================================================================
@@ -2420,6 +2414,19 @@ fn landing_not_approved(status: crate::domain::tool_approval::ToolApprovalStatus
     format!("approval request {}; nothing was landed", status.as_str())
 }
 
+/// The answer of `aegis.volume.quota`.
+fn quota_answer(reading: &QuotaReading) -> Value {
+    let usage = &reading.usage;
+    json!({
+        "volume_count": usage.volume_count,
+        "total_bytes_used": usage.total_bytes_used,
+        "max_volumes": usage.tier_limit.max_volumes,
+        "total_storage_bytes": usage.tier_limit.total_storage_bytes,
+        "max_file_size_bytes": usage.tier_limit.max_file_size_bytes,
+        "usage_incomplete": reading.usage_incomplete,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2602,6 +2609,27 @@ mod tests {
             file_refusal(missing(), &volume, "/notes.md").refusal().http_status,
             404
         );
+    }
+
+    /// A total that leaves out a volume whose usage could not be read says so,
+    /// as the REST quota route does (AEGIS ADR-079).
+    #[test]
+    fn the_quota_answer_says_whether_a_volume_could_not_be_read() {
+        use crate::domain::volume::{QuotaUsage, StorageTierLimits};
+
+        let tier_limit = StorageTierLimits::default().limits[&ZaruTier::Free].clone();
+        for usage_incomplete in [true, false] {
+            let answer = quota_answer(&QuotaReading {
+                usage: QuotaUsage {
+                    volume_count: 2,
+                    total_bytes_used: 512,
+                    tier_limit: tier_limit.clone(),
+                },
+                usage_incomplete,
+            });
+            assert_eq!(answer["total_bytes_used"], 512);
+            assert_eq!(answer["usage_incomplete"], usage_incomplete);
+        }
     }
 
     /// A git binding naming a credential that is not the caller's active
