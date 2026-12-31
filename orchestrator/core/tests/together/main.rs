@@ -117,6 +117,8 @@ mod llm_provider_headers_tests;
 mod llm_tool_cycle_tests;
 #[path = "../local_image_ownership.rs"]
 mod local_image_ownership;
+#[path = "../matrix_steps_tests.rs"]
+mod matrix_steps_tests;
 #[path = "../mcp_connections_follow_ups.rs"]
 mod mcp_connections_follow_ups;
 #[path = "../model_step_start_event_tests.rs"]

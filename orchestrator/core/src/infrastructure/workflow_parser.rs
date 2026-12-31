@@ -52,6 +52,7 @@
 //!       transitions: []
 //! ```
 
+use crate::domain::matrix::{Assignment, Axis, Matrix, MatrixStep, MatrixValue};
 use crate::domain::workflow::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -200,6 +201,71 @@ pub enum PlacementYaml {
     Edge,
 }
 
+// AEGIS ADR-050, Update of 2026-12-19, E6, and second Update of 2026-12-31, E17.
+/// Runs a step once for each combination of the axes' values, each a cell with
+/// a step name of its own, `<name>-<value>-<value>`. A value stands in the
+/// step's image, command, env and workdir, its cache's keys and its artifacts'
+/// name as `{{matrix.<axis>}}`. At most 256 cells.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MatrixYaml {
+    /// Each axis with its values: strings, numbers or booleans, used as text.
+    /// A version such as "1.10" is written in quotes.
+    #[serde(with = "axes_in_order")]
+    #[schemars(with = "std::collections::BTreeMap<String, Vec<MatrixValue>>")]
+    pub axes: Vec<Axis>,
+    /// More cells, each a value for some or all of the axes. One that matches
+    /// a cell that is there already is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<Assignment>,
+    /// Every cell that has all values of an entry is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<Assignment>,
+    /// Whether the first cell that fails cancels the others. Default: true.
+    #[serde(default = "default_fail_fast")]
+    pub fail_fast: bool,
+    /// How many cells run at once, started in their order. Default: all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<u32>,
+}
+
+fn default_fail_fast() -> bool {
+    true
+}
+
+/// A matrix's axes as a mapping whose order is kept.
+mod axes_in_order {
+    use super::Axis;
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use serde::ser::Serializer;
+
+    pub fn serialize<S: Serializer>(axes: &[Axis], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(axes.iter().map(|axis| (&axis.name, &axis.values)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Axis>, D::Error> {
+        struct InOrder;
+
+        impl<'de> Visitor<'de> for InOrder {
+            type Value = Vec<Axis>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a mapping of each axis to a list of its values")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut axes = Vec::new();
+                while let Some((name, values)) = map.next_entry()? {
+                    axes.push(Axis { name, values });
+                }
+                Ok(axes)
+            }
+        }
+
+        deserializer.deserialize_map(InOrder)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum StateKindYaml {
@@ -299,6 +365,10 @@ pub enum StateKindYaml {
         /// Optional egress handler fired after this state completes.
         #[serde(default)]
         output_handler: Option<crate::domain::output_handler::OutputHandlerConfig>,
+        /// Runs the step once for each combination of values. Not beside
+        /// `retry`, `image_pull_policy` or `output_handler`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matrix: Option<Box<MatrixYaml>>,
         /// `edge`: the step runs on the runner that `edge` names.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placement: Option<PlacementYaml>,
@@ -313,6 +383,9 @@ pub enum StateKindYaml {
     ParallelContainerRun {
         steps: Vec<crate::domain::workflow::ContainerRunConfig>,
         completion: crate::domain::workflow::ParallelCompletionStrategy,
+        /// How many steps run at once, started in their order. Default: all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_parallel: Option<u32>,
         /// `edge`: every step runs on the runner that `edge` names.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placement: Option<PlacementYaml>,
@@ -568,7 +641,9 @@ impl WorkflowParser {
             let state_name = StateName::new(state_name_str)
                 .map_err(|e| WorkflowParseError::ValidationError(e.to_string()))?;
 
-            let kind = Self::convert_state_kind(state_yaml.kind)?;
+            let mut cache = state_yaml.cache;
+            let mut artifacts = state_yaml.artifacts;
+            let kind = Self::convert_state_kind(state_yaml.kind, &mut cache, &mut artifacts)?;
             if let StateKind::Agent {
                 output_handler: Some(handler),
                 ..
@@ -615,8 +690,8 @@ impl WorkflowParser {
                     needs,
                     concurrency: state_yaml.concurrency,
                     services: state_yaml.services,
-                    cache: state_yaml.cache,
-                    artifacts: state_yaml.artifacts,
+                    cache,
+                    artifacts,
                     environment: state_yaml.environment,
                 },
             );
@@ -680,7 +755,42 @@ impl WorkflowParser {
         }
     }
 
-    fn convert_state_kind(yaml: StateKindYaml) -> Result<StateKind, WorkflowParseError> {
+    /// The parallel state of a step written with a matrix: its cells, and the
+    /// step itself beside them.
+    fn state_of_matrix(
+        step: ContainerRunConfig,
+        matrix: MatrixYaml,
+        runner: Option<Box<crate::domain::runner_choice::RunnerChoice>>,
+    ) -> Result<StateKind, WorkflowParseError> {
+        let max_parallel = matrix.max_parallel;
+        let written = MatrixStep {
+            step,
+            matrix: Matrix {
+                axes: matrix.axes,
+                include: matrix.include,
+                exclude: matrix.exclude,
+                fail_fast: matrix.fail_fast,
+            },
+        };
+        let steps = written.steps().map_err(|why| {
+            WorkflowParseError::ValidationError(format!("step '{}': {why}", written.step.name))
+        })?;
+        Ok(StateKind::ParallelContainerRun {
+            steps,
+            completion: ParallelCompletionStrategy::AllSucceed,
+            max_parallel,
+            matrix: Some(Box::new(written)),
+            runner,
+        })
+    }
+
+    /// The kind of a state. The `cache` and `artifacts` of a state with a
+    /// matrix are taken from it: each cell has its own.
+    fn convert_state_kind(
+        yaml: StateKindYaml,
+        cache: &mut Option<StepCache>,
+        artifacts: &mut Option<StepArtifacts>,
+    ) -> Result<StateKind, WorkflowParseError> {
         Ok(match yaml {
             StateKindYaml::Agent {
                 agent,
@@ -804,6 +914,55 @@ impl WorkflowParser {
                 run_as_user,
                 network,
                 output_handler,
+                matrix: Some(matrix),
+                placement,
+                edge,
+            } => {
+                let beside = [
+                    ("retry", retry.is_some()),
+                    ("image_pull_policy", image_pull_policy.is_some()),
+                    ("output_handler", output_handler.is_some()),
+                ];
+                if let Some((field, _)) = beside.iter().find(|(_, given)| *given) {
+                    return Err(WorkflowParseError::ValidationError(format!(
+                        "step '{name}': `{field}` cannot stand beside `matrix`: a matrix's cells are parallel steps, which have none"
+                    )));
+                }
+                let step = ContainerRunConfig {
+                    name,
+                    image,
+                    command,
+                    env,
+                    workdir,
+                    volumes,
+                    resources,
+                    registry_credentials,
+                    shell,
+                    read_only_root_filesystem,
+                    run_as_user,
+                    network: network.map(|policy| *policy),
+                    cache: cache.take(),
+                    artifacts: artifacts.take(),
+                };
+                Self::state_of_matrix(step, *matrix, Self::runner_of(placement, edge)?)?
+            }
+            StateKindYaml::ContainerRun {
+                name,
+                image,
+                image_pull_policy,
+                command,
+                env,
+                workdir,
+                volumes,
+                resources,
+                registry_credentials,
+                retry,
+                shell,
+                read_only_root_filesystem,
+                run_as_user,
+                network,
+                output_handler,
+                matrix: None,
                 placement,
                 edge,
             } => StateKind::ContainerRun {
@@ -827,11 +986,14 @@ impl WorkflowParser {
             StateKindYaml::ParallelContainerRun {
                 steps,
                 completion,
+                max_parallel,
                 placement,
                 edge,
             } => StateKind::ParallelContainerRun {
                 steps,
                 completion,
+                max_parallel,
+                matrix: None,
                 runner: Self::runner_of(placement, edge)?,
             },
             StateKindYaml::ImageBuild {
@@ -959,6 +1121,12 @@ impl WorkflowParser {
 
         let mut states = HashMap::new();
         for (state_name, state) in &workflow.spec.states {
+            // A step with a matrix is written with its cache and artifacts on
+            // the state, as it was read.
+            let (cache, artifacts) = match state.kind.matrix() {
+                Some(written) => (&written.step.cache, &written.step.artifacts),
+                None => (&state.cache, &state.artifacts),
+            };
             states.insert(
                 state_name.as_str().to_string(),
                 WorkflowStateYaml {
@@ -978,8 +1146,8 @@ impl WorkflowParser {
                         .collect(),
                     concurrency: state.concurrency.clone(),
                     services: state.services.clone(),
-                    cache: state.cache.clone(),
-                    artifacts: state.artifacts.clone(),
+                    cache: cache.clone(),
+                    artifacts: artifacts.clone(),
                     environment: state.environment.clone(),
                 },
             );
@@ -1130,14 +1298,52 @@ impl WorkflowParser {
                 run_as_user: run_as_user.clone(),
                 network: network.clone(),
                 output_handler: output_handler.clone(),
+                matrix: None,
             },
+            StateKind::ParallelContainerRun {
+                max_parallel,
+                matrix: Some(written),
+                runner,
+                ..
+            } => {
+                let MatrixStep { step, matrix } = written.as_ref().clone();
+                StateKindYaml::ContainerRun {
+                    name: step.name,
+                    image: step.image,
+                    image_pull_policy: None,
+                    command: step.command,
+                    env: step.env,
+                    workdir: step.workdir,
+                    volumes: step.volumes,
+                    resources: step.resources,
+                    registry_credentials: step.registry_credentials,
+                    retry: None,
+                    shell: step.shell,
+                    read_only_root_filesystem: step.read_only_root_filesystem,
+                    run_as_user: step.run_as_user,
+                    network: step.network.map(Box::new),
+                    output_handler: None,
+                    matrix: Some(Box::new(MatrixYaml {
+                        axes: matrix.axes,
+                        include: matrix.include,
+                        exclude: matrix.exclude,
+                        fail_fast: matrix.fail_fast,
+                        max_parallel: *max_parallel,
+                    })),
+                    placement: runner.as_ref().map(|_| PlacementYaml::Edge),
+                    edge: runner.clone(),
+                }
+            }
             StateKind::ParallelContainerRun {
                 steps,
                 completion,
+                max_parallel,
+                matrix: None,
                 runner,
             } => StateKindYaml::ParallelContainerRun {
                 steps: steps.clone(),
                 completion: *completion,
+                max_parallel: *max_parallel,
                 placement: runner.as_ref().map(|_| PlacementYaml::Edge),
                 edge: runner.clone(),
             },

@@ -91,6 +91,7 @@ pub mod image_build;
 pub mod left_behind_repository;
 pub mod llm;
 pub mod machine_read;
+pub mod matrix;
 pub mod mcp;
 pub mod model_api;
 pub mod network_decision;

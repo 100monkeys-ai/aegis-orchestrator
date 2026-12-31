@@ -181,15 +181,35 @@ pub fn memory_bytes(text: &str) -> Option<u64> {
         .filter(|bytes| *bytes > 0)
 }
 
-/// What `state` asks for: its step, or its parallel steps together, and its
-/// services. `None` for a state that runs no container step.
+/// Room for any `most` of `steps` together: the largest amounts of CPU, and
+/// the largest of memory, since these may be of different steps.
+fn at_once(steps: &[Room], most: usize) -> Room {
+    let largest = |amount: fn(&Room) -> u64| {
+        let mut amounts: Vec<u64> = steps.iter().map(amount).collect();
+        amounts.sort_unstable_by(|a, b| b.cmp(a));
+        amounts.into_iter().take(most).fold(0, u64::saturating_add)
+    };
+    Room {
+        cpu_millis: largest(|room| room.cpu_millis),
+        memory_bytes: largest(|room| room.memory_bytes),
+    }
+}
+
+/// What `state` asks for: its step, or as many of its parallel steps as run at
+/// once, and its services. `None` for a state that runs no container step.
 pub fn asked_by(state: &WorkflowState) -> Option<Room> {
     let steps = match &state.kind {
         StateKind::ContainerRun { resources, .. } => Room::of(resources.as_ref()),
-        StateKind::ParallelContainerRun { steps, .. } => {
-            steps.iter().fold(Room::default(), |sum, step| {
-                sum.plus(Room::of(step.resources.as_ref()))
-            })
+        StateKind::ParallelContainerRun {
+            steps,
+            max_parallel,
+            ..
+        } => {
+            let rooms: Vec<Room> = steps
+                .iter()
+                .map(|step| Room::of(step.resources.as_ref()))
+                .collect();
+            at_once(&rooms, max_parallel.map_or(rooms.len(), |most| most as usize))
         }
         _ => return None,
     };

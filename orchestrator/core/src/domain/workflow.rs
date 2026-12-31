@@ -848,7 +848,17 @@ impl Workflow {
                         }
                     }
                 }
-                StateKind::ParallelContainerRun { steps, .. } => {
+                StateKind::ParallelContainerRun {
+                    steps,
+                    max_parallel,
+                    ..
+                } => {
+                    if *max_parallel == Some(0) {
+                        return Err(WorkflowError::InvalidContainerState {
+                            state: state_name.clone(),
+                            detail: "max_parallel must be at least 1".to_string(),
+                        });
+                    }
                     for step in steps {
                         crate::domain::network_policy::NetworkPolicy::for_state(
                             spec.network.as_ref(),
@@ -2722,6 +2732,16 @@ fn validate_services(spec: &WorkflowSpec) -> Result<(), WorkflowError> {
     let mut every_service: HashMap<&str, Vec<u16>> = HashMap::new();
     for name in &names {
         let state = &spec.states[*name];
+        if state.kind.matrix().is_some() {
+            let services = serde_json::to_value(&state.services)
+                .map_err(|e| refuse(name, format!("its services cannot be read: {e}")))?;
+            if crate::domain::matrix::json_names_the_matrix(&services) {
+                return Err(refuse(
+                    name,
+                    "a service cannot hold a value of the matrix: all cells share it".to_string(),
+                ));
+            }
+        }
         let declared_policies: Vec<&crate::domain::network_policy::NetworkPolicy> =
             match &state.kind {
                 StateKind::ContainerRun { network, .. } => network.as_deref().into_iter().collect(),
@@ -3246,6 +3266,16 @@ pub enum StateKind {
         /// How to aggregate the individual step results into a state outcome
         completion: ParallelCompletionStrategy,
 
+        /// How many steps run at once, started in their order (AEGIS ADR-050,
+        /// Update of 2026-12-19, E6). Absent: all of them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_parallel: Option<u32>,
+
+        /// The one step with a matrix that `steps` are the cells of, as it was
+        /// written. Absent: the steps were written themselves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matrix: Option<Box<crate::domain::matrix::MatrixStep>>,
+
         /// The workspace's own runner every step is for. Absent: our servers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runner: Option<Box<crate::domain::runner_choice::RunnerChoice>>,
@@ -3301,6 +3331,16 @@ pub enum StateKind {
         #[serde(default)]
         input: Option<String>,
     },
+}
+
+impl StateKind {
+    /// The step with a matrix that this state was written as, if it was.
+    pub fn matrix(&self) -> Option<&crate::domain::matrix::MatrixStep> {
+        match self {
+            Self::ParallelContainerRun { matrix, .. } => matrix.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// Why a `kind: System` state is refused: it ran its command with `sh -c`
@@ -4938,6 +4978,8 @@ mod tests {
                     }))
                     .unwrap()],
                     completion: ParallelCompletionStrategy::AllSucceed,
+                    max_parallel: None,
+                    matrix: None,
                     runner: None,
                 }
             } else {
@@ -5156,6 +5198,8 @@ mod tests {
                         },
                     ],
                     completion: ParallelCompletionStrategy::AllSucceed,
+                    max_parallel: None,
+                    matrix: None,
                     runner: None,
                 },
                 transitions: vec![],

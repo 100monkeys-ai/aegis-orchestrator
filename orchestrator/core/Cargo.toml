@@ -52,6 +52,7 @@ test = [
     { name = "llm_provider_headers_tests", path = "tests/llm_provider_headers_tests.rs", test = false },
     { name = "llm_tool_cycle_tests", path = "tests/llm_tool_cycle_tests.rs", test = false },
     { name = "local_image_ownership", path = "tests/local_image_ownership.rs", test = false },
+    { name = "matrix_steps_tests", path = "tests/matrix_steps_tests.rs", test = false },
     { name = "mcp_connections_follow_ups", path = "tests/mcp_connections_follow_ups.rs", test = false },
     { name = "model_step_start_event_tests", path = "tests/model_step_start_event_tests.rs", test = false },
     { name = "model_step_tests", path = "tests/model_step_tests.rs", test = false },

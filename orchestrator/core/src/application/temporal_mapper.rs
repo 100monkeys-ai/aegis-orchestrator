@@ -195,6 +195,14 @@ pub struct TemporalWorkflowState {
     pub parallel_container_steps: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel_container_completion: Option<String>,
+    /// How many steps run at once (AEGIS ADR-050, Update of 2026-12-19, E6);
+    /// sent only when the state says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_container_max_parallel: Option<u32>,
+    /// Whether the first step that fails cancels the others; sent only for a
+    /// matrix that fails fast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_container_cancel_on_failure: Option<bool>,
 
     // ── Subworkflow-specific (ADR-065) ──────────────────────────────
     /// Child workflow identifier (name or UUID)
@@ -496,6 +504,8 @@ impl TemporalWorkflowMapper {
                     container_run_network: None,
                     parallel_container_steps: None,
                     parallel_container_completion: None,
+                    parallel_container_max_parallel: None,
+                    parallel_container_cancel_on_failure: None,
                     subworkflow_id: None,
                     subworkflow_mode: None,
                     subworkflow_result_key: None,
@@ -556,6 +566,8 @@ impl TemporalWorkflowMapper {
                 container_run_network: None,
                 parallel_container_steps: None,
                 parallel_container_completion: None,
+                parallel_container_max_parallel: None,
+                parallel_container_cancel_on_failure: None,
                 subworkflow_id: None,
                 subworkflow_mode: None,
                 subworkflow_result_key: None,
@@ -611,6 +623,8 @@ impl TemporalWorkflowMapper {
                 container_run_network: None,
                 parallel_container_steps: None,
                 parallel_container_completion: None,
+                parallel_container_max_parallel: None,
+                parallel_container_cancel_on_failure: None,
                 subworkflow_id: None,
                 subworkflow_mode: None,
                 subworkflow_result_key: None,
@@ -667,6 +681,8 @@ impl TemporalWorkflowMapper {
                 container_run_network: None,
                 parallel_container_steps: None,
                 parallel_container_completion: None,
+                parallel_container_max_parallel: None,
+                parallel_container_cancel_on_failure: None,
                 subworkflow_id: None,
                 subworkflow_mode: None,
                 subworkflow_result_key: None,
@@ -757,6 +773,8 @@ impl TemporalWorkflowMapper {
                     container_run_network: None,
                     parallel_container_steps: None,
                     parallel_container_completion: None,
+                    parallel_container_max_parallel: None,
+                    parallel_container_cancel_on_failure: None,
                     subworkflow_id: None,
                     subworkflow_mode: None,
                     subworkflow_result_key: None,
@@ -848,6 +866,8 @@ impl TemporalWorkflowMapper {
                         .map(crate::infrastructure::network_layer::wire::policy_wire_json),
                     parallel_container_steps: None,
                     parallel_container_completion: None,
+                    parallel_container_max_parallel: None,
+                    parallel_container_cancel_on_failure: None,
                     subworkflow_id: None,
                     subworkflow_mode: None,
                     subworkflow_result_key: None,
@@ -871,6 +891,8 @@ impl TemporalWorkflowMapper {
             StateKind::ParallelContainerRun {
                 steps,
                 completion,
+                max_parallel,
+                matrix,
                 runner: _,
             } => {
                 let completion_str = match completion {
@@ -934,6 +956,10 @@ impl TemporalWorkflowMapper {
                             .collect(),
                     )),
                     parallel_container_completion: Some(completion_str),
+                    parallel_container_max_parallel: *max_parallel,
+                    parallel_container_cancel_on_failure: matrix
+                        .as_ref()
+                        .and_then(|written| written.matrix.fail_fast.then_some(true)),
                     subworkflow_id: None,
                     subworkflow_mode: None,
                     subworkflow_result_key: None,
@@ -1019,6 +1045,8 @@ impl TemporalWorkflowMapper {
                     container_run_network: None,
                     parallel_container_steps: None,
                     parallel_container_completion: None,
+                    parallel_container_max_parallel: None,
+                    parallel_container_cancel_on_failure: None,
                     subworkflow_id: None,
                     subworkflow_mode: None,
                     subworkflow_result_key: None,
@@ -1089,6 +1117,8 @@ impl TemporalWorkflowMapper {
                     // ParallelContainerRun fields
                     parallel_container_steps: None,
                     parallel_container_completion: None,
+                    parallel_container_max_parallel: None,
+                    parallel_container_cancel_on_failure: None,
                     // Subworkflow fields (ADR-065)
                     subworkflow_id: Some(workflow_id.clone()),
                     subworkflow_mode: Some(mode_str.to_string()),
