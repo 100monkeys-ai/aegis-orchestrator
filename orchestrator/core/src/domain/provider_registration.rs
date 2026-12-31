@@ -9,6 +9,8 @@
 //! - `mode: tools`: the server's `read`, `create` and optional `update` and
 //!   `delete` tools, with the `identity` fields that name the object, and
 //!   optionally the `shape` the server's tools give it;
+//!   With an `api` they are operations of a REST API that is stored at the
+//!   gateway (`provider_api`), and no server is named;
 //! - `mode: code`: the server's code tool (`execute`) with a generator built
 //!   into the orchestrator, which turns a resource into code no model wrote.
 //!
@@ -19,6 +21,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::domain::app_connection::AppRights;
+use crate::domain::provider_api::ApiKind;
+use crate::domain::provider_lists::{
+    list_operations, list_problems, Find, Lists, Pages, SetRule,
+};
 use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::TenantId;
 
@@ -48,8 +55,18 @@ pub const CODE_GENERATORS: &[(&str, &[&str])] = &[("cloudflare", CLOUDFLARE_KIND
 pub struct ProviderRegistrationSpec {
     /// What a state's `spec.provider` names.
     pub name: String,
-    /// The MCP server its tools are called on.
+    /// The MCP server its tools are called on; empty when every kind has an
+    /// `api`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub server: String,
+    /// The provider whose connection the calls of an `api` carry; named by a
+    /// platform registration alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    /// What the short-lived tokens of an App's connection may do, in a plan
+    /// and in an apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rights: Option<AppRights>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub kinds: Vec<KindMapping>,
@@ -57,10 +74,96 @@ pub struct ProviderRegistrationSpec {
 
 /// One resource kind and how it reaches the server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(try_from = "GivenKind")]
 pub struct KindMapping {
     pub kind: String,
     #[serde(flatten)]
     pub via: KindVia,
+    /// The names it was given that no kind of its mode has. They are a problem
+    /// where it is stored and used, not where a stored one is only listed.
+    #[serde(skip)]
+    pub unknown: Vec<String>,
+}
+
+/// A kind as it is written, before its names are looked at.
+#[derive(Deserialize)]
+struct GivenKind {
+    kind: String,
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+}
+
+impl TryFrom<GivenKind> for KindMapping {
+    type Error = serde_json::Error;
+
+    fn try_from(given: GivenKind) -> Result<Self, Self::Error> {
+        let names: Vec<String> = given.rest.keys().cloned().collect();
+        let via: KindVia = serde_json::from_value(Value::Object(given.rest))?;
+        let known: &[&str] = match &via {
+            KindVia::Tools { .. } => &[
+                "mode",
+                "api",
+                "identity",
+                "required",
+                "slash",
+                "repository",
+                "repository_owner",
+                "no_repository",
+                "find",
+                "pages",
+                "whole_lists",
+                "sets",
+                "read",
+                "create",
+                "update",
+                "delete",
+                "shape",
+            ],
+            KindVia::Code { .. } => &["mode", "tool", "generator"],
+        };
+        Ok(Self {
+            kind: given.kind,
+            via,
+            unknown: names
+                .into_iter()
+                .filter(|name| !known.contains(&name.as_str()))
+                .collect(),
+        })
+    }
+}
+
+impl KindMapping {
+    /// Every name in it that nothing reads, and every problem with how it
+    /// finds its objects and reads its lists.
+    pub fn list_problems(&self) -> Vec<String> {
+        let mut p: Vec<String> = self
+            .unknown
+            .iter()
+            .map(|name| format!("{name:?} is no field of a kind of this mode"))
+            .collect();
+        if let KindVia::Tools {
+            api,
+            identity,
+            find,
+            pages,
+            whole_lists,
+            sets,
+            shape,
+            ..
+        } = &self.via
+        {
+            p.extend(list_problems(
+                api.is_some(),
+                identity,
+                shape.as_deref(),
+                find.as_deref(),
+                pages.as_ref(),
+                *whole_lists,
+                sets,
+            ));
+        }
+        p
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -68,9 +171,45 @@ pub struct KindMapping {
 pub enum KindVia {
     /// A tool per operation.
     Tools {
+        /// The REST API, stored at the gateway, whose operations `read`,
+        /// `create`, `update` and `delete` are.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api: Option<uuid::Uuid>,
         identity: Vec<String>,
+        /// The fields every state has to declare.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        required: Vec<String>,
+        /// The fields whose value may hold a slash in an operation's path.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        slash: Vec<String>,
+        /// With an App's connection: the identity field that names the one
+        /// repository the object stands in, which its tokens are for alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repository: Option<String>,
+        /// Said with `repository`: the identity field that names its owner. A
+        /// token is asked for by the name alone, so its answer is compared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repository_owner: Option<String>,
+        /// Said in place of both: the object stands in none, and its tokens
+        /// are for all that the App is installed on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_repository: bool,
+        /// How the object is found that the provider names by its own id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        find: Option<Box<Find>>,
+        /// How the lists of `find` and `sets` are asked for page by page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pages: Option<Pages>,
+        /// Said in place of `pages`: each of those lists is answered whole.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_lists: bool,
+        /// The fields whose entries have no order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sets: Vec<SetRule>,
         read: String,
-        create: String,
+        /// Without it, an object that is not there is a failure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        create: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         update: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,13 +242,14 @@ pub struct ToolShape {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_argument: Option<String>,
     /// What the structured content of a failed read holds when the object is
-    /// not there, as `{"code": 404}`. Any other failure stays a failure.
+    /// not there, as `{"code": 404}`; of an operation, `{"status": 404}`. Any
+    /// other failure stays a failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absent: Option<Map<String, Value>>,
 }
 
 /// The field a `{"$field": name}` names, or `None` for any other value.
-fn placed_field(v: &Value) -> Option<&str> {
+pub(super) fn placed_field(v: &Value) -> Option<&str> {
     let o = v.as_object().filter(|o| o.len() == 1)?;
     o.get("$field")?.as_str()
 }
@@ -133,18 +273,24 @@ impl ToolShape {
         Some(out)
     }
 
-    /// `declared` laid out as `object`; as it is with no `object`.
+    /// `declared` laid out as `object`; as it is with no `object`. An inner
+    /// object that is empty because its fields were not declared is left out.
     pub fn lay_out(&self, declared: Value) -> Value {
         fn fill(template: &Value, declared: &Value) -> Option<Value> {
             if let Some(f) = placed_field(template) {
                 return declared.get(f).cloned();
             }
             Some(match template {
-                Value::Object(o) => Value::Object(
-                    o.iter()
+                Value::Object(o) => {
+                    let filled: Map<String, Value> = o
+                        .iter()
                         .filter_map(|(k, v)| Some((k.clone(), fill(v, declared)?)))
-                        .collect(),
-                ),
+                        .collect();
+                    if filled.is_empty() && !o.is_empty() {
+                        return None;
+                    }
+                    Value::Object(filled)
+                }
                 Value::Array(a) => {
                     Value::Array(a.iter().filter_map(|v| fill(v, declared)).collect())
                 }
@@ -152,13 +298,15 @@ impl ToolShape {
             })
         }
         match &self.object {
-            Some(object) => fill(object, &declared).unwrap_or(Value::Null),
+            Some(object) => fill(object, &declared).unwrap_or_else(|| json!({})),
             None => declared,
         }
     }
 
-    /// Every problem with the shape of a kind named by `identity`.
-    fn problems(&self, identity: &[String]) -> Vec<String> {
+    /// Every problem with the shape of a kind named by `identity`. Whether an
+    /// operation's path takes what `object` does not place is known only from
+    /// its `api`, and checked with it.
+    fn problems(&self, identity: &[String], by_api: bool) -> Vec<String> {
         let mut p = Vec::new();
         for f in identity.iter().filter(|f| self.args.contains_key(*f)) {
             p.push(format!("shape.args {f:?} is an identity field"));
@@ -168,7 +316,10 @@ impl ToolShape {
         }
         if let Some(placed) = self.placed() {
             // An object written without what names it would not be the one read.
-            for f in identity.iter().filter(|f| !placed.contains(&f.as_str())) {
+            for f in identity
+                .iter()
+                .filter(|f| !by_api && !placed.contains(&f.as_str()))
+            {
                 p.push(format!(
                     "shape.object does not place {f}, an identity field"
                 ));
@@ -188,6 +339,18 @@ impl ToolShape {
             if self.object.is_none() {
                 p.push("shape.object_argument needs object".into());
             }
+            if by_api {
+                p.push("shape.object_argument is for a tool; an operation takes the object".into());
+            }
+        }
+        let not_found = json!({ "status": 404 });
+        if by_api
+            && self
+                .absent
+                .as_ref()
+                .is_some_and(|absent| Some(absent) != not_found.as_object())
+        {
+            p.push("shape.absent of an operation can only be {\"status\": 404}".into());
         }
         // An empty one would match every failure, and a failed read must not
         // become a create.
@@ -242,6 +405,15 @@ fn tool_ok(tool: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// An `operationId` of an API's text.
+fn operation_ok(operation: &str) -> bool {
+    !operation.is_empty()
+        && operation.len() <= 200
+        && operation
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+}
+
 impl ProviderRegistrationSpec {
     /// Every problem with the registration, or none.
     pub fn problems(&self) -> Vec<String> {
@@ -252,7 +424,19 @@ impl ProviderRegistrationSpec {
                 self.name
             ));
         }
-        if !server_ok(&self.server) {
+        if let Some(connection) = &self.connection {
+            if !server_ok(connection) {
+                p.push(format!(
+                    "connection {connection:?} must name a provider: lowercase letters, digits, '-' or '_'"
+                ));
+            }
+            if self.kinds.iter().all(|k| k.api().is_none()) {
+                p.push("connection is used only by a kind with an api".into());
+            }
+        }
+        p.extend(self.rights_problems());
+        p.extend(self.repository_problems());
+        if !server_ok(&self.server) && (self.uses_server() || !self.server.is_empty()) {
             p.push(format!(
                 "server {:?} must name an MCP server: lowercase letters, digits, '-' or '_'",
                 self.server
@@ -273,8 +457,15 @@ impl ProviderRegistrationSpec {
             if !seen.insert(k.kind.clone()) {
                 p.push(format!("{at}: duplicate kind {:?}", k.kind));
             }
+            let by_api = k.api().is_some();
             let mut tool = |role: &str, t: &str| {
-                if !tool_ok(t) {
+                if by_api {
+                    if !operation_ok(t) {
+                        p.push(format!(
+                            "{at}: {role} operation {t:?} must be an operationId of the api"
+                        ));
+                    }
+                } else if !tool_ok(t) {
                     p.push(format!(
                         "{at}: {role} tool {t:?} must be a tool name on the server, without the server's prefix"
                     ));
@@ -302,14 +493,24 @@ impl ProviderRegistrationSpec {
                 }
                 KindVia::Tools {
                     identity,
+                    required,
+                    slash,
+                    find,
+                    sets,
                     read,
                     create,
                     update,
                     delete,
                     shape,
+                    ..
                 } => {
                     tool("read", read);
-                    tool("create", create);
+                    for operation in list_operations(find.as_deref(), sets) {
+                        tool(operation.role, operation.id);
+                    }
+                    if let Some(t) = create {
+                        tool("create", t);
+                    }
                     if let Some(t) = update {
                         tool("update", t);
                     }
@@ -328,18 +529,92 @@ impl ProviderRegistrationSpec {
                             ));
                         }
                     }
+                    let placed = shape.as_ref().and_then(|s| s.placed());
+                    for f in required {
+                        let has_a_place = identity.contains(f)
+                            || sets.iter().any(|set| &set.field == f)
+                            || placed.as_ref().is_none_or(|p| p.contains(&f.as_str()));
+                        if ["", "id", "kind", "state"].contains(&f.as_str()) || !has_a_place {
+                            p.push(format!(
+                                "{at}: required field {f:?} is not a field of its kind"
+                            ));
+                        }
+                    }
+                    for f in slash {
+                        let given = identity.contains(f)
+                            || shape.as_ref().is_some_and(|s| s.args.contains_key(f));
+                        if !by_api || !given {
+                            p.push(format!(
+                                "{at}: slash {f:?} must be an identity field or a fixed argument of a kind with an api"
+                            ));
+                        }
+                    }
                     if let Some(shape) = shape {
                         p.extend(
                             shape
-                                .problems(identity)
+                                .problems(identity, by_api)
                                 .into_iter()
                                 .map(|problem| format!("{at}: {problem}")),
                         );
                     }
                 }
             }
+            let of_lists = k.list_problems().into_iter();
+            p.extend(of_lists.map(|problem| format!("{at}: {problem}")));
         }
+        p.extend(self.reads_that_write());
         p
+    }
+
+    /// Every `read` tool that a kind also names to create, update or delete:
+    /// a plan calls `read`, and changes nothing.
+    pub fn reads_that_write(&self) -> Vec<String> {
+        // Two APIs may use one name for different operations.
+        let tools = |k: &KindMapping| match &k.via {
+            KindVia::Tools {
+                api,
+                find,
+                sets,
+                read,
+                create,
+                update,
+                delete,
+                ..
+            } => {
+                let mut reads = vec![(*api, read.clone())];
+                let mut writes: Vec<_> = [create, update, delete]
+                    .into_iter()
+                    .flatten()
+                    .map(|t| (*api, t.clone()))
+                    .collect();
+                for operation in list_operations(find.as_deref(), sets) {
+                    let all = if operation.writes {
+                        &mut writes
+                    } else {
+                        &mut reads
+                    };
+                    all.push((*api, operation.id.to_string()));
+                }
+                Some((reads, writes))
+            }
+            KindVia::Code { .. } => None,
+        };
+        let writes: std::collections::HashSet<(Option<uuid::Uuid>, String)> = self
+            .kinds
+            .iter()
+            .filter_map(tools)
+            .flat_map(|(_, writes)| writes)
+            .collect();
+        self.kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| Some((i, tools(k)?.0)))
+            .flat_map(|(i, reads)| reads.into_iter().map(move |read| (i, read)))
+            .filter(|(_, read)| writes.contains(read))
+            .map(|(i, (_, read))| {
+                format!("kinds[{i}]: read tool {read:?} also creates, updates or deletes, so it is no read")
+            })
+            .collect()
     }
 
     pub fn kind(&self, kind: &str) -> Option<&KindMapping> {
@@ -521,13 +796,83 @@ pub enum ProviderCall {
     Execute { tool: String, args: Value },
     /// Read by identity, then write the difference with the kind's tools.
     Converge(ToolConverge),
+    /// Nothing is called: a plan of a version not approved, through a
+    /// registration of the workspace's own. The words are the plan's answer.
+    NotChecked(String),
+}
+
+impl ProviderCall {
+    /// Whether it calls the operations of a stored API, not a server's tools.
+    pub fn on_api(&self) -> bool {
+        matches!(self, Self::Converge(c) if c.api.is_some())
+    }
+
+    /// Whether it carries a token for every repository an App is installed on.
+    pub fn for_every_repository(&self) -> bool {
+        matches!(self, Self::Converge(c) if c.api.as_ref().is_some_and(|api| api.for_every_repository()))
+    }
+
+    /// This call as a plan answers it without making it.
+    pub fn not_checked(&self) -> Self {
+        let would = match self {
+            Self::Execute { tool, .. } => format!("call {tool}"),
+            Self::Converge(c) => {
+                let mut writes: Vec<&str> = [&c.create, &c.update, &c.delete]
+                    .into_iter()
+                    .filter_map(|tool| tool.as_deref())
+                    .collect();
+                writes.extend(c.lists.sets.iter().filter_map(|s| s.rule.write.as_deref()));
+                let writes = writes.join(" or ");
+                let may_drop = if c.api.is_some() && c.present && c.update.is_some() {
+                    "; its write may drop fields that the state does not declare, and nobody has looked which"
+                } else {
+                    ""
+                };
+                format!(
+                    "read it with {}, then call {writes} if it differs{may_drop}",
+                    c.read
+                )
+            }
+            Self::NotChecked(_) => return self.clone(),
+        };
+        Self::NotChecked(format!(
+            "{}; an apply would {would}",
+            crate::domain::host_state::NOT_CHECKED
+        ))
+    }
+}
+
+/// The digest of what `calls` reach on `server`: each resource's tools and
+/// the identity they are given. A plan's and an apply's of one version are
+/// the same while its registration is; what is written is the version's own.
+/// Of a stored API's operations it holds everything the kind registers.
+pub fn calls_sha256(server: &str, calls: &[(String, ProviderCall)]) -> String {
+    let tools: Vec<Value> = calls
+        .iter()
+        .map(|(id, call)| match call {
+            ProviderCall::Execute { tool, .. } => json!([id, tool]),
+            ProviderCall::Converge(c) => match &c.api {
+                Some(api) => json!([id, api.covered(), c.identity]),
+                None => json!([id, c.read, c.create, c.update, c.delete, c.identity]),
+            },
+            ProviderCall::NotChecked(_) => json!([id]),
+        })
+        .collect();
+    crate::domain::run_tree::sha256_hex(json!([server, tools]).to_string().as_bytes())
 }
 
 /// A `tools` kind's resource: what is read and what is written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolConverge {
+    /// The stored API whose operations the four below are; `None`, they are
+    /// tools of the registration's server.
+    pub api: Option<Box<ApiKind>>,
+    /// The names in the path the object was read by, which are no fields of it.
+    pub addressed: Vec<String>,
+    /// How it is found, and which of its fields are sets.
+    pub lists: Box<Lists>,
     pub read: String,
-    pub create: String,
+    pub create: Option<String>,
     pub update: Option<String>,
     pub delete: Option<String>,
     /// The identity fields and the shape's fixed arguments, the read and
@@ -557,7 +902,7 @@ pub enum ToolStep {
 
 /// `have` projected onto the shape of `want`: only declared fields count,
 /// so a field the provider adds is no difference.
-fn project(have: Option<&Value>, want: &Value) -> Value {
+pub(super) fn project(have: Option<&Value>, want: &Value) -> Value {
     match want {
         Value::Object(w) => Value::Object(
             w.iter()
@@ -601,6 +946,11 @@ impl ToolConverge {
         }
     }
 
+    /// Whether `field`, declared as `value`, only says where the object is.
+    pub(super) fn is_its_address(&self, field: &str, value: &Value) -> bool {
+        self.addressed.iter().any(|name| name == field) && self.identity.get(field) == Some(value)
+    }
+
     pub fn decide(&self, have: Option<&Value>) -> ToolStep {
         match (have, self.present) {
             (None, false) => ToolStep::AbsentAlready,
@@ -608,6 +958,9 @@ impl ToolConverge {
                 Some(_) => ToolStep::Delete(self.identity.clone()),
                 None => ToolStep::Refused("its kind has no delete tool".into()),
             },
+            (None, true) if self.create.is_none() => {
+                ToolStep::Refused("it is not there, and its kind has no create tool".into())
+            }
             (None, true) => ToolStep::Create(self.write_args()),
             (Some(have), true) => {
                 let fields: Vec<String> = self
@@ -615,6 +968,7 @@ impl ToolConverge {
                     .as_object()
                     .map(|o| {
                         o.iter()
+                            .filter(|(k, w)| !self.is_its_address(k, w))
                             .filter(|(k, w)| project(have.get(k.as_str()), w) != **w)
                             .map(|(k, _)| k.clone())
                             .collect()

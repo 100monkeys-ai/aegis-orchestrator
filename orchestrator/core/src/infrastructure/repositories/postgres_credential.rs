@@ -13,7 +13,8 @@
 //!                      label, secret_path, scope, scope_team_id, status,
 //!                      oauth_scopes, external_account_id, service_url, tags,
 //!                      created_at, updated_at, mailbox_settings, reach,
-//!                      calendar_settings)
+//!                      calendar_settings, credential_template,
+//!                      secret_replaced_at, app_settings)
 //! credential_grants    (id, binding_id, target_type, target_value, granted_at, granted_by)
 //! oauth_pending_states (state, binding_id, pkce_verifier, redirect_uri, created_at)
 //! ```
@@ -132,6 +133,7 @@ fn credential_type_to_str(ct: &CredentialType) -> &'static str {
         CredentialType::ServiceAccount => "service_account",
         CredentialType::Mailbox => "mailbox",
         CredentialType::Calendar => "calendar",
+        CredentialType::App => "app",
     }
 }
 
@@ -143,6 +145,7 @@ fn str_to_credential_type(s: &str) -> anyhow::Result<CredentialType> {
         "service_account" => Ok(CredentialType::ServiceAccount),
         "mailbox" => Ok(CredentialType::Mailbox),
         "calendar" => Ok(CredentialType::Calendar),
+        "app" => Ok(CredentialType::App),
         other => Err(anyhow::anyhow!("Unknown credential_type: {other}")),
     }
 }
@@ -262,6 +265,14 @@ fn hydrate_binding(row: &sqlx::postgres::PgRow) -> anyhow::Result<UserCredential
         .map(serde_json::from_value)
         .transpose()
         .map_err(|e| anyhow::anyhow!("Invalid credential_template for binding {id}: {e}"))?;
+    // Migration 178 (AEGIS DEC-137 c10); NULL until a secret is replaced.
+    let secret_replaced_at: Option<DateTime<Utc>> = row.try_get("secret_replaced_at")?;
+    // Migration 180; NULL for every binding that holds no App's key.
+    let app_settings: Option<serde_json::Value> = row.try_get("app_settings")?;
+    let app = app_settings
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("Invalid app_settings for binding {id}: {e}"))?;
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
     let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
 
@@ -305,6 +316,8 @@ fn hydrate_binding(row: &sqlx::postgres::PgRow) -> anyhow::Result<UserCredential
             reach,
             calendar,
             credential_template,
+            secret_replaced_at,
+            app,
         },
         grants: Vec::new(),
         created_at,
@@ -455,6 +468,13 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
             .map(serde_json::to_value)
             .transpose()
             .map_err(|e| anyhow::anyhow!("Failed to encode credential_template: {e}"))?;
+        let app_settings: Option<serde_json::Value> = binding
+            .metadata
+            .app
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("Failed to encode app_settings: {e}"))?;
 
         let saved = sqlx::query(
             r#"
@@ -463,9 +483,9 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
                 label, secret_path, scope, scope_team_id, status,
                 oauth_scopes, external_account_id, service_url, tags,
                 created_at, updated_at, mailbox_settings, reach, calendar_settings,
-                credential_template
+                credential_template, secret_replaced_at, app_settings
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
             ON CONFLICT (id) DO UPDATE SET
                 owner_user_id       = EXCLUDED.owner_user_id,
                 credential_type     = EXCLUDED.credential_type,
@@ -483,7 +503,10 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
                 mailbox_settings    = EXCLUDED.mailbox_settings,
                 reach               = EXCLUDED.reach,
                 calendar_settings   = EXCLUDED.calendar_settings,
-                credential_template = EXCLUDED.credential_template
+                credential_template = EXCLUDED.credential_template,
+                -- A save of an older copy never takes a replacement back:
+                -- app_settings of a stored row change in update alone.
+                secret_replaced_at  = GREATEST(credential_bindings.secret_replaced_at, EXCLUDED.secret_replaced_at)
             WHERE credential_bindings.tenant_id = EXCLUDED.tenant_id
             "#,
         )
@@ -507,6 +530,8 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         .bind(&reach)
         .bind(&calendar_settings)
         .bind(&credential_template)
+        .bind(binding.metadata.secret_replaced_at)
+        .bind(&app_settings)
         .execute(&self.pool)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to save credential binding {}: {e}", binding.id))?;
@@ -737,6 +762,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         let mailbox_settings = to_json("mailbox_settings", metadata.mailbox.as_ref())?;
         let reach = to_json("reach", metadata.reach.as_ref())?;
         let calendar_settings = to_json("calendar_settings", metadata.calendar.as_ref())?;
+        let app_settings = to_json("app_settings", metadata.app.as_ref())?;
         let credential_template =
             to_json("credential_template", metadata.credential_template.as_ref())?;
 
@@ -763,7 +789,9 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
                 mailbox_settings    = $16,
                 reach               = $17,
                 calendar_settings   = $18,
-                credential_template = $19
+                credential_template = $19,
+                secret_replaced_at  = GREATEST(credential_bindings.secret_replaced_at, $20),
+                app_settings        = $21
             WHERE id = $1 AND tenant_id = $2 AND updated_at = $3
             "#,
         )
@@ -786,6 +814,8 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         .bind(&reach)
         .bind(&calendar_settings)
         .bind(&credential_template)
+        .bind(metadata.secret_replaced_at)
+        .bind(&app_settings)
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
@@ -1117,6 +1147,8 @@ mod provider_storage_tests {
                     reach: None,
                     calendar: None,
                     credential_template: None,
+                    secret_replaced_at: None,
+                    app: None,
                 },
                 grants: Vec::new(),
                 created_at: chrono::Utc::now(),

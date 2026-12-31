@@ -11,7 +11,9 @@
 #
 # Each step is one provider call per object, as you, with the binding this
 # run's `contexts` chose for the provider (for Cloudflare, the token in
-# your Vault). PLAN reads and compares each object. APPLY writes only the
+# your Vault). A provider that acts through an App takes no such choice: the
+# input `connection` names the App's connection, by its id in your Vault, in
+# the workspace the run is in. PLAN reads and compares each object. APPLY writes only the
 # differences, stopping at the first object that fails. VERIFY plans again:
 # a converged state reports no change.
 
@@ -34,6 +36,9 @@ metadata:
       name:
         type: string
         description: "The ProviderState to apply, by name."
+      connection:
+        type: string
+        description: "For a provider that acts through an App: the id of the App's connection in your Vault, in this workspace. Leave it out for every other provider."
     required:
       - name
 
@@ -47,6 +52,7 @@ spec:
       action: provider_state_plan
       args:
         name: "{{input.name}}"
+        connection: '{{default input.connection ""}}'
       transitions:
         - condition: on_success
           target: APPLY
@@ -58,6 +64,7 @@ spec:
       action: provider_state_apply
       args:
         name: "{{input.name}}"
+        connection: '{{default input.connection ""}}'
       transitions:
         - condition: on_success
           target: VERIFY
@@ -69,6 +76,7 @@ spec:
       action: provider_state_plan
       args:
         name: "{{input.name}}"
+        connection: '{{default input.connection ""}}'
       transitions:
         - condition: on_success
           target: COMPLETE

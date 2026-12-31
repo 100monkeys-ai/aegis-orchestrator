@@ -222,6 +222,8 @@ async fn a_credential_binding_and_its_grants_are_updated_within_its_tenant() {
             reach: None,
             calendar: None,
             credential_template: None,
+            secret_replaced_at: None,
+            app: None,
         },
         grants: Vec::new(),
         created_at: now,

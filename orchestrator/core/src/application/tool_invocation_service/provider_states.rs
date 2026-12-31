@@ -93,7 +93,7 @@ fn registration_arg(args: &Value) -> Result<ProviderRegistrationSpec, String> {
             .map_err(|e| format!("`registration` is not a JSON object: {e}"))?,
         Some(v @ Value::Object(_)) => v.clone(),
         _ => {
-            return Err("`registration` is required: an object with name, server and kinds.".into())
+            return Err("`registration` is required: an object with name, kinds, and server unless every kind has an api.".into())
         }
     };
     serde_json::from_value(value).map_err(|e| format!("`registration` is not a registration: {e}"))
@@ -470,20 +470,13 @@ impl ToolInvocationService {
                     .await
                     .map_err(err)?;
                 // An approved apply writes only the version its card showed.
-                let moved = !check
-                    && super::host_states::approved_pin(args).is_some_and(|pin| {
-                        pin.version != state.version
-                            || pin.manifest_sha256
-                                != crate::domain::host_state::manifest_sha256(&state.manifest_yaml)
-                    });
-                if moved {
+                if !check && super::host_states::moved_since_card(args, &state) {
                     return Err(
                         crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED
                             .to_string(),
                     );
                 }
-                let (server, calls) = service.calls(tenant, &state, check).await.map_err(err)?;
-                let acting = self
+                let mut acting = self
                     .gateway_acting(
                         agent_id,
                         execution_id,
@@ -492,7 +485,29 @@ impl ToolInvocationService {
                         call_contexts,
                     )
                     .await;
-                Ok(self
+                let named = super::app_connections::named_in(args);
+                acting.app = self
+                    .named_app(tenant, acting.user_id.as_deref(), &state, named)
+                    .await?;
+                let own = self.own_registration(tenant, &state).await.map_err(err)?;
+                let for_person = acting.user_id.as_deref();
+                let (server, calls) = match &own {
+                    Some(_) => {
+                        service
+                            .calls_on_own_server(tenant, &state, for_person, check)
+                            .await
+                    }
+                    None => service.calls(tenant, &state, for_person, check).await,
+                }
+                .map_err(err)?;
+                // Nor other calls than those its yes was given for.
+                let found = if check {
+                    None
+                } else {
+                    let app = acting.app.as_ref();
+                    super::host_states::approved_objects(args, &server, &calls, app)?
+                };
+                let mut report = self
                     .provider_state_report(
                         execution_id.0,
                         tenant,
@@ -500,10 +515,20 @@ impl ToolInvocationService {
                         &state.name,
                         state.version,
                         &server,
+                        own.as_ref(),
                         calls,
                         check,
+                        found,
                     )
-                    .await)
+                    .await;
+                // A person at a screen is asked; a run is only told.
+                let ask = !acting.has_execution_record && report.get("not_checked").is_some();
+                if let Some(registration) = own.as_ref().filter(|_| ask) {
+                    report["reads"] = self
+                        .ask_for_reads(tenant, &acting, registration, execution_id)
+                        .await;
+                }
+                Ok(report)
             }
             "aegis.provider_state.provider.list" => {
                 let views = |list: Vec<ProviderRegistration>| {
@@ -537,7 +562,24 @@ impl ToolInvocationService {
                     .save_provider(tenant, spec, &actor)
                     .await
                     .map_err(err)?;
-                Ok(json!({ "provider": registration_view(&saved) }))
+                let mut answer = json!({ "provider": registration_view(&saved) });
+                // The person whose credential its plans would use is asked
+                // now, not at the first plan (AEGIS DEC-137 c10).
+                if self.is_on_own_server(&saved) {
+                    let acting = self
+                        .gateway_acting(
+                            agent_id,
+                            execution_id,
+                            tenant,
+                            caller_identity,
+                            call_contexts,
+                        )
+                        .await;
+                    answer["reads"] = self
+                        .ask_for_reads(tenant, &acting, &saved, execution_id)
+                        .await;
+                }
+                Ok(answer)
             }
             "aegis.provider_state.provider.delete" => {
                 self.may_write_registrations_in(tenant, caller_identity)

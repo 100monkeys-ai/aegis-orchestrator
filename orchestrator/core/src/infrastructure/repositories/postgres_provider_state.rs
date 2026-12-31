@@ -146,4 +146,50 @@ impl ProviderStateRepository for PgProviderStateRepository {
             .map_err(db)?;
         Ok(done.rows_affected() > 0)
     }
+
+    async fn record_apply(
+        &self,
+        tenant: &TenantId,
+        person: &str,
+        name: &str,
+        version: i32,
+        calls_sha256: &str,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "INSERT INTO provider_state_applies \
+             (tenant_id, person_sub, state_name, version, calls_sha256) \
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant.as_str())
+        .bind(person)
+        .bind(name)
+        .bind(version)
+        .bind(calls_sha256)
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn was_applied(
+        &self,
+        tenant: &TenantId,
+        person: &str,
+        name: &str,
+        version: i32,
+        calls_sha256: &str,
+    ) -> Result<bool, RepositoryError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM provider_state_applies WHERE tenant_id = $1 \
+             AND person_sub = $2 AND state_name = $3 AND version = $4 AND calls_sha256 = $5)",
+        )
+        .bind(tenant.as_str())
+        .bind(person)
+        .bind(name)
+        .bind(version)
+        .bind(calls_sha256)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)
+    }
 }

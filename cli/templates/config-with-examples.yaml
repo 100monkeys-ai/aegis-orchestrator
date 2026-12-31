@@ -736,6 +736,15 @@ spec:
   #       prompt: "consent"
 
   # --------------------------------------------------------------------------
+  # App connections (Optional)
+  # --------------------------------------------------------------------------
+  # Where the short-lived tokens of a person's App connection (a GitHub App's
+  # key in their Vault) are fetched. An https address; no connection can name
+  # another one. Set it for a GitHub Enterprise Server.
+  # app_connections:
+  #   token_address: "https://api.github.com"
+
+  # --------------------------------------------------------------------------
   # Billing (SaaS mode only, Optional)
   # --------------------------------------------------------------------------
   # Stripe integration for subscription management.

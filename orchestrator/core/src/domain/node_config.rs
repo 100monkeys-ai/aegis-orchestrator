@@ -300,6 +300,53 @@ pub struct NodeConfigSpec {
     /// and no issuer can be trusted.
     #[serde(default)]
     pub workload_identity: WorkloadIdentityConfig,
+    /// `spec.app_connections` (AEGIS ADR-157, Update of 2026-12-30, R12):
+    /// where the short-lived tokens of a connection that holds an App's key
+    /// are fetched. No connection names that address itself.
+    #[serde(default)]
+    pub app_connections: AppConnectionsConfig,
+}
+
+/// `spec.app_connections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppConnectionsConfig {
+    /// The https address of the provider's API; an App's signature is sent
+    /// there and nowhere else.
+    #[serde(default = "default_app_token_address")]
+    pub token_address: String,
+}
+
+fn default_app_token_address() -> String {
+    "https://api.github.com".to_string()
+}
+
+impl Default for AppConnectionsConfig {
+    fn default() -> Self {
+        Self {
+            token_address: default_app_token_address(),
+        }
+    }
+}
+
+impl AppConnectionsConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let url = url::Url::parse(&self.token_address).map_err(|e| {
+            anyhow::anyhow!("spec.app_connections.token_address is not a URL: {e}")
+        })?;
+        let plain = url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none();
+        if !plain {
+            anyhow::bail!(
+                "spec.app_connections.token_address must be an https address without a user, a query or a fragment"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// `spec.vault` (AEGIS ADR-150 V10). Node configuration, never a client id
@@ -2950,6 +2997,13 @@ impl SealGatewayConfig {
     }
 }
 
+/// The client Zaru Web signs a person in with, where `spec.zaru` names none.
+pub const DEFAULT_WEB_CLIENT_ID: &str = "zaru-client";
+
+fn default_web_client_id() -> String {
+    DEFAULT_WEB_CLIENT_ID.to_string()
+}
+
 /// Configuration for the Zaru consumer product service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZaruConfig {
@@ -2957,6 +3011,12 @@ pub struct ZaruConfig {
     pub public_url: SensitiveUrl,
     /// Shared secret for zaru-client internal endpoints. Supports `env:VAR_NAME` syntax.
     pub internal_secret: SensitiveString,
+    /// The client a person's session on Zaru Web is signed in with: its
+    /// tokens name it as `azp`. An API key has no claims, and the CLI and
+    /// each connected client name their own, so a yes that only the web may
+    /// give is told by it (AEGIS DEC-137 c10).
+    #[serde(default = "default_web_client_id")]
+    pub web_client_id: String,
 }
 
 /// Stripe billing configuration (SaaS mode only).
@@ -3282,6 +3342,7 @@ impl Default for NodeConfigSpec {
             goals: GoalsConfig::default(),
             vault: VaultConfig::default(),
             workload_identity: WorkloadIdentityConfig::default(),
+            app_connections: AppConnectionsConfig::default(),
         }
     }
 }
@@ -3708,6 +3769,8 @@ impl NodeConfigManifest {
         )
         .map_err(|e| anyhow::anyhow!("spec.workload_identity.{e}"))?;
 
+        self.spec.app_connections.validate()?;
+
         // Validate OAuth providers (AEGIS ADR-125 D2)
         let mut seen_oauth_providers = std::collections::HashSet::new();
         for entry in &self.spec.oauth_providers {
@@ -4101,6 +4164,7 @@ mod tests {
                 goals: GoalsConfig::default(),
                 vault: VaultConfig::default(),
                 workload_identity: WorkloadIdentityConfig::default(),
+                app_connections: AppConnectionsConfig::default(),
             },
         };
 
@@ -5194,6 +5258,20 @@ goals:
         spec.goals.validate().unwrap();
         let misspelt = serde_yaml::from_str::<GoalsConfig>("max_rounds: 3\n");
         assert!(misspelt.is_err(), "a misspelt key was accepted");
+    }
+
+    /// AEGIS DEC-137 c10: `spec.zaru.web_client_id` names the client a
+    /// person's session on Zaru Web is signed in with; absent, the default.
+    #[test]
+    fn the_web_client_is_named_in_the_configuration() {
+        let zaru = |more: &str| -> ZaruConfig {
+            serde_yaml::from_str(&format!(
+                "public_url: https://zaru.test\ninternal_secret: x\n{more}"
+            ))
+            .unwrap()
+        };
+        assert_eq!(zaru("").web_client_id, DEFAULT_WEB_CLIENT_ID);
+        assert_eq!(zaru("web_client_id: web-two\n").web_client_id, "web-two");
     }
 
     /// AEGIS ADR-150 V10: `spec.vault.client_secret_clients` parses to its

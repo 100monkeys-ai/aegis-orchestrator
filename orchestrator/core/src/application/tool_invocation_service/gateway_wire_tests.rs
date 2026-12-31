@@ -26,8 +26,9 @@ use crate::infrastructure::seal_gateway_proto::gateway_invocation_service_server
     GatewayInvocationService as GrpcGatewayInvocationService, GatewayInvocationServiceServer,
 };
 use crate::infrastructure::seal_gateway_proto::{
-    CredentialKind, ExploreApiRequest, ExploreApiResponse, InvokeCliRequest as PbInvokeCliRequest,
-    InvokeCliResponse, InvokeToolRequest as PbInvokeToolRequest, InvokeToolResponse,
+    ApiOperation, CallApiOperationRequest as PbCallApiOperationRequest, CallApiOperationResponse,
+    CredentialKind, DescribeApiRequest, DescribeApiResponse, ExploreApiRequest, ExploreApiResponse,
+    InvokeCliRequest as PbInvokeCliRequest, InvokeCliResponse, InvokeToolRequest as PbInvokeToolRequest, InvokeToolResponse,
     InvokeWorkflowRequest as PbInvokeWorkflowRequest, InvokeWorkflowResponse,
     ListToolsRequest as PbListToolsRequest, ListToolsResponse, ToolSummary,
 };
@@ -44,6 +45,9 @@ use tokio::sync::oneshot;
 #[path = "answered_step_tests.rs"]
 mod answered_step_tests;
 
+#[path = "provider_api_tests.rs"]
+mod provider_api_tests;
+
 const CONTEXT: &str = "wire-test-context";
 const USER: &str = "user-1";
 
@@ -59,6 +63,21 @@ struct Received {
     clis: Vec<PbInvokeCliRequest>,
     tools: Vec<PbInvokeToolRequest>,
 }
+
+/// The REST API the stub stores, and the calls of its operations.
+#[derive(Default)]
+struct StubApi {
+    provider: String,
+    operations: Vec<ApiOperation>,
+    /// What a call that only reads is answered; any other answers a 204.
+    read: (u32, Option<String>),
+    /// A provider that keeps its objects; it answers in place of `read`.
+    keeper: Option<Keeper>,
+    calls: Vec<PbCallApiOperationRequest>,
+}
+
+/// What a call of the stub's API is answered: the status and the JSON.
+type Keeper = Arc<dyn Fn(&PbCallApiOperationRequest) -> (u32, Option<Value>) + Send + Sync>;
 
 /// How the stub answers an invocation.
 #[derive(Clone)]
@@ -116,6 +135,7 @@ struct StubGateway {
     /// answers, in place of `answer`.
     pull_request: Arc<StdMutex<Option<Value>>>,
     received: Arc<StdMutex<Received>>,
+    api: Arc<StdMutex<StubApi>>,
 }
 
 impl StubGateway {
@@ -133,6 +153,7 @@ impl StubGateway {
             slow_bound_listings: None,
             pull_request: Arc::new(StdMutex::new(None)),
             received: Arc::new(StdMutex::new(Received::default())),
+            api: Arc::new(StdMutex::new(StubApi::default())),
         }
     }
 
@@ -253,6 +274,37 @@ impl GrpcGatewayInvocationService for StubGateway {
         _req: tonic::Request<ExploreApiRequest>,
     ) -> Result<tonic::Response<ExploreApiResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("not exercised"))
+    }
+    async fn call_api_operation(
+        &self,
+        req: tonic::Request<PbCallApiOperationRequest>,
+    ) -> Result<tonic::Response<CallApiOperationResponse>, tonic::Status> {
+        let call = req.into_inner();
+        let mut api = self.api.lock().unwrap();
+        let (status, body_json) = if let Some(keeper) = &api.keeper {
+            let (status, body) = keeper(&call);
+            (status, body.map(|body| body.to_string()))
+        } else if call.read_only {
+            api.read.clone()
+        } else {
+            (204, None)
+        };
+        api.calls.push(call);
+        Ok(tonic::Response::new(CallApiOperationResponse {
+            status,
+            body_json,
+            message: String::new(),
+        }))
+    }
+    async fn describe_api(
+        &self,
+        _req: tonic::Request<DescribeApiRequest>,
+    ) -> Result<tonic::Response<DescribeApiResponse>, tonic::Status> {
+        let api = self.api.lock().unwrap();
+        Ok(tonic::Response::new(DescribeApiResponse {
+            operations: api.operations.clone(),
+            provider: api.provider.clone(),
+        }))
     }
     async fn list_tools(
         &self,
@@ -1433,6 +1485,8 @@ impl Vault {
                 reach: None,
                 calendar: None,
                 credential_template: None,
+                secret_replaced_at: None,
+                app: None,
             },
             grants: Vec::new(),
             created_at: now,
@@ -7243,6 +7297,282 @@ async fn own_server_harness(
         .await;
     std::mem::forget(vault);
     (stub, h, owner, token, tls)
+}
+
+/// AEGIS ADR-157, Update of 2026-12-07 P1: a provider registration may name the
+/// workspace's own MCP server. A plan and an apply reach it by the address and
+/// the headers its binding holds (ADR-137), as an agent's call does, with the
+/// binding the run chose for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_state_reaches_the_workspaces_own_server_by_its_address() {
+    let label = r#"{"content":[{"type":"text","text":"{\"name\":\"bug\",\"color\":\"000000\"}"}],"isError":false}"#;
+    let (stub, h, owner, _token, _tls) =
+        own_server_harness(StubGateway::new(vec![], Answer::Result(label.to_string()))).await;
+    h.choose("acme", owner.id);
+
+    let records = own_server_state_runs(h, &["apply", "plan"], Yes::Given).await;
+
+    for record in &records {
+        assert_eq!(record["resources"][0]["status"], "changed", "{record}");
+    }
+    let sent = stub.received.lock().unwrap().tools.clone();
+    let tools: Vec<&str> = sent.iter().map(|call| call.tool.as_str()).collect();
+    assert_eq!(tools, ["get_label", "update_label", "get_label"]);
+    for call in &sent {
+        assert_eq!(call.server, "acme");
+        assert_eq!(call.server_url, "https://mcp.example.com/mcp");
+        assert!(call.credential.is_none());
+        assert!(call
+            .credential_headers
+            .iter()
+            .any(|header| header.name == "X-Own" && header.value == "whoami"));
+    }
+}
+
+/// Zaru ADR-0071 D1: a run that chose no binding for the workspace's own
+/// server reaches none of its person's, and nothing is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_state_sends_nothing_to_an_own_server_its_run_did_not_choose() {
+    let (stub, h, _owner, _token, _tls) =
+        own_server_harness(StubGateway::new(vec![], remote_result())).await;
+
+    let records = own_server_state_runs(h, &["apply", "plan"], Yes::Given).await;
+
+    for record in &records {
+        assert_eq!(record["resources"][0]["status"], "not_checked", "{record}");
+        let why = record["resources"][0]["diff"].as_str().unwrap();
+        let sentence = crate::application::credential_service::no_profile_names_sentence("acme");
+        assert!(why.contains(&sentence), "{record}");
+    }
+    assert!(
+        stub.received.lock().unwrap().tools.is_empty(),
+        "the own server was dialled"
+    );
+}
+
+/// A server's answer goes into the report, the run's record and the page, so
+/// no more than the start of it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_states_report_holds_the_start_of_a_long_answer() {
+    let long = json!({
+        "isError": true,
+        "content": [{ "type": "text", "text": "é".repeat(5000) }],
+    });
+    let (_stub, h, owner, _token, _tls) =
+        own_server_harness(StubGateway::new(vec![], Answer::Result(long.to_string()))).await;
+    h.choose("acme", owner.id);
+
+    let records = own_server_state_runs(h, &["apply", "plan"], Yes::Given).await;
+
+    for record in &records {
+        assert_eq!(record["resources"][0]["status"], "failed");
+        let why = record["resources"][0]["diff"].as_str().unwrap();
+        assert!(why.starts_with("the read tool failed: é"), "{why}");
+        assert!(
+            why.ends_with(" more characters are not shown"),
+            "the cut is not said: {why}"
+        );
+        assert!(why.chars().count() <= 2000);
+    }
+}
+
+/// AEGIS DEC-137 c10: no read of an own server is made before the yes of the
+/// person whose credential it carries, to what is sent now and where. That
+/// holds for a plan and for an apply's own look alike; neither waits, and an
+/// apply that could not look has not succeeded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_own_server_is_read_without_its_persons_yes() {
+    for yes in [
+        Yes::Missing,
+        Yes::AnotherPersons,
+        Yes::ToAnotherAddress,
+        Yes::TakenBack,
+    ] {
+        let (stub, h, owner, _token, _tls) =
+            own_server_harness(StubGateway::new(vec![], remote_result())).await;
+        h.choose("acme", owner.id);
+
+        let records = own_server_state_runs(h, &["plan", "apply"], yes).await;
+
+        for record in &records {
+            let label = &record["resources"][0];
+            assert_eq!(label["status"], "not_checked", "{yes:?}: {record}");
+            let why = label["diff"].as_str().unwrap();
+            assert!(why.starts_with("not checked: "), "{yes:?}: {why}");
+            assert!(why.contains("confirm"), "{yes:?}: {why}");
+            assert_eq!(record["not_checked"], 1, "{yes:?}: {record}");
+            // This is a run's call: it is told, and raises no card.
+            assert!(record.get("reads").is_none(), "{yes:?}: {record}");
+        }
+        assert_eq!(records[0]["failed"], 0, "{yes:?}: {}", records[0]);
+        assert_eq!(records[1]["failed"], 1, "{yes:?}: {}", records[1]);
+        assert!(
+            stub.received.lock().unwrap().tools.is_empty(),
+            "{yes:?}: the own server was dialled"
+        );
+    }
+}
+
+/// The yes is compared with the very record the call is made from: a read
+/// carries the server it was confirmed for, and one whose record changed in
+/// between is not sent (AEGIS DEC-137 c10).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_is_sent_only_to_the_server_its_person_confirmed() {
+    let (stub, h, _owner, _token, _tls) =
+        own_server_harness(StubGateway::new(vec![], remote_result())).await;
+    let source = h.service.tool_credentials.as_ref().unwrap();
+    let now = source
+        .own_mcp_server(&h.tenant, USER, "acme", None)
+        .await
+        .unwrap()
+        .expect("the person's own server");
+    let acting = super::gateway::GatewayActing {
+        user_id: Some(USER.to_string()),
+        agent_id: h.agent_id,
+        workflow_id: None,
+        contexts: Default::default(),
+        has_execution_record: false,
+        app: None,
+    };
+    let mut moved = now.clone();
+    moved.address = "https://mcp.example.com/before".into();
+    let mut renamed = now.clone();
+    renamed.label = "another".into();
+    for (confirmed, sent) in [(moved, 0), (renamed, 0), (now, 1)] {
+        let answer = h
+            .service
+            .call_provider_tool(
+                h.execution.0,
+                &h.tenant,
+                &acting,
+                "acme",
+                "get_label",
+                json!({ "name": "bug" }),
+                Some(&confirmed),
+            )
+            .await;
+        assert_eq!(answer.is_ok(), sent == 1, "{confirmed:?}: {answer:?}");
+        assert_eq!(
+            stub.received.lock().unwrap().tools.len(),
+            sent,
+            "{confirmed:?}"
+        );
+    }
+}
+
+/// Whose yes to the registration's read tools is stored before the acts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Yes {
+    Given,
+    Missing,
+    AnotherPersons,
+    ToAnotherAddress,
+    TakenBack,
+}
+
+/// What each of `acts` (`apply`, `plan`) answers for a state of one label on
+/// a registration that names the own server `acme`, run by `USER`, with the
+/// yes `yes`.
+async fn own_server_state_runs(h: Harness, acts: &[&str], yes: Yes) -> Vec<Value> {
+    use crate::application::provider_state_service::ProviderStateService;
+    use crate::domain::iam::{IdentityKind, TenantScope, UserIdentity, ZaruTier};
+    use crate::domain::provider_registration::InMemoryProviderRegistrationRepository;
+    use crate::domain::provider_state::InMemoryProviderStateRepository;
+    use crate::domain::provider_read_confirmation::{
+        InMemoryReadConfirmationRepository, ReadGrant, READ_CALLED_ACTION,
+    };
+    let confirmations = Arc::new(InMemoryReadConfirmationRepository::default());
+    let states = Arc::new(
+        ProviderStateService::new(
+            Arc::new(InMemoryProviderStateRepository::default()),
+            Arc::new(InMemoryProviderRegistrationRepository::default()),
+        )
+        .with_read_confirmations(confirmations.clone()),
+    );
+    let registration = serde_json::from_value(json!({
+        "name": "labels", "server": "acme",
+        "kinds": [{ "kind": "label", "mode": "tools", "identity": ["name"],
+                    "read": "get_label", "create": "create_label", "update": "update_label" }],
+    }))
+    .unwrap();
+    let registration = states
+        .save_provider(&h.tenant, registration, USER)
+        .await
+        .unwrap();
+    let source = h.service.tool_credentials.as_ref().unwrap();
+    let mut own = source
+        .own_mcp_server(&h.tenant, USER, "acme", None)
+        .await
+        .unwrap()
+        .expect("the person's own server");
+    assert_eq!(own.address, "https://mcp.example.com/mcp");
+    if yes == Yes::ToAnotherAddress {
+        own.address = "https://mcp.example.com/before".into();
+    }
+    if yes != Yes::Missing {
+        let grant = ReadGrant::of(&registration, own).unwrap();
+        let person = if yes == Yes::AnotherPersons {
+            "user-2"
+        } else {
+            USER
+        };
+        let given = states
+            .confirm_reads(&h.tenant, person, &grant, uuid::Uuid::from_u128(7))
+            .await
+            .unwrap();
+        if yes == Yes::TakenBack {
+            states
+                .withdraw_reads(&h.tenant, person, given.id)
+                .await
+                .unwrap();
+        }
+    }
+    let manifest = "apiVersion: 100monkeys.ai/v1\nkind: ProviderState\nmetadata: { name: repo-labels }\nspec:\n  provider: labels\n  resources:\n    - { id: bug, kind: label, name: bug, color: d73a4a }\n";
+    states.register(&h.tenant, manifest, USER).await.unwrap();
+    let service = h.service.with_provider_state_service(states);
+    let person = UserIdentity {
+        sub: USER.to_string(),
+        realm_slug: "zaru-consumer".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: IdentityKind::ConsumerUser {
+            zaru_tier: ZaruTier::Pro,
+            tenant_id: h.tenant.clone(),
+        },
+    };
+    let scope = TenantScope::new(h.tenant.clone(), person.identity_kind.clone());
+    let mut records = Vec::new();
+    for act in acts {
+        let mut args = json!({ "name": "repo-labels" });
+        match service
+            .invoke_aegis_provider_state_tool(
+                &format!("aegis.provider_state.{act}"),
+                &mut args,
+                h.execution,
+                h.agent_id,
+                Some(&person),
+                &scope,
+                None,
+            )
+            .await
+        {
+            Ok(ToolInvocationResult::Direct(record)) => records.push(record),
+            other => panic!("{act} answered {other:?}"),
+        }
+    }
+    // Each read that was made is on record under the yes it was made with.
+    let looked = records
+        .iter()
+        .filter(|record| record.get("not_checked").is_none())
+        .count();
+    let recorded = confirmations
+        .log()
+        .iter()
+        .filter(|(action, person, _)| *action == READ_CALLED_ACTION && person == USER)
+        .count();
+    assert_eq!(recorded, looked, "{records:?}");
+    records
 }
 
 /// own-servers-antifragile (b), from production (Zaru Web and MCP Worker

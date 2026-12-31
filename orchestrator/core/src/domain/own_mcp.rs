@@ -92,6 +92,9 @@ pub enum OwnMcpRefusal {
     /// The binding store or the secret store could not be read or
     /// written. 503. Nothing changed.
     Unavailable,
+    /// The server was changed or deleted while this change of it was made. 409
+    /// `changed_meanwhile`. The other change stands.
+    ChangedMeanwhile,
     /// The person's tier holds no more credentials (ADR-078 SD5): 403
     /// `tier_limit` with the sentence. Nothing is stored or dialled.
     TierLimit(String),
@@ -107,6 +110,7 @@ impl OwnMcpRefusal {
             Self::GatewayUnreachable(stage) => gateway_unreachable(*stage),
             Self::NotFound => NOT_FOUND.to_string(),
             Self::Unavailable => UNAVAILABLE.to_string(),
+            Self::ChangedMeanwhile => CHANGED_MEANWHILE.to_string(),
         }
     }
 
@@ -135,6 +139,10 @@ pub const FORBIDDEN: &str = "Only a tenant administrator, or an administrator of
 pub const NOT_FOUND: &str = "Credential binding not found";
 
 pub const UNAVAILABLE: &str = "The vault could not be read right now. Try again in a moment.";
+
+/// A change of a credential that lost to another one.
+pub const CHANGED_MEANWHILE: &str =
+    "This credential was changed or deleted meanwhile. Look at it again before you change it.";
 
 /// An edit of a binding that is not an own MCP server.
 pub const NOT_AN_OWN_SERVER: &str =
@@ -377,6 +385,9 @@ pub struct OwnMcpHandover {
     pub label: String,
     pub server_url: String,
     pub headers: Vec<(String, String)>,
+    /// The record the address and the headers were made from. It holds no
+    /// secret, so a yes to a server is compared with it before the call.
+    pub stored: crate::domain::provider_read_confirmation::OwnServer,
 }
 
 /// What a successful check of the body is ready to store and to hand the

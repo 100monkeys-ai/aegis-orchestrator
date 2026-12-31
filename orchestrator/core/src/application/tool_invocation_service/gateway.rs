@@ -28,6 +28,10 @@ pub(crate) struct GatewayActing {
     /// opposed to a session acting as its person with none (a conversation,
     /// or a remote MCP client; Zaru ADR-0069 D4).
     pub(crate) has_execution_record: bool,
+    /// The App's connection that a plan or an apply of a provider state names
+    /// itself; none for every other call. No choice of `contexts` stands for
+    /// it.
+    pub(crate) app: Option<crate::domain::app_connection::AppConnection>,
 }
 
 /// Which credential a remote tool call carries (AEGIS ADR-147 Update
@@ -48,7 +52,7 @@ pub(super) enum CallCredential {
 
 impl GatewayActing {
     /// The wire's form: an absent person or workflow is the empty string.
-    fn to_proto(&self) -> ActingIdentity {
+    pub(super) fn to_proto(&self) -> ActingIdentity {
         ActingIdentity {
             user_id: self.user_id.clone().unwrap_or_default(),
             agent_id: self.agent_id.to_string(),
@@ -128,7 +132,7 @@ const GATEWAY_LIST_TOOLS_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Unlike enumeration, an invocation timeout MUST surface as an error — the
 /// caller invoked a gateway-routed tool and we cannot silently drop the call.
-const GATEWAY_INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const GATEWAY_INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A conversation's listing of its chosen contexts' tools (AEGIS ADR-132
 /// S8, ADR-137 R8): the tools, and each chosen own server whose tools could
@@ -198,7 +202,7 @@ impl ToolInvocationService {
     /// `Bearer <token>`. Without configured credentials the request goes
     /// unauthenticated and the gateway refuses it unless its operator
     /// authentication is off.
-    async fn authorize_gateway_request<T>(
+    pub(super) async fn authorize_gateway_request<T>(
         &self,
         request: &mut tonic::Request<T>,
     ) -> Result<(), SealSessionError> {
@@ -506,6 +510,7 @@ impl ToolInvocationService {
                 workflow_id: self.workflow_of(execution_id, tenant_id).await,
                 contexts,
                 has_execution_record: execution.is_some(),
+                app: None,
             };
             // AEGIS ADR-150 V5: a run's listing reads its bindings' values
             // for the run, and each use is recorded.
@@ -1547,6 +1552,7 @@ impl ToolInvocationService {
             workflow_id: self.workflow_of(execution_id, tenant_id).await,
             contexts,
             has_execution_record,
+            app: None,
         }
     }
 
@@ -1567,6 +1573,7 @@ impl ToolInvocationService {
             workflow_id,
             contexts,
             has_execution_record: true,
+            app: None,
         }
     }
 
@@ -2107,6 +2114,7 @@ impl ToolInvocationService {
             workflow_id: None,
             contexts,
             has_execution_record: false,
+            app: None,
         };
         let (bound_servers, mut unlisted) = self.bound_servers(tenant_id, &acting, None).await;
         let proto_acting = acting.to_proto();
@@ -2443,7 +2451,7 @@ impl ToolInvocationService {
     /// another; with several, the one whose name `_context` gives. A
     /// chosen binding that resolves no name is named by its first eight hex
     /// digits. Refused with the binding-required code otherwise.
-    pub(super) async fn pick_binding(
+    async fn pick_binding(
         &self,
         tenant_id: &TenantId,
         user_id: &str,
@@ -3216,6 +3224,127 @@ impl ToolInvocationService {
             };
         parse_gateway_result(&response.result_json)
     }
+
+    /// The binding `acting` chose for the own server `server`: `None` where
+    /// the call belongs to no run and chose nothing, whose newest is used.
+    pub(super) async fn chosen_for_own_server(
+        &self,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        user_id: &str,
+        server: &str,
+    ) -> Result<Option<crate::domain::credential::CredentialBindingId>, SealSessionError> {
+        let required = || {
+            binding_required(
+                crate::domain::own_mcp::binding_required_sentence(server),
+                None,
+            )
+        };
+        match acting.contexts.server(server) {
+            ServerChoice::NotGiven if !acting.has_execution_record => Ok(None),
+            // Zaru ADR-0071 D1: a run that named nothing for the server
+            // reaches none of its person's bindings.
+            ServerChoice::NotGiven => Err(binding_required_needing(
+                crate::application::credential_service::no_profile_names_sentence(
+                    self.server_display_name(server),
+                ),
+                crate::domain::seal_session::RefusalNeeds::profile(None),
+            )),
+            ServerChoice::None => Err(required()),
+            ServerChoice::Bindings(chosen) => {
+                match self
+                    .pick_binding(tenant_id, user_id, server, &chosen, None)
+                    .await?
+                {
+                    ContextChoice::Binding(id) => Ok(Some(id)),
+                    _ => Err(required()),
+                }
+            }
+        }
+    }
+
+    /// `tool` of a provider registration's `server` (AEGIS ADR-157, Update of
+    /// 2026-12-07 P1), with the binding the run or the conversation chose for
+    /// it: a workspace's own server by the address and the headers its
+    /// binding holds (ADR-137), as an agent's call reaches it, and a platform
+    /// server of the gateway by its name. `confirmed` is the own server the
+    /// person's yes to a read was compared with: the record this call is made
+    /// from must still be that one, else nothing is sent.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn call_provider_tool(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        server: &str,
+        tool: &str,
+        args: serde_json::Value,
+        confirmed: Option<&crate::domain::provider_read_confirmation::OwnServer>,
+    ) -> Result<serde_json::Value, SealSessionError> {
+        let changed = || {
+            SealSessionError::InternalError(format!(
+                "the server '{server}' or its credential changed just now, so nothing was sent; plan again"
+            ))
+        };
+        let tool_name = format!("{server}.{tool}");
+        if self.own_server_family(&tool_name).is_none() {
+            if confirmed.is_some() {
+                return Err(changed());
+            }
+            return self
+                .invoke_remote_tool_with_binding_for_run(run, tenant_id, acting, server, tool, args)
+                .await;
+        }
+        let required = || {
+            binding_required(
+                crate::domain::own_mcp::binding_required_sentence(server),
+                None,
+            )
+        };
+        let Some((user_id, source)) = acting
+            .user_id
+            .as_deref()
+            .zip(self.tool_credentials.as_ref())
+        else {
+            return Err(required());
+        };
+        let chosen = self
+            .chosen_for_own_server(tenant_id, acting, user_id, server)
+            .await?;
+        let handover = source
+            .own_mcp_handover(tenant_id, user_id, server, chosen)
+            .await
+            .map_err(|e| {
+                SealSessionError::InternalError(format!(
+                    "resolving the server '{server}' failed: {e}"
+                ))
+            })?
+            .ok_or_else(required)?;
+        if let Some(confirmed) = confirmed {
+            // Read again now that the secret was read: a replacement is on
+            // the record before the new secret is stored.
+            let now = source
+                .own_mcp_server(tenant_id, user_id, server, Some(handover.binding_id))
+                .await
+                .map_err(|e| {
+                    SealSessionError::InternalError(format!(
+                        "reading the server '{server}' failed: {e}"
+                    ))
+                })?;
+            if *confirmed != handover.stored || now.as_ref() != Some(confirmed) {
+                return Err(changed());
+            }
+        }
+        self.invoke_own_mcp(
+            crate::domain::execution::ExecutionId(run),
+            tenant_id,
+            acting,
+            &tool_name,
+            args,
+            &handover,
+        )
+        .await
+    }
 }
 
 /// `contexts` as the choice map a conversation's listing reads: each server
@@ -3323,6 +3452,7 @@ impl crate::domain::own_mcp::OwnMcpListing for ToolInvocationService {
             workflow_id: None,
             contexts: Default::default(),
             has_execution_record: false,
+            app: None,
         };
         let bound = BoundServer {
             server: request.server.clone(),

@@ -468,8 +468,17 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
     },
     ApprovalDeclaration {
         tool: "aegis.provider_state.apply",
-        binding_argument: None,
-        approval_summary: Some(&["name", "version", "manifest_yaml"]),
+        // The App's connection the apply names, where its provider takes one;
+        // `app` shows it. A standing choice made for it covers no other.
+        binding_argument: Some("connection"),
+        approval_summary: Some(&[
+            "name",
+            "version",
+            "connection",
+            "app",
+            "plan",
+            "manifest_yaml",
+        ]),
     },
     ApprovalDeclaration {
         tool: "mail.send",

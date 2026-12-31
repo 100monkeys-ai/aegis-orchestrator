@@ -37,6 +37,11 @@ const MIGRATION_047: &str =
     include_str!("../../../cli/migrations/047_credential_calendar_settings.sql");
 const MIGRATION_069: &str =
     include_str!("../../../cli/migrations/069_credential_binding_template.sql");
+/// The repository reads and writes `secret_replaced_at` and `app_settings`.
+const MIGRATION_178: &str =
+    include_str!("../../../cli/migrations/178_credential_secret_replaced.sql");
+const MIGRATION_180: &str =
+    include_str!("../../../cli/migrations/180_credential_app_settings.sql");
 
 fn imap_settings() -> MailboxSettings {
     MailboxSettings {
@@ -127,6 +132,8 @@ async fn migration_035_keeps_existing_rows_and_stores_mailbox_settings() {
     pool.execute(MIGRATION_042).await.expect("migration 042");
     pool.execute(MIGRATION_047).await.expect("migration 047");
     pool.execute(MIGRATION_069).await.expect("migration 069");
+    pool.execute(MIGRATION_178).await.expect("migration 178");
+    pool.execute(MIGRATION_180).await.expect("migration 180");
 
     let repo = PostgresCredentialBindingRepository::new(pool.clone());
     let read = repo
@@ -154,6 +161,8 @@ async fn migration_035_keeps_existing_rows_and_stores_mailbox_settings() {
             reach: None,
             calendar: None,
             credential_template: None,
+            secret_replaced_at: None,
+            app: None,
         },
     );
     repo.save(&imap).await.expect("save imap mailbox");
@@ -183,6 +192,8 @@ async fn migration_035_keeps_existing_rows_and_stores_mailbox_settings() {
             reach: None,
             calendar: None,
             credential_template: None,
+            secret_replaced_at: None,
+            app: None,
         },
     );
     repo.save(&google).await.unwrap();

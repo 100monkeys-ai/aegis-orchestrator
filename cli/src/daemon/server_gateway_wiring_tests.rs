@@ -54,6 +54,7 @@ use aegis_orchestrator_core::infrastructure::seal_gateway_proto::gateway_invocat
     GatewayInvocationService, GatewayInvocationServiceServer,
 };
 use aegis_orchestrator_core::infrastructure::seal_gateway_proto::{
+    CallApiOperationRequest, CallApiOperationResponse, DescribeApiRequest, DescribeApiResponse,
     ExploreApiRequest, ExploreApiResponse, InvokeCliRequest, InvokeCliResponse,
     InvokeToolRequest, InvokeToolResponse, InvokeWorkflowRequest, InvokeWorkflowResponse,
     ListToolsRequest, ListToolsResponse,
@@ -108,6 +109,20 @@ impl GatewayInvocationService for Recorder {
         &self,
         _: tonic::Request<ExploreApiRequest>,
     ) -> Result<tonic::Response<ExploreApiResponse>, tonic::Status> {
+        self.0.lock().unwrap().other += 1;
+        Err(tonic::Status::unimplemented("not exercised"))
+    }
+    async fn call_api_operation(
+        &self,
+        _: tonic::Request<CallApiOperationRequest>,
+    ) -> Result<tonic::Response<CallApiOperationResponse>, tonic::Status> {
+        self.0.lock().unwrap().other += 1;
+        Err(tonic::Status::unimplemented("not exercised"))
+    }
+    async fn describe_api(
+        &self,
+        _: tonic::Request<DescribeApiRequest>,
+    ) -> Result<tonic::Response<DescribeApiResponse>, tonic::Status> {
         self.0.lock().unwrap().other += 1;
         Err(tonic::Status::unimplemented("not exercised"))
     }

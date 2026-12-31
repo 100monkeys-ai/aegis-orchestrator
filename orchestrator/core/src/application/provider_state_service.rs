@@ -6,11 +6,17 @@
 //! provider tool call made as the run's person with the binding the run
 //! chose; this service owns the resource.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::domain::platform_values::{self, PlatformValues};
+use crate::domain::provider_api::{ApiCatalogue, ApiDescription, ApiOwner};
+use crate::domain::provider_read_confirmation::{
+    ReadConfirmation, ReadConfirmationRepository, ReadGrant,
+};
 use crate::domain::provider_registration::{
-    ProviderCall, ProviderRegistration, ProviderRegistrationRepository, ProviderRegistrationSpec,
+    calls_sha256, ProviderCall, ProviderRegistration, ProviderRegistrationRepository,
+    ProviderRegistrationSpec,
 };
 use crate::domain::provider_state::{
     ProviderState, ProviderStateManifest, ProviderStateRepository,
@@ -54,7 +60,16 @@ pub struct ProviderStateService {
     /// (AEGIS ADR-171): none without `spec.platform`, and a state that names
     /// one is then refused.
     platform: PlatformValues,
+    /// Whose yes stands for the read tools of a registration that names an
+    /// own MCP server. Without it nobody's does.
+    confirmations: Option<Arc<dyn ReadConfirmationRepository>>,
+    /// Where a stored API is looked up before a registration that names it is
+    /// kept. Without it no such registration is.
+    apis: OnceLock<Weak<dyn ApiCatalogue>>,
 }
+
+/// Who ends the confirmations of a registration that is removed.
+const REGISTRATION_REMOVED: &str = "aegis-system:provider-registration-removed";
 
 impl ProviderStateService {
     pub fn new(
@@ -65,7 +80,21 @@ impl ProviderStateService {
             repo,
             registrations,
             platform: PlatformValues::default(),
+            confirmations: None,
+            apis: OnceLock::new(),
         }
+    }
+
+    /// Where stored APIs are looked up, given once: whoever answers for them
+    /// is built after this service and holds it. `false`: it was given before.
+    pub fn set_api_catalogue(&self, apis: Weak<dyn ApiCatalogue>) -> bool {
+        self.apis.set(apis).is_ok()
+    }
+
+    /// Where the confirmed read tools of own servers' registrations stand.
+    pub fn with_read_confirmations(mut self, store: Arc<dyn ReadConfirmationRepository>) -> Self {
+        self.confirmations = Some(store);
+        self
     }
 
     /// The platform's public values, for `((platform.NAME))`.
@@ -147,12 +176,40 @@ impl ProviderStateService {
     /// each kind resolved through the registration as it stands now, with
     /// every `((platform.NAME))` replaced by its value. A state that no
     /// longer validates against it is refused, and so is one naming a
-    /// platform value this orchestrator does not have.
+    /// platform value this orchestrator does not have. A plan calls what a
+    /// platform registration names; through one of the workspace's own it
+    /// calls only what [`Self::plan_may_call`] allows `person`, for whom the
+    /// plan or apply acts.
     pub async fn calls(
         &self,
         tenant: &TenantId,
         state: &ProviderState,
+        person: Option<&str>,
         check: bool,
+    ) -> Result<(String, Vec<(String, ProviderCall)>), ProviderStateError> {
+        self.calls_through(tenant, state, person, check, false).await
+    }
+
+    /// [`Self::calls`] of a state whose registration names an own MCP server
+    /// (AEGIS DEC-137 c10): whoever makes them asks before each read whether
+    /// its person's yes stands.
+    pub async fn calls_on_own_server(
+        &self,
+        tenant: &TenantId,
+        state: &ProviderState,
+        person: Option<&str>,
+        check: bool,
+    ) -> Result<(String, Vec<(String, ProviderCall)>), ProviderStateError> {
+        self.calls_through(tenant, state, person, check, true).await
+    }
+
+    async fn calls_through(
+        &self,
+        tenant: &TenantId,
+        state: &ProviderState,
+        person: Option<&str>,
+        check: bool,
+        own_server: bool,
     ) -> Result<(String, Vec<(String, ProviderCall)>), ProviderStateError> {
         let name = &state.manifest.spec.provider;
         let provider = self.registrations.get(tenant, name).await?;
@@ -161,6 +218,16 @@ impl ProviderStateService {
             Some(provider) if problems.is_empty() => provider,
             _ => return Err(ProviderStateError::Invalid(problems)),
         };
+        // Also of a row that was written by hand.
+        let owner = provider.api_owner();
+        let mut refused = provider.spec.owner_problems(owner);
+        refused.extend(provider.spec.rights_problems());
+        refused.extend(provider.spec.repository_problems());
+        let of_apis = provider.spec.kinds.iter().filter(|kind| kind.api().is_some());
+        refused.extend(of_apis.flat_map(|kind| kind.list_problems()));
+        if !refused.is_empty() {
+            return Err(ProviderStateError::Invalid(refused));
+        }
         let resources = &state.manifest.spec.resources;
         if let Some(reason) = self.platform.unavailable(&platform_values::used(resources)) {
             return Err(ProviderStateError::Unavailable(reason));
@@ -170,10 +237,103 @@ impl ProviderStateService {
             .iter()
             .map(|r| platform_values::render(r, &self.platform))
             .collect();
-        Ok((
-            provider.spec.server.clone(),
-            manifest.calls(&provider.spec, check),
-        ))
+        let server = provider.spec.server.clone();
+        let mut calls = manifest.calls(&provider.spec, check);
+        for (_, call) in &mut calls {
+            if let ProviderCall::Converge(converge) = call {
+                if let Some(api) = &mut converge.api {
+                    api.owner = owner;
+                }
+            }
+        }
+        if check {
+            let tools = self
+                .plan_may_call(&provider, tenant, person, state, &calls, own_server)
+                .await?;
+            // The yes to an own server's read tools says nothing of an API.
+            let operations = if own_server && calls.iter().any(|(_, call)| call.on_api()) {
+                self.plan_may_call(&provider, tenant, person, state, &calls, false)
+                    .await?
+            } else {
+                tools
+            };
+            for (_, call) in &mut calls {
+                let may = if call.on_api() { operations } else { tools };
+                if !may {
+                    *call = call.not_checked();
+                }
+            }
+        }
+        Ok((server, calls))
+    }
+
+    /// The digest of what an apply of `state` calls now, where any of it is
+    /// an operation of a stored API: a yes to the apply is to these calls.
+    pub async fn api_calls_sha256(
+        &self,
+        tenant: &TenantId,
+        state: &ProviderState,
+    ) -> Option<String> {
+        // One that cannot be made out is refused when it is applied.
+        let (server, calls) = self.calls(tenant, state, None, false).await.ok()?;
+        calls
+            .iter()
+            .any(|(_, call)| call.on_api())
+            .then(|| calls_sha256(&server, &calls))
+    }
+
+    /// Whether a plan acting for `person` may make `calls`: the one place
+    /// that says so. A platform registration names tools that read. Through
+    /// one of the workspace's own, an apply of this version with the same
+    /// calls was approved for the same person, whose credential they carry;
+    /// a run with no person has approved none. On an own MCP server the
+    /// person's yes to its read tools takes the place of that apply (AEGIS
+    /// DEC-137 c10): it is compared with what is stored when each read is
+    /// made, so nothing here stands for it. A code tool runs code and is no
+    /// read, so no plan calls one there.
+    async fn plan_may_call(
+        &self,
+        provider: &ProviderRegistration,
+        tenant: &TenantId,
+        person: Option<&str>,
+        state: &ProviderState,
+        calls: &[(String, ProviderCall)],
+        own_server: bool,
+    ) -> Result<bool, ProviderStateError> {
+        if provider.tenant_id.is_none() {
+            return Ok(true);
+        }
+        if own_server {
+            return Ok(!calls
+                .iter()
+                .any(|(_, call)| matches!(call, ProviderCall::Execute { .. })));
+        }
+        let Some(person) = person else {
+            return Ok(false);
+        };
+        let digest = calls_sha256(&provider.spec.server, calls);
+        Ok(self
+            .repo
+            .was_applied(tenant, person, &state.name, state.version, &digest)
+            .await?)
+    }
+
+    /// Record that `person` had an apply of `version` of `name` approved,
+    /// which is about to make `calls` on `server`.
+    pub async fn record_apply(
+        &self,
+        tenant: &TenantId,
+        person: &str,
+        name: &str,
+        version: i32,
+        server: &str,
+        calls: &[(String, ProviderCall)],
+    ) -> Result<(), ProviderStateError> {
+        let digest = calls_sha256(server, calls);
+        Ok(self
+            .repo
+            .record_apply(tenant, person, name, version, &digest)
+            .await?)
     }
 
     // ── Provider registrations ────────────────────────────────────────
@@ -240,6 +400,47 @@ impl ProviderStateService {
         }
     }
 
+    /// Every API `spec` names must be one this workspace stored, and list the
+    /// operations `spec` maps to it.
+    async fn check_apis(
+        &self,
+        tenant: &TenantId,
+        spec: &ProviderRegistrationSpec,
+    ) -> Result<(), ProviderStateError> {
+        let mut described: HashMap<uuid::Uuid, ApiDescription> = HashMap::new();
+        let mut problems = Vec::new();
+        for (i, kind) in spec.kinds.iter().enumerate() {
+            let Some(api) = kind.api() else { continue };
+            if !described.contains_key(&api) {
+                let apis = self.apis.get().and_then(|apis| apis.upgrade());
+                let apis = apis.ok_or_else(|| {
+                    ProviderStateError::Unavailable(
+                        "this node reaches no gateway, so an api cannot be checked".into(),
+                    )
+                })?;
+                match apis.describe(tenant, api, ApiOwner::Workspace).await {
+                    Ok(description) => {
+                        described.insert(api, description);
+                    }
+                    Err(why) => {
+                        problems.push(format!("kinds[{i}]: {why}"));
+                        continue;
+                    }
+                }
+            }
+            problems.extend(
+                kind.operation_problems(&described[&api])
+                    .into_iter()
+                    .map(|problem| format!("kinds[{i}]: {problem}")),
+            );
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(ProviderStateError::Invalid(problems))
+        }
+    }
+
     /// Store the workspace's registration of `spec.name`, replacing one of
     /// that name. A platform registration's name is not taken.
     pub async fn save_provider(
@@ -248,16 +449,23 @@ impl ProviderStateService {
         spec: ProviderRegistrationSpec,
         actor: &str,
     ) -> Result<ProviderRegistration, ProviderStateError> {
-        let problems = spec.problems();
+        let mut problems = spec.problems();
+        problems.extend(spec.owner_problems(ApiOwner::Workspace));
         if !problems.is_empty() {
             return Err(ProviderStateError::Invalid(problems));
         }
+        self.check_apis(tenant, &spec).await?;
         if let Some(existing) = self.registrations.get(tenant, &spec.name).await? {
             if existing.tenant_id.is_none() {
                 return Err(ProviderStateError::Conflict(format!(
                     "{} is a platform provider; choose another name",
                     spec.name
                 )));
+            }
+            // Before the change is stored, so none outlives what it covers.
+            let same = existing.spec.server == spec.server && existing.spec.kinds == spec.kinds;
+            if let Some(store) = self.confirmations.as_ref().filter(|_| !same) {
+                store.end_for_registration(existing.id, actor).await?;
             }
         }
         Ok(self.registrations.upsert(tenant, &spec, actor).await?)
@@ -290,12 +498,94 @@ impl ProviderStateService {
                 using.join(", ")
             )));
         }
+        if let Some(store) = &self.confirmations {
+            store
+                .end_for_registration(existing.id, REGISTRATION_REMOVED)
+                .await?;
+        }
         if self.registrations.remove(tenant, name).await? {
             Ok(())
         } else {
             Err(ProviderStateError::NotFound(format!(
                 "no provider named {name}"
             )))
+        }
+    }
+
+    // ── The confirmed reads of an own server's registration ───────────
+
+    /// Store `user_sub`'s yes to what `grant` covers, given on the card
+    /// `approval_id`.
+    pub async fn confirm_reads(
+        &self,
+        tenant: &TenantId,
+        user_sub: &str,
+        grant: &ReadGrant,
+        approval_id: uuid::Uuid,
+    ) -> Result<ReadConfirmation, ProviderStateError> {
+        let store = self.confirmations.as_ref().ok_or_else(|| {
+            ProviderStateError::Unavailable("this node stores no confirmation of reads".into())
+        })?;
+        let confirmation = ReadConfirmation::new(tenant, user_sub, grant, approval_id);
+        store.confirm(&confirmation).await?;
+        Ok(confirmation)
+    }
+
+    /// Record that `tool` is about to be called under `confirmation`.
+    pub async fn record_read(
+        &self,
+        confirmation: &ReadConfirmation,
+        tool: &str,
+    ) -> Result<(), ProviderStateError> {
+        let store = self.confirmations.as_ref().ok_or_else(|| {
+            ProviderStateError::Unavailable("this node stores no confirmation of reads".into())
+        })?;
+        Ok(store.record_call(confirmation, tool).await?)
+    }
+
+    /// `user_sub`'s standing yes, where it covers exactly `grant`.
+    pub async fn reads_confirmed(
+        &self,
+        tenant: &TenantId,
+        user_sub: &str,
+        grant: &ReadGrant,
+    ) -> Result<Option<ReadConfirmation>, ProviderStateError> {
+        let Some(store) = &self.confirmations else {
+            return Ok(None);
+        };
+        let found = store.find(tenant, user_sub, grant.registration_id).await?;
+        Ok(found.filter(|c| c.covers_sha256 == grant.sha256()))
+    }
+
+    /// The reads `user_sub` confirmed in this workspace.
+    pub async fn list_read_confirmations(
+        &self,
+        tenant: &TenantId,
+        user_sub: &str,
+    ) -> Result<Vec<ReadConfirmation>, ProviderStateError> {
+        match &self.confirmations {
+            Some(store) => Ok(store.list_for_user(tenant, user_sub).await?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// `user_sub` takes their yes `id` back.
+    pub async fn withdraw_reads(
+        &self,
+        tenant: &TenantId,
+        user_sub: &str,
+        id: uuid::Uuid,
+    ) -> Result<(), ProviderStateError> {
+        let withdrawn = match &self.confirmations {
+            Some(store) => store.withdraw(tenant, user_sub, id).await?,
+            None => false,
+        };
+        if withdrawn {
+            Ok(())
+        } else {
+            Err(ProviderStateError::NotFound(
+                "no such confirmation of yours".into(),
+            ))
         }
     }
 }

@@ -54,6 +54,33 @@ pub const APPROVAL_REQUIRES_USER: &str = "approval_requires_user";
 pub const WORKLOAD_ANSWERS: &str =
     "A workload's call is approved each time; standing consent for a workflow is given by registering its manifest.";
 
+/// What a person reads whose "always allow" was not kept.
+pub const ALWAYS_NOT_KEPT: &str =
+    "Your \"always\" was not kept: what the card showed has changed since, so your answer was for this one call.";
+
+/// `outcome` of the one call, saying that the "always" was not kept: after its
+/// error, or in its summary where it has none.
+fn told_not_kept(outcome: Result<Value, String>) -> Result<Value, String> {
+    let after = |said: &str| format!("{said} {ALWAYS_NOT_KEPT}");
+    match outcome {
+        Err(why) => Err(after(&why)),
+        Ok(Value::Object(mut answer)) => {
+            let field = if answer.get("error").is_some_and(Value::is_string) {
+                "error"
+            } else {
+                "summary"
+            };
+            let said = match answer.get(field).and_then(Value::as_str) {
+                Some(said) => after(said),
+                None => ALWAYS_NOT_KEPT.to_string(),
+            };
+            answer.insert(field.to_string(), Value::String(said));
+            Ok(Value::Object(answer))
+        }
+        Ok(other) => Ok(other),
+    }
+}
+
 /// Who may answer a workload's call in a tenant (AEGIS ADR-164, Update of
 /// 2026-12-16, items 3 and 4): the people who may change the tenant's
 /// workload identities, a personal workspace's person or a team's managers.
@@ -106,6 +133,10 @@ pub enum ToolApprovalError {
     /// team's owner or an admin; nothing was decided.
     #[error("{0}")]
     NotReviewer(String),
+    /// A yes to a card that only its person, signed in on the web, answers;
+    /// nothing was decided.
+    #[error("{0}")]
+    WebOnly(String),
     #[error("approval store: {0}")]
     Repository(#[from] RepositoryError),
 }
@@ -239,6 +270,12 @@ pub trait ApprovedCallRunner: Send + Sync {
         _request: &ToolApprovalRequest,
     ) -> Option<Vec<crate::domain::credential::CredentialBindingId>> {
         None
+    }
+
+    /// Whether the connection `request`'s card named is still for what the
+    /// card showed of it. An "always" is kept only while it is.
+    async fn still_as_on_its_card(&self, _request: &ToolApprovalRequest) -> bool {
+        true
     }
 }
 
@@ -620,16 +657,55 @@ impl ToolApprovalService {
         acknowledged_warning: bool,
         runner: &dyn ApprovedCallRunner,
     ) -> Result<ToolApprovalRequest, ToolApprovalError> {
+        self.decide_signed_in(
+            id,
+            tenant_id,
+            user_sub,
+            decision,
+            acknowledged_warning,
+            false,
+            runner,
+        )
+        .await
+    }
+
+    /// [`Self::decide_acknowledging`], `on_the_web` saying whether the person
+    /// answers signed in on the web. A yes to a provider's reads is refused
+    /// without it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn decide_signed_in(
+        &self,
+        id: ToolApprovalId,
+        tenant_id: &TenantId,
+        user_sub: &str,
+        decision: ToolApprovalDecision,
+        acknowledged_warning: bool,
+        on_the_web: bool,
+        runner: &dyn ApprovedCallRunner,
+    ) -> Result<ToolApprovalRequest, ToolApprovalError> {
         let request = self.get_for_user(id, tenant_id, user_sub).await?;
+        let of_reads = request.tool_name == crate::domain::tool_approval::PROVIDER_READS_TOOL;
+        // It lets the asked person's own credential be used, so nobody else
+        // answers it, an approver of the workspace included.
+        if of_reads && request.user_sub != user_sub {
+            return Err(ToolApprovalError::NotFound);
+        }
         if decision.policy_effect().is_some()
             && !crate::domain::tool_approval::takes_standing_choice(&request.tool_name)
         {
             let sentence = if request.tool_name == ENVIRONMENT_ENTER_TOOL {
                 crate::domain::tool_approval::REVIEW_IS_EACH_RUN
+            } else if of_reads {
+                crate::domain::tool_approval::READS_ARE_CONFIRMED_ONCE
             } else {
                 crate::domain::tool_approval::CONSENT_IS_EACH_CALL
             };
             return Err(ToolApprovalError::EachCall(sentence.to_string()));
+        }
+        if of_reads && decision.runs_the_call() && !on_the_web {
+            return Err(ToolApprovalError::WebOnly(
+                crate::domain::tool_approval::READS_ARE_CONFIRMED_ON_THE_WEB.to_string(),
+            ));
         }
         // Carbon Forge ADR-0217 D3.9: a run enters an environment on the
         // answer of one of its reviewers, who is still an approver of the
@@ -722,7 +798,11 @@ impl ToolApprovalService {
             self.discard_held(&decided).await;
         }
 
-        if let Some(effect) = decision.policy_effect() {
+        // An "always" is for what its card showed; where that is another by
+        // now, the answer is for this one call.
+        let allows = decision.policy_effect() == Some(ToolApprovalPolicyEffect::Allow);
+        let mut kept = !allows || runner.still_as_on_its_card(&decided).await;
+        if let Some(effect) = decision.policy_effect().filter(|_| kept) {
             let policy = ToolApprovalPolicy {
                 id: ToolApprovalPolicyId::new(),
                 tenant_id: decided.tenant_id.clone(),
@@ -738,10 +818,21 @@ impl ToolApprovalService {
                 revoked_at: None,
             };
             self.repo.insert_policy(&policy).await?;
+            // Asked again: a change that ended the standing choices of the
+            // connection just before this one was stored did not end it.
+            if allows && !runner.still_as_on_its_card(&decided).await {
+                self.repo
+                    .revoke_policy(policy.id, &policy.tenant_id, &policy.user_sub, Utc::now())
+                    .await?;
+                kept = false;
+            }
         }
 
         if decision.runs_the_call() {
-            let outcome = runner.run_approved_call(&decided).await;
+            let mut outcome = runner.run_approved_call(&decided).await;
+            if !kept {
+                outcome = told_not_kept(outcome);
+            }
             self.record_outcome(decided.id, &outcome).await?;
             match outcome {
                 Ok(value) => decided.result = Some(value),

@@ -5081,6 +5081,7 @@ async fn list_tools_does_not_duplicate_when_dispatchers_present() {
 
 mod agent_create_action;
 mod edge_hub_tools;
+mod provider_reads;
 mod provider_state_tools;
 mod registration_card_conversation;
 mod registration_consent;
@@ -5091,6 +5092,7 @@ mod gateway_timeout_regression {
         GatewayInvocationService as GrpcGatewayInvocationService, GatewayInvocationServiceServer,
     };
     use crate::infrastructure::seal_gateway_proto::{
+        CallApiOperationRequest, CallApiOperationResponse, DescribeApiRequest, DescribeApiResponse,
         ExploreApiRequest, ExploreApiResponse, InvokeCliRequest as PbInvokeCliRequest,
         InvokeCliResponse, InvokeToolRequest as PbInvokeToolRequest, InvokeToolResponse,
         InvokeWorkflowRequest as PbInvokeWorkflowRequest, InvokeWorkflowResponse,
@@ -5128,6 +5130,20 @@ mod gateway_timeout_regression {
             &self,
             _req: tonic::Request<ExploreApiRequest>,
         ) -> Result<tonic::Response<ExploreApiResponse>, tonic::Status> {
+            futures::future::pending::<()>().await;
+            unreachable!("hung gateway");
+        }
+        async fn call_api_operation(
+            &self,
+            _req: tonic::Request<CallApiOperationRequest>,
+        ) -> Result<tonic::Response<CallApiOperationResponse>, tonic::Status> {
+            futures::future::pending::<()>().await;
+            unreachable!("hung gateway");
+        }
+        async fn describe_api(
+            &self,
+            _req: tonic::Request<DescribeApiRequest>,
+        ) -> Result<tonic::Response<DescribeApiResponse>, tonic::Status> {
             futures::future::pending::<()>().await;
             unreachable!("hung gateway");
         }
@@ -5169,6 +5185,18 @@ mod gateway_timeout_regression {
             &self,
             _req: tonic::Request<ExploreApiRequest>,
         ) -> Result<tonic::Response<ExploreApiResponse>, tonic::Status> {
+            Err(tonic::Status::internal("boom"))
+        }
+        async fn call_api_operation(
+            &self,
+            _req: tonic::Request<CallApiOperationRequest>,
+        ) -> Result<tonic::Response<CallApiOperationResponse>, tonic::Status> {
+            Err(tonic::Status::internal("boom"))
+        }
+        async fn describe_api(
+            &self,
+            _req: tonic::Request<DescribeApiRequest>,
+        ) -> Result<tonic::Response<DescribeApiResponse>, tonic::Status> {
             Err(tonic::Status::internal("boom"))
         }
         async fn list_tools(
@@ -5352,6 +5380,7 @@ mod gateway_timeout_regression {
                         workflow_id: None,
                         contexts: Default::default(),
                         has_execution_record: true,
+                        app: None,
                     },
                     "",
                 )
@@ -5440,6 +5469,7 @@ mod gateway_timeout_regression {
                     workflow_id: None,
                     contexts: Default::default(),
                     has_execution_record: true,
+                    app: None,
                 },
                 "",
             ),

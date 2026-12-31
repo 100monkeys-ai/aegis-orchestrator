@@ -12,6 +12,8 @@
 //! | `POST /v1/tool-approvals/{id}/decision` | the request's own user | `tool_approval:decide` |
 //! | `GET /v1/tool-approval-policies` | the user (own policies) | `tool_approval:read` |
 //! | `DELETE /v1/tool-approval-policies/{id}` | the policy's own user | `tool_approval:decide` |
+//! | `GET /v1/provider-read-confirmations` | the user (own) | `tool_approval:read` |
+//! | `DELETE /v1/provider-read-confirmations/{id}` | the user (own) | `tool_approval:decide` |
 //!
 //! A user is a consumer or tenant user, matched by tenant and `sub`; another
 //! user's request or policy is answered 404, exactly as one that does not
@@ -29,6 +31,9 @@
 
 use std::sync::Arc;
 
+use aegis_orchestrator_core::application::provider_state_service::{
+    ProviderStateError, ProviderStateService,
+};
 use aegis_orchestrator_core::application::tool_approval_service::{
     ApprovedCallRunner, ToolApprovalError, ToolApprovalService,
 };
@@ -38,7 +43,7 @@ use aegis_orchestrator_core::domain::tool_approval::{
     RequestCursor, RequestPage, ToolApprovalDecision, ToolApprovalId, ToolApprovalPolicy,
     ToolApprovalPolicyId, ToolApprovalRequest, ToolApprovalStatus,
 };
-use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
+use aegis_orchestrator_core::presentation::keycloak_auth::{ScopeGuard, TokenClaims};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
@@ -57,6 +62,11 @@ pub(crate) struct ToolApprovalsState {
     pub(crate) service: Option<Arc<ToolApprovalService>>,
     /// Runs an approved call: the tool invocation service.
     pub(crate) runner: Arc<dyn ApprovedCallRunner>,
+    /// Keeps the provider reads each person confirmed; `None` on a node
+    /// without provider states, whose routes then answer 503.
+    pub(crate) provider_states: Option<Arc<ProviderStateService>>,
+    /// `spec.zaru.web_client_id`: the client of a session on Zaru Web.
+    pub(crate) web_client_id: String,
 }
 
 /// The `/v1/tool-approvals*` and `/v1/tool-approval-policies*` routes,
@@ -77,6 +87,14 @@ pub(crate) fn tool_approvals_router(state: ToolApprovalsState) -> Router {
         .route(
             "/v1/tool-approval-policies/{id}",
             delete(revoke_tool_approval_policy_handler),
+        )
+        .route(
+            "/v1/provider-read-confirmations",
+            get(list_read_confirmations_handler),
+        )
+        .route(
+            "/v1/provider-read-confirmations/{id}",
+            delete(withdraw_read_confirmation_handler),
         )
         .with_state(state)
 }
@@ -156,6 +174,10 @@ fn from_service_error(e: ToolApprovalError) -> Refusal {
         ToolApprovalError::NotReviewer(_) => (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "not_reviewer", "message": e.to_string() })),
+        ),
+        ToolApprovalError::WebOnly(_) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "web_only", "message": e.to_string() })),
         ),
         ToolApprovalError::RequiresUser(_) | ToolApprovalError::Repository(_) => {
             tracing::error!(error = %e, "Tool approval store failed");
@@ -391,6 +413,7 @@ pub(crate) async fn decide_tool_approval_handler(
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
     tenant: Option<Extension<TenantId>>,
+    claims: Option<Extension<TokenClaims>>,
     Path(id): Path<String>,
     Json(body): Json<DecisionBody>,
 ) -> Result<Json<Value>, Refusal> {
@@ -399,13 +422,16 @@ pub(crate) async fn decide_tool_approval_handler(
     let service = service(&state)?;
     let id = ToolApprovalId::from_string(&id)
         .map_err(|_| refusal(StatusCode::NOT_FOUND, "Not found"))?;
+    let on_the_web =
+        claims.as_deref().and_then(|c| c.str_claim("azp")) == Some(state.web_client_id.as_str());
     let decided = service
-        .decide_acknowledging(
+        .decide_signed_in(
             id,
             &tenant_id,
             &sub,
             body.decision,
             body.acknowledged_warning,
+            on_the_web,
             state.runner.as_ref(),
         )
         .await
@@ -451,6 +477,66 @@ pub(crate) async fn revoke_tool_approval_policy_handler(
         .revoke_policy(id, &tenant_id, &sub)
         .await
         .map_err(from_service_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn provider_states(state: &ToolApprovalsState) -> Result<&Arc<ProviderStateService>, Refusal> {
+    state.provider_states.as_ref().ok_or_else(|| {
+        refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Provider states are not configured on this node",
+        )
+    })
+}
+
+fn from_provider_error(e: ProviderStateError) -> Refusal {
+    if matches!(e, ProviderStateError::NotFound(_)) {
+        return refusal(StatusCode::NOT_FOUND, "Not found");
+    }
+    tracing::error!(error = %e, "Provider read confirmation store failed");
+    refusal(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Provider read confirmation store failed",
+    )
+}
+
+/// `GET /v1/provider-read-confirmations`: the provider registrations whose
+/// read tools the caller lets their plans call.
+pub(crate) async fn list_read_confirmations_handler(
+    State(state): State<ToolApprovalsState>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    tenant: Option<Extension<TenantId>>,
+) -> Result<Json<Value>, Refusal> {
+    scope_guard.require("tool_approval:read")?;
+    let (tenant_id, sub) = user(caller(identity.as_deref(), tenant.as_deref())?)?;
+    let confirmations = provider_states(&state)?
+        .list_read_confirmations(&tenant_id, &sub)
+        .await
+        .map_err(from_provider_error)?;
+    Ok(Json(json!({
+        "count": confirmations.len(),
+        "confirmations": confirmations,
+    })))
+}
+
+/// `DELETE /v1/provider-read-confirmations/{id}`: the caller takes their yes
+/// back; their next plan through it calls nothing.
+pub(crate) async fn withdraw_read_confirmation_handler(
+    State(state): State<ToolApprovalsState>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    tenant: Option<Extension<TenantId>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Refusal> {
+    scope_guard.require("tool_approval:decide")?;
+    let (tenant_id, sub) = user(caller(identity.as_deref(), tenant.as_deref())?)?;
+    let id =
+        uuid::Uuid::parse_str(&id).map_err(|_| refusal(StatusCode::NOT_FOUND, "Not found"))?;
+    provider_states(&state)?
+        .withdraw_reads(&tenant_id, &sub, id)
+        .await
+        .map_err(from_provider_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -526,6 +612,8 @@ mod tests {
             tool_approvals_router(ToolApprovalsState {
                 service: Some(service.clone()),
                 runner: runner.clone(),
+                provider_states: None,
+                web_client_id: aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID.to_string(),
             }),
             Some(identity_provider(callers)),
             None,
@@ -1131,6 +1219,8 @@ mod tests {
             tool_approvals_router(ToolApprovalsState {
                 service: Some(service.clone()),
                 runner: runner.clone(),
+                provider_states: None,
+                web_client_id: aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID.to_string(),
             }),
             Some(identity_provider(&[
                 ("owner", owner(), SCOPES),
@@ -1661,5 +1751,176 @@ mod tests {
                 "the list answers a settled request's {left_out}: {settled_row}"
             );
         }
+    }
+
+    /// A yes to the tools a provider's plans call is the person's own, given
+    /// signed in on the web: a key or a client's token never gives it, and no
+    /// standing choice answers it (aegis-architecture ITEM-522).
+    #[tokio::test]
+    async fn a_yes_to_a_providers_reads_is_given_on_the_web_alone() {
+        use crate::daemon::handlers::test_support::identity_provider_with_claims;
+        use aegis_orchestrator_core::domain::tool_approval::PROVIDER_READS_TOOL;
+
+        let service = Arc::new(ToolApprovalService::new(
+            Arc::new(InMemoryToolApprovalRepository::new()),
+            Arc::new(EventBus::new(64)),
+        ));
+        let runner = Arc::new(RecordingRunner::default());
+        let base = serve(
+            tool_approvals_router(ToolApprovalsState {
+                service: Some(service.clone()),
+                runner: runner.clone(),
+                provider_states: None,
+                web_client_id: "web-two".into(),
+            }),
+            Some(identity_provider_with_claims(&[
+                ("web", owner(), SCOPES, json!({ "azp": "web-two" })),
+                // The default's name is no web session where another is set.
+                (
+                    "default",
+                    owner(),
+                    SCOPES,
+                    json!({ "azp": aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID }),
+                ),
+                ("cli", owner(), SCOPES, json!({ "azp": "aegis-cli" })),
+                ("unnamed", owner(), SCOPES, json!({})),
+                (
+                    "other",
+                    consumer("other-sub"),
+                    SCOPES,
+                    json!({ "azp": "web-two" }),
+                ),
+            ])),
+            None,
+        )
+        .await;
+        let id = pending_tool(&service, PROVIDER_READS_TOOL).await;
+        let path = format!("/v1/tool-approvals/{id}/decision");
+        let decide = |token: &'static str, decision: &'static str| {
+            let (base, path) = (base.clone(), path.clone());
+            async move {
+                send(
+                    &base,
+                    &Method::POST,
+                    &path,
+                    &Some(json!({ "decision": decision, "acknowledged_warning": true })),
+                    Some(token),
+                )
+                .await
+            }
+        };
+        for token in ["cli", "default", "unnamed"] {
+            let (status, body) = decide(token, "once").await;
+            assert_eq!(status, 403, "{token}: {body}");
+            assert_eq!(body["error"], "web_only", "{token}: {body}");
+        }
+        assert_eq!(decide("other", "once").await.0, 404);
+        for always in ["always", "always_deny"] {
+            let (status, body) = decide("web", always).await;
+            assert_eq!(status, 409, "{always}: {body}");
+            assert_eq!(body["error"], "each_call", "{always}: {body}");
+        }
+        assert!(runner.ran.lock().unwrap().is_empty(), "nothing ran yet");
+
+        let (status, body) = decide("web", "once").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(runner.ran.lock().unwrap().len(), 1);
+
+        // Declining gives nothing away, so any of the person's clients may.
+        let declined = pending_tool(&service, PROVIDER_READS_TOOL).await;
+        let (status, body) = send(
+            &base,
+            &Method::POST,
+            &format!("/v1/tool-approvals/{declined}/decision"),
+            &Some(json!({ "decision": "deny" })),
+            Some("cli"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(runner.ran.lock().unwrap().len(), 1);
+    }
+
+    /// A person lists the provider reads they confirmed and takes one back;
+    /// another person's is not found.
+    #[tokio::test]
+    async fn a_person_takes_their_yes_to_a_providers_reads_back() {
+        use aegis_orchestrator_core::application::provider_state_service::ProviderStateService;
+        use aegis_orchestrator_core::domain::provider_read_confirmation::{
+            InMemoryReadConfirmationRepository, OwnServer, ReadGrant,
+        };
+        use aegis_orchestrator_core::domain::provider_registration::InMemoryProviderRegistrationRepository;
+        use aegis_orchestrator_core::domain::provider_state::InMemoryProviderStateRepository;
+        use uuid::Uuid;
+
+        let states = Arc::new(
+            ProviderStateService::new(
+                Arc::new(InMemoryProviderStateRepository::default()),
+                Arc::new(InMemoryProviderRegistrationRepository::default()),
+            )
+            .with_read_confirmations(Arc::new(InMemoryReadConfirmationRepository::default())),
+        );
+        let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
+        let spec = serde_json::from_value(json!({
+            "name": "labels", "server": "gh-ab12cd34",
+            "kinds": [{ "kind": "label", "mode": "tools", "identity": ["name"],
+                        "read": "get_label", "create": "create_label" }],
+        }))
+        .unwrap();
+        let registration = states
+            .save_provider(&tenant, spec, "owner-sub")
+            .await
+            .unwrap();
+        let grant = ReadGrant::of(
+            &registration,
+            OwnServer {
+                binding_id: Uuid::from_u128(2),
+                label: "Work".into(),
+                address: "https://mcp.example.com/".into(),
+                template: None,
+                secret_replaced_at: None,
+            },
+        )
+        .unwrap();
+        states
+            .confirm_reads(&tenant, "owner-sub", &grant, Uuid::from_u128(7))
+            .await
+            .unwrap();
+        let base = serve(
+            tool_approvals_router(ToolApprovalsState {
+                service: None,
+                runner: Arc::new(RecordingRunner::default()),
+                provider_states: Some(states.clone()),
+                web_client_id: aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID.to_string(),
+            }),
+            Some(identity_provider(&[
+                ("owner", owner(), SCOPES),
+                ("other", consumer("other-sub"), SCOPES),
+                ("reader", owner(), "tool_approval:read"),
+            ])),
+            None,
+        )
+        .await;
+        const LIST: &str = "/v1/provider-read-confirmations";
+        let (status, body) = send(&base, &Method::GET, LIST, &None, Some("owner")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["confirmations"][0]["registration"], "labels", "{body}");
+        let one = format!(
+            "{LIST}/{}",
+            body["confirmations"][0]["id"].as_str().unwrap()
+        );
+        let (_, theirs) = send(&base, &Method::GET, LIST, &None, Some("other")).await;
+        assert_eq!(theirs["confirmations"], json!([]));
+
+        for (token, answer) in [
+            ("other", 404),
+            ("reader", 403),
+            ("owner", 204),
+            ("owner", 404),
+        ] {
+            let (status, body) = send(&base, &Method::DELETE, &one, &None, Some(token)).await;
+            assert_eq!(status, answer, "{token}: {body}");
+        }
+        let (_, body) = send(&base, &Method::GET, LIST, &None, Some("owner")).await;
+        assert_eq!(body["confirmations"], json!([]));
     }
 }

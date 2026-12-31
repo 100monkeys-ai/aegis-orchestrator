@@ -36,6 +36,11 @@ impl ApprovedCallRunner for ToolInvocationService {
         if request.tool_name == crate::domain::tool_approval::REGISTRATION_CONSENT_TOOL {
             return self.register_on_consent(request).await;
         }
+        // A person's one answer for the read tools of an own server's
+        // provider registration (AEGIS DEC-137 c10).
+        if request.tool_name == crate::domain::tool_approval::PROVIDER_READS_TOOL {
+            return self.confirm_reads_on_approval(request).await;
+        }
         let security_context = self
             .security_context_repo
             .find_by_name(&request.security_context_name)
@@ -113,6 +118,11 @@ impl ApprovedCallRunner for ToolInvocationService {
             .await
         {
             return Err(sentence);
+        }
+        // A workflow's own apply of a provider state runs as its run's step:
+        // only the run's record says which connections it chose.
+        if let Some(outcome) = self.workflow_provider_state_on_approval(request).await {
+            return outcome;
         }
         // AEGIS ADR-147 C5: a run's tree landing is answered here, for the
         // workflow's own landing step and its person only.
@@ -207,6 +217,15 @@ impl ApprovedCallRunner for ToolInvocationService {
             )),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// Only the card of a provider state's apply names a connection that can
+    /// become one for something else.
+    async fn still_as_on_its_card(&self, request: &ToolApprovalRequest) -> bool {
+        request.tool_name != "aegis.provider_state.apply"
+            || self
+                .app_of_card_stands(&request.tenant_id, &request.user_sub, &request.arguments)
+                .await
     }
 
     /// Read as the run reads it (`gateway_acting`): the choice of the

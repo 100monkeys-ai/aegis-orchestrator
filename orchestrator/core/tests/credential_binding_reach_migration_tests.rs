@@ -37,6 +37,11 @@ const MIGRATION_047: &str =
 /// after the 042 assertions, before the repository reads.
 const MIGRATION_069: &str =
     include_str!("../../../cli/migrations/069_credential_binding_template.sql");
+/// The repository reads and writes `secret_replaced_at`.
+const MIGRATION_178: &str =
+    include_str!("../../../cli/migrations/178_credential_secret_replaced.sql");
+const MIGRATION_180: &str =
+    include_str!("../../../cli/migrations/180_credential_app_settings.sql");
 
 #[tokio::test]
 async fn migration_042_keeps_existing_rows_and_stores_a_bindings_reach() {
@@ -85,6 +90,8 @@ async fn migration_042_keeps_existing_rows_and_stores_a_bindings_reach() {
 
     pool.execute(MIGRATION_047).await.expect("migration 047");
     pool.execute(MIGRATION_069).await.expect("migration 069");
+    pool.execute(MIGRATION_178).await.expect("migration 178");
+    pool.execute(MIGRATION_180).await.expect("migration 180");
     let repo = PostgresCredentialBindingRepository::new(pool.clone());
     let existing = repo
         .find_by_id(&CredentialBindingId(existing_id))
@@ -128,6 +135,8 @@ async fn migration_042_keeps_existing_rows_and_stores_a_bindings_reach() {
             reach: Some(reach.clone()),
             calendar: None,
             credential_template: None,
+            secret_replaced_at: None,
+            app: None,
         },
         grants: Vec::new(),
         created_at: now,

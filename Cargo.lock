@@ -146,6 +146,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest 0.13.4",
+ "rsa 0.9.10",
  "schemars",
  "scopeguard",
  "seal-protocol",

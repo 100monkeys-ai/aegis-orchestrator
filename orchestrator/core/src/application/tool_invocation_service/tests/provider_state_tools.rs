@@ -80,6 +80,9 @@ fn service() -> ToolInvocationService {
         Arc::new(crate::infrastructure::event_bus::EventBus::new(64)),
         None,
     )
+    // Workspace registrations on servers of the platform's gateway; those on
+    // a person's own server are asked for in `provider_reads`.
+    .with_remote_tool_servers(vec!["github-ab12cd34".into(), "github-ef56ab78".into()])
     .with_provider_state_service(Arc::new(ProviderStateService::new(
         Arc::new(InMemoryProviderStateRepository::default()),
         Arc::new(InMemoryProviderRegistrationRepository::with_platform(vec![
@@ -463,6 +466,152 @@ async fn a_plan_runs_each_resource_through_the_registrations_server() {
     );
 }
 
+// ─── What a plan calls through a workspace's own registration ────────────────
+//
+// The platform's registrations name tools that read. A workspace chooses the
+// tools of its own, so a plan calls them once an apply of the same version,
+// through the same tools, was approved; until then it answers each resource
+// as not checked. With no gateway here, a resource that was called answers
+// "failed".
+
+const NOT_CHECKED: &str = "not checked: this version is not approved yet";
+
+async fn act(svc: &ToolInvocationService, sub: &str, action: &str) -> Value {
+    let tool = format!("aegis.provider_state.{action}");
+    call(svc, sub, &tool, json!({ "name": "repo-labels" })).await
+}
+
+async fn put(svc: &ToolInvocationService, sub: &str, registration: Value) {
+    let args = json!({ "registration": registration });
+    let put = call(svc, sub, "aegis.provider_state.provider.put", args).await;
+    assert_eq!(put["provider"]["scope"], "workspace", "{put}");
+}
+
+async fn save_labels(svc: &ToolInvocationService, sub: &str) {
+    put(svc, sub, labels()).await;
+    let args = json!({ "manifest_yaml": LABELS });
+    let saved = call(svc, sub, "aegis.provider_state.create", args).await;
+    assert_eq!(saved["provider_state"]["version"], 1, "{saved}");
+}
+
+#[track_caller]
+fn assert_not_checked(plan: &Value) {
+    let bug = &plan["resources"][0];
+    assert_eq!(bug["id"], "bug", "{plan}");
+    assert_eq!(bug["status"], "not_checked", "{plan}");
+    let diff = bug["diff"].as_str().unwrap_or_default();
+    assert!(diff.starts_with(NOT_CHECKED), "{plan}");
+    for tool in ["get_label", "create_label"] {
+        assert!(diff.contains(tool), "what an apply would call: {plan}");
+    }
+    assert_eq!(plan["not_checked"], 1, "{plan}");
+    assert_eq!(plan["failed"], 0, "{plan}");
+}
+
+#[track_caller]
+fn assert_called(plan: &Value) {
+    assert_eq!(plan["resources"][0]["status"], "failed", "{plan}");
+    assert!(plan.get("not_checked").is_none(), "{plan}");
+}
+
+#[tokio::test]
+async fn a_plan_calls_a_workspaces_own_tools_only_for_an_approved_version() {
+    let svc = service();
+    save_labels(&svc, ALICE).await;
+    save_labels(&svc, BOB).await;
+    assert_not_checked(&act(&svc, ALICE, "plan").await);
+
+    // The approved call, as the gate runs it.
+    let applied = act(&svc, ALICE, "apply").await;
+    assert_eq!(applied["check"], false, "{applied}");
+    assert_called(&act(&svc, ALICE, "plan").await);
+    // Another workspace's state of that name and version is its own.
+    assert_not_checked(&act(&svc, BOB, "plan").await);
+
+    let args = json!({
+        "name": "repo-labels", "manifest_yaml": LABELS.replace("d73a4a", "ffffff"),
+    });
+    let updated = call(&svc, ALICE, "aegis.provider_state.update", args).await;
+    assert_eq!(updated["provider_state"]["version"], 2, "{updated}");
+    assert_not_checked(&act(&svc, ALICE, "plan").await);
+}
+
+/// The state's version stays; what it is planned and applied through does
+/// not, so the approval was for other calls.
+#[tokio::test]
+async fn a_changed_registration_is_not_what_was_approved() {
+    for (field, value) in [
+        ("read", json!("read_label")),
+        ("create", json!("make_label")),
+        ("identity", json!(["owner", "name"])),
+        ("server", json!("github-ef56ab78")),
+    ] {
+        let svc = service();
+        save_labels(&svc, ALICE).await;
+        act(&svc, ALICE, "apply").await;
+        assert_called(&act(&svc, ALICE, "plan").await);
+
+        let mut changed = labels();
+        if field == "server" {
+            changed["server"] = value;
+        } else {
+            changed["kinds"][0][field] = value;
+        }
+        put(&svc, ALICE, changed).await;
+        let plan = act(&svc, ALICE, "plan").await;
+        assert_eq!(plan["resources"][0]["status"], "not_checked", "{field}");
+
+        // The registration it was approved through is approved again.
+        put(&svc, ALICE, labels()).await;
+        assert_called(&act(&svc, ALICE, "plan").await);
+    }
+}
+
+/// A workflow's step plans under the same rule, and so does the step of a
+/// run a schedule started.
+#[tokio::test]
+async fn a_workflows_plan_calls_no_tool_of_a_version_not_approved() {
+    use crate::domain::workflow::{Blackboard, StateName, WorkflowExecution, WorkflowId};
+
+    let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+    let svc = service().with_workflow_execution_repo(runs.clone());
+    save_labels(&svc, ALICE).await;
+    let tenant = TenantId::for_consumer_user(ALICE).unwrap();
+    for context in [
+        "aegis-system-operator",
+        crate::domain::schedule::SCHEDULED_RUN_SECURITY_CONTEXT,
+    ] {
+        let id = ExecutionId::new();
+        let now = chrono::Utc::now();
+        let run = WorkflowExecution {
+            workload_initiator: None,
+            seal_attestation: None,
+            id,
+            workflow_id: WorkflowId::new(),
+            tenant_id: tenant.clone(),
+            status: crate::domain::execution::ExecutionStatus::Running,
+            current_state: StateName::new("PLAN").unwrap(),
+            blackboard: Blackboard::new(),
+            input: json!({}),
+            state_outputs: HashMap::new(),
+            final_output: None,
+            started_at: now,
+            last_transition_at: now,
+            initiating_user_sub: Some(ALICE.to_string()),
+            initiating_identity_kind: None,
+            security_context_name: context.to_string(),
+            running_states: Vec::new(),
+        };
+        runs.save_for_tenant(&tenant, &run).await.unwrap();
+        let args = json!({ "name": "repo-labels" }).to_string();
+        let answer = svc
+            .run_host_action(&tenant, id.0, None, "provider_state_plan", &args)
+            .await;
+        assert_not_checked(&answer.result);
+        assert!(answer.ok, "{context}: {}", answer.result);
+    }
+}
+
 // ─── aegis-architecture ITEM-213: registration writes in a team's workspace ──
 //
 // DEC-159 c3 (CLAUSE-272): "A team or tenant binding is listed and applied
@@ -647,6 +796,34 @@ async fn call_in_team(
         Ok(ToolInvocationResult::Direct(v)) => v,
         other => panic!("{tool} answered {other:?}"),
     }
+}
+
+/// A plan reads with its person's own credential, so what one person approved
+/// says nothing about another's.
+#[tokio::test]
+async fn an_apply_one_person_approved_is_not_anothers() {
+    let (svc, team) = team_service();
+    let state = json!({ "name": "repo-labels" });
+    let act = |sub: &'static str, action: &str| {
+        let tool = format!("aegis.provider_state.{action}");
+        let (svc, team, state) = (&svc, &team, state.clone());
+        async move { call_in_team(svc, sub, team, &tool, state).await }
+    };
+    let args = json!({ "registration": labels() });
+    let put = call_in_team(&svc, ALICE, &team, "aegis.provider_state.provider.put", args).await;
+    assert_eq!(put["provider"]["scope"], "workspace", "{put}");
+    let args = json!({ "manifest_yaml": LABELS });
+    let saved = call_in_team(&svc, ALICE, &team, "aegis.provider_state.create", args).await;
+    assert_eq!(saved["provider_state"]["version"], 1, "{saved}");
+
+    let applied = act(ALICE, "apply").await;
+    assert_eq!(applied["check"], false, "{applied}");
+    assert_called(&act(ALICE, "plan").await);
+    assert_not_checked(&act(BOB, "plan").await);
+
+    let applied = act(BOB, "apply").await;
+    assert_eq!(applied["check"], false, "{applied}");
+    assert_called(&act(BOB, "plan").await);
 }
 
 fn workspace_names(listed: &Value) -> Vec<String> {

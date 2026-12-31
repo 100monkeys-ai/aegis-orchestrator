@@ -4,8 +4,9 @@
 //! workspace's registrations (AEGIS ADR-157 D11, the Update of 2026-12-07).
 
 use super::*;
+use crate::domain::provider_api::{ApiCatalogue, ApiDescription, ApiOperation, ApiOwner};
 use crate::domain::provider_registration::{
-    InMemoryProviderRegistrationRepository, ProviderCall, ProviderRegistrationSpec,
+    InMemoryProviderRegistrationRepository, KindVia, ProviderCall, ProviderRegistrationSpec,
 };
 use crate::domain::provider_state::InMemoryProviderStateRepository;
 use serde_json::json;
@@ -99,7 +100,7 @@ async fn a_workspace_registration_is_invisible_to_another_workspace() {
     ));
 
     // The run resolves the server and the tools through the registration.
-    let (server, calls) = svc.calls(&a, &state, true).await.unwrap();
+    let (server, calls) = svc.calls(&a, &state, None, false).await.unwrap();
     assert_eq!(server, "github-ab12cd34");
     let ProviderCall::Converge(c) = &calls[0].1 else {
         panic!("expected a converge call")
@@ -127,6 +128,130 @@ async fn a_workspace_cannot_take_or_remove_a_platform_registration() {
         svc.save_provider(&a, invalid, "alice").await,
         Err(ProviderStateError::Invalid(_))
     ));
+}
+
+const API: &str = "5b0f7a52-3c1d-4e6f-8a9b-0c1d2e3f4a5b";
+
+/// The gateway's word: the workspace `a` stored the API, nobody else did.
+struct OneApi;
+
+#[async_trait::async_trait]
+impl ApiCatalogue for OneApi {
+    async fn describe(
+        &self,
+        tenant: &TenantId,
+        api: uuid::Uuid,
+        owner: ApiOwner,
+    ) -> Result<ApiDescription, String> {
+        if tenant.as_str() != "t-a" || owner != ApiOwner::Workspace {
+            return Err(format!("No API '{api}' is stored here."));
+        }
+        let operation = |id: &str, method: &str| ApiOperation {
+            id: id.into(),
+            method: method.into(),
+            path_parameters: vec!["site".into()],
+        };
+        Ok(ApiDescription {
+            operations: vec![operation("get", "GET"), operation("put", "PUT")],
+            provider: None,
+        })
+    }
+}
+
+fn sites(read: &str) -> ProviderRegistrationSpec {
+    serde_json::from_value(json!({
+        "name": "sites",
+        "kinds": [{ "kind": "site", "mode": "tools", "api": API, "identity": ["site"],
+                    "read": read, "create": "put" }],
+    }))
+    .unwrap()
+}
+
+fn refusal(answer: Result<ProviderRegistration, ProviderStateError>) -> String {
+    match answer {
+        Err(ProviderStateError::Invalid(problems)) => problems.join("; "),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_registration_names_only_an_api_its_workspace_stored() {
+    let svc = service();
+    let (a, b) = (tenant("a"), tenant("b"));
+    // Nothing to ask: not stored unchecked.
+    assert!(matches!(
+        svc.save_provider(&a, sites("get"), "alice").await,
+        Err(ProviderStateError::Unavailable(_))
+    ));
+    let catalogue: Arc<dyn ApiCatalogue> = Arc::new(OneApi);
+    assert!(svc.set_api_catalogue(Arc::downgrade(&catalogue)));
+
+    svc.save_provider(&a, sites("get"), "alice").await.unwrap();
+    let p = refusal(svc.save_provider(&b, sites("get"), "bob").await);
+    assert!(p.contains("No API"), "{p}");
+    let p = refusal(svc.save_provider(&a, sites("list"), "alice").await);
+    assert!(p.contains("no operation"), "{p}");
+    let mut named = sites("get");
+    named.connection = Some("github".into());
+    let p = refusal(svc.save_provider(&a, named, "alice").await);
+    assert!(p.contains("connection"), "{p}");
+    // None of the refused ones took the place of the stored one.
+    let stored = svc.get_provider(&a, "sites").await.unwrap();
+    assert_eq!(stored.spec, sites("get"));
+}
+
+const SITES: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: sites }
+spec:
+  provider: sites
+  resources:
+    - { id: web, kind: site, site: web, plan: small }
+"#;
+
+/// A plan through a workspace's own registration keeps the rule for its
+/// tools, and a changed operation asks for the approval again.
+#[tokio::test]
+async fn an_api_of_a_workspace_is_read_only_after_an_approved_apply() {
+    let svc = service();
+    let a = tenant("a");
+    let catalogue: Arc<dyn ApiCatalogue> = Arc::new(OneApi);
+    assert!(svc.set_api_catalogue(Arc::downgrade(&catalogue)));
+    svc.save_provider(&a, sites("get"), "alice").await.unwrap();
+    let state = svc.register(&a, SITES, "alice").await.unwrap();
+    let waits = |calls: &[(String, ProviderCall)]| matches!(calls[0].1, ProviderCall::NotChecked(_));
+
+    // Neither the plain way nor the way of an own server skips it.
+    let (_, plan) = svc.calls(&a, &state, Some("alice"), true).await.unwrap();
+    assert!(waits(&plan), "{plan:?}");
+    let (_, plan) = svc
+        .calls_on_own_server(&a, &state, Some("alice"), true)
+        .await
+        .unwrap();
+    assert!(waits(&plan), "{plan:?}");
+
+    let (server, apply) = svc.calls(&a, &state, Some("alice"), false).await.unwrap();
+    svc.record_apply(&a, "alice", "sites", state.version, &server, &apply)
+        .await
+        .unwrap();
+    let (_, plan) = svc.calls(&a, &state, Some("alice"), true).await.unwrap();
+    assert!(!waits(&plan), "{plan:?}");
+
+    let mut changed = sites("get");
+    changed.description = Some("the same calls".into());
+    svc.save_provider(&a, changed.clone(), "alice")
+        .await
+        .unwrap();
+    let (_, plan) = svc.calls(&a, &state, Some("alice"), true).await.unwrap();
+    assert!(!waits(&plan), "a description is no rule: {plan:?}");
+    let KindVia::Tools { update, .. } = &mut changed.kinds[0].via else {
+        panic!("a tools kind")
+    };
+    *update = Some("put".into());
+    svc.save_provider(&a, changed, "alice").await.unwrap();
+    let (_, plan) = svc.calls(&a, &state, Some("alice"), true).await.unwrap();
+    assert!(waits(&plan), "{plan:?}");
 }
 
 #[tokio::test]
@@ -163,7 +288,7 @@ async fn a_run_revalidates_against_the_registration_as_it_stands() {
     changed.kinds[0].kind = "tag".into();
     svc.save_provider(&a, changed, "alice").await.unwrap();
     assert!(matches!(
-        svc.calls(&a, &state, true).await,
+        svc.calls(&a, &state, None, true).await,
         Err(ProviderStateError::Invalid(_))
     ));
 }
@@ -190,7 +315,7 @@ spec:
         .await
         .unwrap();
     let state = svc.register(&a, BUNDLE, "alice").await.unwrap();
-    match svc.calls(&a, &state, true).await {
+    match svc.calls(&a, &state, None, true).await {
         Err(ProviderStateError::Unavailable(reason)) => assert!(
             reason.contains("((platform.trust_bundle))") && reason.contains("spec.platform"),
             "{reason}"
@@ -199,7 +324,7 @@ spec:
     }
 
     let svc = svc.with_platform_values(PlatformValues::with_trust_bundle(ROOT.into()));
-    let (_, calls) = svc.calls(&a, &state, true).await.unwrap();
+    let (_, calls) = svc.calls(&a, &state, None, false).await.unwrap();
     let ProviderCall::Converge(c) = &calls[0].1 else {
         panic!("expected a converge call")
     };
@@ -220,4 +345,179 @@ spec:
             .any(|x| x.contains("((platform.ca_key)) names no platform value")),
         "{p:?}"
     );
+}
+
+// ─── The confirmed reads of an own server's registration ─────────────────────
+
+mod confirmed_reads {
+    use super::*;
+    use crate::domain::provider_read_confirmation::{
+        InMemoryReadConfirmationRepository, OwnServer, ReadGrant, READS_CONFIRMED_ACTION,
+        READS_ENDED_ACTION,
+    };
+    use uuid::Uuid;
+
+    const CARD: Uuid = Uuid::from_u128(7);
+
+    fn own() -> OwnServer {
+        OwnServer {
+            binding_id: Uuid::from_u128(2),
+            label: "Work".into(),
+            address: "https://mcp.example.com/".into(),
+            template: None,
+            secret_replaced_at: None,
+        }
+    }
+
+    fn confirming() -> (ProviderStateService, Arc<InMemoryReadConfirmationRepository>) {
+        let store = Arc::new(InMemoryReadConfirmationRepository::default());
+        (service().with_read_confirmations(store.clone()), store)
+    }
+
+    async fn granted(svc: &ProviderStateService, t: &TenantId) -> ReadGrant {
+        let registration = svc.get_provider(t, "gh-labels").await.unwrap();
+        ReadGrant::of(&registration, own()).unwrap()
+    }
+
+    async fn stands(svc: &ProviderStateService, t: &TenantId, sub: &str) -> bool {
+        let grant = granted(svc, t).await;
+        svc.reads_confirmed(t, sub, &grant).await.unwrap().is_some()
+    }
+
+    #[tokio::test]
+    async fn a_yes_is_one_persons_and_nobody_elses() {
+        let (svc, _) = confirming();
+        let a = tenant("a");
+        svc.save_provider(&a, labels("gh-labels"), "alice")
+            .await
+            .unwrap();
+        assert!(!stands(&svc, &a, "alice").await, "nothing is confirmed yet");
+
+        let grant = granted(&svc, &a).await;
+        svc.confirm_reads(&a, "alice", &grant, CARD).await.unwrap();
+        assert!(stands(&svc, &a, "alice").await);
+        assert!(!stands(&svc, &a, "bob").await);
+        let elsewhere = svc.reads_confirmed(&tenant("b"), "alice", &grant).await;
+        assert!(elsewhere.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn what_the_server_is_sent_is_compared_as_it_is_stored_now() {
+        let (svc, _) = confirming();
+        let a = tenant("a");
+        svc.save_provider(&a, labels("gh-labels"), "alice")
+            .await
+            .unwrap();
+        let mut grant = granted(&svc, &a).await;
+        svc.confirm_reads(&a, "alice", &grant, CARD).await.unwrap();
+        grant.own.address = "https://other.example.com/".into();
+        let moved = svc.reads_confirmed(&a, "alice", &grant).await.unwrap();
+        assert!(moved.is_none(), "the address is not the one confirmed");
+    }
+
+    /// A changed mapping ends the yes, and putting the old one back does not
+    /// bring it back.
+    #[tokio::test]
+    async fn a_changed_registration_ends_the_yes_for_good() {
+        let (svc, store) = confirming();
+        let a = tenant("a");
+        svc.save_provider(&a, labels("gh-labels"), "alice")
+            .await
+            .unwrap();
+        let grant = granted(&svc, &a).await;
+        svc.confirm_reads(&a, "alice", &grant, CARD).await.unwrap();
+
+        let mut described = labels("gh-labels");
+        described.description = Some("Labels".into());
+        svc.save_provider(&a, described, "bob").await.unwrap();
+        assert!(stands(&svc, &a, "alice").await, "nothing it covers changed");
+
+        let mut changed = labels("gh-labels");
+        changed.server = "other-ab12cd34".into();
+        svc.save_provider(&a, changed, "bob").await.unwrap();
+        assert!(!stands(&svc, &a, "alice").await);
+        svc.save_provider(&a, labels("gh-labels"), "bob")
+            .await
+            .unwrap();
+        assert!(!stands(&svc, &a, "alice").await);
+
+        let log = store.log();
+        assert_eq!(log[0].0, READS_CONFIRMED_ACTION);
+        assert_eq!((log[1].0, log[1].1.as_str()), (READS_ENDED_ACTION, "bob"));
+    }
+
+    #[tokio::test]
+    async fn a_registration_made_again_starts_without_a_yes() {
+        let (svc, _) = confirming();
+        let a = tenant("a");
+        svc.save_provider(&a, labels("gh-labels"), "alice")
+            .await
+            .unwrap();
+        let grant = granted(&svc, &a).await;
+        svc.confirm_reads(&a, "alice", &grant, CARD).await.unwrap();
+        svc.remove_provider(&a, "gh-labels").await.unwrap();
+        assert!(svc
+            .list_read_confirmations(&a, "alice")
+            .await
+            .unwrap()
+            .is_empty());
+        svc.save_provider(&a, labels("gh-labels"), "alice")
+            .await
+            .unwrap();
+        assert!(!stands(&svc, &a, "alice").await);
+    }
+
+    #[tokio::test]
+    async fn a_person_takes_back_only_their_own_yes() {
+        let (svc, _) = confirming();
+        let a = tenant("a");
+        svc.save_provider(&a, labels("gh-labels"), "alice")
+            .await
+            .unwrap();
+        let grant = granted(&svc, &a).await;
+        svc.confirm_reads(&a, "alice", &grant, CARD).await.unwrap();
+        let id = svc.list_read_confirmations(&a, "alice").await.unwrap()[0].id;
+        assert!(matches!(
+            svc.withdraw_reads(&a, "bob", id).await,
+            Err(ProviderStateError::NotFound(_))
+        ));
+        assert!(stands(&svc, &a, "alice").await);
+        svc.withdraw_reads(&a, "alice", id).await.unwrap();
+        assert!(!stands(&svc, &a, "alice").await);
+    }
+
+    /// Without a store there is no yes to find and none to give.
+    #[tokio::test]
+    async fn a_node_without_the_store_confirms_nothing() {
+        let svc = service();
+        let a = tenant("a");
+        svc.save_provider(&a, labels("gh-labels"), "alice")
+            .await
+            .unwrap();
+        let grant = granted(&svc, &a).await;
+        assert!(matches!(
+            svc.confirm_reads(&a, "alice", &grant, CARD).await,
+            Err(ProviderStateError::Unavailable(_))
+        ));
+        assert!(!stands(&svc, &a, "alice").await);
+    }
+}
+
+/// A plan calls the `read` tool of a kind and nothing else of it, so a tool
+/// that also writes is not one (aegis-architecture ITEM-522).
+#[tokio::test]
+async fn a_read_tool_that_also_writes_is_refused() {
+    let svc = service();
+    for write in ["create", "update", "delete"] {
+        let mut registration = serde_json::to_value(labels("gh-labels")).unwrap();
+        registration["kinds"][0][write] = json!("get_label");
+        let spec = serde_json::from_value(registration).unwrap();
+        match svc.save_provider(&tenant("a"), spec, "alice").await {
+            Err(ProviderStateError::Invalid(p)) => {
+                assert_eq!(p.len(), 1, "{write}: {p:?}");
+                assert!(p[0].contains("get_label"), "{write}: {p:?}");
+            }
+            other => panic!("{write} was stored: {other:?}"),
+        }
+    }
 }

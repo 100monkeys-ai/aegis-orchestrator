@@ -161,6 +161,8 @@ opendal = { version = "0.58", features = ["services-fs"] }
 tokio-test = "0.4"
 tempfile = "3.27"
 mockito = "1"
+# Makes the key a test signs with, so that none is kept in the tree.
+rsa = { version = "0.9", features = ["pem"] }
 tower = { version = "0.4", features = ["util"] }
 # Captures the log lines a test asserts a secret value never reaches.
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

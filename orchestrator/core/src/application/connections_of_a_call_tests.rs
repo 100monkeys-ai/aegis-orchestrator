@@ -424,6 +424,8 @@ impl Connections {
                 reach: None,
                 calendar: None,
                 credential_template: None,
+                secret_replaced_at: None,
+                app: None,
             },
             grants: Vec::new(),
             created_at: now,

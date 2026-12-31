@@ -13,6 +13,8 @@
 //! | `POST /v1/credentials/mcp-servers` | ConsumerUser \| TenantUser | `CredentialCreate` |
 //! | `POST /v1/credentials/mailboxes` | ConsumerUser \| TenantUser | `CredentialCreate` |
 //! | `POST /v1/credentials/calendars` | ConsumerUser \| TenantUser | `CredentialCreate` |
+//! | `POST /v1/credentials/apps` | ConsumerUser \| TenantUser, signed in on Zaru Web | `CredentialCreate` |
+//! | `POST /v1/credentials/{id}/app` | its owner, signed in on Zaru Web | `CredentialRotate` |
 //! | `GET /v1/credentials/{id}` | ConsumerUser \| TenantUser \| Operator | `CredentialRead` |
 //! | `DELETE /v1/credentials/{id}` | ConsumerUser \| TenantUser \| Operator | `CredentialDelete` |
 //! | `PATCH /v1/credentials/{id}` (own MCP server) | ConsumerUser \| TenantUser \| Operator | `CredentialRotate` |
@@ -41,8 +43,9 @@
 
 use crate::daemon::state::AppState;
 use aegis_orchestrator_core::application::credential_service::{
-    CreateCalDavCalendarCommand, CreateImapMailboxCommand, CredentialActor, CredentialError,
-    CredentialManagementService, OwnerKeyValue, StoreApiKeyCommand, StoreOwnMcpServer,
+    AppKey, CreateCalDavCalendarCommand, CreateImapMailboxCommand, CredentialActor,
+    CredentialError, CredentialManagementService, OwnerKeyValue, StoreApiKeyCommand,
+    StoreAppConnection, StoreOwnMcpServer,
 };
 use aegis_orchestrator_core::domain::api_scope::ApiScope;
 use aegis_orchestrator_core::domain::credential::{
@@ -59,7 +62,7 @@ use aegis_orchestrator_core::domain::vault_audit::{
     OUTCOME_ANSWERED,
 };
 use aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager;
-use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
+use aegis_orchestrator_core::presentation::keycloak_auth::{ScopeGuard, TokenClaims};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -193,7 +196,7 @@ fn credential_actor(
 /// allow (ADR-078 SD5); 403 `scope_not_held` for one to be shared, or shared
 /// already, with a team the person does not manage (ADR-158 R14); 409
 /// `changed_meanwhile` for a change of a binding that was changed or deleted
-/// since it was read.
+/// since it was read, and for an App's key that was written without its App.
 fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
     if let Some(refusal) =
         e.downcast_ref::<aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal>()
@@ -231,9 +234,17 @@ fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
             StatusCode::FORBIDDEN,
             json!({"error": "scope_not_held", "message": message}),
         ),
-        CredentialError::ChangedMeanwhile => (
+        CredentialError::ChangedMeanwhile | CredentialError::KeyWithoutItsApp => (
             StatusCode::CONFLICT,
             json!({"error": "changed_meanwhile", "message": message}),
+        ),
+        CredentialError::AppConnectionOnly => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error": "app_connection_only", "message": message}),
+        ),
+        CredentialError::InvalidAppConnection(_) => (
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid_app_connection", "message": message}),
         ),
         _ => return None,
     };
@@ -314,6 +325,28 @@ pub(crate) struct CredentialsCalendarsState {
 pub(crate) fn credentials_calendars_router(state: CredentialsCalendarsState) -> Router {
     Router::new()
         .route("/v1/credentials/calendars", post(create_calendar_handler))
+        .with_state(state)
+}
+
+/// The state of the routes that take an App's key (AEGIS ADR-157, Update of
+/// 2026-12-30, R12).
+#[derive(Clone)]
+pub(crate) struct CredentialsAppsState {
+    pub(crate) credential_service: Option<Arc<dyn CredentialManagementService>>,
+    /// Where the vault's audit rows go (AEGIS ADR-150 V7).
+    pub(crate) audit: Arc<dyn VaultAuditSink>,
+    /// `spec.zaru.web_client_id`: the client of a session on Zaru Web.
+    pub(crate) web_client_id: String,
+}
+
+/// The routes that store and replace a connection holding an App's key, over
+/// their own narrow state. Merged into the daemon router by
+/// `router::create_router`, beneath the same authentication layers as
+/// `/v1/credentials/api-keys`.
+pub(crate) fn credentials_apps_router(state: CredentialsAppsState) -> Router {
+    Router::new()
+        .route("/v1/credentials/apps", post(store_app_handler))
+        .route("/v1/credentials/{id}/app", post(replace_app_handler))
         .with_state(state)
 }
 
@@ -540,6 +573,28 @@ pub(crate) struct CreateCalendarRequest {
     /// "personal" | "team:\<uuid\>"
     #[serde(default)]
     pub(crate) scope: Option<String>,
+}
+
+/// Body for `POST /v1/credentials/apps`. It names no scope: the connection is
+/// always the person's own. The key is a [`SensitiveString`], so the derived
+/// `Debug` prints it redacted.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoreAppRequest {
+    pub(crate) label: String,
+    pub(crate) app_id: String,
+    pub(crate) installation_id: String,
+    pub(crate) private_key: SensitiveString,
+}
+
+/// Body for `POST /v1/credentials/{id}/app`: the key, and the App and the
+/// installation it is for.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReplaceAppRequest {
+    pub(crate) app_id: String,
+    pub(crate) installation_id: String,
+    pub(crate) private_key: SensitiveString,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1002,9 +1057,11 @@ fn own_mcp_scope(scope: &str, team_id: Option<uuid::Uuid>) -> Result<CredentialS
     }
 }
 
-/// The answer of an own server's refusal: 422, 403, 502 or 503 with its
-/// sentence as `message` (a tier refusal also carries `error: tier_limit`); a binding the caller may not reach is answered as
-/// the other by-id routes answer one that does not exist.
+/// The answer of an own server's refusal: 422, 403, 409, 502 or 503 with its
+/// sentence as `message` (a tier refusal also carries `error: tier_limit`, and
+/// a change that lost to another one `error: changed_meanwhile`); a binding
+/// the caller may not reach is answered as the other by-id routes answer one
+/// that does not exist.
 fn own_mcp_refusal_answer(
     refusal: &aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal,
 ) -> Response {
@@ -1027,6 +1084,13 @@ fn own_mcp_refusal_answer(
                 .into_response();
         }
         OwnMcpRefusal::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        OwnMcpRefusal::ChangedMeanwhile => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": "changed_meanwhile", "message": refusal.sentence()})),
+            )
+                .into_response();
+        }
         // ADR-078 SD5: answered as every other tier refusal is.
         OwnMcpRefusal::TierLimit(_) => {
             return (
@@ -1574,6 +1638,157 @@ pub(crate) async fn create_calendar_handler(
             }),
         },
     }
+}
+
+/// Who asks, the service and the body of a route that takes an App's key: a
+/// person with `scope`, signed in on Zaru Web. A key of the platform or a
+/// client's token is refused with 403 `web_only`. A body that does not read is
+/// answered by its position alone, since serde's message can quote the key.
+async fn app_form<T: serde::de::DeserializeOwned>(
+    state: &CredentialsAppsState,
+    scope: ApiScope,
+    request: axum::extract::Request,
+) -> Result<(String, TenantId, Arc<dyn CredentialManagementService>, T), Response> {
+    let refused = |status: StatusCode, body: serde_json::Value| (status, Json(body)).into_response();
+    let (user_id, tenant_id) = require_credential_scope(request.extensions(), scope)?;
+    let client = request
+        .extensions()
+        .get::<TokenClaims>()
+        .and_then(|claims| claims.str_claim("azp"));
+    if client != Some(state.web_client_id.as_str()) {
+        return Err(refused(
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": "web_only",
+                "message": "An App's key is given signed in on the web, in the vault's own form.",
+            }),
+        ));
+    }
+    let body = axum::body::to_bytes(request.into_body(), 1024 * 64)
+        .await
+        .map_err(|_| {
+            refused(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid request body"}),
+            )
+        })?;
+    let payload = serde_json::from_slice(&body).map_err(|e| {
+        refused(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": format!(
+                    "Invalid App connection body at line {} column {}: expected the texts app_id, installation_id and private_key, and label for a new one",
+                    e.line(),
+                    e.column()
+                )
+            }),
+        )
+    })?;
+    let service = state.credential_service.clone().ok_or_else(|| {
+        refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Credential service not configured"}),
+        )
+    })?;
+    Ok((user_id, tenant_id, service, payload))
+}
+
+fn app_failure(e: anyhow::Error) -> Response {
+    reach_refusal(&e).unwrap_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response()
+    })
+}
+
+/// `POST /v1/credentials/apps` — store a person's own connection that holds an
+/// App's key (AEGIS ADR-157, Update of 2026-12-30, R12): 201 with its
+/// metadata, 400 `invalid_app_connection` for an id that is no number or a key
+/// that is none. The key is sent nowhere to be checked, and no answer and no
+/// log line holds it.
+pub(crate) async fn store_app_handler(
+    State(state): State<CredentialsAppsState>,
+    request: axum::extract::Request,
+) -> Response {
+    let form = app_form::<StoreAppRequest>(&state, ApiScope::CredentialCreate, request).await;
+    let (owner_user_id, tenant_id, service, payload) = match form {
+        Ok(form) => form,
+        Err(refused) => return refused,
+    };
+    let stored = service
+        .store_app_connection(StoreAppConnection {
+            owner_user_id,
+            tenant_id,
+            label: payload.label,
+            key: AppKey {
+                app_id: payload.app_id,
+                installation_id: payload.installation_id,
+                private_key: payload.private_key,
+            },
+        })
+        .await;
+    let binding = match stored {
+        Ok(binding) => binding,
+        Err(e) => return app_failure(e),
+    };
+    append_after_act(
+        state.audit.as_ref(),
+        VaultAuditRow::binding(
+            binding.owner_user_id.clone(),
+            VaultAction::BindingStored,
+            binding.id,
+            &lifecycle_state(VaultCaller::Session, Some(&binding)),
+        ),
+    )
+    .await;
+    (
+        StatusCode::CREATED,
+        Json(json!({"id": binding.id.to_string(), "credential": binding})),
+    )
+        .into_response()
+}
+
+/// `POST /v1/credentials/{id}/app` — replace the key of the person's own
+/// connection, with the App and the installation it is for. Another person's
+/// reads as one that does not exist, to a team's manager and an operator too.
+/// The service writes the audit row, with the key itself: a refusal can come
+/// after that.
+pub(crate) async fn replace_app_handler(
+    State(state): State<CredentialsAppsState>,
+    Path(id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let form = app_form::<ReplaceAppRequest>(&state, ApiScope::CredentialRotate, request).await;
+    let (user_id, tenant_id, service, payload) = match form {
+        Ok(form) => form,
+        Err(refused) => return refused,
+    };
+    let binding_id = match parse_binding_id(&id) {
+        Ok(id) => id,
+        Err(refused) => return refused,
+    };
+    let key = AppKey {
+        app_id: payload.app_id,
+        installation_id: payload.installation_id,
+        private_key: payload.private_key,
+    };
+    let replaced = service
+        .replace_app_connection(&user_id, &tenant_id, &binding_id, key)
+        .await;
+    let binding = match replaced {
+        Ok(Some(binding)) => binding,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "Credential binding not found"})),
+            )
+                .into_response();
+        }
+        Err(e) => return app_failure(e),
+    };
+    (StatusCode::OK, Json(json!({"credential": binding}))).into_response()
 }
 
 /// `GET /v1/credentials/{id}` — fetch a single credential binding.
@@ -6301,7 +6516,8 @@ mod own_mcp_listing_refusal_tests {
     //! its sentence; it was answered as an unreachable gateway, 502, with
     //! no code, whatever the server said.
 
-    use super::own_mcp_refusal_answer;
+    use super::{own_mcp_refusal_answer, reach_refusal};
+    use aegis_orchestrator_core::application::credential_service::CredentialError;
     use aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal;
     use axum::http::StatusCode;
 
@@ -6325,5 +6541,19 @@ mod own_mcp_listing_refusal_tests {
                 "message": sentence,
             })
         );
+    }
+
+    /// As every other route answers a change that lost to another one.
+    #[tokio::test]
+    async fn an_edit_that_lost_to_another_change_is_answered_409() {
+        let without_app = reach_refusal(&CredentialError::KeyWithoutItsApp.into());
+        assert_eq!(without_app.expect("told").status(), StatusCode::CONFLICT);
+        let answer = own_mcp_refusal_answer(&OwnMcpRefusal::ChangedMeanwhile);
+        assert_eq!(answer.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(answer.into_body(), 1024 * 64)
+            .await
+            .expect("the body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(body["error"], "changed_meanwhile");
     }
 }

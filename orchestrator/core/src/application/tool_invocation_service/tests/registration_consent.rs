@@ -352,6 +352,44 @@ fn the_warning_of_an_agents_rule_says_which_runs_ask() {
     assert!(other.contains("lets every run of it call"), "{other}");
 }
 
+/// An apply with an App's connection asks when its run fills in the state or
+/// the connection, so nobody is told that it does not.
+#[test]
+fn the_warning_of_an_apply_says_which_steps_ask() {
+    const APP: &str = "0b1e2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    let apply = |name: &str, connection: &str| {
+        one_step(
+            "provider_state_apply",
+            &[("name", name), ("connection", connection)],
+        )
+    };
+    for filled in [
+        apply("{{input.name}}", APP),
+        apply("sites", "{{input.connection}}"),
+    ] {
+        let warnings = warnings_of(&filled);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    let fixed = apply("sites", APP);
+    let warnings = warnings_of(&fixed);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let sentence = &warnings[0].sentence;
+    assert!(sentence.contains("lets every run of it call"), "{sentence}");
+
+    let both = fixed.replace(
+        "      transitions: []\n",
+        &format!(
+            "      transitions:\n        - condition: on_success\n          target: CHOSEN\n    CHOSEN:\n      kind: Action\n      action: provider_state_apply\n      approval: unattended\n      args:\n        name: \"{{{{input.name}}}}\"\n        connection: \"{APP}\"\n      transitions: []\n"
+        ),
+    );
+    let warnings = warnings_of(&both);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let sentence = &warnings[0].sentence;
+    assert!(!sentence.contains("every run"), "{sentence}");
+    assert!(sentence.contains("CHOSEN asks all the same"), "{sentence}");
+    assert!(!sentence.contains("FIX"), "{sentence}");
+}
+
 async fn create(f: &Fixture, yaml: &str) -> Value {
     let mut args = serde_json::json!({
         "manifest_yaml": yaml,

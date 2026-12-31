@@ -55,6 +55,8 @@ struct Moves {
     during_copy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// What happens elsewhere just before the next change is stored.
     before_update: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// What happens elsewhere just after the next change was stored.
+    after_update: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Moves {
@@ -179,14 +181,27 @@ impl CredentialBindingRepository for Bindings {
             return Ok(MoveAnswer::Changed);
         };
         *row = changed.clone();
+        drop(rows);
+        let after = self.1.after_update.lock().unwrap().take();
+        if let Some(act) = after {
+            act();
+        }
         Ok(MoveAnswer::Moved)
     }
     async fn prepare_move(
         &self,
-        _: &UserCredentialBinding,
+        from: &UserCredentialBinding,
         to: &SecretPath,
         _: chrono::DateTime<Utc>,
     ) -> anyhow::Result<bool> {
+        let as_read = self.0.read().await.iter().any(|row| {
+            row.id == from.id
+                && row.tenant_id == from.tenant_id
+                && row.updated_at == from.updated_at
+        });
+        if !as_read {
+            return Ok(false);
+        }
         let mut owed = self.1.owed.lock().unwrap();
         if owed.iter().any(|path| path == to.path()) {
             return Ok(false);
@@ -762,6 +777,80 @@ fn alice() -> CredentialActor {
         user_id: ALICE.to_string(),
         tenant_id: tenant_of(ALICE),
     }
+}
+
+/// AEGIS DEC-137 c10: a yes to a server's read tools ends when its secret is
+/// replaced, for each person who uses the connection. The record says when
+/// that was, and never the secret; a refused replacement leaves it.
+#[tokio::test]
+async fn a_replaced_secret_makes_another_record_for_everybody_who_uses_it() {
+    let team_id = TeamId::new();
+    let team = Team {
+        id: team_id,
+        slug: TeamSlug::new(team_id),
+        display_name: "Platform".to_string(),
+        owner_user_id: ALICE.to_string(),
+        tier: TenantTier::Pro,
+        tenant_id: tenant_of(ALICE),
+        status: TeamStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        domain_events: Vec::new(),
+    };
+    let members = Members {
+        rows: vec![
+            Membership::new_active(team_id, ALICE.to_string(), MembershipRole::Admin),
+            Membership::new_active(team_id, BOB.to_string(), MembershipRole::Member),
+        ],
+    };
+    let vault = vault();
+    let service = vault
+        .service
+        .with_membership_repo(Arc::new(members))
+        .with_team_repo(Arc::new(Teams(Some(team))));
+    let binding = service
+        .store_own_mcp_server(StoreOwnMcpServer {
+            scope: CredentialScope::Tenant,
+            ..personal(ALICE, "acme", Some("sekret"))
+        })
+        .await
+        .expect("stored");
+    let server = family(tenant_of(ALICE).as_str(), "acme");
+    let records = || async {
+        let mut records = Vec::new();
+        for person in [ALICE, BOB] {
+            records.push(
+                service
+                    .own_mcp_server(&tenant_of(ALICE), person, &server, None)
+                    .await
+                    .unwrap()
+                    .expect("both may use it"),
+            );
+        }
+        records
+    };
+    let mut before = records().await;
+    assert_eq!(before[0], before[1]);
+
+    for token in ["fresh", "fresher"] {
+        service
+            .rotate_credential(&alice(), &binding.id, SensitiveString::new(token))
+            .await
+            .expect("replaced");
+        let after = records().await;
+        assert_eq!(after[0], after[1]);
+        assert_ne!(after[0], before[0], "{token}");
+        assert!(after[0].secret_replaced_at > before[0].secret_replaced_at);
+        assert!(!format!("{after:?}").contains(token));
+        before = after;
+    }
+
+    *vault.listing.answer.lock().unwrap() = Err(OwnMcpListFailure::Unreachable);
+    service
+        .rotate_credential(&alice(), &binding.id, SensitiveString::new("wrong"))
+        .await
+        .expect_err("the server did not list its tools");
+    assert_eq!(records().await, before);
 }
 
 /// ADR-137 R7's store check, applied to a replacement: the new token lists
@@ -1678,15 +1767,15 @@ async fn who_added_a_server_and_administers_both_teams_moves_it_from_one_to_the_
     assert_eq!(stored_value(&vault, stored.id).await, "sekret");
 }
 
-/// The row was moved between reading it and writing the new token, so the
-/// token lies at a path that no row names.
+/// The row was moved just as the new token was written, after the replacement
+/// was stored, so the token lies at a path that no row names.
 #[tokio::test]
 async fn a_token_replaced_during_a_move_is_owed_a_delete_where_no_row_names_it() {
     let team = TeamId::new();
     let vault = team_vault(team);
     let stored = stored_for_the_team(&vault, team).await;
     let (bindings, id) = (vault.bindings.clone(), stored.id);
-    *vault.listing.during.lock().unwrap() = Some(Box::new(move || {
+    *vault.bindings.1.after_update.lock().unwrap() = Some(Box::new(move || {
         let mut rows = bindings.0.try_write().expect("nobody holds the rows");
         let row = rows.iter_mut().find(|row| row.id == id).expect("stored");
         let own = tenant_of(ALICE);
@@ -1725,7 +1814,10 @@ async fn a_replaced_token_whose_row_cannot_be_written_is_kept_where_the_row_name
         .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
         .await
         .expect("stored");
-    vault.bindings.1.fail.store(true, Ordering::SeqCst);
+    let bindings = vault.bindings.clone();
+    *vault.bindings.1.after_update.lock().unwrap() = Some(Box::new(move || {
+        bindings.1.fail.store(true, Ordering::SeqCst);
+    }));
 
     vault
         .service
@@ -1740,7 +1832,7 @@ async fn a_replaced_token_whose_row_cannot_be_written_is_kept_where_the_row_name
 const THE_TEAMS_TO_CHANGE: &str =
     "Only an owner or admin of the team can change what is shared with it.";
 
-/// The name, the address and the template of a team's server are its
+/// The name, the label, the address and the template of a team's server are its
 /// administrators' to change, whoever added it.
 #[tokio::test]
 async fn a_teams_servers_settings_are_changed_by_who_administers_the_team() {
@@ -1768,6 +1860,10 @@ async fn a_teams_servers_settings_are_changed_by_who_administers_the_team() {
             template: Some(template),
             ..Default::default()
         },
+        UpdateOwnMcpServer {
+            label: Some("Renamed".to_string()),
+            ..Default::default()
+        },
     ] {
         let refused = vault
             .service
@@ -1776,6 +1872,12 @@ async fn a_teams_servers_settings_are_changed_by_who_administers_the_team() {
             .expect_err("a plain member changed the team's server");
         assert_eq!(refused.sentence(), THE_TEAMS_TO_CHANGE);
     }
+    let renamed = vault
+        .service
+        .relabel_binding(&person_in(ALICE, team_tenant(team)), &stored.id, "Renamed")
+        .await
+        .expect_err("a plain member renamed what the team shares");
+    assert_eq!(renamed.to_string(), THE_TEAMS_TO_CHANGE);
     assert_eq!(vault.listing.calls.load(Ordering::SeqCst), listed);
     let kept = vault
         .bindings
@@ -1966,6 +2068,118 @@ async fn a_change_made_while_a_servers_tools_are_listed_stands() {
         .unwrap()
         .expect("the row is kept");
     assert_eq!(kept.metadata.service_url.as_deref(), Some(NEW_URL));
+}
+
+/// Who loses to another change reads that, and not that the vault is down.
+#[tokio::test]
+async fn an_edit_that_lost_to_another_change_says_so() {
+    let vault = vault();
+    let stored = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("stored");
+    let id = stored.id;
+    while_listed(&vault, move |rows| {
+        let row = rows.iter_mut().find(|row| row.id == id).expect("stored");
+        row.metadata.label = "Renamed".to_string();
+        row.updated_at += chrono::Duration::milliseconds(1);
+    });
+
+    let refused = vault
+        .service
+        .update_own_mcp_server(
+            &alice(),
+            &id,
+            UpdateOwnMcpServer {
+                url: Some("https://new.example.com/mcp".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("the row is no longer the one that was read");
+
+    assert_eq!(
+        refused.sentence(),
+        "This credential was changed or deleted meanwhile. Look at it again before you change it."
+    );
+}
+
+/// So does who moves a server that was changed or deleted meanwhile, and it
+/// stays where the other change left it.
+#[tokio::test]
+async fn a_move_that_lost_to_another_change_says_so() {
+    for deleted in [false, true] {
+        let team = TeamId::new();
+        let vault = team_vault(team);
+        let stored = stored_for_the_team(&vault, team).await;
+        let id = stored.id;
+        while_listed(&vault, move |rows| {
+            if deleted {
+                rows.retain(|row| row.id != id);
+                return;
+            }
+            let row = rows.iter_mut().find(|row| row.id == id).expect("stored");
+            row.metadata.label = "Renamed".to_string();
+            row.updated_at += chrono::Duration::milliseconds(1);
+        });
+
+        let refused = vault
+            .service
+            .update_own_mcp_server(
+                &person_in(ALICE, team_tenant(team)),
+                &id,
+                to_scope(CredentialScope::Personal),
+            )
+            .await
+            .expect_err("the row is no longer the one that was read");
+
+        assert!(
+            matches!(refused, OwnMcpRefusal::ChangedMeanwhile),
+            "deleted {deleted}: {refused:?}"
+        );
+        let kept = vault.bindings.find_by_id(&id).await.unwrap();
+        assert_eq!(kept.is_none(), deleted);
+        if let Some(kept) = kept {
+            assert_eq!(kept.tenant_id, stored.tenant_id);
+            assert_eq!(kept.metadata.label, "Renamed");
+        }
+        assert!(vault.bindings.1.owed.lock().unwrap().is_empty());
+    }
+}
+
+/// A new token is written only for the server it was listed with.
+#[tokio::test]
+async fn a_change_made_while_a_new_token_is_listed_stands_and_the_old_token_stays() {
+    const NEW_URL: &str = "https://new.example.com/mcp";
+    let vault = vault();
+    let stored = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("stored");
+    let id = stored.id;
+    while_listed(&vault, move |rows| {
+        let row = rows.iter_mut().find(|row| row.id == id).expect("stored");
+        row.metadata.service_url = Some(NEW_URL.to_string());
+        row.updated_at += chrono::Duration::milliseconds(1);
+    });
+
+    vault
+        .service
+        .rotate_credential(&alice(), &id, SensitiveString::new("fresh"))
+        .await
+        .expect_err("the row is no longer the one that was listed");
+
+    let kept = vault
+        .bindings
+        .find_by_id(&id)
+        .await
+        .unwrap()
+        .expect("the row is kept");
+    assert_eq!(kept.metadata.service_url.as_deref(), Some(NEW_URL));
+    assert!(kept.metadata.secret_replaced_at.is_none());
+    assert_eq!(stored_value(&vault, id).await, "sekret");
 }
 
 #[tokio::test]

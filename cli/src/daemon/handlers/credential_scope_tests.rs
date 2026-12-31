@@ -8,12 +8,15 @@
 
 use super::tests::InMemoryBindings;
 use super::{
-    credentials_api_keys_router, credentials_by_id_router, credentials_calendars_router,
-    credentials_mailboxes_router, credentials_oauth_providers_router, CredentialsApiKeysState,
+    credentials_api_keys_router, credentials_apps_router, credentials_by_id_router,
+    credentials_calendars_router, credentials_mailboxes_router,
+    credentials_oauth_providers_router, CredentialsApiKeysState, CredentialsAppsState,
     CredentialsByIdState, CredentialsCalendarsState, CredentialsMailboxesState,
     CredentialsOAuthProvidersState,
 };
-use crate::daemon::handlers::test_support::{consumer, identity_provider, operator, send, serve};
+use crate::daemon::handlers::test_support::{
+    consumer, identity_provider, identity_provider_with_claims, operator, send, serve,
+};
 use aegis_orchestrator_core::application::credential_service::{
     CredentialManagementService, OAuthProviderRegistry, StandardCredentialManagementService,
     StoreApiKeyCommand,
@@ -34,6 +37,7 @@ use std::sync::Arc;
 
 const OWNER: &str = "credential-scope-owner";
 const VALUE: &str = "sk-credential-scope-fixture";
+const WEB: &str = "the-web";
 const SCOPES: [&str; 6] = [
     "credential:read",
     "credential:list",
@@ -94,6 +98,11 @@ async fn vault() -> Vault {
     .merge(credentials_calendars_router(CredentialsCalendarsState {
         credential_service: service.clone(),
         audit: audit.clone(),
+    }))
+    .merge(credentials_apps_router(CredentialsAppsState {
+        credential_service: service.clone(),
+        audit: audit.clone(),
+        web_client_id: WEB.into(),
     }))
     .merge(credentials_oauth_providers_router(
         CredentialsOAuthProvidersState {
@@ -194,6 +203,18 @@ fn routes(id: &str) -> Vec<(Method, String, Option<Value>, &'static str)> {
             "credential:create",
         ),
         (
+            Method::POST,
+            "/v1/credentials/apps".into(),
+            Some(json!({})),
+            "credential:create",
+        ),
+        (
+            Method::POST,
+            format!("{by_id}/app"),
+            Some(json!({})),
+            "credential:rotate",
+        ),
+        (
             Method::GET,
             "/v1/credentials/oauth/providers".into(),
             None,
@@ -241,6 +262,117 @@ async fn a_credential_route_admits_a_token_with_that_scope_alone() {
             json!("insufficient_scope"),
             "{method} {path} as '{token}'"
         );
+    }
+}
+
+/// An App's key is given by its owner, signed in on the web, and no answer
+/// holds it again.
+#[tokio::test]
+async fn an_apps_key_is_stored_and_replaced_by_its_owner_on_the_web_alone() {
+    use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
+        .unwrap()
+        .to_pkcs1_pem(LineEnding::LF)
+        .unwrap()
+        .to_string();
+    let line = key.lines().nth(3).unwrap().to_string();
+    let event_bus = Arc::new(EventBus::new(16));
+    let service = StandardCredentialManagementService::new(
+        Arc::new(InMemoryBindings::default()),
+        Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            event_bus.clone(),
+        )),
+        event_bus,
+        Arc::new(OAuthProviderRegistry::new()),
+    );
+    let audit = Arc::new(InMemoryVaultAuditSink::new());
+    let service = service.with_vault_audit(audit.clone());
+    let scopes = SCOPES.join(" ");
+    let scopes = scopes.as_str();
+    let base = serve(
+        credentials_apps_router(CredentialsAppsState {
+            credential_service: Some(Arc::new(service)),
+            audit: audit.clone(),
+            web_client_id: WEB.into(),
+        }),
+        Some(identity_provider_with_claims(&[
+            ("web", consumer(OWNER), scopes, json!({ "azp": WEB })),
+            (
+                "cli",
+                consumer(OWNER),
+                scopes,
+                json!({ "azp": "aegis-cli" }),
+            ),
+            ("unnamed", consumer(OWNER), scopes, json!({})),
+            (
+                "other",
+                consumer("another-person"),
+                scopes,
+                json!({ "azp": WEB }),
+            ),
+        ])),
+        None,
+    )
+    .await;
+    let of = |installation: &str| {
+        json!({ "app_id": "11", "installation_id": installation, "private_key": key })
+    };
+    let mut new = of("22");
+    new["label"] = json!("The App");
+    let store = "/v1/credentials/apps";
+    for token in ["cli", "unnamed"] {
+        let (status, answer) =
+            send(&base, &Method::POST, store, &Some(new.clone()), Some(token)).await;
+        assert_eq!(status, 403, "{token}: {answer}");
+        assert_eq!(answer["error"], "web_only", "{token}: {answer}");
+    }
+    let (status, stored) =
+        send(&base, &Method::POST, store, &Some(new.clone()), Some("web")).await;
+    assert_eq!(status, 201, "{stored}");
+    assert!(!stored.to_string().contains(&line));
+    let replace = format!("/v1/credentials/{}/app", stored["id"].as_str().unwrap());
+    for (token, wanted) in [("cli", 403), ("other", 404), ("web", 200)] {
+        let (status, answer) =
+            send(&base, &Method::POST, &replace, &Some(of("33")), Some(token)).await;
+        assert_eq!(status, wanted, "{token}: {answer}");
+        assert!(!answer.to_string().contains(&line));
+    }
+    // The one that was replaced has one row.
+    let rows = audit.rows().await;
+    let rotated: Vec<_> = rows
+        .iter()
+        .filter(|row| row.action == VaultAction::BindingRotated)
+        .collect();
+    assert_eq!(rotated.len(), 1, "{rows:?}");
+    assert_eq!(rotated[0].actor_id, OWNER);
+    assert_eq!(rotated[0].after_state["caller"], "session");
+
+    // A body that is refused is not quoted, and it is never shared.
+    let mut bad = new.clone();
+    bad["private_key"] = json!(["a private word"]);
+    let mut no_key = new.clone();
+    no_key["private_key"] = json!("a private word");
+    let mut shared = new;
+    shared["scope"] = json!("tenant");
+    for body in [bad, no_key, shared] {
+        let (status, answer) = send(&base, &Method::POST, store, &Some(body), Some("web")).await;
+        assert_eq!(status, 400, "{answer}");
+        assert!(!answer.to_string().contains("private word"), "{answer}");
+        assert!(!answer.to_string().contains(&line));
+    }
+}
+
+/// Zaru Web offers its form for an App's key only where this answers 405: a
+/// node without the route reads `apps` as a binding's id and answers 400.
+#[tokio::test]
+async fn a_get_of_the_route_that_stores_an_apps_key_answers_405() {
+    let v = vault().await;
+    for (path, wanted) in [("apps", 405), ("no-such-route", 400)] {
+        let path = format!("/v1/credentials/{path}");
+        let token = Some("only credential:read");
+        let (status, answer) = send(&v.base, &Method::GET, &path, &None, token).await;
+        assert_eq!(status, wanted, "{path}: {answer}");
     }
 }
 

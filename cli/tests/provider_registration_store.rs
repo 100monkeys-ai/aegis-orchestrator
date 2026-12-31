@@ -304,6 +304,208 @@ async fn the_last_writer_of_an_older_registration_is_told_only_when_it_is_known(
     db.remove().await;
 }
 
+/// A platform registration keeps the connection it names, and no row of a
+/// workspace can hold one, however it was written (AEGIS DEC-157 c44).
+#[tokio::test]
+async fn only_a_platform_row_names_a_connection() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let insert = "INSERT INTO provider_registrations \
+                  (id, tenant_id, name, server, kinds, created_by, connection) \
+                  VALUES ($1, $2, 'hosting', '', '[]'::jsonb, 'test', 'hosting')";
+    sqlx::query(insert)
+        .bind(Uuid::new_v4())
+        .bind(None::<String>)
+        .execute(&db.pool)
+        .await
+        .expect("a platform row");
+    let repo = PgProviderRegistrationRepository::new(db.pool.clone());
+    let stored = repo.get(&tenant("a"), "hosting").await.unwrap().unwrap();
+    assert_eq!(stored.spec.connection.as_deref(), Some("hosting"));
+    assert!(sqlx::query(insert)
+        .bind(Uuid::new_v4())
+        .bind(Some("t-a"))
+        .execute(&db.pool)
+        .await
+        .is_err());
+    db.remove().await;
+}
+
+/// A person's yes to a registration's read tools: one stands per person and
+/// registration, only the person takes it back, and it ends with the
+/// registration and with the person's membership, for good
+/// (aegis-architecture ITEM-522). Each act has its audit row.
+#[tokio::test]
+async fn a_confirmation_of_reads_ends_with_what_it_was_given_for() {
+    use aegis_orchestrator_core::domain::provider_read_confirmation::{
+        OwnServer, ReadConfirmation, ReadConfirmationRepository, ReadGrant,
+    };
+    use aegis_orchestrator_core::domain::team::{
+        Membership, MembershipRepository, MembershipRole, Team, TeamRepository,
+    };
+    use aegis_orchestrator_core::domain::tenancy::TenantTier;
+    use aegis_orchestrator_core::infrastructure::repositories::postgres_provider_read_confirmation::PgReadConfirmationRepository;
+    use aegis_orchestrator_core::infrastructure::repositories::postgres_team::{
+        PgMembershipRepository, PgTeamRepository,
+    };
+
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let registrations = PgProviderRegistrationRepository::new(db.pool.clone());
+    let confirmations = PgReadConfirmationRepository::new(db.pool.clone());
+    let teams = PgTeamRepository::new(db.pool.clone());
+    let members = PgMembershipRepository::new(db.pool.clone());
+
+    let team = Team::provision("Infra".into(), "alice".into(), TenantTier::Business).unwrap();
+    sqlx::query(
+        "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+         VALUES ($1, 'Team', 'zaru-consumer', 'tenant-zaru-consumer')",
+    )
+    .bind(team.tenant_id.as_str())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    teams.save(&team).await.unwrap();
+    let t = team.tenant_id.clone();
+    for (sub, role) in [("alice", MembershipRole::Owner), ("bob", MembershipRole::Member)] {
+        members
+            .save(&Membership::new_active(team.id, sub.into(), role))
+            .await
+            .unwrap();
+    }
+    let registration = registrations
+        .upsert(&t, &labels("gh-ab12cd34"), "alice")
+        .await
+        .unwrap();
+    let own = OwnServer {
+        binding_id: Uuid::from_u128(2),
+        label: "Work".into(),
+        address: "https://mcp.example.com/".into(),
+        template: None,
+        secret_replaced_at: None,
+    };
+    let grant = ReadGrant::of(&registration, own).unwrap();
+    let yes = |sub: &str| ReadConfirmation::new(&t, sub, &grant, Uuid::from_u128(7));
+    let of = registration.id;
+    let stands = |sub: &'static str| {
+        let (confirmations, t) = (&confirmations, &t);
+        async move {
+            confirmations
+                .find(t, sub, of)
+                .await
+                .unwrap()
+                .map(|c| c.id)
+        }
+    };
+
+    // The later yes of one person stands alone.
+    let (first, second, bobs) = (yes("alice"), yes("alice"), yes("bob"));
+    for c in [&first, &second, &bobs] {
+        confirmations.confirm(c).await.unwrap();
+    }
+    assert_eq!(stands("alice").await, Some(second.id));
+    assert_eq!(stands("bob").await, Some(bobs.id));
+    assert_eq!(
+        confirmations.list_for_user(&t, "alice").await.unwrap().len(),
+        1
+    );
+
+    // Another person, and another workspace, take nothing back.
+    assert!(!confirmations.withdraw(&t, "bob", second.id).await.unwrap());
+    let elsewhere = tenant("elsewhere");
+    assert!(!confirmations
+        .withdraw(&elsewhere, "alice", second.id)
+        .await
+        .unwrap());
+    assert!(confirmations.withdraw(&t, "alice", second.id).await.unwrap());
+    assert!(!confirmations.withdraw(&t, "alice", second.id).await.unwrap());
+    assert_eq!(stands("alice").await, None);
+
+    // Leaving ends it, and coming back does not bring it back.
+    members.revoke(&team.id, "bob").await.unwrap();
+    assert_eq!(stands("bob").await, None);
+    members
+        .save(&Membership::new_active(
+            team.id,
+            "bob".into(),
+            MembershipRole::Member,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stands("bob").await, None);
+
+    // A call is recorded with the confirmation it was made under, and a
+    // removed registration takes its confirmations with it.
+    let last = yes("alice");
+    confirmations.confirm(&last).await.unwrap();
+    confirmations.record_call(&last, "get_label").await.unwrap();
+    confirmations
+        .end_for_registration(registration.id, "alice")
+        .await
+        .unwrap();
+    assert_eq!(stands("alice").await, None);
+    assert!(registrations.remove(&t, "gh-labels").await.unwrap());
+
+    let acts: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, after_state->>'confirmation_id' FROM admin_audit_log \
+         WHERE action LIKE 'provider.reads.%'",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    for (c, action) in [
+        (&first, "provider.reads.confirmed"),
+        (&first, "provider.reads.ended"),
+        (&second, "provider.reads.confirmed"),
+        (&second, "provider.reads.ended"),
+        (&bobs, "provider.reads.confirmed"),
+        (&bobs, "provider.reads.ended"),
+        (&last, "provider.reads.confirmed"),
+        (&last, "provider.reads.called"),
+        (&last, "provider.reads.ended"),
+    ] {
+        let found = acts
+            .iter()
+            .filter(|(a, id)| a == action && *id == c.id.to_string())
+            .count();
+        assert_eq!(found, 1, "{action} of {}", c.id);
+    }
+    assert_eq!(acts.len(), 9);
+    db.remove().await;
+}
+
+/// An apply is recorded once, for its tenant, person, state, version and calls
+/// alone.
+#[tokio::test]
+async fn an_apply_is_recorded_for_exactly_its_version_and_calls() {
+    use aegis_orchestrator_core::domain::provider_state::ProviderStateRepository;
+
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PgProviderStateRepository::new(db.pool.clone());
+    let (a, b) = (tenant("a"), tenant("b"));
+    for _ in 0..2 {
+        repo.record_apply(&a, "alice", "dns", 3, "calls-1")
+            .await
+            .unwrap();
+    }
+    for (tenant, person, name, version, calls, applied) in [
+        (&a, "alice", "dns", 3, "calls-1", true),
+        (&a, "bob", "dns", 3, "calls-1", false),
+        (&a, "alice", "dns", 3, "calls-2", false),
+        (&a, "alice", "dns", 4, "calls-1", false),
+        (&a, "alice", "web", 3, "calls-1", false),
+        (&b, "alice", "dns", 3, "calls-1", false),
+    ] {
+        let was = repo.was_applied(tenant, person, name, version, calls).await;
+        assert_eq!(was.unwrap(), applied, "{person} {name} {version} {calls}");
+    }
+    db.remove().await;
+}
+
 /// A Cloudflare state as stored before migration 074 still validates and
 /// plans, through the seeded registration, with no change to its row.
 #[tokio::test]
@@ -326,7 +528,7 @@ spec:
     - { id: api, kind: dns_record, zone: myzaru.com, type: CNAME, name: api.myzaru.com, content: lb.myzaru.com }
 "#;
     let state = svc.register(&a, yaml, "alice").await.unwrap();
-    let (server, calls) = svc.calls(&a, &state, true).await.unwrap();
+    let (server, calls) = svc.calls(&a, &state, Some("alice"), true).await.unwrap();
     assert_eq!(server, "cloudflare");
     assert_eq!(calls.len(), 1);
     db.remove().await;

@@ -1872,6 +1872,15 @@ impl ToolInvocationService {
             );
             approval.approval = StepApproval::Ask;
         }
+        if approval.approval == StepApproval::Unattended && workflow.run_chooses_app_apply(state) {
+            tracing::info!(
+                execution_id = %execution_id,
+                state = %state,
+                tool_name = %tool,
+                "An unattended apply asks: its run names the state or the connection"
+            );
+            approval.approval = StepApproval::Ask;
+        }
         approval
     }
 

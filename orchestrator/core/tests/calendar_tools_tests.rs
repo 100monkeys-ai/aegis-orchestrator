@@ -817,6 +817,11 @@ const MIGRATION_047: &str =
     include_str!("../../../cli/migrations/047_credential_calendar_settings.sql");
 const MIGRATION_069: &str =
     include_str!("../../../cli/migrations/069_credential_binding_template.sql");
+/// The repository reads and writes `secret_replaced_at`.
+const MIGRATION_178: &str =
+    include_str!("../../../cli/migrations/178_credential_secret_replaced.sql");
+const MIGRATION_180: &str =
+    include_str!("../../../cli/migrations/180_credential_app_settings.sql");
 
 async fn pool_in_fresh_schema(url: &str) -> (PgPool, String) {
     let schema = format!("cal_{}", uuid::Uuid::new_v4().simple());
@@ -921,6 +926,8 @@ async fn migration_047_applied_twice_changes_nothing_and_the_repository_stores_c
     // migrated through 047, so give it the column migration 069 adds before
     // those calls. The twice-is-a-no-op checks above stay on 047's schema.
     pool.execute(MIGRATION_069).await.expect("migration 069");
+    pool.execute(MIGRATION_178).await.expect("migration 178");
+    pool.execute(MIGRATION_180).await.expect("migration 180");
 
     let repo = PostgresCredentialBindingRepository::new(pool.clone());
     let read = repo
@@ -952,6 +959,8 @@ async fn migration_047_applied_twice_changes_nothing_and_the_repository_stores_c
             reach: None,
             calendar: Some(google_settings(ADDRESS)),
             credential_template: None,
+            secret_replaced_at: None,
+            app: None,
         },
         grants: Vec::new(),
         created_at: now,

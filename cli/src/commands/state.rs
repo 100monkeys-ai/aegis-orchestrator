@@ -36,6 +36,9 @@ pub enum StateCommand {
     /// Report what applying the state would change; changes nothing.
     Plan {
         name: String,
+        /// The id of your App connection, for a provider that takes one.
+        #[arg(long)]
+        connection: Option<String>,
         /// How long to wait for your answer and the run, in seconds.
         #[arg(long, default_value_t = 3600)]
         wait_seconds: u64,
@@ -43,6 +46,9 @@ pub enum StateCommand {
     /// Converge to the state. Exits non-zero if any host or resource failed.
     Apply {
         name: String,
+        /// The id of your App connection, for a provider that takes one.
+        #[arg(long)]
+        connection: Option<String>,
         /// How long to wait for your answer and the run, in seconds.
         #[arg(long, default_value_t = 3600)]
         wait_seconds: u64,
@@ -75,17 +81,31 @@ pub(crate) async fn act(
     cmd: StateCommand,
     every: Duration,
 ) -> Result<Value> {
-    let (verb, name, wait) = match cmd {
-        StateCommand::List => ("list", None, None),
-        StateCommand::Get { name } => ("get", Some(name), None),
-        StateCommand::Plan { name, wait_seconds } => ("plan", Some(name), Some(wait_seconds)),
-        StateCommand::Apply { name, wait_seconds } => ("apply", Some(name), Some(wait_seconds)),
+    let (verb, name, connection, wait) = match cmd {
+        StateCommand::List => ("list", None, None, None),
+        StateCommand::Get { name } => ("get", Some(name), None, None),
+        StateCommand::Plan {
+            name,
+            connection,
+            wait_seconds,
+        } => ("plan", Some(name), connection, Some(wait_seconds)),
+        StateCommand::Apply {
+            name,
+            connection,
+            wait_seconds,
+        } => ("apply", Some(name), connection, Some(wait_seconds)),
     };
     let tool = family.tool(verb);
-    let arguments = match name {
+    let mut arguments = match name {
         Some(name) => json!({ "name": name }),
         None => json!({}),
     };
+    if let Some(connection) = connection {
+        if family == Family::Host {
+            bail!("A host state takes no --connection. Nothing was sent.");
+        }
+        arguments["connection"] = json!(connection);
+    }
     let Some(wait) = wait else {
         let answer = session.call_tool(&tool, arguments).await?;
         refused(&tool, &answer)?;
@@ -168,9 +188,17 @@ fn host_lines(run: &Value) -> Vec<String> {
     lines
 }
 
-/// Each resource's status, then its difference indented.
+/// The App's connection of the run, if it used one; each resource's status,
+/// then its difference indented.
 fn resource_lines(run: &Value) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(connection) = run.get("connection") {
+        lines.push(format!(
+            "connection: {} ({})",
+            connection["label"].as_str().unwrap_or("?"),
+            connection["id"].as_str().unwrap_or("?")
+        ));
+    }
     for resource in run["resources"].as_array().into_iter().flatten() {
         lines.push(format!(
             "{}: {}",
@@ -441,6 +469,7 @@ mod tests {
     fn plan(name: &str) -> StateCommand {
         StateCommand::Plan {
             name: name.into(),
+            connection: None,
             wait_seconds: 5,
         }
     }
@@ -448,6 +477,7 @@ mod tests {
     fn apply(name: &str) -> StateCommand {
         StateCommand::Apply {
             name: name.into(),
+            connection: None,
             wait_seconds: 5,
         }
     }
@@ -511,6 +541,37 @@ mod tests {
         );
         assert_eq!(f.calls[0].0["arguments"], json!({"name": "dns"}));
         assert_eq!(f.calls[1].0["arguments"], json!({"name": "dns"}));
+    }
+
+    /// An App's connection is named in the call; a host state takes none.
+    #[tokio::test]
+    async fn state_a_provider_plan_and_apply_name_an_apps_connection() {
+        let id = "5b0f7a52-3c1d-4e6f-8a9b-0c1d2e3f4a5b";
+        let (fake, session) = serve(Gate::Open).await;
+        for act_word in ["plan", "apply"] {
+            let parsed =
+                Cli::try_parse_from(["provider-state", act_word, "dns", "--connection", id])
+                    .unwrap();
+            act(&session, Family::Provider, parsed.command, EVERY)
+                .await
+                .unwrap();
+            let parsed =
+                Cli::try_parse_from(["host-state", act_word, "web", "--connection", id]).unwrap();
+            assert!(act(&session, Family::Host, parsed.command, EVERY)
+                .await
+                .is_err());
+        }
+        let f = fake.lock().unwrap();
+        assert_eq!(f.calls.len(), 2);
+        for (params, _) in &f.calls {
+            assert_eq!(params["arguments"], json!({"name": "dns", "connection": id}));
+        }
+        let mut run = provider_run(true);
+        run["connection"] = json!({"id": id, "label": "The App"});
+        assert_eq!(
+            lines(Family::Provider, &run)[0],
+            format!("connection: The App ({id})")
+        );
     }
 
     #[tokio::test]
@@ -645,13 +706,13 @@ mod tests {
         let parsed = Cli::try_parse_from(["host-state", "apply", "web"]).unwrap();
         assert!(matches!(
             parsed.command,
-            StateCommand::Apply { ref name, wait_seconds: 3600 } if name == "web"
+            StateCommand::Apply { ref name, wait_seconds: 3600, .. } if name == "web"
         ));
         let parsed =
             Cli::try_parse_from(["provider-state", "plan", "dns", "--wait-seconds", "9"]).unwrap();
         assert!(matches!(
             parsed.command,
-            StateCommand::Plan { ref name, wait_seconds: 9 } if name == "dns"
+            StateCommand::Plan { ref name, wait_seconds: 9, .. } if name == "dns"
         ));
         assert!(Cli::try_parse_from(["host-state", "apply"]).is_err());
         assert!(matches!(

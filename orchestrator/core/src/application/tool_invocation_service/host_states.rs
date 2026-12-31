@@ -4,14 +4,16 @@
 //! Zaru, agents and workflows, over the same HostStateService the
 //! `/v1/host-states` routes use.
 
+use super::app_connections::{named_in, NAMED_CONNECTION};
 use super::gateway::GatewayActing;
 use super::*;
 use crate::application::host_state_service::{
     ApplyCard, ApprovedHost, HostStatePrincipal, HostStateService,
 };
+use crate::domain::app_connection::AppConnection;
 use crate::domain::host_state::{manifest_from_tree, with_vars, HostStateManifest, HostStatePin};
 use crate::domain::iam::{TenantScope, UserIdentity};
-use crate::domain::provider_registration::{ProviderCall, ToolConverge, ToolStep};
+use crate::domain::provider_registration::{calls_sha256, ProviderCall, ToolConverge, ToolStep};
 use serde_json::json;
 
 /// Why a change to a team's host states is refused for this caller
@@ -94,6 +96,43 @@ pub(super) fn approved_pin(args: &Value) -> Option<HostStatePin> {
     })
 }
 
+/// Whether `state` is another version than the card of `args` showed.
+pub(super) fn moved_since_card(
+    args: &Value,
+    state: &crate::domain::provider_state::ProviderState,
+) -> bool {
+    approved_pin(args).is_some_and(|pin| {
+        pin.version != state.version
+            || pin.manifest_sha256
+                != crate::domain::host_state::manifest_sha256(&state.manifest_yaml)
+    })
+}
+
+/// What the plan on the card of `args` found, for an apply that calls a stored
+/// API; none without a card or without such a call. An apply whose card was
+/// for other calls or for another App's connection, or has no plan, is
+/// refused.
+pub(super) fn approved_objects<'a>(
+    args: &'a Value,
+    server: &str,
+    calls: &[(String, ProviderCall)],
+    app: Option<&AppConnection>,
+) -> Result<Option<&'a Value>, String> {
+    if approved_pin(args).is_none() || !calls.iter().any(|(_, call)| call.on_api()) {
+        return Ok(None);
+    }
+    let approved = args.get(APPROVED_CALLS).and_then(Value::as_str);
+    let calls = calls_sha256(server, calls);
+    let now = app.map_or(calls.clone(), |app| app.covering(&calls));
+    args.get(APPROVED_OBJECTS)
+        .filter(|found| found.is_object())
+        .filter(|_| approved == Some(now.as_str()))
+        .map(Some)
+        .ok_or_else(|| {
+            crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED.to_string()
+        })
+}
+
 /// The stored call's own list of the hosts its card named. The underscore
 /// keeps it off the card, which shows them as text.
 const APPROVED_HOSTS: &str = "_approved_hosts";
@@ -101,6 +140,22 @@ const APPROVED_HOSTS: &str = "_approved_hosts";
 /// The version the card of a step with `vars` was made from, kept the same
 /// way; null for a step whose version comes from its tree's file.
 const APPROVED_FROM: &str = "_approved_from";
+
+/// The digest of the calls a provider state's apply was approved for, kept the
+/// same way, where they are operations of a stored API.
+pub(super) const APPROVED_CALLS: &str = "_approved_calls";
+
+/// What the plan on that apply's card found, by the resource's id: null for
+/// one the card says was not checked, a word for one whose plan failed. The
+/// card itself shows the plan under [`SHOWN_PLAN`].
+pub(super) const APPROVED_OBJECTS: &str = "_approved_objects";
+const SHOWN_PLAN: &str = "plan";
+/// The part of a resource's `diff` in a plan's report that says what a write
+/// leaves out.
+const LEAVES_OUT: &str = "leaves_out";
+/// The App's connection of the apply as its person reads it: its label, its App
+/// and its installation.
+pub(super) const SHOWN_APP: &str = "app";
 
 /// The refusal of an approved apply whose card kept no list of its hosts, as
 /// one made before cards had it.
@@ -171,11 +226,158 @@ impl ToolInvocationService {
                 .get(tenant, &name)
                 .await
                 .map_err(|e| e.to_string())?;
+            let calls = service.api_calls_sha256(tenant, &state).await;
+            // The connection itself is looked up with the plan, where the calls
+            // could be made out.
+            let app = self.takes_app(tenant, &state).await;
+            if app && calls.is_none() {
+                let refused = service.calls(tenant, &state, None, false).await;
+                return Err(refused.err().map_or_else(
+                    || "its calls could not be made out; ask for the apply again".to_string(),
+                    |e| e.to_string(),
+                ));
+            }
+            if !app {
+                // Refuses one that is named.
+                self.named_app(tenant, None, &state, named_in(args)).await?;
+            }
+            if let Some(map) = args.as_object_mut() {
+                for given in [APPROVED_CALLS, APPROVED_OBJECTS, SHOWN_PLAN, SHOWN_APP] {
+                    map.remove(given);
+                }
+                if !app {
+                    map.remove(NAMED_CONNECTION);
+                }
+                if let Some(calls) = calls {
+                    map.insert(APPROVED_CALLS.to_string(), json!(calls));
+                }
+            }
             (state.version, state.manifest_yaml)
         };
         if let Some(map) = args.as_object_mut() {
             map.insert("version".to_string(), json!(version));
             map.insert("manifest_yaml".to_string(), json!(manifest_yaml));
+        }
+        Ok(())
+    }
+
+    /// Plan the apply `args` ask for, where [`Self::show_state_to_apply`] found
+    /// operations of a stored API in it, and write the plan and what it found
+    /// into `args`: its person reads which objects a yes changes, and the
+    /// approved call changes no others.
+    pub(super) async fn show_plan_to_apply(
+        &self,
+        tenant: &TenantId,
+        run: uuid::Uuid,
+        acting: &GatewayActing,
+        args: &mut Value,
+    ) -> Result<(), String> {
+        if args.get(APPROVED_CALLS).is_none() {
+            return Ok(());
+        }
+        let name = args.get("name").and_then(Value::as_str);
+        let (Some(service), Some(name)) = (self.provider_state_service.as_ref(), name) else {
+            return Ok(());
+        };
+        let state = service.get(tenant, name).await.map_err(|e| e.to_string())?;
+        if args.get("version") != Some(&json!(state.version)) {
+            return Err("the state changed while its plan was made; ask for the apply again".into());
+        }
+        let app = self
+            .named_app(tenant, acting.user_id.as_deref(), &state, named_in(args))
+            .await?;
+        let acting = &GatewayActing {
+            app,
+            ..acting.clone()
+        };
+        let (server, mut calls) = service
+            .calls(tenant, &state, acting.user_id.as_deref(), true)
+            .await
+            .map_err(|e| e.to_string())?;
+        let shown =
+            |call: &ProviderCall| call.on_api() || matches!(call, ProviderCall::NotChecked(_));
+        // A yes writes these too, and nothing looks at them first.
+        let not_planned: Vec<String> = calls
+            .iter()
+            .filter(|(_, call)| !shown(call))
+            .map(|(id, _)| format!("{id}: not planned: written through server {server}"))
+            .collect();
+        calls.retain(|(_, call)| shown(call));
+        let wide: Vec<&str> = calls
+            .iter()
+            .filter(|(_, call)| call.for_every_repository())
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let every_repository = (!wide.is_empty()).then(|| {
+            format!(
+                "{}: the App's token is for every repository the App is installed on",
+                wide.join(", ")
+            )
+        });
+        let report = self
+            .provider_state_report(
+                run,
+                tenant,
+                acting,
+                &state.name,
+                state.version,
+                &server,
+                None,
+                calls,
+                true,
+                None,
+            )
+            .await;
+        // What any of them leaves out stands first. The card's text is cut at
+        // its end, so a plan that is longer asks nobody.
+        let most = crate::domain::tool_approval::SUMMARY_ARGUMENT_CHARS;
+        let too_long = |said: &[String]| said.join(", ").chars().count() > most;
+        let mut left_out = Vec::new();
+        let mut plan = Vec::new();
+        let mut objects = serde_json::Map::new();
+        for resource in report["resources"].as_array().into_iter().flatten() {
+            let text = |field: &str| resource[field].as_str().unwrap_or_default().to_string();
+            let (id, status) = (text("id"), text("status"));
+            let (diff, leaves_out) = (text("diff"), text(LEAVES_OUT));
+            let rest = if leaves_out.is_empty() {
+                diff.as_str()
+            } else {
+                left_out.push(format!("{id}: {leaves_out}"));
+                let rest = diff.strip_prefix(leaves_out.as_str()).unwrap_or(&diff);
+                rest.trim_start_matches("; ")
+            };
+            plan.push(format!("{id}: {status}: {rest}"));
+            let found = match status.as_str() {
+                "not_checked" => Value::Null,
+                _ => resource.get("found").cloned().unwrap_or(json!("failed")),
+            };
+            objects.insert(id, found);
+        }
+        if too_long(&left_out) {
+            return Err(format!(
+                "this apply would leave out more of what the provider holds in {} objects than one card can show, so nobody was asked; declare those fields, or apply fewer objects at once",
+                left_out.len()
+            ));
+        }
+        left_out.extend(plan);
+        left_out.extend(not_planned);
+        left_out.extend(every_repository);
+        if too_long(&left_out) {
+            return Err(format!(
+                "the plan of this apply is longer than the {most} characters one card shows, so nobody was asked and nothing was changed; apply fewer changes at once"
+            ));
+        }
+        if let Some(map) = args.as_object_mut() {
+            map.insert(SHOWN_PLAN.to_string(), json!(left_out));
+            map.insert(APPROVED_OBJECTS.to_string(), Value::Object(objects));
+            if let Some(app) = &acting.app {
+                // The id as it is stored: a standing choice is kept under it.
+                map.insert(NAMED_CONNECTION.to_string(), json!(app.id.0.to_string()));
+                map.insert(SHOWN_APP.to_string(), json!(app.shown()));
+                let calls = map.get(APPROVED_CALLS).and_then(Value::as_str);
+                let covered = app.covering(calls.unwrap_or_default());
+                map.insert(APPROVED_CALLS.to_string(), json!(covered));
+            }
         }
         Ok(())
     }
@@ -1925,6 +2127,69 @@ fn contexts_of_steps(
     ExecutionContexts::from_value(execution.input.get(CONTEXTS_INPUT_KEY))
 }
 
+/// The most a resource's `diff` holds in a provider state's report: a failure
+/// repeats what the server answered, which may be megabytes.
+const MAX_DIFF_CHARS: usize = 2000;
+
+/// `diff` within [`MAX_DIFF_CHARS`]; a longer one ends by saying how much of
+/// it is not shown.
+fn cut_diff(diff: String) -> String {
+    let length = diff.chars().count();
+    if length <= MAX_DIFF_CHARS {
+        return diff;
+    }
+    let said = |hidden: usize| format!("… cut here: {hidden} more characters are not shown");
+    let room = MAX_DIFF_CHARS - said(length).chars().count();
+    let shown: String = diff.chars().take(room).collect();
+    shown + &said(length - room)
+}
+
+/// The one write that takes a read object to what is declared.
+pub(super) struct ProviderWrite {
+    pub(super) tool: String,
+    pub(super) args: Value,
+    /// What the report says of it, made and only planned.
+    pub(super) did: String,
+    pub(super) would: String,
+}
+
+/// What `converge` writes over `have`, or the `(status, diff)` of a resource
+/// that is written nothing.
+pub(super) fn write_of(
+    converge: &ToolConverge,
+    have: Option<&Value>,
+) -> Result<ProviderWrite, (String, String)> {
+    let (tool, args, did, would) = match converge.decide(have) {
+        ToolStep::InPlace => return Err(("ok".into(), "in place".into())),
+        ToolStep::AbsentAlready => return Err(("ok".into(), "absent".into())),
+        ToolStep::Refused(sentence) => return Err(("failed".into(), sentence)),
+        ToolStep::Create(args) => (
+            converge.create.clone().unwrap_or_default(),
+            args,
+            "created".to_string(),
+            "would create".to_string(),
+        ),
+        ToolStep::Update { args, fields } => (
+            converge.update.clone().unwrap_or_default(),
+            args,
+            format!("set {}", fields.join(", ")),
+            format!("would set {}", fields.join(", ")),
+        ),
+        ToolStep::Delete(args) => (
+            converge.delete.clone().unwrap_or_default(),
+            args,
+            "deleted".to_string(),
+            "would delete".to_string(),
+        ),
+    };
+    Ok(ProviderWrite {
+        tool,
+        args,
+        did,
+        would,
+    })
+}
+
 /// One provider object's report, from `cloudflare.execute`'s answer: the
 /// generated code returns `{status, diff}`, which the gateway hands back as
 /// the value itself or as MCP text content holding it.
@@ -1953,7 +2218,161 @@ fn provider_report(answer: &Value) -> (String, String) {
     }
 }
 
+/// A provider state as a workflow run's step plans or applies it.
+struct RunsProviderState {
+    state: crate::domain::provider_state::ProviderState,
+    execution: crate::domain::workflow::WorkflowExecution,
+    person: String,
+    acting: GatewayActing,
+    own: Option<crate::domain::provider_registration::ProviderRegistration>,
+    server: String,
+    calls: Vec<(String, ProviderCall)>,
+}
+
 impl ToolInvocationService {
+    /// The state `name` with its calls, for a step of `run`: as the run's
+    /// person, with the connections the run's `contexts` chose and the App's
+    /// connection the step itself `named`. An apply is held to the person's
+    /// role as it is now, before its card and after it. After it, the run must
+    /// not have ended, and its profiles must hold the connections it chose. A
+    /// proposed or a shadow run plans and applies none.
+    async fn provider_state_of_run(
+        &self,
+        tenant: &TenantId,
+        run: uuid::Uuid,
+        name: &str,
+        named: Option<&str>,
+        check: bool,
+        gate: StepGate,
+    ) -> Result<RunsProviderState, String> {
+        let service = self
+            .provider_state_service
+            .as_ref()
+            .ok_or("provider states need the orchestrator's database")?;
+        let state = service.get(tenant, name).await.map_err(|e| e.to_string())?;
+        let execution = self
+            .workflow_execution_repo
+            .as_ref()
+            .ok_or("the workflow execution store is not configured")?
+            .find_by_id_for_tenant(tenant, crate::domain::execution::ExecutionId(run))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no workflow run {run}"))?;
+        let tool = match check {
+            true => "aegis.provider_state.plan",
+            false => "aegis.provider_state.apply",
+        };
+        if let Some(refused) = super::unlanded_runs::step_refusal(&execution, tool) {
+            return Err(refused);
+        }
+        if gate == StepGate::Approved && !goes_on(&execution) {
+            return Err(STEP_RUN_ENDED.to_string());
+        }
+        let person = execution.initiating_user_sub.clone().unwrap_or_default();
+        // A step's apply is held as the tool is (DEC-159 c3). A workload's
+        // run has no person: its team's managers answer its card or
+        // registered its version to run unattended (ADR-164 W9).
+        if !check && execution.workload_initiator.is_none() {
+            if let Some(refused) = self.refuse_team_state_change(tenant, Some(&person)).await {
+                return Err(refused.to_string());
+            }
+        }
+        let mut acting = Self::run_acting(
+            Some(person.as_str()),
+            Some(execution.workflow_id.as_uuid()),
+            self.remote_tool_former_names
+                .execution_contexts(contexts_of_steps(&execution)),
+        );
+        if gate == StepGate::Approved {
+            acting.contexts = self
+                .contexts_still_held(tenant, &execution, &acting.contexts)
+                .await?;
+        }
+        acting.app = self
+            .named_app(tenant, acting.user_id.as_deref(), &state, named)
+            .await?;
+        let own = self
+            .own_registration(tenant, &state)
+            .await
+            .map_err(|e| e.to_string())?;
+        let for_person = acting.user_id.as_deref();
+        let (server, calls) = match &own {
+            Some(_) => {
+                service
+                    .calls_on_own_server(tenant, &state, for_person, check)
+                    .await
+            }
+            None => service.calls(tenant, &state, for_person, check).await,
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(RunsProviderState {
+            state,
+            execution,
+            person,
+            acting,
+            own,
+            server,
+            calls,
+        })
+    }
+
+    /// A workflow's own `provider_state_apply`, run on its person's approval as
+    /// that run's step. None for any other stored call, an agent's apply
+    /// inside a workflow included.
+    pub(super) async fn workflow_provider_state_on_approval(
+        &self,
+        request: &crate::domain::tool_approval::ToolApprovalRequest,
+    ) -> Option<Result<Value, String>> {
+        if request.tool_name != "aegis.provider_state.apply" {
+            return None;
+        }
+        let run = self
+            .workflow_execution_repo
+            .as_ref()?
+            .find_by_id_for_tenant(&request.tenant_id, request.execution_id)
+            .await;
+        match run {
+            Ok(Some(run))
+                if run.initiating_user_sub.as_deref() == Some(request.user_sub.as_str()) => {}
+            Ok(_) => return None,
+            Err(e) => return Some(Err(e.to_string())),
+        }
+        Some(self.approved_provider_state_of_run(request).await)
+    }
+
+    async fn approved_provider_state_of_run(
+        &self,
+        request: &crate::domain::tool_approval::ToolApprovalRequest,
+    ) -> Result<Value, String> {
+        let args = &request.arguments;
+        let (tenant, run) = (&request.tenant_id, request.execution_id.0);
+        let (name, named) = (text_arg(args, "name")?, named_in(args));
+        let this = self
+            .provider_state_of_run(tenant, run, name, named, false, StepGate::Approved)
+            .await?;
+        if approved_pin(args).is_none() || moved_since_card(args, &this.state) {
+            return Err(
+                crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED.to_string(),
+            );
+        }
+        let app = this.acting.app.as_ref();
+        let approved = approved_objects(args, &this.server, &this.calls, app)?;
+        Ok(self
+            .provider_state_report(
+                run,
+                tenant,
+                &this.acting,
+                &this.state.name,
+                this.state.version,
+                &this.server,
+                this.own.as_ref(),
+                this.calls,
+                false,
+                approved,
+            )
+            .await)
+    }
+
     /// Plan or apply a registered provider state (AEGIS ADR-157 D11): each
     /// resource's kind is resolved through the provider registration the
     /// state names, on that registration's server, as the run's person and
@@ -1970,50 +2389,60 @@ impl ToolInvocationService {
         args: &serde_json::Map<String, Value>,
         check: bool,
     ) -> HostActionAnswer {
-        let Some(service) = self.provider_state_service.as_ref() else {
-            return HostActionAnswer::refused("provider states need the orchestrator's database");
-        };
         let Some(name) = args.get("name").and_then(Value::as_str) else {
             return HostActionAnswer::refused("`name` is required");
         };
-        let state = match service.get(tenant, name).await {
-            Ok(state) => state,
-            Err(e) => return HostActionAnswer::refused(e.to_string()),
-        };
-        let Some(executions) = self.workflow_execution_repo.as_ref() else {
-            return HostActionAnswer::refused("the workflow execution store is not configured");
-        };
-        let execution = match executions
-            .find_by_id_for_tenant(tenant, crate::domain::execution::ExecutionId(run))
+        let named = args
+            .get(NAMED_CONNECTION)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|named| !named.is_empty());
+        let RunsProviderState {
+            state,
+            execution,
+            person,
+            acting,
+            own,
+            server,
+            calls,
+        } = match self
+            .provider_state_of_run(tenant, run, name, named, check, StepGate::Asks)
             .await
         {
-            Ok(Some(execution)) => execution,
-            Ok(None) => return HostActionAnswer::refused(format!("no workflow run {run}")),
-            Err(e) => return HostActionAnswer::refused(e.to_string()),
-        };
-        let person = execution.initiating_user_sub.clone().unwrap_or_default();
-        // A step's apply is held as the tool is (DEC-159 c3). A workload's
-        // run has no person: its team's managers answer its card or
-        // registered its version to run unattended (ADR-164 W9).
-        if !check && execution.workload_initiator.is_none() {
-            if let Some(refused) = self.refuse_team_state_change(tenant, Some(&person)).await {
-                return HostActionAnswer::refused(refused);
-            }
-        }
-        let acting = Self::run_acting(
-            Some(person.as_str()),
-            Some(execution.workflow_id.as_uuid()),
-            self.remote_tool_former_names
-                .execution_contexts(contexts_of_steps(&execution)),
-        );
-        let (server, calls) = match service.calls(tenant, &state, check).await {
-            Ok(resolved) => resolved,
-            Err(e) => return HostActionAnswer::refused(e.to_string()),
+            Ok(found) => found,
+            Err(sentence) => return HostActionAnswer::refused(sentence),
         };
         let version = state.version;
+        let mut card =
+            json!({ "name": name, "version": version, "manifest_yaml": state.manifest_yaml });
+        super::unlanded_runs::say_lane_on_step_card(&execution, &mut card);
+        if !check && calls.iter().any(|(_, call)| call.on_api()) {
+            card[APPROVED_CALLS] = json!(calls_sha256(&server, &calls));
+            if let Some(named) = named {
+                card[NAMED_CONNECTION] = json!(named);
+            }
+            let shown = self
+                .show_plan_to_apply(tenant, run, &acting, &mut card)
+                .await;
+            if let Err(sentence) = shown {
+                return HostActionAnswer::refused(sentence);
+            }
+        }
+        let approved = card.get(APPROVED_OBJECTS).cloned();
         let go = || async {
             Ok(self
-                .provider_state_report(run, tenant, &acting, name, version, &server, calls, check)
+                .provider_state_report(
+                    run,
+                    tenant,
+                    &acting,
+                    name,
+                    version,
+                    &server,
+                    own.as_ref(),
+                    calls,
+                    check,
+                    approved.as_ref(),
+                )
                 .await)
         };
         let outcome = if check {
@@ -2024,7 +2453,7 @@ impl ToolInvocationService {
                 crate::domain::execution::ExecutionId(run),
                 &person,
                 "aegis.provider_state.apply",
-                json!({ "name": name, "version": version, "manifest_yaml": state.manifest_yaml }),
+                card,
                 go,
             )
             .await
@@ -2049,7 +2478,11 @@ impl ToolInvocationService {
     /// `acting`, in order: a `code` kind through the server's code tool, a
     /// `tools` kind read and then converged. A plan only reads; an apply
     /// stops at the first resource that fails. The workflow actions and the
-    /// `aegis.provider_state.plan` and `apply` tools share it.
+    /// `aegis.provider_state.plan` and `apply` tools share it. `own` is the
+    /// registration when `server` is an own MCP server: each read then needs
+    /// its person's standing yes (AEGIS DEC-137 c10), and an apply that may
+    /// not look has failed. `approved` is what the plan on an apply's card
+    /// found of each resource of a stored API, none without a card.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn provider_state_report(
         &self,
@@ -2059,48 +2492,135 @@ impl ToolInvocationService {
         name: &str,
         version: i32,
         server: &str,
+        own: Option<&crate::domain::provider_registration::ProviderRegistration>,
         calls: Vec<(String, ProviderCall)>,
         check: bool,
+        approved: Option<&Value>,
     ) -> Value {
+        let service = self.provider_state_service.as_ref().filter(|_| !check);
+        if let Some((service, person)) = service.zip(acting.user_id.as_deref()) {
+            let recorded = service
+                .record_apply(tenant, person, name, version, server, &calls)
+                .await;
+            if let Err(e) = recorded {
+                return json!({
+                    "name": name, "version": version, "check": check,
+                    "changed": 0, "failed": 1, "resources": [],
+                    "error": format!("nothing was changed: the apply could not be recorded: {e}"),
+                });
+            }
+        }
         let mut results = Vec::new();
-        let (mut changed, mut failed) = (0usize, 0usize);
+        let (mut changed, mut failed, mut not_checked) = (0usize, 0usize, 0usize);
         for (id, call) in calls {
+            let mut found = None;
+            let mut leaves_out = None;
             let (status, diff) = match call {
                 ProviderCall::Execute { tool, args } => match self
-                    .invoke_remote_tool_with_binding_for_run(
-                        execution, tenant, acting, server, &tool, args,
-                    )
+                    .call_provider_tool(execution, tenant, acting, server, &tool, args, None)
                     .await
                 {
                     Ok(answer) => provider_report(&answer),
                     Err(e) => ("failed".to_string(), e.to_string()),
                 },
-                ProviderCall::Converge(converge) => {
-                    self.provider_converge(execution, tenant, acting, server, &converge, check)
-                        .await
+                ProviderCall::Converge(mut converge) if converge.api.is_some() => {
+                    match converge.api.take() {
+                        Some(api) => {
+                            // One its card does not speak of is not approved.
+                            let approved = approved
+                                .map(|all| all.get(&id).cloned().unwrap_or(json!("not planned")));
+                            let outcome = self
+                                .api_converge(
+                                    execution,
+                                    tenant,
+                                    acting,
+                                    converge,
+                                    &api,
+                                    check,
+                                    approved.as_ref(),
+                                )
+                                .await;
+                            match outcome {
+                                Ok(outcome) => {
+                                    found = Some(outcome.found);
+                                    leaves_out = outcome.leaves_out;
+                                    (outcome.status.to_string(), outcome.diff)
+                                }
+                                Err(why) => ("failed".to_string(), why),
+                            }
+                        }
+                        None => ("failed".to_string(), "its kind names no api".to_string()),
+                    }
                 }
+                ProviderCall::Converge(converge) => {
+                    let confirmed = match own {
+                        Some(own) => self
+                            .own_read(tenant, acting, own, &converge.read)
+                            .await
+                            .map(Some),
+                        None => Ok(None),
+                    };
+                    match confirmed {
+                        Err(sentence) => ("not_checked".to_string(), sentence),
+                        Ok(confirmed) => {
+                            self.provider_converge(
+                                execution,
+                                tenant,
+                                acting,
+                                server,
+                                &converge,
+                                confirmed.as_ref(),
+                                check,
+                            )
+                            .await
+                        }
+                    }
+                }
+                ProviderCall::NotChecked(sentence) => ("not_checked".to_string(), sentence),
             };
             match status.as_str() {
                 "changed" => changed += 1,
+                "not_checked" => {
+                    not_checked += 1;
+                    if !check {
+                        failed += 1;
+                    }
+                }
                 "ok" => {}
                 _ => failed += 1,
             }
-            results.push(json!({ "id": id, "status": status, "diff": diff }));
+            let mut result = json!({ "id": id, "status": status, "diff": cut_diff(diff) });
+            if let Some(found) = found {
+                result["found"] = found;
+            }
+            if let Some(leaves_out) = leaves_out {
+                result[LEAVES_OUT] = json!(leaves_out);
+            }
+            results.push(result);
             if failed > 0 && !check {
                 break;
             }
         }
-        json!({
+        let mut report = json!({
             "name": name, "version": version, "check": check,
             "changed": changed, "failed": failed, "resources": results,
-        })
+        });
+        if not_checked > 0 {
+            report["not_checked"] = json!(not_checked);
+        }
+        if let Some(app) = &acting.app {
+            report[NAMED_CONNECTION] = json!({ "id": app.id.0, "label": app.label });
+        }
+        report
     }
 }
 
 impl ToolInvocationService {
     /// One `tools` resource of a provider state: read it by its identity,
     /// then (applying) create, update or delete only its difference. A read
-    /// that fails is a failure, never "absent".
+    /// that fails is a failure, never "absent". `confirmed` is the own server
+    /// the read's yes was compared with; a change goes to the same one.
+    #[allow(clippy::too_many_arguments)]
     async fn provider_converge(
         &self,
         run: uuid::Uuid,
@@ -2108,16 +2628,18 @@ impl ToolInvocationService {
         acting: &GatewayActing,
         server: &str,
         converge: &ToolConverge,
+        confirmed: Option<&crate::domain::provider_read_confirmation::OwnServer>,
         check: bool,
     ) -> (String, String) {
         let read = match self
-            .invoke_remote_tool_with_binding_for_run(
+            .call_provider_tool(
                 run,
                 tenant,
                 acting,
                 server,
                 &converge.read,
                 converge.identity.clone(),
+                confirmed,
             )
             .await
         {
@@ -2128,34 +2650,20 @@ impl ToolInvocationService {
             Ok(have) => have,
             Err(e) => return ("failed".into(), e),
         };
-        let (tool, args, did, would) = match converge.decide(have.as_ref()) {
-            ToolStep::InPlace => return ("ok".into(), "in place".into()),
-            ToolStep::AbsentAlready => return ("ok".into(), "absent".into()),
-            ToolStep::Refused(sentence) => return ("failed".into(), sentence),
-            ToolStep::Create(args) => (
-                converge.create.clone(),
-                args,
-                "created".to_string(),
-                "would create".to_string(),
-            ),
-            ToolStep::Update { args, fields } => (
-                converge.update.clone().unwrap_or_default(),
-                args,
-                format!("set {}", fields.join(", ")),
-                format!("would set {}", fields.join(", ")),
-            ),
-            ToolStep::Delete(args) => (
-                converge.delete.clone().unwrap_or_default(),
-                args,
-                "deleted".to_string(),
-                "would delete".to_string(),
-            ),
+        let ProviderWrite {
+            tool,
+            args,
+            did,
+            would,
+        } = match write_of(converge, have.as_ref()) {
+            Ok(write) => write,
+            Err(done) => return done,
         };
         if check {
             return ("changed".into(), would);
         }
         match self
-            .invoke_remote_tool_with_binding_for_run(run, tenant, acting, server, &tool, args)
+            .call_provider_tool(run, tenant, acting, server, &tool, args, confirmed)
             .await
         {
             Ok(answer) if answer.get("isError").and_then(Value::as_bool) == Some(true) => (
@@ -2189,6 +2697,15 @@ const STEP_RUN_NOT_FOUND: &str = "nothing was called: the run this approval is f
 
 /// Why an approved step of a run that has ended is not run.
 const STEP_RUN_ENDED: &str = "nothing was called: the run this step is part of has ended";
+
+/// Whether `run` has not ended.
+fn goes_on(run: &crate::domain::workflow::WorkflowExecution) -> bool {
+    use crate::domain::execution::ExecutionStatus;
+    matches!(
+        run.status,
+        ExecutionStatus::Pending | ExecutionStatus::Running
+    )
+}
 
 impl ToolInvocationService {
     /// A workflow's own `tool_call`, run on its person's approval as that
@@ -2341,11 +2858,7 @@ impl ToolInvocationService {
         let tree_server = self.run_tree_server() == Some(server);
         let mut acting = acting;
         if gate == StepGate::Approved {
-            use crate::domain::execution::ExecutionStatus;
-            if !matches!(
-                execution.status,
-                ExecutionStatus::Pending | ExecutionStatus::Running
-            ) {
+            if !goes_on(&execution) {
                 return HostActionAnswer::refused(STEP_RUN_ENDED);
             }
             // The tree server takes the run's token, never a connection.
@@ -2800,6 +3313,26 @@ fn agent_create_answer(answer: Value) -> HostActionAnswer {
 mod host_action_tests {
     use super::*;
     use crate::domain::workflow::ActionName;
+
+    /// A person who says yes to a plan must see that a part of it is missing.
+    #[test]
+    fn a_long_diff_says_how_much_of_it_is_not_shown() {
+        let whole = "é".repeat(super::MAX_DIFF_CHARS);
+        assert_eq!(super::cut_diff(whole.clone()), whole);
+
+        let long = "é".repeat(5000);
+        let answer = serde_json::json!({ "status": "changed", "diff": long });
+        let cut = super::cut_diff(super::provider_report(&answer).1);
+        assert!(cut.chars().count() <= super::MAX_DIFF_CHARS);
+        let shown = cut.chars().filter(|c| *c == 'é').count();
+        assert!(
+            cut.ends_with(&format!(
+                "… cut here: {} more characters are not shown",
+                5000 - shown
+            )),
+            "{cut}"
+        );
+    }
 
     /// ADR-157 D11: a provider's answer is read as the value itself or as
     /// MCP text content holding it; anything else is a failure.

@@ -111,6 +111,7 @@ impl ProfileBindingSource for Arc<dyn CredentialManagementService> {
     ) -> anyhow::Result<Vec<UserCredentialBinding>> {
         let mut bindings = self.list_bindings(tenant_id, user_sub).await?;
         let Ok(personal) = TenantId::for_consumer_user(user_sub) else {
+            bindings.retain(is_chosen_by_profiles);
             return Ok(bindings);
         };
         if &personal != tenant_id {
@@ -122,8 +123,15 @@ impl ProfileBindingSource for Arc<dyn CredentialManagementService> {
                 }
             }
         }
+        // A plan or an apply names an App's connection itself; no profile does.
+        bindings.retain(is_chosen_by_profiles);
         Ok(bindings)
     }
+}
+
+/// Whether a profile may name `binding`: any but one that holds an App's key.
+fn is_chosen_by_profiles(binding: &UserCredentialBinding) -> bool {
+    binding.credential_type != crate::domain::credential::CredentialType::App
 }
 
 /// Whether `binding` is `user_sub`'s personal binding in their personal

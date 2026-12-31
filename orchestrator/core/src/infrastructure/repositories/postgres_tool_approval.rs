@@ -924,6 +924,22 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn revoke_binding_policies(
+        &self,
+        binding_id: &str,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<u64, RepositoryError> {
+        let done = sqlx::query(
+            "UPDATE tool_approval_policies SET revoked_at = $2 \
+             WHERE binding_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(binding_id)
+        .bind(revoked_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
+    }
+
     async fn rename_binding_policies(
         &self,
         binding_id: &str,
@@ -1258,6 +1274,21 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
             }
             _ => Ok(false),
         }
+    }
+
+    async fn revoke_binding_policies(
+        &self,
+        binding_id: &str,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<u64, RepositoryError> {
+        let mut revoked = 0;
+        for policy in self.policies.write().await.values_mut() {
+            if policy.binding_id.as_deref() == Some(binding_id) && policy.revoked_at.is_none() {
+                policy.revoked_at = Some(revoked_at);
+                revoked += 1;
+            }
+        }
+        Ok(revoked)
     }
 
     async fn rename_binding_policies(

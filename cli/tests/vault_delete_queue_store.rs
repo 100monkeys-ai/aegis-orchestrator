@@ -21,6 +21,7 @@ use std::time::Duration;
 use aegis_orchestrator_core::application::vault_delete_outbox::{
     VaultDeleteDrain, VaultDeleteQueue,
 };
+use aegis_orchestrator_core::domain::app_connection::AppSettings;
 use aegis_orchestrator_core::domain::credential::{
     CredentialBindingId, CredentialBindingRepository, CredentialMetadata, CredentialProvider,
     CredentialScope, CredentialStatus, CredentialType, GrantTarget, MoveAnswer, MoveRight,
@@ -243,6 +244,8 @@ async fn a_teams_server(repo: &PostgresCredentialBindingRepository) -> UserCrede
             reach: None,
             calendar: None,
             credential_template: None,
+            secret_replaced_at: None,
+            app: None,
         },
         grants: Vec::new(),
         created_at: Utc::now(),
@@ -379,6 +382,126 @@ async fn a_change_is_stored_only_over_the_row_as_it_was_read() {
         MoveAnswer::Changed
     );
     assert!(repo.find_by_id(&read.id).await.unwrap().is_none());
+    db.remove().await;
+}
+
+/// Two members that store a change of one row at the same moment: one of them is
+/// stored whole, and the other is told that it lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_changes_at_once_one_is_stored_and_the_other_is_told() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let id = a_teams_server(&PostgresCredentialBindingRepository::new(db.pool.clone()))
+        .await
+        .id;
+    for round in 0..25 {
+        let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+        let read = repo.find_by_id(&id).await.unwrap().expect("stored");
+        let start = Arc::new(tokio::sync::Barrier::new(2));
+        let writer = |installation: &str, seconds: i64| {
+            let mut change = read.clone();
+            change.metadata.label = format!("{round} {installation}");
+            change.metadata.app = Some(AppSettings::checked("11", installation).unwrap());
+            change.updated_at = read.updated_at + chrono::Duration::seconds(seconds);
+            change.metadata.secret_replaced_at = Some(change.updated_at);
+            let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+            let (start, as_read) = (start.clone(), read.updated_at);
+            tokio::spawn(async move {
+                start.wait().await;
+                let answer = repo.update(&change, as_read, &ANY).await.unwrap();
+                (answer, change)
+            })
+        };
+        let (one, other) = tokio::join!(writer("33", 1), writer("44", 2));
+        let (stored, lost): (Vec<_>, Vec<_>) = [one.unwrap(), other.unwrap()]
+            .into_iter()
+            .partition(|(answer, _)| *answer == MoveAnswer::Moved);
+        assert_eq!((stored.len(), lost.len()), (1, 1), "round {round}");
+        assert_eq!(lost[0].0, MoveAnswer::Changed);
+        let kept = repo.find_by_id(&id).await.unwrap().expect("kept");
+        let change = &stored[0].1;
+        assert_eq!(kept.metadata.label, change.metadata.label);
+        assert_eq!(kept.metadata.app, change.metadata.app);
+        assert_eq!(kept.updated_at, change.updated_at);
+        assert_eq!(
+            kept.metadata.secret_replaced_at,
+            change.metadata.secret_replaced_at
+        );
+    }
+    db.remove().await;
+}
+
+/// A change keeps when the secret was last replaced and the App a connection
+/// is for, and never sets that time back.
+#[tokio::test]
+async fn a_change_stores_when_a_secret_was_replaced_and_never_sets_it_back() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let read = a_teams_server(&repo).await;
+    let replaced_at = Some(read.updated_at + chrono::Duration::seconds(5));
+    let mut replaced = read.clone();
+    replaced.metadata.secret_replaced_at = replaced_at;
+    replaced.metadata.app = Some(AppSettings::checked("11", "22").unwrap());
+    replaced.updated_at = read.updated_at + chrono::Duration::seconds(1);
+    assert_eq!(
+        repo.update(&replaced, read.updated_at, &ANY).await.unwrap(),
+        MoveAnswer::Moved
+    );
+    let kept = repo.find_by_id(&read.id).await.unwrap().expect("kept");
+    assert_eq!(kept.metadata.secret_replaced_at, replaced_at);
+    assert_eq!(kept.metadata.app, replaced.metadata.app);
+
+    let mut earlier = kept.clone();
+    earlier.metadata.secret_replaced_at = Some(read.updated_at);
+    earlier.updated_at = kept.updated_at + chrono::Duration::seconds(1);
+    assert_eq!(
+        repo.update(&earlier, kept.updated_at, &ANY).await.unwrap(),
+        MoveAnswer::Moved
+    );
+    let kept = repo.find_by_id(&read.id).await.unwrap().expect("kept");
+    assert_eq!(kept.metadata.secret_replaced_at, replaced_at);
+    db.remove().await;
+}
+
+/// The App and the installation of a stored connection change only where it is
+/// replaced: a copy read before that and saved after it changes neither.
+#[tokio::test]
+async fn a_saved_older_copy_leaves_the_installation_that_replaced_its_own() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let mut app = a_teams_server(&repo).await;
+    let id = Uuid::new_v4();
+    app.id = CredentialBindingId(id);
+    app.secret_path = path_in(&app.tenant_id, id);
+    app.credential_type = CredentialType::App;
+    app.provider = CredentialProvider::new("github-app");
+    app.scope = CredentialScope::Personal;
+    app.grants.clear();
+    app.metadata.service_url = None;
+    app.metadata.app = Some(AppSettings::checked("11", "22").unwrap());
+    repo.save(&app).await.unwrap();
+    let read = repo.find_by_id(&app.id).await.unwrap().expect("stored");
+    assert_eq!(read.metadata.app, app.metadata.app);
+
+    let mut replaced = read.clone();
+    replaced.metadata.app = Some(AppSettings::checked("11", "33").unwrap());
+    replaced.updated_at = read.updated_at + chrono::Duration::seconds(1);
+    assert_eq!(
+        repo.update(&replaced, read.updated_at, &ANY).await.unwrap(),
+        MoveAnswer::Moved
+    );
+    let mut renamed = read.clone();
+    renamed.metadata.label = "Renamed".to_string();
+    repo.save(&renamed).await.unwrap();
+
+    let kept = repo.find_by_id(&app.id).await.unwrap().expect("kept");
+    assert_eq!(kept.metadata.label, "Renamed");
+    assert_eq!(kept.metadata.app, replaced.metadata.app);
     db.remove().await;
 }
 

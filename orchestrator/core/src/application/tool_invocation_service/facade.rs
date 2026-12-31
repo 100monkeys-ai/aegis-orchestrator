@@ -616,6 +616,14 @@ impl ToolInvocationService {
         self.tool_approval_service.clone()
     }
 
+    /// The provider states, when stored (the daemon's
+    /// `/v1/provider-read-confirmations` routes answer through them).
+    pub fn provider_states(
+        &self,
+    ) -> Option<Arc<crate::application::provider_state_service::ProviderStateService>> {
+        self.provider_state_service.clone()
+    }
+
     /// Authenticate calls to the SEAL gateway's gRPC services with this
     /// operator token source.
     pub fn with_seal_gateway_operator_token(
@@ -2674,10 +2682,25 @@ impl ToolInvocationService {
                     ));
                 }
             }
-            if let Err(sentence) = self
+            let mut shown = self
                 .show_state_to_apply(&tool_name, &tenant, &mut args)
-                .await
-            {
+                .await;
+            // Of a stored API's objects its person also reads the plan.
+            if shown.is_ok() && args.get(super::host_states::APPROVED_CALLS).is_some() {
+                let acting = self
+                    .gateway_acting(
+                        *agent_id,
+                        execution_id,
+                        &tenant,
+                        caller_identity,
+                        call_contexts,
+                    )
+                    .await;
+                shown = self
+                    .show_plan_to_apply(&tenant, execution_id.0, &acting, &mut args)
+                    .await;
+            }
+            if let Err(sentence) = shown {
                 self.publish_invocation_failed(
                     invocation_id,
                     execution_id,
@@ -2811,6 +2834,18 @@ impl ToolInvocationService {
                     },
                     _ => None,
                 };
+                let mut run_approval = self
+                    .approval_of_agent_call(tenant_id, execution_id, &tool_name, &args)
+                    .await;
+                // An App's connection is the agent's own choice here, and no
+                // registered version consented to it.
+                if tool_name == "aegis.provider_state.apply"
+                    && own_contract.binding_of(&args).is_some()
+                {
+                    if let Some(run) = &mut run_approval {
+                        run.approval = crate::domain::workflow::StepApproval::Ask;
+                    }
+                }
                 let gated = approvals
                     .gate(GatedCall {
                         workload: tenant_scope.workload.as_ref(),
@@ -2826,9 +2861,7 @@ impl ToolInvocationService {
                         contexts,
                         contract: own_contract.clone(),
                         profile_bounds: run_chain.bounds(),
-                        run_approval: self
-                            .approval_of_agent_call(tenant_id, execution_id, &tool_name, &args)
-                            .await,
+                        run_approval,
                     })
                     .await;
                 match gated {

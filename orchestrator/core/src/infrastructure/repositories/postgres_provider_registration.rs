@@ -15,7 +15,8 @@ use crate::domain::shared_kernel::TenantId;
 /// `updated_by` is answered only for the write it was stored with: a later
 /// one that did not say whose it was leaves the last writer unknown.
 const SELECT_COLUMNS: &str =
-    "id, tenant_id, name, server, description, kinds, created_by, created_at, updated_at, \
+    "id, tenant_id, name, server, connection, rights, description, kinds, created_by, \
+     created_at, updated_at, \
      CASE WHEN updated_by_at = updated_at THEN updated_by END AS updated_by";
 
 pub struct PgProviderRegistrationRepository {
@@ -37,6 +38,11 @@ fn row_to_registration(r: &sqlx::postgres::PgRow) -> Result<ProviderRegistration
     let kinds: serde_json::Value = r.get("kinds");
     let kinds: Vec<KindMapping> =
         serde_json::from_value(kinds).map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+    let rights: Option<serde_json::Value> = r.get("rights");
+    let rights = rights
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
     Ok(ProviderRegistration {
         id: r.get("id"),
         tenant_id: tenant
@@ -46,6 +52,8 @@ fn row_to_registration(r: &sqlx::postgres::PgRow) -> Result<ProviderRegistration
         spec: ProviderRegistrationSpec {
             name: r.get("name"),
             server: r.get("server"),
+            connection: r.get("connection"),
+            rights,
             description: r.get("description"),
             kinds,
         },
@@ -97,13 +105,21 @@ impl ProviderRegistrationRepository for PgProviderRegistrationRepository {
     ) -> Result<ProviderRegistration, RepositoryError> {
         let kinds = serde_json::to_value(&spec.kinds)
             .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+        let rights = spec
+            .rights
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
         let row = sqlx::query(&format!(
             "INSERT INTO provider_registrations \
-             (id, tenant_id, name, server, description, kinds, created_by, updated_by, updated_by_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $7, now()) \
+             (id, tenant_id, name, server, description, kinds, created_by, updated_by, updated_by_at, \
+              connection, rights) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7, now(), $8, $9) \
              ON CONFLICT (tenant_id, name) WHERE tenant_id IS NOT NULL DO UPDATE SET \
              server = EXCLUDED.server, description = EXCLUDED.description, \
-             kinds = EXCLUDED.kinds, updated_at = now(), \
+             kinds = EXCLUDED.kinds, connection = EXCLUDED.connection, \
+             rights = EXCLUDED.rights, updated_at = now(), \
              updated_by = EXCLUDED.updated_by, updated_by_at = now() \
              RETURNING {SELECT_COLUMNS}"
         ))
@@ -114,6 +130,8 @@ impl ProviderRegistrationRepository for PgProviderRegistrationRepository {
         .bind(&spec.description)
         .bind(kinds)
         .bind(actor)
+        .bind(&spec.connection)
+        .bind(rights)
         .fetch_one(&self.pool)
         .await
         .map_err(db)?;

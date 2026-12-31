@@ -41,6 +41,7 @@ use crate::infrastructure::seal_gateway_proto::gateway_invocation_service_server
     GatewayInvocationService as GrpcGateway, GatewayInvocationServiceServer,
 };
 use crate::infrastructure::seal_gateway_proto::{
+    CallApiOperationRequest, CallApiOperationResponse, DescribeApiRequest, DescribeApiResponse,
     ExploreApiRequest, ExploreApiResponse, InvokeCliRequest, InvokeCliResponse, InvokeToolRequest,
     InvokeToolResponse, InvokeWorkflowRequest, InvokeWorkflowResponse, ListToolsRequest,
     ListToolsResponse,
@@ -79,6 +80,18 @@ impl GrpcGateway for Gateway {
         &self,
         _: tonic::Request<ExploreApiRequest>,
     ) -> Result<tonic::Response<ExploreApiResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not exercised"))
+    }
+    async fn call_api_operation(
+        &self,
+        _: tonic::Request<CallApiOperationRequest>,
+    ) -> Result<tonic::Response<CallApiOperationResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not exercised"))
+    }
+    async fn describe_api(
+        &self,
+        _: tonic::Request<DescribeApiRequest>,
+    ) -> Result<tonic::Response<DescribeApiResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("not exercised"))
     }
     async fn list_tools(

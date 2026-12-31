@@ -441,18 +441,19 @@ impl Workflow {
     /// The warned tools (those whose standing allow changes infrastructure)
     /// that a run of this version calls unattended: by an unattended Action,
     /// or an agent's call an unattended rule decides. In the warned tools'
-    /// order, then a daemon release each run fills in.
+    /// order, then a daemon release each run fills in. An apply that asks
+    /// whatever it declares is none of them.
     pub fn unattended_warned_tools(&self) -> Vec<&'static str> {
         crate::domain::tool_approval::INFRASTRUCTURE_WARNED_TOOLS
             .into_iter()
             .filter(|tool| {
                 self.approval_of_tool(tool) == StepApproval::Unattended
-                    || self.spec.states.values().any(|state| match &state.kind {
+                    || self.spec.states.iter().any(|(name, state)| match &state.kind {
                         StateKind::Action {
                             action,
                             args,
                             approval: Some(StepApproval::Unattended),
-                        } => {
+                        } if !self.run_chooses_app_apply(name.as_str()) => {
                             action.gate_tool() == Some(*tool)
                                 || (*action == ActionName::ToolCall
                                     && args
@@ -482,6 +483,51 @@ impl Workflow {
                     .any(|tool| !root_parts_filled_in(action, args, tool).is_empty()),
                 _ => false,
             })
+    }
+
+    /// Whether the Action `state` applies a provider state with an App's
+    /// connection, and each run names that connection or the state: registering
+    /// the version consented to neither.
+    pub fn run_chooses_app_apply(&self, state: &str) -> bool {
+        StateName::new(state)
+            .ok()
+            .and_then(|name| self.spec.states.get(&name))
+            .is_some_and(|found| match &found.kind {
+                StateKind::Action { action, args, .. } => {
+                    *action == ActionName::ProviderStateApply
+                        && args.contains_key("connection")
+                        && ["connection", "name"]
+                            .iter()
+                            .filter_map(|argument| args.get(*argument))
+                            .any(|named| is_filled_in_by_the_run(named))
+                }
+                _ => false,
+            })
+    }
+
+    /// The Action states that declare `tool` unattended and ask all the same
+    /// ([`Self::run_chooses_app_apply`]), by name.
+    fn unattended_applies_that_ask(&self, tool: &str) -> Vec<&str> {
+        if ActionName::ProviderStateApply.gate_tool() != Some(tool) {
+            return Vec::new();
+        }
+        let mut names: Vec<&str> = self
+            .spec
+            .states
+            .iter()
+            .filter(|(name, state)| {
+                matches!(
+                    &state.kind,
+                    StateKind::Action {
+                        approval: Some(StepApproval::Unattended),
+                        ..
+                    }
+                ) && self.run_chooses_app_apply(name.as_str())
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     /// The unattended Action states that call `tool` as root with something
@@ -590,7 +636,8 @@ impl Workflow {
         let tools = self.unattended_warned_tools().into_iter().map(|tool| {
             let filled_in = self.unattended_root_steps_filled_in(tool);
             let agents = agents_root_calls_wait(self, tool);
-            let every_run = filled_in.is_empty() && agents.is_none();
+            let asking = self.unattended_applies_that_ask(tool);
+            let every_run = filled_in.is_empty() && agents.is_none() && asking.is_empty();
             let mut sentence = unattended_warning(name, &version, tool, every_run);
             for step in &filled_in {
                 sentence.push(' ');
@@ -603,6 +650,11 @@ impl Workflow {
             if let Some(agents) = agents {
                 sentence.push(' ');
                 sentence.push_str(agents);
+            }
+            for step in asking {
+                sentence.push_str(&format!(
+                    " Step {step} asks all the same: each run fills in the provider state or the App's connection it applies."
+                ));
             }
             RegistrationWarning {
                 sentence,
@@ -3463,8 +3515,13 @@ impl ActionName {
                 required: &["tool"],
                 optional: &["args"],
             },
+            // `connection` names the App's connection of a provider that takes
+            // one; what the run chose does not stand for it.
             ActionName::ProviderStatePlan | ActionName::ProviderStateApply => {
-                ActionArguments::Required(&["name"])
+                ActionArguments::Declared {
+                    required: &["name"],
+                    optional: &["connection"],
+                }
             }
             ActionName::AgentCreate => ActionArguments::Required(&["manifest"]),
             ActionName::WorkflowCreate => ActionArguments::Required(&["request"]),

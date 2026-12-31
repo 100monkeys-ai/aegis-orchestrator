@@ -36,6 +36,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::domain::provider_api::ApiKind;
+use crate::domain::provider_lists::{take_sets, unordered, DeclaredSet, Lists, SetRule};
 use crate::domain::provider_registration::{
     KindVia, ProviderCall, ProviderRegistrationSpec, ToolConverge, ToolShape,
 };
@@ -180,11 +182,18 @@ impl ProviderStateManifest {
                 }
                 KindVia::Tools {
                     identity,
+                    required,
+                    sets,
                     delete,
                     shape,
                     ..
-                } => tools_resource(r, identity, shape.as_deref()).and_then(|(_, _, present)| {
-                    if !present && delete.is_none() {
+                } => tools_resource(r, identity, shape.as_deref(), sets).and_then(|resource| {
+                    let present = resource.present;
+                    // One that is to be removed is only named.
+                    let missing = required.iter().find(|f| present && r.get(f).is_none());
+                    if let Some(f) = missing {
+                        Err(format!("needs {f}, which its kind requires in every state"))
+                    } else if !present && delete.is_none() {
                         Err(
                             "state: absent needs a delete tool, and its kind has no delete tool"
                                 .into(),
@@ -216,7 +225,8 @@ impl ProviderStateManifest {
             .filter_map(|r| {
                 let id = str_field(r, "id")?.to_string();
                 let kind = str_field(r, "kind")?;
-                let call = match &provider.kind(kind)?.via {
+                let mapping = provider.kind(kind)?;
+                let call = match &mapping.via {
                     KindVia::Code { tool, generator } => {
                         let code = generate(generator, kind, r, &self.spec, check).ok()?;
                         let mut args = json!({ "code": code });
@@ -230,16 +240,33 @@ impl ProviderStateManifest {
                     }
                     KindVia::Tools {
                         identity,
+                        find,
+                        pages,
+                        sets,
                         read,
                         create,
                         update,
                         delete,
                         shape,
+                        ..
                     } => {
-                        let (identity, declared, present) =
-                            tools_resource(r, identity, shape.as_deref()).ok()?;
+                        let ToolsResource {
+                            identity,
+                            declared,
+                            sets: declared_sets,
+                            present,
+                        } = tools_resource(r, identity, shape.as_deref(), sets).ok()?;
+                        let lists = Box::new(Lists {
+                            find: find.as_deref().cloned(),
+                            pages: pages.clone(),
+                            unordered: unordered(sets, shape.as_deref()),
+                            sets: declared_sets,
+                        });
                         let shape = shape.as_deref().cloned().unwrap_or_default();
                         ProviderCall::Converge(ToolConverge {
+                            api: ApiKind::of(provider, mapping).map(Box::new),
+                            addressed: Vec::new(),
+                            lists,
                             read: read.clone(),
                             create: create.clone(),
                             update: update.clone(),
@@ -282,14 +309,25 @@ fn generate(
     }
 }
 
-/// A `tools` resource: its identity fields with the shape's fixed arguments,
-/// its declared fields (without `id`, `kind` and `state`) laid out as the
-/// shape says, and whether it is to be present.
+/// A resource of a `tools` kind.
+struct ToolsResource {
+    /// Its identity fields with the shape's fixed arguments.
+    identity: Value,
+    /// Its declared fields (without `id`, `kind` and `state`), laid out as
+    /// the shape says.
+    declared: Value,
+    /// The declared sets that have calls of their own.
+    sets: Vec<DeclaredSet>,
+    /// Whether it is to be there.
+    present: bool,
+}
+
 fn tools_resource(
     r: &Value,
     identity: &[String],
     shape: Option<&ToolShape>,
-) -> Result<(Value, Value, bool), String> {
+    sets: &[SetRule],
+) -> Result<ToolsResource, String> {
     let mut ident = shape.map(|s| s.args.clone()).unwrap_or_default();
     for f in identity {
         match r.get(f) {
@@ -304,11 +342,14 @@ fn tools_resource(
     for k in ["id", "kind", "state"] {
         declared.remove(k);
     }
+    let sets = take_sets(sets, &mut declared)?;
     let mut declared = Value::Object(declared);
     if let Some(shape) = shape {
-        // A field with no place would be dropped in silence.
+        // A field with no place would be dropped in silence. One that names
+        // the object has its place in what the object is called by.
         if let (Some(placed), Some(fields)) = (shape.placed(), declared.as_object()) {
-            if let Some(f) = fields.keys().find(|f| !placed.contains(&f.as_str())) {
+            let mut names = fields.keys().filter(|f| !identity.contains(*f));
+            if let Some(f) = names.find(|f| !placed.contains(&f.as_str())) {
                 return Err(format!(
                     "{f} is not a field of its kind, which has {}",
                     placed.join(", ")
@@ -317,7 +358,12 @@ fn tools_resource(
         }
         declared = shape.lay_out(declared);
     }
-    Ok((Value::Object(ident), declared, present))
+    Ok(ToolsResource {
+        identity: Value::Object(ident),
+        declared,
+        sets,
+        present,
+    })
 }
 
 /// A Cloudflare Load Balancing object a state declares (`lb_monitor`,
@@ -1212,12 +1258,43 @@ pub trait ProviderStateRepository: Send + Sync {
         tenant: &crate::domain::shared_kernel::TenantId,
         name: &str,
     ) -> Result<bool, crate::domain::repository::RepositoryError>;
+    /// Record that `person` had an apply of `version` of `name` approved
+    /// through the calls `calls_sha256` digests, before the first of them is
+    /// made.
+    async fn record_apply(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        person: &str,
+        name: &str,
+        version: i32,
+        calls_sha256: &str,
+    ) -> Result<(), crate::domain::repository::RepositoryError>;
+    /// Whether such an apply was recorded for `person`.
+    async fn was_applied(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        person: &str,
+        name: &str,
+        version: i32,
+        calls_sha256: &str,
+    ) -> Result<bool, crate::domain::repository::RepositoryError>;
 }
+
+/// An apply as it is recorded: tenant, person, state, version and calls'
+/// digest.
+type AppliedVersion = (
+    crate::domain::shared_kernel::TenantId,
+    String,
+    String,
+    i32,
+    String,
+);
 
 /// The store without a database.
 #[derive(Default)]
 pub struct InMemoryProviderStateRepository {
     rows: parking_lot::Mutex<Vec<ProviderState>>,
+    applies: parking_lot::Mutex<std::collections::HashSet<AppliedVersion>>,
 }
 
 #[async_trait::async_trait]
@@ -1297,6 +1374,43 @@ impl ProviderStateRepository for InMemoryProviderStateRepository {
             done = true;
         }
         Ok(done)
+    }
+
+    async fn record_apply(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        person: &str,
+        name: &str,
+        version: i32,
+        calls_sha256: &str,
+    ) -> Result<(), crate::domain::repository::RepositoryError> {
+        let apply: AppliedVersion = (
+            tenant.clone(),
+            person.into(),
+            name.into(),
+            version,
+            calls_sha256.into(),
+        );
+        self.applies.lock().insert(apply);
+        Ok(())
+    }
+
+    async fn was_applied(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        person: &str,
+        name: &str,
+        version: i32,
+        calls_sha256: &str,
+    ) -> Result<bool, crate::domain::repository::RepositoryError> {
+        let apply: AppliedVersion = (
+            tenant.clone(),
+            person.into(),
+            name.into(),
+            version,
+            calls_sha256.into(),
+        );
+        Ok(self.applies.lock().contains(&apply))
     }
 }
 

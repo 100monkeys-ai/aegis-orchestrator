@@ -47,12 +47,13 @@ use crate::daemon::handlers::cortex::{
     get_cortex_metrics_handler, get_cortex_skills_handler, list_cortex_patterns_handler,
 };
 use crate::daemon::handlers::credentials::{
-    credentials_api_keys_router, credentials_by_id_router, credentials_calendars_router,
-    credentials_mailboxes_router, credentials_oauth_providers_router, get_secret_handler,
-    list_credentials_handler, oauth_callback_handler, oauth_initiate_handler,
-    secrets_by_path_router, secrets_list_router, CredentialsApiKeysState, CredentialsByIdState,
-    CredentialsCalendarsState, CredentialsMailboxesState, CredentialsOAuthProvidersState,
-    SecretsByPathState, SecretsListState,
+    credentials_api_keys_router, credentials_apps_router, credentials_by_id_router,
+    credentials_calendars_router, credentials_mailboxes_router,
+    credentials_oauth_providers_router, get_secret_handler, list_credentials_handler,
+    oauth_callback_handler, oauth_initiate_handler, secrets_by_path_router, secrets_list_router,
+    CredentialsApiKeysState, CredentialsAppsState, CredentialsByIdState, CredentialsCalendarsState,
+    CredentialsMailboxesState, CredentialsOAuthProvidersState, SecretsByPathState,
+    SecretsListState,
 };
 use crate::daemon::handlers::daemon_release::daemon_release_router;
 use crate::daemon::handlers::dispatch::dispatch_gateway_handler;
@@ -455,9 +456,15 @@ pub(crate) fn create_router(
     // Tool approvals (AEGIS ADR-126 D4): a user answers a gated tool call
     // and manages "always allow". Over their own narrow state: the gate's
     // service and the tool invocation service, which runs an approved call.
+    let web_client_id = app_state.config.spec.zaru.as_ref().map_or_else(
+        || aegis_orchestrator_core::domain::node_config::DEFAULT_WEB_CLIENT_ID.to_string(),
+        |zaru| zaru.web_client_id.clone(),
+    );
     let router = router.merge(tool_approvals_router(ToolApprovalsState {
         service: app_state.tool_invocation_service.tool_approvals(),
         runner: app_state.tool_invocation_service.clone(),
+        provider_states: app_state.tool_invocation_service.provider_states(),
+        web_client_id: web_client_id.clone(),
     }));
 
     // The Human gates a person's running workflow executions wait on, over
@@ -577,7 +584,15 @@ pub(crate) fn create_router(
     // `/v1/credentials/mailboxes`.
     let router = router.merge(credentials_calendars_router(CredentialsCalendarsState {
         credential_service: app_state.credential_service.clone(),
+        audit: vault_audit.clone(),
+    }));
+
+    // A person's connection that holds an App's key (AEGIS ADR-157, Update of
+    // 2026-12-30, R12): stored and replaced signed in on the web alone.
+    let router = router.merge(credentials_apps_router(CredentialsAppsState {
+        credential_service: app_state.credential_service.clone(),
         audit: vault_audit,
+        web_client_id,
     }));
 
     // The OAuth providers the registry serves, by name and display name

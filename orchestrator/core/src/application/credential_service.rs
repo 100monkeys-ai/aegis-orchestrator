@@ -41,7 +41,7 @@ use crate::domain::team::{MembershipRepository, MembershipStatus, TeamId};
 use crate::domain::tenant::TenantId;
 use crate::domain::vault_audit::{
     append_after_act, BindingAuditState, VaultAction, VaultAuditRow, VaultAuditSink, VaultCaller,
-    OUTCOME_ANSWERED,
+    OUTCOME_ANSWERED, OUTCOME_UNKNOWN,
 };
 use crate::infrastructure::calendar::{
     grants_calendar_scope, oauth_calendar_settings, CalDavAuth, CalDavProbe, CalendarCheckFailure,
@@ -61,6 +61,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use url::Url;
+
+mod app_connections;
+pub use app_connections::{AppKey, AppTokenCall, StoreAppConnection};
 
 /// An access token whose `expires_at` is nearer than this is refreshed
 /// before it is handed out (ADR-125 D3).
@@ -434,14 +437,27 @@ pub enum CredentialError {
     /// (ADR-158 R14). Nothing was stored.
     #[error("Only an owner or admin of a team may share a credential with it.")]
     ScopeNotHeld,
+    /// A general way to store, replace, share or grant a connection that
+    /// holds an App's key (ADR-157, Update of 2026-12-30, R12). Nothing was
+    /// done.
+    #[error("An App's connection is stored and replaced only by its owner, through its own form, and is neither shared nor granted.")]
+    AppConnectionOnly,
+    /// An App's connection whose ids are no numbers or whose key is no key.
+    /// The sentence names the field, never its value; nothing was stored.
+    #[error("{0}")]
+    InvalidAppConnection(String),
     /// A change of a credential shared with a team by someone who does not
     /// manage that team (ADR-158 R14). Nothing was changed.
     #[error("Only an owner or admin of the team can change what is shared with it.")]
     TeamNotManaged,
     /// The binding was changed or deleted between reading it and storing a
     /// change of it. The row keeps what it holds.
-    #[error("This credential was changed or deleted meanwhile. Look at it again before you change it.")]
+    #[error("{}", crate::domain::own_mcp::CHANGED_MEANWHILE)]
     ChangedMeanwhile,
+    /// A connection's new App key was written, and the App and the
+    /// installation it is for could not be stored with it.
+    #[error("The new key is in the vault, but the App and the installation it is for could not be stored with it. Look at the connection, then replace its key again.")]
+    KeyWithoutItsApp,
 }
 
 /// What a person's tier lets them hold (ADR-078 SD5). `None` is unlimited.
@@ -671,6 +687,19 @@ struct OwnServerSettings<'a> {
     template: Option<&'a crate::domain::own_mcp::CredentialTemplate>,
 }
 
+/// `binding` as an own MCP server's record, with no secret in it.
+fn own_server_of(
+    binding: &UserCredentialBinding,
+) -> crate::domain::provider_read_confirmation::OwnServer {
+    crate::domain::provider_read_confirmation::OwnServer {
+        binding_id: binding.id.0,
+        label: binding.metadata.label.clone(),
+        address: binding.metadata.service_url.clone().unwrap_or_default(),
+        template: binding.metadata.credential_template.clone(),
+        secret_replaced_at: binding.metadata.secret_replaced_at,
+    }
+}
+
 /// What [`CredentialManagementService::update_own_mcp_server`] changes on
 /// an own MCP server (AEGIS ADR-137 R1, R2; ADR-158 R14, R15). A field left
 /// `None` keeps its stored value. The token or the secret JSON is not here:
@@ -876,6 +905,31 @@ pub trait CredentialManagementService: Send + Sync {
         &self,
         cmd: CreateCalDavCalendarCommand,
     ) -> anyhow::Result<UserCredentialBinding>;
+
+    /// Store a person's own connection that holds an App's key (AEGIS
+    /// ADR-157, Update of 2026-12-30, R12). The ids and the key are checked
+    /// here; the key is written to OpenBao alone, under `private_key`, and is
+    /// sent nowhere. The default stores none.
+    async fn store_app_connection(
+        &self,
+        _cmd: StoreAppConnection,
+    ) -> anyhow::Result<UserCredentialBinding> {
+        Err(anyhow!("this service keeps no App's connection"))
+    }
+
+    /// Replace the key, and the App and installation it is for, of
+    /// `owner_user_id`'s own connection. `None` when there is no such
+    /// connection of theirs: neither a team's manager nor an operator
+    /// replaces another person's. The default has none.
+    async fn replace_app_connection(
+        &self,
+        _owner_user_id: &str,
+        _tenant_id: &TenantId,
+        _binding_id: &CredentialBindingId,
+        _key: AppKey,
+    ) -> anyhow::Result<Option<UserCredentialBinding>> {
+        Ok(None)
+    }
 
     /// The binding's OAuth access token (ADR-125 D3): the stored one when
     /// its `expires_at` is more than 60 seconds away, otherwise a fresh one
@@ -1176,6 +1230,18 @@ pub trait ToolCredentialSource: Send + Sync {
         Ok(None)
     }
 
+    /// The binding [`Self::own_mcp_handover`] would use, as it is stored: its
+    /// name and address, with no secret read. The default answers none.
+    async fn own_mcp_server(
+        &self,
+        _tenant_id: &TenantId,
+        _user_id: &str,
+        _server: &str,
+        _chosen: Option<CredentialBindingId>,
+    ) -> anyhow::Result<Option<crate::domain::provider_read_confirmation::OwnServer>> {
+        Ok(None)
+    }
+
     async fn own_server_credential(
         &self,
         _tenant_id: &TenantId,
@@ -1183,6 +1249,25 @@ pub trait ToolCredentialSource: Send + Sync {
         _server: &str,
     ) -> anyhow::Result<Option<SensitiveString>> {
         Ok(None)
+    }
+
+    /// The person's own Active connections that hold an App's key, oldest
+    /// first: those a plan or an apply may name (AEGIS ADR-157, Update of
+    /// 2026-12-30, R12). No other method here answers one. The default has
+    /// none.
+    async fn app_connections(
+        &self,
+        _tenant_id: &TenantId,
+        _user_id: &str,
+    ) -> anyhow::Result<Vec<crate::domain::app_connection::AppConnection>> {
+        Ok(Vec::new())
+    }
+
+    /// A short-lived token of the App's connection `call` names, with the
+    /// rights it asks for and no others; else why there is none, in words
+    /// that hold neither key nor token. The default has none.
+    async fn app_token(&self, _call: &AppTokenCall<'_>) -> Result<SensitiveString, String> {
+        Err("this node keeps no App's connection".to_string())
     }
 
     /// Keep the execution token minted for the workflow execution
@@ -1577,6 +1662,18 @@ impl ToolCredentialSource for StandardCredentialManagementService {
             .await
     }
 
+    async fn app_connections(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<crate::domain::app_connection::AppConnection>> {
+        self.apps_of(tenant_id, user_id).await
+    }
+
+    async fn app_token(&self, call: &AppTokenCall<'_>) -> Result<SensitiveString, String> {
+        self.token_of_app(call).await
+    }
+
     async fn own_mcp_handover(
         &self,
         tenant_id: &TenantId,
@@ -1587,51 +1684,17 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         use crate::domain::own_mcp::{
             bearer_header, check_handed_total, substitute, OwnMcpHandover, OwnMcpRefusal,
         };
-        if !self.carries_connections_in(tenant_id, user_id).await {
-            return Ok(None);
-        }
-        let mut bindings = self.own_bindings_in(tenant_id, user_id).await?;
-        for extra in self.repo.find_by_tenant(tenant_id).await? {
-            if !bindings.iter().any(|have| have.id == extra.id) {
-                bindings.push(extra);
-            }
-        }
-        let registered = self
-            .remote_grounding
-            .get()
-            .map(|handle| {
-                handle
-                    .servers
-                    .iter()
-                    .map(|server| server.name.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let mut usable = Vec::new();
-        for binding in bindings {
-            if binding.provider.as_str() != server
-                || binding.credential_type != CredentialType::Secret
-                || binding.metadata.service_url.is_none()
-                || registered.iter().any(|name| name == server)
-            {
-                continue;
-            }
-            if self.may_use_on_call(user_id, &binding).await? {
-                usable.push(binding);
-            }
-        }
-        usable.sort_by_key(|binding| std::cmp::Reverse((binding.created_at, binding.id.0)));
-        let binding = match chosen {
-            Some(id) => usable.into_iter().find(|binding| binding.id == id),
-            None => usable.into_iter().next(),
-        };
-        let Some(binding) = binding else {
+        let Some(binding) = self
+            .usable_own_server(tenant_id, user_id, server, chosen)
+            .await?
+        else {
             return Ok(None);
         };
-        let url = binding.metadata.service_url.clone().unwrap_or_default();
-        let template = binding.metadata.credential_template.clone();
+        let stored = own_server_of(&binding);
+        let url = stored.address.clone();
+        let template = stored.template.clone();
         let binding_id = binding.id;
-        let label = binding.metadata.label.clone();
+        let label = stored.label.clone();
         let Some(value) = self.binding_secret(binding, ValueReader::Platform).await? else {
             return Ok(None);
         };
@@ -1676,7 +1739,21 @@ impl ToolCredentialSource for StandardCredentialManagementService {
             label,
             server_url,
             headers,
+            stored,
         }))
+    }
+
+    async fn own_mcp_server(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        server: &str,
+        chosen: Option<CredentialBindingId>,
+    ) -> anyhow::Result<Option<crate::domain::provider_read_confirmation::OwnServer>> {
+        let binding = self
+            .usable_own_server(tenant_id, user_id, server, chosen)
+            .await?;
+        Ok(binding.as_ref().map(own_server_of))
     }
 
     async fn own_server_credential(
@@ -1973,8 +2050,16 @@ impl StandardCredentialManagementService {
     /// personal tenant (ADR-097), which is theirs whatever tenant the call
     /// acts in (ADR-158 R14; Zaru ADR-0085 W4). Never another person's.
     /// The one decision every lookup of a person's own binding reads, by
-    /// listing ([`Self::own_bindings_in`]) or by id.
+    /// listing ([`Self::own_bindings_in`]) or by id. A connection that holds
+    /// an App's key is never found this way (AEGIS ADR-157, Update of
+    /// 2026-12-30, R12): only the plan or apply that names it reads it.
     fn is_own_in(binding: &UserCredentialBinding, tenant_id: &TenantId, user_id: &str) -> bool {
+        binding.credential_type != CredentialType::App
+            && Self::belongs_to(binding, tenant_id, user_id)
+    }
+
+    /// [`Self::is_own_in`], of a connection of any type.
+    fn belongs_to(binding: &UserCredentialBinding, tenant_id: &TenantId, user_id: &str) -> bool {
         binding.owner_user_id == user_id
             && (&binding.tenant_id == tenant_id
                 || (binding.scope == CredentialScope::Personal
@@ -1990,6 +2075,17 @@ impl StandardCredentialManagementService {
         tenant_id: &TenantId,
         user_id: &str,
     ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        let mut own = self.bindings_of(tenant_id, user_id).await?;
+        own.retain(|binding| Self::is_own_in(binding, tenant_id, user_id));
+        Ok(own)
+    }
+
+    /// [`Self::own_bindings_in`], of connections of any type.
+    async fn bindings_of(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>> {
         let mut own = self.repo.find_by_owner(tenant_id, user_id).await?;
         if let Ok(personal) = TenantId::for_consumer_user(user_id) {
             if &personal != tenant_id {
@@ -2000,8 +2096,58 @@ impl StandardCredentialManagementService {
                 }
             }
         }
-        own.retain(|binding| Self::is_own_in(binding, tenant_id, user_id));
+        own.retain(|binding| Self::belongs_to(binding, tenant_id, user_id));
         Ok(own)
+    }
+
+    /// The binding a call of the own MCP server `server` uses: `chosen`,
+    /// else the newest, of those the person may use in the tenant. None for a
+    /// person whose connections do not go with them there.
+    async fn usable_own_server(
+        &self,
+        tenant_id: &TenantId,
+        user_id: &str,
+        server: &str,
+        chosen: Option<CredentialBindingId>,
+    ) -> anyhow::Result<Option<UserCredentialBinding>> {
+        if !self.carries_connections_in(tenant_id, user_id).await {
+            return Ok(None);
+        }
+        let mut bindings = self.own_bindings_in(tenant_id, user_id).await?;
+        for extra in self.repo.find_by_tenant(tenant_id).await? {
+            if !bindings.iter().any(|have| have.id == extra.id) {
+                bindings.push(extra);
+            }
+        }
+        let registered = self
+            .remote_grounding
+            .get()
+            .map(|handle| {
+                handle
+                    .servers
+                    .iter()
+                    .map(|server| server.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut usable = Vec::new();
+        for binding in bindings {
+            if binding.provider.as_str() != server
+                || binding.credential_type != CredentialType::Secret
+                || binding.metadata.service_url.is_none()
+                || registered.iter().any(|name| name == server)
+            {
+                continue;
+            }
+            if self.may_use_on_call(user_id, &binding).await? {
+                usable.push(binding);
+            }
+        }
+        usable.sort_by_key(|binding| std::cmp::Reverse((binding.created_at, binding.id.0)));
+        Ok(match chosen {
+            Some(id) => usable.into_iter().find(|binding| binding.id == id),
+            None => usable.into_iter().next(),
+        })
     }
 
     /// The person's own Active calendar accounts in the tenant
@@ -2270,34 +2416,57 @@ impl StandardCredentialManagementService {
             },
         ) = (&used, reader)
         {
-            self.record_tool_use(&binding, execution_id, user_id).await;
+            self.record_act(
+                VaultAction::ToolValueUsed,
+                &binding,
+                Some(execution_id),
+                user_id,
+            )
+            .await;
         }
         Ok(used)
     }
 
-    /// The `vault.tool_value_used` row of a run's use of `binding`'s value:
-    /// actor the run's person, the binding as target, the execution's id,
-    /// and no value (AEGIS ADR-150 V7).
-    async fn record_tool_use(
+    /// The row of `action` on `binding`'s value by a run, or by its person
+    /// outside of any run: actor the person, the binding as target, the
+    /// execution's id, and no value (AEGIS ADR-150 V7).
+    async fn record_act(
         &self,
+        action: VaultAction,
         binding: &UserCredentialBinding,
-        execution_id: uuid::Uuid,
+        execution_id: Option<uuid::Uuid>,
         user_id: &str,
+    ) {
+        self.record_outcome(action, binding, execution_id, user_id, OUTCOME_ANSWERED)
+            .await;
+    }
+
+    /// [`Self::record_act`] with another `outcome` than that it was done.
+    async fn record_outcome(
+        &self,
+        action: VaultAction,
+        binding: &UserCredentialBinding,
+        execution_id: Option<uuid::Uuid>,
+        user_id: &str,
+        outcome: &str,
     ) {
         let row = VaultAuditRow::binding(
             user_id,
-            VaultAction::ToolValueUsed,
+            action,
             binding.id,
             &BindingAuditState {
-                caller: VaultCaller::Execution,
+                caller: match execution_id {
+                    Some(_) => VaultCaller::Execution,
+                    None => VaultCaller::Session,
+                },
                 tenant_id: Some(binding.tenant_id.as_str().to_string()),
                 provider: Some(binding.provider.to_string()),
                 binding_type: serde_json::to_value(&binding.credential_type)
                     .ok()
                     .and_then(|t| t.as_str().map(str::to_string)),
                 purpose: None,
-                outcome: OUTCOME_ANSWERED.to_string(),
-                execution_id: Some(execution_id.to_string()),
+                outcome: outcome.to_string(),
+                execution_id: execution_id.map(|id| id.to_string()),
             },
         );
         match &self.vault_audit {
@@ -2715,6 +2884,9 @@ pub struct StandardCredentialManagementService {
     /// [`Self::with_person_tiers`]. Unset (a node with no database), no
     /// tier limit is applied.
     person_tiers: Option<Arc<dyn PersonTiers>>,
+    /// The short-lived tokens of App connections, and where they are fetched
+    /// ([`Self::with_app_token_address`]).
+    app_tokens: app_connections::AppTokens,
 }
 
 impl StandardCredentialManagementService {
@@ -2753,6 +2925,7 @@ impl StandardCredentialManagementService {
             own_mcp_listing: std::sync::OnceLock::new(),
             approval_policies: std::sync::OnceLock::new(),
             person_tiers: None,
+            app_tokens: Default::default(),
         }
     }
 
@@ -2783,6 +2956,7 @@ impl StandardCredentialManagementService {
             own_mcp_listing: std::sync::OnceLock::new(),
             approval_policies: std::sync::OnceLock::new(),
             person_tiers: None,
+            app_tokens: Default::default(),
         }
     }
 
@@ -3001,11 +3175,18 @@ impl StandardCredentialManagementService {
         moved.secret_path = user_credential_path(&moved.tenant_id, &moved.owner_user_id, &moved.id);
         let to = &moved.secret_path;
         let due = Utc::now() + chrono::Duration::minutes(UNUSED_COPY_KEPT_MINUTES);
-        anyhow::ensure!(
-            self.repo.prepare_move(from, to, due).await?,
-            "credential binding {} was changed meanwhile, or its last move is still being cleaned up",
-            from.id
-        );
+        if !self.repo.prepare_move(from, to, due).await? {
+            let as_read = self.repo.find_by_id(&from.id).await?.is_some_and(|row| {
+                row.tenant_id == from.tenant_id && row.updated_at == from.updated_at
+            });
+            if !as_read {
+                return Err(CredentialError::ChangedMeanwhile.into());
+            }
+            anyhow::bail!(
+                "the last move of credential binding {} is still being cleaned up",
+                from.id
+            );
+        }
         let made = match self.copy_secret(&from.secret_path, to).await {
             Ok(()) => self.repo.move_binding(from, &moved, right).await,
             Err(e) => Err(e),
@@ -3013,10 +3194,7 @@ impl StandardCredentialManagementService {
         let refused = match made {
             Ok(MoveAnswer::Moved) => return Ok(Some(moved)),
             Ok(MoveAnswer::RightEnded) => None,
-            Ok(MoveAnswer::Changed) => Some(anyhow!(
-                "credential binding {} was changed meanwhile",
-                from.id
-            )),
+            Ok(MoveAnswer::Changed) => Some(CredentialError::ChangedMeanwhile.into()),
             Err(e) => Some(e),
         };
         // Never delete the copy here: after a lost answer the move may stand,
@@ -3075,6 +3253,14 @@ impl StandardCredentialManagementService {
         let Err(refused) = self.save_change(binding, as_read).await else {
             return Ok(());
         };
+        self.owe_if_unnamed(binding).await;
+        Err(refused)
+    }
+
+    /// Owe the delete of the value that was just written at `binding`'s secret
+    /// path, unless a row names that path. The caller has its own refusal to
+    /// answer, so a failure here is only logged.
+    async fn owe_if_unnamed(&self, binding: &UserCredentialBinding) {
         match self
             .repo
             .owe_unnamed(&binding.id, &binding.secret_path)
@@ -3082,16 +3268,15 @@ impl StandardCredentialManagementService {
         {
             Ok(true) => tracing::warn!(
                 binding = %binding.id.0,
-                "a credential was moved or deleted while its value was replaced; the value written is deleted"
+                "no row names the credential whose value was just written; the value is deleted"
             ),
             Ok(false) => {}
             Err(e) => tracing::error!(
                 binding = %binding.id.0,
                 error = %e,
-                "a replaced value could not be saved, and whether a row still names it is not known"
+                "a credential whose value was just written could not be saved, and whether a row names it is not known"
             ),
         }
-        Err(refused)
     }
 
     /// AEGIS ADR-137 R10 (own-servers-antifragile (e)): the standing
@@ -4170,6 +4355,12 @@ impl CredentialManagementService for StandardCredentialManagementService {
         // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1: a binding
         // stored for a former name is stored for its server.
         let provider = self.current_provider(provider);
+        // Before anything is grounded: an App's key goes to no server.
+        if credential_type == CredentialType::App
+            || provider.as_str() == crate::domain::provider_api::APP_CONNECTION
+        {
+            return Err(CredentialError::AppConnectionOnly.into());
+        }
         // ADR-078 SD5: the person's tier caps how many credentials they hold.
         self.hold_new_credential(&owner_user_id, &tenant_id, &scope)
             .await?;
@@ -4219,6 +4410,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 reach,
                 calendar: None,
                 credential_template: None,
+                secret_replaced_at: None,
+                app: None,
             },
             grants: Vec::new(),
             created_at: now,
@@ -4344,6 +4537,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 }),
                 calendar: None,
                 credential_template: prepared.template,
+                secret_replaced_at: None,
+                app: None,
             },
             grants: Vec::new(),
             created_at: now,
@@ -4417,9 +4612,11 @@ impl CredentialManagementService for StandardCredentialManagementService {
             }
         }
 
-        // The name, the address and the template of a team's server are the
-        // team's; asked before the server is dialled with its credential.
+        // The name, the label, the address and the template of a team's server
+        // are the team's; asked before the server is dialled with its
+        // credential.
         let edits_settings = name != crate::domain::own_mcp::binding_own_name(&binding)
+            || label != binding.metadata.label
             || url != stored_url
             || template != binding.metadata.credential_template;
         if edits_settings {
@@ -4538,6 +4735,9 @@ impl CredentialManagementService for StandardCredentialManagementService {
             self.move_to_tenant(&from, binding, &right).await
         };
         let stored = stored.map_err(|e| {
+            if matches!(e.downcast_ref(), Some(CredentialError::ChangedMeanwhile)) {
+                return OwnMcpRefusal::ChangedMeanwhile;
+            }
             tracing::warn!(
                 binding = %from.id.0,
                 error = %e,
@@ -4659,6 +4859,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 reach: None,
                 calendar: None,
                 credential_template: None,
+                secret_replaced_at: None,
+                app: None,
             },
             grants: Vec::new(),
             created_at: now,
@@ -4785,6 +4987,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
                     address,
                 }),
                 credential_template: None,
+                secret_replaced_at: None,
+                app: None,
             },
             grants: Vec::new(),
             created_at: now,
@@ -4807,6 +5011,28 @@ impl CredentialManagementService for StandardCredentialManagementService {
             });
 
         Ok(binding)
+    }
+
+    // -----------------------------------------------------------------------
+    // An App's connection (ADR-157, Update of 2026-12-30, R12)
+    // -----------------------------------------------------------------------
+
+    async fn store_app_connection(
+        &self,
+        cmd: StoreAppConnection,
+    ) -> anyhow::Result<UserCredentialBinding> {
+        self.store_app(cmd).await
+    }
+
+    async fn replace_app_connection(
+        &self,
+        owner_user_id: &str,
+        tenant_id: &TenantId,
+        binding_id: &CredentialBindingId,
+        key: AppKey,
+    ) -> anyhow::Result<Option<UserCredentialBinding>> {
+        self.replace_app(owner_user_id, tenant_id, binding_id, key)
+            .await
     }
 
     // -----------------------------------------------------------------------
@@ -4902,6 +5128,8 @@ impl CredentialManagementService for StandardCredentialManagementService {
                 reach: None,
                 calendar: None,
                 credential_template: None,
+                secret_replaced_at: None,
+                app: None,
             },
             grants: Vec::new(),
             created_at: now,
@@ -5240,6 +5468,9 @@ impl CredentialManagementService for StandardCredentialManagementService {
         let mut binding = self
             .load_for(actor, binding_id, BindingAccess::Manage)
             .await?;
+        if binding.credential_type == CredentialType::App {
+            return Err(CredentialError::AppConnectionOnly.into());
+        }
 
         self.may_change_shared(actor, &binding).await?;
 
@@ -5265,6 +5496,17 @@ impl CredentialManagementService for StandardCredentialManagementService {
             // have ended meanwhile.
             self.may_change_shared(actor, &binding).await?;
             let reach = Self::server_reach(prepared.host, tools.len() as u32);
+            // Stored before the secret is, and always later than the last
+            // one: a yes to the server's read tools ends with the secret it
+            // was given for (AEGIS DEC-137 c10).
+            let as_read = binding.updated_at;
+            let now = Utc::now();
+            binding.metadata.secret_replaced_at =
+                Some(binding.metadata.secret_replaced_at.map_or(now, |last| {
+                    now.max(last + chrono::Duration::milliseconds(1))
+                }));
+            binding.updated_at = now;
+            self.save_change(&binding, as_read).await?;
             let mut secret_data = HashMap::new();
             secret_data.insert("value".to_string(), new_value);
             self.secrets
@@ -5341,6 +5583,9 @@ impl CredentialManagementService for StandardCredentialManagementService {
         let mut binding = self
             .load_for(actor, binding_id, BindingAccess::Manage)
             .await?;
+        if binding.credential_type == CredentialType::App {
+            return Err(CredentialError::AppConnectionOnly.into());
+        }
 
         self.may_change_shared(actor, &binding).await?;
 
@@ -5421,6 +5666,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
         let mut binding = self
             .load_for(actor, binding_id, BindingAccess::Manage)
             .await?;
+        self.may_change_shared(actor, &binding).await?;
         let as_read = binding.updated_at;
         binding.metadata.label = label;
         binding.updated_at = Utc::now();

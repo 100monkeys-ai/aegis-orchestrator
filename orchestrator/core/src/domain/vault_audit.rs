@@ -133,7 +133,7 @@ pub struct BindingAuditState {
     /// The purpose the caller named; value reads only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
-    /// `answered`, or the refusal's code.
+    /// `answered`, `unknown`, or the refusal's code.
     pub outcome: String,
     /// The run's id; tool use only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -156,6 +156,10 @@ pub struct ClientSecretAuditState {
 
 /// The outcome of an act that was carried out.
 pub const OUTCOME_ANSWERED: &str = "answered";
+
+/// The outcome of an act that failed or was not answered, and may have been
+/// carried out all the same.
+pub const OUTCOME_UNKNOWN: &str = "unknown";
 
 /// One row of `admin_audit_log` about the vault.
 #[derive(Debug, Clone, PartialEq)]

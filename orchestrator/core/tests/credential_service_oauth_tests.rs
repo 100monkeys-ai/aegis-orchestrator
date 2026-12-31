@@ -177,6 +177,8 @@ async fn setup_harness_with(authorization_url: &str, token_url: String) -> Harne
             reach: None,
             calendar: None,
             credential_template: None,
+            secret_replaced_at: None,
+            app: None,
         },
         grants: Vec::new(),
         created_at: now,

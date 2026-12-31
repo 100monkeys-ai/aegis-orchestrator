@@ -2782,6 +2782,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 "OAuth provider registry loaded from spec.oauth_providers"
             );
             let oauth_providers = Arc::new(registry);
+            // An App's signature leaves only for an https address.
+            config.spec.app_connections.validate()?;
             // Team-scoped bindings are authorised against ADR-111
             // memberships (security audit 003 F-1).
             let memberships = Arc::new(
@@ -2811,6 +2813,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 // ADR-078 SD5: each new credential and OAuth connection is
                 // held to its person's tier, read from the database.
                 .with_person_tiers(daemon_person_tiers(pool))
+                .with_app_token_address(config.spec.app_connections.token_address.clone())
                 // A run's use of a binding's value is recorded in
                 // admin_audit_log (AEGIS ADR-150 V5, V7).
                 .with_vault_audit(Arc::new(
@@ -3607,6 +3610,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     ),
                 ),
             )
+            .with_read_confirmations(Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_provider_read_confirmation::PgReadConfirmationRepository::new(
+                    pool.clone(),
+                ),
+            ))
             .with_platform_values(platform_values(platform_ca.as_ref())),
         )
     });
@@ -4435,6 +4443,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         let _ = credentials.set_own_mcp_listing(std::sync::Arc::downgrade(&listing));
         // AEGIS ADR-137 R10: a renamed own server keeps its standing choices.
         let _ = credentials.set_approval_policies(standing_choices.clone());
+    }
+    // A registration that names a stored API is checked against the gateway
+    // before it is kept.
+    if let Some(states) = provider_state_service.as_ref() {
+        let apis: std::sync::Arc<dyn aegis_orchestrator_core::domain::provider_api::ApiCatalogue> =
+            tool_invocation_service.clone();
+        let _ = states.set_api_catalogue(std::sync::Arc::downgrade(&apis));
     }
 
     info!(path = %generated_artifacts_root.display(), "Generated manifests will be written to configured path");

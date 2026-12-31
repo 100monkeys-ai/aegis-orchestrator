@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 mod agents;
+mod app_connections;
 #[cfg(test)]
 mod approval_gate_tests;
 mod approvals;
@@ -36,6 +37,9 @@ mod own_listings;
 mod person_listings;
 #[cfg(test)]
 mod profile_aegis_tests;
+mod provider_api_objects;
+mod provider_apis;
+mod provider_reads;
 mod provider_states;
 mod pull_requests;
 mod repository_args;

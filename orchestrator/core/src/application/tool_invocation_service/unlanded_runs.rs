@@ -129,6 +129,17 @@ pub(super) fn say_lane_on_step_card(run: &WorkflowExecution, shown: &mut Value) 
     }
 }
 
+/// Why a step of `run` does not plan or apply a state by `tool_name`, as an
+/// agent of the same run does not; `None` when it may go on.
+pub(super) fn step_refusal(run: &WorkflowExecution, tool_name: &str) -> Option<String> {
+    let why = match Unlanded::of_run(run)? {
+        Unlanded::Proposed => PROPOSED_RUN,
+        Unlanded::Shadow => SHADOW_RUN,
+        Unlanded::Lane => return None,
+    };
+    Some(format!("{tool_name} is refused: {why}"))
+}
+
 /// What says where the files behind a call come from.
 struct Origin {
     /// The input of the run the call is in. For a call in no run, only the

@@ -397,16 +397,23 @@ impl MembershipRepository for PgMembershipRepository {
     }
 
     async fn revoke(&self, team_id: &TeamId, user_id: &str) -> Result<(), RepositoryError> {
+        let db = |e: sqlx::Error| RepositoryError::Database(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(db)?;
         sqlx::query(
             "UPDATE team_memberships SET status = 'revoked', revoked_at = NOW() \
              WHERE team_id = $1 AND user_id = $2",
         )
         .bind(team_id.0)
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| RepositoryError::Database(e.to_string()))?;
-        Ok(())
+        .map_err(db)?;
+        // What the person confirmed here ends with their membership, and
+        // coming back does not bring it back (aegis-architecture ITEM-522).
+        super::postgres_provider_read_confirmation::end_for_member(&mut tx, team_id.0, user_id)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)
     }
 }
 

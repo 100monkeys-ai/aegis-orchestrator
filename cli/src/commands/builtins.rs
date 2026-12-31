@@ -3195,6 +3195,32 @@ mod tests {
         assert_eq!(action_of("VERIFY"), ActionName::ProviderStatePlan);
     }
 
+    /// AEGIS ADR-157, Update of 2026-12-30, R12: a run of `provider-apply`
+    /// may name an App's connection, and each of its steps then names it. A
+    /// run that names none gives each step an empty text, which names none.
+    #[test]
+    fn provider_apply_hands_the_connection_it_is_given_to_each_step() {
+        let (_, yaml) = BUILTIN_WORKFLOWS
+            .iter()
+            .find(|(n, _)| *n == "provider-apply")
+            .expect("provider-apply is a built-in");
+        let manifest: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let schema = &manifest["metadata"]["input_schema"];
+        assert_eq!(
+            schema["properties"]["connection"]["type"].as_str(),
+            Some("string")
+        );
+        let required = schema["required"].as_sequence().unwrap();
+        assert_eq!(required.len(), 1, "only the name is required: {required:?}");
+        for state in ["PLAN", "APPLY", "VERIFY"] {
+            assert_eq!(
+                manifest["spec"]["states"][state]["args"]["connection"].as_str(),
+                Some(r#"{{default input.connection ""}}"#),
+                "{state}"
+            );
+        }
+    }
+
     /// AEGIS ADR-157 D4: `infra-apply` is a built-in: PLAN, the gated APPLY
     /// and VERIFY, each a host action, with a terminal state recording each
     /// outcome.

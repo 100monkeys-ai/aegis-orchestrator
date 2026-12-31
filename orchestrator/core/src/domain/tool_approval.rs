@@ -71,6 +71,21 @@ pub const ENVIRONMENT_ENTER_TOOL: &str = "aegis.environment.enter";
 /// manifest, and registers it (AEGIS ADR-164, Update of 2026-12-16, item 3).
 pub const REGISTRATION_CONSENT_TOOL: &str = "aegis.workflow.register_unattended";
 
+/// The card that asks a person to let their plans call the `read` tools of a
+/// provider registration on an own MCP server, with their credential
+/// (aegis-architecture ITEM-522). It is the platform's own question, never a
+/// tool a caller names.
+pub const PROVIDER_READS_TOOL: &str = "aegis.provider_state.confirm_reads";
+
+/// The refusal of a yes to that card by anything but the person signed in on
+/// the web.
+pub const READS_ARE_CONFIRMED_ON_THE_WEB: &str =
+    "Only you, signed in to Zaru on the web, can say yes to this: it lets your plans use your own credential.";
+
+/// The refusal of "always allow" or "always deny" on that card.
+pub const READS_ARE_CONFIRMED_ONCE: &str =
+    "this card lists the tools it lets your plans call: approve it or decline it; no standing choice answers it";
+
 /// The security context the card of a team's `host-admin` step is stored
 /// under (ADR-111 clause 8; aegis-architecture ITEM-303): the team's owner or
 /// an admin answers it, whoever started the run. It names no context there
@@ -93,11 +108,16 @@ pub const HOST_ADMIN_STEP_IS_EACH_RUN: &str =
     "this card is one step of one run: approve it or decline it; no standing choice answers it";
 
 /// Whether a person's standing choice may decide calls of `tool_name`. A
-/// registration's consent card is consent to one manifest, and an
-/// environment's review is of one run, so no standing choice answers either
-/// and "always" is no answer to it.
+/// registration's consent card is consent to one manifest, an environment's
+/// review is of one run, and a card of a provider's reads covers the tools it
+/// lists, so no standing choice answers any and "always" is no answer to it.
 pub fn takes_standing_choice(tool_name: &str) -> bool {
-    tool_name != REGISTRATION_CONSENT_TOOL && tool_name != ENVIRONMENT_ENTER_TOOL
+    ![
+        REGISTRATION_CONSENT_TOOL,
+        ENVIRONMENT_ENTER_TOOL,
+        PROVIDER_READS_TOOL,
+    ]
+    .contains(&tool_name)
 }
 
 /// The refusal of "always allow" or "always deny" on a registration's
@@ -807,6 +827,14 @@ pub trait ToolApprovalRepository: Send + Sync {
         binding_id: &str,
         from: &str,
         to: &str,
+    ) -> Result<u64, RepositoryError>;
+
+    /// Revoke every unrevoked policy on `binding_id`, whoever made it: what it
+    /// was made for is not what the binding is any more. The number revoked.
+    async fn revoke_binding_policies(
+        &self,
+        binding_id: &str,
+        revoked_at: DateTime<Utc>,
     ) -> Result<u64, RepositoryError>;
 
     /// Revoke the user's policy; `false` when the user has no such unrevoked

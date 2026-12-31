@@ -129,6 +129,12 @@ pub enum CredentialType {
     /// `password` in OpenBao). A calendar connected by OAuth is of type
     /// `oauth2`.
     Calendar,
+    /// A connection that holds an App's key (AEGIS ADR-157, Update of
+    /// 2026-12-30, R12): the App and the installation in
+    /// [`CredentialMetadata::app`], the field `private_key` in OpenBao. It is
+    /// personal, it serves only the plan or the apply of a provider state that
+    /// names it, and every other reader of connections refuses it.
+    App,
 }
 
 /// The external service or platform this credential authenticates with: an
@@ -302,8 +308,9 @@ pub enum GrantTarget {
 
 /// Supplemental, user-visible metadata attached to a [`UserCredentialBinding`].
 ///
-/// None of these fields affect the security boundary; they exist for display
-/// and discovery purposes only.
+/// None of these fields affect the security boundary, except the settings of
+/// an own MCP server (`service_url`, `credential_template`,
+/// `secret_replaced_at`); the others exist for display and discovery only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CredentialMetadata {
     /// Human-readable label chosen by the user (e.g. `"My OpenAI key"`).
@@ -337,6 +344,17 @@ pub struct CredentialMetadata {
     /// whose OpenBao field `value` is the single token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_template: Option<crate::domain::own_mcp::CredentialTemplate>,
+    /// When the secret of an own MCP server was last replaced; `None` for
+    /// one never replaced, and for every other binding. It is stored before
+    /// the new secret is, so whoever reads the new secret and then this
+    /// record sees it (AEGIS DEC-137 c10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_replaced_at: Option<DateTime<Utc>>,
+    /// The App and the installation of a connection that holds an App's key,
+    /// whose `secret_replaced_at` is kept as an own server's is; `None` for
+    /// every other binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<crate::domain::app_connection::AppSettings>,
 }
 
 /// What kind of reach a remote server's grounding reports for a token:
@@ -731,6 +749,8 @@ mod tests {
                 reach: None,
                 calendar: None,
                 credential_template: None,
+                secret_replaced_at: None,
+                app: None,
             },
             grants: Vec::new(),
             created_at: Utc::now(),

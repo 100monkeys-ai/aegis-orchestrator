@@ -2344,7 +2344,9 @@ impl GitRepoService {
             Some(cb)
                 if &cb.tenant_id == tenant_id
                     && cb.owner_user_id == owner
-                    && cb.status == CredentialStatus::Active =>
+                    && cb.status == CredentialStatus::Active
+                    // An App's key is no git credential.
+                    && cb.credential_type != CredentialType::App =>
             {
                 Ok(cb)
             }
@@ -2452,6 +2454,7 @@ impl GitRepoService {
             CredentialType::Calendar => Err(GitRepoError::SecretResolutionFailed(
                 "calendar credentials cannot be used for git authentication".into(),
             )),
+            CredentialType::App => Err(GitRepoError::CredentialNotYours),
         }
     }
 
@@ -3063,7 +3066,8 @@ pub fn zaru_tier_of(identity: Option<&UserIdentity>) -> ZaruTier {
 
 /// Whether `credential` is `owner`'s own active one, kept in another tenant
 /// than `tenant_id` (AEGIS ADR-136 G2, Update of 2026-12-30). Only then does
-/// a refusal say so: nothing is told about another person's credential.
+/// a refusal say so: nothing is told about another person's credential, nor
+/// about a connection that holds an App's key, which serves no repository.
 fn own_active_elsewhere(
     credential: &UserCredentialBinding,
     tenant_id: &TenantId,
@@ -3071,6 +3075,7 @@ fn own_active_elsewhere(
 ) -> bool {
     credential.owner_user_id == owner
         && credential.status == CredentialStatus::Active
+        && credential.credential_type != crate::domain::credential::CredentialType::App
         && &credential.tenant_id != tenant_id
 }
 
@@ -4630,6 +4635,8 @@ mod tests {
                     reach: None,
                     calendar: None,
                     credential_template: None,
+                    secret_replaced_at: None,
+                    app: None,
                 },
                 grants: Vec::new(),
                 created_at: chrono::Utc::now(),
@@ -4639,6 +4646,55 @@ mod tests {
                 default_username_for(&binding),
                 "x-access-token",
                 "{provider}"
+            );
+        }
+    }
+
+    /// A connection that holds an App's key serves no repository, so none is
+    /// told that it is kept in another workspace.
+    #[test]
+    fn an_apps_connection_is_no_credential_kept_elsewhere() {
+        use crate::domain::credential::{
+            CredentialMetadata, CredentialProvider, CredentialScope, CredentialStatus,
+            CredentialType,
+        };
+        use crate::domain::secrets::SecretPath;
+        let here = TenantId::for_consumer_user("user-1").unwrap();
+        for (credential_type, told) in [
+            (CredentialType::Secret, true),
+            (CredentialType::App, false),
+        ] {
+            let binding = UserCredentialBinding {
+                id: crate::domain::credential::CredentialBindingId::new(),
+                owner_user_id: "user-1".to_string(),
+                tenant_id: TenantId::consumer(),
+                credential_type,
+                provider: CredentialProvider::new("github"),
+                secret_path: SecretPath::new("aegis-system", "kv", "users/x/credentials/y"),
+                scope: CredentialScope::Personal,
+                status: CredentialStatus::Active,
+                metadata: CredentialMetadata {
+                    label: "pat".to_string(),
+                    tags: None,
+                    service_url: None,
+                    external_account_id: None,
+                    oauth_scopes: None,
+                    mailbox: None,
+                    reach: None,
+                    calendar: None,
+                    credential_template: None,
+                    secret_replaced_at: None,
+                    app: None,
+                },
+                grants: Vec::new(),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            };
+            assert_eq!(
+                own_active_elsewhere(&binding, &here, "user-1"),
+                told,
+                "{:?}",
+                binding.credential_type
             );
         }
     }
