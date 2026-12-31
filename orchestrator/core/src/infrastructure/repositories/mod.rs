@@ -104,12 +104,12 @@ pub use postgres_realm::PostgresRealmRepository;
 pub use postgres_script::PostgresScriptRepository;
 pub use postgres_team::{PgMembershipRepository, PgTeamInvitationRepository, PgTeamRepository};
 pub use postgres_team_plan_grant::PostgresTeamPlanGrantRepository;
+#[cfg(test)]
+mod named_columns_tests;
 pub mod postgres_workflow;
 pub mod postgres_workflow_execution;
 pub mod postgres_workload_identity;
 pub mod postgres_workload_identity_exchange;
-#[cfg(test)]
-mod named_columns_tests;
 #[cfg(test)]
 pub(crate) mod test_db;
 
