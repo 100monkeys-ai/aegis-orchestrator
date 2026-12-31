@@ -58,7 +58,7 @@ use nfsserve::nfs::{fattr3, fileid3, filename3, ftype3, nfspath3, nfsstring, nfs
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use nfsserve::vfs::{self, NFSFileSystem};
 use parking_lot::{Mutex, RwLock};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -139,16 +139,55 @@ struct KnownFiles {
 struct VolumePaths {
     paths: BTreeMap<Arc<str>, Vec<fileid3>>,
     room: Room,
+    gone: GonePaths,
+}
+
+/// The most that one volume's `GonePaths` take, in bytes: with paths of 100
+/// bytes, the last 23,000 removed files.
+const GONE_PATHS_BYTES: usize = 8 * 1024 * 1024;
+
+/// The paths that were removed or renamed last, oldest first, by the fileids
+/// they had. A client that empties a directory while it lists it goes on from
+/// an entry it has just removed, and the name says where that entry stood.
+/// These fileids open nothing: only a listing's mark is looked up here.
+#[derive(Default)]
+struct GonePaths {
+    held: VecDeque<(fileid3, AegisFileHandle, Arc<str>)>,
+    bytes: usize,
+}
+
+impl GonePaths {
+    fn add(&mut self, fileid: fileid3, handle: AegisFileHandle, path: Arc<str>) {
+        self.bytes += weight(&path);
+        self.held.push_back((fileid, handle, path));
+        while self.bytes > GONE_PATHS_BYTES {
+            let Some((_, _, oldest)) = self.held.pop_front() else {
+                break;
+            };
+            self.bytes -= weight(&oldest);
+        }
+    }
+
+    fn get(&self, fileid: fileid3) -> Option<(AegisFileHandle, String)> {
+        // The newest first: a client goes on from what it removed last.
+        let mut newest_first = self.held.iter().rev();
+        let (_, handle, path) = newest_first.find(|(held, _, _)| *held == fileid)?;
+        Some((handle.clone(), path.to_string()))
+    }
+
+    fn end_execution(&mut self, execution_id: ExecutionId) {
+        self.held
+            .retain(|(_, handle, _)| handle.execution_id() != Some(&execution_id));
+        self.bytes = self.held.iter().map(|(_, _, path)| weight(path)).sum();
+    }
 }
 
 impl KnownFiles {
-    fn take_out(&mut self, fileid: fileid3) {
-        let Some((handle, path)) = self.by_fileid.remove(&fileid) else {
-            return;
-        };
+    fn take_out(&mut self, fileid: fileid3) -> Option<(AegisFileHandle, Arc<str>)> {
+        let (handle, path) = self.by_fileid.remove(&fileid)?;
         self.by_hash.remove(&handle.path_hash);
         let Some(volume) = self.volumes.get_mut(&handle.volume_id) else {
-            return;
+            return Some((handle, path));
         };
         volume.room.shrink(weight(&path));
         if let Some(fileids) = volume.paths.get_mut(&path) {
@@ -160,6 +199,7 @@ impl KnownFiles {
         if volume.paths.is_empty() {
             self.volumes.remove(&handle.volume_id);
         }
+        Some((handle, path))
     }
 }
 
@@ -199,6 +239,7 @@ impl FileHandleTable {
             .or_insert_with(|| VolumePaths {
                 paths: BTreeMap::new(),
                 room: Room::new(self.shared.clone()),
+                gone: GonePaths::default(),
             });
         volume.room.grow(weight(&path))?;
 
@@ -219,6 +260,15 @@ impl FileHandleTable {
         Some((handle.clone(), path.to_string()))
     }
 
+    /// What a listing's mark names in a volume: a path in use, or one that was
+    /// removed or renamed not long ago.
+    fn mark(&self, volume_id: VolumeId, id: fileid3) -> Option<(AegisFileHandle, String)> {
+        self.lookup(id).or_else(|| {
+            let known = self.known.read();
+            known.volumes.get(&volume_id)?.gone.get(id)
+        })
+    }
+
     /// Whether `handle` is registered.
     fn holds(&self, handle: &AegisFileHandle) -> bool {
         self.known.read().by_hash.contains_key(&handle.path_hash)
@@ -230,7 +280,8 @@ impl FileHandleTable {
     }
 
     /// Take out `path` of a volume and every path under it, after the file
-    /// system has removed or moved it.
+    /// system has removed or moved it. Where `path` itself stood stays known
+    /// for a listing that goes on from it.
     fn forget(&self, volume_id: VolumeId, path: &str) {
         let known = &mut *self.known.write();
         let Some(volume) = known.volumes.get(&volume_id) else {
@@ -238,15 +289,24 @@ impl FileHandleTable {
         };
         let under = format!("{path}/");
         let from = (Bound::Included(under.as_str()), Bound::Unbounded);
-        let mut gone = volume.paths.get(path).cloned().unwrap_or_default();
+        let named = volume.paths.get(path).cloned().unwrap_or_default();
+        let mut beneath: Vec<fileid3> = Vec::new();
         for (held, fileids) in volume.paths.range::<str, _>(from) {
             if !held.starts_with(under.as_str()) {
                 break;
             }
-            gone.extend(fileids);
+            beneath.extend(fileids);
         }
-        for fileid in gone {
+        for fileid in beneath {
             known.take_out(fileid);
+        }
+        for fileid in named {
+            let Some((handle, path)) = known.take_out(fileid) else {
+                continue;
+            };
+            if let Some(volume) = known.volumes.get_mut(&volume_id) {
+                volume.gone.add(fileid, handle, path);
+            }
         }
     }
 
@@ -279,6 +339,9 @@ impl FileHandleTable {
         });
         for fileid in gone {
             known.take_out(fileid);
+        }
+        if let Some(volume) = known.volumes.get_mut(&volume_id) {
+            volume.gone.end_execution(execution_id);
         }
     }
 
@@ -551,10 +614,11 @@ impl AegisFsalAdapter {
         })
     }
 
-    /// Where a listing goes on: after the entry whose fileid is `start_after`,
-    /// and at the beginning for 0. A mark that names no entry of the directory
-    /// any more is an error, as the rest would be a guess. The error is not
-    /// NFS3ERR_BAD_COOKIE, which a client may take for the directory's end.
+    /// Where a listing goes on: after the name of the entry whose fileid is
+    /// `start_after`, whether or not that entry is still there, and at the
+    /// beginning for 0. A mark whose name is not known, or that is no entry of
+    /// this directory, is an error, as the rest would be a guess. The error is
+    /// not NFS3ERR_BAD_COOKIE, which a client may take for the directory's end.
     fn position_after(
         &self,
         listing: &Listing,
@@ -565,17 +629,16 @@ impl AegisFsalAdapter {
         }
         let entries = &listing.entries;
         self.handle_table
-            .lookup(start_after)
+            .mark(listing.dir.volume_id, start_after)
             .filter(|(handle, path)| *handle == handle_in(&listing.dir, path))
             .and_then(|(_, path)| {
                 let name = path.strip_prefix(&listing.under)?;
-                let held = entries.binary_search_by(|e| e.name.as_str().cmp(name));
-                held.ok()
+                let an_entry = !name.is_empty() && !name.contains('/');
+                an_entry.then(|| entries.partition_point(|e| e.name.as_str() <= name))
             })
-            .map(|at| at + 1)
             .ok_or_else(|| {
                 warn!(
-                    "NFS READDIR of {} goes on after an entry that is gone",
+                    "NFS READDIR of {} goes on after an entry that is not known",
                     listing.under
                 );
                 nfsserve::nfs::nfsstat3::NFS3ERR_IO
@@ -2298,22 +2361,102 @@ mod known_paths_tests {
         assert_eq!(ends, [false, false, false, true]);
     }
 
-    /// Without the entry to go on from, the rest of the folder is not known:
-    /// that is an error, never a shorter list.
+    /// `rm -r` lists a folder and deletes what it was given in turn, so the
+    /// entry to go on from is gone each time.
     #[tokio::test]
-    async fn a_listing_whose_mark_is_gone_is_an_error() {
+    async fn a_folder_emptied_while_it_is_listed_is_listed_whole() {
         let fixture = Fixture::new(Limits::default()).await;
-        let (dir, _) = folder_of(&fixture, 10).await;
+        let (dir, names) = folder_of(&fixture, 10).await;
+        let adapter = &fixture.adapter;
+        let (mut listed, mut ends, mut after) = (Vec::new(), Vec::new(), 0);
+        for _ in 0..4 {
+            let piece = adapter.readdir(dir, after, 3).await.expect("a piece");
+            ends.push(piece.end);
+            for entry in &piece.entries {
+                adapter.remove(dir, &entry.name).await.expect("remove");
+                listed.push(text(&entry.name));
+                after = entry.fileid;
+            }
+        }
+        assert_eq!(listed, names, "each name once");
+        assert_eq!(ends, [false, false, false, true]);
+        let left = adapter.readdir(dir, 0, 3).await.expect("a listing");
+        assert!(left.entries.is_empty() && left.end);
+        adapter.remove(fixture.top, &name("d")).await.expect("d");
+    }
+
+    /// The place of a renamed entry is where its old name stood, also when
+    /// another file has taken that name since.
+    #[tokio::test]
+    async fn a_listing_goes_on_where_a_renamed_entry_stood() {
+        let fixture = Fixture::new(Limits::default()).await;
+        let (dir, names) = folder_of(&fixture, 10).await;
         let adapter = &fixture.adapter;
         let piece = adapter.readdir(dir, 0, 3).await.expect("a piece");
         let last = piece.entries.last().expect("three entries");
-        adapter.remove(dir, &last.name).await.expect("remove");
-        let answer = adapter.readdir(dir, last.fileid, 3).await;
-        assert!(matches!(answer, Err(nfsstat3::NFS3ERR_IO)), "{answer:?}");
+        let renamed = adapter.rename(dir, &last.name, dir, &name("z")).await;
+        renamed.expect("rename");
+        for _ in 0..2 {
+            let next = adapter.readdir(dir, last.fileid, 1).await;
+            let next = next.expect("the next piece");
+            assert_eq!(text(&next.entries[0].name), names[3]);
+            fixture.made(dir, &names[2]).await;
+        }
+    }
 
-        let elsewhere = adapter.lookup(fixture.top, &name("before-1")).await;
-        let answer = adapter.readdir(dir, elsewhere.expect("a file"), 3).await;
-        assert!(matches!(answer, Err(nfsstat3::NFS3ERR_IO)), "{answer:?}");
+    /// A mark that was never an entry of the folder does not say where to go
+    /// on: that is an error, never a shorter list.
+    #[tokio::test]
+    async fn a_mark_that_is_not_the_folders_own_is_an_error() {
+        let fixture = Fixture::new(Limits::default()).await;
+        let (dir, _) = folder_of(&fixture, 10).await;
+        let (adapter, top) = (&fixture.adapter, fixture.top);
+        let (within, _) = adapter.mkdir(dir, &name("e")).await.expect("mkdir");
+        let deeper = fixture.made(within, "f").await;
+        let beside = adapter.lookup(top, &name("before-1")).await;
+        let beside = beside.expect("a file");
+        let removed = adapter.lookup(top, &name("before-2")).await;
+        let removed = removed.expect("a file");
+        adapter
+            .remove(top, &name("before-2"))
+            .await
+            .expect("remove");
+        for mark in [beside, removed, deeper, dir, top, fileid3::MAX] {
+            let answer = adapter.readdir(dir, mark, 3).await;
+            let refused = matches!(answer, Err(nfsstat3::NFS3ERR_IO));
+            assert!(refused, "{mark}: {answer:?}");
+        }
+    }
+
+    /// The removed paths a volume keeps are bounded, the newest stay, and an
+    /// execution's go with its registration.
+    #[test]
+    fn the_removed_paths_that_are_kept_are_bounded() {
+        let (volume, execution) = (VolumeId::new(), ExecutionId::new());
+        let table = FileHandleTable::new();
+        let register = |execution, path: &str| {
+            let handle = AegisFileHandle::new(execution, volume, path);
+            table.register(handle, path.to_string()).expect("room")
+        };
+        register(ExecutionId::new(), "/");
+        let removed: Vec<fileid3> = (0..3_000)
+            .map(|n| {
+                let path = format!("/{n:04000}");
+                let fileid = register(execution, &path);
+                table.forget(volume, &path);
+                fileid
+            })
+            .collect();
+        let bytes = || table.known.read().volumes[&volume].gone.bytes;
+        assert!(bytes() <= GONE_PATHS_BYTES && bytes() > GONE_PATHS_BYTES / 2);
+        assert!(table.mark(volume, removed[0]).is_none());
+        assert!(table.mark(volume, removed[2_999]).is_some());
+        assert!(table.lookup(removed[2_999]).is_none(), "it opens nothing");
+        assert!(table.mark(VolumeId::new(), removed[2_999]).is_none());
+
+        table.end_execution(volume, execution);
+        assert!(table.mark(volume, removed[2_999]).is_none());
+        assert_eq!(bytes(), 0);
     }
 
     /// READDIR without attributes brings no mark, so it is answered whole or
