@@ -1510,6 +1510,26 @@ fn nfs_bind_address(port: u16) -> String {
     format!("127.0.0.1:{port}")
 }
 
+/// 1 while the NFS listener serves, 0 once it has ended, whatever ended it.
+/// Core goes on without it, and nothing opens it again.
+const LISTENER_METRIC: &str = "aegis_nfs_listener_up";
+
+/// Held by the listener's task for as long as it runs.
+struct ListenerUp;
+
+impl ListenerUp {
+    fn new() -> Self {
+        metrics::gauge!(LISTENER_METRIC).set(1.0);
+        Self
+    }
+}
+
+impl Drop for ListenerUp {
+    fn drop(&mut self) {
+        metrics::gauge!(LISTENER_METRIC).set(0.0);
+    }
+}
+
 /// NFS Server
 ///
 /// Manages NFSv3 TCP server lifecycle.
@@ -1568,7 +1588,9 @@ impl NfsServer {
             })?;
 
         // Spawn server task
+        let up = ListenerUp::new();
         let handle = tokio::spawn(async move {
+            let _up = up;
             info!("NFS server task started");
             if let Err(e) = nfs_listener.handle_forever().await {
                 error!("NFS server error: {}", e);
@@ -1790,6 +1812,41 @@ mod tests {
             "",
             &format!("/aegis/volumes/tenant-a/{volume}")
         ));
+    }
+
+    /// aegis-architecture ITEM-362: core goes on without its NFS listener, so
+    /// only a metric says that it has ended.
+    #[tokio::test]
+    async fn whether_the_listener_serves_is_a_metric() {
+        use crate::application::nfs_gateway::{EventBusPublisher, NfsGatewayService};
+        use crate::infrastructure::event_bus::EventBus;
+        use crate::infrastructure::repositories::InMemoryVolumeRepository;
+        use crate::infrastructure::storage::local_host_provider::LocalHostStorageProvider;
+        use std::sync::Arc;
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let scrape = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let root = tempfile::tempdir().unwrap();
+        let gateway = NfsGatewayService::new(
+            Arc::new(LocalHostStorageProvider::new(root.path()).unwrap()),
+            Arc::new(InMemoryVolumeRepository::new()),
+            Arc::new(EventBusPublisher::new(Arc::new(
+                EventBus::with_default_capacity(),
+            ))),
+            Some(0),
+        );
+
+        gateway.start_server().await.unwrap();
+        let serving = scrape.render();
+        assert!(serving.contains("aegis_nfs_listener_up 1"), "{serving}");
+
+        gateway.stop_server().await.unwrap();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        let ended = scrape.render();
+        assert!(ended.contains("aegis_nfs_listener_up 0"), "{ended}");
     }
 
     #[test]

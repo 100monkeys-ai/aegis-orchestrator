@@ -34,6 +34,7 @@ const ASKED: &[&str] = &[
     "aegis_judge_start_failures_total",
     "aegis_nfs_bytes_read_total",
     "aegis_nfs_bytes_written_total",
+    "aegis_nfs_listener_up",
     "aegis_nfs_operation_duration_seconds",
     "aegis_nfs_operations_total",
     "aegis_nfs_path_traversal_blocked_total",
