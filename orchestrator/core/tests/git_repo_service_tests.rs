@@ -47,6 +47,10 @@ use aegis_orchestrator_core::domain::repository::{RepositoryError, VolumeReposit
 use aegis_orchestrator_core::domain::runtime::InstanceId;
 use aegis_orchestrator_core::domain::secrets::{SecretPath, SecretStore, SensitiveString};
 use aegis_orchestrator_core::domain::shared_kernel::{TenantId, VolumeId};
+use aegis_orchestrator_core::domain::team::{
+    Membership, MembershipRepository, Team, TeamId, TeamRepository, TeamSlug, TeamStatus,
+};
+use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::volume::{
     AccessMode, StorageClass, Volume, VolumeBackend, VolumeMount, VolumeOwnership, VolumeStatus,
 };
@@ -61,6 +65,8 @@ use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, T
 #[derive(Default)]
 struct InMemoryGitRepoBindingRepository {
     bindings: RwLock<HashMap<GitRepoBindingId, GitRepoBinding>>,
+    /// Whether a look-up by a webhook's secret fails.
+    lookup_fails: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -108,6 +114,11 @@ impl GitRepoBindingRepository for InMemoryGitRepoBindingRepository {
         &self,
         hash: &str,
     ) -> Result<Option<GitRepoBinding>, RepositoryError> {
+        if self.lookup_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(RepositoryError::Database(
+                "the repository store is down".to_string(),
+            ));
+        }
         Ok(self
             .bindings
             .read()
@@ -286,6 +297,8 @@ struct Fixture {
     event_bus: Arc<EventBus>,
     volume_repo: Arc<InMemoryVolumeRepository>,
     repo: Arc<dyn GitRepoBindingRepository>,
+    /// `repo`, as the store it is.
+    bindings: Arc<InMemoryGitRepoBindingRepository>,
     _tmp: tempfile::TempDir,
 }
 
@@ -365,6 +378,18 @@ fn build_fixture_with(
     tokens: Option<Arc<dyn OAuthAccessTokens>>,
     tiers: Option<Arc<dyn PersonTiers>>,
 ) -> Fixture {
+    build_fixture_with_teams(store, credentials, tokens, tiers, None)
+}
+
+/// [`build_fixture_with`], and the stores of teams and of their members the
+/// service reads before it uses a repository in a team's workspace.
+fn build_fixture_with_teams(
+    store: Arc<TestSecretStore>,
+    credentials: Option<Arc<Bindings>>,
+    tokens: Option<Arc<dyn OAuthAccessTokens>>,
+    tiers: Option<Arc<dyn PersonTiers>>,
+    teams: Option<(Arc<dyn TeamRepository>, Arc<dyn MembershipRepository>)>,
+) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let event_bus = Arc::new(EventBus::new(64));
     let volume_repo = Arc::new(InMemoryVolumeRepository::new());
@@ -396,8 +421,8 @@ fn build_fixture_with(
         None::<Arc<EphemeralCliEngine>>,
     ));
 
-    let repo =
-        Arc::new(InMemoryGitRepoBindingRepository::default()) as Arc<dyn GitRepoBindingRepository>;
+    let bindings = Arc::new(InMemoryGitRepoBindingRepository::default());
+    let repo = bindings.clone() as Arc<dyn GitRepoBindingRepository>;
 
     let mut service = GitRepoService::new(
         repo.clone(),
@@ -415,6 +440,9 @@ fn build_fixture_with(
     if let Some(tiers) = tiers {
         service = service.with_person_tiers(tiers);
     }
+    if let Some((teams, memberships)) = teams {
+        service = service.with_team_members(teams, memberships);
+    }
 
     Fixture {
         // Shared, as the daemon builds it: a refresh runs in its own task.
@@ -422,6 +450,7 @@ fn build_fixture_with(
         event_bus,
         volume_repo,
         repo,
+        bindings,
         _tmp: tmp,
     }
 }
@@ -908,22 +937,38 @@ async fn handle_webhook_accepts_valid_github_signature() {
         signature: format!("sha256={sig_hex}"),
     };
 
-    // Signature is valid; refresh will then fail because there's no
-    // cloned working tree yet — we only assert that the error is NOT
-    // WebhookRejected (i.e. authentication passed).
+    // Signature is valid, so the push reaches the refresh.
     let res = fx
         .service
         .handle_webhook(&secret, &auth, Some("push"), body)
         .await;
-    match res {
-        Err(GitRepoError::CloneFailed(_))
-        | Err(GitRepoError::VolumeProvisioningFailed(_))
-        | Ok(()) => {} // all acceptable — hmac verification succeeded
-        Err(GitRepoError::WebhookRejected(m)) => {
-            panic!("valid signature should NOT be rejected, got: {m}");
-        }
-        Err(other) => panic!("unexpected error variant: {other:?}"),
+    assert_reached_the_refresh(&fx, &binding, res).await;
+}
+
+/// That a signed push for `binding`, answered `res`, reached the refresh.
+/// Nothing was cloned, so the refresh fails and is answered the fixed
+/// sentence; a push refused before it leaves the binding's status as it was.
+async fn assert_reached_the_refresh(
+    fx: &Fixture,
+    binding: &GitRepoBinding,
+    res: Result<(), GitRepoError>,
+) {
+    match &res {
+        Ok(()) => {}
+        Err(GitRepoError::WebhookRejected(sentence)) if sentence == NO_WEBHOOKS_NOW => {}
+        other => panic!("a signed push was answered {other:?}"),
     }
+    let after = fx
+        .repo
+        .find_by_id(&binding.id)
+        .await
+        .unwrap()
+        .expect("the binding")
+        .status;
+    assert_ne!(
+        after, binding.status,
+        "a signed push did not reach the refresh: {res:?}"
+    );
 }
 
 /// A correctly signed event that is not a push is acknowledged and
@@ -1011,13 +1056,27 @@ async fn pro_binding_and_signed_push(
     aegis_orchestrator_core::application::git_repo_service::WebhookAuth,
     &'static [u8],
 ) {
+    pro_binding_and_signed_push_in(TenantId::consumer(), fx, label).await
+}
+
+/// [`pro_binding_and_signed_push`], the binding in the workspace `tenant`.
+async fn pro_binding_and_signed_push_in(
+    tenant: TenantId,
+    fx: &Fixture,
+    label: &str,
+) -> (
+    GitRepoBinding,
+    String,
+    aegis_orchestrator_core::application::git_repo_service::WebhookAuth,
+    &'static [u8],
+) {
     use aegis_orchestrator_core::application::git_repo_service::{WebhookAuth, WebhookProvider};
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
     let binding = fx
         .service
         .create_binding(CreateGitRepoCommand {
-            tenant_id: TenantId::consumer(),
+            tenant_id: tenant,
             owner: "alice".to_string(),
             zaru_tier: ZaruTier::Pro,
             credential_binding_id: None,
@@ -1115,21 +1174,299 @@ async fn a_webhook_still_refreshes_while_the_owner_keeps_pro() {
         None,
         Some(tiers as Arc<dyn PersonTiers>),
     );
-    let (_binding, secret, auth, body) = pro_binding_and_signed_push(&fx, "alice-pro").await;
+    let (binding, secret, auth, body) = pro_binding_and_signed_push(&fx, "alice-pro").await;
 
     let res = fx
         .service
         .handle_webhook(&secret, &auth, Some("push"), body)
         .await;
 
-    // The refresh itself fails (nothing was cloned); what matters is that
-    // the webhook was neither rejected nor refused for the tier.
-    match res {
-        Err(GitRepoError::CloneFailed(_))
-        | Err(GitRepoError::VolumeProvisioningFailed(_))
-        | Ok(()) => {}
-        other => panic!("a Pro owner's signed push did not reach the refresh: {other:?}"),
+    assert_reached_the_refresh(&fx, &binding, res).await;
+}
+
+/// A signed push whose owner's tier cannot be read refreshes nothing and is
+/// answered the fixed sentence.
+#[tokio::test]
+async fn a_webhook_whose_owners_tier_cannot_be_read_answers_the_fixed_sentence() {
+    let fx = build_fixture_with(
+        Arc::new(TestSecretStore::new()),
+        None,
+        None,
+        Some(Arc::new(TierTable(RwLock::new(HashMap::new()))) as Arc<dyn PersonTiers>),
+    );
+    let (binding, secret, auth, body) = pro_binding_and_signed_push(&fx, "no-tier").await;
+
+    let res = fx
+        .service
+        .handle_webhook(&secret, &auth, Some("push"), body)
+        .await;
+
+    assert!(
+        matches!(&res, Err(GitRepoError::WebhookRejected(sentence)) if sentence == NO_WEBHOOKS_NOW),
+        "expected the refusal \"{NO_WEBHOOKS_NOW}\", got {res:?}"
+    );
+    let after = fx
+        .repo
+        .find_by_id(&binding.id)
+        .await
+        .unwrap()
+        .expect("the binding")
+        .status;
+    assert_eq!(after, binding.status, "the webhook refreshed the binding");
+}
+
+/// A webhook whose repository cannot be looked up, and one whose stored
+/// secret cannot be read, are answered one fixed sentence; the log says why.
+#[tokio::test]
+async fn a_webhook_that_cannot_be_checked_answers_one_fixed_sentence() {
+    let mut failures = Vec::new();
+    for (what, lookup_fails, expected) in [
+        (
+            "a look-up that fails",
+            true,
+            "internal error: this webhook cannot be checked now",
+        ),
+        (
+            "a stored secret that cannot be read",
+            false,
+            "webhook rejected: this webhook cannot be checked now",
+        ),
+    ] {
+        let fx = build_fixture();
+        let (binding, secret, auth, body) = pro_binding_and_signed_push(&fx, "unchecked").await;
+        if lookup_fails {
+            fx.bindings
+                .lookup_fails
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            let mut stored = fx
+                .repo
+                .find_by_id(&binding.id)
+                .await
+                .unwrap()
+                .expect("the binding");
+            stored.webhook_secret_ciphertext = Some("not a ciphertext".to_string());
+            fx.repo.save(&stored).await.unwrap();
+        }
+
+        let res = fx
+            .service
+            .handle_webhook(&secret, &auth, Some("push"), body)
+            .await;
+
+        match res {
+            Err(e) if e.to_string() == expected => {}
+            other => failures.push(format!("{what}: expected \"{expected}\", got {other:?}")),
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The answer to a signed push that did not refresh its repository: one
+/// sentence, which does not say why.
+const NO_WEBHOOKS_NOW: &str = "this repository is not refreshed by webhooks now";
+
+/// A team store that holds one team, holds none, or cannot be read.
+struct OneTeam(Result<Option<Team>, ()>);
+
+#[async_trait]
+impl TeamRepository for OneTeam {
+    async fn save(&self, _: &Team) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_id(&self, _: &TeamId) -> Result<Option<Team>, RepositoryError> {
+        Ok(None)
+    }
+    async fn find_by_slug(&self, _: &TeamSlug) -> Result<Option<Team>, RepositoryError> {
+        Ok(None)
+    }
+    async fn find_by_owner(&self, _: &str) -> Result<Vec<Team>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn find_by_tenant_id(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<Team>, RepositoryError> {
+        match &self.0 {
+            Ok(team) => Ok(team.clone().filter(|team| &team.tenant_id == tenant_id)),
+            Err(()) => Err(RepositoryError::Database(
+                "the team store is down".to_string(),
+            )),
+        }
+    }
+    async fn delete(&self, _: &TeamId) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+/// A membership store in which `alice` is an active member of any team for
+/// the next `0` reads, and nobody is after them.
+struct AliceForReads(Mutex<usize>);
+
+#[async_trait]
+impl MembershipRepository for AliceForReads {
+    async fn save(&self, _: &Membership) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_team(&self, _: &TeamId) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn find_by_user(&self, _: &str) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn find_active_for_user(&self, _: &str) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn find_active_team_tenants_for_user(
+        &self,
+        _: &str,
+    ) -> Result<Vec<String>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn is_active_member(&self, user: &str, _: &TeamId) -> Result<bool, RepositoryError> {
+        let mut left = self.0.lock().unwrap();
+        if user != "alice" || *left == 0 {
+            return Ok(false);
+        }
+        *left -= 1;
+        Ok(true)
+    }
+    async fn count_active(&self, _: &TeamId) -> Result<u32, RepositoryError> {
+        Ok(0)
+    }
+    async fn revoke(&self, _: &TeamId, _: &str) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+/// A team's workspace, and the team in `status`.
+fn team_in(status: TeamStatus) -> (TenantId, Team) {
+    let id = TeamId::new();
+    let slug = TeamSlug::new(id);
+    let tenant = slug.to_tenant_id().expect("a team's workspace");
+    let now = chrono::Utc::now();
+    let team = Team {
+        id,
+        slug,
+        display_name: "Platform".to_string(),
+        owner_user_id: "alice".to_string(),
+        tier: TenantTier::Pro,
+        tenant_id: tenant.clone(),
+        status,
+        created_at: now,
+        updated_at: now,
+        domain_events: Vec::new(),
+    };
+    (tenant, team)
+}
+
+/// The fixture with `teams` as its team store, and `alice` an active member
+/// for the next `reads` reads.
+fn fixture_with_teams(teams: OneTeam, reads: usize) -> Fixture {
+    build_fixture_with_teams(
+        Arc::new(TestSecretStore::new()),
+        None,
+        None,
+        None,
+        Some((
+            Arc::new(teams) as Arc<dyn TeamRepository>,
+            Arc::new(AliceForReads(Mutex::new(reads))) as Arc<dyn MembershipRepository>,
+        )),
+    )
+}
+
+/// AEGIS ADR-136 G2 (Update of 2026-12-30): a signed push for a repository
+/// in a team's workspace refreshes nothing when the team is suspended,
+/// missing or cannot be read, and all three answer the same sentence.
+#[tokio::test]
+async fn a_webhook_refreshes_nothing_in_a_workspace_whose_team_is_not_active() {
+    let (tenant, suspended) = team_in(TeamStatus::Suspended);
+    let mut failures = Vec::new();
+    for (what, teams) in [
+        ("a suspended team", OneTeam(Ok(Some(suspended)))),
+        ("a missing team", OneTeam(Ok(None))),
+        ("a team that cannot be read", OneTeam(Err(()))),
+    ] {
+        let fx = fixture_with_teams(teams, usize::MAX);
+        let (binding, secret, auth, body) =
+            pro_binding_and_signed_push_in(tenant.clone(), &fx, "in-a-team").await;
+
+        let res = fx
+            .service
+            .handle_webhook(&secret, &auth, Some("push"), body)
+            .await;
+
+        match res {
+            Err(GitRepoError::WebhookRejected(sentence)) if sentence == NO_WEBHOOKS_NOW => {}
+            other => failures.push(format!(
+                "{what}: expected the refusal \"{NO_WEBHOOKS_NOW}\", got {other:?}"
+            )),
+        }
+        let after = fx
+            .repo
+            .find_by_id(&binding.id)
+            .await
+            .unwrap()
+            .expect("the binding")
+            .status;
+        if after != binding.status {
+            failures.push(format!("{what}: the webhook changed the binding to {after:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// While the team is active and the repository's person is a member of it, a
+/// signed push for a repository in its workspace still reaches the refresh.
+#[tokio::test]
+async fn a_webhook_still_refreshes_in_an_active_teams_workspace() {
+    let (tenant, team) = team_in(TeamStatus::Active);
+    let fx = fixture_with_teams(OneTeam(Ok(Some(team))), usize::MAX);
+    let (binding, secret, auth, body) =
+        pro_binding_and_signed_push_in(tenant, &fx, "in-an-active-team").await;
+
+    let res = fx
+        .service
+        .handle_webhook(&secret, &auth, Some("push"), body)
+        .await;
+
+    assert_reached_the_refresh(&fx, &binding, res).await;
+}
+
+/// The refresh reads the team again: a signed push that was taken and whose
+/// refresh is then refused is answered the fixed sentence, and the
+/// repository's status says that it cannot be used now.
+#[tokio::test]
+async fn a_webhook_whose_refresh_is_refused_in_a_team_answers_the_fixed_sentence() {
+    use aegis_orchestrator_core::domain::git_repo::GitRepoStatus;
+    let (tenant, team) = team_in(TeamStatus::Active);
+    // One read: the webhook's own.
+    let fx = fixture_with_teams(OneTeam(Ok(Some(team))), 1);
+    let (binding, secret, auth, body) =
+        pro_binding_and_signed_push_in(tenant, &fx, "refused-at-the-refresh").await;
+
+    let res = fx
+        .service
+        .handle_webhook(&secret, &auth, Some("push"), body)
+        .await;
+
+    assert!(
+        matches!(&res, Err(GitRepoError::WebhookRejected(sentence)) if sentence == NO_WEBHOOKS_NOW),
+        "expected the refusal \"{NO_WEBHOOKS_NOW}\", got {res:?}"
+    );
+    let after = fx
+        .repo
+        .find_by_id(&binding.id)
+        .await
+        .unwrap()
+        .expect("the binding")
+        .status;
+    assert_eq!(
+        after,
+        GitRepoStatus::Failed {
+            error: GitRepoError::NotUsableNow.to_string(),
+        }
+    );
 }
 
 /// Audit 002 §4.37.13 regression — `git_repo_bindings.webhook_secret` was
@@ -1234,13 +1571,9 @@ async fn webhook_secret_is_persisted_as_ciphertext_plus_lookup_hash_only() {
         .service
         .handle_webhook(&cleartext, &auth, Some("push"), body)
         .await;
-    // Authentication MUST pass; the binding has no working tree yet so
-    // the refresh side may fail — that's not the concern of this test.
-    assert!(
-        !matches!(res, Err(GitRepoError::WebhookRejected(_))),
-        "valid signature MUST NOT be rejected after the encrypt-at-rest \
-         migration; got {res:?}"
-    );
+    // Authentication MUST pass after the encrypt-at-rest migration, so the
+    // push reaches the refresh.
+    assert_reached_the_refresh(&fx, &binding, res).await;
 
     // A bogus secret (not registered) MUST be rejected — the lookup
     // hash will not match any binding.
@@ -1383,7 +1716,7 @@ impl OAuthAccessTokens for RecordingTokens {
 }
 
 /// A credential binding of `owner` in the consumer tenant, its secret
-/// stored with a decoy `value`.
+/// stored with a decoy `value`. Its provider is no host's in particular.
 async fn credential(
     credentials: &Bindings,
     store: &TestSecretStore,
@@ -1391,8 +1724,27 @@ async fn credential(
     credential_type: CredentialType,
     status: CredentialStatus,
 ) -> CredentialBindingId {
+    credential_in(
+        TenantId::consumer(),
+        credentials,
+        store,
+        owner,
+        credential_type,
+        status,
+    )
+    .await
+}
+
+/// [`credential`], kept in the workspace `tenant`.
+async fn credential_in(
+    tenant: TenantId,
+    credentials: &Bindings,
+    store: &TestSecretStore,
+    owner: &str,
+    credential_type: CredentialType,
+    status: CredentialStatus,
+) -> CredentialBindingId {
     let id = CredentialBindingId::new();
-    let tenant = TenantId::consumer();
     let now = chrono::Utc::now();
     let secret_path = SecretPath::for_tenant(
         tenant.clone(),
@@ -1411,7 +1763,7 @@ async fn credential(
             owner_user_id: owner.to_string(),
             tenant_id: tenant,
             credential_type,
-            provider: CredentialProvider::new("github"),
+            provider: CredentialProvider::new("git"),
             secret_path,
             scope: CredentialScope::Personal,
             status,
@@ -1601,6 +1953,310 @@ async fn create_admits_the_callers_own_active_credential() {
     assert_eq!(binding.credential_binding_id, Some(own));
 }
 
+/// The refusal of the caller's own active credential of another workspace.
+const ADD_IT_HERE_TOO: &str = "The credential named for this repository was added in another workspace. Add it in this workspace too to use it here.";
+
+/// G2 (Update of 2026-12-30): a repository's credential is one of its own
+/// workspace. The caller's own active credential of another workspace is
+/// refused at create, a personal one in a team's workspace and a team's in
+/// the personal one alike, with the sentence that says to add it here too;
+/// nothing is provisioned and the credential stays where it is.
+#[tokio::test]
+async fn create_refuses_the_callers_own_credential_of_another_workspace_and_says_what_to_do() {
+    let (team, _) = team_in(TeamStatus::Active);
+    let personal = TenantId::for_consumer_user(OWNER).expect("a person's workspace");
+    let mut failures = Vec::new();
+    for (what, kept_in, repository_in) in [
+        ("a personal credential in a team", &personal, &team),
+        ("a team's credential in the personal workspace", &team, &personal),
+    ] {
+        let cf = credential_fixture(None);
+        let id = credential_in(
+            kept_in.clone(),
+            &cf.credentials,
+            &cf.store,
+            OWNER,
+            CredentialType::Secret,
+            CredentialStatus::Active,
+        )
+        .await;
+        let mut cmd = create_command(id);
+        cmd.tenant_id = repository_in.clone();
+        match cf.fx.service.create_binding(cmd).await {
+            Err(e) if e.to_string() == ADD_IT_HERE_TOO => {}
+            other => failures.push(format!(
+                "{what}: expected the refusal \"{ADD_IT_HERE_TOO}\", got {other:?}"
+            )),
+        }
+        let volumes = cf
+            .fx
+            .volume_repo
+            .find_by_tenant(repository_in.clone())
+            .await
+            .unwrap();
+        if !volumes.is_empty() {
+            failures.push(format!("{what}: a refused create provisioned a volume"));
+        }
+        let kept = cf.credentials.find_by_id(&id).await.unwrap();
+        if kept.map(|cb| cb.tenant_id).as_ref() != Some(kept_in) {
+            failures.push(format!("{what}: the credential was moved or deleted"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// G2 (Update of 2026-12-30): another person's credential of another
+/// workspace, and the caller's own one there that is no longer active, are
+/// refused with the sentence as before, so the refusal says nothing about
+/// where somebody else's credential is kept.
+#[tokio::test]
+async fn a_credential_of_another_workspace_that_is_not_an_own_active_one_is_refused_as_before() {
+    let (team, _) = team_in(TeamStatus::Active);
+    let cf = credential_fixture(None);
+    let mut failures = Vec::new();
+    for (what, owner, status) in [
+        ("another person's", OTHER, CredentialStatus::Active),
+        ("the caller's own revoked one", OWNER, CredentialStatus::Revoked),
+    ] {
+        let id = credential_in(
+            team.clone(),
+            &cf.credentials,
+            &cf.store,
+            owner,
+            CredentialType::Secret,
+            status,
+        )
+        .await;
+        failures.push(not_yours(
+            what,
+            cf.fx.service.create_binding(create_command(id)).await,
+        ));
+    }
+    assert_none_failed(failures);
+}
+
+/// G2 (Update of 2026-12-30): a repository that names the caller's own
+/// active credential of another workspace is refused the same way at clone,
+/// refresh, commit and push.
+#[tokio::test]
+async fn clone_refresh_commit_and_push_refuse_the_callers_own_credential_of_another_workspace() {
+    let (team, _) = team_in(TeamStatus::Active);
+    let cf = credential_fixture(None);
+    let id = credential_in(
+        team,
+        &cf.credentials,
+        &cf.store,
+        OWNER,
+        CredentialType::Secret,
+        CredentialStatus::Active,
+    )
+    .await;
+    let tenant = TenantId::consumer();
+    let service = &cf.fx.service;
+    let cloning = binding_naming(&cf.fx, id, false).await;
+    let refreshing = binding_naming(&cf.fx, id, true).await;
+    let committing = binding_naming(&cf.fx, id, true).await;
+    let pushing = binding_naming(&cf.fx, id, true).await;
+    let answers = [
+        ("clone", service.clone_repo(&cloning.id).await.err()),
+        (
+            "refresh",
+            service
+                .refresh_repo(&refreshing.id, &tenant, OWNER)
+                .await
+                .err(),
+        ),
+        (
+            "commit",
+            service
+                .commit(&committing.id, &tenant, OWNER, "m", "A", "a@example.com")
+                .await
+                .err(),
+        ),
+        (
+            "push",
+            service
+                .push(&pushing.id, &tenant, OWNER, None, Some("main"))
+                .await
+                .err(),
+        ),
+    ];
+    let failures: Vec<String> = answers
+        .into_iter()
+        .filter(|(_, e)| e.as_ref().map(|e| e.to_string()).as_deref() != Some(ADD_IT_HERE_TOO))
+        .map(|(what, e)| format!("{what}: expected \"{ADD_IT_HERE_TOO}\", got {e:?}"))
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// G2 (Update of 2026-12-30): a signed push for a repository whose
+/// credential is refused is answered one fixed sentence, whichever refusal
+/// it was: the answer is read in the git host's delivery log, not by the
+/// owner. The owner finds the reason in the repository's status.
+#[tokio::test]
+async fn a_webhook_refused_for_its_credential_answers_one_sentence_and_the_status_keeps_the_reason()
+{
+    use aegis_orchestrator_core::domain::git_repo::GitRepoStatus;
+    let (team, _) = team_in(TeamStatus::Active);
+    let mut failures = Vec::new();
+    // `alice` owns the binding `pro_binding_and_signed_push` makes.
+    for (what, credential_owner, reason) in [
+        ("the owner's own of another workspace", "alice", ADD_IT_HERE_TOO),
+        ("another person's", OTHER, SENTENCE),
+    ] {
+        let cf = credential_fixture(None);
+        let id = credential_in(
+            team.clone(),
+            &cf.credentials,
+            &cf.store,
+            credential_owner,
+            CredentialType::Secret,
+            CredentialStatus::Active,
+        )
+        .await;
+        let (binding, secret, auth, body) =
+            pro_binding_and_signed_push(&cf.fx, "refused-credential").await;
+        let mut stored = cf
+            .fx
+            .repo
+            .find_by_id(&binding.id)
+            .await
+            .unwrap()
+            .expect("the binding");
+        stored.credential_binding_id = Some(id);
+        stored.complete_clone("0".repeat(40), 1);
+        let _ = stored.take_events();
+        cf.fx.repo.save(&stored).await.unwrap();
+
+        let res = cf
+            .fx
+            .service
+            .handle_webhook(&secret, &auth, Some("push"), body)
+            .await;
+
+        match res {
+            Err(GitRepoError::WebhookRejected(sentence)) if sentence == NO_WEBHOOKS_NOW => {}
+            other => failures.push(format!(
+                "{what}: expected the refusal \"{NO_WEBHOOKS_NOW}\", got {other:?}"
+            )),
+        }
+        let status = cf
+            .fx
+            .repo
+            .find_by_id(&binding.id)
+            .await
+            .unwrap()
+            .expect("the binding")
+            .status;
+        let expected = GitRepoStatus::Failed {
+            error: reason.to_string(),
+        };
+        if status != expected {
+            failures.push(format!(
+                "{what}: the status does not keep the reason \"{reason}\": {status:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A signed push whose refresh fails is answered the fixed sentence,
+/// whatever failed; the owner finds the reason in the repository's status.
+#[tokio::test]
+async fn a_webhook_whose_refresh_fails_answers_one_sentence_and_the_status_keeps_the_reason() {
+    use aegis_orchestrator_core::domain::git_repo::GitRepoStatus;
+    use aegis_orchestrator_core::domain::secrets::SensitiveUrl;
+    let mut failures = Vec::new();
+    // `alice` owns the binding `pro_binding_and_signed_push` makes.
+    for (what, provider, url, stored_value, reason) in [
+        (
+            "a credential that holds no value",
+            "git",
+            "https://github.com/a/r.git",
+            false,
+            None,
+        ),
+        (
+            "a GitHub credential for a repository on another host",
+            "github",
+            "https://git.example.invalid/a/r.git",
+            true,
+            Some(GITHUB_ONLY),
+        ),
+    ] {
+        let cf = credential_fixture(None);
+        let id = credential_in(
+            TenantId::consumer(),
+            &cf.credentials,
+            &cf.store,
+            "alice",
+            CredentialType::Secret,
+            CredentialStatus::Active,
+        )
+        .await;
+        let mut credential = cf.credentials.find_by_id(&id).await.unwrap().unwrap();
+        credential.provider = CredentialProvider::new(provider);
+        cf.credentials.save(&credential).await.unwrap();
+        if !stored_value {
+            let path = &credential.secret_path;
+            let without_value =
+                HashMap::from([("username".to_string(), SensitiveString::new("alice"))]);
+            cf.store
+                .write(&path.effective_mount(), path.path(), without_value)
+                .await
+                .expect("store the secret");
+        }
+        let (binding, secret, auth, body) =
+            pro_binding_and_signed_push(&cf.fx, "failing-refresh").await;
+        let mut stored = cf
+            .fx
+            .repo
+            .find_by_id(&binding.id)
+            .await
+            .unwrap()
+            .expect("the binding");
+        stored.repo_url = SensitiveUrl::new(url);
+        stored.credential_binding_id = Some(id);
+        stored.complete_clone("0".repeat(40), 1);
+        let _ = stored.take_events();
+        cf.fx.repo.save(&stored).await.unwrap();
+
+        let res = cf
+            .fx
+            .service
+            .handle_webhook(&secret, &auth, Some("push"), body)
+            .await;
+
+        match res {
+            Err(GitRepoError::WebhookRejected(sentence)) if sentence == NO_WEBHOOKS_NOW => {}
+            other => failures.push(format!(
+                "{what}: expected the refusal \"{NO_WEBHOOKS_NOW}\", got {other:?}"
+            )),
+        }
+        let status = cf
+            .fx
+            .repo
+            .find_by_id(&binding.id)
+            .await
+            .unwrap()
+            .expect("the binding")
+            .status;
+        let kept = match &status {
+            GitRepoStatus::Failed { error } => match reason {
+                Some(reason) => error == reason,
+                None => !error.is_empty() && error != NO_WEBHOOKS_NOW,
+            },
+            _ => false,
+        };
+        if !kept {
+            failures.push(format!(
+                "{what}: the status does not keep the reason: {status:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// G2b: with no credential repository wired, a binding naming a credential
 /// keeps today's not-implemented refusal.
 #[tokio::test]
@@ -1703,6 +2359,83 @@ async fn clone_admits_the_callers_own_active_credential() {
         matches!(res, Err(GitRepoError::CloneFailed(_))),
         "the caller's own active credential was not admitted to the clone (the host does not resolve, so it fails there): {res:?}"
     );
+}
+
+/// An active GitHub credential of `OWNER`'s.
+async fn github_credential(cf: &CredentialFixture) -> CredentialBindingId {
+    let id = credential(
+        &cf.credentials,
+        &cf.store,
+        OWNER,
+        CredentialType::Secret,
+        CredentialStatus::Active,
+    )
+    .await;
+    let mut binding = cf.credentials.find_by_id(&id).await.unwrap().unwrap();
+    binding.provider = CredentialProvider::new("github");
+    cf.credentials.save(&binding).await.unwrap();
+    id
+}
+
+const GITHUB_ONLY: &str =
+    "A GitHub credential is used only for a repository on github.com; this repository is on another host.";
+
+/// A GitHub credential is admitted for a repository on github.com, and
+/// refused at create for one on another host, before anything is made.
+#[tokio::test]
+async fn create_admits_a_github_credential_only_for_a_repository_on_github_com() {
+    let cf = credential_fixture(None);
+    let github = github_credential(&cf).await;
+    let on = |url: &str| {
+        let mut cmd = create_command(github);
+        cmd.repo_url = aegis_orchestrator_core::domain::secrets::SensitiveUrl::new(url);
+        cmd
+    };
+    for url in [
+        "https://git.example.invalid/o/r.git",
+        "https://github.com.example.invalid/o/r.git",
+        "https://github.com@git.example.invalid/o/r.git",
+    ] {
+        let refused = cf.fx.service.create_binding(on(url)).await;
+        assert!(
+            matches!(&refused, Err(e) if e.to_string() == GITHUB_ONLY),
+            "{url}: {refused:?}"
+        );
+    }
+    let volumes = cf
+        .fx
+        .volume_repo
+        .find_by_tenant(TenantId::consumer())
+        .await
+        .unwrap();
+    assert!(volumes.is_empty(), "a refused create made a volume");
+    for url in ["https://github.com/o/r.git", "git@github.com:o/r.git"] {
+        let made = cf.fx.service.create_binding(on(url)).await;
+        assert!(
+            matches!(&made, Ok(b) if b.credential_binding_id == Some(github)),
+            "{url}: {made:?}"
+        );
+    }
+}
+
+/// A stored binding of another host naming a GitHub credential is refused
+/// at clone, and the host is not called.
+#[tokio::test]
+async fn a_clone_takes_a_github_credential_only_to_github_com() {
+    let cf = credential_fixture(None);
+    let github = github_credential(&cf).await;
+    let (url, _, requests) = basic_auth_recorder().await;
+    let mut binding = binding_naming(&cf.fx, github, false).await;
+    binding.repo_url = aegis_orchestrator_core::domain::secrets::SensitiveUrl::new(url);
+    cf.fx.repo.save(&binding).await.unwrap();
+
+    let refused = cf.fx.service.clone_repo(&binding.id).await;
+
+    assert!(
+        matches!(&refused, Err(e) if e.to_string() == GITHUB_ONLY),
+        "{refused:?}"
+    );
+    assert_eq!(*requests.lock().unwrap(), 0, "the host was called");
 }
 
 // ---------------------------------------------------------------------------

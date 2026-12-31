@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 
 use crate::application::file_operations_service::FileOperationsError;
 use crate::application::git_repo_service::{
-    GitRepoError, RepositoryActionAnswer, RepositoryActionError, LAND_IS_THE_WORKFLOWS,
-    RUN_HOLDS_NO_REPOSITORY,
+    GitRepoError, RepositoryActionAnswer, RepositoryActionError, RunRepositoryError,
+    LAND_IS_THE_WORKFLOWS, RUN_HOLDS_NO_REPOSITORY,
 };
 use crate::application::script_service::ScriptServiceError;
 use crate::application::tool_invocation_service::ToolInvocationResult;
@@ -186,9 +186,13 @@ impl IntoRefusal for GitRepoError {
             GitRepoError::UrlValidationFailed(_) | GitRepoError::SshHostKeys(_) => {
                 CallerAnswer::InvalidArguments(format!("Invalid tool arguments: {self}"))
             }
-            GitRepoError::CredentialNotYours | GitRepoError::LabelNotMountable(_) => {
+            GitRepoError::CredentialNotYours
+            | GitRepoError::GitHubCredentialElsewhere
+            | GitRepoError::CredentialInAnotherWorkspace
+            | GitRepoError::LabelNotMountable(_) => {
                 CallerAnswer::InvalidArguments(self.to_string())
             }
+            GitRepoError::NotUsableNow => CallerAnswer::Conflict(self.to_string()),
             // AEGIS ADR-136 G4a: a binding a run holds, in the run's words.
             GitRepoError::HeldByRun { .. } => CallerAnswer::Conflict(self.to_string()),
             // AEGIS ADR-136 G7c, G8a: a clean tree and a push the remote
@@ -509,11 +513,15 @@ impl ToolInvocationService {
     // Git operations (aegis.git.*)
     // ========================================================================
 
+    /// Clone a repository for the call's person. Inside a run a credential
+    /// is one the run's `contexts` chose for GitHub, checked before anything
+    /// is made; a call whose execution has no record is its person's own.
     pub(super) async fn invoke_aegis_git_clone(
         &self,
         args: &mut Value,
         caller: Option<&UserIdentity>,
         _scope: &crate::domain::iam::TenantScope,
+        execution_id: crate::domain::execution::ExecutionId,
     ) -> ToolResult {
         let svc = match &self.git_repo_service {
             Some(s) => s,
@@ -530,6 +538,26 @@ impl ToolInvocationService {
             .and_then(|v| v.as_str())
             .and_then(|s| uuid::Uuid::parse_str(s).ok())
             .map(crate::domain::credential::CredentialBindingId);
+        let credential_binding_id = match credential_binding_id {
+            None => None,
+            Some(named) => Some(match self.execution_record(execution_id).await? {
+                None => named,
+                Some(execution) => {
+                    let github = self
+                        .remote_tool_former_names
+                        .execution_contexts(execution.input.contexts())
+                        .server(crate::application::git_repo_service::GITHUB_PROVIDER);
+                    svc.credential_for_run_clone(named, &tenant_id, &owner, &github)
+                        .await
+                        .map_err(|e| match e {
+                            RunRepositoryError::Refused(sentence) => {
+                                SealSessionError::InvalidArguments(sentence)
+                            }
+                            RunRepositoryError::Failed(e) => e.into_refusal(),
+                        })?
+                }
+            }),
+        };
 
         let git_ref = args
             .get("git_ref")
@@ -1272,7 +1300,10 @@ fn step_sentence(e: &GitRepoError) -> Option<String> {
         | GitRepoError::NotABranch { .. }
         | GitRepoError::HeldByRun { .. }
         | GitRepoError::CredentialNotYours
+        | GitRepoError::GitHubCredentialElsewhere
+        | GitRepoError::CredentialInAnotherWorkspace
         | GitRepoError::BindingBusy(_)
+        | GitRepoError::NotUsableNow
         | GitRepoError::NotYetImplemented(_) => Some(e.to_string()),
         GitRepoError::GitFailed(text)
             if text.contains(crate::application::git_clone_executor::DIFF_TOO_LARGE) =>
@@ -2166,6 +2197,24 @@ mod tests {
         }
     }
 
+    /// A repository that is not used now is answered `CONFLICT` with its
+    /// sentence alone, and a workflow's repository step answers it too.
+    #[test]
+    fn a_repository_not_usable_now_is_answered_conflict_with_the_sentence() {
+        let sentence = "This repository cannot be used in this workspace now.";
+        assert_eq!(
+            step_sentence(&GitRepoError::NotUsableNow).as_deref(),
+            Some(sentence)
+        );
+        match GitRepoError::NotUsableNow.into_refusal() {
+            SealSessionError::Answered {
+                answer: CallerAnswer::Conflict(message),
+                ..
+            } => assert_eq!(message, sentence),
+            other => panic!("not answered CONFLICT with the sentence: {other:?}"),
+        }
+    }
+
     /// A git binding naming a credential that is not the caller's active
     /// one is answered `INVALID_ARGUMENTS` with the sentence alone (AEGIS
     /// ADR-136 G2a).
@@ -2181,6 +2230,28 @@ mod tests {
             ),
             other => panic!(
                 "a credential not the caller's was not answered INVALID_ARGUMENTS with the sentence: {other:?}"
+            ),
+        }
+    }
+
+    /// The caller's own credential of another workspace is answered the same
+    /// way, with the sentence that says to add it here too, and a workflow's
+    /// repository step answers that sentence (AEGIS ADR-136 G2, Update of
+    /// 2026-12-30).
+    #[test]
+    fn a_credential_of_another_workspace_is_answered_with_what_to_do() {
+        let sentence = "The credential named for this repository was added in another workspace. Add it in this workspace too to use it here.";
+        assert_eq!(
+            step_sentence(&GitRepoError::CredentialInAnotherWorkspace).as_deref(),
+            Some(sentence)
+        );
+        match GitRepoError::CredentialInAnotherWorkspace.into_refusal() {
+            SealSessionError::Answered {
+                answer: CallerAnswer::InvalidArguments(message),
+                ..
+            } => assert_eq!(message, sentence),
+            other => panic!(
+                "a credential of another workspace was not answered INVALID_ARGUMENTS with the sentence: {other:?}"
             ),
         }
     }

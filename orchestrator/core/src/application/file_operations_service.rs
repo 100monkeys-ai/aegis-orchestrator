@@ -639,12 +639,17 @@ impl FileOperationsService {
     /// Tenant isolation is enforced by the volume lookup: the call returns
     /// `Unauthorized` when the volume's `tenant_id` does not match the caller's,
     /// and `NotFound` when the volume does not exist or is non-persistent.
-    /// Path sanitization reuses the same `sanitize_and_resolve` pipeline as
-    /// every other read path.
+    /// The volume is read as `person`, the caller, and only when the caller
+    /// owns it (AEGIS ADR-079 SD2, DEC-79 CLAUSE-722; aegis-architecture
+    /// ITEM-309): a tenant may hold several people, a team's members among
+    /// them, and one person's volume is never another's to read. With no
+    /// person, nothing is read. Path sanitization reuses the same
+    /// `sanitize_and_resolve` pipeline as every other read path.
     pub async fn read_attachment_for_tenant(
         &self,
         volume_id: &VolumeId,
         tenant_id: &crate::domain::tenant::TenantId,
+        person: Option<&str>,
         path: &str,
     ) -> Result<FileContent, FileOperationsError> {
         use crate::domain::volume::VolumeOwnership;
@@ -664,11 +669,15 @@ impl FileOperationsService {
             return Err(FileOperationsError::Unauthorized);
         }
 
-        // Attachments live in persistent user volumes only.
+        // Attachments live in persistent user volumes only, and are read only
+        // by their owner (aegis-architecture ITEM-309).
         let owner = match &volume.ownership {
             VolumeOwnership::Persistent { owner } => owner.clone(),
             _ => return Err(FileOperationsError::Unauthorized),
         };
+        if person != Some(owner.as_str()) {
+            return Err(FileOperationsError::Unauthorized);
+        }
 
         // Delegate to the standard read_file path so sanitization and FSAL
         // semantics are identical to `aegis.file.read`. Tenant scoping flows

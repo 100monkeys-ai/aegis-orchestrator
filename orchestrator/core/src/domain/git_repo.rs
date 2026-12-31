@@ -1034,6 +1034,30 @@ pub fn same_repository(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether the repository at `url` is on github.com, by `https://` or
+/// `git@`. An address whose host could be read in two ways (a second `@`, or
+/// a `?`, `#`, `\` or space before its path) is on no known host.
+pub fn is_on_github_com(url: &str) -> bool {
+    let host = if let Some(rest) = url.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        let unclear = |c: char| {
+            matches!(c, '?' | '#' | '\\') || c.is_whitespace() || c.is_control()
+        };
+        if authority.contains(unclear) {
+            return false;
+        }
+        match authority.split_once('@') {
+            Some((_, host)) => host,
+            None => authority,
+        }
+    } else if let Some((host, _)) = url.strip_prefix("git@").and_then(|r| r.split_once(':')) {
+        host
+    } else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("github.com")
+}
+
 /// Whether `name` is a name git accepts for a branch (`refs/heads/<name>`).
 pub fn is_branch_name(name: &str) -> bool {
     !name.is_empty()
@@ -1293,6 +1317,33 @@ mod tests {
         let events = binding.take_events();
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], GitRepoEvent::CloneStarted { .. }));
+    }
+
+    #[test]
+    fn a_repository_on_github_com_is_told_by_its_whole_host() {
+        for url in [
+            "https://github.com/o/r.git",
+            "https://GitHub.com/o/r",
+            "https://x-access-token:Mk9@github.com/o/r.git",
+            "git@github.com:o/r.git",
+        ] {
+            assert!(is_on_github_com(url), "{url} is on github.com");
+        }
+        for url in [
+            "https://gitlab.com/o/r.git",
+            "https://github.com.example.test/o/r.git",
+            "https://example.test/github.com/r.git",
+            "https://github.com@example.test/o/r.git",
+            "https://a@example.test@github.com/o/r.git",
+            "https://example.test#@github.com/o/r.git",
+            "https://example.test?@github.com/o/r.git",
+            "https://example.test\\@github.com/o/r.git",
+            "https://github.com:8443/o/r.git",
+            "git@example.test:github.com/r.git",
+            "http://github.com/o/r.git",
+        ] {
+            assert!(!is_on_github_com(url), "{url} is not on github.com");
+        }
     }
 
     #[test]

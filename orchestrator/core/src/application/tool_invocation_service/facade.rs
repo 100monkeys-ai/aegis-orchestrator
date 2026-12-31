@@ -2355,6 +2355,23 @@ impl ToolInvocationService {
                 return Err(refusal);
             }
         }
+        // What a run starts or schedules names only connections that run
+        // chose, as its children do (Zaru ADR-0071 D3), before anything is
+        // held or asked.
+        if in_run {
+            if let Err(refusal) = self
+                .within_the_runs_choice(execution_id, &run_chain, &tool_name, &args)
+                .await
+            {
+                self.publish_invocation_failed(
+                    invocation_id,
+                    execution_id,
+                    *agent_id,
+                    refusal.to_string(),
+                );
+                return Err(refusal);
+            }
+        }
         // An agent or workflow saved with a profile names one of its
         // saver's own (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item
         // 4 (d)); a definition a tool saves is the tenant's, never
@@ -3424,6 +3441,55 @@ impl ToolInvocationService {
                 false,
             ),
         })
+    }
+
+    /// Refuse a call of a starting or schedule-writing tool made inside a
+    /// run when the `contexts` beside its input, or in it, name a binding
+    /// the run's own did not choose for that server (Zaru ADR-0071 D3), with
+    /// [`crate::application::execution::child_widens_sentence`]. A run on a
+    /// profile whose record holds no `contexts` is bounded by its profiles
+    /// alone, which are checked apart.
+    async fn within_the_runs_choice(
+        &self,
+        execution_id: crate::domain::execution::ExecutionId,
+        run_chain: &crate::domain::execution::ProfileChain,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<(), SealSessionError> {
+        use crate::domain::execution::{ExecutionContexts, CONTEXTS_INPUT_KEY};
+        if !STARTING_TOOLS.contains(&tool_name)
+            && !matches!(tool_name, "aegis.schedule.create" | "aegis.schedule.update")
+        {
+            return Ok(());
+        }
+        let named: Vec<&Value> = [
+            args.get(CONTEXTS_INPUT_KEY),
+            args.get("input")
+                .and_then(|input| input.get(CONTEXTS_INPUT_KEY)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if named.is_empty() {
+            return Ok(());
+        }
+        let Some(execution) = self.execution_record(execution_id).await? else {
+            return Ok(());
+        };
+        if !run_chain.is_empty() && execution.input.input.get(CONTEXTS_INPUT_KEY).is_none() {
+            return Ok(());
+        }
+        let names = &self.remote_tool_former_names;
+        let held = names.execution_contexts(execution.input.contexts());
+        for value in named {
+            let chosen = names.execution_contexts(ExecutionContexts::from_value(Some(value)));
+            if let Some((server, _)) = chosen.outside(&held).first() {
+                return Err(SealSessionError::InvalidArguments(
+                    crate::application::execution::child_widens_sentence(server),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The bindings every profile of `chain` holds, each read as
@@ -4837,7 +4903,7 @@ impl ToolInvocationService {
 
             // ── Git operations (aegis.git.*) ───────────────────────────
             "aegis.git.clone" => Some(
-                self.invoke_aegis_git_clone(args, caller_identity, tenant_scope)
+                self.invoke_aegis_git_clone(args, caller_identity, tenant_scope, execution_id)
                     .await,
             ),
             "aegis.git.commit" => Some(
@@ -4925,7 +4991,10 @@ impl ToolInvocationService {
                 match &self.file_operations_service {
                     Some(svc) => Some(
                         super::attachments::invoke_aegis_attachment_read_tool(
-                            svc, &tenant_id, args,
+                            svc,
+                            &tenant_id,
+                            caller_identity.map(|identity| identity.sub.as_str()),
+                            args,
                         )
                         .await,
                     ),

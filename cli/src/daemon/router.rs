@@ -32,14 +32,7 @@ use crate::daemon::handlers::billing::{
     list_invoices_handler, list_prices_handler, preview_tier_change_handler, update_seats_handler,
 };
 use crate::daemon::handlers::billing_time_limit::within_time_limit;
-use crate::daemon::handlers::canvas::{
-    create_session_handler as canvas_create_session_handler,
-    get_session_handler as canvas_get_session_handler,
-    list_sessions_handler as canvas_list_sessions_handler,
-    stream_session_events_handler as canvas_stream_events_handler,
-    terminate_session_handler as canvas_terminate_session_handler,
-    update_session_handler as canvas_update_session_handler,
-};
+use crate::daemon::handlers::canvas::{canvas_router, CanvasState};
 use crate::daemon::handlers::cluster::{
     cluster_metrics_handler, cluster_nodes_handler, cluster_overview_handler,
     cluster_status_handler,
@@ -68,9 +61,7 @@ use crate::daemon::handlers::executions::{
     get_execution_handler, list_executions_handler, stream_events_handler,
 };
 use crate::daemon::handlers::git_repo::{
-    commit_git_repo, create_git_repo, delete_git_repo, diff_git_repo, get_git_repo,
-    git_webhook_router, list_git_repos, push_git_repo, refresh_git_repo, update_git_repo,
-    GitWebhookReceiver, GitWebhookState,
+    git_repos_router, git_webhook_router, GitReposState, GitWebhookReceiver, GitWebhookState,
 };
 use crate::daemon::handlers::health::{health_handler, readiness_handler};
 use crate::daemon::handlers::identity::{
@@ -99,7 +90,7 @@ use crate::daemon::handlers::tool_approvals::{tool_approvals_router, ToolApprova
 use crate::daemon::handlers::vault_client_secrets::{
     vault_client_secrets_router, VaultClientSecretsState,
 };
-use crate::daemon::handlers::volumes;
+use crate::daemon::handlers::volumes::{volumes_router, VolumesState};
 use crate::daemon::handlers::workflow_executions::{
     cancel_workflow_execution_handler, download_run_artifact_handler,
     get_workflow_execution_handler, get_workflow_logs_handler, list_run_artifacts_handler,
@@ -320,73 +311,12 @@ pub(crate) fn create_router(
         )
         // BC-11 Secrets admin (ADR-034)
         .route("/v1/secrets/{path}", get(get_secret_handler))
-        // User volume management (Gap 079)
-        // Note: /v1/volumes/quota MUST be registered before /v1/volumes/{id} to avoid
-        // axum routing ambiguity — "quota" would otherwise be matched as an id segment.
-        .route(
-            "/v1/volumes",
-            post(volumes::create_volume).get(volumes::list_volumes),
-        )
-        .route("/v1/volumes/quota", get(volumes::get_quota))
-        .route(
-            "/v1/volumes/{id}",
-            get(volumes::get_volume)
-                .patch(volumes::rename_volume)
-                .delete(volumes::delete_volume),
-        )
-        .route(
-            "/v1/volumes/{id}/files",
-            get(volumes::list_files).delete(volumes::delete_path),
-        )
-        .route(
-            "/v1/volumes/{id}/files/download",
-            get(volumes::download_file),
-        )
-        .route("/v1/volumes/{id}/files/zip", get(volumes::download_folder))
-        .route("/v1/volumes/{id}/files/stat", get(volumes::stat_file))
-        .route("/v1/volumes/{id}/files/upload", post(volumes::upload_file))
-        .route(
-            "/v1/volumes/{id}/files/upload/pieces",
-            post(volumes::upload_piece).delete(volumes::abandon_upload),
-        )
-        .route("/v1/volumes/{id}/files/mkdir", post(volumes::mkdir))
-        .route("/v1/volumes/{id}/files/move", post(volumes::move_path))
-        // BC-7 Git Repository Bindings (ADR-081 Waves A2 / A3)
-        .route("/v1/storage/git", post(create_git_repo).get(list_git_repos))
-        .route(
-            "/v1/storage/git/{id}",
-            get(get_git_repo)
-                .patch(update_git_repo)
-                .delete(delete_git_repo),
-        )
-        .route("/v1/storage/git/{id}/refresh", post(refresh_git_repo))
-        // BC-7 Canvas git-write (ADR-106 Wave B2) — commit / push / diff
-        .route("/v1/storage/git/{id}/commit", post(commit_git_repo))
-        .route("/v1/storage/git/{id}/push", post(push_git_repo))
-        .route("/v1/storage/git/{id}/diff", get(diff_git_repo))
         // BC-7 Script persistence (ADR-110 §D7) — saved TypeScript
         // programs for Live Mode / Code Mode client-side execution.
         .route("/v1/scripts", post(create_script).get(list_scripts))
         .route(
             "/v1/scripts/{id}",
             get(get_script).put(update_script).delete(delete_script),
-        )
-        // BC-7 Vibe-Code Canvas sessions (ADR-106, Wave C2). SSE must be
-        // registered before the `{id}` catch-all so axum does not match the
-        // literal `events` segment as a session id.
-        .route(
-            "/v1/canvas/sessions",
-            post(canvas_create_session_handler).get(canvas_list_sessions_handler),
-        )
-        .route(
-            "/v1/canvas/sessions/{id}/events",
-            get(canvas_stream_events_handler),
-        )
-        .route(
-            "/v1/canvas/sessions/{id}",
-            get(canvas_get_session_handler)
-                .patch(canvas_update_session_handler)
-                .delete(canvas_terminate_session_handler),
         )
         // Colony management (BC-12 / ADR-111): team CRUD, membership, invitations
         .route("/v1/colony/teams", get(list_teams).post(create_team))
@@ -441,6 +371,17 @@ pub(crate) fn create_router(
         ),
     );
 
+    // User volumes and their files (Gap 079), and BC-7 Vibe-Code Canvas
+    // sessions (ADR-106, Wave C2).
+    let router = router.merge(volumes_router(VolumesState {
+        user_volume_service: app_state.user_volume_service.clone(),
+        file_operations_service: app_state.file_operations_service.clone(),
+    }));
+    let router = router.merge(canvas_router(CanvasState {
+        service: app_state.canvas_service.clone(),
+        event_bus: app_state.event_bus.clone(),
+    }));
+
     // Admin rate-limit override management (ADR-072, ADR-073 §9). Mounted as
     // its own sub-router over the narrow `RateLimitOverrideStore` port so the
     // operator-only gate in `handlers::admin` is exercised through the real
@@ -457,6 +398,13 @@ pub(crate) fn create_router(
     let router = router.merge(crate::daemon::handlers::billing::customer_payments::routes(
         &app_state,
     ));
+
+    // BC-7 git repository bindings (ADR-081 Waves A2 / A3) and the Canvas's
+    // commit, push and diff (ADR-106 Wave B2), over their own narrow state so
+    // their tests drive every route through the real middleware stack.
+    let router = router.merge(git_repos_router(GitReposState {
+        service: app_state.git_repo_service.clone(),
+    }));
 
     // BC-7 Git webhook (ADR-081 Wave A3) — HMAC-authenticated, exempt from
     // Keycloak JWT via EXEMPT_PATH_PREFIXES ("/v1/webhooks"). Mounted as its
@@ -909,6 +857,25 @@ mod tests {
         );
     }
 
+    /// The volume routes and the canvas routes are served by the daemon,
+    /// each once: `create_router` merges the router that holds them all and
+    /// routes none of them itself (axum refuses a route added twice when the
+    /// daemon starts).
+    #[test]
+    fn the_volume_and_canvas_routes_are_merged_into_the_daemon_router_once() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        for merged in [
+            "router.merge(volumes_router(VolumesState {",
+            "router.merge(canvas_router(CanvasState {",
+        ] {
+            assert_eq!(src.matches(merged).count(), 1, "{merged}");
+        }
+        for path in ["\"/v1/volumes", "\"/v1/canvas"] {
+            assert!(!src.contains(path), "{path} is routed beside its router");
+        }
+    }
+
     /// AEGIS ADR-169 D2, Update of 2026-12-19 on where the grants live,
     /// item 5: an operator narrows an any_public_host grant by deleting its
     /// row, and lists them. The grants' routes are mounted on the daemon.
@@ -919,6 +886,26 @@ mod tests {
         assert!(
             src.contains("network_grants::admin_network_grants_router("),
             "the any-public-host grants are not routed"
+        );
+    }
+
+    /// The repository routes are served by the daemon, once:
+    /// `create_router` merges `git_repos_router`, which holds them all, and
+    /// routes none of them itself (axum refuses a route added twice when
+    /// the daemon starts).
+    #[test]
+    fn the_repository_routes_are_merged_into_the_daemon_router_once() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert_eq!(
+            src.matches("router.merge(git_repos_router(GitReposState {")
+                .count(),
+            1,
+            "the repository routes are not merged into the daemon router once"
+        );
+        assert!(
+            !src.contains("\"/v1/storage/git"),
+            "a repository route is routed beside git_repos_router"
         );
     }
 

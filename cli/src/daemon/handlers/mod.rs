@@ -53,6 +53,8 @@ pub(crate) mod volumes;
 pub(crate) mod webhook_sources;
 pub(crate) mod workflow_executions;
 pub(crate) mod workflow_gates;
+#[cfg(test)]
+pub(crate) mod workspace_test_support;
 pub(crate) mod workflows;
 pub(crate) mod workspace_secrets;
 
@@ -107,7 +109,7 @@ pub(crate) fn zaru_tier_of(identity: &UserIdentity) -> ZaruTier {
     aegis_orchestrator_core::application::git_repo_service::zaru_tier_of(Some(identity))
 }
 
-/// The tenant a workflow request acts in: the active team workspace when the
+/// The tenant a request acts in: the active team workspace when the
 /// request named one (`X-Tenant-Id`), which the tenant middleware admits only
 /// for a team the caller is an active member of (ADR-111), otherwise the
 /// caller's own tenant, exactly as [`tenant_id_from_identity`] gives it.

@@ -4259,6 +4259,20 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             event_bus.clone(),
         )
         .with_credential_repo(credential_repo)
+        // A repository in a team's workspace is used while the team is
+        // active and the repository's person is a member, read each time.
+        .with_team_members(
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                    pool.clone(),
+                ),
+            ),
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(
+                    pool.clone(),
+                ),
+            ),
+        )
         // A webhook reads its binding owner's tier from the database when
         // it arrives (ADR-081 SD6; aegis-architecture ITEM-98).
         .with_person_tiers(daemon_person_tiers(pool));
@@ -7292,6 +7306,39 @@ models:
             ));
         }
         assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
+    /// The daemon gives the git repository service the stores of teams and of
+    /// their members, without which it uses no repository in a team's
+    /// workspace. Read from its own source, as the listener's wiring below
+    /// is; what the service does with them is proved in core by
+    /// `use_in_a_team`.
+    #[test]
+    fn the_daemon_gives_the_git_repository_service_the_teams_and_their_members() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        let built = &body[body
+            .find("application::git_repo_service::GitRepoService::new(")
+            .expect("the daemon builds the git repository service")..];
+        let built = &built[..built
+            .find("service.shared()")
+            .expect("the daemon shares the git repository service")];
+        // Without white space, so a reformatting does not change it.
+        let built: String = built.split_whitespace().collect();
+        for wiring in [
+            ".with_team_members(Arc::new(aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(pool.clone()",
+            "PgMembershipRepository::new(pool.clone()",
+        ] {
+            assert_eq!(
+                built.matches(wiring).count(),
+                1,
+                "the git repository service is not given its teams and members once: {wiring}"
+            );
+        }
     }
 
     /// AEGIS ADR-147 Update execution-token-2026-10-17 X4: the daemon gives

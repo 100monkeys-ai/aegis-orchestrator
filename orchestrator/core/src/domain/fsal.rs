@@ -940,11 +940,7 @@ impl AegisFSAL {
             });
         }
 
-        match &volume.status {
-            VolumeStatus::Available | VolumeStatus::Attached => {}
-            _ => return Err(FsalError::VolumeNotAttached(*volume_id)),
-        }
-
+        // The owner before the status, which is the owner's to know.
         match &volume.ownership {
             crate::domain::volume::VolumeOwnership::Persistent { owner } if owner == user_id => {}
             _ => {
@@ -953,6 +949,11 @@ impl AegisFSAL {
                     volume_id: *volume_id,
                 })
             }
+        }
+
+        match &volume.status {
+            VolumeStatus::Available | VolumeStatus::Attached => {}
+            _ => return Err(FsalError::VolumeNotAttached(*volume_id)),
         }
 
         Ok(volume)

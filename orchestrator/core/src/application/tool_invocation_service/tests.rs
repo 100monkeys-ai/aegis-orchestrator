@@ -5770,6 +5770,122 @@ async fn agent_generate_seal_invoke_carries_attachments_into_execution_input() {
     assert_eq!(captured.attachments[0].path, "/uploads/spec.md");
 }
 
+/// The file `upload.txt` in a volume of `u-owner`'s in the tenant of a team:
+/// the team, the volume and the file service over it.
+async fn attachment_in_a_team() -> (
+    TenantId,
+    crate::domain::volume::VolumeId,
+    Arc<crate::application::file_operations_service::FileOperationsService>,
+) {
+    use crate::domain::volume::{StorageClass, Volume, VolumeBackend, VolumeOwnership};
+    use crate::infrastructure::repositories::{
+        InMemoryAgentRepository, InMemoryExecutionRepository,
+    };
+
+    let team = TenantId::new("t-team").unwrap();
+    let (fsal, _registry, storage_root) = test_fsal_deps();
+    let mut volume = Volume::new(
+        "chat-attachments".to_string(),
+        team.clone(),
+        StorageClass::persistent(),
+        VolumeBackend::HostPath {
+            path: "/hosts/owner-files".into(),
+        },
+        1024 * 1024,
+        VolumeOwnership::persistent("u-owner"),
+    )
+    .unwrap();
+    volume.mark_available().unwrap();
+    fsal.volume_repository().save(&volume).await.unwrap();
+    let dir = storage_root.join("hosts/owner-files");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("upload.txt"), "the owner's words").unwrap();
+
+    let files = Arc::new(
+        crate::application::file_operations_service::FileOperationsService::new(
+            fsal,
+            Arc::new(InMemoryExecutionRepository::new()),
+            Arc::new(InMemoryAgentRepository::new()),
+        ),
+    );
+    (team, volume.id, files)
+}
+
+/// In a team's tenant `aegis.attachment.read` reads an attachment for its
+/// owner. To another member, and with no person, it is answered as one in a
+/// volume that does not exist.
+#[tokio::test]
+async fn an_attachment_in_a_team_is_read_by_its_owner() {
+    let (team, volume, files) = attachment_in_a_team().await;
+    let unknown = crate::domain::volume::VolumeId::new();
+    let read = |person: Option<&'static str>, id: crate::domain::volume::VolumeId| {
+        let (team, files) = (team.clone(), files.clone());
+        async move {
+            let args = serde_json::json!({ "volume_id": id.to_string(), "path": "upload.txt" });
+            let answered = super::attachments::invoke_aegis_attachment_read_tool(
+                &files, &team, person, &args,
+            )
+            .await
+            .expect("answered");
+            let ToolInvocationResult::Direct(answer) = answered else {
+                panic!("expected a direct answer");
+            };
+            answer
+        }
+    };
+
+    let own = read(Some("u-owner"), volume).await;
+    assert_eq!(own["content"], "the owner's words", "{own}");
+    for person in [Some("u-other"), None] {
+        let named = read(person, volume).await.to_string();
+        let none = read(person, unknown).await.to_string();
+        assert_eq!(
+            named.replace(&volume.to_string(), "<id>"),
+            none.replace(&unknown.to_string(), "<id>"),
+            "asked by {person:?}"
+        );
+    }
+}
+
+/// A turn's own read of an attachment goes by its owner as the tool's does,
+/// and the sentence its note carries is the one for a volume that does not
+/// exist.
+#[tokio::test]
+async fn a_turn_reads_an_attachment_in_a_team_for_its_owner() {
+    let (team, volume, files) = attachment_in_a_team().await;
+    let unknown = crate::domain::volume::VolumeId::new();
+    let (service, _captured) = build_attachments_capturing_service("reader", AgentId::new());
+    let service = service.with_file_operations_service(files);
+    let attachment = |volume_id| crate::domain::execution::AttachmentRef {
+        volume_id,
+        path: "upload.txt".to_string(),
+        name: "upload.txt".to_string(),
+        mime_type: "text/plain".to_string(),
+        size: 17,
+        sha256: None,
+    };
+
+    let own = service
+        .read_turn_attachment(&team, Some("u-owner"), &attachment(volume))
+        .await;
+    assert_eq!(own.unwrap(), b"the owner's words");
+    for person in [Some("u-other"), None] {
+        let named = service
+            .read_turn_attachment(&team, person, &attachment(volume))
+            .await
+            .expect_err("another person's attachment is not read");
+        let none = service
+            .read_turn_attachment(&team, person, &attachment(unknown))
+            .await
+            .expect_err("there is no such volume");
+        assert_eq!(
+            named.replace(&volume.to_string(), "<id>"),
+            none.replace(&unknown.to_string(), "<id>"),
+            "asked by {person:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn task_execute_seal_invoke_rejects_malformed_attachments() {
     let agent_id = AgentId::new();

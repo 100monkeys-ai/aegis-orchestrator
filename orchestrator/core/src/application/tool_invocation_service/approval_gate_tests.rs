@@ -2282,6 +2282,55 @@ mod profiles {
         );
     }
 
+    /// Zaru ADR-0071 D3 for a start an agent makes with a tool: inside a run
+    /// it names only connections that run chose, or none, beside its input
+    /// or in it; naming another is refused and nothing starts.
+    #[tokio::test]
+    async fn a_start_inside_a_run_names_only_connections_the_run_chose() {
+        let h = profile_harness(&["mail.*"]).await;
+        let other = "5a6b1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e";
+        let start = |extra: Value| {
+            let mut args = json!({ "agent_id": h.target_agent, "input": { "note": "x" } });
+            if let (Value::Object(args), Value::Object(extra)) = (&mut args, extra) {
+                args.extend(extra);
+            }
+            args
+        };
+        let mut complaints = Vec::new();
+        for (server, extra) in [
+            ("imap", json!({ "contexts": { "imap": other } })),
+            ("imap", json!({ "contexts": { "imap": [MAILBOX, other] } })),
+            ("github", json!({ "contexts": { "github": other } })),
+            (
+                "github",
+                json!({ "input": { "contexts": { "github": other } } }),
+            ),
+        ] {
+            let refused = h
+                .call(h.raw, "aegis.task.execute", start(extra.clone()))
+                .await;
+            if outcome(&refused) != crate::application::execution::child_widens_sentence(server) {
+                complaints.push(format!("{extra} answered {}", outcome(&refused)));
+            }
+        }
+        if !h.started.lock().unwrap().is_empty() {
+            complaints.push("a start naming a connection the run did not choose ran".to_string());
+        }
+        for extra in [
+            json!({}),
+            json!({ "contexts": { "imap": MAILBOX } }),
+            json!({ "contexts": { "imap": null, "github": null } }),
+        ] {
+            let started = h
+                .call(h.raw, "aegis.task.execute", start(extra.clone()))
+                .await;
+            if outcome(&started) != "\"started\"" {
+                complaints.push(format!("{extra} answered {}", outcome(&started)));
+            }
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
     /// D7: the tools a run or a conversation on a profile is offered are
     /// only those the profile admits.
     #[tokio::test]

@@ -174,7 +174,9 @@ impl FileOperationsService {
         }
     }
 
-    /// Give up an upload: what has arrived of it is deleted.
+    /// Give up an upload: what has arrived of it is deleted. One of which
+    /// nothing is there is given up already; a volume that is not there, or
+    /// not `owner`'s, is refused.
     pub async fn abandon_upload(
         &self,
         volume_id: &VolumeId,
@@ -183,6 +185,9 @@ impl FileOperationsService {
         path: &str,
         upload_id: Uuid,
     ) -> Result<(), FileOperationsError> {
+        self.fsal
+            .authorize_for_user(tenant_id, owner, volume_id)
+            .await?;
         let gathering = gathering_path(&self.sanitize(path)?, upload_id);
         match self
             .delete_path(volume_id, tenant_id, owner, &gathering)

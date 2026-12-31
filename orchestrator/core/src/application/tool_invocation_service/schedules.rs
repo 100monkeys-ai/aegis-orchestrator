@@ -681,6 +681,63 @@ mod tests {
         );
     }
 
+    /// A schedule made or changed inside a run names only connections that
+    /// run chose (Zaru ADR-0071 D3): naming another is refused, and nothing
+    /// is made or changed. A person's own call names any of theirs.
+    #[tokio::test]
+    async fn a_schedule_made_or_changed_in_a_run_names_only_connections_the_run_chose() {
+        let (h, schedules) = with_schedules().await;
+        let conversation = h.session_for(ExecutionId::new()).await;
+        let agent_run = h.session_for(h.execution).await;
+        let contexts = json!({ "imap": BINDING });
+        let made = h
+            .route_tool(
+                &conversation,
+                "aegis.schedule.create",
+                draft(json!({ "contexts": contexts })),
+                None,
+            )
+            .await
+            .expect("a person's own create answers");
+        let id = made["schedule"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no schedule made: {made}"))
+            .to_string();
+
+        let other = json!({ "imap": OTHER_BINDING });
+        let sentence = crate::application::execution::child_widens_sentence("imap");
+        for (tool, args) in [
+            (
+                "aegis.schedule.create",
+                draft(json!({ "name": "Another", "contexts": other })),
+            ),
+            (
+                "aegis.schedule.create",
+                draft(json!({ "name": "Another", "input": { "contexts": other } })),
+            ),
+            (
+                "aegis.schedule.update",
+                json!({ "schedule_id": id, "contexts": other }),
+            ),
+        ] {
+            let refused = h.route_tool(&agent_run, tool, args.clone(), None).await;
+            assert!(
+                matches!(&refused, Err(SealSessionError::InvalidArguments(m)) if *m == sentence),
+                "{tool} {args} in a run that chose nothing was not refused: {refused:?}"
+            );
+        }
+        let listed = h
+            .route_tool(&conversation, "aegis.schedule.list", json!({}), None)
+            .await
+            .expect("list answers");
+        assert_eq!(listed["count"], json!(1), "a refused create made one");
+        assert_eq!(
+            stored(&schedules, &id).await.contexts,
+            Some(contexts),
+            "the refused update changed the schedule"
+        );
+    }
+
     /// Every profile, its list naming `aegis.schedule.create` and
     /// `aegis.schedule.update`.
     struct RunProfile;

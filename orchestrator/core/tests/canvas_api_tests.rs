@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use aegis_orchestrator_core::application::canvas_service::{
     CanvasError, CanvasService, CreateCanvasSessionCommand, StandardCanvasService,
+    UpdateCanvasSessionCommand,
 };
 use aegis_orchestrator_core::application::volume_manager::VolumeService;
 use aegis_orchestrator_core::domain::canvas::{
@@ -44,12 +45,35 @@ use chrono::Utc;
 // In-memory repositories and volume service (test harness)
 // ============================================================================
 
+/// The owner of each volume ever made. A deleted volume keeps its owner, as
+/// its row does in the database.
+type Owners = Arc<RwLock<HashMap<VolumeId, String>>>;
+
 /// Trivial in-memory [`CanvasSessionRepository`] — the production impl is a
 /// Postgres-backed one; the service is repository-agnostic so this is
-/// faithful to the real code path.
-#[derive(Default, Clone)]
+/// faithful to the real code path. A session's owner is its workspace
+/// volume's.
+#[derive(Clone)]
 struct InMemoryCanvasRepo {
     sessions: Arc<RwLock<HashMap<CanvasSessionId, CanvasSession>>>,
+    owners: Owners,
+}
+
+impl InMemoryCanvasRepo {
+    fn over(volumes: &RecordingVolumeService) -> Self {
+        Self {
+            sessions: Arc::default(),
+            owners: volumes.owners.clone(),
+        }
+    }
+
+    fn is_owned(&self, session: &CanvasSession, tenant_id: &TenantId, owner: &str) -> bool {
+        let owners = self.owners.read().unwrap();
+        &session.tenant_id == tenant_id
+            && owners
+                .get(&session.workspace_volume_id)
+                .is_some_and(|o| o == owner)
+    }
 }
 
 #[async_trait]
@@ -82,9 +106,20 @@ impl CanvasSessionRepository for InMemoryCanvasRepo {
             .cloned())
     }
 
+    async fn find_owned(
+        &self,
+        id: &CanvasSessionId,
+        tenant_id: &TenantId,
+        owner: &str,
+    ) -> Result<Option<CanvasSession>, RepositoryError> {
+        let session = self.sessions.read().unwrap().get(id).cloned();
+        Ok(session.filter(|s| self.is_owned(s, tenant_id, owner)))
+    }
+
     async fn find_by_owner(
         &self,
         tenant_id: &TenantId,
+        owner: &str,
         include_archived: bool,
     ) -> Result<Vec<CanvasSession>, RepositoryError> {
         Ok(self
@@ -92,7 +127,7 @@ impl CanvasSessionRepository for InMemoryCanvasRepo {
             .read()
             .unwrap()
             .values()
-            .filter(|s| &s.tenant_id == tenant_id && (include_archived || !s.archived))
+            .filter(|s| self.is_owned(s, tenant_id, owner) && (include_archived || !s.archived))
             .cloned()
             .collect())
     }
@@ -215,6 +250,7 @@ impl GitRepoBindingRepository for InMemoryGitRepoRepo {
 #[derive(Default)]
 struct RecordingVolumeService {
     volumes: Arc<RwLock<HashMap<VolumeId, Volume>>>,
+    owners: Owners,
     create_log: Mutex<Vec<(String, StorageClass, VolumeOwnership)>>,
     delete_log: Mutex<Vec<VolumeId>>,
 }
@@ -226,6 +262,40 @@ impl RecordingVolumeService {
 
     fn deleted(&self) -> Vec<VolumeId> {
         self.delete_log.lock().unwrap().clone()
+    }
+
+    /// Stores a volume that is there already, outside the create log.
+    fn store(
+        &self,
+        id: VolumeId,
+        name: String,
+        tenant_id: TenantId,
+        storage_class: StorageClass,
+        size_limit_mb: u64,
+        ownership: VolumeOwnership,
+    ) {
+        if let VolumeOwnership::Persistent { owner } = &ownership {
+            self.owners.write().unwrap().insert(id, owner.clone());
+        }
+        let volume = Volume {
+            id,
+            name,
+            tenant_id,
+            storage_class,
+            backend: VolumeBackend::SeaweedFS {
+                filer_endpoint: FilerEndpoint::new("http://localhost:8888").unwrap(),
+                remote_path: format!("/aegis/volumes/{id}"),
+            },
+            size_limit_bytes: size_limit_mb * 1024 * 1024,
+            status: VolumeStatus::Available,
+            ownership,
+            created_at: Utc::now(),
+            attached_at: None,
+            detached_at: None,
+            expires_at: None,
+            host_node_id: None,
+        };
+        self.volumes.write().unwrap().insert(id, volume);
     }
 }
 
@@ -245,26 +315,7 @@ impl VolumeService for RecordingVolumeService {
             ownership.clone(),
         ));
         let id = VolumeId::new();
-        let filer = FilerEndpoint::new("http://localhost:8888")?;
-        let volume = Volume {
-            id,
-            name,
-            tenant_id,
-            storage_class,
-            backend: VolumeBackend::SeaweedFS {
-                filer_endpoint: filer,
-                remote_path: format!("/aegis/volumes/{id}"),
-            },
-            size_limit_bytes: size_limit_mb * 1024 * 1024,
-            status: VolumeStatus::Available,
-            ownership,
-            created_at: Utc::now(),
-            attached_at: None,
-            detached_at: None,
-            expires_at: None,
-            host_node_id: None,
-        };
-        self.volumes.write().unwrap().insert(id, volume);
+        self.store(id, name, tenant_id, storage_class, size_limit_mb, ownership);
         Ok(id)
     }
 
@@ -369,9 +420,24 @@ struct Harness {
     event_bus: Arc<EventBus>,
 }
 
+impl Harness {
+    /// A repository of `owner`'s, with the volume it is kept on.
+    fn insert_binding(&self, binding: GitRepoBinding, owner: &str) {
+        self.volumes.store(
+            binding.volume_id,
+            format!("git-{}", binding.label),
+            binding.tenant_id.clone(),
+            StorageClass::persistent(),
+            1,
+            VolumeOwnership::persistent(owner),
+        );
+        self.git_repos.insert(binding);
+    }
+}
+
 fn build_harness() -> Harness {
-    let sessions = InMemoryCanvasRepo::default();
     let volumes = Arc::new(RecordingVolumeService::default());
+    let sessions = InMemoryCanvasRepo::over(&volumes);
     let git_repos = InMemoryGitRepoRepo::default();
     let event_bus = Arc::new(EventBus::new(128));
     let service = StandardCanvasService::new(
@@ -491,7 +557,7 @@ async fn create_session_git_linked_rejects_non_ready_binding() {
     );
     let _ = binding.take_events();
     let binding_id = binding.id;
-    h.git_repos.insert(binding);
+    h.insert_binding(binding, "user-1");
 
     let cmd = CreateCanvasSessionCommand {
         tenant_id: tenant,
@@ -518,7 +584,7 @@ async fn create_session_git_linked_rejects_wrong_tenant() {
     // Seed a binding owned by a different tenant.
     let binding = ready_git_binding(foreign_tenant);
     let binding_id = binding.id;
-    h.git_repos.insert(binding);
+    h.insert_binding(binding, "alice");
 
     let cmd = CreateCanvasSessionCommand {
         tenant_id: caller_tenant,
@@ -544,7 +610,7 @@ async fn create_session_git_linked_enterprise_succeeds() {
     let binding = ready_git_binding(tenant.clone());
     let binding_id = binding.id;
     let expected_volume = binding.volume_id;
-    h.git_repos.insert(binding);
+    h.insert_binding(binding, "user-1");
 
     let cmd = CreateCanvasSessionCommand {
         tenant_id: tenant,
@@ -579,7 +645,7 @@ async fn create_session_git_linked_pro_tier_succeeds() {
     let binding = ready_git_binding(tenant.clone());
     let binding_id = binding.id;
     let expected_volume = binding.volume_id;
-    h.git_repos.insert(binding);
+    h.insert_binding(binding, "user-1");
 
     let cmd = CreateCanvasSessionCommand {
         tenant_id: tenant,
@@ -639,30 +705,34 @@ async fn list_sessions_returns_only_callers_tenant() {
         .await
         .unwrap();
 
-    let alice_sessions = h.service.list_sessions(&tenant_a, false).await.unwrap();
+    let alice_sessions = h
+        .service
+        .list_sessions(&tenant_a, "alice", false)
+        .await
+        .unwrap();
     assert_eq!(alice_sessions.len(), 2);
     assert!(alice_sessions.iter().all(|s| s.tenant_id == tenant_a));
 
-    let bob_sessions = h.service.list_sessions(&tenant_b, false).await.unwrap();
+    let bob_sessions = h
+        .service
+        .list_sessions(&tenant_b, "bob", false)
+        .await
+        .unwrap();
     assert_eq!(bob_sessions.len(), 1);
     assert_eq!(bob_sessions[0].tenant_id, tenant_b);
 }
 
-/// Audit 002 §4.37.12 regression — `list_sessions` is tenant-scoped, not
-/// owner-scoped. The old API took an `owner: &str` parameter that the
-/// implementation discarded, which made the contract misleading and
-/// invited callers to assume per-user filtering. Drop the parameter
-/// entirely and pin the documented intent: sessions created with
-/// different `owner` strings inside the same tenant MUST all appear in
-/// the list (tenant-wide teams legitimately share sessions across seats
-/// per ADR-106 / ADR-097).
+/// In one tenant each person's list holds the sessions they opened, as their
+/// volumes and repositories are their own.
 #[tokio::test]
-async fn list_sessions_is_tenant_scoped_not_owner_scoped() {
+async fn list_sessions_holds_the_persons_own_in_a_shared_tenant() {
     let h = build_harness();
     let team_tenant = TenantId::new("t-team".to_string()).unwrap();
 
+    let mut opened = HashMap::new();
     for owner in ["alice", "bob", "carol"] {
-        h.service
+        let session = h
+            .service
             .create_session(CreateCanvasSessionCommand {
                 tenant_id: team_tenant.clone(),
                 owner: owner.to_string(),
@@ -673,16 +743,112 @@ async fn list_sessions_is_tenant_scoped_not_owner_scoped() {
             })
             .await
             .unwrap();
+        opened.insert(owner, session.id);
     }
 
-    let listed = h.service.list_sessions(&team_tenant, false).await.unwrap();
-    assert_eq!(
-        listed.len(),
-        3,
-        "tenant-wide list MUST surface sessions created by every owner in the tenant; \
-         got {} expected 3",
-        listed.len()
+    for (owner, id) in opened {
+        let listed = h
+            .service
+            .list_sessions(&team_tenant, owner, false)
+            .await
+            .unwrap();
+        let ids: Vec<CanvasSessionId> = listed.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [id], "{owner}'s list");
+    }
+}
+
+/// In a shared tenant a session is read, renamed and ended by the person who
+/// opened it; to anybody else it does not exist. Once ended it is still
+/// theirs to read, although its volume is gone.
+#[tokio::test]
+async fn a_session_in_a_shared_tenant_is_its_owners() {
+    let h = build_harness();
+    let team_tenant = TenantId::new("t-team".to_string()).unwrap();
+    let session = h
+        .service
+        .create_session(CreateCanvasSessionCommand {
+            tenant_id: team_tenant.clone(),
+            owner: "alice".to_string(),
+            tier: ZaruTier::Enterprise,
+            conversation_id: ConversationId::new(),
+            workspace_mode: WorkspaceMode::Ephemeral,
+            name: Some("hers".to_string()),
+        })
+        .await
+        .unwrap();
+    let renamed_by = |owner: &str| UpdateCanvasSessionCommand {
+        session_id: session.id,
+        tenant_id: team_tenant.clone(),
+        owner: owner.to_string(),
+        name: Some(Some(format!("renamed by {owner}"))),
+        archived: None,
+    };
+
+    let read = h
+        .service
+        .get_session(&session.id, &team_tenant, "bob")
+        .await;
+    assert!(matches!(read, Err(CanvasError::NotFound(_))), "{read:?}");
+    let renamed = h.service.update_session(renamed_by("bob")).await;
+    assert!(
+        matches!(renamed, Err(CanvasError::NotFound(_))),
+        "{renamed:?}"
     );
+    let ended = h
+        .service
+        .terminate_session(&session.id, &team_tenant, "bob")
+        .await;
+    assert!(matches!(ended, Err(CanvasError::NotFound(_))), "{ended:?}");
+    let kept = h.sessions.find_by_id(&session.id).await.unwrap().unwrap();
+    assert_eq!(kept.name.as_deref(), Some("hers"));
+    assert_ne!(kept.status, CanvasSessionStatus::Terminated);
+    assert!(h.volumes.deleted().is_empty());
+
+    h.service.update_session(renamed_by("alice")).await.unwrap();
+    h.service
+        .terminate_session(&session.id, &team_tenant, "alice")
+        .await
+        .unwrap();
+    let after = h
+        .service
+        .get_session(&session.id, &team_tenant, "alice")
+        .await
+        .unwrap();
+    assert_eq!(after.name.as_deref(), Some("renamed by alice"));
+    assert_eq!(after.status, CanvasSessionStatus::Terminated);
+}
+
+/// A session is opened on a repository of the caller's own: another person's
+/// in the same tenant is answered as one that does not exist, also while it
+/// is still being cloned.
+#[tokio::test]
+async fn create_session_git_linked_takes_only_the_callers_own_repository() {
+    let h = build_harness();
+    let team_tenant = TenantId::new("t-team".to_string()).unwrap();
+    let ready = ready_git_binding(team_tenant.clone());
+    let mut cloning = ready_git_binding(team_tenant.clone());
+    cloning.start_clone();
+    let ids = [ready.id, cloning.id];
+    h.insert_binding(ready, "alice");
+    h.insert_binding(cloning, "alice");
+
+    for binding_id in ids {
+        let res = h
+            .service
+            .create_session(CreateCanvasSessionCommand {
+                tenant_id: team_tenant.clone(),
+                owner: "bob".to_string(),
+                tier: ZaruTier::Enterprise,
+                conversation_id: ConversationId::new(),
+                workspace_mode: WorkspaceMode::GitLinked { binding_id },
+                name: None,
+            })
+            .await;
+        assert!(
+            matches!(res, Err(CanvasError::GitBindingNotFound(id)) if id == binding_id),
+            "{res:?}"
+        );
+    }
 }
 
 // ============================================================================
@@ -708,15 +874,19 @@ async fn get_session_wrong_tenant_returns_not_found() {
         .await
         .unwrap();
 
-    // Bob tries to read Alice's session.
-    let res = h.service.get_session(&session.id, &tenant_b).await;
+    // Read from Bob's tenant, even under Alice's name.
+    let res = h.service.get_session(&session.id, &tenant_b, "alice").await;
     assert!(
         matches!(res, Err(CanvasError::NotFound(_))),
         "expected NotFound (info-leak protection), got {res:?}"
     );
 
     // Alice reads her own session successfully.
-    let ok = h.service.get_session(&session.id, &tenant_a).await.unwrap();
+    let ok = h
+        .service
+        .get_session(&session.id, &tenant_a, "alice")
+        .await
+        .unwrap();
     assert_eq!(ok.id, session.id);
 }
 
@@ -745,7 +915,7 @@ async fn terminate_session_ephemeral_deletes_volume() {
     let volume_id = session.workspace_volume_id;
 
     h.service
-        .terminate_session(&session.id, &tenant)
+        .terminate_session(&session.id, &tenant, "user-1")
         .await
         .unwrap();
 
@@ -764,7 +934,7 @@ async fn terminate_session_git_linked_retains_volume() {
     let tenant = TenantId::consumer();
     let binding = ready_git_binding(tenant.clone());
     let binding_id = binding.id;
-    h.git_repos.insert(binding);
+    h.insert_binding(binding, "user-1");
 
     let session = h
         .service
@@ -780,7 +950,7 @@ async fn terminate_session_git_linked_retains_volume() {
         .unwrap();
 
     h.service
-        .terminate_session(&session.id, &tenant)
+        .terminate_session(&session.id, &tenant, "user-1")
         .await
         .unwrap();
 
@@ -811,7 +981,10 @@ async fn terminate_session_wrong_tenant_returns_not_found() {
         .await
         .unwrap();
 
-    let res = h.service.terminate_session(&session.id, &tenant_b).await;
+    let res = h
+        .service
+        .terminate_session(&session.id, &tenant_b, "alice")
+        .await;
     assert!(
         matches!(res, Err(CanvasError::NotFound(_))),
         "expected NotFound, got {res:?}"
@@ -930,7 +1103,7 @@ async fn terminate_persists_state_when_volume_delete_fails() {
     let failing = Arc::new(FailingDeleteVolumeService {
         inner: inner_volumes.clone(),
     });
-    let sessions = InMemoryCanvasRepo::default();
+    let sessions = InMemoryCanvasRepo::over(&inner_volumes);
     let git_repos = InMemoryGitRepoRepo::default();
     let event_bus = Arc::new(EventBus::new(128));
 
@@ -957,7 +1130,9 @@ async fn terminate_persists_state_when_volume_delete_fails() {
 
     let mut receiver = event_bus.subscribe();
 
-    let res = service.terminate_session(&session.id, &tenant).await;
+    let res = service
+        .terminate_session(&session.id, &tenant, "user-1")
+        .await;
     assert!(
         matches!(res, Err(CanvasError::VolumeProvisioningFailed(_))),
         "expected VolumeProvisioningFailed surfaced to the caller, got {res:?}"

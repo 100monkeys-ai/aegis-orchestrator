@@ -1103,7 +1103,11 @@ impl InnerLoopService {
                     {
                         let bytes = self
                             .tool_invocation_service
-                            .read_turn_attachment(&tenant_id, a)
+                            .read_turn_attachment(
+                                &tenant_id,
+                                user_identity.as_ref().map(|identity| identity.sub.as_str()),
+                                a,
+                            )
                             .await;
                         read.insert(a.path.clone(), bytes);
                     }

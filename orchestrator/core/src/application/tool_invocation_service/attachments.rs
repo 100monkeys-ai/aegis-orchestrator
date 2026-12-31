@@ -12,7 +12,8 @@
 //!   1. The tool dispatcher resolves `tenant_id` from the SEAL session and
 //!      injects it into the args (see `facade.rs::invoke_tool_internal`).
 //!   2. `FileOperationsService::read_attachment_for_tenant` looks up the volume
-//!      by ID and verifies `volume.tenant_id == tenant_id` before reading.
+//!      by ID and verifies that it is the tenant's and the caller's own before
+//!      reading.
 //!   3. The read goes through the same FSAL pipeline as every other read path,
 //!      so path sanitization is identical.
 //!
@@ -72,6 +73,7 @@ fn sniff_mime(data: &[u8], extension_guess: &str) -> String {
 pub async fn invoke_aegis_attachment_read_tool(
     file_ops: &Arc<FileOperationsService>,
     tenant_id: &TenantId,
+    person: Option<&str>,
     args: &Value,
 ) -> Result<ToolInvocationResult, SealSessionError> {
     let volume_id_str = args
@@ -104,7 +106,7 @@ pub async fn invoke_aegis_attachment_read_tool(
     );
 
     match file_ops
-        .read_attachment_for_tenant(&volume_id, tenant_id, path)
+        .read_attachment_for_tenant(&volume_id, tenant_id, person, path)
         .await
     {
         Ok(content) => {
@@ -224,20 +226,29 @@ impl crate::application::tool_invocation_service::ToolInvocationService {
     /// The bytes of one of an execution's attachments, read for its agent's
     /// turn by the same tenant-checked path as `aegis.attachment.read`, so an
     /// image reaches a model that reads images (AEGIS ADR-046 D2). The error
-    /// is a sentence the turn's note carries.
+    /// is a sentence the turn's note carries; a volume that is not `person`'s
+    /// has the one of a volume that does not exist.
     pub(crate) async fn read_turn_attachment(
         &self,
         tenant_id: &TenantId,
+        person: Option<&str>,
         attachment: &crate::domain::execution::AttachmentRef,
     ) -> Result<Vec<u8>, String> {
         let Some(file_ops) = &self.file_operations_service else {
             return Err("no file service is configured on this node".to_string());
         };
         file_ops
-            .read_attachment_for_tenant(&attachment.volume_id, tenant_id, &attachment.path)
+            .read_attachment_for_tenant(&attachment.volume_id, tenant_id, person, &attachment.path)
             .await
             .map(|content| content.data)
-            .map_err(|e| e.to_string())
+            .map_err(|e| match e {
+                FileOperationsError::Unauthorized => FileOperationsError::NotFound(format!(
+                    "volume {} not found",
+                    attachment.volume_id.0
+                ))
+                .to_string(),
+                other => other.to_string(),
+            })
     }
 }
 

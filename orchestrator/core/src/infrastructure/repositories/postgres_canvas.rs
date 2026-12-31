@@ -270,19 +270,52 @@ impl CanvasSessionRepository for PostgresCanvasSessionRepository {
         }
     }
 
+    async fn find_owned(
+        &self,
+        id: &CanvasSessionId,
+        tenant_id: &TenantId,
+        owner: &str,
+    ) -> Result<Option<CanvasSession>, RepositoryError> {
+        let row = sqlx::query(
+            r#"
+            SELECT s.*
+            FROM canvas_sessions s
+            JOIN volumes v ON v.id = s.workspace_volume_id
+            WHERE s.id = $1 AND s.tenant_id = $2 AND v.owner_user_id = $3
+            "#,
+        )
+        .bind(id.0)
+        .bind(tenant_id.as_str())
+        .bind(owner)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            RepositoryError::Database(format!("Failed to find canvas_session {id}: {e}"))
+        })?;
+
+        row.as_ref().map(hydrate_session).transpose()
+    }
+
     async fn find_by_owner(
         &self,
         tenant_id: &TenantId,
+        owner: &str,
         include_archived: bool,
     ) -> Result<Vec<CanvasSession>, RepositoryError> {
-        let query = if include_archived {
-            "SELECT * FROM canvas_sessions WHERE tenant_id = $1 ORDER BY created_at"
-        } else {
-            "SELECT * FROM canvas_sessions WHERE tenant_id = $1 AND (archived IS NULL OR archived = FALSE) ORDER BY created_at"
-        };
+        let query = r#"
+            SELECT s.*
+            FROM canvas_sessions s
+            JOIN volumes v ON v.id = s.workspace_volume_id
+            WHERE s.tenant_id = $1
+              AND v.owner_user_id = $2
+              AND ($3 OR s.archived IS NOT TRUE)
+            ORDER BY s.created_at
+            "#;
 
         let rows = sqlx::query(query)
             .bind(tenant_id.as_str())
+            .bind(owner)
+            .bind(include_archived)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| {

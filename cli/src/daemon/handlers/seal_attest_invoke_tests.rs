@@ -1565,6 +1565,44 @@ async fn an_attachment_in_the_callers_own_volume_is_read_as_before() {
     assert_eq!(read["content"], "mine", "{read}");
 }
 
+/// aegis-architecture ITEM-309 (DEC-79 SD2): an attachment in another
+/// person's volume of the caller's own tenant (a team's members share one
+/// tenant) answers byte for byte as a missing one, and none of it is read:
+/// the read is the caller's, never the volume owner's.
+#[tokio::test]
+async fn an_attachment_of_another_person_in_the_callers_tenant_answers_as_a_missing_one() {
+    let volume = uuid::Uuid::new_v4().to_string();
+    let args = json!({"volume_id": volume, "path": "upload.txt"});
+
+    let mut members = with_file_reads().await;
+    members
+        .volume_with_id(
+            &volume,
+            &own_tenant(),
+            SOMEONE_ELSE,
+            "/aegis-host/member-files",
+        )
+        .await;
+    members.put_file("/aegis-host/member-files", "upload.txt", "theirs");
+    let theirs = members
+        .call("aegis.attachment.read", args.clone())
+        .await
+        .expect("answered");
+
+    let mut missing = with_file_reads().await;
+    let none = missing
+        .call("aegis.attachment.read", args)
+        .await
+        .expect("answered");
+
+    assert!(!theirs.to_string().contains("theirs"), "{theirs}");
+    assert_eq!(
+        serde_json::to_vec(&theirs).unwrap(),
+        serde_json::to_vec(&none).unwrap(),
+        "another person's volume: {theirs}\nno such volume: {none}"
+    );
+}
+
 #[tokio::test]
 async fn a_file_in_another_tenants_volume_answers_as_one_in_a_missing_volume() {
     let volume = uuid::Uuid::new_v4().to_string();

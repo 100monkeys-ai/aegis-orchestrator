@@ -491,12 +491,23 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
     async fn count_by_owner(
         &self,
         tenant_id: &TenantId,
-        _owner: &str,
+        owner: &str,
     ) -> Result<u32, RepositoryError> {
+        // A binding's owner is its volume's, by the rule its owner's list
+        // reads (`PostgresVolumeRepository::find_by_owner`).
         let row = sqlx::query(
-            "SELECT COUNT(*)::BIGINT AS cnt FROM git_repo_bindings WHERE tenant_id = $1",
+            r#"
+            SELECT COUNT(*)::BIGINT AS cnt
+            FROM git_repo_bindings b
+            JOIN volumes v ON v.id = b.volume_id
+            WHERE b.tenant_id = $1
+              AND v.tenant_id = $1
+              AND v.owner_user_id = $2
+              AND v.status #>> '{}' <> 'deleted'
+            "#,
         )
         .bind(tenant_id.as_str())
+        .bind(owner)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| {

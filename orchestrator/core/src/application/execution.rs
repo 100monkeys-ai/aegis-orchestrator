@@ -4026,6 +4026,73 @@ mod tests {
         }
     }
 
+    /// In a team's tenant a persistent workspace goes by its owner too: it is
+    /// mounted in its owner's workflow, and in another member's it is
+    /// answered as one that is not on record, whether the worker or the
+    /// member starts the Agent state.
+    #[tokio::test]
+    async fn a_persistent_workspace_in_a_team_is_its_owners() {
+        let team = CoreTenantId::new("t-team").unwrap();
+        let mut agent = make_agent("executor", None, None);
+        agent.tenant_id = team.clone();
+        let workspace = foreign_workspace(&team, VolumeOwnership::persistent("u-owner"));
+
+        for starter in ["u-owner", "u-other"] {
+            let member = caller(
+                starter,
+                crate::domain::iam::IdentityKind::TenantUser {
+                    tenant_slug: "t-team".to_string(),
+                },
+            );
+            for identity in [temporal_worker(), member] {
+                let mut refusals = Vec::new();
+                for on_record in [true, false] {
+                    let (workflows, run) = workflow_started_by(&team, Some(starter)).await;
+                    let volumes = if on_record {
+                        HashMap::from([(workspace.id, workspace.clone())])
+                    } else {
+                        HashMap::new()
+                    };
+                    let (service, runtime, gw) =
+                        workspace_mount_service(&team, &[&agent], volumes, &[]).await;
+                    let service = service.with_workflow_executions(workflows);
+                    let input = ExecutionInput {
+                        intent: Some("write the code".to_string()),
+                        input: serde_json::json!({ "tenant_id": "t-team" }),
+                        workspace_volume_id: Some(workspace.id),
+                        workspace_volume_mount_path: Some(PathBuf::from("/workspace")),
+                        workspace_remote_path: None,
+                        workflow_execution_id: Some(run),
+                        attachments: Vec::new(),
+                    };
+                    let started = service
+                        .start_execution(agent.id, input, "test-ctx".to_string(), Some(&identity))
+                        .await;
+
+                    if on_record && starter == "u-owner" {
+                        started.expect("the owner's workspace is mounted");
+                        let spawned = wait_for_spawn(runtime.as_ref()).await;
+                        assert_eq!(spawned.volumes[0].volume_id, workspace.id);
+                        continue;
+                    }
+                    refusals.push(started.expect_err("the workspace is refused").to_string());
+                    assert!(
+                        gw.volume_registry().lookup(workspace.id).is_none(),
+                        "the volume was registered with the gateway"
+                    );
+                    assert!(
+                        runtime.spawned.lock().unwrap().is_empty(),
+                        "an agent container was spawned"
+                    );
+                }
+                assert!(
+                    refusals.iter().all(|refusal| refusal == &refusals[0]),
+                    "refusals: {refusals:?}"
+                );
+            }
+        }
+    }
+
     fn caller(sub: &str, identity_kind: crate::domain::iam::IdentityKind) -> UserIdentity {
         UserIdentity {
             sub: sub.to_string(),

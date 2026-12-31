@@ -201,10 +201,31 @@ pub enum GitRepoError {
     #[error("The credential named for this repository is not an active credential of yours.")]
     CredentialNotYours,
 
+    /// A GitHub credential named for a repository that is not on
+    /// github.com. Maps to HTTP `422 Unprocessable Entity` and the tool
+    /// path's `INVALID_ARGUMENTS`.
+    #[error("A GitHub credential is used only for a repository on github.com; this repository is on another host.")]
+    GitHubCredentialElsewhere,
+
+    /// The credential binding a git binding names is the caller's own active
+    /// one, kept in another workspace than the repository's (AEGIS ADR-136
+    /// G2, Update of 2026-12-30). Another person's, a missing one and an
+    /// inactive one are [`GitRepoError::CredentialNotYours`], wherever they
+    /// are kept. Maps as that refusal does.
+    #[error("The credential named for this repository was added in another workspace. Add it in this workspace too to use it here.")]
+    CredentialInAnotherWorkspace,
+
     /// A label that cannot be the directory the repository mounts at.
     /// Maps to HTTP `422`.
     #[error("The label {0:?} is the directory the repository mounts at: use letters, digits, '.', '_' or '-', and say what it is for in its note.")]
     LabelNotMountable(String),
+
+    /// A repository in a team's workspace that is not used now: its team is
+    /// not active, its person is not an active member of it, or either could
+    /// not be read. The sentence does not say which; the log does. Maps to
+    /// HTTP `409 Conflict` and the tool path's Conflict.
+    #[error("This repository cannot be used in this workspace now.")]
+    NotUsableNow,
 
     #[error("clone failed: {0}")]
     CloneFailed(String),
@@ -414,6 +435,13 @@ pub struct GitRepoService {
     clone_executor: Arc<GitCloneExecutor>,
     secret_manager: Arc<SecretsManager>,
     credential_repo: Option<Arc<dyn CredentialBindingRepository>>,
+    /// Reads the team of a team's workspace, and whether a person is an
+    /// active member of it, before a repository kept there is used. The
+    /// daemon always sets it; absent, no such repository is used.
+    team_members: Option<(
+        Arc<dyn crate::domain::team::TeamRepository>,
+        Arc<dyn crate::domain::team::MembershipRepository>,
+    )>,
     /// Answers an `OAuth2` binding's access token. Absent, a git binding
     /// naming an `OAuth2` credential is refused as not implemented.
     access_tokens: Option<Arc<dyn OAuthAccessTokens>>,
@@ -470,6 +498,7 @@ impl GitRepoService {
             clone_executor,
             secret_manager,
             credential_repo: None,
+            team_members: None,
             access_tokens: None,
             person_profiles: None,
             person_tiers: None,
@@ -554,6 +583,17 @@ impl GitRepoService {
         self
     }
 
+    /// Inject the stores of teams and of their members, read before a
+    /// repository in a team's workspace is used.
+    pub fn with_team_members(
+        mut self,
+        teams: Arc<dyn crate::domain::team::TeamRepository>,
+        memberships: Arc<dyn crate::domain::team::MembershipRepository>,
+    ) -> Self {
+        self.team_members = Some((teams, memberships));
+        self
+    }
+
     /// Inject the reader of `OAuth2` bindings' access tokens (AEGIS ADR-136
     /// G2d).
     pub fn with_access_tokens(mut self, tokens: Arc<dyn OAuthAccessTokens>) -> Self {
@@ -624,8 +664,10 @@ impl GitRepoService {
         // Only the caller's own active credential, checked before anything
         // is counted or provisioned (AEGIS ADR-136 G2, G2b).
         if let Some(cred_id) = &cmd.credential_binding_id {
-            self.owned_active_credential(cred_id, &cmd.tenant_id, &cmd.owner)
+            let credential = self
+                .owned_active_credential(cred_id, &cmd.tenant_id, &cmd.owner)
                 .await?;
+            check_credential_host(&credential, cmd.repo_url.expose())?;
         }
 
         let limits = GitRepoTierLimits::for_tier(cmd.zaru_tier.clone());
@@ -857,6 +899,8 @@ impl GitRepoService {
         owner: &str,
     ) -> Result<(), GitRepoError> {
         let binding = self.get_binding(id, tenant_id, owner).await?;
+        // Before its status changes: one that is not used now stays as it is.
+        self.refuse_unless_usable_now(&binding, Some(owner)).await?;
         self.refresh_in_own_task(binding).await
     }
 
@@ -1120,6 +1164,30 @@ impl GitRepoService {
         })
     }
 
+    /// The credential `named` for a clone made inside a run whose GitHub
+    /// choice is `github`: one of the bindings the run chose, held to
+    /// [`Self::named_github_credential`]'s rules. One the run did not choose
+    /// is refused with [`CREDENTIAL_NOT_THE_RUNS`].
+    pub async fn credential_for_run_clone(
+        &self,
+        named: CredentialBindingId,
+        tenant_id: &TenantId,
+        owner: &str,
+        github: &ServerChoice,
+    ) -> Result<CredentialBindingId, RunRepositoryError> {
+        let chosen = match github {
+            ServerChoice::Bindings(ids) if !ids.contains(&named) => {
+                return Err(RunRepositoryError::Refused(
+                    CREDENTIAL_NOT_THE_RUNS.to_string(),
+                ));
+            }
+            ServerChoice::Bindings(_) => ServerChoice::Bindings(vec![named]),
+            none => none.clone(),
+        };
+        self.named_github_credential(tenant_id, owner, &chosen)
+            .await
+    }
+
     /// The GitHub credential binding the run named (Zaru ADR-0071 D1 (d)):
     /// of the bindings its `github` choice names, the one that is the
     /// person's own active GitHub binding. Naming nothing, or `null`, is
@@ -1157,9 +1225,26 @@ impl GitRepoService {
             .collect();
         match github.as_slice() {
             [one] => Ok(*one),
-            [] => Err(RunRepositoryError::Refused(
-                NO_GITHUB_CREDENTIAL.to_string(),
-            )),
+            [] => {
+                // Named, the person's own and active, but of another
+                // workspace: the refusal says what to do (AEGIS ADR-136 G2,
+                // Update of 2026-12-30).
+                for id in named {
+                    let kept = repo
+                        .find_by_id(id)
+                        .await
+                        .map_err(|e| GitRepoError::SecretResolutionFailed(e.to_string()))?;
+                    if kept.is_some_and(|cb| {
+                        cb.provider.as_str() == GITHUB_PROVIDER
+                            && own_active_elsewhere(&cb, tenant_id, owner)
+                    }) {
+                        return Err(refusal_of(GitRepoError::CredentialInAnotherWorkspace));
+                    }
+                }
+                Err(RunRepositoryError::Refused(
+                    NO_GITHUB_CREDENTIAL.to_string(),
+                ))
+            }
             several => Err(RunRepositoryError::Refused(several_github_credentials(
                 several.len(),
             ))),
@@ -1342,6 +1427,8 @@ impl GitRepoService {
         let mut binding = self.get_binding(id, tenant_id, owner).await?;
         ensure_binding_ready(&binding)?;
         self.refuse_if_held(&binding, acting_run)?;
+        // A commit calls no host, but it is a use of the repository.
+        self.refuse_unless_usable_now(&binding, Some(owner)).await?;
         // A commit reads no credential, but a binding naming one that is not
         // the caller's active credential is refused here too (AEGIS ADR-136
         // G2).
@@ -1699,10 +1786,11 @@ impl GitRepoService {
     /// ([`is_push_event`]), triggers a refresh; any other signed event is
     /// acknowledged and changes nothing (ADR-081 SD3).
     ///
-    /// Returns `Ok(())` on success, `WebhookRejected` on bad signature or
-    /// unknown secret, `NotYetImplemented` when the binding is not
-    /// configured for auto-refresh, and other variants propagate from
-    /// the refresh path.
+    /// Returns `Ok(())` on success, `WebhookRejected` on a bad signature, an
+    /// unknown secret or a push that did not refresh, whatever the reason,
+    /// `TierFeatureNotIncluded` when the owner's tier does not include
+    /// webhook refresh, and `Internal` when the binding cannot be looked
+    /// up. No answer carries the error of a store; the log does.
     pub async fn handle_webhook(
         &self,
         secret: &str,
@@ -1720,7 +1808,11 @@ impl GitRepoService {
         let mut binding = self
             .repo
             .find_by_webhook_lookup_hash(&lookup_hash)
-            .await?
+            .await
+            .map_err(|error| {
+                warn!(%error, "a webhook's repository could not be looked up");
+                GitRepoError::Internal(WEBHOOK_NOT_CHECKED.to_string())
+            })?
             .ok_or_else(|| GitRepoError::WebhookRejected("unknown webhook secret".into()))?;
 
         let Some(ciphertext) = binding.webhook_secret_ciphertext.as_ref() else {
@@ -1739,8 +1831,9 @@ impl GitRepoService {
             .secret_manager
             .decrypt(WEBHOOK_TRANSIT_KEY, ciphertext)
             .await
-            .map_err(|e| {
-                GitRepoError::WebhookRejected(format!("transit-decrypt webhook secret: {e}"))
+            .map_err(|error| {
+                warn!(binding_id = %binding.id, %error, "a webhook's stored secret could not be read");
+                GitRepoError::WebhookRejected(WEBHOOK_NOT_CHECKED.to_string())
             })?;
 
         // Audit 002 §4.13: defense in depth — constant-time compare the
@@ -1773,10 +1866,16 @@ impl GitRepoService {
             return Ok(());
         }
 
+        // Before the owner's tier, whose refusal has words of its own.
+        self.refuse_webhook_unless_usable_now(&binding).await?;
+
         // Webhook refresh is a feature of the owner's tier as it stands now,
         // not of the tier the binding was made under (ADR-081 SD6; DEC-81
         // "A person's limits are their plan's"; aegis-architecture ITEM-98).
-        self.refuse_webhook_beyond_owner_tier(&binding).await?;
+        let id = binding.id;
+        self.refuse_webhook_beyond_owner_tier(&binding)
+            .await
+            .map_err(|e| webhook_refusal(id, e))?;
 
         // Emit WebhookReceived event.
         let source = match auth.provider {
@@ -1793,7 +1892,9 @@ impl GitRepoService {
             });
         self.drain_and_publish(&mut binding);
 
-        self.refresh_in_own_task(binding).await
+        self.refresh_in_own_task(binding)
+            .await
+            .map_err(|e| webhook_refusal(id, e))
     }
 
     /// Refuse a webhook refresh of `binding` when its owner's tier, read
@@ -1844,6 +1945,79 @@ impl GitRepoService {
     // Internal helpers
     // -----------------------------------------------------------------------
 
+    /// Refuse to use `binding`, kept in a team's workspace, unless that team
+    /// is active and `owner`, the person the binding's volume belongs to, is
+    /// an active member of it. Both are read now, so a use begun earlier (a
+    /// run under way, the retry of an interrupted clone) is held to them
+    /// too, and one that cannot be read refuses. A binding in any other
+    /// workspace has no team to read.
+    async fn refuse_unless_usable_now(
+        &self,
+        binding: &GitRepoBinding,
+        owner: Option<&str>,
+    ) -> Result<(), GitRepoError> {
+        if !binding.tenant_id.is_team() {
+            return Ok(());
+        }
+        match self.used_by_active_member(&binding.tenant_id, owner).await {
+            Ok(()) => Ok(()),
+            Err(reason) => {
+                warn!(binding_id = %binding.id, %reason, "a repository in a team's workspace was not used");
+                Err(GitRepoError::NotUsableNow)
+            }
+        }
+    }
+
+    /// Whether `owner` is an active member of the active team of
+    /// `tenant_id`; `Err` says, for the log, why not.
+    async fn used_by_active_member(
+        &self,
+        tenant_id: &TenantId,
+        owner: Option<&str>,
+    ) -> Result<(), String> {
+        let (teams, memberships) = self
+            .team_members
+            .as_ref()
+            .ok_or("no store of teams is configured")?;
+        let owner = owner.ok_or("its volume has no person")?;
+        let team = teams
+            .find_by_tenant_id(tenant_id)
+            .await
+            .map_err(|e| format!("the team could not be read: {e}"))?
+            .ok_or("the workspace has no team")?;
+        if team.status != crate::domain::team::TeamStatus::Active {
+            return Err("the team is not active".to_string());
+        }
+        match memberships.is_active_member(owner, &team.id).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("its person is not an active member of the team".to_string()),
+            Err(e) => Err(format!("the membership could not be read: {e}")),
+        }
+    }
+
+    /// [`Self::refuse_unless_usable_now`] for a signed push, before anything
+    /// of the binding changes, and for a binding with no credential too. Its
+    /// sender reads the answer in the git host's delivery log, so it is
+    /// [`NO_WEBHOOKS_NOW`] whatever the reason.
+    async fn refuse_webhook_unless_usable_now(
+        &self,
+        binding: &GitRepoBinding,
+    ) -> Result<(), GitRepoError> {
+        if !binding.tenant_id.is_team() {
+            return Ok(());
+        }
+        let volume = self
+            .volume_service
+            .volume_repo
+            .find_by_id(binding.volume_id)
+            .await
+            .ok()
+            .flatten();
+        self.refuse_unless_usable_now(binding, volume.as_ref().and_then(volume_owner))
+            .await
+            .map_err(|_| GitRepoError::WebhookRejected(NO_WEBHOOKS_NOW.to_string()))
+    }
+
     async fn fail(&self, binding: &mut GitRepoBinding, error: String) {
         warn!(binding_id = %binding.id, %error, "marking binding as Failed (clone)");
         binding.fail_clone(error);
@@ -1865,7 +2039,9 @@ impl GitRepoService {
     /// The credential binding `cred_id` when it is an active credential
     /// binding of `owner` in `tenant_id`; otherwise
     /// [`GitRepoError::CredentialNotYours`], whether it is another person's,
-    /// missing, or the owner's own inactive one (AEGIS ADR-136 G2, G2a).
+    /// missing, or the owner's own inactive one (AEGIS ADR-136 G2, G2a). The
+    /// owner's own active one of another tenant is never used either, and is
+    /// refused with [`GitRepoError::CredentialInAnotherWorkspace`].
     async fn owned_active_credential(
         &self,
         cred_id: &CredentialBindingId,
@@ -1891,6 +2067,13 @@ impl GitRepoService {
             {
                 Ok(cb)
             }
+            Some(cb) if own_active_elsewhere(&cb, tenant_id, owner) => {
+                warn!(
+                    credential_binding_id = %cred_id,
+                    "a git binding names its owner's credential of another workspace; refused"
+                );
+                Err(GitRepoError::CredentialInAnotherWorkspace)
+            }
             _ => {
                 warn!(
                     credential_binding_id = %cred_id,
@@ -1910,6 +2093,9 @@ impl GitRepoService {
         binding: &GitRepoBinding,
         owner: Option<&str>,
     ) -> Result<Option<ResolvedCredential>, GitRepoError> {
+        // Every call to the git host resolves its credential first, so here
+        // each of them is held to the workspace, one with no credential too.
+        self.refuse_unless_usable_now(binding, owner).await?;
         let Some(cred_id) = binding.credential_binding_id else {
             return Ok(None);
         };
@@ -1921,6 +2107,7 @@ impl GitRepoService {
         let cb = self
             .owned_active_credential(&cred_id, &binding.tenant_id, owner)
             .await?;
+        check_credential_host(&cb, binding.repo_url.expose())?;
 
         let ctx = AccessContext::system(&self.orchestrator_id);
         let engine = cb.secret_path.effective_mount();
@@ -2302,6 +2489,16 @@ fn default_username_for(_cb: &UserCredentialBinding) -> String {
     DEFAULT_GIT_USERNAME.to_string()
 }
 
+/// A credential of the provider `github` is for repositories on github.com.
+fn check_credential_host(cb: &UserCredentialBinding, repo_url: &str) -> Result<(), GitRepoError> {
+    if cb.provider.as_str() == GITHUB_PROVIDER
+        && !crate::domain::git_repo::is_on_github_com(repo_url)
+    {
+        return Err(GitRepoError::GitHubCredentialElsewhere);
+    }
+    Ok(())
+}
+
 // ============================================================================
 // HMAC verification
 // ============================================================================
@@ -2563,12 +2760,53 @@ pub fn zaru_tier_of(identity: Option<&UserIdentity>) -> ZaruTier {
     }
 }
 
+/// Whether `credential` is `owner`'s own active one, kept in another tenant
+/// than `tenant_id` (AEGIS ADR-136 G2, Update of 2026-12-30). Only then does
+/// a refusal say so: nothing is told about another person's credential.
+fn own_active_elsewhere(
+    credential: &UserCredentialBinding,
+    tenant_id: &TenantId,
+    owner: &str,
+) -> bool {
+    credential.owner_user_id == owner
+        && credential.status == CredentialStatus::Active
+        && &credential.tenant_id != tenant_id
+}
+
+/// The answer to a webhook whose signature could not be checked, because its
+/// repository or that repository's secret could not be read.
+const WEBHOOK_NOT_CHECKED: &str = "this webhook cannot be checked now";
+
+/// The answer to a signed push that did not refresh its repository: its
+/// team's workspace takes none now, or the refresh failed. It does not say
+/// which.
+const NO_WEBHOOKS_NOW: &str = "this repository is not refreshed by webhooks now";
+
+/// What a webhook's sender is answered when a signed push did not refresh
+/// the binding `id` because of `error`: [`NO_WEBHOOKS_NOW`], whatever the
+/// error. The answer is read in the git host's delivery log, not by the
+/// repository's owner, who finds a failed refresh's reason in the binding's
+/// status (AEGIS ADR-136 G2, Update of 2026-12-30); the log has every reason.
+/// Only a tier without webhook refresh is answered as it is (ADR-081 SD6).
+fn webhook_refusal(id: GitRepoBindingId, error: GitRepoError) -> GitRepoError {
+    if matches!(error, GitRepoError::TierFeatureNotIncluded { .. }) {
+        return error;
+    }
+    warn!(binding_id = %id, %error, "a signed push did not refresh its repository");
+    GitRepoError::WebhookRejected(NO_WEBHOOKS_NOW.to_string())
+}
+
 /// The provider of a GitHub credential binding (AEGIS ADR-136 G1).
 pub const GITHUB_PROVIDER: &str = "github";
 
 /// The refusal of a repository named by its URL when its person holds no
 /// active GitHub credential to make its binding with (AEGIS ADR-141 F2a).
 pub const NO_GITHUB_CREDENTIAL: &str = "no active GitHub credential of yours";
+
+/// The refusal of a clone inside a run naming a credential the run's
+/// `contexts` did not choose.
+pub const CREDENTIAL_NOT_THE_RUNS: &str =
+    "The credential named for this repository is not one this run chose.";
 
 /// The refusal of a repository named by its URL when the person's binding
 /// of it was linked with another GitHub credential than the one the run

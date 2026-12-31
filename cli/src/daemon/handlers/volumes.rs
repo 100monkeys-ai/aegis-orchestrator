@@ -1,31 +1,72 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! Volume management handlers (Gap 079-7): user-facing CRUD + file operations.
+//!
+//! Each acts on the caller's own volumes in the workspace the request names
+//! (`tenant_for_request`), and in the caller's own when it names none.
 
 use std::sync::Arc;
 
 use axum::extract::{Extension, FromRequest, Path, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
-use axum::Json;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use futures::StreamExt;
 use sha2::Digest;
 use uuid::Uuid;
 
 use aegis_orchestrator_core::application::file_operations_service::{
-    FileOperationsError, UploadPiece, UploadPieceError, UPLOAD_PIECE_MAX_BYTES,
+    FileOperationsError, FileOperationsService, UploadPiece, UploadPieceError,
+    UPLOAD_PIECE_MAX_BYTES,
 };
 use aegis_orchestrator_core::application::user_volume_service::{
-    QuotaReading, UserVolumeError, VolumeWithUsage, CHAT_ATTACHMENTS_VOLUME_NAME,
+    QuotaReading, UserVolumeError, UserVolumeService, VolumeWithUsage,
+    CHAT_ATTACHMENTS_VOLUME_NAME,
 };
 use aegis_orchestrator_core::application::volume_manager::CreateUserVolumeCommand;
+use aegis_orchestrator_core::domain::fsal::FsalError;
 use aegis_orchestrator_core::domain::iam::{UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::storage::USAGE_UNREADABLE;
-use aegis_orchestrator_core::domain::volume::VolumeId;
+use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::domain::volume::{Volume, VolumeId};
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
-use crate::daemon::handlers::{owner_of, require_identity, tenant_id_from_identity, zaru_tier_of};
-use crate::daemon::state::AppState;
+use crate::daemon::handlers::{owner_of, require_identity, tenant_for_request, zaru_tier_of};
+
+/// What the volume routes need of the daemon.
+#[derive(Clone)]
+pub(crate) struct VolumesState {
+    pub(crate) user_volume_service: Arc<UserVolumeService>,
+    pub(crate) file_operations_service: Arc<FileOperationsService>,
+}
+
+/// The volume routes (Gap 079), over their own narrow state so their tests
+/// drive every route through the real middleware stack.
+pub(crate) fn volumes_router(state: VolumesState) -> Router {
+    Router::new()
+        .route("/v1/volumes", post(create_volume).get(list_volumes))
+        .route("/v1/volumes/quota", get(get_quota))
+        .route(
+            "/v1/volumes/{id}",
+            get(get_volume).patch(rename_volume).delete(delete_volume),
+        )
+        .route(
+            "/v1/volumes/{id}/files",
+            get(list_files).delete(delete_path),
+        )
+        .route("/v1/volumes/{id}/files/download", get(download_file))
+        .route("/v1/volumes/{id}/files/zip", get(download_folder))
+        .route("/v1/volumes/{id}/files/stat", get(stat_file))
+        .route("/v1/volumes/{id}/files/upload", post(upload_file))
+        .route(
+            "/v1/volumes/{id}/files/upload/pieces",
+            post(upload_piece).delete(abandon_upload),
+        )
+        .route("/v1/volumes/{id}/files/mkdir", post(mkdir))
+        .route("/v1/volumes/{id}/files/move", post(move_path))
+        .with_state(state)
+}
 
 // ============================================================================
 // Request / response types
@@ -96,6 +137,7 @@ const FILE_OPERATION_FAILED: &str =
     "[AEGIS] the file operation failed; the server logged the cause.";
 
 /// The answer of the volume file API (`route`, on `volume_id`) to `e`. A
+/// volume that is not the caller's is answered as one that does not exist. A
 /// missing path is 404 and a path of the wrong kind 422, each with the
 /// caller's own path; a write past the volume's quota is 422 with the byte
 /// counts, and a write whose volume's usage could not be read 503 with
@@ -118,7 +160,10 @@ fn file_ops_error_response(
         FileOperationsError::QuotaExceeded { .. } => {
             (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
         }
-        FileOperationsError::Unauthorized => (StatusCode::FORBIDDEN, e.to_string()),
+        FileOperationsError::Unauthorized => (
+            StatusCode::NOT_FOUND,
+            FileOperationsError::from(FsalError::VolumeNotFound(*volume_id)).to_string(),
+        ),
         // A write held to the quota whose volume's usage could not be read
         // is refused, never admitted against a usage read as zero.
         FileOperationsError::UsageUnreadable(cause) => {
@@ -180,20 +225,44 @@ fn quota_body(reading: &QuotaReading) -> serde_json::Value {
     })
 }
 
+/// The caller's volume `id` in the workspace the request acts in. One that
+/// lies in another workspace, or is another person's, is answered as absent.
+async fn own_volume(
+    state: &VolumesState,
+    tenant_id: &TenantId,
+    owner: &str,
+    id: VolumeId,
+) -> Result<Volume, (StatusCode, Json<serde_json::Value>)> {
+    state
+        .user_volume_service
+        .list_volumes(tenant_id, owner)
+        .await
+        .map_err(user_volume_error_response)?
+        .into_iter()
+        .find(|v| v.id == id)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "volume not found"})),
+            )
+        })
+}
+
 // ============================================================================
 // Handlers
 // ============================================================================
 
 /// POST /v1/volumes
 pub(crate) async fn create_volume(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Json(body): Json<CreateVolumeRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let tier = zaru_tier_of(identity);
 
@@ -226,13 +295,14 @@ pub(crate) async fn create_volume(
 
 /// GET /v1/volumes
 pub(crate) async fn list_volumes(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:read")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
 
     state
@@ -245,13 +315,14 @@ pub(crate) async fn list_volumes(
 
 /// GET /v1/volumes/quota
 pub(crate) async fn get_quota(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:read")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let tier = zaru_tier_of(identity);
 
@@ -265,54 +336,42 @@ pub(crate) async fn get_quota(
 
 /// GET /v1/volumes/:id
 pub(crate) async fn get_volume(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:read")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
 
-    let vols = state
-        .user_volume_service
-        .list_volumes(&tenant_id, &owner)
-        .await
-        .map_err(user_volume_error_response)?;
-
-    let vol_id = VolumeId(id);
-    vols.into_iter()
-        .find(|v| v.id == vol_id)
-        .map(|v| {
-            Json(serde_json::json!({
-                "id": v.id.to_string(),
-                "name": v.name,
-                "status": format!("{:?}", v.status),
-                "size_limit_bytes": v.size_limit_bytes,
-                "created_at": v.created_at,
-            }))
-        })
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "volume not found"})),
-            )
-        })
+    let v = own_volume(&state, &tenant_id, &owner, VolumeId(id)).await?;
+    Ok(Json(serde_json::json!({
+        "id": v.id.to_string(),
+        "name": v.name,
+        "status": format!("{:?}", v.status),
+        "size_limit_bytes": v.size_limit_bytes,
+        "created_at": v.created_at,
+    })))
 }
 
 /// PATCH /v1/volumes/:id
 pub(crate) async fn rename_volume(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Json(body): Json<RenameVolumeRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let vol_id = VolumeId(id);
+    own_volume(&state, &tenant_id, &owner, vol_id).await?;
 
     state
         .user_volume_service
@@ -324,15 +383,18 @@ pub(crate) async fn rename_volume(
 
 /// DELETE /v1/volumes/:id
 pub(crate) async fn delete_volume(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let vol_id = VolumeId(id);
+    own_volume(&state, &tenant_id, &owner, vol_id).await?;
 
     state
         .user_volume_service
@@ -344,15 +406,16 @@ pub(crate) async fn delete_volume(
 
 /// GET /v1/volumes/:id/files  (list directory)
 pub(crate) async fn list_files(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Query(params): Query<FilePathQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:read")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let vol_id = VolumeId(id);
 
@@ -373,15 +436,16 @@ pub(crate) async fn list_files(
 /// content-sniffed via `infer`, never derived from the path or trusted from
 /// the client, mirroring the upload handler's policy.
 pub(crate) async fn stat_file(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Query(params): Query<FilePathQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:read")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let vol_id = VolumeId(id);
 
@@ -399,15 +463,16 @@ pub(crate) async fn stat_file(
 /// part that cannot be read breaks the answer off before its announced
 /// length, so the client sees a failure and not a shorter file.
 pub(crate) async fn download_file(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Query(params): Query<FilePathQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:read")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let vol_id = VolumeId(id);
 
@@ -442,15 +507,16 @@ pub(crate) async fn download_file(
 /// announced. What cannot be read breaks the answer off, so the client sees a
 /// failure and not a ZIP that lacks a file.
 pub(crate) async fn download_folder(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Query(params): Query<FilePathQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:read")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let vol_id = VolumeId(id);
 
@@ -539,9 +605,9 @@ fn sniff_upload_mime(data: &[u8]) -> String {
 /// volume) or the reserved `chat-attachments` literal (lazy-provision per
 /// ADR-113).
 async fn resolve_or_provision_upload_volume(
-    state: &Arc<AppState>,
+    state: &VolumesState,
     id_or_name: &str,
-    tenant_id: aegis_orchestrator_core::domain::tenant::TenantId,
+    tenant_id: TenantId,
     owner: &str,
     tier: &ZaruTier,
 ) -> Result<VolumeId, (StatusCode, Json<serde_json::Value>)> {
@@ -698,16 +764,17 @@ fn content_length_exceeds_cap(headers: &axum::http::HeaderMap, cap: u64) -> bool
 /// (even with `Option<Multipart>`) cannot satisfy `Handler<_, _>`. We take a
 /// single `Request` and branch on `Content-Type` internally.
 pub(crate) async fn upload_file(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id_or_name): Path<String>,
     Query(params): Query<FilePathQuery>,
     request: Request,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let tier = zaru_tier_of(identity);
 
@@ -909,16 +976,17 @@ fn upload_piece_error_response(
 /// [`UPLOAD_PIECE_MAX_BYTES`]. Pieces come one after another, and the file is
 /// at its path once the last has arrived. Answers how many bytes have.
 pub(crate) async fn upload_piece(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Query(params): Query<UploadPieceQuery>,
     request: Request,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let tier = zaru_tier_of(identity);
     let vol_id = VolumeId(id);
@@ -959,15 +1027,16 @@ pub(crate) async fn upload_piece(
 ///
 /// Gives an upload up: the pieces that have arrived are deleted.
 pub(crate) async fn abandon_upload(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Query(params): Query<AbandonUploadQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let vol_id = VolumeId(id);
 
@@ -983,15 +1052,16 @@ pub(crate) async fn abandon_upload(
 
 /// DELETE /v1/volumes/:id/files
 pub(crate) async fn delete_path(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Query(params): Query<FilePathQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let vol_id = VolumeId(id);
 
@@ -1005,15 +1075,16 @@ pub(crate) async fn delete_path(
 
 /// POST /v1/volumes/:id/files/mkdir
 pub(crate) async fn mkdir(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Query(params): Query<FilePathQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let vol_id = VolumeId(id);
 
@@ -1049,15 +1120,16 @@ fn move_path_error_response(
 /// A file already at the target is replaced only when the body says
 /// `"replace": true`; otherwise the answer is 409 and nothing has moved.
 pub(crate) async fn move_path(
-    State(state): State<Arc<AppState>>,
+    State(state): State<VolumesState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Json(body): Json<MovePathRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let vol_id = VolumeId(id);
 
@@ -1075,6 +1147,10 @@ pub(crate) async fn move_path(
         .map(|_| Json(serde_json::json!({"success": true})))
         .map_err(|e| move_path_error_response(&vol_id, e))
 }
+
+#[cfg(test)]
+#[path = "volume_workspace_tests.rs"]
+mod volume_workspace_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1158,30 +1234,6 @@ mod tests {
         // Plain ASCII without magic bytes => fallback.
         let ascii = b"hello world";
         assert_eq!(sniff_upload_mime(ascii), "application/octet-stream");
-    }
-
-    /// Regression test for the ADR-113 upload handler signature.
-    ///
-    /// An earlier revision of `upload_file` declared two body-consuming
-    /// extractors — `Option<Multipart>` and `axum::body::Bytes` — in the same
-    /// signature. Axum's `Handler` trait can only be derived for functions
-    /// with at most one body extractor (and it must be the last argument), so
-    /// CI failed with `the trait bound ... : Handler<_, _> is not satisfied`
-    /// at the route registration site.
-    ///
-    /// This test wires `upload_file` into a `Router<Arc<AppState>>` exactly
-    /// as the production router does. If anyone re-introduces a second
-    /// body-consuming extractor on `upload_file`, this file will fail to
-    /// compile — the build break is the regression signal.
-    ///
-    /// The test is `#[allow(dead_code)]` because we only need it to compile;
-    /// invoking the route would require constructing a full `AppState`.
-    #[allow(dead_code)]
-    fn upload_file_is_a_valid_axum_handler() -> axum::Router<Arc<AppState>> {
-        axum::Router::new().route(
-            "/v1/volumes/{id}/files/upload",
-            axum::routing::post(upload_file),
-        )
     }
 
     // ========================================================================
@@ -1754,9 +1806,8 @@ mod tests {
     /// sentence, as though the server had failed: it is the caller's own
     /// limit, answered 422 as the same API answers the volume-create quota
     /// refusal. A write to a volume whose usage could not be read is answered
-    /// 503 with the sentence. The Axum glue around the call is not driven
-    /// here: it needs a full `AppState` (see
-    /// `upload_file_is_a_valid_axum_handler`).
+    /// 503 with the sentence. The Axum glue around the call is driven by
+    /// `volume_workspace_tests`, not here.
     mod upload_route_answers_the_quota_refusals {
         use std::collections::HashMap;
         use std::path::PathBuf;

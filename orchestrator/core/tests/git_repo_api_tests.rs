@@ -610,14 +610,17 @@ async fn webhook_accepts_valid_signature() {
         provider: WebhookProvider::GitHub,
         signature: sig,
     };
-    // HMAC verification succeeds, refresh then fails because there's no
-    // cloned tree — we only assert the authentication layer accepted it.
+    // HMAC verification succeeds; the refresh then fails, which is answered
+    // the one sentence no refused signature is.
     let res = fx
         .service
         .handle_webhook(&secret, &auth, Some("push"), body)
         .await;
-    if let Err(GitRepoError::WebhookRejected(m)) = res {
-        panic!("valid sig must not be rejected: {m}")
+    match res {
+        Ok(()) => {}
+        Err(GitRepoError::WebhookRejected(m))
+            if m == "this repository is not refreshed by webhooks now" => {}
+        other => panic!("valid sig must not be rejected: {other:?}"),
     }
 }
 

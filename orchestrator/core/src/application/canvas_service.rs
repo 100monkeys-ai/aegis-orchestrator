@@ -53,7 +53,8 @@ pub enum CanvasError {
     #[error("workspace mode not allowed for tier")]
     NotAllowedByTier,
     /// The referenced [`GitRepoBinding`](crate::domain::git_repo::GitRepoBinding)
-    /// does not exist or does not belong to the caller's tenant.
+    /// does not exist, or is not the caller's own in the tenant the request
+    /// acts in.
     #[error("git repo binding not found: {0}")]
     GitBindingNotFound(GitRepoBindingId),
     /// The referenced [`GitRepoBinding`](crate::domain::git_repo::GitRepoBinding)
@@ -132,41 +133,34 @@ pub trait CanvasService: Send + Sync {
         cmd: CreateCanvasSessionCommand,
     ) -> Result<CanvasSession, CanvasError>;
 
-    /// List canvas sessions owned by `tenant_id`. When `include_archived`
+    /// List `owner`'s canvas sessions in `tenant_id`. When `include_archived`
     /// is false (default), archived sessions are excluded.
     ///
-    /// Audit 002 §4.37.12 — this method is **tenant-scoped**, not
-    /// owner-scoped. Per ADR-106 §Domain Model and ADR-097 (per-user
-    /// tenants), the canvas session is owned by the tenant; for consumer
-    /// users a per-user tenant collapses owner and tenant to the same
-    /// boundary, and for tenant-wide teams (Business / Enterprise)
-    /// sessions are legitimately shared across seats within the colony.
-    /// The previous signature accepted an `owner: &str` argument that the
-    /// implementation discarded, which made the API misleading and
-    /// invited callers to assume per-user filtering. Drop the argument
-    /// entirely so the signature matches the documented intent.
+    /// In a tenant that several people share, a team's or a company's, each
+    /// person's sessions are their own, as their volumes and repositories
+    /// are.
     async fn list_sessions(
         &self,
         tenant_id: &TenantId,
+        owner: &str,
         include_archived: bool,
     ) -> Result<Vec<CanvasSession>, CanvasError>;
 
-    /// Update a session's name and/or archived flag.
+    /// Update a session's name and/or archived flag, when it is the
+    /// command's owner's; otherwise [`CanvasError::NotFound`].
     async fn update_session(
         &self,
         cmd: UpdateCanvasSessionCommand,
     ) -> Result<CanvasSession, CanvasError>;
 
-    /// Load a single session by id; verifies tenant ownership. Returns
-    /// [`CanvasError::NotFound`] for missing or mis-tenanted rows (see
-    /// ADR-106 §Security Considerations — no information leak).
-    ///
-    /// Audit 002 §4.37.12 — tenant-scoped, not owner-scoped (see
-    /// `list_sessions` for rationale).
+    /// Load a single session by id. Returns [`CanvasError::NotFound`] for one
+    /// that is missing, of another tenant or another person's (see ADR-106
+    /// §Security Considerations — no information leak).
     async fn get_session(
         &self,
         id: &CanvasSessionId,
         tenant_id: &TenantId,
+        owner: &str,
     ) -> Result<CanvasSession, CanvasError>;
 
     /// Terminate a session. Transitions status to
@@ -175,11 +169,13 @@ pub trait CanvasService: Send + Sync {
     /// when the session is [`WorkspaceMode::Ephemeral`]. Persistent and
     /// git-linked volumes are retained.
     ///
-    /// Audit 002 §4.37.12 — tenant-scoped, not owner-scoped.
+    /// Only its owner's session is ended; any other is
+    /// [`CanvasError::NotFound`].
     async fn terminate_session(
         &self,
         id: &CanvasSessionId,
         tenant_id: &TenantId,
+        owner: &str,
     ) -> Result<(), CanvasError>;
 }
 
@@ -238,8 +234,8 @@ impl StandardCanvasService {
     /// - [`WorkspaceMode::Persistent`] → new persistent volume labeled from
     ///   the variant payload.
     /// - [`WorkspaceMode::GitLinked`] → reuses the existing `GitRepoBinding`
-    ///   volume; verifies the binding belongs to the caller's tenant and is
-    ///   in [`GitRepoStatus::Ready`].
+    ///   volume; verifies the binding belongs to the caller's tenant, its
+    ///   volume to the caller, and that it is in [`GitRepoStatus::Ready`].
     async fn provision_workspace_volume(
         &self,
         tenant_id: &TenantId,
@@ -282,6 +278,16 @@ impl StandardCanvasService {
                 if binding.tenant_id != *tenant_id {
                     return Err(CanvasError::GitBindingNotFound(*binding_id));
                 }
+                // A repository is its volume's owner's, as the git routes
+                // read it; anybody else's is answered as absent.
+                let volume = self
+                    .volume_service
+                    .get_volume(binding.volume_id)
+                    .await
+                    .map_err(|e| CanvasError::VolumeProvisioningFailed(e.to_string()))?;
+                if volume.ownership != VolumeOwnership::persistent(owner) {
+                    return Err(CanvasError::GitBindingNotFound(*binding_id));
+                }
                 // The binding must have completed its initial clone.
                 if binding.status != GitRepoStatus::Ready {
                     return Err(CanvasError::GitBindingNotReady);
@@ -289,6 +295,20 @@ impl StandardCanvasService {
                 Ok(binding.volume_id)
             }
         }
+    }
+
+    /// `owner`'s session `id` in `tenant_id`. Any other is answered as absent,
+    /// so that nobody learns of another person's (ADR-106 §Security).
+    async fn owned_session(
+        &self,
+        id: &CanvasSessionId,
+        tenant_id: &TenantId,
+        owner: &str,
+    ) -> Result<CanvasSession, CanvasError> {
+        self.session_repo
+            .find_owned(id, tenant_id, owner)
+            .await?
+            .ok_or(CanvasError::NotFound(*id))
     }
 
     /// Drain the aggregate's buffered domain events and publish each to the
@@ -349,15 +369,12 @@ impl CanvasService for StandardCanvasService {
     async fn list_sessions(
         &self,
         tenant_id: &TenantId,
+        owner: &str,
         include_archived: bool,
     ) -> Result<Vec<CanvasSession>, CanvasError> {
-        // ADR-106: canvas sessions are tenant-scoped. Per-user tenants
-        // (ADR-097) collapse "owner" and "tenant" to the same boundary for
-        // consumer users. Tenant-wide teams (Business/Enterprise) legitimately
-        // share sessions across seats within the colony.
         Ok(self
             .session_repo
-            .find_by_owner(tenant_id, include_archived)
+            .find_by_owner(tenant_id, owner, include_archived)
             .await?)
     }
 
@@ -366,14 +383,8 @@ impl CanvasService for StandardCanvasService {
         cmd: UpdateCanvasSessionCommand,
     ) -> Result<CanvasSession, CanvasError> {
         let mut session = self
-            .session_repo
-            .find_by_id(&cmd.session_id)
-            .await?
-            .ok_or(CanvasError::NotFound(cmd.session_id))?;
-
-        if session.tenant_id != cmd.tenant_id {
-            return Err(CanvasError::NotFound(cmd.session_id));
-        }
+            .owned_session(&cmd.session_id, &cmd.tenant_id, &cmd.owner)
+            .await?;
 
         if let Some(name) = cmd.name {
             session.rename(name);
@@ -390,36 +401,18 @@ impl CanvasService for StandardCanvasService {
         &self,
         id: &CanvasSessionId,
         tenant_id: &TenantId,
+        owner: &str,
     ) -> Result<CanvasSession, CanvasError> {
-        let session = self
-            .session_repo
-            .find_by_id(id)
-            .await?
-            .ok_or(CanvasError::NotFound(*id))?;
-
-        if session.tenant_id != *tenant_id {
-            // Collapse to NotFound at the HTTP boundary to avoid disclosing
-            // the existence of other tenants' sessions (ADR-106 §Security).
-            return Err(CanvasError::NotFound(*id));
-        }
-
-        Ok(session)
+        self.owned_session(id, tenant_id, owner).await
     }
 
     async fn terminate_session(
         &self,
         id: &CanvasSessionId,
         tenant_id: &TenantId,
+        owner: &str,
     ) -> Result<(), CanvasError> {
-        let mut session = self
-            .session_repo
-            .find_by_id(id)
-            .await?
-            .ok_or(CanvasError::NotFound(*id))?;
-
-        if session.tenant_id != *tenant_id {
-            return Err(CanvasError::NotFound(*id));
-        }
+        let mut session = self.owned_session(id, tenant_id, owner).await?;
 
         session.terminate();
         let workspace_volume_id = session.workspace_volume_id;

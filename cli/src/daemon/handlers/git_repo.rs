@@ -16,6 +16,10 @@
 //! | `GET    /v1/storage/git/:id/diff` | `volume:read` | **B2** — unified diff (staged or workdir) |
 //! | `POST   /v1/webhooks/git` | HMAC-only (`X-Aegis-Webhook-Secret` header) | Inbound git push webhook |
 //!
+//! The routes act in the workspace the request names: the team's whose
+//! `X-Tenant-Id` the tenant middleware admitted (ADR-111), otherwise the
+//! caller's own. A repository is found only in the workspace it is kept in.
+//!
 //! All JSON endpoints require Keycloak JWT. The webhook endpoint
 //! is exempt from JWT middleware (see
 //! `presentation::keycloak_auth::EXEMPT_PATH_PREFIXES`) and is
@@ -30,7 +34,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 use uuid::Uuid;
@@ -41,11 +45,11 @@ use aegis_orchestrator_core::application::git_repo_service::{
 use aegis_orchestrator_core::domain::credential::CredentialBindingId;
 use aegis_orchestrator_core::domain::git_repo::{GitRef, GitRepoBinding, GitRepoBindingId};
 use aegis_orchestrator_core::domain::iam::UserIdentity;
+use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 use aegis_orchestrator_core::presentation::webhook_guard::MAX_WEBHOOK_BODY_BYTES;
 
-use crate::daemon::handlers::{owner_of, require_identity, tenant_id_from_identity, zaru_tier_of};
-use crate::daemon::state::AppState;
+use crate::daemon::handlers::{owner_of, require_identity, tenant_for_request, zaru_tier_of};
 
 // ============================================================================
 // Request / response types
@@ -147,9 +151,11 @@ fn git_repo_error_response(e: GitRepoError) -> (StatusCode, Json<serde_json::Val
         GitRepoError::UrlValidationFailed(_) | GitRepoError::SshHostKeys(_) => {
             (StatusCode::BAD_REQUEST, e.to_string())
         }
-        GitRepoError::CredentialNotYours | GitRepoError::LabelNotMountable(_) => {
-            (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
-        }
+        GitRepoError::CredentialNotYours
+        | GitRepoError::GitHubCredentialElsewhere
+        | GitRepoError::CredentialInAnotherWorkspace
+        | GitRepoError::LabelNotMountable(_) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        GitRepoError::NotUsableNow => (StatusCode::CONFLICT, e.to_string()),
         GitRepoError::NotYetImplemented(_) => (StatusCode::NOT_IMPLEMENTED, e.to_string()),
         GitRepoError::CloneFailed(_) | GitRepoError::GitFailed(_) => {
             (StatusCode::BAD_GATEWAY, e.to_string())
@@ -244,13 +250,36 @@ fn redacted_binding(b: &GitRepoBinding) -> serde_json::Value {
 // Service access
 // ============================================================================
 
+/// The repository routes' own narrow state: the service, or `None` on a node
+/// with no git repository service.
+#[derive(Clone)]
+pub(crate) struct GitReposState {
+    pub(crate) service: Option<Arc<GitRepoService>>,
+}
+
+/// The routes a signed-in person manages their repositories by (ADR-081,
+/// ADR-106), merged into the daemon router by `router::create_router` beneath
+/// the same layers as every other route.
+pub(crate) fn git_repos_router(state: GitReposState) -> Router {
+    Router::new()
+        .route("/v1/storage/git", post(create_git_repo).get(list_git_repos))
+        .route(
+            "/v1/storage/git/{id}",
+            get(get_git_repo)
+                .patch(update_git_repo)
+                .delete(delete_git_repo),
+        )
+        .route("/v1/storage/git/{id}/refresh", post(refresh_git_repo))
+        .route("/v1/storage/git/{id}/commit", post(commit_git_repo))
+        .route("/v1/storage/git/{id}/push", post(push_git_repo))
+        .route("/v1/storage/git/{id}/diff", get(diff_git_repo))
+        .with_state(state)
+}
+
 fn git_repo_service(
-    state: &AppState,
-) -> Result<
-    Arc<aegis_orchestrator_core::application::git_repo_service::GitRepoService>,
-    (StatusCode, Json<serde_json::Value>),
-> {
-    state.git_repo_service.clone().ok_or((
+    state: &GitReposState,
+) -> Result<Arc<GitRepoService>, (StatusCode, Json<serde_json::Value>)> {
+    state.service.clone().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({"error": "git repo service not configured"})),
     ))
@@ -262,14 +291,15 @@ fn git_repo_service(
 
 /// `POST /v1/storage/git` — create a new binding and spawn the clone.
 pub(crate) async fn create_git_repo(
-    State(state): State<Arc<AppState>>,
+    State(state): State<GitReposState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Json(body): Json<CreateGitRepoRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let tier = zaru_tier_of(identity);
     let svc = git_repo_service(&state)?;
@@ -310,15 +340,16 @@ pub(crate) async fn create_git_repo(
 
 /// `PATCH /v1/storage/git/{id}` — set or clear the binding's note.
 pub(crate) async fn update_git_repo(
-    State(state): State<Arc<AppState>>,
+    State(state): State<GitReposState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateGitRepoRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let svc = git_repo_service(&state)?;
     let binding = svc
@@ -330,13 +361,14 @@ pub(crate) async fn update_git_repo(
 
 /// `GET /v1/storage/git` — list caller's bindings.
 pub(crate) async fn list_git_repos(
-    State(state): State<Arc<AppState>>,
+    State(state): State<GitReposState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:read")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let svc = git_repo_service(&state)?;
 
@@ -356,14 +388,15 @@ pub(crate) async fn list_git_repos(
 /// the caller (avoids leaking existence to other users — ADR-081
 /// §Security).
 pub(crate) async fn get_git_repo(
-    State(state): State<Arc<AppState>>,
+    State(state): State<GitReposState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:read")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let svc = git_repo_service(&state)?;
 
@@ -377,14 +410,15 @@ pub(crate) async fn get_git_repo(
 
 /// `DELETE /v1/storage/git/:id` — cascade delete.
 pub(crate) async fn delete_git_repo(
-    State(state): State<Arc<AppState>>,
+    State(state): State<GitReposState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let svc = git_repo_service(&state)?;
 
@@ -398,14 +432,15 @@ pub(crate) async fn delete_git_repo(
 /// `POST /v1/storage/git/:id/refresh` — fetch + checkout the binding's
 /// pinned [`GitRef`] and update `last_commit_sha`.
 pub(crate) async fn refresh_git_repo(
-    State(state): State<Arc<AppState>>,
+    State(state): State<GitReposState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let svc = git_repo_service(&state)?;
 
@@ -599,15 +634,16 @@ fn detect_webhook_auth(headers: &HeaderMap) -> Option<WebhookAuth> {
 /// JWT (email → name via local-part fallback — see [`commit_author`]).
 /// Response: `200 OK` with `{ "commit_sha": "..." }`.
 pub(crate) async fn commit_git_repo(
-    State(state): State<Arc<AppState>>,
+    State(state): State<GitReposState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Json(body): Json<CommitGitRepoRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let (author_name, author_email) = commit_author(Some(identity));
     let svc = git_repo_service(&state)?;
@@ -632,15 +668,16 @@ pub(crate) async fn commit_git_repo(
 /// Body: `{ "remote"?: string, "ref"?: string }` (defaults: `"origin"`
 /// and the binding's current branch). Response: `204 No Content`.
 pub(crate) async fn push_git_repo(
-    State(state): State<Arc<AppState>>,
+    State(state): State<GitReposState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     body: Option<Json<PushGitRepoRequest>>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:write")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let svc = git_repo_service(&state)?;
 
@@ -669,15 +706,16 @@ pub(crate) async fn push_git_repo(
 /// The JSON envelope is required because downstream consumers (SEAL
 /// gateway's `HttpClient`) JSON-parse every orchestrator response.
 pub(crate) async fn diff_git_repo(
-    State(state): State<Arc<AppState>>,
+    State(state): State<GitReposState>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(id): Path<Uuid>,
     Query(query): Query<DiffGitRepoQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     scope_guard.require("volume:read")?;
     let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
-    let tenant_id = tenant_id_from_identity(Some(identity));
+    let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
     let owner = owner_of(identity);
     let svc = git_repo_service(&state)?;
 
@@ -759,6 +797,21 @@ mod request_tests {
         );
     }
 
+    /// A repository that is not used now is answered 409 with its sentence.
+    #[test]
+    fn a_repository_not_usable_now_is_answered_409_with_the_sentence() {
+        let (status, Json(body)) = git_repo_error_response(GitRepoError::NotUsableNow);
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": "This repository cannot be used in this workspace now."
+                })
+            )
+        );
+    }
+
     /// A git binding naming a credential that is not the caller's active
     /// one is answered 422 with the sentence (AEGIS ADR-136 G2a).
     #[test]
@@ -773,6 +826,24 @@ mod request_tests {
                 })
             ),
             "a credential not the caller's was not answered 422 with the sentence"
+        );
+    }
+
+    /// The caller's own credential of another workspace is answered 422 with
+    /// the sentence that says to add it here too (AEGIS ADR-136 G2, Update
+    /// of 2026-12-30).
+    #[test]
+    fn a_credential_of_another_workspace_is_answered_422_with_what_to_do() {
+        let (status, Json(body)) =
+            git_repo_error_response(GitRepoError::CredentialInAnotherWorkspace);
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                serde_json::json!({
+                    "error": "The credential named for this repository was added in another workspace. Add it in this workspace too to use it here."
+                })
+            )
         );
     }
 
@@ -796,6 +867,10 @@ mod request_tests {
         assert_eq!(request.secret, "s3cr3t");
     }
 }
+
+#[cfg(test)]
+#[path = "git_repo_workspace_tests.rs"]
+mod git_repo_workspace_tests;
 
 /// `POST /v1/webhooks/git` driven over HTTP through [`git_webhook_router`],
 /// beneath the daemon's authentication stack and with no `AppState`

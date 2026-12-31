@@ -57,7 +57,7 @@ async fn a_binding_of_that_url_linked_with_another_credential_is_refused_not_reu
     let other = fx.credential("github", CredentialStatus::Active).await;
     let named = fx.credential("github", CredentialStatus::Active).await;
     let existing = fx
-        .existing_binding("https://git.example.test/org/repo", "main", "repo")
+        .existing_binding("https://github.com/org/repo", "main", "repo")
         .await;
     let mut binding = fx.bindings.find_by_id(&existing).await.unwrap().unwrap();
     binding.credential_binding_id = Some(other);
@@ -91,6 +91,30 @@ async fn a_github_binding_the_run_named_that_is_not_an_active_one_of_yours_is_re
         assert_eq!(sentence, "no active GitHub credential of yours");
     }
     assert!(fx.bindings.all().is_empty(), "a binding was made");
+}
+
+/// AEGIS ADR-136 G2 (Update of 2026-12-30): the run named the person's own
+/// active GitHub binding of another workspace. It is refused with the
+/// sentence that says to add it in this one too, and no binding is made.
+#[tokio::test]
+async fn a_github_binding_of_another_workspace_the_run_named_is_refused_with_what_to_do() {
+    let fx = fixture().await;
+    let named = fx.credential("github", CredentialStatus::Active).await;
+    let mut kept = fx.credentials.find_by_id(&named).await.unwrap().unwrap();
+    kept.tenant_id = TenantId::for_consumer_user(PERSON).unwrap();
+    fx.credentials.save(&kept).await.unwrap();
+
+    let sentence = refusal(
+        fx.resolve(json!([{ "url": URL }]), ServerChoice::Bindings(vec![named]))
+            .await,
+    );
+
+    assert_eq!(
+        sentence,
+        "The credential named for this repository was added in another workspace. Add it in this workspace too to use it here."
+    );
+    assert!(fx.bindings.all().is_empty(), "a binding was made");
+    assert_eq!(fx.runner.steps(), 0, "a git step ran");
 }
 
 /// The workflow start hands the URL's resolution the run's GitHub choice,

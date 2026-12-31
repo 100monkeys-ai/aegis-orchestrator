@@ -488,8 +488,10 @@ impl CanvasSession {
 /// §Domain Model).
 ///
 /// Implemented by the infrastructure layer (PostgreSQL, see
-/// `infrastructure::repositories::postgres_canvas`). All queries are
-/// tenant-scoped to enforce the multi-tenant data isolation boundary.
+/// `infrastructure::repositories::postgres_canvas`). A session's owner is the
+/// owner of its workspace volume, also once that volume is deleted: a deleted
+/// volume's row stays. What a person asks for is read by
+/// [`Self::find_owned`] and [`Self::find_by_owner`].
 #[async_trait]
 pub trait CanvasSessionRepository: Send + Sync {
     /// Upsert a [`CanvasSession`] (insert or update by primary key).
@@ -508,7 +510,16 @@ pub trait CanvasSessionRepository: Send + Sync {
         conversation_id: &ConversationId,
     ) -> Result<Option<CanvasSession>, RepositoryError>;
 
-    /// Return sessions owned by `tenant_id`.
+    /// Load the session `id` if it lies in `tenant_id` and is `owner`'s, or
+    /// `None`.
+    async fn find_owned(
+        &self,
+        id: &CanvasSessionId,
+        tenant_id: &TenantId,
+        owner: &str,
+    ) -> Result<Option<CanvasSession>, RepositoryError>;
+
+    /// Return `owner`'s sessions in `tenant_id`.
     ///
     /// When `include_archived` is `false` (the default for list endpoints),
     /// only non-archived sessions are returned. When `true`, all sessions
@@ -516,6 +527,7 @@ pub trait CanvasSessionRepository: Send + Sync {
     async fn find_by_owner(
         &self,
         tenant_id: &TenantId,
+        owner: &str,
         include_archived: bool,
     ) -> Result<Vec<CanvasSession>, RepositoryError>;
 

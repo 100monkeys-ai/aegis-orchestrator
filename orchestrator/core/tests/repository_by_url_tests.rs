@@ -4,7 +4,7 @@
 //!
 //! AEGIS ADR-141 F2a, through the git repository service the start paths
 //! call and through the workflow start. The repository is a bare repository
-//! on the local disk, reached at `https://git.example.test/org/repo.git` by
+//! on the local disk, reached at `https://github.com/org/repo.git` by
 //! the clone step's own git (its configuration rewrites that host to the
 //! local directory), on a SeaweedFS-shaped volume whose git steps the host's
 //! shell runs.
@@ -89,8 +89,8 @@ use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, T
 use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
 
 const PERSON: &str = "person-sub";
-const URL: &str = "https://git.example.test/org/repo.git";
-const MISSING_URL: &str = "https://git.example.test/org/missing.git";
+const URL: &str = "https://github.com/org/repo.git";
+const MISSING_URL: &str = "https://github.com/org/missing.git";
 const TOKEN: &str = "Mk21-stored-token";
 
 // ===========================================================================
@@ -119,14 +119,14 @@ enum StepMode {
 }
 
 impl ShellStepRunner {
-    /// A runner whose git reaches `https://git.example.test/org/<name>` at
+    /// A runner whose git reaches `https://github.com/org/<name>` at
     /// `<root>/<name>`.
     fn rewriting_to(root: &Path) -> Self {
         let home = tempfile::tempdir().expect("home for the step");
         std::fs::write(
             home.path().join(".gitconfig"),
             format!(
-                "[url \"file://{}/\"]\n\tinsteadOf = https://git.example.test/org/\n",
+                "[url \"file://{}/\"]\n\tinsteadOf = https://github.com/org/\n",
                 root.display()
             ),
         )
@@ -337,9 +337,15 @@ impl GitRepoBindingRepository for Bindings {
     }
     async fn find_by_webhook_lookup_hash(
         &self,
-        _hash: &str,
+        hash: &str,
     ) -> Result<Option<GitRepoBinding>, RepositoryError> {
-        Ok(None)
+        Ok(self
+            .bindings
+            .read()
+            .unwrap()
+            .values()
+            .find(|b| b.webhook_lookup_hash.as_deref() == Some(hash))
+            .cloned())
     }
     async fn count_by_owner(
         &self,
@@ -634,6 +640,15 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_in(TenantId::consumer(), |service| service).await
+}
+
+/// [`fixture`], in the workspace `tenant` and with its service finished by
+/// `wire`.
+async fn fixture_in(
+    tenant: TenantId,
+    wire: impl FnOnce(GitRepoService) -> GitRepoService,
+) -> Fixture {
     let dirs = tempfile::tempdir().unwrap();
     let remotes = dirs.path().join("remotes");
     let bare = remotes.join("repo.git");
@@ -694,8 +709,8 @@ async fn fixture() -> Fixture {
         secrets_manager,
         event_bus,
     )
-    .with_credential_repo(credentials.clone() as Arc<dyn CredentialBindingRepository>)
-    .shared();
+    .with_credential_repo(credentials.clone() as Arc<dyn CredentialBindingRepository>);
+    let service = wire(service).shared();
     Fixture {
         service,
         bindings,
@@ -705,7 +720,7 @@ async fn fixture() -> Fixture {
         runner,
         bare,
         workspace,
-        tenant: TenantId::consumer(),
+        tenant,
         _dirs: dirs,
     }
 }
@@ -833,13 +848,13 @@ async fn a_url_with_a_binding_of_that_url_and_ref_reuses_it_before_any_credentia
     let github = fx.credential("github", CredentialStatus::Active).await;
     let on_release = fx
         .existing_binding(
-            "https://git.example.test/org/repo",
+            "https://github.com/org/repo",
             "release",
             "repo-release",
         )
         .await;
     let on_main = fx
-        .existing_binding("https://git.example.test/org/repo", "main", "repo")
+        .existing_binding("https://github.com/org/repo", "main", "repo")
         .await;
 
     let entries = fx
@@ -1020,7 +1035,7 @@ async fn a_shallow_binding_of_that_url_and_ref_is_not_reused_for_full_history() 
     let fx = fixture().await;
     let github = fx.credential("github", CredentialStatus::Active).await;
     let shallow = fx
-        .existing_binding("https://git.example.test/org/repo", "main", "repo")
+        .existing_binding("https://github.com/org/repo", "main", "repo")
         .await;
 
     let entries = fx
@@ -1763,6 +1778,10 @@ async fn a_workflow_start_whose_url_is_refused_prepares_nothing_and_starts_nothi
 // binding, with this file's fixture.
 #[path = "deny_by_default_orchestrator_2/repository.rs"]
 mod deny_by_default_orchestrator_2;
+
+// A repository in a team's workspace, with this file's fixture.
+#[path = "team_repositories/use_in_a_team.rs"]
+mod use_in_a_team;
 
 /// Every tenant's own tier context, for a run no person started (AEGIS
 /// ADR-169 D2), as these tests read it.

@@ -26,6 +26,10 @@
 //! | A non-fast-forward | `a_push_the_remote_refuses_as_not_a_fast_forward_answers_its_sentence_and_pushes_nothing` |
 //! | The person as author (G5d) | `a_commit_inside_a_run_started_by_a_person_with_a_name_and_email_is_authored_as_them` |
 //! | No person's name, as before (G5d) | `a_run_started_with_no_identity_commits_as_before` |
+//! | A clone's credential, in a run | `a_clone_in_a_run_takes_only_the_github_connection_the_run_chose` |
+//! | The run's own choice | `a_clone_in_a_run_goes_on_with_the_github_connection_the_run_chose` |
+//! | The run's own choice, on another host | `a_clone_in_a_run_takes_the_runs_github_connection_only_to_github_com` |
+//! | A clone outside a run, as before | `a_persons_own_clone_outside_a_run_takes_their_credential` |
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -51,16 +55,22 @@ use crate::application::tool_invocation_service::{ToolInvocationResult, ToolInvo
 use crate::application::user_volume_service::UserVolumeService;
 use crate::application::volume_manager::VolumeService;
 use crate::domain::agent::{Agent, AgentId, AgentManifest, AgentStatus, VolumeSpec};
+use crate::domain::credential::{
+    CredentialBindingId, CredentialBindingRepository, CredentialGrant, CredentialMetadata,
+    CredentialProvider, CredentialScope, CredentialStatus, CredentialType, GrantTarget,
+    OAuthPendingState, UserCredentialBinding,
+};
 use crate::domain::events::{ExecutionEvent, StorageEvent};
 use crate::domain::execution::{Execution, ExecutionId, ExecutionInput, Iteration};
 use crate::domain::fsal::{AegisFSAL, EventPublisher};
 use crate::domain::git_repo::{
     default_work_branch, CloneStrategy, GitRef, GitRepoBinding, GitRepoBindingId,
-    GitRepoBindingRepository, RunRepository,
+    GitRepoBindingRepository, GitRepoStatus, RunRepository,
 };
 use crate::domain::repository::{AgentVersion, RepositoryError, VolumeRepository};
 use crate::domain::runtime::{ContainerStepRunner, InstanceId};
 use crate::domain::seal_session::{CallerAnswer, SealSessionError};
+use crate::domain::secrets::{SecretPath, SecretStore, SensitiveString};
 use crate::domain::security_context::repository::SecurityContextRepository;
 use crate::domain::security_context::SecurityContext;
 use crate::domain::shared_kernel::{TenantId, VolumeId};
@@ -86,6 +96,12 @@ const GIT_USER: &str = "x-access-token";
 const LABEL: &str = "app";
 const NOT_ONE: &str = "repository 'other' is not one of this run's repositories";
 const CLEAN: &str = "nothing to commit: working tree is clean";
+/// A credential of `USER`'s, and one the tests never store.
+const CONNECTION: &str = "4f6b1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e";
+const OTHER_CONNECTION: &str = "5a6b1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e";
+const NO_GITHUB_CHOSEN: &str = "This run has no profile that names your GitHub. Choose a profile that names it, then start the run again.";
+const NOT_THE_RUNS: &str = "The credential named for this repository is not one this run chose.";
+const GITHUB_ONLY: &str = "A GitHub credential is used only for a repository on github.com; this repository is on another host.";
 
 /// A password no other value in the test resembles.
 fn token() -> String {
@@ -704,6 +720,172 @@ async fn refused_push_on(host: bool) {
 }
 
 // ---------------------------------------------------------------------------
+// A clone's credential
+// ---------------------------------------------------------------------------
+
+/// Inside a run, a clone naming a credential takes the GitHub connection
+/// the run's `contexts` chose and no other: anything else is refused, no
+/// repository is made and the address is not called.
+#[tokio::test]
+async fn a_clone_in_a_run_takes_only_the_github_connection_the_run_chose() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "https://localhost:{}/o/r.git",
+        listener.local_addr().unwrap().port()
+    );
+    let mut wrong = Vec::new();
+    for (chose, contexts, provider, sentence) in [
+        ("nothing", None, "github", NO_GITHUB_CHOSEN),
+        (
+            "no GitHub connection",
+            Some(json!({ "github": null })),
+            "github",
+            NO_GITHUB_CHOSEN,
+        ),
+        (
+            "another GitHub connection",
+            Some(json!({ "github": OTHER_CONNECTION })),
+            "github",
+            NOT_THE_RUNS,
+        ),
+        (
+            "it for another server",
+            Some(json!({ "nuclear-notes": CONNECTION })),
+            "nuclear-notes",
+            NO_GITHUB_CHOSEN,
+        ),
+    ] {
+        let harness = Harness::choosing(contexts).await;
+        harness.connection(provider, true).await;
+        let cloned = harness
+            .call(
+                "aegis.git.clone",
+                json!({ "repo_url": url, "label": "r", "credential_binding_id": CONNECTION }),
+            )
+            .await;
+        if told(&cloned) != sentence {
+            wrong.push(format!("a run that chose {chose}: {}", told(&cloned)));
+        }
+        let made = harness.bindings.bindings.read().unwrap().len();
+        if made != 1 {
+            wrong.push(format!(
+                "a run that chose {chose} holds {made} repositories, not its own one"
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        if listener.accept().is_ok() {
+            wrong.push(format!("a run that chose {chose} called the address"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The GitHub connection the run chose is the clone's credential, and the
+/// clone goes on. Its token is not stored here, so the clone ends when it
+/// is read and no host is called.
+#[tokio::test]
+async fn a_clone_in_a_run_goes_on_with_the_github_connection_the_run_chose() {
+    let harness =
+        Harness::choosing(Some(json!({ "github": [OTHER_CONNECTION, CONNECTION] }))).await;
+    harness.connection("github", false).await;
+    let cloned = harness
+        .call(
+            "aegis.git.clone",
+            json!({
+                "repo_url": "https://github.com/o/r.git",
+                "label": "r",
+                "credential_binding_id": CONNECTION
+            }),
+        )
+        .await;
+    assert_eq!(
+        direct(&cloned)["credential_binding_id"],
+        json!(CONNECTION),
+        "the clone did not take the connection the run chose"
+    );
+    harness.assert_clone_went_on().await;
+}
+
+/// The GitHub connection the run chose is for github.com alone: a clone
+/// naming it for an address on another host is refused, no repository is
+/// made and the address is not called.
+#[tokio::test]
+async fn a_clone_in_a_run_takes_the_runs_github_connection_only_to_github_com() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "https://localhost:{}/o/r.git",
+        listener.local_addr().unwrap().port()
+    );
+    let harness = Harness::choosing(Some(json!({ "github": CONNECTION }))).await;
+    harness.connection("github", true).await;
+    let cloned = harness
+        .call(
+            "aegis.git.clone",
+            json!({ "repo_url": url, "label": "r", "credential_binding_id": CONNECTION }),
+        )
+        .await;
+    // A clone that was started calls the address from a task of its own.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let called = listener.accept().is_ok();
+    let made = harness.bindings.bindings.read().unwrap().len();
+    assert_eq!(told(&cloned), GITHUB_ONLY);
+    assert_eq!(made, 1, "the run holds a repository beside its own one");
+    assert!(!called, "the address was called");
+}
+
+/// A clone made by a person's own session, whose execution has no record,
+/// takes any active credential of theirs, as before.
+#[tokio::test]
+async fn a_persons_own_clone_outside_a_run_takes_their_credential() {
+    let harness = Harness::choosing(None).await;
+    harness.connection("github", false).await;
+    let kind = crate::domain::iam::IdentityKind::ConsumerUser {
+        zaru_tier: crate::domain::iam::ZaruTier::Pro,
+        tenant_id: harness.tenant.clone(),
+    };
+    let person = crate::domain::iam::UserIdentity {
+        sub: USER.to_string(),
+        realm_slug: "zaru-consumer".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: kind.clone(),
+    };
+    let mut args = json!({
+        "repo_url": "https://github.com/o/r.git",
+        "label": "r",
+        "credential_binding_id": CONNECTION
+    });
+    let cloned = harness
+        .service
+        .try_dispatch_aegis_tool(
+            "aegis.git.clone",
+            &mut args,
+            ExecutionId::new(),
+            harness.agent_id,
+            0,
+            &[],
+            &security_context(),
+            Some(&person),
+            &crate::domain::iam::TenantScope::new(harness.tenant.clone(), kind),
+            None,
+            None,
+            &crate::domain::execution::ProfileChain::default(),
+            None,
+        )
+        .await
+        .expect("the clone tool is dispatched");
+    assert_eq!(
+        direct(&cloned)["credential_binding_id"],
+        json!(CONNECTION),
+        "a person's own clone did not take their credential"
+    );
+    harness.assert_clone_went_on().await;
+}
+
+// ---------------------------------------------------------------------------
 // The harness
 // ---------------------------------------------------------------------------
 
@@ -716,6 +898,9 @@ struct Harness {
     branch: String,
     tree: PathBuf,
     events: EventReceiver,
+    bindings: Arc<Bindings>,
+    credentials: Arc<Credentials>,
+    secrets: Arc<TestSecretStore>,
     _dirs: tempfile::TempDir,
     _local: Option<(PathBuf, PathBuf)>,
 }
@@ -742,14 +927,98 @@ impl Harness {
         host: bool,
         profile: Option<(&str, &str)>,
     ) -> Self {
-        Self::build(server, host, profile, &[]).await
+        Self::build(server, host, profile, &[], None).await
+    }
+
+    /// As [`Self::new`], the run's `contexts` holding `contexts` and its
+    /// person on the Pro plan, which has room for a second repository.
+    async fn choosing(contexts: Option<Value>) -> Self {
+        let mut harness = Self::build(None, false, None, &[], contexts).await;
+        harness.service = harness.service.with_person_tiers(Arc::new(ProPlan));
+        harness
+    }
+
+    /// Give `USER` the active credential [`CONNECTION`] for `provider`, its
+    /// token stored when `stored`.
+    async fn connection(&self, provider: &str, stored: bool) {
+        let now = chrono::Utc::now();
+        let secret_path = SecretPath::for_tenant(
+            self.tenant.clone(),
+            "kv",
+            format!("users/{USER}/credentials/{CONNECTION}"),
+        );
+        if stored {
+            self.secrets
+                .write(
+                    &secret_path.effective_mount(),
+                    secret_path.path(),
+                    HashMap::from([("value".to_string(), SensitiveString::new(token()))]),
+                )
+                .await
+                .expect("the token is stored");
+        }
+        self.credentials
+            .save(&UserCredentialBinding {
+                id: CredentialBindingId(uuid::Uuid::parse_str(CONNECTION).unwrap()),
+                owner_user_id: USER.to_string(),
+                tenant_id: self.tenant.clone(),
+                credential_type: CredentialType::Secret,
+                provider: CredentialProvider::new(provider),
+                secret_path,
+                scope: CredentialScope::Personal,
+                status: CredentialStatus::Active,
+                metadata: CredentialMetadata {
+                    label: provider.to_string(),
+                    tags: None,
+                    service_url: None,
+                    external_account_id: None,
+                    oauth_scopes: None,
+                    mailbox: None,
+                    reach: None,
+                    calendar: None,
+                    credential_template: None,
+                },
+                grants: Vec::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("the credential is saved");
+    }
+
+    /// The repository beside the run's own names [`CONNECTION`], and its
+    /// clone was started.
+    async fn assert_clone_went_on(&self) {
+        let started = |b: &GitRepoBinding| !matches!(b.status, GitRepoStatus::Pending);
+        let mut last = None;
+        for _ in 0..100 {
+            last = self
+                .bindings
+                .bindings
+                .read()
+                .unwrap()
+                .values()
+                .find(|b| b.id != self.binding)
+                .cloned();
+            if last.as_ref().is_some_and(started) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let made = last.expect("no repository was made");
+        assert_eq!(
+            made.credential_binding_id.map(|id| id.0.to_string()),
+            Some(CONNECTION.to_string()),
+            "the repository was made with another credential"
+        );
+        assert!(started(&made), "the clone was not started");
     }
 
     /// As [`Self::new`], the run also given one binding per label in
     /// `also`, after `app` and in that order, each on the same volume and
     /// not cloned: enough for a call to resolve the run's labels.
     async fn new_also(also: &[&str]) -> Self {
-        Self::build(None, false, None, also).await
+        Self::build(None, false, None, also, None).await
     }
 
     async fn build(
@@ -757,6 +1026,7 @@ impl Harness {
         host: bool,
         profile: Option<(&str, &str)>,
         also: &[&str],
+        contexts: Option<Value>,
     ) -> Self {
         let dirs = tempfile::tempdir().unwrap();
         let workspace = dirs.path().join("ws");
@@ -777,14 +1047,19 @@ impl Harness {
         let volume_repo = Arc::new(InMemoryVolumeRepository::new());
         let user_volume_service = Arc::new(UserVolumeService::new(
             volume_repo.clone() as Arc<dyn VolumeRepository>,
-            Arc::new(NoVolumes) as Arc<dyn VolumeService>,
+            Arc::new(HostVolumes {
+                repo: volume_repo.clone(),
+                root: dirs.path().join("made-volumes"),
+            }) as Arc<dyn VolumeService>,
             event_bus.clone(),
             crate::domain::volume::StorageTierLimits::default(),
         ));
+        let secrets = Arc::new(TestSecretStore::new());
         let secrets_manager = Arc::new(SecretsManager::from_store(
-            Arc::new(TestSecretStore::new()),
+            secrets.clone(),
             event_bus.clone(),
         ));
+        let credentials = Arc::new(Credentials::default());
         let storage_root = dirs.path().join("fsal");
         let fsal = Arc::new(AegisFSAL::new(
             Arc::new(LocalHostStorageProvider::new(&storage_root).unwrap()),
@@ -812,7 +1087,8 @@ impl Harness {
             clone_executor,
             secrets_manager,
             event_bus.clone(),
-        );
+        )
+        .with_credential_repo(credentials.clone() as Arc<dyn CredentialBindingRepository>);
         let git_repos = Arc::new(match profile {
             Some((name, email)) => git_repos
                 .with_person_profiles(Arc::new(Profile(name.to_string(), email.to_string()))),
@@ -922,12 +1198,16 @@ impl Harness {
                 .push(json!({ "binding_id": other.id }));
         }
         let branch = default_work_branch(run);
+        let mut input = json!({ "repositories": repositories });
+        if let Some(contexts) = contexts {
+            input["contexts"] = contexts;
+        }
         let mut execution = Execution::new_with_id(
             execution_id,
             agent_id,
             ExecutionInput {
                 intent: None,
-                input: json!({ "repositories": repositories }),
+                input,
                 workspace_volume_id: None,
                 workspace_volume_mount_path: None,
                 workspace_remote_path: None,
@@ -992,6 +1272,9 @@ impl Harness {
                 workspace.join("repo")
             },
             events,
+            bindings,
+            credentials,
+            secrets,
             _dirs: dirs,
             _local: local,
         }
@@ -1275,22 +1558,121 @@ impl GitRepoBindingRepository for Bindings {
     }
 }
 
-struct NoVolumes;
+/// Every person on the Pro plan.
+struct ProPlan;
 
 #[async_trait]
-impl VolumeService for NoVolumes {
-    async fn create_volume(
+impl crate::application::person_tier::PersonTiers for ProPlan {
+    async fn tier_of(
         &self,
-        _name: String,
-        _tenant_id: TenantId,
-        _storage_class: StorageClass,
-        _size_limit_mb: u64,
-        _ownership: VolumeOwnership,
-    ) -> anyhow::Result<VolumeId> {
+        _: &str,
+    ) -> Result<crate::domain::iam::ZaruTier, crate::application::person_tier::PersonTierError>
+    {
+        Ok(crate::domain::iam::ZaruTier::Pro)
+    }
+}
+
+/// People's credentials, held in memory.
+#[derive(Default)]
+struct Credentials(StdRwLock<HashMap<CredentialBindingId, UserCredentialBinding>>);
+
+#[async_trait]
+impl CredentialBindingRepository for Credentials {
+    async fn save(&self, binding: &UserCredentialBinding) -> anyhow::Result<()> {
+        self.0.write().unwrap().insert(binding.id, binding.clone());
+        Ok(())
+    }
+    async fn find_by_id(
+        &self,
+        id: &CredentialBindingId,
+    ) -> anyhow::Result<Option<UserCredentialBinding>> {
+        Ok(self.0.read().unwrap().get(id).cloned())
+    }
+    async fn find_by_owner(
+        &self,
+        tenant_id: &TenantId,
+        owner_user_id: &str,
+    ) -> anyhow::Result<Vec<UserCredentialBinding>> {
+        Ok(self
+            .0
+            .read()
+            .unwrap()
+            .values()
+            .filter(|b| &b.tenant_id == tenant_id && b.owner_user_id == owner_user_id)
+            .cloned()
+            .collect())
+    }
+    async fn find_active_grants_for_target(
+        &self,
+        _: &TenantId,
+        _: &str,
+        _: &CredentialProvider,
+        _: &GrantTarget,
+    ) -> anyhow::Result<Vec<CredentialGrant>> {
+        Ok(Vec::new())
+    }
+    async fn delete(&self, id: &CredentialBindingId) -> anyhow::Result<()> {
+        self.0.write().unwrap().remove(id);
+        Ok(())
+    }
+    async fn save_oauth_state(
+        &self,
+        _: &str,
+        _: &CredentialBindingId,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<()> {
         anyhow::bail!("not exercised")
     }
-    async fn get_volume(&self, _id: VolumeId) -> anyhow::Result<Volume> {
-        anyhow::bail!("not exercised")
+    async fn find_oauth_state(&self, _: &str) -> anyhow::Result<Option<OAuthPendingState>> {
+        Ok(None)
+    }
+    async fn delete_oauth_state(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn delete_expired_oauth_states(
+        &self,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+}
+
+/// Makes each volume a directory under `root`.
+struct HostVolumes {
+    repo: Arc<InMemoryVolumeRepository>,
+    root: PathBuf,
+}
+
+#[async_trait]
+impl VolumeService for HostVolumes {
+    async fn create_volume(
+        &self,
+        name: String,
+        tenant_id: TenantId,
+        storage_class: StorageClass,
+        size_limit_mb: u64,
+        ownership: VolumeOwnership,
+    ) -> anyhow::Result<VolumeId> {
+        let path = self.root.join(&name);
+        std::fs::create_dir_all(&path)?;
+        let volume = Volume::new(
+            name,
+            tenant_id,
+            storage_class,
+            VolumeBackend::HostPath { path },
+            size_limit_mb * 1024 * 1024,
+            ownership,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.repo.save(&volume).await?;
+        Ok(volume.id)
+    }
+    async fn get_volume(&self, id: VolumeId) -> anyhow::Result<Volume> {
+        self.repo
+            .find_by_id(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("volume not found"))
     }
     async fn list_volumes_by_tenant(&self, _tenant_id: TenantId) -> anyhow::Result<Vec<Volume>> {
         Ok(vec![])
