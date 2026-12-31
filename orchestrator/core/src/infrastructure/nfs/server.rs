@@ -494,6 +494,77 @@ impl AegisFsalAdapter {
         Ok(fileid)
     }
 
+    /// Remove what `path` names: a file as a file, a directory only when it is
+    /// empty. REMOVE and RMDIR both arrive here, as nfsserve does not say which
+    /// was asked, and the storage deletes a directory with everything in it.
+    async fn remove_entry(
+        &self,
+        context: &NfsVolumeContext,
+        path: &str,
+    ) -> Result<(), nfsserve::nfs::nfsstat3> {
+        let failed = |e: crate::domain::fsal::FsalError| {
+            Self::record_fsal_security_metrics(&e);
+            error!("FSAL remove failed: {}", e);
+            fsal_status(&e)
+        };
+        let attrs = self
+            .fsal
+            .getattr(
+                context.execution_id,
+                context.volume_id,
+                path,
+                context.container_uid,
+                context.container_gid,
+                context.workflow_execution_id,
+            )
+            .await
+            .map_err(failed)?;
+        if attrs.file_type != crate::domain::storage::FileType::Directory {
+            return self
+                .fsal
+                .delete_file(
+                    context.execution_id,
+                    context.volume_id,
+                    path,
+                    &context.policy,
+                    None,
+                    None,
+                    context.workflow_execution_id,
+                )
+                .await
+                .map_err(failed);
+        }
+        let entries = self
+            .fsal
+            .readdir(
+                context.execution_id,
+                context.volume_id,
+                path,
+                &context.policy,
+                None,
+                None,
+                context.workflow_execution_id,
+            )
+            .await
+            .map_err(failed)?;
+        if !entries.is_empty() {
+            debug!("NFS RMDIR of a directory that is not empty: {}", path);
+            return Err(nfsserve::nfs::nfsstat3::NFS3ERR_NOTEMPTY);
+        }
+        self.fsal
+            .delete_directory(
+                context.execution_id,
+                context.volume_id,
+                path,
+                &context.policy,
+                None,
+                None,
+                context.workflow_execution_id,
+            )
+            .await
+            .map_err(failed)
+    }
+
     /// Convert FSAL FileAttributes to NFS fattr3
     fn convert_attrs(
         &self,
@@ -1277,42 +1348,7 @@ impl NFSFileSystem for AegisFsalAdapter {
             format!("{parent_path}/{name}")
         };
 
-        // Try to delete as file first, then as directory if file deletion fails
-        let result = match self
-            .fsal
-            .delete_file(
-                context.execution_id,
-                context.volume_id,
-                &file_path,
-                &context.policy,
-                None,
-                None,
-                context.workflow_execution_id,
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(file_err) => {
-                // If file deletion fails, try directory deletion
-                self.fsal
-                    .delete_directory(
-                        context.execution_id,
-                        context.volume_id,
-                        &file_path,
-                        &context.policy,
-                        None,
-                        None,
-                        context.workflow_execution_id,
-                    )
-                    .await
-                    .map_err(|e| {
-                        AegisFsalAdapter::record_fsal_security_metrics(&file_err);
-                        AegisFsalAdapter::record_fsal_security_metrics(&e);
-                        error!("FSAL remove failed: {}", e);
-                        nfsserve::nfs::nfsstat3::NFS3ERR_IO
-                    })
-            }
-        };
+        let result = self.remove_entry(&context, &file_path).await;
 
         match &result {
             Ok(()) => {
@@ -1447,7 +1483,7 @@ impl NFSFileSystem for AegisFsalAdapter {
     }
 }
 
-/// The NFS status a refused `chmod` or LOOKUP answers: a mode a volume file does
+/// The NFS status a refused `chmod`, LOOKUP or REMOVE answers: a mode a volume file does
 /// not keep is NFS3ERR_PERM, a policy's refusal NFS3ERR_ACCES, a file the volume
 /// does not hold NFS3ERR_NOENT, any other failure NFS3ERR_IO (ADR-036 Update
 /// `file-modes-2026-12-22`, M5).
@@ -1790,6 +1826,9 @@ mod known_paths_tests {
     use crate::domain::events::StorageEvent;
     use crate::domain::fsal::EventPublisher;
     use crate::domain::repository::VolumeRepository;
+    use crate::domain::storage::{
+        DirEntry, FileAttributes, FileHandle, OpenMode, StorageError, StorageProvider,
+    };
     use crate::domain::volume::{
         FilerEndpoint, StorageClass, TenantId, Volume, VolumeBackend, VolumeOwnership, VolumeStatus,
     };
@@ -1805,8 +1844,81 @@ mod known_paths_tests {
         async fn publish_storage_event(&self, _: StorageEvent) {}
     }
 
+    /// A scratch directory that notes each directory it is asked to delete,
+    /// and deletes no file while `files_stay`. Making a directory that is
+    /// there already is no error, as with the filer.
+    struct Watched {
+        inner: LocalHostStorageProvider,
+        files_stay: std::sync::atomic::AtomicBool,
+        directories_deleted: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageProvider for Watched {
+        async fn create_directory(&self, path: &str) -> Result<(), StorageError> {
+            match self.inner.create_directory(path).await {
+                Err(StorageError::AlreadyExists(_)) => Ok(()),
+                other => other,
+            }
+        }
+        async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
+            self.directories_deleted.lock().push(path.to_string());
+            self.inner.delete_directory(path).await
+        }
+        async fn set_quota(&self, path: &str, bytes: u64) -> Result<(), StorageError> {
+            self.inner.set_quota(path, bytes).await
+        }
+        async fn get_usage(&self, path: &str) -> Result<u64, StorageError> {
+            self.inner.get_usage(path).await
+        }
+        async fn health_check(&self) -> Result<(), StorageError> {
+            self.inner.health_check().await
+        }
+        async fn open_file(&self, path: &str, mode: OpenMode) -> Result<FileHandle, StorageError> {
+            self.inner.open_file(path, mode).await
+        }
+        async fn read_at(
+            &self,
+            handle: &FileHandle,
+            offset: u64,
+            length: usize,
+        ) -> Result<Vec<u8>, StorageError> {
+            self.inner.read_at(handle, offset, length).await
+        }
+        async fn write_at(
+            &self,
+            handle: &FileHandle,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<usize, StorageError> {
+            self.inner.write_at(handle, offset, data).await
+        }
+        async fn close_file(&self, handle: &FileHandle) -> Result<(), StorageError> {
+            self.inner.close_file(handle).await
+        }
+        async fn stat(&self, path: &str) -> Result<FileAttributes, StorageError> {
+            self.inner.stat(path).await
+        }
+        async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
+            self.inner.readdir(path).await
+        }
+        async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
+            self.inner.create_file(path, mode).await
+        }
+        async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
+            if self.files_stay.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StorageError::Timeout);
+            }
+            self.inner.delete_file(path).await
+        }
+        async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
+            self.inner.rename(from, to).await
+        }
+    }
+
     struct Fixture {
         _root: tempfile::TempDir,
+        storage: Arc<Watched>,
         adapter: AegisFsalAdapter,
         contexts: Arc<RwLock<HashMap<VolumeId, NfsVolumeContext>>>,
         volume: VolumeId,
@@ -1843,8 +1955,13 @@ mod known_paths_tests {
             })
             .await
             .expect("volume saved");
+            let storage = Arc::new(Watched {
+                inner: LocalHostStorageProvider::new(root.path()).expect("storage"),
+                files_stay: false.into(),
+                directories_deleted: Mutex::new(Vec::new()),
+            });
             let fsal = Arc::new(AegisFSAL::new(
-                Arc::new(LocalHostStorageProvider::new(root.path()).expect("storage")),
+                storage.clone(),
                 repo as Arc<dyn VolumeRepository>,
                 Arc::new(RwLock::new(HashMap::new())),
                 Arc::new(NoEvents),
@@ -1870,6 +1987,7 @@ mod known_paths_tests {
             let top = adapter.known(top, "/".to_string()).expect("the root");
             Self {
                 _root: root,
+                storage,
                 adapter,
                 contexts,
                 volume,
@@ -1939,6 +2057,55 @@ mod known_paths_tests {
 
         let moved = adapter.lookup(top, &name("e")).await.expect("e");
         assert!(adapter.lookup(moved, &name("f")).await.is_ok());
+    }
+
+    /// REMOVE and RMDIR both arrive at `remove`: a directory goes only when it
+    /// is empty, and one that is not keeps what it holds.
+    #[tokio::test]
+    async fn a_directory_is_removed_only_when_it_is_empty() {
+        let fixture = Fixture::new(Limits::default()).await;
+        let (adapter, top) = (&fixture.adapter, fixture.top);
+        let (dir, _) = adapter.mkdir(top, &name("d")).await.expect("mkdir");
+        let (within, _) = adapter.mkdir(dir, &name("e")).await.expect("mkdir");
+        let file = fixture.made(within, "f").await;
+
+        for (parent, held) in [(top, "d"), (dir, "e")] {
+            let answer = adapter.remove(parent, &name(held)).await;
+            let not_empty = matches!(answer, Err(nfsstat3::NFS3ERR_NOTEMPTY));
+            assert!(not_empty, "{held}: {answer:?}");
+        }
+        assert_eq!(*fixture.storage.directories_deleted.lock(), [""; 0]);
+        assert!(fixture.holds(dir) && fixture.holds(within) && fixture.holds(file));
+        assert!(adapter.lookup(within, &name("f")).await.is_ok());
+
+        adapter.remove(within, &name("f")).await.expect("the file");
+        adapter.remove(dir, &name("e")).await.expect("empty now");
+        adapter.remove(top, &name("d")).await.expect("empty now");
+        let answer = adapter.lookup(top, &name("d")).await;
+        assert!(matches!(answer, Err(nfsstat3::NFS3ERR_NOENT)), "{answer:?}");
+    }
+
+    /// A file is removed as a file alone: when that fails, the failure is the
+    /// answer.
+    #[tokio::test]
+    async fn a_file_that_cannot_be_removed_is_not_tried_as_a_directory() {
+        let fixture = Fixture::new(Limits::default()).await;
+        let (adapter, top) = (&fixture.adapter, fixture.top);
+        fixture.made(top, "f").await;
+        let files_stay = &fixture.storage.files_stay;
+        files_stay.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let answer = adapter.remove(top, &name("f")).await;
+        assert!(matches!(answer, Err(nfsstat3::NFS3ERR_IO)), "{answer:?}");
+        assert_eq!(*fixture.storage.directories_deleted.lock(), [""; 0]);
+        assert!(adapter.lookup(top, &name("f")).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn removing_a_name_that_is_not_there_says_so() {
+        let fixture = Fixture::new(Limits::default()).await;
+        let answer = fixture.adapter.remove(fixture.top, &name("no")).await;
+        assert!(matches!(answer, Err(nfsstat3::NFS3ERR_NOENT)), "{answer:?}");
     }
 
     /// A request that was under way when the registration ended adds nothing.
