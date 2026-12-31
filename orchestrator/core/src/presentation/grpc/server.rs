@@ -561,6 +561,18 @@ impl AegisRuntime for AegisRuntimeService {
         }
         let req = request.into_inner();
 
+        // ADR-016: only a service account names a parent run. Refused before
+        // anything is looked up (ITEM-424).
+        if req.parent_execution_id.is_some()
+            && identity.as_ref().is_some_and(|caller| {
+                !matches!(caller.identity_kind, IdentityKind::ServiceAccount { .. })
+            })
+        {
+            return Err(Status::permission_denied(
+                "only a service account may name a parent execution",
+            ));
+        }
+
         // Parse agent_id — accept UUID or human-readable name (resolved via agent_service)
         let agent_id = if let Ok(id) = AgentId::from_string(&req.agent_id) {
             id
@@ -663,19 +675,19 @@ impl AegisRuntime for AegisRuntimeService {
         // Channel for streaming events
         let (tx, rx) = mpsc::channel(100);
 
-        // ADR-083: prefer explicit security_context_name from the request (e.g. when
-        // the Temporal worker calls back with the context propagated through the
-        // workflow input), falling back to the identity-derived context name.
-        let security_context_name = req
-            .security_context_name
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                identity
-                    .as_ref()
-                    .map(|id| id.to_security_context_name())
-                    .unwrap_or_else(|| "aegis-system-operator".to_string())
-            });
+        // ADR-083: a service account may name the context (the Temporal worker
+        // calls back with the one its workflow input carries); any other
+        // caller runs in their own, as over HTTP (ITEM-424).
+        let named_context = req.security_context_name.clone().filter(|s| !s.is_empty());
+        let security_context_name = match identity.as_ref() {
+            Some(caller)
+                if !matches!(caller.identity_kind, IdentityKind::ServiceAccount { .. }) =>
+            {
+                caller.to_security_context_name()
+            }
+            Some(caller) => named_context.unwrap_or_else(|| caller.to_security_context_name()),
+            None => named_context.unwrap_or_else(|| "aegis-system-operator".to_string()),
+        };
 
         // Clone for async task
         let execution_service = self.execution_service.clone();
@@ -3191,6 +3203,11 @@ mod tests {
         assert!(unchecked_start(&anyhow!("the agent is paused")).is_none());
     }
 
+    /// The agent and security context of every `start_execution` of
+    /// [`TestExecutionService`], or `child of <run>` for a child; a test finds
+    /// its own by its agent's id.
+    static STARTED_IN: Mutex<Vec<(AgentId, String)>> = Mutex::new(Vec::new());
+
     struct TestExecutionService {
         execution_id: ExecutionId,
         stream_events: Vec<DomainExecutionEvent>,
@@ -3202,11 +3219,15 @@ mod tests {
     impl ExecutionService for TestExecutionService {
         async fn start_execution(
             &self,
-            _agent_id: AgentId,
+            agent_id: AgentId,
             _input: ExecutionInput,
-            _security_context_name: String,
+            security_context_name: String,
             _identity: Option<&crate::domain::iam::UserIdentity>,
         ) -> Result<ExecutionId> {
+            STARTED_IN
+                .lock()
+                .expect("STARTED_IN mutex poisoned")
+                .push((agent_id, security_context_name));
             Ok(self.execution_id)
         }
 
@@ -3223,13 +3244,15 @@ mod tests {
 
         async fn start_child_execution(
             &self,
-            _agent_id: AgentId,
+            agent_id: AgentId,
             _input: ExecutionInput,
-            _parent_execution_id: ExecutionId,
+            parent_execution_id: ExecutionId,
         ) -> Result<ExecutionId> {
-            Err(anyhow!(
-                "start_child_execution not used in grpc server tests"
-            ))
+            STARTED_IN
+                .lock()
+                .expect("STARTED_IN mutex poisoned")
+                .push((agent_id, format!("child of {}", parent_execution_id.0)));
+            Ok(self.execution_id)
         }
 
         async fn get_execution_unscoped(&self, _id: ExecutionId) -> Result<Execution> {
@@ -3471,6 +3494,225 @@ mod tests {
             execution_service,
             Arc::new(NoopAgentLifecycleService::default()),
         ))
+    }
+
+    /// ITEM-424: whose security context `ExecuteAgent` starts a run in.
+    mod execute_agent_context {
+        use super::cortex_proxy_tenant_isolation::StaticIdentityProvider;
+        use super::*;
+        use crate::domain::iam::{
+            AegisRole, IamError, IdentityKind, IdentityProvider, IdentityRealm, UserIdentity,
+            ValidatedIdentityToken, ZaruTier,
+        };
+
+        /// [`StaticIdentityProvider`] whose token may execute agents.
+        struct MayExecute(StaticIdentityProvider);
+
+        #[async_trait]
+        impl IdentityProvider for MayExecute {
+            async fn validate_token(
+                &self,
+                raw_jwt: &str,
+            ) -> std::result::Result<ValidatedIdentityToken, IamError> {
+                let mut token = self.0.validate_token(raw_jwt).await?;
+                token.raw_claims = serde_json::json!({ "scope": "agent:execute" });
+                Ok(token)
+            }
+            fn resolve_tier(
+                &self,
+                token: &ValidatedIdentityToken,
+            ) -> std::result::Result<ZaruTier, IamError> {
+                self.0.resolve_tier(token)
+            }
+            fn resolve_role(
+                &self,
+                token: &ValidatedIdentityToken,
+            ) -> std::result::Result<AegisRole, IamError> {
+                self.0.resolve_role(token)
+            }
+            fn known_realms(&self) -> Vec<IdentityRealm> {
+                self.0.known_realms()
+            }
+        }
+
+        fn identity(sub: &str, realm_slug: &str, identity_kind: IdentityKind) -> UserIdentity {
+            UserIdentity {
+                sub: sub.to_string(),
+                realm_slug: realm_slug.to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind,
+            }
+        }
+
+        fn person() -> UserIdentity {
+            identity(
+                "user-a-sub",
+                "zaru-consumer",
+                IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Free,
+                    tenant_id: TenantId::for_consumer_user("user-a-sub").expect("consumer tenant"),
+                },
+            )
+        }
+
+        fn worker() -> UserIdentity {
+            identity(
+                "service-account-aegis-temporal-worker",
+                "aegis-system",
+                IdentityKind::ServiceAccount {
+                    client_id: "aegis-temporal-worker".to_string(),
+                },
+            )
+        }
+
+        /// `caller` asks for a run of a new agent, naming a context and a
+        /// parent run: the agent, or the refusal.
+        async fn execute(
+            caller: UserIdentity,
+            named: Option<&str>,
+            parent: Option<&str>,
+        ) -> std::result::Result<AgentId, Status> {
+            let agent_id = AgentId::new();
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: Vec::new(),
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let validation_service = test_validation_service(execution_service.clone());
+            let auth = GrpcIamAuthInterceptor::new(
+                Arc::new(MayExecute(StaticIdentityProvider { identity: caller })),
+                &crate::domain::node_config::GrpcAuthConfig {
+                    enabled: true,
+                    exempt_methods: vec![],
+                },
+            );
+            let service = AegisRuntimeService::new(execution_service, validation_service)
+                .with_grpc_auth(auth);
+            let mut request = Request::new(ExecuteAgentRequest {
+                agent_id: agent_id.0.to_string(),
+                input: "hello".to_string(),
+                security_context_name: named.map(str::to_string),
+                parent_execution_id: parent.map(str::to_string),
+                ..Default::default()
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", "Bearer test-token".parse().unwrap());
+            service.execute_agent(request).await.map(|_stream| agent_id)
+        }
+
+        /// What the run of `agent_id` started in.
+        async fn start_of(agent_id: AgentId) -> String {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let context = STARTED_IN
+                        .lock()
+                        .expect("STARTED_IN mutex poisoned")
+                        .iter()
+                        .find(|(started, _)| started.0 == agent_id.0)
+                        .map(|(_, context)| context.clone());
+                    if let Some(context) = context {
+                        break context;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the run starts")
+        }
+
+        /// The context the run starts in when `caller` names `named`.
+        async fn started_in(caller: UserIdentity, named: Option<&str>) -> String {
+            let agent_id = execute(caller, named, None)
+                .await
+                .expect("the call is served");
+            start_of(agent_id).await
+        }
+
+        /// A caller of every kind but a service account.
+        fn all_but_a_service_account() -> Vec<UserIdentity> {
+            vec![
+                person(),
+                identity(
+                    "user-b-sub",
+                    "tenant-acme",
+                    IdentityKind::TenantUser {
+                        tenant_slug: "acme".to_string(),
+                    },
+                ),
+                identity(
+                    "operator-sub",
+                    "aegis-system",
+                    IdentityKind::Operator {
+                        aegis_role: AegisRole::Operator,
+                    },
+                ),
+                identity(
+                    "workload-sub",
+                    "aegis-system",
+                    IdentityKind::Workload {
+                        tenant_id: TenantId::for_consumer_user("a").unwrap(),
+                        binding: uuid::Uuid::nil(),
+                        issuer: uuid::Uuid::nil(),
+                    },
+                ),
+            ]
+        }
+
+        /// Only a service account names a parent run. An id that is none is
+        /// refused alike: the answer says nothing about the run.
+        #[tokio::test]
+        async fn a_person_who_names_a_parent_run_is_refused() {
+            let parent = ExecutionId::new().0.to_string();
+            for caller in all_but_a_service_account() {
+                for named in [parent.as_str(), "not-an-id"] {
+                    let kind = &caller.identity_kind;
+                    let Err(refused) = execute(caller.clone(), None, Some(named)).await else {
+                        panic!("{kind:?} may not name a parent run");
+                    };
+                    assert_eq!(
+                        refused.code(),
+                        tonic::Code::PermissionDenied,
+                        "{kind:?}: {refused:?}"
+                    );
+                    assert!(
+                        !refused.message().contains(named),
+                        "the answer names the run: {}",
+                        refused.message()
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn the_worker_starts_a_child_of_the_run_it_names() {
+            let parent = ExecutionId::new().0.to_string();
+            let agent_id = execute(worker(), None, Some(&parent))
+                .await
+                .expect("the call is served");
+            assert_eq!(start_of(agent_id).await, format!("child of {parent}"));
+        }
+
+        #[tokio::test]
+        async fn a_person_who_names_a_context_runs_in_their_own() {
+            assert_eq!(
+                started_in(person(), Some("aegis-system-operator")).await,
+                "zaru-free"
+            );
+            assert_eq!(started_in(person(), None).await, "zaru-free");
+        }
+
+        #[tokio::test]
+        async fn the_worker_runs_an_agent_in_the_context_it_names() {
+            assert_eq!(started_in(worker(), Some("zaru-pro")).await, "zaru-pro");
+            assert_eq!(
+                started_in(worker(), None).await,
+                "aegis-system-agent-runtime"
+            );
+        }
     }
 
     #[tokio::test]
