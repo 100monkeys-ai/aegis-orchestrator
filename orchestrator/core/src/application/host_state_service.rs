@@ -2029,10 +2029,17 @@ impl HostStateService {
         if resolved.is_empty() {
             return Err(HostStateError::NoTargets(format!("{target:?}")));
         }
+        let left_out = self
+            .resolver
+            .left_out(tenant, target, &resolved)
+            .await
+            .map_err(|e| HostStateError::NoTargets(e.to_string()))?;
         let secrets = errors_told::step_secrets(&args);
         let mut run = self
             .dispatch_fleet(tenant, resolved, tool, args, context, mode, principal)
             .await?;
+        let left_out = left_out.into_iter().map(|(id, why)| (id.to_string(), why));
+        run.skipped.extend(left_out);
         for host in &mut run.hosts {
             let error = host.error.take();
             host.error = error.map(|e| errors_told::without_step_secrets(&e, &secrets));
@@ -3014,6 +3021,38 @@ mod tests {
         assert!(run.hosts[0].ok);
         let size = format!("{run:?}").len();
         assert!(size < 16 * 1024, "{size} bytes");
+    }
+
+    /// A workflow step over every host names the one whose edge is away, and
+    /// the hosts that answered are still a success.
+    #[tokio::test]
+    async fn a_fleet_step_names_the_host_whose_edge_is_away() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let here = hub_edge(&tenant, &["shell"]);
+        let away = hub_edge(&tenant, &["shell"]);
+        for edge in [&here, &away] {
+            w.edges.upsert(edge).await.unwrap();
+        }
+        let (_guard, _seen) = fake_hub(&w, here.node_id, |_, _| serde_json::json!({}));
+        let run = w
+            .service
+            .invoke_fleet(
+                &tenant,
+                &crate::domain::edge::EdgeTarget::All,
+                "cmd.run",
+                serde_json::json!({ "command": "uname" }),
+                "host-admin",
+                FleetMode::Sequential,
+                &principal(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.hosts.len(), 1, "{run:?}");
+        assert!(run.hosts[0].ok, "{run:?}");
+        assert_eq!(run.skipped.len(), 1, "{run:?}");
+        assert_eq!(run.skipped[0].0, away.node_id.to_string());
+        assert!(run.skipped[0].1.contains("own edge is away"), "{run:?}");
     }
 
     /// A host state named for a host by its daemon's id is applied through

@@ -5661,6 +5661,10 @@ impl ToolInvocationService {
             .resolve(tenant, &target)
             .await
             .map_err(|e| edge_refusal("resolve", e))?;
+        let left_out = resolver
+            .left_out(tenant, &target, &resolved)
+            .await
+            .map_err(|e| edge_refusal("resolve", e))?;
         let answered = AnsweredOutput::new(
             &tool_name,
             args.get("args").unwrap_or(&Value::Null),
@@ -5755,6 +5759,9 @@ impl ToolInvocationService {
                 _ => {}
             }
         }
+        skipped.extend(left_out.into_iter().map(
+            |(node, why)| serde_json::json!({ "node_id": node.to_string(), "reason": why }),
+        ));
         let failed = hosts.iter().filter(|h| h["ok"] != true).count();
         let mut answer = serde_json::json!({
             "fleet_command_id": fleet_id,

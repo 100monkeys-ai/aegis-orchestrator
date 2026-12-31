@@ -433,6 +433,25 @@ impl EdgeFleetResolver {
             .collect())
     }
 
+    /// The hosts `target` names that a tool run on `resolved`, each on its
+    /// own edge, does not reach, with the words for the run's record.
+    pub async fn left_out(
+        &self,
+        tenant: &TenantId,
+        target: &EdgeTarget,
+        resolved: &[NodeId],
+    ) -> Result<Vec<(NodeId, String)>, EdgeRouterError> {
+        let hosts: Vec<ResolvedHost> = resolved.iter().copied().map(ResolvedHost::Daemon).collect();
+        let away = self.unreached(tenant, target, &hosts).await?;
+        Ok(away
+            .into_iter()
+            .map(|id| {
+                let why = "not reached: its own edge is away, and this tool runs only there";
+                (id, why.to_string())
+            })
+            .collect())
+    }
+
     /// The name a person knows each host of `tenant` by, by the ids a run
     /// may name it by: its edge's, and those of the spokes that lead to it.
     /// Empty when they cannot be read.

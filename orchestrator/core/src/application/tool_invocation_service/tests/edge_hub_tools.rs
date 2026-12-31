@@ -4173,6 +4173,34 @@ async fn a_fleet_call_answers_each_hosts_output() {
     assert_eq!(run["hosts"][0]["stderr"], "a warning\n", "{run}");
 }
 
+/// A call over every host names the one whose edge is away, and still counts
+/// no host as failed.
+#[tokio::test]
+async fn a_fleet_call_names_the_host_whose_edge_is_away() {
+    let w = world();
+    let a = tenant(ALICE);
+    let here = edge(&a, &["host.facts"]);
+    let away = edge(&a, &["host.facts"]);
+    let bobs = edge(&tenant(BOB), &["host.facts"]);
+    for enrolled in [&here, &away, &bobs] {
+        w.edges.upsert(enrolled).await.unwrap();
+    }
+    let (_guard, _seen) = hub(&w, here.node_id, facts);
+    let run = fleet(
+        &w,
+        ALICE,
+        json!({ "target": "All", "tool_name": "host.facts" }),
+    )
+    .await;
+    assert_eq!(run["hosts"].as_array().unwrap().len(), 1, "{run}");
+    assert_eq!(run["failed_hosts"], 0, "{run}");
+    let skipped = run["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{run}");
+    assert_eq!(skipped[0]["node_id"], away.node_id.to_string(), "{run}");
+    let why = skipped[0]["reason"].as_str().unwrap();
+    assert!(why.contains("its own edge is away"), "{run}");
+}
+
 /// zaru ITEM-821: an answer carries the beginning and the end of a long
 /// output, whatever its host sent, and says how much is missing.
 #[tokio::test]
