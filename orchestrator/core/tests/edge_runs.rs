@@ -762,7 +762,10 @@ async fn a_step_whose_files_cannot_be_given_is_refused() {
     let without = open().await;
     let refused = without.runs.run_step(step_with_files(without.run)).await;
     let refused = refused.map(|_| ()).unwrap_err().to_string();
-    assert!(refused.contains("no Carbon Forge tree service"), "{refused}");
+    assert!(
+        refused.contains("no Carbon Forge tree service"),
+        "{refused}"
+    );
     assert!(without.host.containers.lock().is_empty());
 
     let open = open().await;

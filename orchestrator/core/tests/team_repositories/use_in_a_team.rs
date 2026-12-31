@@ -32,8 +32,7 @@ use aegis_orchestrator_core::domain::tenancy::TenantTier;
 /// Another member of the team, who stays one throughout.
 const COLLEAGUE: &str = "colleague-sub";
 const NOT_NOW: &str = "This repository cannot be used in this workspace now.";
-const NO_WEBHOOKS_NOW: &str =
-    "webhook rejected: this repository is not refreshed by webhooks now";
+const NO_WEBHOOKS_NOW: &str = "webhook rejected: this repository is not refreshed by webhooks now";
 const BODY: &[u8] = b"{\"ref\":\"refs/heads/main\"}";
 
 /// The team and its members as they stand when read.
@@ -233,8 +232,7 @@ async fn with_a_signed_push(
     credential: Option<CredentialBindingId>,
 ) -> (GitRepoBindingId, String, WebhookAuth) {
     use hmac::{Hmac, Mac};
-    let mut cmd =
-        CreateGitRepoCommand::new(fx.tenant.clone(), PERSON, ZaruTier::Pro, URL, "repo");
+    let mut cmd = CreateGitRepoCommand::new(fx.tenant.clone(), PERSON, ZaruTier::Pro, URL, "repo");
     cmd.auto_refresh = true;
     cmd.credential_binding_id = credential;
     let binding = fx.service.create_binding(cmd).await.expect("a repository");
@@ -272,11 +270,19 @@ async fn a_team_repository_is_used_only_while_its_team_and_its_person_are_active
         let mut answers = vec![
             (
                 "a run's push",
-                told(service.push_for_run(run, &id, tenant, PERSON, &branch).await),
+                told(
+                    service
+                        .push_for_run(run, &id, tenant, PERSON, &branch)
+                        .await,
+                ),
             ),
             (
                 "a run's landing",
-                told(service.land_for_run(run, &id, tenant, PERSON, &branch).await),
+                told(
+                    service
+                        .land_for_run(run, &id, tenant, PERSON, &branch)
+                        .await,
+                ),
             ),
             (
                 "a run's commit",

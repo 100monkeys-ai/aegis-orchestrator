@@ -59,7 +59,11 @@ fn the_rules_for_lists_are_checked_when_a_registration_is_stored() {
         ("/pages/total", json!("total_count"), "items"),
         ("/sets/0/field", json!("colour"), "not placed"),
         ("/sets/1/field", json!("flows"), "named once"),
-        ("/sets/2/field", json!("rules"), "placed by shape.object too"),
+        (
+            "/sets/2/field",
+            json!("rules"),
+            "placed by shape.object too",
+        ),
         ("/sets/2/argument", Value::Null, "together"),
         ("/sets/2/resolve/args", json!({}), "given the entry"),
         ("/sets/2/write", json!("groups/get"), "is no read"),
@@ -95,7 +99,10 @@ fn the_rules_for_lists_are_checked_when_a_registration_is_stored() {
     assert_eq!(problems(counted), Vec::<String>::new());
     let mut on_a_server = registration();
     on_a_server["server"] = json!("hosting");
-    on_a_server["kinds"][0].as_object_mut().unwrap().remove("api");
+    on_a_server["kinds"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("api");
     let p = problems(on_a_server);
     assert!(p.iter().any(|x| x.contains("kind with an api")), "{p:?}");
 }
@@ -114,11 +121,17 @@ fn a_kind_says_how_its_lists_are_answered_and_no_name_in_it_is_unknown() {
         let pages = kind.remove("pages").unwrap();
         kind.insert("page".into(), pages);
     });
-    assert!(misspelt.iter().any(|x| x.contains("\"page\"")), "{misspelt:?}");
+    assert!(
+        misspelt.iter().any(|x| x.contains("\"page\"")),
+        "{misspelt:?}"
+    );
     let forgotten = kind(|kind| {
         kind.remove("pages");
     });
-    assert!(forgotten.iter().any(|x| x.contains("whole_lists")), "{forgotten:?}");
+    assert!(
+        forgotten.iter().any(|x| x.contains("whole_lists")),
+        "{forgotten:?}"
+    );
     let whole = kind(|kind| {
         kind.remove("pages");
         kind.insert("whole_lists".into(), json!(true));
@@ -134,7 +147,10 @@ fn a_kind_says_how_its_lists_are_answered_and_no_name_in_it_is_unknown() {
         }
         kind.insert("whole_lists".into(), json!(true));
     });
-    assert!(of_nothing.iter().any(|x| x.contains("whole_lists")), "{of_nothing:?}");
+    assert!(
+        of_nothing.iter().any(|x| x.contains("whole_lists")),
+        "{of_nothing:?}"
+    );
 }
 
 #[test]
@@ -143,7 +159,9 @@ fn a_set_with_calls_of_its_own_is_no_field_of_the_object() {
     assert_eq!(converge.declared, json!({ "name": "deploy" }));
     assert_eq!(converge.lists.sets[0].names, ["web", "docs"]);
     assert!(state("").unwrap().lists.sets.is_empty());
-    assert!(state(", projects: []").unwrap().lists.sets[0].names.is_empty());
+    assert!(state(", projects: []").unwrap().lists.sets[0]
+        .names
+        .is_empty());
     for (bad, needle) in [
         (", projects: web", "list of names"),
         (", projects: [web, web]", "twice"),
@@ -165,7 +183,10 @@ fn a_field_that_names_the_object_need_not_be_placed() {
     );
     assert_eq!(converge.declared, json!({ "name": "deploy" }));
     let p = state(", colour: red").unwrap_err();
-    assert!(p.iter().any(|x| x.contains("colour is not a field")), "{p:?}");
+    assert!(
+        p.iter().any(|x| x.contains("colour is not a field")),
+        "{p:?}"
+    );
 }
 
 #[test]
@@ -250,10 +271,12 @@ fn what_a_write_leaves_out_is_named_with_its_value() {
 /// what is said of the list begins where the two differ.
 #[test]
 fn an_entry_a_write_drops_from_a_list_is_named() {
-    let check = |n: usize| json!({ "context": format!("a check with a rather long name, number {n:02}") });
+    let check =
+        |n: usize| json!({ "context": format!("a check with a rather long name, number {n:02}") });
     let held: Vec<Value> = (0..12).map(check).collect();
     let declared: Vec<Value> = (0..12).filter(|n| *n != 8).map(check).collect();
-    let rules = |checks: Vec<Value>| json!([{ "type": "checks", "parameters": { "required": checks } }]);
+    let rules =
+        |checks: Vec<Value>| json!([{ "type": "checks", "parameters": { "required": checks } }]);
     let converge = state(&format!(", rules: {}", rules(declared))).unwrap();
     let have = json!({ "name": "deploy", "rules": rules(held) });
     let dropped: Vec<Value> = converge
@@ -286,8 +309,14 @@ fn the_words_of_an_answer_stay_inside_of_their_quotes() {
         message: "no\u{202e}\n\"; would delete nothing".into(),
     }
     .refusal();
-    assert!(said.contains("403") && said.contains("would delete nothing"), "{said}");
-    assert!(!said.contains('\n') && !said.contains('\u{202e}'), "{said:?}");
+    assert!(
+        said.contains("403") && said.contains("would delete nothing"),
+        "{said}"
+    );
+    assert!(
+        !said.contains('\n') && !said.contains('\u{202e}'),
+        "{said:?}"
+    );
     assert_eq!(said.matches('"').count(), 2, "{said}");
 }
 

@@ -158,7 +158,11 @@ impl AppRights {
                 }
             }
         }
-        for name in self.read.keys().filter(|name| !self.write.contains_key(*name)) {
+        for name in self
+            .read
+            .keys()
+            .filter(|name| !self.write.contains_key(*name))
+        {
             p.push(format!(
                 "rights.write must hold {name} too, because an apply reads before it writes"
             ));

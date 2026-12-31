@@ -411,14 +411,22 @@ mod tests {
             ("((secret.a#k))", "((secret.a#k))", true),
             ("{{input.x}}", "plain", true),
             ("((secret.{{{input.x}}}))", "((secret.b/c#k))", true),
-            ("((secret.a#k)):((secret.b#k))", "((secret.a#k)):((secret.b#k))", true),
+            (
+                "((secret.a#k)):((secret.b#k))",
+                "((secret.a#k)):((secret.b#k))",
+                true,
+            ),
             // A template outside the reference: what is written out stays.
             (
                 "https://{{input.host}}/((secret.a#k))",
                 "https://h/((secret.a#k))",
                 true,
             ),
-            ("{{#if input.x}}((secret.a#k)){{/if}}", "((secret.a#k))", true),
+            (
+                "{{#if input.x}}((secret.a#k)){{/if}}",
+                "((secret.a#k))",
+                true,
+            ),
             (
                 "((secret.{{{input.x}}})) ((secret.a#k))",
                 "((secret.c#k)) ((secret.a#k))",

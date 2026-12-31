@@ -209,7 +209,8 @@ impl RunsOn {
             }
             NamedRunner::Group(group) => {
                 if self.group.as_ref().is_some_and(|other| other != group) {
-                    let why = "it names another group than an earlier state, and a run is on one machine";
+                    let why =
+                        "it names another group than an earlier state, and a run is on one machine";
                     return Err(why.to_string());
                 }
                 self.group = Some(group.clone());

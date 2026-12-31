@@ -281,10 +281,7 @@ async fn a_relay_joins_one_stream_of_a_host_at_a_time() {
     let open = core.open_run().await;
     let (url, key) = (relay.url(), &core.host_key);
     // Nothing collects yet, so the stream that waits is not taken in time.
-    let (one, other) = tokio::join!(
-        dial(&url, &open.ticket, key),
-        dial(&url, &open.ticket, key)
-    );
+    let (one, other) = tokio::join!(dial(&url, &open.ticket, key), dial(&url, &open.ticket, key));
     let told = [refusal(one), refusal(other)];
     assert!(told.contains(&Code::ResourceExhausted), "{told:?}");
     assert!(told.contains(&Code::Unavailable), "{told:?}");

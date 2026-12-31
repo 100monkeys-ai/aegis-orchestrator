@@ -1611,7 +1611,9 @@ async fn a_webhook_refreshes_nothing_in_a_workspace_whose_team_is_not_active() {
             .expect("the binding")
             .status;
         if after != binding.status {
-            failures.push(format!("{what}: the webhook changed the binding to {after:?}"));
+            failures.push(format!(
+                "{what}: the webhook changed the binding to {after:?}"
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -2171,7 +2173,11 @@ async fn create_refuses_the_callers_own_credential_of_another_workspace_and_says
     let mut failures = Vec::new();
     for (what, kept_in, repository_in) in [
         ("a personal credential in a team", &personal, &team),
-        ("a team's credential in the personal workspace", &team, &personal),
+        (
+            "a team's credential in the personal workspace",
+            &team,
+            &personal,
+        ),
     ] {
         let cf = credential_fixture(None);
         let id = credential_in(
@@ -2219,7 +2225,11 @@ async fn a_credential_of_another_workspace_that_is_not_an_own_active_one_is_refu
     let mut failures = Vec::new();
     for (what, owner, status) in [
         ("another person's", OTHER, CredentialStatus::Active),
-        ("the caller's own revoked one", OWNER, CredentialStatus::Revoked),
+        (
+            "the caller's own revoked one",
+            OWNER,
+            CredentialStatus::Revoked,
+        ),
     ] {
         let id = credential_in(
             team.clone(),
@@ -2304,7 +2314,11 @@ async fn a_webhook_refused_for_its_credential_answers_one_sentence_and_the_statu
     let mut failures = Vec::new();
     // `alice` owns the binding `pro_binding_and_signed_push` makes.
     for (what, credential_owner, reason) in [
-        ("the owner's own of another workspace", "alice", ADD_IT_HERE_TOO),
+        (
+            "the owner's own of another workspace",
+            "alice",
+            ADD_IT_HERE_TOO,
+        ),
         ("another person's", OTHER, SENTENCE),
     ] {
         let cf = credential_fixture(None);

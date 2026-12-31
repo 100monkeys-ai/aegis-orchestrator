@@ -40,8 +40,7 @@ const MIGRATION_069: &str =
 /// The repository reads and writes `secret_replaced_at` and `app_settings`.
 const MIGRATION_178: &str =
     include_str!("../../../cli/migrations/178_credential_secret_replaced.sql");
-const MIGRATION_180: &str =
-    include_str!("../../../cli/migrations/180_credential_app_settings.sql");
+const MIGRATION_180: &str = include_str!("../../../cli/migrations/180_credential_app_settings.sql");
 
 fn imap_settings() -> MailboxSettings {
     MailboxSettings {

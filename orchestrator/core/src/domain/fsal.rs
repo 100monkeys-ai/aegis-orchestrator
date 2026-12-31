@@ -3505,7 +3505,10 @@ mod tests {
             if millis > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
             }
-            if self.reads_at_start.load(std::sync::atomic::Ordering::SeqCst) {
+            if self
+                .reads_at_start
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return Ok(at_start);
             }
             if let Some(unseen) = self.unseen_once.lock().take() {

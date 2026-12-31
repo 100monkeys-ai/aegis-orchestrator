@@ -1138,9 +1138,8 @@ pub fn same_repository(a: &str, b: &str) -> bool {
 pub fn is_on_github_com(url: &str) -> bool {
     let host = if let Some(rest) = url.strip_prefix("https://") {
         let authority = rest.split('/').next().unwrap_or_default();
-        let unclear = |c: char| {
-            matches!(c, '?' | '#' | '\\') || c.is_whitespace() || c.is_control()
-        };
+        let unclear =
+            |c: char| matches!(c, '?' | '#' | '\\') || c.is_whitespace() || c.is_control();
         if authority.contains(unclear) {
             return false;
         }

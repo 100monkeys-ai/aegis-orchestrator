@@ -60,7 +60,9 @@ use aegis_orchestrator_core::application::start_workflow_execution::{
     StartWorkflowExecutionUseCase,
 };
 use aegis_orchestrator_core::application::temporal_mapper::TemporalWorkflowDefinition;
-use aegis_orchestrator_core::application::user_volume_service::{UserVolumeError, UserVolumeService};
+use aegis_orchestrator_core::application::user_volume_service::{
+    UserVolumeError, UserVolumeService,
+};
 use aegis_orchestrator_core::application::volume_manager::{VolumeDeletion, VolumeService};
 use aegis_orchestrator_core::domain::credential::{
     CredentialBindingId, CredentialBindingRepository, CredentialGrant, CredentialMetadata,
@@ -859,11 +861,7 @@ async fn a_url_with_a_binding_of_that_url_and_ref_reuses_it_before_any_credentia
     // that URL, made with no credential, is reused with no git step.
     let github = fx.credential("github", CredentialStatus::Active).await;
     let on_release = fx
-        .existing_binding(
-            "https://github.com/org/repo",
-            "release",
-            "repo-release",
-        )
+        .existing_binding("https://github.com/org/repo", "release", "repo-release")
         .await;
     let on_main = fx
         .existing_binding("https://github.com/org/repo", "main", "repo")

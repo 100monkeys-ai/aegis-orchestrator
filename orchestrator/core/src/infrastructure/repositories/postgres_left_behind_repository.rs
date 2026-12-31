@@ -131,11 +131,7 @@ impl LeftBehindStore for PostgresLeftBehindStore {
         tx.commit().await.map_err(db)
     }
 
-    async fn drop_holds(
-        &self,
-        run: Uuid,
-        ids: &[GitRepoBindingId],
-    ) -> Result<(), RepositoryError> {
+    async fn drop_holds(&self, run: Uuid, ids: &[GitRepoBindingId]) -> Result<(), RepositoryError> {
         let ids: Vec<Uuid> = ids.iter().map(|id| id.0).collect();
         sqlx::query("DELETE FROM git_repo_run_holds WHERE run_id = $1 AND binding_id = ANY($2)")
             .bind(run)

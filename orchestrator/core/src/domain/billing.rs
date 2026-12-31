@@ -113,7 +113,9 @@ impl SubscriptionTerms {
                 .and_then(|unix| unix.as_i64())
                 .and_then(|unix| DateTime::from_timestamp(unix, 0))
         };
-        let items = sub.pointer("/items/data").and_then(|items| items.as_array());
+        let items = sub
+            .pointer("/items/data")
+            .and_then(|items| items.as_array());
         let plan = items.and_then(|items| {
             let is_base = |item: &&serde_json::Value| {
                 item.pointer("/price/metadata/kind") == Some(&"base".into())

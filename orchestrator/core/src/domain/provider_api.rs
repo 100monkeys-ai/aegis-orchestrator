@@ -277,7 +277,9 @@ impl KindMapping {
         // A call to another repository than the one its token is for would be
         // refused, or read as if the object were absent. `args` are those the
         // kind gives itself, by which a field may stand under another name.
-        let elsewhere = |role: &str, operation: &ApiOperation, args: Option<&Map<String, Value>>| {
+        let elsewhere = |role: &str,
+                         operation: &ApiOperation,
+                         args: Option<&Map<String, Value>>| {
             let takes = |field: &String| {
                 operation.path_parameters.iter().any(|name| match args {
                     Some(args) => args.get(name).and_then(placed_field) == Some(field.as_str()),
@@ -354,15 +356,17 @@ impl KindMapping {
                     "the path of {role} {id:?} needs {name}, which is no identity field and no fixed argument"
                 ));
             }
-            if let Some(find) = find.filter(|find| {
-                by_id && !operation.path_parameters.contains(&find.parameter)
-            }) {
+            if let Some(find) =
+                find.filter(|find| by_id && !operation.path_parameters.contains(&find.parameter))
+            {
                 p.push(format!(
                     "the path of {role} {id:?} does not take {}, the id that find gives",
                     find.parameter
                 ));
             }
-            let Some(placed) = placed.as_ref().filter(|_| ["create", "update"].contains(&role))
+            let Some(placed) = placed
+                .as_ref()
+                .filter(|_| ["create", "update"].contains(&role))
             else {
                 continue;
             };

@@ -236,8 +236,8 @@ pub fn list_problems(
             format!("find.as {:?} is given already", find.parameter),
         );
         for (name, value) in &find.args {
-            let asks_for_a_page = pages
-                .is_some_and(|pages| &pages.page == name || pages.size.as_ref() == Some(name));
+            let asks_for_a_page =
+                pages.is_some_and(|pages| &pages.page == name || pages.size.as_ref() == Some(name));
             need(
                 !name.is_empty() && !named(name) && *name != find.parameter && !asks_for_a_page,
                 format!("find.args {name:?} is given already, or is no name"),
@@ -299,7 +299,9 @@ pub fn list_problems(
         let Some(calls) = set.calls() else {
             need(
                 false,
-                format!("sets field {field:?} needs read, by, id, resolve, write and argument together"),
+                format!(
+                    "sets field {field:?} needs read, by, id, resolve, write and argument together"
+                ),
             );
             continue;
         };
@@ -314,7 +316,9 @@ pub fn list_problems(
         for other in calls.resolve.args.values().filter_map(placed_field) {
             need(
                 named(other),
-                format!("sets field {field:?}: resolve takes {other:?}, which is no identity field"),
+                format!(
+                    "sets field {field:?}: resolve takes {other:?}, which is no identity field"
+                ),
             );
         }
     }
@@ -998,7 +1002,11 @@ impl ToolConverge {
         let elsewhere = |name: &String| {
             self.addressed.contains(name)
                 || self.identity.get(name).is_some()
-                || self.lists.find.as_ref().is_some_and(|find| &find.id == name)
+                || self
+                    .lists
+                    .find
+                    .as_ref()
+                    .is_some_and(|find| &find.id == name)
                 || self.lists.sets.iter().any(|set| &set.rule.field == name)
         };
         for (name, value) in have {

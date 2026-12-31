@@ -40,8 +40,7 @@ const MIGRATION_069: &str =
 /// The repository reads and writes `secret_replaced_at`.
 const MIGRATION_178: &str =
     include_str!("../../../cli/migrations/178_credential_secret_replaced.sql");
-const MIGRATION_180: &str =
-    include_str!("../../../cli/migrations/180_credential_app_settings.sql");
+const MIGRATION_180: &str = include_str!("../../../cli/migrations/180_credential_app_settings.sql");
 
 #[tokio::test]
 async fn migration_042_keeps_existing_rows_and_stores_a_bindings_reach() {

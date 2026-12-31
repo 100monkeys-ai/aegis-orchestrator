@@ -147,10 +147,7 @@ async fn one_try(run: &WorkflowExecution, phase: StepPhase, ended: bool) -> Vec<
 async fn a_running_step_says_what_it_does_and_the_next_one_waits() {
     let workflow = workflow();
     let run = run_of(&workflow, ExecutionStatus::Running);
-    let trail = events(&[
-        ("WorkflowExecutionStarted", json!({})),
-        entered("INSTALL"),
-    ]);
+    let trail = events(&[("WorkflowExecutionStarted", json!({})), entered("INSTALL")]);
     let tries = one_try(&run, StepPhase::PullingImage, false).await;
 
     let view = steps_view(&run, Some(&workflow), &trail, &tries);

@@ -457,7 +457,9 @@ async fn fs_search_core_a_search_that_finds_too_much_says_where_it_stopped() {
         "{answer}"
     );
     assert!(
-        answer.contains("The walk stopped with as much found as one search keeps, in /workspace/repo/"),
+        answer.contains(
+            "The walk stopped with as much found as one search keeps, in /workspace/repo/"
+        ),
         "the stop is not said:\n{answer}"
     );
     assert!(!answer.contains("/workspace/repo/d"), "{answer}");

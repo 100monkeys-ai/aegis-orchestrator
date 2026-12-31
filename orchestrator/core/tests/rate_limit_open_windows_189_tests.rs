@@ -135,7 +135,10 @@ async fn a_window_an_earlier_override_left_open_stays_open() {
         .find(|p| p.resource_type == RateLimitResourceType::AgentExecution)
         .expect("Enterprise has a default for agent executions");
     let unchanged = limits(&db, "somebody", &elsewhere).await;
-    assert_eq!(unchanged[4], Some(tier.windows[&RateLimitBucket::Monthly].limit));
+    assert_eq!(
+        unchanged[4],
+        Some(tier.windows[&RateLimitBucket::Monthly].limit)
+    );
     assert!(!unchanged.contains(&OPEN), "{unchanged:?}");
 
     // The rows that were there are as they were, and a second run adds none.

@@ -1030,8 +1030,13 @@ mod tests {
     #[test]
     fn a_token_is_held_to_the_same_size_as_a_placed_value() {
         let longest = "s".repeat(16 * 1024 - "Bearer ".len());
-        let prepared = prepare("linear", "Work", "https://mcp.example.com/mcp", Some(&longest))
-            .expect("a bearer header of 16 KiB is kept");
+        let prepared = prepare(
+            "linear",
+            "Work",
+            "https://mcp.example.com/mcp",
+            Some(&longest),
+        )
+        .expect("a bearer header of 16 KiB is kept");
         assert_eq!(prepared.headers[0].1.len(), 16 * 1024);
 
         let too_long = format!("{longest}s");
@@ -1048,12 +1053,7 @@ mod tests {
         let refusal = "The template's headers and query parameters are, with the address, longer than 32768 bytes, the most that is sent; take out the ones the server does not need, or use a shorter secret.";
         let longest = "s".repeat(16 * 1024);
         let known = "https://mcp.example.com/mcp".len() + "X-A".len() + longest.len() + "X-B".len();
-        let two = |rest: usize| {
-            vec![
-                header("X-A", "{{token}}"),
-                header("X-B", &"p".repeat(rest)),
-            ]
-        };
+        let two = |rest: usize| vec![header("X-A", "{{token}}"), header("X-B", &"p".repeat(rest))];
         prepare_with(two(32 * 1024 - known), &longest).expect("32 KiB in all is kept");
         assert_eq!(
             prepare_with(two(32 * 1024 - known + 1), &longest)

@@ -3353,7 +3353,9 @@ mod inode_tests {
                 _: Option<uuid::Uuid>,
             ) -> Result<(), FsalError> {
                 if self.0.away.load(Ordering::SeqCst) {
-                    return Err(FsalError::Storage(crate::domain::storage::StorageError::Timeout));
+                    return Err(FsalError::Storage(
+                        crate::domain::storage::StorageError::Timeout,
+                    ));
                 }
                 Ok(())
             }

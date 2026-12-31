@@ -421,7 +421,9 @@ impl BillingRepository for PostgresBillingRepository {
         .bind(tenant_id.as_str())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| RepositoryError::Database(format!("Failed to read subscription terms: {e}")))?;
+        .map_err(|e| {
+            RepositoryError::Database(format!("Failed to read subscription terms: {e}"))
+        })?;
         Ok(row.map(|row| SubscriptionTerms {
             billing_interval: row.get("billing_interval"),
             current_period_end: row.get("current_period_end"),
@@ -456,7 +458,9 @@ impl BillingRepository for PostgresBillingRepository {
         .bind(terms.ends_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| RepositoryError::Database(format!("Failed to keep subscription terms: {e}")))?;
+        .map_err(|e| {
+            RepositoryError::Database(format!("Failed to keep subscription terms: {e}"))
+        })?;
         Ok(())
     }
 

@@ -1593,10 +1593,7 @@ async fn a_move_that_fails_leaves_the_server_working_where_it_was() {
         .await
         .expect_err("the row was not written");
 
-    assert!(
-        matches!(refused, OwnMcpRefusal::Unavailable),
-        "{refused:?}"
-    );
+    assert!(matches!(refused, OwnMcpRefusal::Unavailable), "{refused:?}");
     let kept = vault
         .bindings
         .find_by_id(&stored.id)
@@ -2034,10 +2031,7 @@ async fn a_server_is_moved_neither_into_nor_out_of_a_suspended_team() {
 // ITEM-588): listing a server's tools takes as long as the server does.
 
 /// While the server's tools are listed next, `act` changes the stored rows.
-fn while_listed(
-    vault: &Vault,
-    act: impl FnOnce(&mut Vec<UserCredentialBinding>) + Send + 'static,
-) {
+fn while_listed(vault: &Vault, act: impl FnOnce(&mut Vec<UserCredentialBinding>) + Send + 'static) {
     let bindings = vault.bindings.clone();
     *vault.listing.during.lock().unwrap() = Some(Box::new(move || {
         let mut rows = bindings.0.try_write().expect("nobody holds the rows");
@@ -2319,7 +2313,8 @@ async fn a_replaced_token_past_the_size_is_neither_listed_nor_kept() {
         .await
         .expect_err("a token past the size was kept");
     assert!(
-        err.to_string().starts_with("Paste the token the server gave you"),
+        err.to_string()
+            .starts_with("Paste the token the server gave you"),
         "{err}"
     );
     assert_eq!(vault.listing.calls.load(Ordering::SeqCst), dialled);

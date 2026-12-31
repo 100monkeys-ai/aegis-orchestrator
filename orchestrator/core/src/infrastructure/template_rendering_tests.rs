@@ -132,9 +132,10 @@ fn a_long_key_is_not_looped_over() {
 #[test]
 fn a_long_path_is_not_looped_over() {
     let data = |keys: usize| {
-        (0..keys).fold(json!(1), |within, _| {
-            json!({ "k".repeat(MAX_COPIED_BYTES): within })
-        })
+        (0..keys).fold(
+            json!(1),
+            |within, _| json!({ "k".repeat(MAX_COPIED_BYTES): within }),
+        )
     };
     let most = MAX_PATH_BYTES / MAX_COPIED_BYTES;
     let template = "{{#each this}}{{@index}}{{/each}}";

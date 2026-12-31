@@ -305,9 +305,7 @@ impl VolumeLeases {
             .volumes
             .lock()
             .iter()
-            .map(|(volume, entered)| {
-                (*volume, entered.refs, entered.wanted && entered.drained)
-            })
+            .map(|(volume, entered)| (*volume, entered.refs, entered.wanted && entered.drained))
             .collect();
         for (volume, refs, drained) in snapshot {
             if refs > 0 {

@@ -2599,11 +2599,9 @@ async fn a_workload_started_run_mints_and_materializes_its_tree() {
         at("lanes.export").is_none(),
         "ITEM-2487: the start had the lane's whole diff built for its composition: {tools:?}"
     );
-    let (Some(open), Some(materialize), Some(reread)) = (
-        at("lanes.get"),
-        at("trees.materialize"),
-        last("lanes.get"),
-    ) else {
+    let (Some(open), Some(materialize), Some(reread)) =
+        (at("lanes.get"), at("trees.materialize"), last("lanes.get"))
+    else {
         panic!("the lane was not re-pinned with the run's token, materialized and checked again: {tools:?}");
     };
     assert!(

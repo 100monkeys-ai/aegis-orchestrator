@@ -29,7 +29,9 @@ use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::volume::{
     StorageClass, Volume, VolumeBackend, VolumeOwnership, VolumeStatus,
 };
-use aegis_orchestrator_core::domain::volume_mount::{MountKind, MountingWork, VolumeMountRepository};
+use aegis_orchestrator_core::domain::volume_mount::{
+    MountKind, MountingWork, VolumeMountRepository,
+};
 use aegis_orchestrator_core::infrastructure::repositories::postgres_volume::PostgresVolumeRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_volume_mount::PgVolumeMountRepository;
 use aegis_orchestrator_core::infrastructure::repositories::{
@@ -703,7 +705,10 @@ async fn a_use_and_a_removal_wait_for_each_other() {
         removing.commit().await.unwrap();
         recording.await
     };
-    assert!(recorded.is_err(), "a use of a removed repository was recorded");
+    assert!(
+        recorded.is_err(),
+        "a use of a removed repository was recorded"
+    );
     left.db.drop().await;
 }
 

@@ -597,7 +597,10 @@ spec:
             input: serde_json::Value,
             signed: Option<WorkloadInitiator>,
         ) -> String {
-            let refused = self.start_signed(manifest, input, signed).await.unwrap_err();
+            let refused = self
+                .start_signed(manifest, input, signed)
+                .await
+                .unwrap_err();
             assert!(self.engine.given.lock().await.is_empty());
             let recorded = self
                 .executions
@@ -788,8 +791,14 @@ spec:
         for (manifest, why) in [
             (with(&kept, "run-out"), "kept after its run"),
             (with("", "run-out"), "is not mounted on a runner"),
-            (with(&shared(""), "repository"), "is not mounted on a runner"),
-            (with(&shared(""), "attachments"), "is not mounted on a runner"),
+            (
+                with(&shared(""), "repository"),
+                "is not mounted on a runner",
+            ),
+            (
+                with(&shared(""), "attachments"),
+                "is not mounted on a runner",
+            ),
         ] {
             let refused = server.refused(manifest, serde_json::json!({})).await;
             assert!(refused.contains(why), "{why}: {refused}");
@@ -1307,7 +1316,11 @@ spec:
             for more in ["", ", or_hosted: true"] {
                 let manifest = on(MANIFEST, &format!("{{ group: {name}{more} }}"));
                 let refused = server.refused(manifest, serde_json::json!({})).await;
-                for why in ["by tools or labels", "take them out", "tags or pinned members"] {
+                for why in [
+                    "by tools or labels",
+                    "take them out",
+                    "tags or pinned members",
+                ] {
                     assert!(refused.contains(why), "{name}: {refused}");
                 }
             }
@@ -1336,7 +1349,10 @@ spec:
             ("nothing", EdgeSelector::default()),
             ("an operating system", by_os),
             ("a system", by_system),
-            ("a tag to lack", by_tag(TagMatch::NoneOf(vec!["other".into()]))),
+            (
+                "a tag to lack",
+                by_tag(TagMatch::NoneOf(vec!["other".into()])),
+            ),
             ("no tag in a list", by_tag(TagMatch::AllOf(Vec::new()))),
         ] {
             let server = Server::placing();
@@ -1473,7 +1489,10 @@ spec:
         let nothing = serde_json::json!({});
         let fork = serde_json::json!({ "carbon_pipeline": { "from_fork": true } });
         let proposed = serde_json::json!({ "carbon_pipeline": { "proposed": true } });
-        for edge in ["{ group: builders }", "{ group: builders, or_hosted: true }"] {
+        for edge in [
+            "{ group: builders }",
+            "{ group: builders, or_hosted: true }",
+        ] {
             for (input, workload) in [
                 (&nothing, signed("lane", Some(true))),
                 (&fork, signed("lane", Some(false))),
@@ -1683,12 +1702,8 @@ spec:
             let held = Arc::new(HeldPreparation::default());
             server.starts.set_repositories(held.clone());
             let members = [&runner];
-            let group = server.group_by(
-                &server.mine,
-                "builders",
-                EdgeSelector::default(),
-                &members,
-            );
+            let group =
+                server.group_by(&server.mine, "builders", EdgeSelector::default(), &members);
             let mut group = group.await;
 
             let repositories = serde_json::json!([{ "binding_id": Uuid::new_v4() }]);

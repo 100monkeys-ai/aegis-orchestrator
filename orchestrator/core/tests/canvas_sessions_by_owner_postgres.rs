@@ -91,9 +91,27 @@ async fn a_persons_sessions_are_found_in_one_workspace() {
     for (tenant, owner, name, status, archived) in [
         (&team, "first-sub", "open", VolumeStatus::Available, false),
         (&team, "first-sub", "ended", VolumeStatus::Deleted, false),
-        (&team, "first-sub", "put-away", VolumeStatus::Available, true),
-        (&team, "second-sub", "theirs", VolumeStatus::Available, false),
-        (&other, "first-sub", "elsewhere", VolumeStatus::Available, false),
+        (
+            &team,
+            "first-sub",
+            "put-away",
+            VolumeStatus::Available,
+            true,
+        ),
+        (
+            &team,
+            "second-sub",
+            "theirs",
+            VolumeStatus::Available,
+            false,
+        ),
+        (
+            &other,
+            "first-sub",
+            "elsewhere",
+            VolumeStatus::Available,
+            false,
+        ),
     ] {
         ids.push(stored_session(&db.pool, tenant, owner, name, status, archived).await);
     }

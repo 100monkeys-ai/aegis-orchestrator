@@ -95,7 +95,9 @@ impl ContainerStepRunner for Printer {
             fails
         };
         if fails {
-            return Err(ContainerStepError::DockerError("the engine went away".into()));
+            return Err(ContainerStepError::DockerError(
+                "the engine went away".into(),
+            ));
         }
         self.go_on.notified().await;
         stdout.take(&self.then);
@@ -389,13 +391,10 @@ async fn a_store_that_fails_costs_the_output_and_never_the_step() {
     printer.go_on.notify_one();
     let steps = use_case(Arc::new(printer), Arc::new(Broken));
 
-    let output = tokio::time::timeout(
-        Duration::from_secs(20),
-        steps.run(input(Uuid::new_v4(), 1)),
-    )
-    .await
-    .expect("the step ends although its log cannot be kept")
-    .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(20), steps.run(input(Uuid::new_v4(), 1)))
+        .await
+        .expect("the step ends although its log cannot be kept")
+        .unwrap();
 
     assert_eq!(output.stdout, "line\nlast\n");
 }
@@ -511,7 +510,11 @@ async fn a_log_of_many_short_pieces_keeps_its_first_and_its_last() {
 async fn a_long_output_keeps_its_first_and_its_last_bytes() {
     let run = Uuid::new_v4();
     let logs: Arc<dyn StepLogs> = Arc::new(InMemoryStepLogs::default());
-    let line = [b'x'; 1023].iter().chain(b"\n").copied().collect::<Vec<_>>();
+    let line = [b'x'; 1023]
+        .iter()
+        .chain(b"\n")
+        .copied()
+        .collect::<Vec<_>>();
     let mut output = b"FIRST\n".to_vec();
     for _ in 0..3 * (KEPT_FIRST + KEPT_LAST) / 1024 {
         output.extend_from_slice(&line);

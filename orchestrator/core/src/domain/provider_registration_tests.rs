@@ -649,14 +649,15 @@ fn site_converge(registration: &ProviderRegistrationSpec, fields: &str) -> ToolC
 
 #[test]
 fn a_kind_of_an_api_names_its_operations_and_no_server() {
-    assert_eq!(
-        registration_of(hosting()).problems(),
-        Vec::<String>::new()
-    );
+    assert_eq!(registration_of(hosting()).problems(), Vec::<String>::new());
     for (at, value, needle) in [
         ("/kinds/0/api", Value::Null, "server"),
         ("/kinds/0/read", json!("sites get"), "operation"),
-        ("/kinds/0/shape/object_argument", json!("body"), "object_argument"),
+        (
+            "/kinds/0/shape/object_argument",
+            json!("body"),
+            "object_argument",
+        ),
         ("/kinds/0/shape/absent", json!({ "code": 404 }), "absent"),
         ("/kinds/0/shape/absent", json!({ "status": 403 }), "absent"),
         ("/kinds/0/required", json!(["colour"]), "colour"),
@@ -758,7 +759,9 @@ fn every_operation_of_a_repositorys_kind_takes_its_owner_and_its_name() {
     for (at, operation) in api.operations.iter().enumerate() {
         for field in ["owner", "site"] {
             let mut other = api.clone();
-            other.operations[at].path_parameters.retain(|name| name != field);
+            other.operations[at]
+                .path_parameters
+                .retain(|name| name != field);
             let p = problems(&registration, &other);
             let told = |x: &String| {
                 x.contains(&operation.id) && x.contains(field) && x.contains("its token")
@@ -769,7 +772,11 @@ fn every_operation_of_a_repositorys_kind_takes_its_owner_and_its_name() {
     // A path that takes another value under the field's name.
     registration["kinds"][0]["sets"][0]["resolve"]["args"]["site"] = json!({ "$entry": true });
     let p = problems(&registration, &api);
-    assert!(p.iter().any(|x| x.contains("teams/get") && x.contains("site")), "{p:?}");
+    assert!(
+        p.iter()
+            .any(|x| x.contains("teams/get") && x.contains("site")),
+        "{p:?}"
+    );
 }
 
 #[test]
@@ -873,13 +880,19 @@ fn every_rule_of_a_kind_of_an_api_is_in_the_digest_of_its_calls() {
     let digest = |registration: Value| {
         let registration = registration_of(registration);
         let converge = site_converge(&registration, ", plan: small");
-        calls_sha256(&registration.server, &[("web".into(), ProviderCall::Converge(converge))])
+        calls_sha256(
+            &registration.server,
+            &[("web".into(), ProviderCall::Converge(converge))],
+        )
     };
     let now = digest(hosting());
     assert_eq!(now, digest(hosting()));
     for (at, value) in [
         ("/connection", json!("other")),
-        ("/kinds/0/api", json!("5b0f7a52-3c1d-4e6f-8a9b-0c1d2e3f4a5c")),
+        (
+            "/kinds/0/api",
+            json!("5b0f7a52-3c1d-4e6f-8a9b-0c1d2e3f4a5c"),
+        ),
         ("/kinds/0/update", json!("sites/replace")),
         ("/kinds/0/required", json!([])),
         ("/kinds/0/slash", json!(["site"])),

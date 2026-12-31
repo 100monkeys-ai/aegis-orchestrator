@@ -133,7 +133,10 @@ pub async fn engine_refusal(docker: &Docker) -> Option<String> {
         ContainerEngine::Docker { version } => version,
         ContainerEngine::Unknown => "of an unknown version".to_string(),
     };
-    let major = version.split('.').next().and_then(|n| n.parse::<u32>().ok());
+    let major = version
+        .split('.')
+        .next()
+        .and_then(|n| n.parse::<u32>().ok());
     if major.is_some_and(|major| major >= OLDEST_DOCKER) {
         return None;
     }
@@ -692,8 +695,10 @@ impl RunHost {
         let Some(host) = self.host_label.get(EDGE_HOST_LABEL) else {
             return HashSet::new();
         };
-        let of_host =
-            HashMap::from([("label".to_string(), vec![format!("{EDGE_HOST_LABEL}={host}")])]);
+        let of_host = HashMap::from([(
+            "label".to_string(),
+            vec![format!("{EDGE_HOST_LABEL}={host}")],
+        )]);
         let unread = |what: &str, error: bollard::errors::Error| {
             warn!(what, error = %error, "what an earlier daemon left on this host's engine could not all be listed");
         };

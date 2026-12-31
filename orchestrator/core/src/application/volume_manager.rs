@@ -643,7 +643,10 @@ impl VolumeService for StandardVolumeService {
             let volume = match self.start_delete(volume_id).await {
                 Ok(volume) => volume,
                 Err(e) if e.is::<VolumeHeld>() => {
-                    info!("Expired volume {} is left for a later pass: {}", volume_id, e);
+                    info!(
+                        "Expired volume {} is left for a later pass: {}",
+                        volume_id, e
+                    );
                     continue;
                 }
                 Err(e) => {

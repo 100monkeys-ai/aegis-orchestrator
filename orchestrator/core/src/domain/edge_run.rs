@@ -333,7 +333,9 @@ impl ContainerOrder {
         }
         if let Some(tree) = &self.tree {
             if !is_plain(&tree.path) {
-                return Some("the path of the run's files is not a plain absolute path".to_string());
+                return Some(
+                    "the path of the run's files is not a plain absolute path".to_string(),
+                );
             }
             let among_them = |path: &str| {
                 path.strip_prefix(tree.path.as_str())

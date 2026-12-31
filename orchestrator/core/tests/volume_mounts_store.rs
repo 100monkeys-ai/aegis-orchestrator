@@ -7,7 +7,9 @@
 //! `AEGIS_TEST_POSTGRES_URL` and `AEGIS_TEST_PGBOUNCER_URL`; without them it
 //! does nothing and says so, and in CI it fails).
 
-use aegis_orchestrator_core::application::user_volume_service::{UserVolumeError, UserVolumeService};
+use aegis_orchestrator_core::application::user_volume_service::{
+    UserVolumeError, UserVolumeService,
+};
 use aegis_orchestrator_core::application::volume_manager::{
     StandardVolumeService, VolumeDeletion, VolumeService,
 };

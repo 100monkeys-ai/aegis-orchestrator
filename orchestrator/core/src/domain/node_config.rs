@@ -339,9 +339,8 @@ impl Default for AppConnectionsConfig {
 
 impl AppConnectionsConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
-        let url = url::Url::parse(&self.token_address).map_err(|e| {
-            anyhow::anyhow!("spec.app_connections.token_address is not a URL: {e}")
-        })?;
+        let url = url::Url::parse(&self.token_address)
+            .map_err(|e| anyhow::anyhow!("spec.app_connections.token_address is not a URL: {e}"))?;
         let plain = url.scheme() == "https"
             && url.host_str().is_some()
             && url.username().is_empty()

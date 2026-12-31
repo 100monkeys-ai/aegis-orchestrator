@@ -220,7 +220,8 @@ spec:
     let agent = "{kind: Agent, agent: reviewer, input: \"review it\", transitions: []}";
     let agents = "{kind: ParallelAgents, agents: [{agent: reviewer, input: \"review it\"}], consensus: {strategy: weighted_average}, transitions: []}";
     let child = "{kind: Subworkflow, workflow_id: child-workflow, mode: blocking, result_key: child_output, transitions: []}";
-    let judged = "{kind: Action, action: workflow_create, args: {request: \"{}\"}, transitions: []}";
+    let judged =
+        "{kind: Action, action: workflow_create, args: {request: \"{}\"}, transitions: []}";
     for (beside, last, has_an_agent) in [
         (plain, note, false),
         (handler, note, true),

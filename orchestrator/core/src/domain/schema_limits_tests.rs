@@ -69,9 +69,10 @@ fn a_schema_that_goes_round_in_place_is_refused() {
 
 /// A folder in folders, `levels` deep, the innermost with this `name`.
 fn folders(levels: usize, name: &Value) -> Value {
-    (0..levels).fold(json!({ "name": name }), |inner, _| {
-        json!({ "name": "folder", "folders": [inner, { "name": "empty" }] })
-    })
+    (0..levels).fold(
+        json!({ "name": name }),
+        |inner, _| json!({ "name": "folder", "folders": [inner, { "name": "empty" }] }),
+    )
 }
 
 #[test]
@@ -115,9 +116,10 @@ fn a_condition_made_of_conditions_is_checked() {
             }
         }
     });
-    let value = (0..15).fold(json!("ready"), |inner, _| {
-        json!({ "all": [{ "any": [inner, "late"] }, { "not": "closed" }] })
-    });
+    let value = (0..15).fold(
+        json!("ready"),
+        |inner, _| json!({ "all": [{ "any": [inner, "late"] }, { "not": "closed" }] }),
+    );
     assert_eq!(check_tenant_value(&schema, &value), Ok(()));
 }
 
@@ -203,10 +205,19 @@ fn a_schema_of_more_than_256_kb_is_refused() {
 fn a_reference_that_is_not_a_plain_path_is_refused() {
     for (schema, says) in [
         (json!({ "$ref": "#name" }), "plain path"),
-        (json!({ "$ref": "#/%24defs/a", "$defs": { "a": {} } }), "plain path"),
+        (
+            json!({ "$ref": "#/%24defs/a", "$defs": { "a": {} } }),
+            "plain path",
+        ),
         (json!({ "$ref": "#/$defs/none" }), "names nothing"),
-        (json!({ "$dynamicRef": "#name" }), "$dynamicRef is not accepted"),
-        (json!({ "$recursiveRef": "#" }), "$recursiveRef is not accepted"),
+        (
+            json!({ "$dynamicRef": "#name" }),
+            "$dynamicRef is not accepted",
+        ),
+        (
+            json!({ "$recursiveRef": "#" }),
+            "$recursiveRef is not accepted",
+        ),
         (
             json!({ "$defs": { "a": { "$id": "https://example.com/a" } } }),
             "$id is accepted only at the top",

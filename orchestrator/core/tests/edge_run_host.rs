@@ -211,7 +211,8 @@ impl Engine {
 
     fn is_held(&self, line: &str) -> bool {
         let held = self.holds.lock();
-        held.as_ref().is_some_and(|part| line.contains(part.as_str()))
+        held.as_ref()
+            .is_some_and(|part| line.contains(part.as_str()))
     }
 
     /// Answers once a request starting with `start` was asked.
@@ -542,9 +543,8 @@ async fn a_runs_files_are_in_a_volume_its_containers_only_read() {
 
     let volume = format!("aegis-edge-tree-{}", run.simple());
     let filler = format!("aegis-edge-fill-{}", run.simple());
-    let body = |start: &str| -> Value {
-        serde_json::from_slice(&host.engine.body_of(start)).unwrap()
-    };
+    let body =
+        |start: &str| -> Value { serde_json::from_slice(&host.engine.body_of(start)).unwrap() };
     let made = body("POST /volumes/create");
     assert_eq!(made["Name"], json!(volume));
     // What the run's end, and the next daemon's start, find it by.
@@ -562,7 +562,10 @@ async fn a_runs_files_are_in_a_volume_its_containers_only_read() {
 
     let mut placed = Vec::new();
     for asked in host.engine.asked.lock().iter() {
-        if !asked.line.starts_with(&format!("PUT /containers/{filler}/archive")) {
+        if !asked
+            .line
+            .starts_with(&format!("PUT /containers/{filler}/archive"))
+        {
             continue;
         }
         let mut archive = tar::Archive::new(asked.body.as_slice());
@@ -588,7 +591,10 @@ async fn a_runs_files_are_in_a_volume_its_containers_only_read() {
         serde_json::from_slice(&host.engine.body_of("POST /containers/create")).unwrap();
     let mounts = given["HostConfig"]["Mounts"].as_array().unwrap();
     assert_eq!(mounts.len(), 2, "{mounts:?}");
-    let seen = mounts.iter().find(|m| m["Target"] == json!("/src")).unwrap();
+    let seen = mounts
+        .iter()
+        .find(|m| m["Target"] == json!("/src"))
+        .unwrap();
     assert_eq!(seen["Type"], json!("volume"));
     assert_eq!(seen["Source"], json!(volume));
     assert_eq!(seen["ReadOnly"], json!(true));
@@ -751,9 +757,8 @@ async fn a_runs_containers_share_a_volume_that_outlives_each_of_them() {
         let end = host.host.accept(order).expect("taken").run().await;
         assert_eq!(end.error, None);
 
-        let body = |start: &str| -> Value {
-            serde_json::from_slice(&host.engine.body_of(start)).unwrap()
-        };
+        let body =
+            |start: &str| -> Value { serde_json::from_slice(&host.engine.body_of(start)).unwrap() };
         let made = body("POST /volumes/create");
         assert_eq!(made["Name"], json!(name));
         assert_eq!(made["Labels"]["aegis.ai/edge-run"], json!(run.to_string()));
@@ -1016,9 +1021,8 @@ async fn a_further_service_network_has_the_runs_sidecar_on_it() {
     host.host.join(&service_network(run)).await.unwrap();
 
     let network = format!("aegis-svc-{}-2", run.simple());
-    let body = |start: &str| -> Value {
-        serde_json::from_slice(&host.engine.body_of(start)).unwrap()
-    };
+    let body =
+        |start: &str| -> Value { serde_json::from_slice(&host.engine.body_of(start)).unwrap() };
     let made = body("POST /networks/create");
     assert_eq!(made["Name"], json!(network));
     assert_eq!(made["Internal"], json!(true));
@@ -1142,7 +1146,9 @@ async fn a_runs_end_removes_its_further_service_networks() {
         .map(|run| json!({"Name": further(run)}))
         .to_vec();
     host.host.close(run).await.unwrap();
-    let removed = host.engine.at(&format!("DELETE /networks/{}", further(run)));
+    let removed = host
+        .engine
+        .at(&format!("DELETE /networks/{}", further(run)));
     assert!(host.engine.at("DELETE /containers/left-container") < removed);
     let lines = host.engine.lines();
     let others = other.simple().to_string();
@@ -1160,12 +1166,8 @@ async fn a_daemon_that_starts_removes_what_its_own_label_names() {
     let host = host(true).await;
     let runs: [Uuid; 4] = std::array::from_fn(|_| Uuid::new_v4());
     let [by_network, by_container, of_another, of_an_orchestrator] = runs;
-    let network = |run: Uuid, labels: Value| {
-        json!({"Name": format!("aegis-svc-{}-2", run.simple()), "Labels": labels})
-    };
-    let labels = |run: Uuid, host: &str| {
-        json!({"aegis.ai/execution": run.to_string(), "aegis.ai/edge-host": host})
-    };
+    let network = |run: Uuid, labels: Value| json!({"Name": format!("aegis-svc-{}-2", run.simple()), "Labels": labels});
+    let labels = |run: Uuid, host: &str| json!({"aegis.ai/execution": run.to_string(), "aegis.ai/edge-host": host});
     *host.engine.networks.lock() = vec![
         network(by_network, labels(by_network, "edge-1")),
         network(of_another, labels(of_another, "edge-2")),

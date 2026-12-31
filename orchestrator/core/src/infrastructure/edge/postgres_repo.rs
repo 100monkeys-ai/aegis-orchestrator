@@ -313,13 +313,12 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
     }
 
     async fn update_tags(&self, node_id: &NodeId, tags: &[String]) -> anyhow::Result<()> {
-        let updated = sqlx::query(
-            "UPDATE edge_daemons SET tags = $1 WHERE node_id = $2 AND NOT runs_builds",
-        )
-        .bind(tags)
-        .bind(node_id.0)
-        .execute(&self.pool)
-        .await?;
+        let updated =
+            sqlx::query("UPDATE edge_daemons SET tags = $1 WHERE node_id = $2 AND NOT runs_builds")
+                .bind(tags)
+                .bind(node_id.0)
+                .execute(&self.pool)
+                .await?;
         if updated.rows_affected() == 0 {
             anyhow::bail!(
                 "edge {} runs builds, or is gone; its tags were not changed",

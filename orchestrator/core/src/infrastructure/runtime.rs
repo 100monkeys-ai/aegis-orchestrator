@@ -3183,7 +3183,10 @@ mod tests {
             (super::AGENT_KEPT_STDERR_BYTES_ENV, " 2000 "),
         ]))
         .expect("valid values parse");
-        assert_eq!((limits.stdout_bytes, limits.kept_stderr_bytes), (1000, 2000));
+        assert_eq!(
+            (limits.stdout_bytes, limits.kept_stderr_bytes),
+            (1000, 2000)
+        );
 
         let unset = super::agent_output_limits(lookup_from(&[])).expect("unset parses");
         assert_eq!(unset, super::AgentOutputLimits::default());

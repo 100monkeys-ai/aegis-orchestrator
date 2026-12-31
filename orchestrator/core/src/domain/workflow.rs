@@ -448,20 +448,24 @@ impl Workflow {
             .into_iter()
             .filter(|tool| {
                 self.approval_of_tool(tool) == StepApproval::Unattended
-                    || self.spec.states.iter().any(|(name, state)| match &state.kind {
-                        StateKind::Action {
-                            action,
-                            args,
-                            approval: Some(StepApproval::Unattended),
-                        } if !self.run_chooses_app_apply(name.as_str()) => {
-                            action.gate_tool() == Some(*tool)
-                                || (*action == ActionName::ToolCall
-                                    && args
-                                        .get("tool")
-                                        .is_none_or(|named| named == tool || named.contains("{{")))
-                        }
-                        _ => false,
-                    })
+                    || self
+                        .spec
+                        .states
+                        .iter()
+                        .any(|(name, state)| match &state.kind {
+                            StateKind::Action {
+                                action,
+                                args,
+                                approval: Some(StepApproval::Unattended),
+                            } if !self.run_chooses_app_apply(name.as_str()) => {
+                                action.gate_tool() == Some(*tool)
+                                    || (*action == ActionName::ToolCall
+                                        && args.get("tool").is_none_or(|named| {
+                                            named == tool || named.contains("{{")
+                                        }))
+                            }
+                            _ => false,
+                        })
             })
             .chain(
                 Some(DAEMON_RELEASE_TOOL)
@@ -600,12 +604,10 @@ impl Workflow {
                     action: ActionName::EdgeFleetInvoke,
                     args,
                     ..
-                } => args
-                    .get("args")
-                    .is_some_and(|declared| {
-                        edge_reference_refusal(declared, has_an_agent(&self.spec)).is_none()
-                            && edge_env_names_only_declared(declared, env)
-                    }),
+                } => args.get("args").is_some_and(|declared| {
+                    edge_reference_refusal(declared, has_an_agent(&self.spec)).is_none()
+                        && edge_env_names_only_declared(declared, env)
+                }),
                 _ => false,
             })
     }
@@ -2176,10 +2178,8 @@ fn validate_registry_credentials(spec: &WorkflowSpec) -> Result<(), WorkflowErro
             let Some(path) = reference.and_then(|r| r.strip_prefix("secret:")) else {
                 continue;
             };
-            let of_names = path.contains('/')
-                && path
-                    .split('/')
-                    .all(crate::domain::secrets::is_path_segment);
+            let of_names =
+                path.contains('/') && path.split('/').all(crate::domain::secrets::is_path_segment);
             if !of_names {
                 return Err(WorkflowError::InvalidContainerState {
                     state: name.clone(),

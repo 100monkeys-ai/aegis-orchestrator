@@ -1352,7 +1352,10 @@ pub trait WorkflowExecutionRepository: Send + Sync {
         let mut from = 0;
         loop {
             let page = match tenant_id {
-                Some(tenant_id) => self.list_paginated_for_tenant(tenant_id, PAGE, from).await?,
+                Some(tenant_id) => {
+                    self.list_paginated_for_tenant(tenant_id, PAGE, from)
+                        .await?
+                }
                 None => self.list_paginated_all(PAGE, from).await?,
             };
             let read = page.len();
@@ -1388,7 +1391,8 @@ pub trait WorkflowExecutionRepository: Send + Sync {
         let runs = match of {
             WorkflowRunsOf::EveryTenant => self.list_paginated_all(limit, offset).await?,
             WorkflowRunsOf::Tenant(tenant) => {
-                self.list_paginated_for_tenant(tenant, limit, offset).await?
+                self.list_paginated_for_tenant(tenant, limit, offset)
+                    .await?
             }
             WorkflowRunsOf::Workflow(tenant, workflow) => {
                 self.find_by_workflow_for_tenant(tenant, *workflow, limit, offset)

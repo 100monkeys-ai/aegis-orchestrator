@@ -922,7 +922,9 @@ impl SealSession {
     /// read again at each call.
     pub fn acts_in_switched_team(&self) -> bool {
         use crate::domain::iam::IdentityKind;
-        if !self.tenant_id.is_team() || self.operator_escalation.is_some() || self.workload.is_some()
+        if !self.tenant_id.is_team()
+            || self.operator_escalation.is_some()
+            || self.workload.is_some()
         {
             return false;
         }

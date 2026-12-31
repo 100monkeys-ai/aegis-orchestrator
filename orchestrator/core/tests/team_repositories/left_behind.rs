@@ -206,10 +206,7 @@ impl LeftBehindStore for Stored {
     ) -> Result<Vec<GitRepoBinding>, RepositoryError> {
         self.read()?;
         let all = self.bindings.get().expect("the fixture's bindings").all();
-        Ok(all
-            .into_iter()
-            .filter(|b| &b.tenant_id == tenant)
-            .collect())
+        Ok(all.into_iter().filter(|b| &b.tenant_id == tenant).collect())
     }
 
     async fn record_hold(
@@ -318,7 +315,9 @@ async fn left_behind(fx: &Fixture, stored: &Stored) -> (GitRepoBindingId, Creden
     change(fx, &id, |binding| {
         binding.credential_binding_id = Some(credential);
         binding.note = Some("a note of its person's".to_string());
-        binding.repo_url = URL.replacen("https://", "https://someone:Qx7-part@", 1).into();
+        binding.repo_url = URL
+            .replacen("https://", "https://someone:Qx7-part@", 1)
+            .into();
         binding.status = GitRepoStatus::Failed {
             error: REASON.to_string(),
         };
@@ -626,7 +625,10 @@ async fn a_refresh_does_not_bring_back_an_entry_that_is_gone() {
 
     let refreshed = fx.service.refresh_repo(&id, &fx.tenant, PERSON).await;
 
-    assert!(refreshed.is_err(), "a repository that is gone was refreshed");
+    assert!(
+        refreshed.is_err(),
+        "a repository that is gone was refreshed"
+    );
     assert!(fx.bindings.all().is_empty(), "its entry came back");
     assert_eq!(fx.runner.steps(), steps, "a git step ran");
 }
@@ -640,7 +642,10 @@ async fn a_clone_does_not_bring_back_an_entry_that_goes_while_it_runs() {
 
     let cloned_again = fx.service.clone_repo(&id).await;
 
-    assert!(cloned_again.is_err(), "a repository that is gone was cloned");
+    assert!(
+        cloned_again.is_err(),
+        "a repository that is gone was cloned"
+    );
     assert!(fx.bindings.all().is_empty(), "its entry came back");
 }
 
@@ -869,10 +874,8 @@ spec:
         .save_for_tenant(&fx.tenant, &execution)
         .await
         .unwrap();
-    let steps = WorkflowRunRepositories::new(
-        executions,
-        fx.service.clone() as Arc<dyn RunRepositories>,
-    );
+    let steps =
+        WorkflowRunRepositories::new(executions, fx.service.clone() as Arc<dyn RunRepositories>);
     let mounted = steps.mounts_of_run(&fx.tenant, run.0).await;
     assert_eq!(mounted.map(|mounts| mounts.len()).ok(), Some(1));
 

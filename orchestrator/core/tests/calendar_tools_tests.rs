@@ -820,8 +820,7 @@ const MIGRATION_069: &str =
 /// The repository reads and writes `secret_replaced_at`.
 const MIGRATION_178: &str =
     include_str!("../../../cli/migrations/178_credential_secret_replaced.sql");
-const MIGRATION_180: &str =
-    include_str!("../../../cli/migrations/180_credential_app_settings.sql");
+const MIGRATION_180: &str = include_str!("../../../cli/migrations/180_credential_app_settings.sql");
 
 async fn pool_in_fresh_schema(url: &str) -> (PgPool, String) {
     let schema = format!("cal_{}", uuid::Uuid::new_v4().simple());

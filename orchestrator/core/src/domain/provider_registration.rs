@@ -23,9 +23,7 @@ use serde_json::{json, Map, Value};
 
 use crate::domain::app_connection::AppRights;
 use crate::domain::provider_api::ApiKind;
-use crate::domain::provider_lists::{
-    list_operations, list_problems, Find, Lists, Pages, SetRule,
-};
+use crate::domain::provider_lists::{list_operations, list_problems, Find, Lists, Pages, SetRule};
 use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::TenantId;
 

@@ -117,7 +117,10 @@ fn patterns_of(schema: &Value) -> Vec<&str> {
 fn count(schema: &Value) -> Result<(u64, bool), String> {
     let bytes = serde_json::to_vec(schema).map_or(usize::MAX, |text| text.len());
     if bytes > MOST_BYTES {
-        return Err(format!("the schema is larger than {} KB", MOST_BYTES / 1024));
+        return Err(format!(
+            "the schema is larger than {} KB",
+            MOST_BYTES / 1024
+        ));
     }
     if let Some((at, reference)) = first_external_reference(schema) {
         return Err(format!(

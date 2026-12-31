@@ -1520,20 +1520,24 @@ async fn a_renewal_is_answered_without_keys_when_they_cannot_be_read() {
         .upsert(&make_test_edge(node_id, &tenant))
         .await
         .unwrap();
-    let handler = build_prod_handler(edge_repo.clone(), registry.clone(), /* wire_edge */ false)
-        .with_edge_services(
-            Arc::new(ConnectEdgeService::new(
-                edge_repo.clone(),
-                registry,
-                envelope_verifier(),
-            )),
-            Arc::new(RotateEdgeKeyService::with_default_ttl(
-                edge_repo,
-                Arc::new(keyed_transit::KeyedTransit),
-                EDGE_TOKEN_KEY.to_string(),
-            )),
-        )
-        .with_controller_keys(Arc::new(UnreadableControllerKeys));
+    let handler = build_prod_handler(
+        edge_repo.clone(),
+        registry.clone(),
+        /* wire_edge */ false,
+    )
+    .with_edge_services(
+        Arc::new(ConnectEdgeService::new(
+            edge_repo.clone(),
+            registry,
+            envelope_verifier(),
+        )),
+        Arc::new(RotateEdgeKeyService::with_default_ttl(
+            edge_repo,
+            Arc::new(keyed_transit::KeyedTransit),
+            EDGE_TOKEN_KEY.to_string(),
+        )),
+    )
+    .with_controller_keys(Arc::new(UnreadableControllerKeys));
 
     let key = edge_signing_key();
     let public_key = key.verifying_key().to_bytes().to_vec();
