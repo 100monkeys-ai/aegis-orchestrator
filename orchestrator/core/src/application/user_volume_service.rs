@@ -128,8 +128,10 @@ pub const CLONE_VOLUME_NAME_PREFIX: &str = "git-";
 /// `max_bindings`, [`GitRepoTierLimits::bindings_allowance_bytes`]), so a
 /// person whose `chat-attachments` volume holds the whole budget can still
 /// create every binding the tier allows (AEGIS ADR-136 Update G2c). It is
-/// the size a lazy-provisioned `chat-attachments` volume is given, and the
-/// size an older, larger one is shrunk to when its person creates a binding
+/// the size a lazy-provisioned `chat-attachments` volume is given, the size
+/// a smaller one grows to when it is next used
+/// ([`UserVolumeService::find_or_provision_chat_attachments`]), and the size
+/// a larger one is shrunk to when its person creates a binding
 /// ([`UserVolumeService::fit_chat_attachments_to_budget`]).
 ///
 /// Unbounded tiers (Enterprise = `u64::MAX`) are clamped to
@@ -300,8 +302,9 @@ impl UserVolumeService {
     }
 
     /// The person's `chat-attachments` volume (ADR-113): found by name within
-    /// (tenant, owner), else provisioned at the size
-    /// [`chat_attachments_volume_size_for_tier`] gives `tier`. One rule for
+    /// (tenant, owner) and fitted to `tier`, else provisioned at the size
+    /// [`chat_attachments_volume_size_for_tier`] gives `tier`, or as much of
+    /// it as the person's other volumes leave. One rule for
     /// the upload route and the mail tools (AEGIS ADR-125's Update of
     /// 2026-10-08 (5) clause 31: "provisioned as uploads provision it").
     /// An unrecognized tier provisions nothing (`UnknownTier`).
@@ -311,25 +314,106 @@ impl UserVolumeService {
         owner: &str,
         tier: &ZaruTier,
     ) -> Result<VolumeId, UserVolumeError> {
-        if let Some(existing) = self
+        let (chat, others): (Vec<Volume>, Vec<Volume>) = self
             .list_volumes(tenant_id, owner)
             .await?
             .into_iter()
-            .find(|v| v.name == CHAT_ATTACHMENTS_VOLUME_NAME)
-        {
-            return Ok(existing.id);
+            .partition(|v| v.name == CHAT_ATTACHMENTS_VOLUME_NAME);
+        let room = self.chat_attachments_room(&others, tier)?;
+        if let Some(existing) = chat.into_iter().next() {
+            let id = existing.id;
+            self.fit_chat_attachments_to_plan(existing, &others, room, tier)
+                .await?;
+            return Ok(id);
         }
-        let size_limit_bytes = chat_attachments_volume_size_for_tier(&self.tier_limits, tier)
-            .ok_or(UserVolumeError::UnknownTier)?;
+        if room == 0 {
+            return Err(UserVolumeError::StorageQuotaExceeded);
+        }
         self.create_volume(CreateUserVolumeCommand {
             tenant_id: tenant_id.clone(),
             owner_user_id: owner.to_string(),
             label: CHAT_ATTACHMENTS_VOLUME_NAME.to_string(),
-            size_limit_bytes,
+            size_limit_bytes: room,
             zaru_tier: tier.clone(),
         })
         .await
         .map(|v| v.id)
+    }
+
+    /// How much of `tier`'s chat-attachments budget the volumes `others`,
+    /// every volume of the person but the chat-attachments one, leave free:
+    /// what is set aside for the bindings stays free for them.
+    fn chat_attachments_room(
+        &self,
+        others: &[Volume],
+        tier: &ZaruTier,
+    ) -> Result<u64, UserVolumeError> {
+        let total = self
+            .tier_limits
+            .limits
+            .get(tier)
+            .ok_or(UserVolumeError::UnknownTier)?
+            .total_storage_bytes;
+        let budget = chat_attachments_volume_size_for_tier(&self.tier_limits, tier)
+            .ok_or(UserVolumeError::UnknownTier)?;
+        let allocated = |clones: bool| {
+            others
+                .iter()
+                .filter(|v| v.name.starts_with(CLONE_VOLUME_NAME_PREFIX) == clones)
+                .fold(0u64, |sum, v| sum.saturating_add(v.size_limit_bytes))
+        };
+        let for_bindings = GitRepoTierLimits::for_tier(tier.clone())
+            .bindings_allowance_bytes(total)
+            .unwrap_or(0)
+            .max(allocated(true));
+        Ok(total
+            .saturating_sub(for_bindings)
+            .saturating_sub(allocated(false))
+            .min(budget))
+    }
+
+    /// Fit the stored size of the person's `chat-attachments` volume to what
+    /// `tier` gives it now: the size was set when the volume was made, under
+    /// the plan and the numbers of that day (ITEM-387). It grows into the
+    /// `room` that `others`, the person's other volumes, leave. A larger one
+    /// is brought down to the tier's budget only when the person's volumes
+    /// come to more than the tier gives in all, as after a change to a
+    /// smaller plan. No file is touched: a volume holding more than its new
+    /// size keeps every file and takes no further one.
+    async fn fit_chat_attachments_to_plan(
+        &self,
+        mut chat: Volume,
+        others: &[Volume],
+        room: u64,
+        tier: &ZaruTier,
+    ) -> Result<(), UserVolumeError> {
+        let total = self
+            .tier_limits
+            .limits
+            .get(tier)
+            .ok_or(UserVolumeError::UnknownTier)?
+            .total_storage_bytes;
+        let allocated = others.iter().fold(chat.size_limit_bytes, |sum, v| {
+            sum.saturating_add(v.size_limit_bytes)
+        });
+        let mut size = chat.size_limit_bytes.max(room);
+        if allocated > total {
+            let budget = chat_attachments_volume_size_for_tier(&self.tier_limits, tier)
+                .ok_or(UserVolumeError::UnknownTier)?;
+            size = size.min(budget);
+        }
+        if size == chat.size_limit_bytes {
+            return Ok(());
+        }
+        tracing::info!(
+            volume_id = %chat.id,
+            from_bytes = chat.size_limit_bytes,
+            to_bytes = size,
+            "chat-attachments volume fitted to its plan"
+        );
+        chat.size_limit_bytes = size;
+        self.volume_repo.save(&chat).await?;
+        Ok(())
     }
 
     /// Shrink the person's `chat-attachments` volume's stored size to their
@@ -925,6 +1009,134 @@ mod tests {
         );
     }
 
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    /// A volume of `owner` as it is stored today, whatever its plan allows.
+    async fn stored_volume(repo: &InMemoryVolumeRepository, owner: &str, name: &str, size: u64) {
+        let mut volume = Volume::new(
+            name.to_string(),
+            TenantId::consumer(),
+            StorageClass::persistent(),
+            crate::domain::volume::VolumeBackend::SeaweedFS {
+                filer_endpoint: crate::domain::volume::FilerEndpoint::new("http://localhost:8888")
+                    .unwrap(),
+                remote_path: format!("/aegis/volumes/{owner}/{name}"),
+            },
+            size,
+            VolumeOwnership::persistent(owner),
+        )
+        .unwrap();
+        volume.status = VolumeStatus::Available;
+        repo.save(&volume).await.unwrap();
+    }
+
+    /// The size of the person's `chat-attachments` volume once it was used
+    /// under `tier`.
+    async fn chat_size_after_use(
+        svc: &UserVolumeService,
+        repo: &InMemoryVolumeRepository,
+        owner: &str,
+        tier: ZaruTier,
+    ) -> u64 {
+        let tenant = TenantId::consumer();
+        let id = svc
+            .find_or_provision_chat_attachments(&tenant, owner, &tier)
+            .await
+            .unwrap();
+        let chat: Vec<Volume> = repo
+            .find_by_owner(&tenant, owner)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|v| v.name == CHAT_ATTACHMENTS_VOLUME_NAME)
+            .collect();
+        assert_eq!(chat.len(), 1, "{owner} has one chat-attachments volume");
+        assert_eq!(chat[0].id, id);
+        chat[0].size_limit_bytes
+    }
+
+    /// ITEM-387: a volume keeps the size it was made with, so whoever had one
+    /// before their plan gave more (the plan's number was raised, or they
+    /// changed plan) kept the smaller one. Its next use gives it the plan's
+    /// size. One larger than that is brought down only for a person who is
+    /// over their plan in all.
+    #[tokio::test]
+    async fn a_chat_volume_already_there_gets_the_size_its_plan_gives_now() {
+        let (svc, repo) = make_svc();
+        for (owner, stored, tier, expected) in [
+            ("free", 250 * MIB, ZaruTier::Free, GIB - 500 * MIB),
+            ("pro", 7740 * MIB, ZaruTier::Pro, 25 * GIB - 2500 * MIB),
+            ("upgraded", 250 * MIB, ZaruTier::Pro, 25 * GIB - 2500 * MIB),
+            (
+                "downgraded",
+                92_400 * MIB,
+                ZaruTier::Pro,
+                25 * GIB - 2500 * MIB,
+            ),
+            ("business", 92_400 * MIB, ZaruTier::Business, 92_400 * MIB),
+            ("business-full", 100 * GIB, ZaruTier::Business, 100 * GIB),
+            ("enterprise", 10 * GIB, ZaruTier::Enterprise, 10 * GIB),
+            (
+                "upgraded-to-enterprise",
+                92_400 * MIB,
+                ZaruTier::Enterprise,
+                92_400 * MIB,
+            ),
+        ] {
+            stored_volume(&repo, owner, CHAT_ATTACHMENTS_VOLUME_NAME, stored).await;
+            assert_eq!(
+                chat_size_after_use(&svc, &repo, owner, tier).await,
+                expected,
+                "{owner}"
+            );
+        }
+    }
+
+    /// The chat volume grows into what the person's other volumes leave, and
+    /// never into what is set aside for the repositories their plan allows.
+    #[tokio::test]
+    async fn a_chat_volume_grows_only_into_what_is_free() {
+        let (svc, repo) = make_svc();
+        let owner = "pro-with-files";
+        stored_volume(&repo, owner, CHAT_ATTACHMENTS_VOLUME_NAME, 7740 * MIB).await;
+        stored_volume(&repo, owner, "documents", 2 * GIB).await;
+        stored_volume(&repo, owner, "git-first", 500 * MIB).await;
+
+        assert_eq!(
+            chat_size_after_use(&svc, &repo, owner, ZaruTier::Pro).await,
+            23 * GIB - 2500 * MIB
+        );
+        for n in 2..=5 {
+            svc.create_volume(CreateUserVolumeCommand {
+                tenant_id: TenantId::consumer(),
+                owner_user_id: owner.to_string(),
+                label: format!("git-{n}"),
+                size_limit_bytes: 500 * MIB,
+                zaru_tier: ZaruTier::Pro,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("repository {n} has no room: {e}"));
+        }
+
+        // A first use beside other volumes is given what they leave.
+        let owner = "pro-files-first";
+        stored_volume(&repo, owner, "documents", 5 * GIB).await;
+        assert_eq!(
+            chat_size_after_use(&svc, &repo, owner, ZaruTier::Pro).await,
+            20 * GIB - 2500 * MIB
+        );
+
+        // Nothing is free: the volume keeps the size it has.
+        let owner = "pro-full";
+        stored_volume(&repo, owner, CHAT_ATTACHMENTS_VOLUME_NAME, GIB).await;
+        stored_volume(&repo, owner, "documents", 24 * GIB).await;
+        assert_eq!(
+            chat_size_after_use(&svc, &repo, owner, ZaruTier::Pro).await,
+            GIB
+        );
+    }
+
     #[tokio::test]
     async fn free_tier_volume_count_limit() {
         let (svc, _repo) = make_svc();
@@ -965,8 +1177,8 @@ mod tests {
     async fn storage_quota_enforcement() {
         let (svc, _repo) = make_svc();
         let tenant = TenantId::consumer();
-        // Free tier limit: 500 MB total
-        let free_limit_bytes = 500 * 1024 * 1024u64;
+        // Free tier limit: 1 GB total
+        let free_limit_bytes = GIB;
 
         // Create first volume that uses all of the quota
         let res = svc
@@ -980,7 +1192,7 @@ mod tests {
             .await;
         assert!(res.is_ok(), "First volume should succeed: {:?}", res);
 
-        // Second volume should fail because it would exceed 500 MB
+        // Second volume should fail because it would exceed 1 GB
         let res = svc
             .create_volume(CreateUserVolumeCommand {
                 tenant_id: tenant.clone(),
@@ -1222,7 +1434,7 @@ mod tests {
         let owner = "user-quota-actual".to_string();
 
         // Seed two Available volumes whose allocations sum > Pro tier
-        // ceiling (10 GB) — 6 GB + 5 GB = 11 GB. Bypassing create_volume's
+        // ceiling (25 GB) — 16 GB + 15 GB = 31 GB. Bypassing create_volume's
         // pre-allocation check is the point: this exercises the read-model
         // path, not the create-time check.
         let mk = |name: &str, size: u64| Volume {
@@ -1245,8 +1457,8 @@ mod tests {
             host_node_id: None,
         };
 
-        let v1 = mk("big-1", 6 * 1024 * 1024 * 1024); // 6 GB allocated
-        let v2 = mk("big-2", 5 * 1024 * 1024 * 1024); // 5 GB allocated
+        let v1 = mk("big-1", 16 * GIB);
+        let v2 = mk("big-2", 15 * GIB);
         repo.save(&v1).await.unwrap();
         repo.save(&v2).await.unwrap();
 

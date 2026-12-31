@@ -32,6 +32,7 @@ pub use crate::domain::shared_kernel::{TenantId, VolumeId};
 use crate::domain::cluster::NodeId;
 use crate::domain::iam::ZaruTier;
 use crate::domain::shared_kernel::ExecutionId;
+use crate::domain::tenancy::{TenantQuotas, TenantTier};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -281,6 +282,13 @@ impl VolumeMount {
     }
 }
 
+/// The storage `tier` is sold, in bytes: [`TenantQuotas::max_storage_gb`],
+/// the one place the plans' storage is written down.
+fn storage_sold_bytes(tier: TenantTier) -> u64 {
+    const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    (TenantQuotas::for_tier(&tier).max_storage_gb * BYTES_PER_GB) as u64
+}
+
 /// Per-tier storage quota limits
 #[derive(Debug, Clone, PartialEq)]
 pub struct TierStorageLimit {
@@ -302,7 +310,7 @@ impl Default for StorageTierLimits {
             ZaruTier::Free,
             TierStorageLimit {
                 max_volumes: 2,
-                total_storage_bytes: 500 * 1024 * 1024,
+                total_storage_bytes: storage_sold_bytes(TenantTier::Free),
                 max_file_size_bytes: 50 * 1024 * 1024,
             },
         );
@@ -310,7 +318,7 @@ impl Default for StorageTierLimits {
             ZaruTier::Pro,
             TierStorageLimit {
                 max_volumes: 10,
-                total_storage_bytes: 10 * 1024 * 1024 * 1024,
+                total_storage_bytes: storage_sold_bytes(TenantTier::Pro),
                 max_file_size_bytes: 500 * 1024 * 1024,
             },
         );
@@ -318,6 +326,8 @@ impl Default for StorageTierLimits {
             ZaruTier::Business,
             TierStorageLimit {
                 max_volumes: 50,
+                // More than is sold: the sold number would lower this one, and
+                // a person may already hold more than it (ITEM-387).
                 total_storage_bytes: 100 * 1024 * 1024 * 1024,
                 max_file_size_bytes: 2 * 1024 * 1024 * 1024,
             },
@@ -326,6 +336,7 @@ impl Default for StorageTierLimits {
             ZaruTier::Enterprise,
             TierStorageLimit {
                 max_volumes: u32::MAX,
+                // More than is sold, as for Business (ITEM-387).
                 total_storage_bytes: u64::MAX,
                 max_file_size_bytes: u64::MAX,
             },
@@ -966,6 +977,27 @@ mod tests {
         assert_eq!(mount.volume_id, volume.id);
         assert_eq!(mount.mount_point, PathBuf::from("/workspace"));
         assert_eq!(mount.access_mode, AccessMode::ReadWrite);
+    }
+
+    /// The pricing page sells Free 1 GB and Pro 25 GB (ITEM-387). Business
+    /// and Enterprise store at least what they were sold.
+    #[test]
+    fn free_and_pro_store_what_the_pricing_page_sells() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let limits = StorageTierLimits::default();
+        for (tier, sold) in [(ZaruTier::Free, 1), (ZaruTier::Pro, 25)] {
+            assert_eq!(
+                limits.limits[&tier].total_storage_bytes,
+                sold * GIB,
+                "{tier:?}"
+            );
+        }
+        for (tier, sold) in [(ZaruTier::Business, 50), (ZaruTier::Enterprise, 100)] {
+            assert!(
+                limits.limits[&tier].total_storage_bytes >= sold * GIB,
+                "{tier:?}"
+            );
+        }
     }
 
     #[test]

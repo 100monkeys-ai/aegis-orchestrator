@@ -221,6 +221,9 @@ impl std::error::Error for PlanQuotaReached {}
 pub struct TenantQuotas {
     pub max_concurrent_executions: u32,
     pub max_agents: u32,
+    /// What the pricing page sells, in units of 1024^3 bytes. The files of a
+    /// person on Free or Pro are held to it through `StorageTierLimits`,
+    /// which reads it here.
     pub max_storage_gb: f64,
 }
 

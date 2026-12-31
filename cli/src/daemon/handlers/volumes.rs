@@ -687,10 +687,20 @@ async fn resolve_or_provision_upload_volume(
     tier: &ZaruTier,
 ) -> Result<VolumeId, (StatusCode, Json<serde_json::Value>)> {
     if let Ok(uuid) = Uuid::parse_str(id_or_name) {
-        return Ok(VolumeId(uuid));
-    }
-
-    if id_or_name != CHAT_ATTACHMENTS_VOLUME_NAME {
+        let id = VolumeId(uuid);
+        // The chat-attachments volume named by its id is fitted to its plan
+        // below, as it is when it is named by its name.
+        let is_chat_attachments = state
+            .user_volume_service
+            .list_volumes(&tenant_id, owner)
+            .await
+            .map_err(user_volume_error_response)?
+            .iter()
+            .any(|v| v.id == id && v.name == CHAT_ATTACHMENTS_VOLUME_NAME);
+        if !is_chat_attachments {
+            return Ok(id);
+        }
+    } else if id_or_name != CHAT_ATTACHMENTS_VOLUME_NAME {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -699,9 +709,9 @@ async fn resolve_or_provision_upload_volume(
         ));
     }
 
-    // The chat-attachments volume, found by name within (tenant, owner) or
-    // lazy-provisioned at the tier's size: one rule shared with the mail
-    // tools. An unrecognized tier fails closed (403) rather than falling
+    // The chat-attachments volume, found by name within (tenant, owner) and
+    // fitted to the tier, or lazy-provisioned at its size: one rule shared
+    // with the mail tools. An unrecognized tier fails closed (403) rather than falling
     // back to a hardcoded ceiling, the same posture as
     // `resolve_max_file_size_bytes`.
     state
@@ -1887,7 +1897,7 @@ mod tests {
         );
     }
 
-    /// Pro tier (10 GiB total) similarly must produce an allocation that fits.
+    /// Pro tier (25 GiB total) similarly must produce an allocation that fits.
     #[test]
     fn chat_attachments_size_fits_within_pro_tier_budget() {
         let limits = aegis_orchestrator_core::domain::volume::StorageTierLimits::default();

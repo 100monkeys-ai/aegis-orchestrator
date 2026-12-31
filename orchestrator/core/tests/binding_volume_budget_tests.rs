@@ -429,16 +429,16 @@ impl Fixture {
     }
 }
 
-/// Pro: 10 GiB, 5 bindings of 500 MiB; the chat budget is the rest.
-const PRO_CHAT_BUDGET: u64 = 10 * GIB - 5 * 500 * MIB;
-/// Free: 500 MiB, 1 binding; the clone volume is half the budget.
-const FREE_CLONE: u64 = 250 * MIB;
-const FREE_CHAT_BUDGET: u64 = 500 * MIB - FREE_CLONE;
+/// Pro: 25 GiB, 5 bindings of 500 MiB; the chat budget is the rest.
+const PRO_CHAT_BUDGET: u64 = 25 * GIB - 5 * 500 * MIB;
+/// Free: 1 GiB, 1 binding of 500 MiB; the chat budget is the rest.
+const FREE_CLONE: u64 = 500 * MIB;
+const FREE_CHAT_BUDGET: u64 = GIB - FREE_CLONE;
 
 #[tokio::test]
 async fn a_pro_person_with_a_full_chat_volume_creates_a_binding_and_the_chat_volume_is_shrunk() {
     let fx = build_fixture();
-    fx.full_chat_volume("pro-1", ZaruTier::Pro, 10 * GIB).await;
+    fx.full_chat_volume("pro-1", ZaruTier::Pro, 25 * GIB).await;
 
     let binding = fx.bind("pro-1", ZaruTier::Pro, "hello").await;
     assert!(binding.is_ok(), "the binding was refused: {binding:?}");
@@ -452,8 +452,7 @@ async fn a_pro_person_with_a_full_chat_volume_creates_a_binding_and_the_chat_vol
 #[tokio::test]
 async fn a_free_person_with_a_full_chat_volume_creates_a_binding_and_the_chat_volume_is_shrunk() {
     let fx = build_fixture();
-    fx.full_chat_volume("free-1", ZaruTier::Free, 500 * MIB)
-        .await;
+    fx.full_chat_volume("free-1", ZaruTier::Free, GIB).await;
 
     let binding = fx.bind("free-1", ZaruTier::Free, "hello").await;
     assert!(binding.is_ok(), "the binding was refused: {binding:?}");
@@ -469,7 +468,7 @@ async fn a_free_person_with_a_full_chat_volume_creates_a_binding_and_the_chat_vo
 #[tokio::test]
 async fn a_second_binding_changes_the_chat_volume_no_further() {
     let fx = build_fixture();
-    fx.full_chat_volume("pro-2", ZaruTier::Pro, 10 * GIB).await;
+    fx.full_chat_volume("pro-2", ZaruTier::Pro, 25 * GIB).await;
     fx.bind("pro-2", ZaruTier::Pro, "first")
         .await
         .expect("the first binding");
@@ -487,7 +486,7 @@ async fn a_second_binding_changes_the_chat_volume_no_further() {
 #[tokio::test]
 async fn a_person_at_max_bindings_is_refused_with_the_existing_sentence() {
     let fx = build_fixture();
-    fx.full_chat_volume("pro-3", ZaruTier::Pro, 10 * GIB).await;
+    fx.full_chat_volume("pro-3", ZaruTier::Pro, 25 * GIB).await;
     for i in 0..5 {
         fx.bind("pro-3", ZaruTier::Pro, &format!("repo-{i}"))
             .await
