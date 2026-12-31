@@ -484,11 +484,11 @@ pub(super) async fn answered<T>(asked: impl std::future::Future<Output = Result<
 }
 
 /// Issue a `RotateEdgeKey` RPC against the controller. Answers the response
-/// and the controller keys it offers in its metadata, if any.
+/// and what it offers of the controller's keys in its metadata.
 pub async fn call_rotate(
     endpoint: &str,
     req: RotateEdgeKeyRequest,
-) -> Result<(RotateEdgeKeyResponse, Option<String>)> {
+) -> Result<(RotateEdgeKeyResponse, super::pinned_keys::Offer)> {
     let resp = answered(async {
         let channel = connect_controller(endpoint).await?;
         let mut client = NodeClusterServiceClient::new(channel);
@@ -499,7 +499,7 @@ pub async fn call_rotate(
         Ok(resp)
     })
     .await?;
-    let offered = super::handshake::controller_keys_from_metadata(resp.metadata());
+    let offered = super::pinned_keys::Offer::from_metadata(resp.metadata());
     Ok((resp.into_inner(), offered))
 }
 

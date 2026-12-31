@@ -210,7 +210,8 @@ async fn attest_and_challenge(
         .challenge_node(Request::new(challenge_req))
         .await
         .map_err(map_challenge_status)?;
-    let controller_keys = controller_keys_from_metadata(challenge_resp.metadata());
+    let controller_keys = super::pinned_keys::Offer::from_metadata(challenge_resp.metadata())
+        .to_pin(chrono::Utc::now().timestamp());
     let challenge_resp = challenge_resp.into_inner();
 
     // The issued token's `sub` IS the daemon's node_id (the UUID we minted at

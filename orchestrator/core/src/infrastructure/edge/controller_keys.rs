@@ -13,6 +13,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 
 use crate::infrastructure::log_sanitizer::sanitize_url;
+use crate::infrastructure::seal::key_statement::KEY_STATEMENT_MEMBER;
 use crate::infrastructure::workload_identity_jwks::{
     parse_jwks, IssuerKeyType, JwksSource, JWKS_CACHE_TTL, JWKS_REFRESH_INTERVAL,
 };
@@ -24,6 +25,17 @@ pub const SEAL_JWKS_PATH: &str = "/v1/seal/jwks";
 #[async_trait]
 pub trait ControllerKeys: Send + Sync {
     async fn document(&self) -> anyhow::Result<String>;
+
+    /// The statement an edge changes its pinned keys by, as core signed it
+    /// (zaru ITEM-2138); `None` when core publishes none.
+    async fn statement(&self) -> anyhow::Result<Option<String>>;
+}
+
+/// What core publishes, as one read answered it.
+#[derive(Clone)]
+struct KeysRead {
+    document: String,
+    statement: Option<String>,
 }
 
 /// The keys core publishes at the SEAL issuer's origin, read again once they
@@ -33,7 +45,7 @@ pub trait ControllerKeys: Send + Sync {
 pub struct PublishedControllerKeys {
     issuer: String,
     source: Arc<dyn JwksSource>,
-    read: tokio::sync::Mutex<Option<(Instant, Result<String, String>)>>,
+    read: tokio::sync::Mutex<Option<(Instant, Result<KeysRead, String>)>>,
 }
 
 impl PublishedControllerKeys {
@@ -46,7 +58,7 @@ impl PublishedControllerKeys {
         }
     }
 
-    async fn fetch(&self) -> anyhow::Result<String> {
+    async fn fetch(&self) -> anyhow::Result<KeysRead> {
         let url = format!("{}{SEAL_JWKS_PATH}", self.issuer.trim_end_matches('/'));
         let body = self.source.fetch(&url).await?;
         if !parse_jwks(&body)?
@@ -59,15 +71,16 @@ impl PublishedControllerKeys {
             );
         }
         let published: serde_json::Value = serde_json::from_slice(&body)?;
-        Ok(serde_json::json!({ "iss": self.issuer, "keys": published["keys"] }).to_string())
+        Ok(KeysRead {
+            document: serde_json::json!({ "iss": self.issuer, "keys": published["keys"] })
+                .to_string(),
+            statement: published[KEY_STATEMENT_MEMBER].as_str().map(str::to_string),
+        })
     }
-}
 
-#[async_trait]
-impl ControllerKeys for PublishedControllerKeys {
-    async fn document(&self) -> anyhow::Result<String> {
+    async fn keys_read(&self) -> anyhow::Result<KeysRead> {
         let mut read = self.read.lock().await;
-        let fresh = |(at, answer): &&(Instant, Result<String, String>)| {
+        let fresh = |(at, answer): &&(Instant, Result<KeysRead, String>)| {
             at.elapsed()
                 < match answer {
                     Ok(_) => JWKS_CACHE_TTL,
@@ -83,6 +96,17 @@ impl ControllerKeys for PublishedControllerKeys {
             }
         };
         answer.map_err(anyhow::Error::msg)
+    }
+}
+
+#[async_trait]
+impl ControllerKeys for PublishedControllerKeys {
+    async fn document(&self) -> anyhow::Result<String> {
+        Ok(self.keys_read().await?.document)
+    }
+
+    async fn statement(&self) -> anyhow::Result<Option<String>> {
+        Ok(self.keys_read().await?.statement)
     }
 }
 
@@ -146,6 +170,29 @@ mod tests {
             *source.asked.lock().unwrap(),
             vec!["https://api.example.test/v1/seal/jwks".to_string()]
         );
+    }
+
+    /// zaru ITEM-2138: a relay passes on the statement core signed, and the
+    /// keys document stays what it was.
+    #[tokio::test]
+    async fn a_relay_passes_on_the_key_statement_core_publishes() {
+        let pem = command_seal::tests::pem();
+        let issuer = SecurityTokenIssuer::new(&pem, ISSUER, &SealConfig::default()).unwrap();
+        let mut published = issuer.published_jwks(1_800_000_000).unwrap();
+        let (keys, source) = relay(Some(serde_json::to_vec(&published).unwrap()));
+        let statement = published["aegis_key_statement"].take();
+        assert_eq!(keys.statement().await.unwrap().as_deref(), statement.as_str());
+        let document: serde_json::Value =
+            serde_json::from_str(&keys.document().await.unwrap()).unwrap();
+        assert_eq!(
+            document,
+            serde_json::json!({ "iss": ISSUER, "keys": issuer.jwks()["keys"] })
+        );
+        assert_eq!(source.asked.lock().unwrap().len(), 1);
+
+        // Core of an earlier release publishes none.
+        let (keys, _) = relay(Some(serde_json::to_vec(&issuer.jwks()).unwrap()));
+        assert_eq!(keys.statement().await.unwrap(), None);
     }
 
     #[tokio::test]

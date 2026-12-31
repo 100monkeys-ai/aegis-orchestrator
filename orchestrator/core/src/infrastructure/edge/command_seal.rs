@@ -81,6 +81,10 @@ pub const EDGE_COMMAND_SEAL_LEEWAY_SECONDS: u32 = 60;
 /// keys document, base64url without padding.
 pub const CONTROLLER_KEYS_METADATA: &str = "aegis-controller-keys";
 
+/// The response metadata carrying the key statement beside the keys document,
+/// as core signed it (zaru ITEM-2138).
+pub const CONTROLLER_KEY_STATEMENT_METADATA: &str = "aegis-controller-key-statement";
+
 /// The file in an edge's state directory holding the pinned keys document.
 pub const CONTROLLER_KEYS_FILE: &str = "controller.jwks";
 
@@ -223,6 +227,16 @@ impl EdgeCommandSigner {
     /// metadata carries it: base64url without padding.
     pub fn pinned_keys_metadata(&self) -> String {
         keys_metadata(&self.pinned_keys_document())
+    }
+
+    /// The statement an edge changes its pinned keys by, at `now` (seconds
+    /// since the Unix epoch): the one the issuer publishes with its keys.
+    pub fn key_statement(&self, now: i64) -> anyhow::Result<String> {
+        let published = self.issuer.published_jwks(now)?;
+        published[crate::infrastructure::seal::key_statement::KEY_STATEMENT_MEMBER]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("the issuer publishes no key statement"))
     }
 
     /// Seal `inv` for the edge `node_id`: the seal replaces the inner

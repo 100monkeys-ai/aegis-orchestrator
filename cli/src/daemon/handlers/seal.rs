@@ -2617,17 +2617,69 @@ mod deny_by_default_orchestrator_2_seal_tests;
 /// gateway and by every service that verifies this deployment's tokens. The
 /// key statement an edge reads goes with it (zaru ITEM-2138).
 pub(crate) async fn seal_jwks_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let issuer = &state.seal_issuer;
-    let document = issuer
-        .published_jwks(chrono::Utc::now().timestamp())
-        .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "the key statement could not be signed");
-            issuer.jwks()
-        });
+    seal_jwks_answer(&state.seal_issuer, chrono::Utc::now().timestamp())
+}
+
+/// [`seal_jwks_handler`]'s answer at `now`, seconds since the Unix epoch.
+fn seal_jwks_answer(
+    issuer: &aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer,
+    now: i64,
+) -> axum::response::Response {
+    let document = issuer.published_jwks(now).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "the key statement could not be signed");
+        issuer.jwks()
+    });
     (
         [(header::CACHE_CONTROL, "public, max-age=300")],
         Json(document),
     )
+        .into_response()
+}
+
+#[cfg(test)]
+mod seal_jwks_tests {
+    //! What `GET /v1/seal/jwks` answers (zaru ITEM-2138).
+    use super::*;
+    use aegis_orchestrator_core::infrastructure::seal::key_statement::{
+        take_key_statement, KEY_STATEMENT_MEMBER,
+    };
+    use aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer;
+
+    /// The issuer's keys, and beside them a statement of these keys that one
+    /// who holds them takes.
+    #[tokio::test]
+    async fn the_jwks_answer_carries_a_key_statement_its_own_keys_verify() {
+        use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+        let pem = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
+            .unwrap()
+            .to_pkcs1_pem(LineEnding::LF)
+            .unwrap();
+        let issuer = SecurityTokenIssuer::new(
+            &pem,
+            "https://controller.example.test",
+            &aegis_orchestrator_core::domain::node_config::SealConfig::default(),
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+
+        let answer = seal_jwks_answer(&issuer, now);
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(answer.headers()[header::CACHE_CONTROL], "public, max-age=300");
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(document["keys"], issuer.jwks()["keys"]);
+
+        let mut held = issuer.jwks();
+        held["iss"] = serde_json::json!(issuer.issuer());
+        let statement = document[KEY_STATEMENT_MEMBER]
+            .as_str()
+            .expect("the statement");
+        let taken = take_key_statement(&held.to_string(), statement, now).expect("it is taken");
+        let taken: serde_json::Value = serde_json::from_str(&taken).unwrap();
+        assert_eq!(taken["keys"], issuer.jwks()["keys"]);
+    }
 }
 
 #[cfg(test)]

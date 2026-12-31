@@ -16,6 +16,8 @@
 //! and the `EdgeConnectionRegistry` semantics that are invisible to the
 //! in-memory composition test.
 
+mod carbon_forge_support;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -1510,6 +1512,9 @@ impl aegis_orchestrator_core::infrastructure::edge::ControllerKeys for Unreadabl
     async fn document(&self) -> anyhow::Result<String> {
         anyhow::bail!("the keys cannot be read")
     }
+    async fn statement(&self) -> anyhow::Result<Option<String>> {
+        anyhow::bail!("the keys cannot be read")
+    }
 }
 
 /// zaru ITEM-1864: an enrolled edge gets its new token also while the
@@ -2177,6 +2182,246 @@ async fn attest_node_rejects_unspecified_role() {
 // is accepted by the pinned key alone, redeems nothing, and a worker with no
 // peer row (deregistered, or never admitted) is refused for want of a token.
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// zaru ITEM-2138: what the server answers an edge that enrols or renews, over
+/// the wire, with the production handler and its use cases.
+mod key_statement_in_answers {
+    use super::carbon_forge_support::{SEAL_ISSUER, SEAL_PRIVATE_PEM};
+    use super::*;
+    use aegis_orchestrator_core::application::cluster::ChallengeNodeUseCase;
+    use aegis_orchestrator_core::application::edge::dispatch_to_edge::DispatchToEdgeService;
+    use aegis_orchestrator_core::application::edge::enroll_edge::EnrollEdgeService;
+    use aegis_orchestrator_core::application::edge::rotate_edge_key::RotateEdgeKeyService;
+    use aegis_orchestrator_core::domain::edge::{
+        EnrollmentTokenClaims, EnrollmentTokenError, EnrollmentTokenRepository,
+    };
+    use aegis_orchestrator_core::domain::edge_enrollment::MachineChoice;
+    use aegis_orchestrator_core::domain::node_config::SealConfig;
+    use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
+        challenge_node_request::BootstrapProof, RotateEdgeKeyInner,
+    };
+    use aegis_orchestrator_core::infrastructure::cluster::grpc_server::NodeClusterServiceHandler;
+    use aegis_orchestrator_core::infrastructure::edge::command_seal::{
+        EdgeCommandSigner, CONTROLLER_KEYS_METADATA, CONTROLLER_KEY_STATEMENT_METADATA,
+    };
+    use aegis_orchestrator_core::infrastructure::edge::ControllerKeys;
+    use aegis_orchestrator_core::infrastructure::seal::key_statement::take_key_statement;
+    use aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer;
+    use base64::Engine;
+    use ed25519_dalek::Signer;
+    use prost::Message;
+    use tonic::metadata::MetadataMap;
+
+    const ENROLMENT_ISSUER: &str = "https://relay.example.test";
+
+    fn signer() -> EdgeCommandSigner {
+        let issuer =
+            SecurityTokenIssuer::new(SEAL_PRIVATE_PEM, SEAL_ISSUER, &SealConfig::default())
+                .expect("the test SEAL key");
+        EdgeCommandSigner::new(Arc::new(issuer))
+    }
+
+    /// What a relay reads from core.
+    struct ReadFromCore(EdgeCommandSigner);
+
+    #[async_trait]
+    impl ControllerKeys for ReadFromCore {
+        async fn document(&self) -> anyhow::Result<String> {
+            Ok(self.0.pinned_keys_document())
+        }
+        async fn statement(&self) -> anyhow::Result<Option<String>> {
+            self.0.key_statement(Utc::now().timestamp()).map(Some)
+        }
+    }
+
+    struct AnyEnrolmentToken;
+
+    #[async_trait]
+    impl EnrollmentTokenRepository for AnyEnrolmentToken {
+        async fn redeem(
+            &self,
+            _: Uuid,
+            _: &TenantId,
+            _: &str,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<(), EnrollmentTokenError> {
+            Ok(())
+        }
+    }
+
+    /// The handler of a node that serves edges, before it is given any keys.
+    fn handler() -> (NodeClusterServiceHandler, Arc<dyn EdgeDaemonRepository>) {
+        let transit = Arc::new(keyed_transit::KeyedTransit);
+        let edge_repo: Arc<dyn EdgeDaemonRepository> = Arc::new(StubEdgeRepo::default());
+        let bundle = node_role_mapping_stubs::build_use_cases_with_real_attest();
+        let challenge = ChallengeNodeUseCase::new(
+            bundle.challenge_repo,
+            bundle.cluster_repo.clone(),
+            Arc::new(prod_handler_stubs::NoOpRegistryRepo),
+            transit.clone(),
+            EDGE_TOKEN_KEY.to_string(),
+        )
+        .with_enroll_edge_service(Arc::new(EnrollEdgeService::new(
+            edge_repo.clone(),
+            Arc::new(AnyEnrolmentToken),
+            transit.clone(),
+            EDGE_TOKEN_KEY.to_string(),
+            ENROLMENT_ISSUER.to_string(),
+        )));
+        let handler = NodeClusterServiceHandler::new(
+            bundle.attest_uc,
+            Arc::new(challenge),
+            bundle.register_uc,
+            bundle.heartbeat_uc,
+            bundle.route_uc,
+            Some(bundle.forward_uc),
+            bundle.sync_config_uc,
+            bundle.push_config_uc,
+            bundle.cluster_repo,
+            envelope_verifier(),
+        )
+        .with_edge_services(
+            Arc::new(ConnectEdgeService::new(
+                edge_repo.clone(),
+                EdgeConnectionRegistry::new(),
+                envelope_verifier(),
+            )),
+            Arc::new(RotateEdgeKeyService::with_default_ttl(
+                edge_repo.clone(),
+                transit,
+                EDGE_TOKEN_KEY.to_string(),
+            )),
+        );
+        (handler, edge_repo)
+    }
+
+    async fn enrolment_token() -> String {
+        let now = Utc::now().timestamp();
+        NodeTokenIssuer::new(
+            Arc::new(keyed_transit::KeyedTransit),
+            EDGE_TOKEN_KEY.to_string(),
+        )
+        .issue(&EnrollmentTokenClaims {
+            tid: "tenant-a".to_string(),
+            sub: "an edge".to_string(),
+            jti: Uuid::new_v4(),
+            exp: now + 600,
+            nbf: now - 60,
+            aud: "edge-enrollment".to_string(),
+            iss: ENROLMENT_ISSUER.to_string(),
+            cep: "relay.example.test:443".to_string(),
+            issued_by: None,
+            machine: MachineChoice::default(),
+        })
+        .await
+        .expect("issue the enrolment token")
+    }
+
+    /// The metadata an edge gets with its enrolment and with its renewal.
+    async fn enrol_and_renew(handler: NodeClusterServiceHandler) -> [MetadataMap; 2] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("local_addr"));
+        let (_shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(NodeClusterServiceServer::new(handler))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        let mut client = NodeClusterServiceClient::connect(url)
+            .await
+            .expect("connect to in-process server");
+
+        let key = edge_signing_key();
+        let public_key = key.verifying_key().to_bytes().to_vec();
+        let node_id = NodeId::new();
+        let challenge = client
+            .attest_node(Request::new(AttestNodeRequest {
+                node_id: node_id.0.to_string(),
+                role: ProtoNodeRole::Edge as i32,
+                public_key: public_key.clone(),
+                capabilities: Some(ProtoNodeCapabilities::default()),
+                grpc_address: String::new(),
+                enrolment_token: String::new(),
+            }))
+            .await
+            .expect("AttestNode")
+            .into_inner();
+        let enrolled = client
+            .challenge_node(Request::new(ChallengeNodeRequest {
+                challenge_id: challenge.challenge_id,
+                node_id: node_id.0.to_string(),
+                challenge_signature: key.sign(&challenge.challenge_nonce).to_bytes().to_vec(),
+                bootstrap_proof: Some(BootstrapProof::EnrollmentToken(enrolment_token().await)),
+            }))
+            .await
+            .expect("ChallengeNode");
+        let enrolment = enrolled.metadata().clone();
+
+        let nonce = vec![5u8; 32];
+        let payload = RotateEdgeKeyInner {
+            node_id: node_id.0.to_string(),
+            new_public_key: public_key.clone(),
+            nonce: nonce.clone(),
+        }
+        .encode_to_vec();
+        let proof = RotateEdgeKeyService::rotation_challenge(&node_id, &public_key, &nonce);
+        let renewed = client
+            .rotate_edge_key(Request::new(RotateEdgeKeyRequest {
+                current_envelope: Some(SealNodeEnvelope {
+                    node_security_token: enrolled.into_inner().node_security_token,
+                    signature: key.sign(&payload).to_bytes().to_vec(),
+                    payload,
+                    issued_at_ms: 0,
+                    nonce: Vec::new(),
+                }),
+                new_public_key: public_key,
+                signature_with_new_key: key.sign(&proof).to_bytes().to_vec(),
+            }))
+            .await
+            .expect("RotateEdgeKey");
+        [enrolment, renewed.metadata().clone()]
+    }
+
+    /// Each answer carries the keys and a statement that those keys verify.
+    fn assert_stated(answers: [MetadataMap; 2]) {
+        for (answer, metadata) in ["ChallengeNode", "RotateEdgeKey"].iter().zip(answers) {
+            let sent = |name: &str| {
+                metadata
+                    .get(name)
+                    .unwrap_or_else(|| panic!("{answer} carries no {name}"))
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            };
+            let keys = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(sent(CONTROLLER_KEYS_METADATA))
+                .unwrap();
+            let keys = String::from_utf8(keys).unwrap();
+            assert_eq!(keys, signer().pinned_keys_document(), "{answer}");
+            let statement = sent(CONTROLLER_KEY_STATEMENT_METADATA);
+            take_key_statement(&keys, &statement, Utc::now().timestamp())
+                .unwrap_or_else(|e| panic!("the statement {answer} carries: {e}"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn core_states_its_keys_at_enrolment_and_at_renewal() {
+        let (handler, edge_repo) = handler();
+        let dispatch = DispatchToEdgeService::new(edge_repo, EdgeConnectionRegistry::new());
+        dispatch.set_command_signer(Arc::new(signer()));
+        assert_stated(enrol_and_renew(handler.with_edge_dispatch(Arc::new(dispatch))).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relay_passes_the_statement_on_at_enrolment_and_at_renewal() {
+        let (handler, _) = handler();
+        let handler = handler.with_controller_keys(Arc::new(ReadFromCore(signer())));
+        assert_stated(enrol_and_renew(handler).await);
+    }
+}
 
 mod worker_token_refresh {
     use std::collections::HashMap;

@@ -135,7 +135,7 @@ async fn rotate(keep_old: &str, force: bool) -> Result<()> {
         resp.node_security_token.as_bytes(),
     )?;
     forget_next_key(&state_dir);
-    super::pinned_keys::take_at_renewal(&state_dir, offered.as_deref());
+    super::pinned_keys::take_at_renewal(&state_dir, &offered);
 
     prune_archive(&state_dir);
 
@@ -243,7 +243,7 @@ pub(super) async fn ask(
     new_key: &SigningKey,
     node_id: &str,
     token: &str,
-) -> Result<(RotateEdgeKeyResponse, Option<String>)> {
+) -> Result<(RotateEdgeKeyResponse, super::pinned_keys::Offer)> {
     let req = grpc::build_rotate_request(old_key, new_key, node_id, token)?;
     grpc::call_rotate(endpoint, req).await
 }

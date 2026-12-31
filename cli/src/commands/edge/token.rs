@@ -84,7 +84,7 @@ pub(super) async fn refresh_held(state_dir: &std::path::Path) -> Result<String> 
     if confirmed {
         keys::forget_next_key(&state_dir);
     }
-    super::pinned_keys::take_at_renewal(&state_dir, offered.as_deref());
+    super::pinned_keys::take_at_renewal(&state_dir, &offered);
     keys::prune_archive(&state_dir);
 
     Ok(resp

@@ -254,6 +254,35 @@ impl NodeClusterServiceHandler {
         }
     }
 
+    /// Send the key statement beside the keys (zaru ITEM-2138). Without it an
+    /// edge keeps the keys it holds, so a failure is logged and no more.
+    async fn offer_statement<T: Send>(&self, response: &mut Response<T>) {
+        let statement = match self.controller_keys.as_ref() {
+            Some(keys) => keys.statement().await,
+            None => self
+                .edge_dispatch
+                .as_ref()
+                .and_then(|dispatch| dispatch.command_signer())
+                .map(|signer| signer.key_statement(chrono::Utc::now().timestamp()))
+                .transpose(),
+        };
+        let value = statement.and_then(|statement| {
+            Ok(statement
+                .map(|s| s.parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>())
+                .transpose()?)
+        });
+        match value {
+            Ok(Some(value)) => {
+                response.metadata_mut().insert(
+                    crate::infrastructure::edge::command_seal::CONTROLLER_KEY_STATEMENT_METADATA,
+                    value,
+                );
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!(error = %e, "the key statement could not be sent"),
+        }
+    }
+
     /// The document an enrolling edge pins, or `None` where this deployment
     /// seals nothing. It is read before the enrolment token is spent, so an
     /// edge never enrols without the keys while they cannot be read.
@@ -529,6 +558,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
         // seal on every command this deployment sends it.
         if let Some(document) = keys {
             Self::offer_keys(&mut response, &document);
+            self.offer_statement(&mut response).await;
         }
         Ok(response)
     }
@@ -1142,6 +1172,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
         // read: refusing it would take a working edge off within the hour.
         if let Ok(Some(document)) = self.keys_to_pin(true).await {
             Self::offer_keys(&mut response, &document);
+            self.offer_statement(&mut response).await;
         }
         Ok(response)
     }
