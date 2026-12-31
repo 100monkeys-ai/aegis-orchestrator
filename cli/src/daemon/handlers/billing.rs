@@ -485,6 +485,34 @@ pub(crate) struct CheckoutRequest {
     pub cancel_url: String,
 }
 
+/// Whether a checkout or the portal may return to `url`: it is on Zaru's own
+/// origin, `zaru_url` (`spec.zaru.public_url`), with the same scheme, host and
+/// port. A node that names no Zaru origin admits none.
+fn admitted_redirect(zaru_url: Option<&str>, url: &str) -> bool {
+    let Some(zaru) = zaru_url.and_then(|zaru| reqwest::Url::parse(zaru).ok()) else {
+        return false;
+    };
+    match reqwest::Url::parse(url) {
+        Ok(url) => url.origin() == zaru.origin() && url.origin().is_tuple(),
+        Err(_) => false,
+    }
+}
+
+/// The 400 a billing call answers, before Stripe is called, when a page it
+/// names to return to is not on Zaru's origin; `None` when every one is.
+fn redirect_refusal(state: &AppState, urls: &[&str]) -> Option<axum::response::Response> {
+    let zaru_url = state.zaru_url.as_deref();
+    if urls.iter().all(|url| admitted_redirect(zaru_url, url)) {
+        return None;
+    }
+    warn!("a billing call names a page to return to that is not on Zaru's origin");
+    let body = Json(json!({
+        "error": "redirect_not_allowed",
+        "message": "The page to return to is not on Zaru's address (spec.zaru.public_url).",
+    }));
+    Some((StatusCode::BAD_REQUEST, body).into_response())
+}
+
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct PortalRequest {
     /// URL to redirect back to after portal session.
@@ -1658,6 +1686,11 @@ pub(crate) async fn create_checkout_handler(
         }
     };
 
+    let returns_to = [body.success_url.as_str(), body.cancel_url.as_str()];
+    if let Some(refusal) = redirect_refusal(&state, &returns_to) {
+        return refusal;
+    }
+
     let event_bus = state.event_bus.clone();
     open_checkout(stripe, billing_repo, event_bus, tenant_id, identity, body).await
 }
@@ -1937,6 +1970,10 @@ pub(crate) async fn create_portal_handler(
 
     let name = identity.name.as_deref().unwrap_or("");
     let email = identity.email.as_deref().unwrap_or("");
+
+    if let Some(refusal) = redirect_refusal(&state, &[body.return_url.as_str()]) {
+        return refusal;
+    }
 
     // Self-heal any stale cached customer id before calling the portal — the
     // portal endpoint surfaces a 400 on missing customers, which we never
@@ -4778,6 +4815,45 @@ mod stripe_tests;
 #[cfg(test)]
 #[path = "billing_event_tests.rs"]
 mod event_tests;
+
+#[cfg(test)]
+mod redirect_origin_tests {
+    use super::admitted_redirect;
+
+    const ZARU: Option<&str> = Some("https://zaru.example");
+
+    /// A checkout and the billing portal return to Zaru's own origin
+    /// (`spec.zaru.public_url`): the same scheme, host and port. A node that
+    /// names no Zaru origin admits none (aegis-architecture ITEM-322).
+    #[test]
+    fn a_billing_page_returns_to_zarus_origin() {
+        for url in [
+            "https://zaru.example/pricing?success=true&tier=pro",
+            "https://zaru.example/pricing?canceled=true",
+            "https://zaru.example:443/pricing?portal_return=true",
+            "https://ZARU.example/pricing",
+        ] {
+            assert!(admitted_redirect(ZARU, url), "{url} was refused");
+        }
+        for url in [
+            "https://other.example/pricing",
+            "http://zaru.example/pricing",
+            "https://zaru.example:8443/pricing",
+            "https://zaru.example.other.example/pricing",
+            "https://sub.zaru.example/pricing",
+            "https://zaru.example@other.example/pricing",
+            "//other.example/pricing",
+            "/pricing",
+            "data:text/plain,pricing",
+            "",
+        ] {
+            assert!(!admitted_redirect(ZARU, url), "{url} was admitted");
+        }
+        for unnamed in [None, Some("not a url")] {
+            assert!(!admitted_redirect(unnamed, "https://zaru.example/pricing"));
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
