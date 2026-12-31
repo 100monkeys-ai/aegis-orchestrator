@@ -850,13 +850,25 @@ pub trait ToolApprovalRepository: Send + Sync {
         from: DateTime<Utc>,
     ) -> Result<(), RepositoryError>;
 
+    /// Leave the allowed call `id`, which the member holding it may not run
+    /// and of which it has run nothing, for a member that looks for one
+    /// after `from`: it counts as not begun. Nothing for a call with an
+    /// outcome, or one no node holds.
+    async fn pass_run(
+        &self,
+        id: ToolApprovalId,
+        from: DateTime<Utc>,
+    ) -> Result<(), RepositoryError>;
+
     /// Take up a call whose hold passed before `now` with no outcome
     /// recorded, holding it until `until`: atomically, so one member takes
-    /// it. None when there is none.
+    /// it. Never one of `not`, the calls the member that looks left for
+    /// another. None when there is none.
     async fn take_lost_run(
         &self,
         now: DateTime<Utc>,
         until: DateTime<Utc>,
+        not: &[ToolApprovalId],
     ) -> Result<Option<LostRun>, RepositoryError>;
 
     /// Record what the call returned, or why it failed.

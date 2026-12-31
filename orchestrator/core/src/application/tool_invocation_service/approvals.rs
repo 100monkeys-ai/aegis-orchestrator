@@ -219,6 +219,12 @@ impl ApprovedCallRunner for ToolInvocationService {
         }
     }
 
+    /// A workflow's own fleet step that names this member's own host is run
+    /// by a member on another host (AEGIS ADR-157 D6, Placement).
+    async fn is_for_another_member(&self, request: &ToolApprovalRequest) -> bool {
+        self.approved_step_is_another_members(request).await
+    }
+
     /// A workflow's own apply is told from what each host recorded, a review
     /// that runs nothing is answered, and of any other call nothing is known.
     async fn take_up_lost_call(

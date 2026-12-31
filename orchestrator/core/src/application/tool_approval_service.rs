@@ -24,6 +24,9 @@
 //!   its hold passes, and one other member settles the call
 //!   ([`ToolApprovalService::take_up_lost_runs`], a duty of every node) from
 //!   what it left behind; it is never run again.
+//! - A call that the member holding it may not run (AEGIS ADR-157 D6,
+//!   Placement) is left, with nothing of it run, for a member that may
+//!   ([`ApprovedCallRunner::is_for_another_member`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -276,6 +279,14 @@ pub trait ApprovedCallRunner: Send + Sync {
         Some(Err(OUTCOME_NOT_KNOWN.to_string()))
     }
 
+    /// Whether this member may not run the approved call `request`, though
+    /// another member may (AEGIS ADR-157 D6, Placement: a step that rolls a
+    /// host is never run from that host). Such a call is left for another
+    /// member, and nothing of it is run here.
+    async fn is_for_another_member(&self, _request: &ToolApprovalRequest) -> bool {
+        false
+    }
+
     /// The person's connections the run of a waiting call may act through,
     /// for its card to name: those its choice holds for the remote server its
     /// tool belongs to, empty where that names none. `None` for a tool of no
@@ -307,6 +318,12 @@ pub const TAKE_UP_INTERVAL: Duration = Duration::from_secs(3);
 /// [`RUN_LEASE_SECONDS`].
 const HOLD_INTERVAL: Duration = Duration::from_secs(20);
 
+/// How long a member does not take back a call it left for another: several
+/// looks of every other member ([`TAKE_UP_INTERVAL`]). After it the member
+/// looks at the call again, and answers it when no member is left that may
+/// run it.
+const LEFT_FOR_OTHERS: Duration = Duration::from_secs(30);
+
 fn held_until() -> DateTime<Utc> {
     Utc::now() + chrono::Duration::seconds(RUN_LEASE_SECONDS)
 }
@@ -322,6 +339,9 @@ pub struct ToolApprovalService {
     held: Option<Arc<dyn HeldValues>>,
     /// Who answers a workload's call (AEGIS ADR-164, Update of 2026-12-16, item 4); unset, no one does.
     workload_approvers: Option<Arc<dyn WorkloadApprovers>>,
+    /// The calls this member left for another, and when
+    /// ([`ApprovedCallRunner::is_for_another_member`]).
+    left: parking_lot::Mutex<std::collections::HashMap<ToolApprovalId, tokio::time::Instant>>,
 }
 
 impl ToolApprovalService {
@@ -332,6 +352,7 @@ impl ToolApprovalService {
             former_names: Default::default(),
             held: None,
             workload_approvers: None,
+            left: Default::default(),
         }
     }
 
@@ -879,6 +900,14 @@ impl ToolApprovalService {
         }
 
         if decision.runs_the_call() {
+            // AEGIS ADR-157 D6, Placement: the answer reaches whichever
+            // member the person's request did. A call that member may not
+            // run is left for one that may, and its run reads the outcome
+            // from there.
+            if runner.is_for_another_member(&decided).await {
+                self.leave_for_another(decided.id).await?;
+                return Ok(decided);
+            }
             let mut outcome = self
                 .holding(decided.id, runner.run_approved_call(&decided))
                 .await;
@@ -953,6 +982,23 @@ impl ToolApprovalService {
         }
     }
 
+    /// Leave the approved call `id`, of which this member has run nothing,
+    /// for a member that may run it. This member does not take it back for
+    /// [`LEFT_FOR_OTHERS`].
+    async fn leave_for_another(&self, id: ToolApprovalId) -> Result<(), ToolApprovalError> {
+        // Noted before the row is let go: this member's own look may come
+        // first.
+        self.left.lock().insert(id, tokio::time::Instant::now());
+        Ok(self.repo.pass_run(id, Utc::now()).await?)
+    }
+
+    /// The calls this member left for another within [`LEFT_FOR_OTHERS`].
+    fn left_lately(&self) -> Vec<ToolApprovalId> {
+        let mut left = self.left.lock();
+        left.retain(|_, at| at.elapsed() < LEFT_FOR_OTHERS);
+        left.keys().copied().collect()
+    }
+
     /// Leave the allowed call `id` for the first member that looks
     /// ([`Self::take_up_lost_runs`]), so that no caller's own request has to
     /// last as long as the call.
@@ -968,7 +1014,13 @@ impl ToolApprovalService {
         runner: &Arc<dyn ApprovedCallRunner>,
     ) -> Result<Vec<tokio::task::JoinHandle<bool>>, ToolApprovalError> {
         let mut settling = Vec::new();
-        while let Some(lost) = self.repo.take_lost_run(Utc::now(), held_until()).await? {
+        loop {
+            // Never a call this member left for another a moment ago.
+            let left = self.left_lately();
+            let taken = self.repo.take_lost_run(Utc::now(), held_until(), &left);
+            let Some(lost) = taken.await? else {
+                break;
+            };
             let (service, runner) = (self.clone(), runner.clone());
             settling.push(tokio::spawn(async move {
                 service.settle(lost, runner.as_ref()).await
@@ -988,6 +1040,12 @@ impl ToolApprovalService {
             self.holding(request.id, runner.take_up_lost_call(&request))
                 .await
         } else {
+            if runner.is_for_another_member(&request).await {
+                if let Err(e) = self.leave_for_another(request.id).await {
+                    tracing::warn!(approval_id = %request.id, error = %e, "A call this member may not run could not be left for another");
+                }
+                return false;
+            }
             let run = runner.run_approved_call(&request);
             Some(self.holding(request.id, run).await)
         };

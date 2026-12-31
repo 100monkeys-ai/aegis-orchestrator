@@ -1576,33 +1576,76 @@ impl ToolInvocationService {
 
     /// ADR-157 D6, Placement: the refusal of a host-state apply or a fleet
     /// invoke that would act on this node's own host, as the worker reads
-    /// it to place the step on another member; none for any other step.
+    /// it to place the step on another member; none for any other step. A
+    /// fleet invoke that no member may run is refused outright, with what to
+    /// write instead, so the worker does not send it from member to member.
     async fn host_action_placement(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
         action: &str,
         args: &serde_json::Map<String, Value>,
     ) -> Option<HostActionAnswer> {
+        use crate::application::host_state_service::FleetPlacement;
+
         let service = self.host_state_service.as_ref()?;
-        let checked = match action {
-            "host_state_apply" => match args.get("name").and_then(Value::as_str) {
-                Some(name) => service.check_apply_placement(tenant, name).await,
-                None => Ok(()),
+        let refusal = match action {
+            "host_state_apply" => {
+                let name = args.get("name").and_then(Value::as_str)?;
+                let refused = service.check_apply_placement(tenant, name).await.err()?;
+                refused.to_string()
+            }
+            "edge_fleet_invoke" => match self.fleet_step_placement(tenant, args).await {
+                FleetPlacement::Here => return None,
+                FleetPlacement::Elsewhere(sentence) => sentence,
+                FleetPlacement::Nowhere(sentence) => {
+                    return Some(HostActionAnswer::refused(sentence))
+                }
             },
-            "edge_fleet_invoke" => match arg_json(args, "target")
-                .map(serde_json::from_value::<crate::domain::edge::EdgeTarget>)
-            {
-                Some(Ok(target)) => service.check_fleet_placement(tenant, &target).await,
-                _ => Ok(()),
-            },
-            _ => Ok(()),
+            _ => return None,
         };
-        let refusal = checked.err()?.to_string();
         Some(HostActionAnswer {
             ok: false,
             result: json!({ "placement_refused": { "sentence": refusal } }),
             sentence: Some(refusal),
         })
+    }
+
+    /// ADR-157 D6, Placement: where the fleet step with `args` may run from.
+    /// Here, when its target cannot be read: its run says so.
+    async fn fleet_step_placement(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        args: &serde_json::Map<String, Value>,
+    ) -> crate::application::host_state_service::FleetPlacement {
+        let target = arg_json(args, "target")
+            .map(serde_json::from_value::<crate::domain::edge::EdgeTarget>);
+        match (self.host_state_service.as_ref(), target) {
+            (Some(service), Some(Ok(target))) => service.fleet_placement(tenant, &target).await,
+            _ => crate::application::host_state_service::FleetPlacement::Here,
+        }
+    }
+
+    /// Whether the approved call `request` is a workflow's own fleet step
+    /// that this member may not run and a member on another host may
+    /// (ADR-157 D6, Placement). A step that is refused now for another
+    /// reason, or that no member may run, is answered here.
+    pub(super) async fn approved_step_is_another_members(
+        &self,
+        request: &crate::domain::tool_approval::ToolApprovalRequest,
+    ) -> bool {
+        use crate::application::host_state_service::FleetPlacement;
+
+        if host_action_gate_tool("edge_fleet_invoke") != Some(request.tool_name.as_str()) {
+            return false;
+        }
+        let step = match self.approved_step(request).await {
+            Ok(Some(step)) if step.refused.is_none() => step,
+            _ => return false,
+        };
+        let placement = self
+            .fleet_step_placement(&request.tenant_id, &step.args)
+            .await;
+        matches!(placement, FleetPlacement::Elsewhere(_))
     }
 
     /// A workflow's own gated host action, run on its person's approval
@@ -1837,9 +1880,11 @@ impl ToolInvocationService {
         if self.host_state_service.is_none() {
             return HostActionAnswer::refused(NO_HOST_STATES);
         }
-        // ADR-157 D6: checked again here, for a step run on its approval on
-        // whichever node took the answer, and before `vars` set a version or
-        // a secret is read.
+        // ADR-157 D6: checked again here, before `vars` set a version or a
+        // secret is read. A fleet step run on its approval was left for
+        // another member where the one that took the answer may not run it
+        // (`approved_step_is_another_members`); one that no member may run
+        // is refused here.
         if let Some(refused) = self.host_action_placement(tenant, action, args).await {
             return refused;
         }

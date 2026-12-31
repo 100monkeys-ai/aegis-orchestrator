@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::application::host_apply_handoff::{
-    approved_apply_id, HostApply, HostApplyStore, InMemoryHostApplyStore,
+    approved_apply_id, HostApply, HostApplyStore, InMemoryHostApplyStore, MemberHost,
 };
 use crate::application::tool_approval_service::{
     ApprovedCallRunner, ToolApprovalService, OUTCOME_NOT_KNOWN,
@@ -215,4 +215,119 @@ async fn an_unattended_apply_is_run_apart_from_its_steps_call_and_once() {
     assert!(told.ok, "{:?} {}", told.sentence, told.result);
     drop(guard);
     assert_eq!(seen.await.unwrap().len(), 1);
+}
+
+// ── AEGIS ADR-157 D6, Placement: a fleet step and the member that answers ──
+
+/// A fleet step on `target` that restarts core, as a workflow renders it.
+fn restart_on(target: &str) -> String {
+    json!({
+        "target": target,
+        "tool": "cmd.run",
+        "args": "{\"command\":\"systemctl restart aegis-core\"}",
+    })
+    .to_string()
+}
+
+/// Two live members, one on the host of each edge.
+fn a_member_on_each(hosts: [NodeId; 2]) -> Arc<InMemoryHostApplyStore> {
+    let applies = Arc::new(InMemoryHostApplyStore::default());
+    applies.set_members(
+        hosts
+            .into_iter()
+            .map(|host_edge| MemberHost {
+                node_id: NodeId::new(),
+                host_edge,
+            })
+            .collect(),
+    );
+    applies
+}
+
+/// A person's yes to a fleet step is taken by whichever member their request
+/// reaches. The member on the step's own target runs nothing of it and leaves
+/// it for a member on another server: the step has no outcome yet, its run
+/// reads that it is running, and nothing reached the host from its own member.
+#[tokio::test]
+async fn a_yes_to_a_fleet_step_taken_on_its_own_target_is_left_for_another_member() {
+    use crate::domain::tool_approval::ToolApprovalDecision;
+    let repo = Arc::new(InMemoryToolApprovalRepository::new());
+    let gate = gate_on(&repo);
+    let a = tenant(ALICE);
+    let (own, other) = (edge(&a, &[]), edge(&a, &[]));
+    let applies = a_member_on_each([own.node_id, other.node_id]);
+    let w = world_splitting(Some(own.node_id), Some(gate.clone()), Some(applies));
+    w.edges.upsert(&own).await.unwrap();
+    w.edges.upsert(&other).await.unwrap();
+    let run = run_of(&w, ALICE).await;
+    let args = restart_on(&format!("{{\"Node\":\"{}\"}}", own.node_id));
+    // The step is asked while the host's edge is away, as on a member that
+    // is not on that host: it waits for its person.
+    let step = w
+        .service
+        .run_host_action(&a, run, None, "edge_fleet_invoke", &args);
+    let id = pending_id(&step.await);
+    let (guard, seen) = hub(&w, own.node_id, in_place);
+
+    let decided = gate
+        .decide(id, &a, ALICE, ToolApprovalDecision::Once, &w.service)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (decided.result, decided.error),
+        (None, None),
+        "the step was answered on its own target"
+    );
+    let service = Arc::new(w.service);
+    let waiting = outcome(&service, run, id).await;
+    assert!(
+        waiting.result.get("approval_running").is_some(),
+        "{:?} {}",
+        waiting.sentence,
+        waiting.result
+    );
+    assert_eq!(look(&gate, &service).await, 0, "it does not take it back");
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
+}
+
+/// A fleet step for every server names the own host of every member, so no
+/// member may run it. It is refused where it is asked, with what to write
+/// instead, before any person is asked; the worker reads no placement
+/// refusal, so it does not send the step from member to member.
+#[tokio::test]
+async fn a_fleet_step_for_every_members_host_is_refused_with_what_to_write_instead() {
+    let gate = approvals();
+    let a = tenant(ALICE);
+    let (own, other) = (edge(&a, &[]), edge(&a, &[]));
+    let applies = a_member_on_each([own.node_id, other.node_id]);
+    let w = world_splitting(Some(own.node_id), Some(gate.clone()), Some(applies));
+    w.edges.upsert(&own).await.unwrap();
+    w.edges.upsert(&other).await.unwrap();
+    let (guard_1, seen_1) = hub(&w, own.node_id, in_place);
+    let (guard_2, seen_2) = hub(&w, other.node_id, in_place);
+    let run = run_of(&w, ALICE).await;
+
+    let answer = w
+        .service
+        .run_host_action(&a, run, None, "edge_fleet_invoke", &restart_on("All"))
+        .await;
+
+    assert!(!answer.ok);
+    let sentence = answer.sentence.clone().unwrap_or_default();
+    assert!(sentence.contains("one by one"), "{sentence}");
+    assert!(
+        answer.result.get("placement_refused").is_none(),
+        "no member can take it: {}",
+        answer.result
+    );
+    let asked = gate
+        .list_all(None, crate::domain::tool_approval::RequestPage::ALL)
+        .await
+        .unwrap();
+    assert!(asked.is_empty(), "no person was asked");
+    drop((guard_1, guard_2));
+    assert!(seen_1.await.unwrap().is_empty(), "nothing reached a host");
+    assert!(seen_2.await.unwrap().is_empty(), "nothing reached a host");
 }

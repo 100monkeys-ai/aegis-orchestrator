@@ -199,7 +199,7 @@ async fn a_call_that_cannot_be_told_yet_is_left_for_a_later_look() {
     let request = service.get_for_user(id, &tenant(), USER).await.unwrap();
     assert_eq!((request.result, request.error), (None, None));
     let later = Utc::now() + chrono::Duration::minutes(10);
-    let again = repo.take_lost_run(later, later).await.unwrap();
+    let again = repo.take_lost_run(later, later, &[]).await.unwrap();
     assert_eq!(again.map(|lost| lost.request.id), Some(id));
 }
 
@@ -226,9 +226,119 @@ async fn a_queued_call_is_run_once_and_told_from_its_records_if_its_node_goes() 
     let lost = allowed(&repo).await;
     one.queue_run(lost).await.unwrap();
     let ago = Utc::now() - chrono::Duration::seconds(1);
-    let begun = repo.take_lost_run(Utc::now(), ago).await.unwrap().unwrap();
+    let begun = repo
+        .take_lost_run(Utc::now(), ago, &[])
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!begun.started, "no member had begun it");
     assert_eq!(settled(&two, &runner).await, 1);
     assert_eq!(runner.ran.load(Ordering::SeqCst), 1, "never run again");
     assert_eq!(runner.taken.load(Ordering::SeqCst), 1);
+}
+
+/// One member's runner of a call that not every member may run (AEGIS
+/// ADR-157 D6, Placement): `elsewhere` says whether it is another member's.
+struct Placed {
+    elsewhere: std::sync::atomic::AtomicBool,
+    ran: AtomicUsize,
+}
+
+impl Placed {
+    fn new(elsewhere: bool) -> Arc<Self> {
+        Arc::new(Self {
+            elsewhere: std::sync::atomic::AtomicBool::new(elsewhere),
+            ran: AtomicUsize::new(0),
+        })
+    }
+
+    fn ran(&self) -> usize {
+        self.ran.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ApprovedCallRunner for Placed {
+    async fn run_approved_call(&self, _: &ToolApprovalRequest) -> Result<Value, String> {
+        self.ran.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({ "ran": true }))
+    }
+
+    async fn is_for_another_member(&self, _: &ToolApprovalRequest) -> bool {
+        self.elsewhere.load(Ordering::SeqCst)
+    }
+}
+
+/// A person's yes is taken by whichever member their request reaches. Where
+/// that member may not run the call, it runs nothing of it: the call has no
+/// outcome yet, the member does not take it back, and another runs it, once.
+#[tokio::test]
+async fn a_yes_taken_by_a_member_that_may_not_run_the_call_is_run_once_by_another() {
+    let repo = Arc::new(InMemoryToolApprovalRepository::new());
+    let (on_it, off_it) = (service(&repo), service(&repo));
+    let (here, there) = (Placed::new(true), Placed::new(false));
+    let pending = request(Utc::now(), ToolApprovalStatus::Pending);
+    repo.insert_request(&pending).await.unwrap();
+
+    let decided = on_it
+        .decide(
+            pending.id,
+            &tenant(),
+            USER,
+            ToolApprovalDecision::Once,
+            &*here,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(decided.status, ToolApprovalStatus::ApprovedOnce);
+    assert_eq!((decided.result, decided.error), (None, None));
+    assert_eq!(settled(&on_it, &here).await, 0, "it does not take it back");
+    assert_eq!(here.ran(), 0, "nothing of it ran on that member");
+
+    assert_eq!(settled(&off_it, &there).await, 1);
+    assert_eq!(there.ran(), 1, "it is run once");
+    let card = on_it.get_for_user(pending.id, &tenant(), USER).await;
+    assert_eq!(card.unwrap().result, Some(json!({ "ran": true })));
+    assert_eq!(settled(&off_it, &there).await, 0);
+    assert_eq!(settled(&on_it, &here).await, 0);
+    assert_eq!((here.ran(), there.ran()), (0, 1));
+}
+
+/// So is a queued call that such a member is the first to take: it is left as
+/// not begun, so the member that then takes it runs it.
+#[tokio::test]
+async fn a_queued_call_taken_by_a_member_that_may_not_run_it_is_left_for_another() {
+    let repo = Arc::new(InMemoryToolApprovalRepository::new());
+    let (on_it, off_it) = (service(&repo), service(&repo));
+    let (here, there) = (Placed::new(true), Placed::new(false));
+    let queued = allowed(&repo).await;
+    on_it.queue_run(queued).await.unwrap();
+
+    assert_eq!(settled(&on_it, &here).await, 0);
+    assert_eq!(settled(&on_it, &here).await, 0, "it does not take it back");
+    assert_eq!(here.ran(), 0);
+
+    assert_eq!(settled(&off_it, &there).await, 1);
+    assert_eq!(there.ran(), 1, "it is run once, as a call no member began");
+    let card = off_it.get_for_user(queued, &tenant(), USER).await.unwrap();
+    assert_eq!(card.result, Some(json!({ "ran": true })));
+}
+
+/// A member looks again at a call it left once the others have had their
+/// time: when none is left that may run it, the answer is this member's.
+#[tokio::test(start_paused = true)]
+async fn a_member_looks_again_at_a_call_it_left_once_the_others_had_their_time() {
+    let repo = Arc::new(InMemoryToolApprovalRepository::new());
+    let only = service(&repo);
+    let runner = Placed::new(true);
+    let queued = allowed(&repo).await;
+    only.queue_run(queued).await.unwrap();
+    assert_eq!(settled(&only, &runner).await, 0);
+
+    runner.elsewhere.store(false, Ordering::SeqCst);
+    assert_eq!(settled(&only, &runner).await, 0, "the others come first");
+    tokio::time::advance(LEFT_FOR_OTHERS + Duration::from_secs(1)).await;
+    assert_eq!(settled(&only, &runner).await, 1);
+    assert_eq!(runner.ran(), 1);
 }

@@ -2479,8 +2479,8 @@ async fn a_lost_call_is_taken_up_by_one_member_and_a_settled_or_older_one_by_non
 
     let until = now + chrono::Duration::seconds(90);
     let (a, b) = tokio::join!(
-        store.take_lost_run(now, until),
-        store.take_lost_run(now, until)
+        store.take_lost_run(now, until, &[]),
+        store.take_lost_run(now, until, &[])
     );
 
     let taken: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
@@ -2488,14 +2488,22 @@ async fn a_lost_call_is_taken_up_by_one_member_and_a_settled_or_older_one_by_non
     assert!(taken[0].started);
     assert_eq!(taken[0].request.id, ids[0]);
     assert_eq!(taken[0].request.arguments, json!({ "subject": "lost" }));
-    assert!(store.take_lost_run(now, until).await.unwrap().is_none());
+    assert!(store
+        .take_lost_run(now, until, &[])
+        .await
+        .unwrap()
+        .is_none());
 
     // Held on, it is still not lost; let go, it is.
     let later = until + chrono::Duration::seconds(90);
     store.hold_run(ids[0], later).await.unwrap();
-    assert!(store.take_lost_run(until, later).await.unwrap().is_none());
+    assert!(store
+        .take_lost_run(until, later, &[])
+        .await
+        .unwrap()
+        .is_none());
     let past = later + chrono::Duration::seconds(1);
-    let again = store.take_lost_run(past, past).await.unwrap();
+    let again = store.take_lost_run(past, past, &[]).await.unwrap();
     assert_eq!(again.map(|lost| lost.request.id), Some(ids[0]));
 
     // A call no node began is queued, and taken as not begun once.
@@ -2505,9 +2513,21 @@ async fn a_lost_call_is_taken_up_by_one_member_and_a_settled_or_older_one_by_non
         .unwrap();
     store.queue_run(ids[2], past).await.unwrap();
     let next = past + chrono::Duration::seconds(1);
-    let queued = store.take_lost_run(next, next).await.unwrap();
+    let queued = store.take_lost_run(next, next, &[]).await.unwrap();
     let queued = queued.expect("the queued call is there");
     assert!(!queued.started, "no node had begun it");
     assert_eq!(queued.request.id, ids[2]);
+
+    // A member that may not run it leaves it for another, as not begun, and
+    // does not take it back.
+    let left = next + chrono::Duration::seconds(1);
+    store.pass_run(ids[2], left).await.unwrap();
+    let after = left + chrono::Duration::seconds(1);
+    let own_look = store.take_lost_run(after, after, &[ids[2]]).await.unwrap();
+    assert!(own_look.is_none(), "the member that left it takes it back");
+    let passed = store.take_lost_run(after, after, &[]).await.unwrap();
+    let passed = passed.expect("another member takes it");
+    assert!(!passed.started, "no member began it");
+    assert_eq!(passed.request.id, ids[2]);
     db.remove().await;
 }

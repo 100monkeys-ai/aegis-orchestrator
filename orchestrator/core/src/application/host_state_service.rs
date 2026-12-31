@@ -241,6 +241,31 @@ impl SentState {
     }
 }
 
+/// Where a fleet invoke may run from (ADR-157 D6, Placement: a step that
+/// rolls a host is never run from that host).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FleetPlacement {
+    /// From this member: none of its targets is this member's own host.
+    Here,
+    /// Not from this member, whose own host is a target, and from a member
+    /// on another host. The refusal, as this member gives it.
+    Elsewhere(String),
+    /// From no member: the own host of every live member is a target. The
+    /// refusal, with what would run.
+    Nowhere(String),
+}
+
+/// Why a fleet invoke that names the host of every live member runs nowhere.
+const EVERY_MEMBERS_HOST: &str = "the fleet invoke targets the host of every live member of the \
+     cluster, and a step that rolls a host is never run from that host, so no member can run it: \
+     name the servers one by one, each in a step of its own, and each runs from a member on \
+     another server";
+
+/// Why a fleet invoke on the host of the one live member runs nowhere.
+const ONLY_MEMBERS_HOST: &str = "the fleet invoke targets the host of the only live member of \
+     the cluster, and a step that rolls a host is never run from that host: it can run once a \
+     member on another server is live";
+
 /// Where an apply split by host keeps its rows, and which member this is.
 struct Handoff {
     store: Arc<dyn HostApplyStore>,
@@ -390,20 +415,47 @@ impl HostStateService {
         self.refuse_own_host(&format!("host state {name}"), &targets)
     }
 
-    /// ADR-157 D6, Placement: refuses, with the reason, when a fleet invoke
-    /// over `target` would act on this node's own host. Changes nothing.
-    pub async fn check_fleet_placement(
-        &self,
-        tenant: &TenantId,
-        target: &EdgeTarget,
-    ) -> Result<(), HostStateError> {
-        if self.own_host.is_none() {
-            return Ok(());
-        }
+    /// ADR-157 D6, Placement: where a fleet invoke over `target` may run
+    /// from. Not from this node when it would act on this node's own host:
+    /// from a member on another host while one is live whose own host is no
+    /// target, and from no member otherwise. The live members are those that
+    /// recorded their host, as for an apply split by host; where they cannot
+    /// be read, the invoke is left to another member. Changes nothing. A
+    /// target that cannot be resolved is not refused here: its run reports
+    /// that.
+    pub async fn fleet_placement(&self, tenant: &TenantId, target: &EdgeTarget) -> FleetPlacement {
         let Ok(targets) = self.resolver.resolve_hosts(tenant, target).await else {
-            return Ok(());
+            return FleetPlacement::Here;
         };
-        self.refuse_own_host("the fleet invoke", &targets)
+        let Err(refused) = self.refuse_own_host("the fleet invoke", &targets) else {
+            return FleetPlacement::Here;
+        };
+        let elsewhere = FleetPlacement::Elsewhere(refused.to_string());
+        let Some(handoff) = &self.handoff else {
+            return elsewhere;
+        };
+        let members = match handoff.store.live_member_hosts().await {
+            Ok(members) => members,
+            Err(e) => {
+                tracing::warn!(error = %e, "The live members' hosts could not be read; a fleet invoke on this node's own host is left to another member");
+                return elsewhere;
+            }
+        };
+        let targeted = |host: &NodeId| {
+            targets.iter().any(|t| match t {
+                ResolvedHost::Daemon(id) => id == host,
+                ResolvedHost::Spoke(spoke) => spoke.daemon.as_ref() == Some(host),
+            })
+        };
+        if members.is_empty() || members.iter().any(|m| !targeted(&m.host_edge)) {
+            return elsewhere;
+        }
+        let why = if members.len() > 1 {
+            EVERY_MEMBERS_HOST
+        } else {
+            ONLY_MEMBERS_HOST
+        };
+        FleetPlacement::Nowhere(why.to_string())
     }
 
     /// The refusal of a step whose resolved `targets` include this node's
@@ -4364,6 +4416,57 @@ spec:
             out
         };
         assert_eq!(sent, vec![0, 1, 1], "nothing reached A; B and C once each");
+    }
+
+    /// ADR-157 D6, Placement: a fleet invoke that names this member's own
+    /// host is another member's to run while a live member is off every host
+    /// it names. One that names every live member's host is nobody's, and
+    /// says what to write instead. Asking sends no host anything.
+    #[tokio::test]
+    async fn a_fleet_invoke_on_this_members_own_host_is_another_members_or_nobodys() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let p = platform(&tenant).await;
+        let [a, b, c] = p.hosts;
+        let [serving, _, _] = p.members;
+        let edges: Vec<_> = [a, b, c]
+            .iter()
+            .map(|h| edge_answering(&p.w.registry, *h, 0))
+            .collect();
+        let me = member(&p.w, serving, a, &p.store);
+
+        let other = me.fleet_placement(&tenant, &EdgeTarget::Node(b)).await;
+        assert_eq!(other, FleetPlacement::Here);
+
+        let own = me.fleet_placement(&tenant, &EdgeTarget::Node(a)).await;
+        let FleetPlacement::Elsewhere(sentence) = own else {
+            panic!("a member off A is live: {own:?}");
+        };
+        assert!(
+            sentence.contains(&a.to_string()) && sentence.contains("never run from that host"),
+            "the reason names the host and the rule: {sentence}"
+        );
+
+        let all = me.fleet_placement(&tenant, &EdgeTarget::All).await;
+        let FleetPlacement::Nowhere(sentence) = all else {
+            panic!("every member's host is a target: {all:?}");
+        };
+        assert!(sentence.contains("one by one"), "{sentence}");
+
+        // The peers are down: no member is left to run a step on A.
+        p.store.set_members(vec![MemberHost {
+            node_id: serving,
+            host_edge: a,
+        }]);
+        let alone = me.fleet_placement(&tenant, &EdgeTarget::Node(a)).await;
+        let FleetPlacement::Nowhere(sentence) = alone else {
+            panic!("no other member is live: {alone:?}");
+        };
+        assert!(sentence.contains("only live member"), "{sentence}");
+
+        for (guard, sent) in edges {
+            drop(guard);
+            assert_eq!(sent.await.unwrap(), 0, "nothing was sent to a host");
+        }
     }
 
     #[tokio::test]

@@ -996,22 +996,42 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         Ok(())
     }
 
+    async fn pass_run(
+        &self,
+        id: ToolApprovalId,
+        from: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "UPDATE tool_approval_requests SET run_until = $2, run_started = false \
+             WHERE id = $1 AND run_until IS NOT NULL AND result IS NULL AND error IS NULL",
+        )
+        .bind(id.0)
+        .bind(from)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn take_lost_run(
         &self,
         now: DateTime<Utc>,
         until: DateTime<Utc>,
+        not: &[ToolApprovalId],
     ) -> Result<Option<LostRun>, RepositoryError> {
+        let not: Vec<Uuid> = not.iter().map(|id| id.0).collect();
         let row = sqlx::query(&format!(
             "UPDATE tool_approval_requests SET run_until = $2, run_started = true \
              FROM (SELECT id AS lost_id, run_started AS was_started \
                  FROM tool_approval_requests \
                  WHERE run_until < $1 AND result IS NULL AND error IS NULL \
+                 AND NOT (id = ANY($3)) \
                  ORDER BY run_until LIMIT 1 FOR UPDATE SKIP LOCKED) lost \
              WHERE id = lost.lost_id \
              RETURNING {READ_COLUMNS}, lost.was_started"
         ))
         .bind(now)
         .bind(until)
+        .bind(not)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -1448,10 +1468,22 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
         Ok(())
     }
 
+    async fn pass_run(
+        &self,
+        id: ToolApprovalId,
+        from: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        if let Some(hold) = self.holds.write().await.get_mut(&id) {
+            *hold = (from, false);
+        }
+        Ok(())
+    }
+
     async fn take_lost_run(
         &self,
         now: DateTime<Utc>,
         until: DateTime<Utc>,
+        not: &[ToolApprovalId],
     ) -> Result<Option<LostRun>, RepositoryError> {
         // The requests first, as `decide_pending` locks them.
         let requests = self.requests.read().await;
@@ -1463,7 +1495,7 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
         };
         let lost = holds
             .iter()
-            .filter(|(id, (held, _))| *held < now && without_outcome(id))
+            .filter(|(id, (held, _))| *held < now && without_outcome(id) && !not.contains(id))
             .min_by_key(|(_, (held, _))| *held)
             .map(|(id, (_, started))| (*id, *started));
         let Some((id, started)) = lost else {
