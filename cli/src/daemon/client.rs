@@ -1136,7 +1136,7 @@ impl DaemonClient {
         force: bool,
         scope: Option<&str>,
         acknowledged_warnings: &[String],
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let workflow_yaml =
             std::fs::read_to_string(file).context("Failed to read workflow file")?;
         self.deploy_workflow_manifest_with_force_and_scope(
@@ -1148,14 +1148,15 @@ impl DaemonClient {
         .await
     }
 
-    /// Deploy a workflow from YAML content with optional force overwrite and scope.
+    /// Deploy a workflow from YAML content with optional force overwrite and
+    /// scope. Answers what the registration warns of, one sentence each.
     pub async fn deploy_workflow_manifest_with_force_and_scope(
         &self,
         workflow_yaml: &str,
         force: bool,
         scope: Option<&str>,
         acknowledged_warnings: &[String],
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let mut params = Vec::new();
         if force {
             params.push("force=true".to_string());
@@ -1189,7 +1190,15 @@ impl DaemonClient {
             anyhow::bail!("Failed to deploy workflow: {error_text}");
         }
 
-        Ok(())
+        #[derive(Default, Deserialize)]
+        struct Registered {
+            #[serde(default)]
+            warnings: Vec<String>,
+        }
+        // The workflow is registered by now, so an answer that lists no
+        // warnings fails nothing.
+        let registered: Registered = response.json().await.unwrap_or_default();
+        Ok(registered.warnings)
     }
 
     /// Run a workflow
@@ -1779,6 +1788,31 @@ mod debug_tests {
             let ids: Vec<u128> = rows.iter().map(|row| row.id.as_u128()).collect();
             assert_eq!(ids, expected.collect::<Vec<u128>>(), "limit {limit}");
         }
+    }
+
+    /// zaru ITEM-2566: what a registration warns of reaches the person who
+    /// deployed the workflow.
+    #[tokio::test]
+    async fn a_deploy_answers_what_its_registration_warns_of() {
+        async fn registered() -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({
+                "name": "site-check",
+                "status": "registered",
+                "warnings": ["BEAT (alerts.heartbeat): no tree"],
+            }))
+        }
+        let app = axum::Router::new().route("/v1/workflows", axum::routing::post(registered));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let warnings = super::DaemonClient::new("127.0.0.1", addr.port())
+            .unwrap()
+            .deploy_workflow_manifest_with_force_and_scope("kind: Workflow", false, None, &[])
+            .await
+            .expect("deployed");
+        assert_eq!(warnings, ["BEAT (alerts.heartbeat): no tree"]);
     }
 
     #[test]

@@ -1457,6 +1457,7 @@ impl crate::application::register_workflow::RegisterWorkflowUseCase
             version: workflow.metadata.version.clone().unwrap_or_default(),
             status: "registered".to_string(),
             registered_at: chrono::Utc::now(),
+            warnings: Vec::new(),
         })
     }
 }

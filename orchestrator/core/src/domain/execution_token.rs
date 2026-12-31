@@ -18,12 +18,12 @@ use async_trait::async_trait;
 
 use crate::domain::execution::ExecutionContexts;
 use crate::domain::run_tree::{
-    RunTree, RunTreeError, CARBON_FORGE_ACTION_TOOLS, CARBON_FORGE_GROUND_TOOL,
-    CARBON_FORGE_MATERIALIZE_TOOLS,
+    RunTree, RunTreeError, ALERTS_NAME_A_LANE, CARBON_FORGE_ACTION_TOOLS, CARBON_FORGE_GROUND_TOOL,
+    CARBON_FORGE_MATERIALIZE_TOOLS, RUN_TREE_VOLUME, TREES_SHAPE,
 };
 use crate::domain::secrets::SensitiveString;
 use crate::domain::tenant::TenantId;
-use crate::domain::workflow::{ActionName, StateKind, Workflow};
+use crate::domain::workflow::{ActionName, ActionNeed, StateKind, Workflow};
 
 /// The Carbon Forge tool that mints a run's execution token (X2).
 pub const MINT_EXECUTION_TOOL: &str = "tokens.mint_execution";
@@ -191,8 +191,9 @@ impl PipelineDispatch {
 pub const EXECUTION_TOKEN_LIFETIME_SECONDS: u64 = 86_400;
 
 /// The refusal of a Carbon Forge call of a run that holds no execution
-/// token (X3): the binding is never its fallback.
-pub const RUN_HOLDS_NO_EXECUTION_TOKEN: &str = "This run holds no execution token for Carbon Forge, so it makes no Carbon Forge call: its reach is the token minted at its start, and it holds none.";
+/// token (X3): the binding is never its fallback. It says what gives a run
+/// one.
+pub const RUN_HOLDS_NO_EXECUTION_TOKEN: &str = "This run holds no execution token for Carbon Forge, so it makes no Carbon Forge call. A run is given one when it starts, and only when its start names a code tree: `trees`, [{workspace, path, revision | lane}]. For an alert, name the tree by a lane.";
 
 /// A run's execution token as the secret store keeps it: its id in Carbon
 /// Forge, its secret, and the Carbon Forge user it acts as (its person,
@@ -294,12 +295,110 @@ pub fn tool_call_tools(workflow: &Workflow, tree_server: Option<&str>) -> BTreeS
             } => args.get("tool"),
             _ => None,
         })
-        .map(|tool| tool.trim())
-        .filter(|tool| !tool.contains("{{"))
-        .filter_map(|tool| tool.split_once('.'))
-        .filter(|(server, name)| *server == tree_server && !name.is_empty())
-        .map(|(_, name)| name.to_string())
+        .filter_map(|tool| tree_server_tool(tool, tree_server))
+        .map(str::to_string)
         .collect()
+}
+
+/// The tool of `tree_server` a `tool_call`'s `tool` names as written; none
+/// for another server's, and none for a template.
+fn tree_server_tool<'a>(tool: &'a str, tree_server: &str) -> Option<&'a str> {
+    let (server, name) = tool.trim().split_once('.')?;
+    (server == tree_server && !name.is_empty() && !tool.contains("{{")).then_some(name)
+}
+
+/// What registering `workflow` tells its person when it calls Carbon Forge,
+/// the node's `tree_server`, and nothing in it shows that its runs name a
+/// tree: a run started without one holds no execution token (X3), so those
+/// states are refused. It refuses nothing itself, because any start may name
+/// a tree the manifest does not mention. `None` on a node with no tree
+/// server, which gives no run a tree.
+pub fn no_tree_warning(workflow: &Workflow, tree_server: Option<&str>) -> Option<String> {
+    let tree_server = tree_server.filter(|server| !server.is_empty())?;
+    let mut calls: Vec<(&str, &str)> = workflow
+        .spec
+        .states
+        .iter()
+        .filter_map(|(name, state)| {
+            let StateKind::Action { action, args, .. } = &state.kind else {
+                return None;
+            };
+            let tool = match action {
+                ActionName::ToolCall => tree_server_tool(args.get("tool")?, tree_server)?,
+                ActionName::AlertRaise | ActionName::AlertResolve => {
+                    action_tools(*action).first().copied()?
+                }
+                _ => return None,
+            };
+            Some((name.as_str(), tool))
+        })
+        .collect();
+    if calls.is_empty() || shows_a_tree(workflow) {
+        return None;
+    }
+    calls.sort_unstable();
+    let of_alerts = calls.iter().any(|(_, tool)| tool.starts_with("alerts."));
+    let named: Vec<String> = calls
+        .iter()
+        .map(|(state, tool)| format!("{state} ({tool})"))
+        .collect();
+    let mut sentence = format!(
+        "{}: a run calls Carbon Forge only with the token its start gets for a code tree, and nothing in this manifest shows that its runs name one. A run started without `trees`, {TREES_SHAPE}, is refused there.",
+        named.join(", ")
+    );
+    if of_alerts {
+        sentence.push(' ');
+        sentence.push_str(ALERTS_NAME_A_LANE);
+    }
+    Some(sentence)
+}
+
+/// Whether `workflow` shows that its runs name a tree: its input schema
+/// takes `trees`, a state works on the run's tree or mounts it, or a
+/// template reads it. An alert action shows nothing: it needs a tree only
+/// for the token its call goes with.
+fn shows_a_tree(workflow: &Workflow) -> bool {
+    let taken = workflow
+        .metadata
+        .input_schema
+        .as_ref()
+        .and_then(|schema| schema.pointer("/properties/trees"))
+        .is_some();
+    let mounts = |volumes: &[crate::domain::runtime::ContainerVolumeMount]| {
+        volumes.iter().any(|volume| volume.name == RUN_TREE_VOLUME)
+    };
+    taken
+        || workflow
+            .spec
+            .states
+            .values()
+            .any(|state| match &state.kind {
+                StateKind::Action {
+                    action: ActionName::AlertRaise | ActionName::AlertResolve,
+                    ..
+                } => false,
+                StateKind::Action { action, args, .. } => {
+                    action.needs() == ActionNeed::RunTreeRef || action.needs_tree_files(args)
+                }
+                StateKind::ContainerRun { volumes, .. } => mounts(volumes),
+                StateKind::ParallelContainerRun { steps, .. } => {
+                    steps.iter().any(|step| mounts(&step.volumes))
+                }
+                StateKind::ImageBuild { .. } => true,
+                _ => false,
+            })
+        || serde_json::to_string(&workflow.spec)
+            .is_ok_and(|templates| templates_read_a_tree(&templates))
+}
+
+/// Whether some `{{...}}` of `templates` names `tree` or `trees`.
+fn templates_read_a_tree(templates: &str) -> bool {
+    templates
+        .split("{{")
+        .skip(1)
+        .filter_map(|rest| rest.split("}}").next())
+        .flat_map(|read| read.split(|c: char| !(c.is_alphanumeric() || c == '_')))
+        .any(|word| matches!(word, "tree" | "trees"))
 }
 
 /// The workflow a run runs, by identity, as the run's mint attestation
@@ -505,6 +604,113 @@ spec:
             "{ name: web-pod, path: host-states/web-pod.yaml }"
         )));
         assert!(!materializes(&workflow("{ name: web-pod }")));
+    }
+
+    /// zaru ITEM-2566: a run refused for having no execution token is told
+    /// what gives it one, in the shape its start takes.
+    #[test]
+    fn the_refusal_of_a_run_with_no_token_says_how_a_run_is_given_one() {
+        use crate::domain::run_tree::TREES_SHAPE;
+        let said = RUN_HOLDS_NO_EXECUTION_TOKEN;
+        assert!(said.contains("`trees`"), "{said}");
+        assert!(said.contains(TREES_SHAPE), "{said}");
+        assert!(said.contains("alert") && said.contains("lane"), "{said}");
+    }
+
+    const HEARTBEAT: &str =
+        "action: tool_call\n      args: { tool: carbon-forge.alerts.heartbeat }";
+
+    /// A workflow of the Action states FIRST and LAST.
+    fn ending_with(first: &str, last: &str) -> Workflow {
+        let yaml = format!(
+            r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: site-check
+spec:
+  initial_state: FIRST
+  states:
+    FIRST:
+      kind: Action
+      {first}
+      transitions:
+        - condition: on_success
+          target: LAST
+    LAST:
+      kind: Action
+      {last}
+      transitions: []
+"#
+        );
+        crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(&yaml).unwrap()
+    }
+
+    /// zaru ITEM-2566: a workflow that calls Carbon Forge and shows no tree
+    /// is told, at registration, which state calls what and what its start
+    /// must name.
+    #[test]
+    fn a_workflow_calling_carbon_forge_without_a_tree_is_warned_of() {
+        let note = "action: update_blackboard\n      args: { note: checked }";
+        let warned = no_tree_warning(&ending_with(note, HEARTBEAT), Some("carbon-forge"))
+            .expect("a heartbeat no tree gives a token is warned of");
+        for named in ["LAST (alerts.heartbeat)", "`trees`", "lane"] {
+            assert!(warned.contains(named), "{named}: {warned}");
+        }
+        let resolve =
+            "action: alert_resolve\n      args: { source: checks, dedupe_key: sites }";
+        let warned = no_tree_warning(&ending_with(resolve, HEARTBEAT), Some("carbon-forge"))
+            .expect("an alert action no tree gives a token is warned of");
+        assert!(warned.contains("FIRST (alerts.resolve)"), "{warned}");
+        assert!(warned.contains("LAST (alerts.heartbeat)"), "{warned}");
+
+        // A call of a tool that is no alert says nothing of alerts.
+        let read = "action: tool_call\n      args: { tool: carbon-forge.lanes.get }";
+        let warned = no_tree_warning(&ending_with(note, read), Some("carbon-forge")).unwrap();
+        assert!(!warned.contains("alert"), "{warned}");
+    }
+
+    /// A manifest that shows its runs hold a tree, or that calls no Carbon
+    /// Forge tool, is not warned of.
+    #[test]
+    fn a_workflow_showing_its_tree_or_calling_no_carbon_forge_is_not_warned_of() {
+        let forge = Some("carbon-forge");
+        for first in [
+            "action: tree_cut\n      args: {}",
+            "action: host_state_apply\n      args: { name: web, path: host-states/web.yaml }",
+            "action: update_blackboard\n      args: { note: \"{{tree.lane}}\" }",
+            "action: update_blackboard\n      args: { note: \"{{ input.trees.[0].path }}\" }",
+        ] {
+            let warned = no_tree_warning(&ending_with(first, HEARTBEAT), forge);
+            assert_eq!(warned, None, "{first}");
+        }
+        let note = "action: update_blackboard\n      args: { note: \"{{worktree.x}}\" }";
+        assert!(
+            no_tree_warning(&ending_with(note, HEARTBEAT), forge).is_some(),
+            "a name that only ends in tree is no tree"
+        );
+        let mut takes_trees = ending_with(note, HEARTBEAT);
+        takes_trees.metadata.input_schema = Some(json!({
+            "type": "object",
+            "properties": { "trees": { "type": "array" } }
+        }));
+        assert_eq!(no_tree_warning(&takes_trees, forge), None);
+
+        let elsewhere = "action: tool_call\n      args: { tool: github.get_me }";
+        assert_eq!(no_tree_warning(&ending_with(note, elsewhere), forge), None);
+        // A node with no tree server gives no run a tree.
+        assert_eq!(no_tree_warning(&ending_with(note, HEARTBEAT), None), None);
+
+        for template in [
+            include_str!("../../../../cli/templates/workflows/carbon-forge.yaml"),
+            include_str!("../../../../cli/templates/workflows/carbon-deploy.yaml"),
+            include_str!("../../../../cli/templates/workflows/carbon-tree-check.yaml"),
+        ] {
+            let workflow =
+                crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(template)
+                    .unwrap();
+            let name = &workflow.metadata.name;
+            assert_eq!(no_tree_warning(&workflow, forge), None, "{name}");
+        }
     }
 
     /// A cut.prepared run naming no candidate by a UUID is refused, not run

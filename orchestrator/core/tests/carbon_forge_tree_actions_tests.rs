@@ -112,6 +112,8 @@ struct Fixture {
     /// store keeps it.
     binding: Arc<OneBinding>,
     approvals: Arc<ToolApprovalService>,
+    /// The runs' records.
+    executions: Arc<InMemoryWorkflowExecutionRepository>,
     calls: Arc<Mutex<Vec<InvokeToolRequest>>>,
     tenant: TenantId,
     run: uuid::Uuid,
@@ -284,6 +286,7 @@ spec:
         service,
         binding,
         approvals,
+        executions,
         calls,
         tenant,
         run: run.0,
@@ -1766,6 +1769,44 @@ async fn alert_resolve_resolves_by_source_and_key_and_answers_not_open_as_an_out
         vec![json!({ "workspace": WORKSPACE, "source": "aegis", "dedupe_key": "deploy:main" })]
     );
     fx.assert_each_call_is_the_persons_in_the_workspace();
+}
+
+/// zaru ITEM-2566: a step on a tree in a run whose start named none is told
+/// what the start names, and an alert step that the tree is named by a lane.
+#[tokio::test]
+async fn a_step_of_a_run_that_named_no_tree_is_told_what_its_start_names() {
+    use aegis_orchestrator_core::domain::run_tree::TREES_SHAPE;
+    let fx = fixture().await;
+    let mut execution = fx
+        .executions
+        .find_by_id_for_tenant(&fx.tenant, ExecutionId(fx.run))
+        .await
+        .unwrap()
+        .expect("the run is recorded");
+    execution.input.as_object_mut().unwrap().remove("trees");
+    fx.executions
+        .save_for_tenant(&fx.tenant, &execution)
+        .await
+        .unwrap();
+    for (action, message, of_alerts) in [
+        ("tree_diff", None, false),
+        (
+            "alert_resolve",
+            Some(r#"{"source": "aegis", "dedupe_key": "deploy:main"}"#),
+            true,
+        ),
+    ] {
+        let answer = answered(run_action(&fx, action, message)).await;
+        let sentence = answer.sentence.unwrap_or_default();
+        assert!(
+            sentence.contains("holds no tree")
+                && sentence.contains("`trees`")
+                && sentence.contains(TREES_SHAPE),
+            "{action}: {sentence}"
+        );
+        assert_eq!(sentence.contains("alert"), of_alerts, "{action}: {sentence}");
+    }
+    assert!(fx.calls().is_empty(), "{:?}", fx.calls());
 }
 
 #[tokio::test]

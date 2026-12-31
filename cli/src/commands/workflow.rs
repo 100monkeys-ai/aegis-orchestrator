@@ -443,6 +443,7 @@ struct WorkflowDeployOutput {
     name: String,
     file: String,
     force: bool,
+    warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -640,7 +641,7 @@ async fn deploy_workflow(
 
     // Deploy via daemon API
     let client = crate::auth::api_client(host, port).await?;
-    client
+    let warnings = client
         .deploy_workflow_with_force_and_scope(&file, force, scope.as_deref(), &acknowledged)
         .await
         .context("Failed to deploy workflow")?;
@@ -652,11 +653,15 @@ async fn deploy_workflow(
                 name: workflow_name,
                 file: file.display().to_string(),
                 force,
+                warnings,
             },
         );
     }
 
     println!("{}", "✓ Workflow deployed successfully!".green().bold());
+    for warning in &warnings {
+        println!("{}", warning.yellow());
+    }
     println!();
     println!("  Name: {workflow_name}");
     println!("  Run:  aegis workflow run {workflow_name}");

@@ -558,6 +558,94 @@ spec:
     assert_eq!(registered_version(&f).await.as_deref(), Some("1.2.0"));
 }
 
+/// zaru ITEM-2566: every answer an agent gets for a workflow that calls
+/// Carbon Forge and names no tree warns of it, and none refuses it.
+#[tokio::test]
+async fn a_workflow_calling_carbon_forge_without_a_tree_is_warned_of_in_each_answer() {
+    let mut f = fixture();
+    f.service = f.service.with_run_tree_server("carbon-forge");
+    let warned = |answer: &Value| {
+        assert!(
+            answer["warnings"][0]
+                .as_str()
+                .is_some_and(|w| w.contains("FIX (alerts.heartbeat)")),
+            "{answer}"
+        );
+    };
+    let direct = |result: ToolInvocationResult| match result {
+        ToolInvocationResult::Direct(payload) => payload,
+        _ => panic!("expected a direct payload"),
+    };
+    let unattended = one_step("tool_call", &[("tool", "carbon-forge.alerts.heartbeat")]);
+    let asking = unattended.replace("      approval: unattended\n", "");
+
+    let valid = direct(
+        f.service
+            .invoke_aegis_workflow_validate_tool(&serde_json::json!({ "manifest_yaml": asking }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(valid["valid"], true, "{valid}");
+    warned(&valid);
+
+    let started = direct(
+        f.service
+            .invoke_aegis_workflow_create_tool(
+                &mut serde_json::json!({
+                    "manifest_yaml": asking,
+                    "judge_agents": ["test-agent"],
+                }),
+                ExecutionId::new(),
+                AgentId::new(),
+                1,
+                &[],
+                Some(&person(&f.tenant)),
+                "zaru-pro",
+                None,
+                &consumer_tenant_scope(f.tenant.clone()),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(started["status"], "started", "{started}");
+    warned(&started);
+
+    // Registered by the person's approval of its card, with the warning.
+    let id = card_of(&create(&f, &unattended).await);
+    let decided = f
+        .approvals
+        .decide(
+            id,
+            &f.tenant,
+            PERSON,
+            ToolApprovalDecision::Once,
+            &f.service,
+        )
+        .await
+        .expect("the person approves");
+    assert_eq!(decided.error, None);
+    warned(&decided.result.as_ref().unwrap()["registered"]);
+
+    let updated = direct(
+        f.service
+            .invoke_aegis_workflow_update_tool(
+                &mut serde_json::json!({
+                    "manifest_yaml": asking.replace("1.0.0", "1.0.1"),
+                }),
+                ExecutionId::new(),
+                AgentId::new(),
+                Some(&person(&f.tenant)),
+                "zaru-pro",
+                None,
+                &consumer_tenant_scope(f.tenant.clone()),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(updated["updated"], true, "{updated}");
+    warned(&updated);
+}
+
 #[tokio::test]
 async fn a_changed_manifest_needs_its_own_card() {
     let f = fixture();

@@ -54,6 +54,19 @@ impl Default for RunTreeServer {
 }
 
 impl RunTreeServer {
+    /// [`Self::resolve`] of a node's `spec.trees` and `spec.seal_gateway`.
+    pub fn of_config(
+        trees: Option<&crate::domain::node_config::TreesConfig>,
+        gateway: Option<&crate::domain::node_config::SealGatewayConfig>,
+    ) -> anyhow::Result<Self> {
+        let servers = match gateway {
+            Some(gateway) => gateway.remote_server_entries()?,
+            None => Vec::new(),
+        };
+        let configured = trees.and_then(|trees| trees.server.as_deref());
+        Self::resolve(configured, &servers).map_err(anyhow::Error::msg)
+    }
+
     /// The server's own name, if one was chosen.
     pub fn name(&self) -> Option<&str> {
         match self {
@@ -173,8 +186,17 @@ pub const CARBON_FORGE_ACTION_TOOLS: &[(ActionName, &[&str])] = &[
 pub const NO_TREE_SERVICE: &str =
     "this node has no Carbon Forge tree service, so a run cannot be given trees";
 
-/// The refusal of a tree step in a run that names no tree.
+/// The refusal of a tree step in a run whose tree has no files here.
 pub const RUN_HOLDS_NO_TREE: &str = "this run holds no tree";
+
+/// The refusal of a tree step in a run whose start named no tree. It says
+/// what a start names.
+pub const RUN_NAMES_NO_TREE: &str = "This run holds no tree: a run works on a code tree only when its start names it in `trees`, [{workspace, path, revision | lane}].";
+
+/// What a run that raises or resolves an alert names its tree by: Carbon
+/// Forge takes an alert from a run whose attestation verified (Carbon Forge
+/// ADR-0228 D2), and a run on a lane is given one.
+pub const ALERTS_NAME_A_LANE: &str = "For an alert, name the tree by a lane.";
 
 /// The refusal of `trees` given to anything but a workflow's start.
 pub const TREES_ARE_A_WORKFLOWS: &str =

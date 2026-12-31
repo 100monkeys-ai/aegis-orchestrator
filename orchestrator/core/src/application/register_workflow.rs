@@ -43,6 +43,7 @@ use crate::application::stimulus_router::{
 };
 use crate::application::temporal_mapper::DEFAULT_WORKFLOW_VERSION;
 use crate::domain::agent::AgentId;
+use crate::domain::execution_token::no_tree_warning;
 use crate::domain::iam::UserIdentity;
 use crate::domain::repository::{EphemeralWorkflowVersion, WorkflowRepository};
 use crate::domain::runtime_registry::StandardRuntimeRegistry;
@@ -67,6 +68,9 @@ pub struct RegisteredWorkflow {
     pub version: String,
     pub status: String,
     pub registered_at: chrono::DateTime<chrono::Utc>,
+    /// What its person should know of a workflow that is registered all the
+    /// same, one sentence each.
+    pub warnings: Vec<String>,
 }
 
 /// Register Workflow Use Case
@@ -128,9 +132,18 @@ pub struct StandardRegisterWorkflowUseCase {
     /// The node's image generation models, which an `image_generate` action
     /// needs (ADR-143 I5). Without them, such a workflow is refused.
     image_generation: Option<Arc<dyn ImageGenerationModels>>,
+    /// The remote server the runs' trees live on, by its own name.
+    tree_server: Option<String>,
 }
 
 impl StandardRegisterWorkflowUseCase {
+    /// Name the remote server the runs' trees live on (`spec.trees.server`),
+    /// so that a workflow calling it with no tree is warned of.
+    pub fn with_tree_server(mut self, server: Option<String>) -> Self {
+        self.tree_server = server;
+        self
+    }
+
     /// Attach the runtime registry that resolves model steps' images.
     pub fn with_runtime_registry(mut self, registry: Arc<StandardRuntimeRegistry>) -> Self {
         self.runtime_registry = Some(registry);
@@ -157,6 +170,7 @@ impl StandardRegisterWorkflowUseCase {
             agent_service,
             runtime_registry: None,
             image_generation: None,
+            tree_server: None,
         }
     }
 }
@@ -611,6 +625,9 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
             version: workflow_version,
             status: "registered".to_string(),
             registered_at: chrono::Utc::now(),
+            warnings: no_tree_warning(&workflow, self.tree_server.as_deref())
+                .into_iter()
+                .collect(),
         })
     }
 }
@@ -1245,6 +1262,58 @@ spec:
                 assert_eq!(workflow_id.to_string(), response.workflow_id);
             }
             other => panic!("unexpected event type: {other:?}"),
+        }
+    }
+
+    /// zaru ITEM-2566: a workflow that calls Carbon Forge and names no tree
+    /// is registered, and its registration's answer warns of it.
+    #[tokio::test]
+    async fn a_workflow_calling_carbon_forge_without_a_tree_registers_with_a_warning() {
+        const YAML: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: site-check
+  version: "1.0.0"
+spec:
+  initial_state: BEAT
+  states:
+    BEAT:
+      kind: Action
+      action: tool_call
+      args:
+        tool: carbon-forge.alerts.heartbeat
+      transitions: []
+"#;
+        for (server, warned) in [(Some("carbon-forge"), 1), (None, 0)] {
+            let repo = Arc::new(InMemoryWorkflowRepository::new());
+            let service = StandardRegisterWorkflowUseCase::new(
+                repo.clone(),
+                Arc::new(tokio::sync::RwLock::new(Some(
+                    Arc::new(RecordingEngine::new()) as Arc<dyn WorkflowEnginePort>,
+                ))),
+                Arc::new(EventBus::new(8)),
+                test_agent_service(),
+            )
+            .with_tree_server(server.map(str::to_string));
+            let registered = service.register_workflow(YAML, false).await.unwrap();
+            assert_eq!(registered.status, "registered");
+            assert!(repo
+                .find_by_name_visible(&TenantId::consumer(), "site-check")
+                .await
+                .unwrap()
+                .is_some());
+            let answer = serde_json::to_value(&registered).unwrap();
+            let warnings = answer["warnings"].as_array().expect("a list of warnings");
+            assert_eq!(warnings.len(), warned, "{server:?}: {answer}");
+            if warned == 1 {
+                assert!(
+                    warnings[0]
+                        .as_str()
+                        .is_some_and(|w| w.contains("BEAT (alerts.heartbeat)")),
+                    "{answer}"
+                );
+            }
         }
     }
 

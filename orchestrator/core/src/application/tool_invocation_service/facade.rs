@@ -809,11 +809,6 @@ impl ToolInvocationService {
         trees: Option<&crate::domain::node_config::TreesConfig>,
         gateway: Option<&crate::domain::node_config::SealGatewayConfig>,
     ) -> anyhow::Result<Self> {
-        let servers = match gateway {
-            Some(gateway) => gateway.remote_server_entries()?,
-            None => Vec::new(),
-        };
-        let configured = trees.and_then(|trees| trees.server.as_deref());
         self.tree_origin = trees.and_then(|trees| trees.origin.clone());
         let blob_hosts = trees.map_or(&[][..], |trees| trees.blob_hosts.as_slice());
         if !blob_hosts.is_empty() {
@@ -827,9 +822,7 @@ impl ToolInvocationService {
             };
             self.set_tree_links(links);
         }
-        self.run_tree_server =
-            crate::domain::run_tree::RunTreeServer::resolve(configured, &servers)
-                .map_err(anyhow::Error::msg)?;
+        self.run_tree_server = crate::domain::run_tree::RunTreeServer::of_config(trees, gateway)?;
         match &self.run_tree_server {
             crate::domain::run_tree::RunTreeServer::Server(server) => {
                 tracing::info!(server = %server, "workflow runs' trees live on this remote server");

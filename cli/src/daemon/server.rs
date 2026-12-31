@@ -2672,7 +2672,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             agent_service.clone(),
         )
         .with_runtime_registry(runtime_registry.clone())
-        .with_image_generation(llm_registry.clone()),
+        .with_image_generation(llm_registry.clone())
+        .with_tree_server(
+            aegis_orchestrator_core::domain::run_tree::RunTreeServer::of_config(
+                config.spec.trees.as_ref(),
+                config.spec.seal_gateway.as_ref(),
+            )
+            .context("trees configuration")?
+            .name()
+            .map(str::to_string),
+        ),
     );
 
     // ADR-021, ADR-173 U3: one run per (tenant, source, key) for 24 hours,

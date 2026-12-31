@@ -55,8 +55,8 @@ use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::run_tree::{
     blob_mismatch, checkout_blobs, file_mode_of, git_mode_of, lane_in_conflict, lane_moved,
     lane_not_open, mode_diff, parse_run_trees, sha256_hex, unified_diff, CheckoutFile, FileChange,
-    RunTree, RunTreeError, RunTreeFiles, RunTrees, TreeBlob, CHECKOUT_TREE_MAX_BYTES,
-    RUN_HOLDS_NO_TREE, TREES_INPUT_KEY,
+    RunTree, RunTreeError, RunTreeFiles, RunTrees, TreeBlob, ALERTS_NAME_A_LANE,
+    CHECKOUT_TREE_MAX_BYTES, RUN_HOLDS_NO_TREE, RUN_NAMES_NO_TREE, TREES_INPUT_KEY,
 };
 use crate::domain::seal_session::{CallerAnswer, SealSessionError};
 use crate::domain::secrets::SensitiveString;
@@ -2184,7 +2184,7 @@ impl ToolInvocationService {
             .or_else(|| trees.first())
             .cloned()
         else {
-            return Ok(Err(RUN_HOLDS_NO_TREE.to_string()));
+            return Ok(Err(RUN_NAMES_NO_TREE.to_string()));
         };
         let volume_id = volume_of(&tree);
         let person = execution.initiating_user_sub.clone().unwrap_or_default();
@@ -2430,6 +2430,11 @@ impl ToolInvocationService {
     ) -> Result<RepositoryActionAnswer, RepositoryActionError> {
         let tree = match self.tree_of_run(tenant_id, run).await? {
             Ok(tree) => tree,
+            Err(sentence) if matches!(action, "alert_raise" | "alert_resolve") => {
+                return Ok(RepositoryActionAnswer::refused(format!(
+                    "{sentence} {ALERTS_NAME_A_LANE}"
+                )))
+            }
             Err(sentence) => return Ok(RepositoryActionAnswer::refused(sentence)),
         };
         let answer = RepositoryActionAnswer {

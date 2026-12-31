@@ -71,6 +71,15 @@ const WARNING_CARD_RAISED: &str = "This workflow gives a secret to a step that m
 const NO_CONSENT_CARD: &str = "this node has no approval gate to ask the person on, so a manifest that declares approval: unattended, or gives a secret to a step that may reach any host, is registered with aegis workflow deploy or the REST API";
 
 impl ToolInvocationService {
+    /// What the answers of the tools that check or register `workflow` warn
+    /// of, refusing nothing for it: a call of Carbon Forge in a workflow that
+    /// shows no tree ([`crate::domain::execution_token::no_tree_warning`]).
+    fn workflow_warnings(&self, workflow: &Workflow) -> Vec<String> {
+        crate::domain::execution_token::no_tree_warning(workflow, self.run_tree_server())
+            .into_iter()
+            .collect()
+    }
+
     /// An agent's registration of a manifest that declares `approval:
     /// unattended` registers nothing by itself (AEGIS ADR-164, Update of
     /// 2026-12-16, item 3): it raises a card to the person, carrying the
@@ -238,6 +247,7 @@ impl ToolInvocationService {
                 "name": registered.name,
                 "version": registered.version,
                 "status": registered.status,
+                "warnings": self.workflow_warnings(&workflow),
             }
         }))
     }
@@ -323,6 +333,7 @@ impl ToolInvocationService {
             "tool": "aegis.workflow.validate",
             "valid": true,
             "deterministic_validation": { "passed": true },
+            "warnings": self.workflow_warnings(&workflow),
             "workflow": {
                 "workflow_id": workflow.id.to_string(),
                 "name": workflow.metadata.name,
@@ -2088,6 +2099,7 @@ impl ToolInvocationService {
                     "tool": "aegis.workflow.update",
                     "updated": true,
                     "deterministic_validation": { "passed": true },
+                    "warnings": self.workflow_warnings(&workflow),
                     "name": meta.name,
                     "workflow_id": meta.workflow_id,
                     "manifest_yaml": manifest_yaml,
@@ -2138,9 +2150,10 @@ impl ToolInvocationService {
 
         let tenant_id = Self::enforce_tenant_arg(args, scope)?;
 
-        if let Err(refused) = self.workflow_create_checks(&request, &tenant_id).await? {
-            return Ok(ToolInvocationResult::Direct(refused));
-        }
+        let workflow = match self.workflow_create_checks(&request, &tenant_id).await? {
+            Ok((workflow, _)) => workflow,
+            Err(refused) => return Ok(ToolInvocationResult::Direct(refused)),
+        };
 
         let Some(start_use_case) = &self.start_workflow_execution_use_case else {
             return Ok(ToolInvocationResult::Direct(serde_json::json!({
@@ -2176,6 +2189,7 @@ impl ToolInvocationService {
                 "execution_id": started.execution_id,
                 "deterministic_validation": {"passed": true},
                 "deployed": false,
+                "warnings": self.workflow_warnings(&workflow),
                 "next": workflow_create_next_step(&started.execution_id),
             }))),
             Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
