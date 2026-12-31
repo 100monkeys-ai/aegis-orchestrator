@@ -2732,7 +2732,7 @@ spec:
             };
             let answer = direct(
                 service
-                    .invoke_aegis_tools_list(&json!({}), &context)
+                    .invoke_aegis_tools_list(&json!({}), &context, 200)
                     .await
                     .expect("aegis.tools.list answers"),
             );

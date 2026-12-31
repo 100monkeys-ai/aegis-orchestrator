@@ -665,6 +665,26 @@ impl Harness {
         token
     }
 
+    /// The same consumer's session in the context of `plan`, which admits
+    /// every tool. Returns its token.
+    async fn plan_session(&self, plan: &str) -> String {
+        let token = format!("token-{}", uuid::Uuid::new_v4());
+        let mut context = operator_context();
+        context.name = plan.to_string();
+        context.capabilities[0].tool_pattern = "*".to_string();
+        let session = SealSession::new(
+            AgentId::new(),
+            ExecutionId::new(),
+            vec![],
+            token.clone(),
+            context,
+            home(),
+        )
+        .with_principal_metadata(None, Some(CONSUMER_SUB.to_string()), None, None);
+        self.sessions.save(session).await.unwrap();
+        token
+    }
+
     /// A session in the operator's context, attested by `sub` with no
     /// escalation, the caller's identity kind recorded as `kind` (as
     /// `/v1/seal/attest` records the verified identity's; security-audits/014
@@ -1013,7 +1033,11 @@ async fn a_listing_after_the_escalation_ends_is_refused_as_a_call_is() {
 
 /// The names `tool` (`aegis.tools.list` or `aegis.tools.search`) answers.
 async fn discovered(h: &Harness, token: &str, tool: &str) -> Vec<String> {
-    let answer = h.call(token, tool, json!({})).await.unwrap();
+    let args = match tool {
+        "aegis.tools.search" => json!({ "name_pattern": "*" }),
+        _ => json!({}),
+    };
+    let answer = h.call(token, tool, args).await.unwrap();
     let mut names: Vec<String> = answer["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("{tool} answered no tools: {answer}"))
@@ -1058,6 +1082,75 @@ async fn the_discovery_tools_name_what_an_escalated_call_is_admitted_to() {
             ["aegis.system.info", "mail.list"],
             "{tool} under an escalation"
         );
+    }
+}
+
+/// The harness with 260 tools named `ext.<n>` in its catalog.
+async fn harness_with_many_tools() -> Harness {
+    let mut h = harness().await;
+    let catalog = Arc::new(crate::application::tool_catalog::StandardToolCatalog::new());
+    catalog
+        .refresh_from(
+            (0..260)
+                .map(|n| crate::infrastructure::tool_router::ToolMetadata {
+                    name: format!("ext.{n}"),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .await;
+    h.service = h.service.with_tool_catalog(catalog);
+    h
+}
+
+/// ADR-077 §4: a search with no criterion is refused, and the refusal names
+/// `aegis.tools.list`; an empty text or an empty list of tags is none.
+#[tokio::test]
+async fn an_empty_tool_search_is_refused_naming_the_list() {
+    let h = harness_with_many_tools().await;
+    let token = h.plan_session("zaru-free").await;
+    for args in [
+        json!({}),
+        json!({ "keyword": "  ", "name_pattern": "", "tags": [] }),
+    ] {
+        match h.call(&token, "aegis.tools.search", args.clone()).await {
+            Err(SealSessionError::InvalidArguments(message)) => {
+                assert!(message.contains("aegis.tools.list"), "{message}")
+            }
+            other => panic!("{args} was not refused: {other:?}"),
+        }
+    }
+}
+
+/// ADR-077 §7: a list and a search answer at most 50, 100, 200 and 200 tools
+/// on the Free, Pro, Business and Enterprise plans; a search still says how
+/// many it found.
+#[tokio::test]
+async fn a_tool_list_and_search_answer_at_most_the_plans_results() {
+    let h = harness_with_many_tools().await;
+    for (plan, most) in [
+        ("zaru-free", 50),
+        ("zaru-pro", 100),
+        ("zaru-business", 200),
+        ("zaru-enterprise", 200),
+    ] {
+        let token = h.plan_session(plan).await;
+        let listed = h
+            .call(&token, "aegis.tools.list", json!({ "limit": 500 }))
+            .await
+            .unwrap();
+        let found = h
+            .call(&token, "aegis.tools.search", json!({ "keyword": "ext" }))
+            .await
+            .unwrap();
+        for (tool, answer) in [("list", &listed), ("search", &found)] {
+            assert_eq!(
+                answer["tools"].as_array().map(Vec::len),
+                Some(most),
+                "{plan} {tool}"
+            );
+        }
+        assert_eq!(found["totalMatches"], json!(260), "{plan}");
     }
 }
 

@@ -5413,8 +5413,14 @@ impl ToolInvocationService {
                     .await,
             ),
             "aegis.tools.list" | "aegis.tools.search" => Some(
-                self.invoke_aegis_tools_discovery(tool_name, args, security_context, tenant_scope)
-                    .await,
+                self.invoke_aegis_tools_discovery(
+                    tool_name,
+                    args,
+                    security_context,
+                    caller_identity,
+                    tenant_scope,
+                )
+                .await,
             ),
             "aegis.agent.search" => Some(
                 self.invoke_aegis_agent_search_tool(

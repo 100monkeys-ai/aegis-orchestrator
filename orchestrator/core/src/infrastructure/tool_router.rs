@@ -340,7 +340,7 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.execute.status", "Returns the current status of an intent-to-execution pipeline run.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.execute.wait", "Alias for aegis.workflow.wait. Blocks until pipeline execution completes.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.tools.list", "List all MCP tools available to your security context with pagination and optional source/category filtering.").read_only().skip_judge(),
-    BuiltinToolDefinition::new("aegis.tools.search", "Search for MCP tools by keyword, name pattern, source, category, or tags. Returns tools matching your query within your security context.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.tools.search", "Search for MCP tools by keyword, name pattern, source, category, or tags. Give at least one of them; aegis.tools.list answers every tool. Returns tools matching your query within your security context.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.system.info", "Returns system version, status, and capabilities.").skip_judge().operator_only(),
     BuiltinToolDefinition::new("aegis.system.config", "Returns the current node configuration.").skip_judge().operator_only(),
     BuiltinToolDefinition::new("aegis.runtime.list", "List all supported standard runtime environments (language/version pairs). Call this before creating an agent manifest to ensure the declared runtime is valid.").read_only().skip_judge(),
@@ -926,7 +926,7 @@ impl ToolRouter {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "The most tools answered (at most 200). Default: 50."
+                    "description": "The most tools answered. Default: 50. At most 50, 100, 200 or 200 on the Free, Pro, Business or Enterprise plan."
                 },
                 "source": {
                     "type": "string",

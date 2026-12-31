@@ -563,6 +563,21 @@ fn discovery_search_policies(searches_per_hour: u64) -> Vec<RateLimitPolicy> {
     ]
 }
 
+/// The tool list and search, held to `calls_per_hour` each (ADR-077 §7).
+fn tool_discovery_policies(calls_per_hour: u64) -> Vec<RateLimitPolicy> {
+    ["aegis.tools.list", "aegis.tools.search"]
+        .into_iter()
+        .map(|tool| {
+            mk_policy(
+                RateLimitResourceType::SealToolCall {
+                    tool_pattern: tool.into(),
+                },
+                hourly_only(calls_per_hour),
+            )
+        })
+        .collect()
+}
+
 fn seal_policies(fs: u64, web_search: u64, other: u64) -> Vec<RateLimitPolicy> {
     vec![
         mk_policy(
@@ -607,6 +622,7 @@ fn free_defaults() -> Vec<RateLimitPolicy> {
     ];
     p.extend(seal_policies(60, 20, 30));
     p.extend(discovery_search_policies(30));
+    p.extend(tool_discovery_policies(60));
     p
 }
 
@@ -631,6 +647,7 @@ fn pro_defaults() -> Vec<RateLimitPolicy> {
     ];
     p.extend(seal_policies(300, 60, 120));
     p.extend(discovery_search_policies(300));
+    p.extend(tool_discovery_policies(300));
     p
 }
 
@@ -655,6 +672,7 @@ fn business_defaults() -> Vec<RateLimitPolicy> {
     ];
     p.extend(seal_policies(600, 200, 300));
     p.extend(discovery_search_policies(1_000));
+    p.extend(tool_discovery_policies(1_000));
     p
 }
 
@@ -685,6 +703,7 @@ fn enterprise_defaults() -> Vec<RateLimitPolicy> {
     ];
     p.extend(seal_policies(1_200, 500, 600));
     p.extend(discovery_search_policies(5_000));
+    p.extend(tool_discovery_policies(5_000));
     p
 }
 
@@ -1142,9 +1161,42 @@ mod tests {
     }
 
     #[test]
-    fn free_tier_has_nine_policies() {
+    fn free_tier_has_eleven_policies() {
         let policies = tier_defaults(&ZaruTier::Free);
-        assert_eq!(policies.len(), 9);
+        assert_eq!(policies.len(), 11);
+    }
+
+    /// ADR-077 §7: the tool list and search are held to 60, 300, 1,000 and
+    /// 5,000 calls an hour.
+    #[test]
+    fn the_tool_list_and_search_have_an_hourly_limit_in_every_tier() {
+        for (tier, limit) in [
+            (ZaruTier::Free, 60),
+            (ZaruTier::Pro, 300),
+            (ZaruTier::Business, 1_000),
+            (ZaruTier::Enterprise, 5_000),
+        ] {
+            let policies = tier_defaults(&tier);
+            for tool in ["aegis.tools.list", "aegis.tools.search"] {
+                let policy = policies
+                    .iter()
+                    .find(|p| {
+                        p.resource_type
+                            == RateLimitResourceType::SealToolCall {
+                                tool_pattern: tool.into(),
+                            }
+                    })
+                    .unwrap_or_else(|| panic!("{tier:?} has no policy for {tool}"));
+                assert_eq!(
+                    policy
+                        .windows
+                        .get(&RateLimitBucket::Hourly)
+                        .map(|window| window.limit),
+                    Some(limit),
+                    "{tier:?} {tool}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1171,8 +1223,9 @@ mod tests {
                     1,
                     "tool {tool_pattern} should have exactly one window"
                 );
-                // Discovery search tools use hourly windows; all others use per-minute
-                let is_discovery = tool_pattern.contains(".search");
+                // Discovery tools use hourly windows; all others use per-minute
+                let is_discovery =
+                    tool_pattern.contains(".search") || tool_pattern == "aegis.tools.list";
                 if is_discovery {
                     assert!(p.windows.contains_key(&RateLimitBucket::Hourly));
                 } else {

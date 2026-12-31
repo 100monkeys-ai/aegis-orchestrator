@@ -864,12 +864,43 @@ mod tests {
         }
     }
 
-    /// Allows one charge for each scope and refuses the next.
-    #[derive(Default)]
-    struct OneEach(std::sync::Mutex<Vec<RateLimitScope>>);
+    /// Answers a resource with its policy in the caller's tier, and one the
+    /// tier does not name with a policy of no windows.
+    struct TierTable;
 
     #[async_trait::async_trait]
-    impl RateLimitEnforcer for OneEach {
+    impl RateLimitPolicyResolver for TierTable {
+        async fn resolve_policy(
+            &self,
+            identity: &crate::domain::iam::UserIdentity,
+            _: &crate::domain::tenant::TenantId,
+            resource_type: &RateLimitResourceType,
+        ) -> Result<
+            crate::domain::rate_limit::RateLimitPolicy,
+            crate::domain::rate_limit::RateLimitError,
+        > {
+            let crate::domain::iam::IdentityKind::ConsumerUser { zaru_tier, .. } =
+                &identity.identity_kind
+            else {
+                panic!("a session's caller is resolved as a consumer");
+            };
+            Ok(crate::domain::rate_limit::tier_defaults(zaru_tier)
+                .into_iter()
+                .find(|policy| policy.resource_type == *resource_type)
+                .unwrap_or(crate::domain::rate_limit::RateLimitPolicy {
+                    resource_type: resource_type.clone(),
+                    windows: Default::default(),
+                }))
+        }
+    }
+
+    /// Allows each scope as many charges as the policy's smallest window, one
+    /// where the policy has none, and refuses the next.
+    #[derive(Default)]
+    struct Counted(std::sync::Mutex<Vec<RateLimitScope>>);
+
+    #[async_trait::async_trait]
+    impl RateLimitEnforcer for Counted {
         async fn check_and_increment(
             &self,
             scope: &RateLimitScope,
@@ -880,7 +911,9 @@ mod tests {
             crate::domain::rate_limit::RateLimitError,
         > {
             let mut charged = self.0.lock().unwrap();
-            let allowed = !charged.contains(scope);
+            let limit = policy.windows.values().map(|w| w.limit).min().unwrap_or(1);
+            let made = charged.iter().filter(|made| *made == scope).count() as u64;
+            let allowed = made < limit;
             charged.push(scope.clone());
             Ok(crate::domain::rate_limit::RateLimitDecision {
                 allowed,
@@ -935,7 +968,7 @@ mod tests {
             session.user_id = user.map(str::to_string);
             session
         };
-        let enforcer = OneEach::default();
+        let enforcer = Counted::default();
         let a = session("tenant-a", Some("shared-user"));
         let b = session("tenant-b", Some("shared-user"));
         let no_user = session("tenant-a", None);
@@ -964,6 +997,34 @@ mod tests {
                 user_id: no_user.agent_id.to_string(),
             })
         );
+    }
+
+    /// ADR-077 §7: a Free caller's 60 calls in an hour of the tool list, and
+    /// of the tool search, are answered, and the 61st is refused; a Pro
+    /// caller's 300 and 301st.
+    #[tokio::test]
+    async fn a_tool_list_or_search_past_the_tiers_hourly_limit_is_refused() {
+        for (tier, limit) in [("free", 60), ("pro", 300)] {
+            let mut session = session_with_context(consumer_context(tier));
+            session.user_id = Some("a-person".to_string());
+            session.zaru_tier = Some(tier.to_string());
+            for tool in ["aegis.tools.list", "aegis.tools.search"] {
+                let enforcer = Counted::default();
+                for call in 1..=limit {
+                    check_rate_limit(tool, &enforcer, &session, &TierTable)
+                        .await
+                        .unwrap_or_else(|e| panic!("{tier}: call {call} of {tool}: {e:?}"));
+                }
+                assert!(
+                    matches!(
+                        check_rate_limit(tool, &enforcer, &session, &TierTable).await,
+                        Err(PolicyViolation::RateLimitExceeded { .. })
+                    ),
+                    "{tier}: call {} of {tool} was not refused",
+                    limit + 1
+                );
+            }
+        }
     }
 
     /// Audit 002 §4.16 regression — every casing of every tier value the
