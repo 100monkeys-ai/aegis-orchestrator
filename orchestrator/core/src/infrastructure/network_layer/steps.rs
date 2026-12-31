@@ -1233,6 +1233,19 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_run_is_named_while_it_has_networks_here() {
+        let engine = Arc::new(JoinedNetworks::default());
+        let run_root = tempfile::tempdir().unwrap();
+        let layer = layer_on(&engine, &run_root);
+        assert!(layer.held_runs().await.is_empty());
+        let run = uuid::Uuid::new_v4();
+        place_a_service(&layer, run).await;
+        assert_eq!(layer.held_runs().await, vec![run]);
+        layer.end_run(run).await;
+        assert!(layer.held_runs().await.is_empty());
+    }
+
     /// A service the last process started may still run on its network. This
     /// process did not place it, so it puts no other there, and the run's end
     /// removes every network of both.

@@ -3055,6 +3055,35 @@ pub trait RunRepositories: Send + Sync {
     fn take_prepared(&self, run: uuid::Uuid) -> Vec<PreparedRepository>;
 }
 
+/// The bindings runs hold, and what their preparation did.
+#[async_trait]
+impl crate::application::held_runs::HeldByRuns for GitRepoService {
+    fn what(&self) -> &'static str {
+        "repositories"
+    }
+
+    async fn runs(&self) -> Vec<uuid::Uuid> {
+        let mut runs: std::collections::HashSet<uuid::Uuid> = self
+            .run_holds
+            .lock()
+            .expect("run holds lock")
+            .values()
+            .copied()
+            .collect();
+        runs.extend(
+            self.run_preparations
+                .lock()
+                .expect("run preparations lock")
+                .keys(),
+        );
+        runs.into_iter().collect()
+    }
+
+    async fn free(&self, run: uuid::Uuid) {
+        GitRepoService::release_run(self, run);
+    }
+}
+
 #[async_trait]
 impl RunRepositories for GitRepoService {
     async fn resolve_requested(

@@ -295,6 +295,11 @@ impl RunNetworkLayer {
         self.left.lock().keys().copied().collect()
     }
 
+    /// The runs that have networks this process made or took up.
+    pub async fn held_runs(&self) -> Vec<uuid::Uuid> {
+        self.runs.lock().await.keys().copied().collect()
+    }
+
     fn is_left(&self, execution_id: uuid::Uuid) -> bool {
         self.left.lock().contains_key(&execution_id)
     }

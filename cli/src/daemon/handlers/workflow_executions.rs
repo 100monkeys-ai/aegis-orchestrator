@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
@@ -1997,6 +1998,128 @@ mod workflow_log_page_tests {
     }
 }
 
+/// How long a run's live log hears nothing before the run's record is asked
+/// whether the run has ended.
+const LIVE_LOG_ASKS_RECORD_AFTER: Duration = Duration::from_secs(15);
+
+/// One reader's live log of a workflow run.
+pub(crate) struct LiveLog {
+    repo: Arc<dyn WorkflowExecutionRepository>,
+    tenant_id: TenantId,
+    execution_id: ExecutionId,
+    workflow_id: WorkflowId,
+    workflow_name: Option<String>,
+    temporal_linkage: Option<WorkflowExecutionTemporalLinkage>,
+    asks_record_after: Duration,
+}
+
+impl LiveLog {
+    /// The run's events as this node hears them, until the run has ended. An
+    /// end it did not hear is told from what is stored.
+    fn follow(self, event_bus: &EventBus) -> impl futures::Stream<Item = WorkflowLogEventView> {
+        let mut receiver = event_bus.subscribe_workflow_execution(self.execution_id);
+        let log = self;
+        async_stream::stream! {
+            loop {
+                match tokio::time::timeout(log.asks_record_after, receiver.recv()).await {
+                    Ok(Ok(event)) => {
+                        let ended = matches!(
+                            event,
+                            WorkflowEvent::WorkflowExecutionCompleted { .. }
+                                | WorkflowEvent::WorkflowExecutionFailed { .. }
+                                | WorkflowEvent::WorkflowExecutionCancelled { .. }
+                        );
+                        yield workflow_event_view_from_domain(
+                            &event,
+                            log.workflow_name.clone(),
+                            Some(log.workflow_id.0),
+                            log.temporal_linkage.as_ref(),
+                        );
+                        if ended {
+                            break;
+                        }
+                    }
+                    Ok(Err(aegis_orchestrator_core::infrastructure::event_bus::EventBusError::Closed)) => break,
+                    Ok(Err(_)) => continue,
+                    Err(_) => match log.stored_end().await {
+                        Ok(Some(end)) => {
+                            yield end;
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(execution_id = %log.execution_id, error = %e, "a followed run's record could not be read");
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    /// The run's end as its trail holds it, or as its record does where the
+    /// trail has no row for it. `None` while the run goes on.
+    async fn stored_end(
+        &self,
+    ) -> Result<
+        Option<WorkflowLogEventView>,
+        aegis_orchestrator_core::domain::repository::RepositoryError,
+    > {
+        use aegis_orchestrator_core::domain::execution::ExecutionStatus;
+
+        let Some(execution) = self
+            .repo
+            .find_by_id_for_tenant(&self.tenant_id, self.execution_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let event_type = match execution.status {
+            ExecutionStatus::Pending | ExecutionStatus::Running => return Ok(None),
+            ExecutionStatus::Completed => "WorkflowExecutionCompleted",
+            ExecutionStatus::Failed => "WorkflowExecutionFailed",
+            ExecutionStatus::Cancelled => "WorkflowExecutionCancelled",
+        };
+        let mut offset = 0;
+        let mut end = None;
+        loop {
+            let page = self
+                .repo
+                .find_events_by_execution(self.execution_id, WORKFLOW_LOG_COUNT_PAGE, offset)
+                .await?;
+            let read = page.len();
+            offset += read;
+            if let Some(row) = page.into_iter().rfind(|row| row.event_type == event_type) {
+                end = Some(row);
+            }
+            if read < WORKFLOW_LOG_COUNT_PAGE {
+                break;
+            }
+        }
+        Ok(Some(match end {
+            Some(row) => workflow_log_event_from_record(
+                row,
+                self.execution_id,
+                self.workflow_id,
+                self.workflow_name.clone(),
+                self.temporal_linkage.as_ref(),
+            ),
+            None => workflow_log_event_from_payload(
+                self.execution_id,
+                self.workflow_id.0,
+                self.workflow_name.clone(),
+                TemporalEventPayload {
+                    event_type: event_type.to_string(),
+                    execution_id: self.execution_id.to_string(),
+                    workflow_id: Some(self.workflow_id.to_string()),
+                    timestamp: execution.last_transition_at.to_rfc3339(),
+                    ..Default::default()
+                },
+                self.temporal_linkage.as_ref(),
+            ),
+        }))
+    }
+}
+
 /// GET /v1/workflows/executions/:execution_id/logs/stream - Stream workflow log events
 pub(crate) async fn stream_workflow_logs_handler(
     State(state): State<Arc<AppState>>,
@@ -2055,36 +2178,20 @@ pub(crate) async fn stream_workflow_logs_handler(
             .await
             .ok()
             .flatten();
-    let event_bus = state.event_bus.clone();
-    let stream = async_stream::stream! {
-        let mut receiver = event_bus.subscribe_workflow_execution(execution.id);
-        loop {
-            match receiver.recv().await {
-                Ok(event) => {
-                    let payload = serde_json::to_string(&workflow_event_view_from_domain(
-                        &event,
-                        workflow_name.clone(),
-                        Some(execution.workflow_id.0),
-                        temporal_linkage.as_ref(),
-                    ))?;
-                    let terminal = matches!(
-                        event,
-                        WorkflowEvent::WorkflowExecutionCompleted { .. }
-                            | WorkflowEvent::WorkflowExecutionFailed { .. }
-                            | WorkflowEvent::WorkflowExecutionCancelled { .. }
-                    );
-                    yield Ok::<_, anyhow::Error>(Event::default().data(payload));
-                    if terminal {
-                        break;
-                    }
-                }
-                Err(aegis_orchestrator_core::infrastructure::event_bus::EventBusError::Closed) => break,
-                Err(_) => continue,
-            }
-        }
-    };
+    let events = LiveLog {
+        repo: state.workflow_execution_repo.clone(),
+        tenant_id,
+        execution_id: execution.id,
+        workflow_id: execution.workflow_id,
+        workflow_name,
+        temporal_linkage,
+        asks_record_after: LIVE_LOG_ASKS_RECORD_AFTER,
+    }
+    .follow(&state.event_bus);
 
-    mk_sse(Box::pin(stream))
+    mk_sse(Box::pin(futures::StreamExt::map(events, |event| {
+        Ok::<_, anyhow::Error>(Event::default().data(serde_json::to_string(&event)?))
+    })))
 }
 
 /// `POST /v1/workflows/executions/{id}/cancel`'s cancel (AEGIS ADR-131
@@ -2493,6 +2600,117 @@ mod run_reads_routes_tests;
 /// zaru ITEM-1461 follow-up: the workflow execution handlers query on the
 /// daemon's core pool (`AppState::db_pool`) and never open a pool of their
 /// own per request.
+#[cfg(test)]
+mod live_log_tests {
+    //! A run's live log ends when the run has ended, also when its end was
+    //! not among the events this node heard.
+
+    use super::{LiveLog, TemporalEventPayload};
+    use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
+    use aegis_orchestrator_core::domain::repository::WorkflowExecutionRepository;
+    use aegis_orchestrator_core::domain::tenant::TenantId;
+    use aegis_orchestrator_core::domain::workflow::WorkflowExecution;
+    use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+    use aegis_orchestrator_core::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+    use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
+    use futures::StreamExt;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const WORKFLOW: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: followed
+  version: "1.0.0"
+spec:
+  initial_state: CHECK
+  states:
+    CHECK:
+      kind: ContainerRun
+      name: check
+      image: "docker.io/library/busybox:1"
+      command: ["true"]
+      transitions: []
+"#;
+
+    async fn log_of(status: ExecutionStatus) -> (Arc<InMemoryWorkflowExecutionRepository>, LiveLog) {
+        let tenant_id = TenantId::for_consumer_user("owner-sub").unwrap();
+        let workflow = WorkflowParser::parse_yaml(WORKFLOW).expect("the workflow parses");
+        let mut execution = WorkflowExecution::new(
+            &workflow,
+            ExecutionId::new(),
+            serde_json::json!({}),
+            "zaru-free".to_string(),
+        );
+        execution.status = status;
+        let repo = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        repo.save_for_tenant(&tenant_id, &execution).await.unwrap();
+        let log = LiveLog {
+            repo: repo.clone(),
+            tenant_id,
+            execution_id: execution.id,
+            workflow_id: execution.workflow_id,
+            workflow_name: Some("followed".to_string()),
+            temporal_linkage: None,
+            asks_record_after: Duration::from_millis(10),
+        };
+        (repo, log)
+    }
+
+    #[tokio::test]
+    async fn the_log_of_a_run_that_goes_on_stays_open() {
+        let (_repo, log) = log_of(ExecutionStatus::Running).await;
+        let bus = EventBus::new(16);
+        let mut events = Box::pin(log.follow(&bus));
+        let next = tokio::time::timeout(Duration::from_millis(200), events.next()).await;
+        assert!(next.is_err(), "a run that goes on was told {next:?}");
+    }
+
+    #[tokio::test]
+    async fn an_end_the_log_did_not_hear_is_told_from_the_runs_trail() {
+        let (repo, log) = log_of(ExecutionStatus::Failed).await;
+        let run = log.execution_id;
+        let failed = TemporalEventPayload {
+            event_type: "WorkflowExecutionFailed".to_string(),
+            execution_id: run.to_string(),
+            temporal_sequence_number: 3,
+            error: Some("the check did not pass".to_string()),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            ..Default::default()
+        };
+        repo.append_event(
+            run,
+            3,
+            failed.event_type.clone(),
+            serde_json::to_value(&failed).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let bus = EventBus::new(16);
+        let told: Vec<_> = tokio::time::timeout(Duration::from_secs(5), log.follow(&bus).collect())
+            .await
+            .expect("the log of an ended run stays open");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            told[0].message,
+            "Workflow execution failed: the check did not pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_end_with_no_row_in_the_trail_is_told_from_the_runs_record() {
+        let (_repo, log) = log_of(ExecutionStatus::Cancelled).await;
+        let bus = EventBus::new(16);
+        let told: Vec<_> = tokio::time::timeout(Duration::from_secs(5), log.follow(&bus).collect())
+            .await
+            .expect("the log of an ended run stays open");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].event_type, "WorkflowExecutionCancelled");
+    }
+}
+
 #[cfg(test)]
 mod core_pool_tests {
     #[test]

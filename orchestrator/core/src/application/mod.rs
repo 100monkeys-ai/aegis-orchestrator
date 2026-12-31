@@ -60,6 +60,9 @@ mod ended_runs_tests;
 pub mod execution;
 pub mod goal_service;
 pub mod harness_service;
+pub mod held_runs;
+#[cfg(test)]
+mod held_runs_tests;
 pub mod host_apply_handoff;
 pub mod host_state_service;
 pub mod lifecycle;

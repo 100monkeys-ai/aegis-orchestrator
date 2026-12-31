@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use aegis_orchestrator_core::application::held_runs::{HeldByRuns, HeldRuns};
 use aegis_orchestrator_core::application::run_container_step::{
     RunContainerStepUseCase, StepNetworks,
 };
@@ -38,6 +39,7 @@ use aegis_orchestrator_core::infrastructure::edge::placed_runs::{
 use aegis_orchestrator_core::infrastructure::event_bus::{
     DomainEvent, EventBus, EventBusError, EventReceiver,
 };
+use aegis_orchestrator_core::infrastructure::cluster::run_records_repo::PgRunRecords;
 use aegis_orchestrator_core::infrastructure::image_build::NoStepNetworks;
 use aegis_orchestrator_core::infrastructure::network_layer::nal::SystemResolver;
 use aegis_orchestrator_core::infrastructure::network_layer::run::{NalAttachment, RunNetworkLayer};
@@ -52,6 +54,32 @@ use anyhow::{anyhow, Context, Result};
 use bollard::Docker;
 use sqlx::{PgPool, Row};
 use tracing::{error, info, warn};
+
+/// A workflow run's networks here, with the services and the left containers
+/// on them.
+struct NetworksOfRuns {
+    services: Arc<StateServicesUseCase>,
+    steps: Arc<RunContainerStepUseCase>,
+    layer: Arc<RunNetworkLayer>,
+}
+
+#[async_trait::async_trait]
+impl HeldByRuns for NetworksOfRuns {
+    fn what(&self) -> &'static str {
+        "networks"
+    }
+
+    async fn runs(&self) -> Vec<uuid::Uuid> {
+        self.layer.held_runs().await
+    }
+
+    /// In the order of a run's end: what is on a network goes before it.
+    async fn free(&self, run: uuid::Uuid) {
+        self.services.stop_run(run).await;
+        self.steps.remove_left_of(run).await;
+        self.layer.end_run(run).await;
+    }
+}
 
 /// The image a sidecar runs when the node names none: the orchestrator's
 /// own published image of this build (AEGIS ADR-169 D8).
@@ -416,6 +444,20 @@ pub async fn wire(
                 steps.sweep_left().await;
             }
         });
+    }
+    // An end this node did not hear is found on the run's record. Harness
+    // children and image builds have networks too and end their own: only
+    // workflow runs are asked about.
+    if let Some(pool) = db {
+        HeldRuns::new(
+            Arc::new(PgRunRecords::of_workflow_runs(pool.clone())),
+            Arc::new(NetworksOfRuns {
+                services: services.clone(),
+                steps: steps.clone(),
+                layer: layer.clone(),
+            }),
+        )
+        .compare_periodically();
     }
     let ended_steps = steps.clone();
     let mut ends = RunEnds::of(event_bus);

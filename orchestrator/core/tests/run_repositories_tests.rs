@@ -1112,6 +1112,39 @@ async fn the_mount_is_the_working_tree_at_workspace_label() {
     );
 }
 
+/// A run whose end this node did not hear gives its repositories back once
+/// its record says that it ended; the others keep theirs.
+#[tokio::test]
+async fn a_run_on_record_as_ended_gives_its_repositories_back() {
+    use aegis_orchestrator_core::application::held_runs::{HeldRuns, RunRecords};
+
+    struct Ended(uuid::Uuid);
+
+    #[async_trait]
+    impl RunRecords for Ended {
+        async fn ended(&self, _: &[uuid::Uuid]) -> anyhow::Result<Vec<uuid::Uuid>> {
+            Ok(vec![self.0])
+        }
+    }
+
+    let fx = fixture().await;
+    let (of_ended, _) = fx.host_binding("app", OWNER).await;
+    let (of_going, _) = fx.host_binding("docs", OWNER).await;
+    let (ended, going) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    for (run, id) in [(ended, of_ended), (going, of_going)] {
+        fx.service
+            .prepare_for_run(&fx.tenant, Some(OWNER), run, &[entry(id, None)])
+            .await
+            .unwrap_or_else(|e| panic!("the run was not prepared: {e}"));
+    }
+    let compared = HeldRuns::new(Arc::new(Ended(ended)), fx.service.clone());
+    compared.pass().await;
+    assert_eq!(fx.service.run_holding(&of_ended), Some(ended));
+    compared.pass().await;
+    assert_eq!(fx.service.run_holding(&of_ended), None);
+    assert_eq!(fx.service.run_holding(&of_going), Some(going));
+}
+
 #[tokio::test]
 async fn a_mount_takes_a_hold_no_run_has() {
     let fx = fixture().await;

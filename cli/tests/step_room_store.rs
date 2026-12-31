@@ -513,6 +513,74 @@ async fn unfinished_runs_that_hold_room_or_stopped_asking_are_named() {
     db.drop().await;
 }
 
+/// Of the runs asked about, those on record as ended are named: never one
+/// that goes on, nor one that is not on record. An agent execution counts
+/// only where agent executions are asked about.
+#[tokio::test]
+async fn only_runs_on_record_as_ended_are_named_as_ended() {
+    use aegis_orchestrator_core::application::held_runs::RunRecords;
+    use aegis_orchestrator_core::infrastructure::cluster::run_records_repo::PgRunRecords;
+
+    let Some(db) = Db::new().await else { return };
+    let (going, not_asked) = (db.run().await, db.run().await);
+    let mut ended = Vec::new();
+    for status in ["completed", "failed", "cancelled", "timed_out"] {
+        let run = db.run().await;
+        sqlx::query("UPDATE workflow_executions SET status = $2 WHERE id = $1")
+            .bind(run)
+            .bind(status)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        ended.push(run);
+    }
+    sqlx::query("UPDATE workflow_executions SET status = 'failed' WHERE id = $1")
+        .bind(not_asked)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (agent_going, agent_ended) = (Uuid::new_v4(), Uuid::new_v4());
+    for (id, status) in [(agent_going, "running"), (agent_ended, "completed")] {
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO executions (id, tenant_id, agent_id, input, status, \
+             security_context_name) VALUES ($1, $2, $3, '{}', $4, 'zaru-free')",
+        )
+        .bind(id)
+        .bind(TENANT)
+        .bind(Uuid::new_v4())
+        .bind(status)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let mut asked = vec![going, Uuid::new_v4(), agent_going, agent_ended];
+    asked.extend(&ended);
+    ended.sort();
+    let mut found = PgRunRecords::of_workflow_runs(db.pool.clone())
+        .ended(&asked)
+        .await
+        .unwrap();
+    found.sort();
+    assert_eq!(found, ended);
+
+    ended.push(agent_ended);
+    ended.sort();
+    let mut found = PgRunRecords::of_every_run(db.pool.clone())
+        .ended(&asked)
+        .await
+        .unwrap();
+    found.sort();
+    assert_eq!(found, ended);
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn a_member_that_drains_or_restarts_gets_no_step_and_one_that_left_does_not_count() {
     let Some(db) = Db::new().await else { return };

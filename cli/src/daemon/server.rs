@@ -4544,6 +4544,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             nfs_gateway.volume_registry().clone(),
         );
         service.clone().release_runs_on_end();
+        // An end this node did not hear is found on the run's record.
+        if let Some(pool) = db_pool.as_ref() {
+            use aegis_orchestrator_core::application::held_runs::HeldRuns;
+            use aegis_orchestrator_core::infrastructure::cluster::run_records_repo::PgRunRecords;
+            HeldRuns::new(
+                Arc::new(PgRunRecords::of_every_run(pool.clone())),
+                service.clone(),
+            )
+            .compare_periodically();
+        }
         // A clone or refresh a dead process left is retried once, then
         // failed with the reason.
         service.clone().reconcile_interrupted_periodically();
