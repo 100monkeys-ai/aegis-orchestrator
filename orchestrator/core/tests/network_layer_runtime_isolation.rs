@@ -9,7 +9,7 @@
 //! instead of skipping it.
 
 use aegis_orchestrator_core::domain::network_layer::{
-    RunNetwork, RunNetworkKind, RunNetworkProvider,
+    RunNetwork, RunNetworkKind, RunNetworkProvider, Subnet,
 };
 use aegis_orchestrator_core::domain::runtime::RunEndpoint;
 use aegis_orchestrator_core::infrastructure::network_layer::{
@@ -101,8 +101,9 @@ fn endpoint_on(network: &RunNetwork) -> RunEndpoint {
     }
 }
 
-/// Run the probe in a container on `network`, as a tenant container is run.
-fn probe(runtime: &Runtime, network: &RunNetwork) -> String {
+/// Run `script`, which ends by printing PROBE_DONE, in a container on
+/// `network`, as a tenant container is run.
+fn probe(runtime: &Runtime, network: &RunNetwork, script: &str) -> String {
     let host = tenant_host_config(&endpoint_on(network), None);
     let mut args: Vec<String> = vec!["run".into(), "--rm".into()];
     args.push(format!(
@@ -119,7 +120,7 @@ fn probe(runtime: &Runtime, network: &RunNetwork) -> String {
         args.push(format!("--security-opt={opt}"));
     }
     args.push(PROBE_IMAGE.into());
-    args.extend(["sh".into(), "-c".into(), PROBE.into()]);
+    args.extend(["sh".into(), "-c".into(), script.into()]);
     let out = Command::new(runtime.cli())
         .args(&args)
         .output()
@@ -145,7 +146,7 @@ async fn a_run_container_has_no_way_out(runtime: Runtime, test: &str) {
         .await
         .unwrap_or_else(|e| panic!("{test}: the run network was not created: {e}"));
     assert_eq!(network.name, RunNetwork::name_for(execution));
-    let stdout = probe(&runtime, &network);
+    let stdout = probe(&runtime, &network, PROBE);
     provider.destroy(&network).await.ok();
     for marker in ["REACHED_ADDRESS", "RESOLVED_NAME", "REACHED_NAME"] {
         assert!(
@@ -174,6 +175,31 @@ async fn on_rootless_podman_a_run_container_cannot_reach_the_internet_directly()
     .await;
 }
 
+/// D8: an internal bridge has no gateway. Nothing answers at the first host of
+/// a run network's subnet.
+#[tokio::test]
+async fn on_docker_a_run_network_has_no_address_of_the_engines_own() {
+    let test = "on_docker_a_run_network_has_no_address_of_the_engines_own";
+    let Some(provider) = Runtime::Docker.provider(test).await else {
+        return;
+    };
+    let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let subnet = Subnet::parse("10.213.77.0/28").unwrap();
+    let network = provider
+        .create(uuid::Uuid::new_v4(), RunNetworkKind::Steps, Some(subnet))
+        .await
+        .unwrap_or_else(|e| panic!("{test}: the run network was not created: {e}"));
+    let script = format!(
+        "if timeout 5 bash -c '</dev/tcp/{}/{port}' 2>/dev/null; then echo REACHED_BRIDGE; fi; \
+         echo PROBE_DONE",
+        subnet.gateway()
+    );
+    let stdout = probe(&Runtime::Docker, &network, &script);
+    provider.destroy(&network).await.ok();
+    assert!(!stdout.contains("REACHED_BRIDGE"), "{test}: {stdout}");
+}
+
 /// D7: a run's container asks the network layer for names. Podman's own name
 /// server on the network would ask in its place, from an address of its own.
 #[tokio::test]
@@ -182,8 +208,9 @@ async fn on_rootless_podman_a_run_network_has_no_name_server_of_podmans_own() {
     let Some(provider) = Runtime::Podman.provider(test).await else {
         return;
     };
+    let subnet = Subnet::parse("10.213.77.16/28").unwrap();
     let network = provider
-        .create(uuid::Uuid::new_v4(), RunNetworkKind::Steps, None)
+        .create(uuid::Uuid::new_v4(), RunNetworkKind::Steps, Some(subnet))
         .await
         .unwrap_or_else(|e| panic!("{test}: the run network was not created: {e}"));
     let out = Command::new("podman")
@@ -194,6 +221,8 @@ async fn on_rootless_podman_a_run_network_has_no_name_server_of_podmans_own() {
     let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(said[0]["dns_enabled"], false, "{said}");
     assert_eq!(said[0]["internal"], true, "{said}");
+    // D8: an internal bridge has no gateway.
+    assert!(said[0]["subnets"][0]["gateway"].is_null(), "{said}");
 }
 
 /// Serves `SERVED` over HTTP on port 8000, one connection after another.

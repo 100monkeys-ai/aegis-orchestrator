@@ -17,8 +17,11 @@ pub const RUN_NETWORK_FAILURES_METRIC: &str = "aegis_run_network_failures_total"
 
 const RAN: &str = "ran";
 const NOT_RUN: &str = "not_run";
-const CAUSES: [&str; 5] = [
+const CAUSES: [&str; 8] = [
     "not_built",
+    "engine_too_old",
+    "podman_api_needed",
+    "engine_version_unread",
     "pool_spent",
     "no_address_free",
     "run_ended",
@@ -79,6 +82,9 @@ impl Drop for StepTry {
 pub(crate) fn run_network_failed(run: uuid::Uuid, error: &RunNetworkError) {
     let cause = match error {
         RunNetworkError::NotBuilt => "not_built",
+        RunNetworkError::EngineTooOld { .. } => "engine_too_old",
+        RunNetworkError::PodmanApiNeeded => "podman_api_needed",
+        RunNetworkError::EngineVersionUnread { .. } => "engine_version_unread",
         RunNetworkError::PoolSpent => "pool_spent",
         RunNetworkError::NoAddressFree { .. } => "no_address_free",
         RunNetworkError::RunEnded(_) => "run_ended",

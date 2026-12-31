@@ -142,8 +142,8 @@ impl Subnet {
         Ipv4Addr::from(u32::from(self.base) + offset)
     }
 
-    /// The runtime's gateway address: the first host. On an internal
-    /// network it routes nowhere.
+    /// The first host, which no container is given: an engine that keeps an
+    /// address of its own on a bridge takes this one.
     pub fn gateway(&self) -> Ipv4Addr {
         self.host(1)
     }
@@ -266,6 +266,27 @@ pub enum RunNetworkError {
     /// The run ended while a step of it waited for an address.
     #[error("the run ended while the step waited for an address on run network {0}")]
     RunEnded(String),
+    /// The node's Docker is older than the oldest a run network is made on.
+    #[error(
+        "this node runs Docker {found}, and AEGIS needs Docker {needed} or later to run container \
+         steps. An operator of AEGIS updates Docker on the node; then run the workflow again"
+    )]
+    EngineTooOld { found: String, needed: u32 },
+    /// The node runs Podman, and a run network cannot be made through
+    /// Podman's own API.
+    #[error(
+        "this node runs Podman, and AEGIS needs Podman 4 or later, with \
+         spec.runtime.container_socket_path naming its socket, to run container steps. An \
+         operator of AEGIS sets it on the node; then run the workflow again"
+    )]
+    PodmanApiNeeded,
+    /// The node's container engine did not say a version that can be read.
+    #[error(
+        "AEGIS needs Docker {needed} or later, or Podman, to run container steps, and could not \
+         read the version of this node's container engine: {reason}. An operator of AEGIS checks \
+         the engine of the node; then run the workflow again"
+    )]
+    EngineVersionUnread { reason: String, needed: u32 },
     /// The container runtime refused, in its own words.
     #[error(
         "the container runtime refused the run network: {0}. Run the workflow again; if it fails \

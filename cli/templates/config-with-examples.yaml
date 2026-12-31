@@ -215,6 +215,7 @@ spec:
     
     # Custom path to container runtime socket (for Docker/Podman-based isolation)
     # Optional: If not specified, uses platform defaults
+    # On Podman, name it: without it no container step runs on this node.
     # Examples:
     #   - Docker (Linux/macOS): "/var/run/docker.sock"
     #   - Podman (rootless): "unix:///run/user/1000/podman/podman.sock"

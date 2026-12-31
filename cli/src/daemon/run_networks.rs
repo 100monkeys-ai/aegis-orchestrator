@@ -303,10 +303,16 @@ pub async fn run_network_layer(
                 >),
         ),
     };
+    let provider = EngineRunNetworkProvider::new(docker).with_podman_api(
+        engine_socket.map(|path| path.strip_prefix("unix://").unwrap_or(path).into()),
+    );
+    // Said at the start; each run network is refused on its own as well, so an
+    // engine updated later is taken without a restart.
+    if let Err(e) = provider.check_engine().await {
+        warn!(error = %e, "No container step can start on this node's container engine");
+    }
     Ok(Arc::new(RunNetworkLayer::new(
-        Arc::new(EngineRunNetworkProvider::new(docker).with_podman_api(
-            engine_socket.map(|path| path.strip_prefix("unix://").unwrap_or(path).into()),
-        )),
+        Arc::new(provider),
         sidecars,
         attachment,
         pool,

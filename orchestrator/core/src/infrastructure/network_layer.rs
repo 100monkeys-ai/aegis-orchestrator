@@ -15,6 +15,7 @@ use crate::domain::network_layer::{
     RunNetwork, RunNetworkError, RunNetworkKind, RunNetworkProvider, Subnet,
 };
 use crate::domain::runtime::RunEndpoint;
+use crate::infrastructure::runtime::ContainerEngine;
 use bollard::models::{
     EndpointIpamConfig, EndpointSettings, HostConfig, Ipam, IpamConfig, NetworkConnectRequest,
     NetworkCreateRequest, NetworkDisconnectRequest,
@@ -34,11 +35,16 @@ pub const RUN_NETWORK_KIND_LABEL: &str = "aegis.ai/run-network";
 /// services, item 7).
 pub const EDGE_HOST_LABEL: &str = "aegis.ai/edge-host";
 
-/// [`RunNetworkProvider`] on a Docker-API engine: Docker, or Podman's
-/// compatible API, rootful or rootless.
+/// The oldest Docker a run's containers are given to, on a node and on an
+/// edge host.
+pub const OLDEST_DOCKER: u32 = 28;
+
+/// [`RunNetworkProvider`] on a Docker-API engine: Docker, or Podman, which
+/// makes the networks through its own API; rootful or rootless.
 ///
 /// A run network is `--internal`: the engine gives it no gateway and no
-/// NAT, so a container on it has no route off the host. IPv6 is off.
+/// NAT, so a container on it has no route off the host. The engine is asked
+/// to keep no address of its own on the bridge. IPv6 is off.
 pub struct EngineRunNetworkProvider {
     docker: Docker,
     podman_socket: Option<PathBuf>,
@@ -63,11 +69,53 @@ impl EngineRunNetworkProvider {
 
     /// Ask the engine at `socket` for a run's networks through Podman's own
     /// API first, so that a container on one asks the network layer itself
-    /// for names. Docker, which has no such API, is asked as before; so is
-    /// every engine when `socket` is `None`.
+    /// for names. Docker, which has no such API, is asked through its own.
+    /// Where `socket` is `None`, a Podman makes no run network.
     pub fn with_podman_api(mut self, socket: Option<PathBuf>) -> Self {
         self.podman_socket = socket;
         self
+    }
+
+    /// Whether a run network can be made on the engine: Docker from
+    /// [`OLDEST_DOCKER`] on, and Podman where its socket is named. An engine
+    /// whose version cannot be read is refused.
+    pub async fn check_engine(&self) -> Result<(), RunNetworkError> {
+        match self.check_docker().await {
+            Err(RunNetworkError::PodmanApiNeeded) if self.podman_socket.is_some() => Ok(()),
+            checked => checked,
+        }
+    }
+
+    /// Whether a run network can be made through the Docker API: on Docker
+    /// from [`OLDEST_DOCKER`] on. Podman makes one through its own API only.
+    async fn check_docker(&self) -> Result<(), RunNetworkError> {
+        let unread = |reason: String| RunNetworkError::EngineVersionUnread {
+            reason,
+            needed: OLDEST_DOCKER,
+        };
+        let said = self
+            .docker
+            .version()
+            .await
+            .map_err(|e| unread(e.to_string()))?;
+        let said = serde_json::to_value(&said).map_err(|e| unread(e.to_string()))?;
+        let found = match ContainerEngine::detect_from_version_payload(&said) {
+            ContainerEngine::Podman { .. } => return Err(RunNetworkError::PodmanApiNeeded),
+            ContainerEngine::Docker { version } => version,
+            ContainerEngine::Unknown => return Err(unread("it names none".to_string())),
+        };
+        let major = found
+            .split('.')
+            .next()
+            .and_then(|major| major.parse::<u32>().ok());
+        match major {
+            Some(major) if major >= OLDEST_DOCKER => Ok(()),
+            Some(_) => Err(RunNetworkError::EngineTooOld {
+                found,
+                needed: OLDEST_DOCKER,
+            }),
+            None => Err(unread(format!("it says {found:?}"))),
+        }
     }
 }
 
@@ -93,6 +141,7 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
                 });
             }
         }
+        self.check_docker().await?;
         match self.docker.create_network(request).await {
             // Podman's compatible API answers a create with `"Warning": null`,
             // which the Docker API's response type cannot read. bollard reads
@@ -114,6 +163,7 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
         execution_id: uuid::Uuid,
         kind: RunNetworkKind,
     ) -> Result<Option<RunNetwork>, RunNetworkError> {
+        self.check_engine().await?;
         let name = RunNetwork::name_of(kind, execution_id);
         let network = match self.docker.inspect_network(&name, None).await {
             Ok(network) => network,
@@ -212,10 +262,14 @@ fn subnet_of(ipam: Option<Ipam>) -> Option<Subnet> {
         .find_map(|subnet| Subnet::parse(&subnet).ok())
 }
 
+/// Docker's option for the address it keeps on a bridge. `isolated`, for an
+/// internal network, is none; Docker has it from version 28.
+const BRIDGE_ADDRESS_MODE: &str = "com.docker.network.bridge.gateway_mode_ipv4";
+
 /// The engine's request for `kind`'s network of `execution_id`, in `subnet`
-/// where one is given: internal, IPv4 only, labelled with its run. The layer
-/// gives every container on it its address, so the engine is told no range
-/// to give addresses from.
+/// where one is given: internal, IPv4 only, no address of the engine's own on
+/// the bridge, labelled with its run. The layer gives every container on it
+/// its address, so the engine is told no range to give addresses from.
 pub fn network_request(
     execution_id: uuid::Uuid,
     kind: RunNetworkKind,
@@ -224,7 +278,6 @@ pub fn network_request(
     let ipam = subnet.map(|subnet| Ipam {
         config: Some(vec![IpamConfig {
             subnet: Some(subnet.to_string()),
-            gateway: Some(subnet.gateway().to_string()),
             ..Default::default()
         }]),
         ..Default::default()
@@ -236,6 +289,10 @@ pub fn network_request(
         attachable: Some(false),
         enable_ipv6: Some(false),
         ipam,
+        options: Some(HashMap::from([(
+            BRIDGE_ADDRESS_MODE.to_string(),
+            "isolated".to_string(),
+        )])),
         labels: Some(HashMap::from([
             (
                 RUN_NETWORK_EXECUTION_LABEL.to_string(),
@@ -577,5 +634,33 @@ mod tests {
             RunNetwork::name_of(RunNetworkKind::Steps, uuid::Uuid::nil())
         );
         assert_eq!(request.internal, Some(true));
+    }
+
+    /// ADR-169 D8: an internal bridge has no gateway. The engine is asked to
+    /// keep no address of its own on a run network's bridge.
+    #[test]
+    fn a_run_network_asks_the_engine_for_no_address_of_its_own_on_the_bridge() {
+        let subnet = Subnet::parse("10.89.0.16/28").unwrap();
+        for kind in [
+            RunNetworkKind::Steps,
+            RunNetworkKind::Services,
+            RunNetworkKind::FurtherServices(2),
+        ] {
+            for subnet in [Some(subnet), None] {
+                let request = network_request(uuid::Uuid::nil(), kind, subnet);
+                let options = request.options.unwrap_or_default();
+                assert_eq!(
+                    options
+                        .get("com.docker.network.bridge.gateway_mode_ipv4")
+                        .map(String::as_str),
+                    Some("isolated"),
+                    "{kind:?}, subnet {subnet:?}"
+                );
+                let config = request.ipam.and_then(|ipam| ipam.config);
+                for config in config.unwrap_or_default() {
+                    assert_eq!(config.gateway, None, "{kind:?}");
+                }
+            }
+        }
     }
 }

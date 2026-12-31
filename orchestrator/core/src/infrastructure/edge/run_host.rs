@@ -40,7 +40,7 @@ use crate::infrastructure::network_layer::forwarder::{CONN_SOCKET, CONTROL_SOCKE
 use crate::infrastructure::network_layer::nal::PROXY_PORT;
 use crate::infrastructure::network_layer::run::SidecarRuntime;
 use crate::infrastructure::network_layer::{
-    endpoint_settings, EngineRunNetworkProvider, EngineSidecars, EDGE_HOST_LABEL,
+    endpoint_settings, EngineRunNetworkProvider, EngineSidecars, EDGE_HOST_LABEL, OLDEST_DOCKER,
     RUN_NETWORK_EXECUTION_LABEL,
 };
 use crate::infrastructure::runtime::{ContainerEngine, AGENT_PIDS_LIMIT};
@@ -100,12 +100,9 @@ async fn is_rootless(docker: &Docker) -> Result<bool, bollard::errors::Error> {
         .any(|option| option.split(',').any(|part| part == "name=rootless")))
 }
 
-/// The oldest Docker a run's containers are given to.
-const OLDEST_DOCKER: u32 = 28;
-
 /// Why `docker`'s engine is given no run's containers, in a sentence, or
 /// `None` when it is: it is rootless, and Podman or a Docker that is not older
-/// than `OLDEST_DOCKER`. An engine that does not say is refused.
+/// than [`OLDEST_DOCKER`]. An engine that does not say is refused.
 pub async fn engine_refusal(docker: &Docker) -> Option<String> {
     match is_rootless(docker).await {
         Ok(true) => {}

@@ -26,7 +26,7 @@ We are committed to providing a welcoming and inclusive environment. By particip
 ### Prerequisites
 
 - **Rust**: 1.75+ (Edition 2021)
-- **Docker**: 24.0+
+- **Docker**: 28.0+
 - **Node.js**: 20+
 - **Python**: 3.11+
 - **Git**: 2.40+
