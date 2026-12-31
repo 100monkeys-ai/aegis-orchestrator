@@ -10,7 +10,7 @@
 //!
 //! See ADR-025 (PostgreSQL Schema), ADR-032 (Unified Storage via SeaweedFS).
 
-use crate::domain::repository::{RepositoryError, VolumeRepository};
+use crate::domain::repository::{RepositoryError, UnfinishedDeletes, VolumeRepository};
 use crate::domain::volume::{
     StorageClass, TenantId, Volume, VolumeBackend, VolumeId, VolumeOwnership, VolumeStatus,
 };
@@ -235,6 +235,28 @@ impl VolumeRepository for PostgresVolumeRepository {
         .map_err(|e| RepositoryError::Database(e.to_string()))?;
 
         Ok(readable_volumes(rows))
+    }
+
+    async fn unfinished_deletes(&self) -> Result<UnfinishedDeletes, RepositoryError> {
+        // The table's trigger keeps `deleting_since` (migration
+        // `volume_deleting_since`). GREATEST leaves out the NULL of no row.
+        let (count, oldest_secs): (i64, f64) = sqlx::query_as(
+            r#"
+            SELECT
+                COUNT(*),
+                GREATEST(EXTRACT(EPOCH FROM now() - MIN(deleting_since)), 0)::float8
+            FROM volumes
+            WHERE status @> '"deleting"'::jsonb
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        Ok(UnfinishedDeletes {
+            count: count as u64,
+            oldest: std::time::Duration::from_secs_f64(oldest_secs),
+        })
     }
 
     async fn find_by_ownership(

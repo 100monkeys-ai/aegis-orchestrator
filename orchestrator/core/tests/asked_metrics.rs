@@ -52,6 +52,8 @@ const ASKED: &[&str] = &[
     "aegis_swarm_lock_contentions_total",
     "aegis_swarms_active",
     "aegis_volumes_active",
+    "aegis_volumes_deleting",
+    "aegis_volumes_deleting_oldest_age_seconds",
     "aegis_workflow_executions_active",
     "aegis_workflow_executions_total",
 ];

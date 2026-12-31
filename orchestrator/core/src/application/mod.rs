@@ -133,6 +133,7 @@ pub mod temporal_mapper;
 pub mod tenant_onboarding;
 pub mod tenant_provisioning;
 pub mod tenant_quota;
+pub mod unfinished_volume_deletes;
 pub mod user_volume_service;
 pub mod volume_leases;
 pub mod volume_manager;

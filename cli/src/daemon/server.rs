@@ -1704,6 +1704,23 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         );
     }
 
+    // How many volume deletes are unfinished and how old the oldest is, on
+    // every node and apart from the clean-up, so that one that hangs shows.
+    {
+        use aegis_orchestrator_core::application::unfinished_volume_deletes::report_unfinished_deletes;
+        let volumes = volume_repo.clone();
+        duty_runner.register_node_duty(
+            "unfinished-volume-deletes-report",
+            aegis_orchestrator_core::application::cluster::DutySchedule::every(
+                std::time::Duration::from_secs(300),
+            ),
+            move || {
+                let volumes = volumes.clone();
+                async move { report_unfinished_deletes(volumes.as_ref()).await }
+            },
+        );
+    }
+
     // Initialize Storage Event Persister for audit trail (ADR-036)
     info!("Initializing Storage Event Persister...");
     let storage_event_repo: Arc<

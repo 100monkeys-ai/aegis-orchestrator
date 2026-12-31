@@ -1902,6 +1902,14 @@ pub const STEP_EVENT_TYPES: [&str; 9] = [
 /// without colliding. A workflow execution's row below it is the worker's.
 pub const LOCAL_SEQUENCE_START: i64 = 1_000_000_000_000;
 
+/// The volumes whose delete was started and not finished.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnfinishedDeletes {
+    pub count: u64,
+    /// How long ago the oldest was started; zero where there is none.
+    pub oldest: std::time::Duration,
+}
+
 /// Repository interface for Volume aggregates
 /// One repository per aggregate root (Infrastructure & Hosting Context)
 #[async_trait]
@@ -1923,6 +1931,12 @@ pub trait VolumeRepository: Send + Sync {
     /// outlives no process holds none.
     async fn find_deleting(&self, _limit: i64) -> Result<Vec<Volume>, RepositoryError> {
         Ok(Vec::new())
+    }
+
+    /// How many volumes [`Self::find_deleting`] is about, a row that cannot be
+    /// read included, and the age of the oldest delete.
+    async fn unfinished_deletes(&self) -> Result<UnfinishedDeletes, RepositoryError> {
+        Ok(UnfinishedDeletes::default())
     }
 
     /// Every volume a person owns, of all tenants, that can hold files: none
