@@ -19,6 +19,7 @@
 //! See ADR-045 (Container Registry & Image Management), ADR-034 (OpenBao Secrets).
 
 use crate::domain::agent::ImagePullPolicy;
+use crate::domain::disk_reserve::{no_space_for_pull_sentence, DiskReserve};
 use crate::domain::events::PullSource;
 use crate::domain::node_config::RegistryCredentials;
 use crate::domain::runtime::RuntimeError;
@@ -187,6 +188,8 @@ pub trait DockerImageManager: Send + Sync {
 pub struct StandardDockerImageManager {
     docker: Docker,
     credential_resolver: Arc<dyn CredentialResolver>,
+    /// The disk space no pull may use, when the node names one.
+    disk_reserve: Option<Arc<DiskReserve>>,
 }
 
 impl StandardDockerImageManager {
@@ -198,7 +201,43 @@ impl StandardDockerImageManager {
         Self {
             docker,
             credential_resolver,
+            disk_reserve: None,
         }
+    }
+
+    /// End a pull that would use `reserve`.
+    pub fn with_disk_reserve(mut self, reserve: Option<Arc<DiskReserve>>) -> Self {
+        self.disk_reserve = reserve;
+        self
+    }
+}
+
+/// How often the disk is looked at while an image is pulled.
+const PULL_LOOKS_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What `pull` answers, ended as soon as `reserve` is used and not begun when
+/// it is used already. The engine gives up a pull whose caller goes away.
+async fn within_the_reserve(
+    image: &str,
+    reserve: Option<&DiskReserve>,
+    pull: impl std::future::Future<Output = Result<PullSource, RuntimeError>>,
+) -> Result<PullSource, RuntimeError> {
+    let Some(reserve) = reserve else {
+        return pull.await;
+    };
+    let used = async {
+        let mut every = tokio::time::interval(PULL_LOOKS_EVERY);
+        loop {
+            every.tick().await;
+            if reserve.is_used_now() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = used => Err(RuntimeError::SpawnFailed(no_space_for_pull_sentence(image))),
+        pulled = pull => pulled,
     }
 }
 
@@ -309,7 +348,8 @@ impl DockerImageManager for StandardDockerImageManager {
             Ok(PullSource::Downloaded)
         };
 
-        match run_pull_with_timeout(image, IMAGE_PULL_TIMEOUT_SECS, pull_fut).await {
+        let pull = run_pull_with_timeout(image, IMAGE_PULL_TIMEOUT_SECS, pull_fut);
+        match within_the_reserve(image, self.disk_reserve.as_deref(), pull).await {
             Ok(source) => {
                 info!(
                     image = %image,
@@ -429,6 +469,57 @@ mod tests {
     fn image_pull_timeout_default_is_180s() {
         // Lock the production budget so a future change is intentional.
         assert_eq!(IMAGE_PULL_TIMEOUT_SECS, 180);
+    }
+
+    /// Free space of 100 GB in all, less at each look.
+    struct Falling(std::sync::atomic::AtomicU64);
+
+    impl crate::domain::disk_reserve::DiskSpace for Falling {
+        fn space(&self) -> Option<crate::domain::disk_reserve::Space> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let available = self.0.load(SeqCst);
+            self.0.store(available.saturating_sub(1_000_000_000), SeqCst);
+            Some(crate::domain::disk_reserve::Space {
+                total: 100_000_000_000,
+                available,
+            })
+        }
+    }
+
+    fn keeps_15_gb(available: u64) -> DiskReserve {
+        DiskReserve::new(15_000_000_000, Arc::new(Falling(available.into())))
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_pull_ends_when_it_would_use_up_the_disk_reserve() {
+        let reserve = keeps_15_gb(17_000_000_000);
+        let began = tokio::time::Instant::now();
+        let pulled = within_the_reserve("repo/img:tag", Some(&reserve), pending()).await;
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        let Err(RuntimeError::SpawnFailed(said)) = pulled else {
+            panic!("the pull ends: {pulled:?}");
+        };
+        assert_eq!(
+            said,
+            "Image repo/img:tag was not pulled: the server is low on disk space. Run it again later, or use a smaller image."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pull_is_not_begun_below_the_disk_reserve_and_goes_on_above_it() {
+        let begun = std::sync::atomic::AtomicBool::new(false);
+        let pull = async {
+            begun.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(PullSource::Downloaded)
+        };
+        let below = keeps_15_gb(14_000_000_000);
+        assert!(within_the_reserve("i", Some(&below), pull).await.is_err());
+        assert!(!begun.load(std::sync::atomic::Ordering::SeqCst));
+        for reserve in [None, Some(keeps_15_gb(50_000_000_000))] {
+            let pull = async { Ok(PullSource::Downloaded) };
+            let pulled = within_the_reserve("i", reserve.as_ref(), pull).await;
+            assert!(matches!(pulled, Ok(PullSource::Downloaded)), "{pulled:?}");
+        }
     }
 
     /// Each pull an engine double was asked for: the image, and the username

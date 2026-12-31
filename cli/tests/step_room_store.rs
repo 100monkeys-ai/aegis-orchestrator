@@ -17,11 +17,13 @@ use aegis_orchestrator::daemon::migrations::{apply_migrations, MIGRATOR};
 use aegis_orchestrator_core::application::step_room::{DeclaredStates, NoRoomForBuild, StepRooms};
 use aegis_orchestrator_core::domain::cluster::NodeId;
 use aegis_orchestrator_core::domain::cluster_membership::{NodeJoin, NodeLeaseRepository};
-use aegis_orchestrator_core::domain::step_room::{Choice, Room, StepAsk, StepRoomRepository};
+use aegis_orchestrator_core::domain::step_room::{
+    Choice, Room, ShortOfDisk, StepAsk, StepRoomRepository,
+};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::WorkflowState;
 use aegis_orchestrator_core::infrastructure::cluster::step_room_repo::{
-    PgStepRoomRepository, STATEMENTS,
+    PgStepRoomRepository, SHORT_OF_DISK_SQL, STATEMENTS,
 };
 use aegis_orchestrator_core::infrastructure::cluster::PgNodeLeaseRepository;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
@@ -62,6 +64,7 @@ fn every_step_room_statement_and_migration_passes_pg_strict() {
         ("migration 146", migration(146)),
         ("migration 196", migration(196)),
         ("migration 204", migration(204)),
+        ("migration 210", migration(210)),
     ]) {
         assert!(unbounded_writes(sql).is_empty(), "{name}: {sql}");
     }
@@ -530,6 +533,37 @@ async fn a_large_step_goes_to_the_large_server_or_waits_and_never_to_a_small_one
             most: Some(gib(20, 6))
         }
     );
+    db.drop().await;
+}
+
+#[test]
+fn the_statement_for_a_server_short_of_disk_space_passes_pg_strict() {
+    assert!(unbounded_writes(SHORT_OF_DISK_SQL).is_empty());
+}
+
+#[tokio::test]
+async fn a_server_short_of_disk_space_keeps_its_steps_and_is_given_no_other() {
+    let Some(db) = Db::new().await else { return };
+    let node = db.member(Some(gib(20, 8))).await;
+    let rooms = db.rooms();
+    let (first, second) = (db.run().await, db.run().await);
+    let there = ask(first, "CHECK", gib(4, 1));
+    let next = ask(second, "CHECK", gib(4, 1));
+    assert_eq!(rooms.take(&there).await.unwrap().choice, Choice::On(node));
+
+    rooms.short_of_disk(node, true).await.unwrap();
+    assert_eq!(rooms.take(&there).await.unwrap().choice, Choice::On(node));
+    assert!(matches!(
+        rooms.take(&next).await.unwrap().choice,
+        Choice::Full { .. }
+    ));
+    let servers = rooms.servers().await.unwrap();
+    assert!(servers.waits_for_disk(&next.room, None));
+
+    rooms.short_of_disk(node, false).await.unwrap();
+    assert_eq!(rooms.take(&next).await.unwrap().choice, Choice::On(node));
+    let unknown = NodeId::new();
+    assert!(rooms.short_of_disk(unknown, true).await.is_err());
     db.drop().await;
 }
 

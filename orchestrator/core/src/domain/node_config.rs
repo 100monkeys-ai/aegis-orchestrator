@@ -594,6 +594,15 @@ pub struct NodeResources {
     /// GPU available (legacy flag, kept for compatibility but preferred to use count)
     #[serde(default)]
     pub gpu: bool,
+
+    /// The disk space in GB this node keeps free of workflow steps, on the
+    /// disk with its container engine's store. While less is free, no new
+    /// step goes to this node, an image pull for a step ends, and an image
+    /// build waits. When the space goes on falling, the step that holds the
+    /// most is stopped, and so is a running image build. Absent or `0`,
+    /// nothing is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_reserve_gb: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5113,6 +5122,7 @@ mod tests {
                         gpu_count: 0,
                         vram_gb: 0,
                         gpu: false,
+                        disk_reserve_gb: Some(15),
                     }),
                 },
                 llm_providers: vec![LLMProviderConfig {
@@ -5186,6 +5196,15 @@ mod tests {
         assert_eq!(parsed.spec.node.id, "550e8400-e29b-41d4-a716-446655440000");
         assert_eq!(parsed.spec.llm_providers.len(), 1);
         assert_eq!(parsed.spec.llm_providers[0].name, "ollama");
+    }
+
+    #[test]
+    fn a_node_that_names_no_disk_reserve_keeps_none() {
+        let sized = "cpu_cores: 4\nmemory_gb: 16\ndisk_gb: 100\n";
+        let read = |yaml: &str| serde_yaml::from_str::<NodeResources>(yaml).unwrap();
+        assert_eq!(read(sized).disk_reserve_gb, None);
+        let named = read(&format!("{sized}disk_reserve_gb: 15\n"));
+        assert_eq!(named.disk_reserve_gb, Some(15));
     }
 
     #[test]

@@ -52,6 +52,7 @@ pub mod correlated_activity_stream;
 pub mod credential_service;
 pub mod deploy_environment_service;
 pub mod discovery_service;
+pub mod disk_reserve;
 pub mod dispatch_capability;
 pub mod edge;
 pub mod effective_tier_service;

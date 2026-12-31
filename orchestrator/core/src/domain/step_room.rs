@@ -230,6 +230,16 @@ pub struct Member {
     /// out a moment ago or that cannot run a container does not, and still counts for what the largest
     /// server could hold: a core that restarts comes back.
     pub takes_steps: bool,
+    /// Whether less of its disk is free than it keeps free of steps. It is
+    /// given no new state then, and the states already there go on.
+    pub short_of_disk: bool,
+}
+
+impl Member {
+    /// Whether a state that has no room yet may be given room on it now.
+    fn takes_a_step_now(&self) -> bool {
+        self.takes_steps && !self.short_of_disk
+    }
 }
 
 /// A state that waits, as the one that gives room out sees it.
@@ -321,7 +331,7 @@ fn admits(only: Option<NodeId>, member: &Member) -> bool {
 fn roomiest(free: &[(&Member, Room)], ask: &Room, only: Option<NodeId>) -> Option<usize> {
     free.iter()
         .enumerate()
-        .filter(|(_, (m, free))| m.takes_steps && admits(only, m) && free.holds(ask))
+        .filter(|(_, (m, free))| m.takes_a_step_now() && admits(only, m) && free.holds(ask))
         .max_by(|(_, (a, x)), (_, (b, y))| {
             by_room(x)
                 .cmp(&by_room(y))
@@ -444,12 +454,25 @@ impl Servers {
             None => Choice::Full {
                 most_free: free
                     .iter()
-                    .filter(|(m, _)| m.takes_steps && admits(only, m))
+                    .filter(|(m, _)| m.takes_a_step_now() && admits(only, m))
                     .map(|(_, free)| *free)
                     .max_by_key(by_room)
                     .unwrap_or_default(),
             },
         }
+    }
+}
+
+impl Servers {
+    /// Whether `ask` finds no server now and would find one if none were short
+    /// of disk space.
+    pub fn waits_for_disk(&self, ask: &Room, only: Option<NodeId>) -> bool {
+        let mut with_disk = self.clone();
+        for member in &mut with_disk.members {
+            member.short_of_disk = false;
+        }
+        !matches!(self.choose(ask, only), Choice::On(_))
+            && matches!(with_disk.choose(ask, only), Choice::On(_))
     }
 }
 
@@ -469,6 +492,19 @@ pub fn full_sentence(state: &str, ask: &Room, services: usize, most_free: Room) 
     format!(
         "{}. It waits: the most a server has free now is {most_free}.",
         asks_sentence(state, ask, services)
+    )
+}
+
+/// What a state waits for when its server is short of disk space; when it does
+/// not wait any longer, its failure.
+pub fn short_of_disk_sentence(state: &str, ask: &Room, services: usize, waits: bool) -> String {
+    let asks = asks_sentence(state, ask, services);
+    if waits {
+        return format!("{asks}. It waits: the server with room for it is low on disk space.");
+    }
+    format!(
+        "{asks}. It waited {} minutes, and the server with room for it is low on disk space. Run it again later.",
+        WAITS_AT_MOST.as_secs() / 60
     )
 }
 
@@ -646,6 +682,12 @@ pub struct Waiting {
     pub ahead: Option<u64>,
 }
 
+/// Where a server says that it is short of disk space for steps.
+#[async_trait]
+pub trait ShortOfDisk: Send + Sync {
+    async fn short_of_disk(&self, node: NodeId, short: bool) -> anyhow::Result<()>;
+}
+
 /// What each member lends and what is taken of it.
 #[async_trait]
 pub trait StepRoomRepository: Send + Sync {
@@ -695,6 +737,7 @@ mod tests {
             lends,
             taken,
             takes_steps: true,
+            short_of_disk: false,
         }
     }
 
@@ -730,6 +773,29 @@ mod tests {
             },
             "CPU counts as memory does"
         );
+    }
+
+    #[test]
+    fn a_server_short_of_disk_space_takes_no_new_step_and_none_is_too_large_for_it() {
+        let small = member(1, room(8, 4), NOTHING);
+        let mut large = member(2, room(20, 8), NOTHING);
+        large.short_of_disk = true;
+        let both = servers(vec![small, large]);
+        assert_eq!(both.choose(&room(2, 1), None), Choice::On(small.node_id));
+        assert!(!both.waits_for_disk(&room(2, 1), None));
+        let ask = room(16, 4);
+        assert_eq!(
+            both.choose(&ask, None),
+            Choice::Full {
+                most_free: room(8, 4)
+            }
+        );
+        assert!(both.waits_for_disk(&ask, None));
+        assert!(!both.waits_for_disk(&ask, Some(small.node_id)));
+
+        // Taken already: it waits for room and not for the disk alone.
+        large.taken = room(10, 4);
+        assert!(!servers(vec![small, large]).waits_for_disk(&ask, None));
     }
 
     #[test]

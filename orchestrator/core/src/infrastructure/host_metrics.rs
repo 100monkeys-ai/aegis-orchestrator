@@ -125,6 +125,12 @@ fn cpu_of(stat: &str) -> Option<Cpu> {
     })
 }
 
+/// The disk that `/` lies on, which holds the container engine's store.
+pub(crate) fn root_space() -> Option<crate::domain::disk_reserve::Space> {
+    let Disk { total, available } = disk_of(c"/")?;
+    Some(crate::domain::disk_reserve::Space { total, available })
+}
+
 /// The size of the disk that holds `path`, and what a program that is not
 /// root may still write to it.
 fn disk_of(path: &std::ffi::CStr) -> Option<Disk> {

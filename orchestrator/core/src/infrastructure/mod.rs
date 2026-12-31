@@ -77,6 +77,7 @@ pub mod secrets_manager;
 pub mod security_context;
 pub mod sensor;
 pub mod server_timing;
+pub mod step_disk;
 pub mod step_file_store;
 pub(crate) mod step_meter;
 pub(crate) mod step_volumes;

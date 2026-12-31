@@ -64,6 +64,7 @@ pub mod cluster_membership;
 pub mod credential;
 pub mod deploy_environment;
 pub mod discovery;
+pub mod disk_reserve;
 pub mod dispatch;
 pub mod edge;
 pub mod edge_enrollment;

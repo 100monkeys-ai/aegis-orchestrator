@@ -1,6 +1,6 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! # The room servers have for steps, in PostgreSQL (migrations 128, 146, 196, 204)
+//! # The room servers have for steps, in PostgreSQL (migrations 128, 146, 196, 204, 210)
 //!
 //! What each node lends (`step_room_lent`), what is taken of it
 //! (`step_room`) and which customer and which run was given room when
@@ -42,6 +42,12 @@ pub const TAKES_STEPS_SQL: &str = r#"
 UPDATE step_room_lent SET takes_steps = $2::boolean WHERE node_id = $1
 "#;
 
+/// Whether a node is short of disk space for steps.
+pub const SHORT_OF_DISK_SQL: &str = r#"
+UPDATE step_room_lent SET short_of_disk = $2::boolean
+WHERE node_id = $1
+"#;
+
 /// Every node a step could go to, with what is taken of it. With `$1` set,
 /// that node alone: a node outside a cluster has no row in `cluster_nodes`.
 /// A node whose lease ran out less than ten minutes ago still counts, as one
@@ -72,6 +78,7 @@ SELECT nodes.node_id,
        nodes.takes_steps AND COALESCE(l.takes_steps, true) AS takes_steps,
        l.cpu_millis                  AS lent_cpu_millis,
        l.memory_bytes                AS lent_memory_bytes,
+       COALESCE(l.short_of_disk, false) AS short_of_disk,
        COALESCE(t.cpu_millis, 0)     AS taken_cpu_millis,
        COALESCE(t.memory_bytes, 0)   AS taken_memory_bytes
 FROM nodes
@@ -337,6 +344,7 @@ impl PgStepRoomRepository {
                     row.try_get("taken_memory_bytes")?,
                 ),
                 takes_steps,
+                short_of_disk: row.try_get("short_of_disk")?,
             });
         }
         Ok(servers)
@@ -500,6 +508,22 @@ impl StepRoomRepository for PgStepRoomRepository {
                 })
             })
             .collect()
+    }
+}
+
+#[async_trait]
+impl crate::domain::step_room::ShortOfDisk for PgStepRoomRepository {
+    async fn short_of_disk(&self, node: NodeId, short: bool) -> anyhow::Result<()> {
+        let told = sqlx::query(SHORT_OF_DISK_SQL)
+            .bind(node.0)
+            .bind(short)
+            .execute(&self.pool)
+            .await?;
+        anyhow::ensure!(
+            told.rows_affected() == 1,
+            "node {node} has not said what it lends to steps"
+        );
+        Ok(())
     }
 }
 

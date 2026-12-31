@@ -18,6 +18,7 @@
 //! See ADR-050 (CI/CD Orchestration via Workflows), ADR-107 (FUSE Volume Transport),
 //! ADR-027 (Docker Runtime Implementation Details).
 
+use crate::application::disk_reserve::StoppedSteps;
 use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
 use crate::application::volume_manager::VolumeService;
 use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason, ExecutionEvent};
@@ -112,6 +113,8 @@ pub struct ContainerStepRunnerImpl {
     /// This process, as its steps' containers name it: one that names another
     /// was left by a process that died.
     process: String,
+    /// Why AEGIS stopped steps and services before their end.
+    stopped: Arc<StoppedSteps>,
 }
 
 impl ContainerStepRunnerImpl {
@@ -136,7 +139,13 @@ impl ContainerStepRunnerImpl {
             volume_registry,
             volume_service,
             process: uuid::Uuid::new_v4().to_string(),
+            stopped: Arc::default(),
         }
+    }
+
+    /// Where whoever stops a container of this runner says why.
+    pub fn stopped_steps(&self) -> Arc<StoppedSteps> {
+        self.stopped.clone()
     }
 
     /// The registry credentials `registry_credentials` names for pulling
@@ -499,8 +508,8 @@ async fn remove_step_container(docker: &Docker, container_id: &str) {
 pub const ORPHANED_STEP_AFTER: Duration = Duration::from_secs(60);
 
 // What a run step's container is labelled with (zaru ITEM-1946).
-const STEP_RUN_LABEL: &str = "aegis.ai/step-run";
-const STEP_STATE_LABEL: &str = "aegis.ai/step-state";
+pub(crate) const STEP_RUN_LABEL: &str = "aegis.ai/step-run";
+pub(crate) const STEP_STATE_LABEL: &str = "aegis.ai/step-state";
 const STEP_NAME_LABEL: &str = "aegis.ai/step-name";
 const STEP_CALL_LABEL: &str = "aegis.ai/step-call";
 const STEP_ATTEMPT_LABEL: &str = "aegis.ai/step-attempt";
@@ -1706,12 +1715,21 @@ impl ContainerStepRunnerImpl {
                 self.publish_failed_event(config, Self::failure_reason_for_error(&error));
                 Err(error)
             }
-            Err(CaptureError::Docker(msg)) => {
+            Err(CaptureError::Docker(mut msg)) => {
+                if let Some(why) = self.stopped.why(container_id) {
+                    msg.push_str(". ");
+                    msg.push_str(&why);
+                }
                 let error = ContainerStepError::DockerError(msg);
                 self.publish_failed_event(config, Self::failure_reason_for_error(&error));
                 Err(error)
             }
-            Ok(captured) => {
+            Ok(mut captured) => {
+                if captured.exit_code != 0 {
+                    if let Some(why) = self.stopped.why(container_id) {
+                        add_note(&mut captured.stderr.text, &format!("{why}\n"));
+                    }
+                }
                 let result = ContainerStepResult {
                     collected,
                     exit_code: captured.exit_code,
@@ -2096,11 +2114,15 @@ async fn note_memory(docker: &Docker, container_id: &str, captured: &mut Capture
     let Some(note) = memory_note(docker, container_id).await else {
         return;
     };
-    let stderr = &mut captured.stderr.text;
+    add_note(&mut captured.stderr.text, &note);
+}
+
+/// Put `note` on a line of its own below what a step wrote to `stderr`.
+fn add_note(stderr: &mut String, note: &str) {
     if !stderr.is_empty() && !stderr.ends_with('\n') {
         stderr.push('\n');
     }
-    stderr.push_str(&note);
+    stderr.push_str(note);
 }
 
 /// How long the end of a failed step waits for the engine to say whether
@@ -2849,6 +2871,9 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
         let state = inspected.state?;
         if state.running == Some(true) {
             return None;
+        }
+        if let Some(why) = self.stopped.why(container_id) {
+            return Some(format!("was stopped: {why}"));
         }
         let tail = self.log_tail(container_id, secrets).await;
         Some(match state.exit_code {
@@ -5780,6 +5805,70 @@ mod tests {
         );
         assert_eq!(host["SecurityOpt"], json!(["no-new-privileges"]));
         assert_eq!(host["Privileged"], json!(false));
+    }
+
+    /// An engine on loopback whose every container has ended with code 137.
+    async fn engine_of_ended_containers() -> bollard::Docker {
+        let answer = |uri: axum::http::Uri| async move {
+            if uri.path().ends_with("/logs") {
+                String::new()
+            } else {
+                r#"{"State":{"Running":false,"ExitCode":137}}"#.to_string()
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        bollard::Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION).unwrap()
+    }
+
+    /// A step or service stopped for its server's disk space says so, and one
+    /// that ended with the same code by itself does not.
+    #[tokio::test]
+    async fn a_step_or_service_that_was_stopped_for_disk_space_says_why() {
+        use crate::application::git_test_server::container_runner;
+        use crate::application::state_services::ServiceContainers;
+        use crate::domain::step_output::CapturedStream;
+        use crate::infrastructure::event_bus::EventBus;
+
+        let docker = engine_of_ended_containers().await;
+        let runner = container_runner(docker, std::sync::Arc::new(EventBus::new(16)));
+        runner.stopped_steps().say("stopped", "it was stopped".to_string());
+        let step = shell_step("true", None, std::time::Duration::from_secs(60));
+        let ended = |container: &str, exit_code: i32| {
+            let captured = super::CapturedOutput {
+                exit_code,
+                stdout: CapturedStream::default(),
+                stderr: CapturedStream {
+                    text: "Killed".to_string(),
+                    written: 6,
+                },
+            };
+            runner
+                .settle(&step, container, Ok(captured), Vec::new(), 1)
+                .expect("the step ended")
+                .stderr
+        };
+        assert_eq!(ended("stopped", 137), "Killed\nit was stopped\n");
+        assert_eq!(ended("stopped", 0), "Killed", "it ended well before that");
+        assert_eq!(ended("another", 137), "Killed");
+        let lost = super::CaptureError::Docker("connection reset".to_string());
+        let error = runner
+            .settle(&step, "stopped", Err(lost), Vec::new(), 1)
+            .expect_err("the engine failed")
+            .to_string();
+        assert!(error.contains("connection reset. it was stopped"), "{error}");
+
+        let none = crate::domain::workspace_secrets::SecretValues::new();
+        assert_eq!(
+            runner.exited("stopped", &none).await.as_deref(),
+            Some("was stopped: it was stopped")
+        );
+        assert_eq!(
+            runner.exited("another", &none).await.as_deref(),
+            Some("exited with code 137")
+        );
     }
 
     mod detach_after_step {

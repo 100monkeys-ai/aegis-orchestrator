@@ -27,6 +27,9 @@
 //! one build runs at a time, and a node whose engine does not hold a build to
 //! that limit builds nothing (D7, Update of 2026-12-24, second).
 //!
+//! Where the node keeps a disk reserve, a build whose turn has come waits while
+//! it is used, and a running build is stopped when the space goes on falling.
+//!
 //! Only the build of a lane's or a proposed run may read the layers other
 //! builds left on the host; every other is a full build (Update of 2026-12-23,
 //! second).
@@ -38,8 +41,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
+use crate::application::disk_reserve::{free_within, goes_on_falling};
 use crate::application::run_container_step::StepNetworks;
 use crate::application::step_room::{NoRoomForBuild, StepRooms};
+use crate::domain::disk_reserve::DiskReserve;
 use crate::domain::image_build::check_remote_add;
 use crate::domain::image_build::{
     admit_build, check_build_file, check_build_file_name, check_run_networks, images_fetched,
@@ -519,6 +524,8 @@ pub struct RunImageBuildUseCase {
     /// What this host lends to steps. Unset, on a node with no database: a
     /// build takes no room.
     rooms: Option<Arc<dyn BuildRooms>>,
+    /// The disk space this node keeps free, if its configuration names any.
+    disk_reserve: Option<Arc<DiskReserve>>,
 }
 
 impl RunImageBuildUseCase {
@@ -547,6 +554,7 @@ impl RunImageBuildUseCase {
             place: Arc::default(),
             turn_wait: TURN_WAIT,
             rooms: None,
+            disk_reserve: None,
         }
     }
 
@@ -560,6 +568,12 @@ impl RunImageBuildUseCase {
     /// Take each build's limit as room of what `rooms` lends.
     pub fn with_rooms(mut self, rooms: Option<Arc<dyn BuildRooms>>) -> Self {
         self.rooms = rooms;
+        self
+    }
+
+    /// Keep `reserve` free of image builds.
+    pub fn with_disk_reserve(mut self, reserve: Option<Arc<DiskReserve>>) -> Self {
+        self.disk_reserve = reserve;
         self
     }
 
@@ -763,6 +777,27 @@ impl RunImageBuildUseCase {
             bound.map(|bound| bound.saturating_sub(started.elapsed().saturating_sub(waited)))
         };
         let left = move || bound_left().unwrap_or(UNBOUNDED_TURN);
+        // After what an earlier build left has ended, since that may be what
+        // fills the disk. The wait counts against the state's bound.
+        let turn_began = match &self.disk_reserve {
+            Some(reserve) if reserve.is_used_now() => {
+                tracing::warn!(execution_id = %run, "an image build waits: this node is low on disk space");
+                if !free_within(reserve, left()).await {
+                    let sentence = format!(
+                        "the build of {} did not start: node {} stayed low on disk space until the build's time was up. Run it again later",
+                        input.name, self.node_id
+                    );
+                    return self.answer(
+                        ImageBuildOutcome::TimedOut(sentence),
+                        started,
+                        String::new(),
+                    );
+                }
+                // The wait is not the tenant's to pay.
+                Instant::now()
+            }
+            _ => turn_began,
+        };
         // The run may have ended while its build waited, and its publish binding
         // may have been changed or taken away.
         let read_again = async {
@@ -823,25 +858,62 @@ impl RunImageBuildUseCase {
         };
 
         let tag = run_image_tag(run, &input.state_name);
-        let built = self
-            .engine
-            .build(EngineBuild {
-                context_dir,
-                file,
-                target: input.target.clone(),
-                platforms: input.platforms.clone(),
-                build_args: input.build_args.clone(),
-                network: network.clone(),
-                layer_cache,
-                tag: tag.clone(),
-                // What the wait for an address left of the state's bound.
-                timeout: bound_left(),
-                limits,
-            })
-            .await;
+        let building = self.engine.build(EngineBuild {
+            context_dir,
+            file,
+            target: input.target.clone(),
+            platforms: input.platforms.clone(),
+            build_args: input.build_args.clone(),
+            network: network.clone(),
+            layer_cache,
+            tag: tag.clone(),
+            // What the waits for disk space and for an address left of the
+            // state's bound.
+            timeout: bound_left(),
+            limits,
+        });
+        let built = match &self.disk_reserve {
+            None => Some(building.await),
+            Some(reserve) => tokio::select! {
+                biased;
+                built = building => Some(built),
+                () = goes_on_falling(reserve) => None,
+            },
+        };
+        if built.is_none() {
+            // The engine goes on with a build whose request was closed, so it is
+            // ended here, before another container gets its address.
+            match cleared(self.engine.as_ref()).await {
+                Ok(()) => tracing::warn!(
+                    execution_id = %run,
+                    state = %input.state_name,
+                    "an image build was stopped: the disk was filling"
+                ),
+                Err(seen) => tracing::error!(
+                    execution_id = %run,
+                    error = %seen,
+                    "the disk is filling, and an image build was not seen to end"
+                ),
+            }
+        }
         if let BuildNetwork::Step(endpoint) = &network {
             self.networks.release_build(run, endpoint).await;
         }
+        let Some(built) = built else {
+            self.minutes
+                .record(
+                    &input.tenant_id,
+                    run,
+                    &input.state_name,
+                    turn_began.elapsed(),
+                )
+                .await;
+            let sentence = format!(
+                "the build of {} was stopped: node {} was low on disk space, and the space went on falling. Something else on that node may have used it. Run it again later, or have the build write less",
+                input.name, self.node_id
+            );
+            return self.answer(ImageBuildOutcome::Failed(sentence), started, String::new());
+        };
 
         let (outcome, log) = match built {
             EngineBuildResult::Failed { log } => {
@@ -2137,6 +2209,168 @@ mod tests {
                 "nothing of the build runs any more"
             );
         }
+    }
+
+    /// A disk whose free MiB are the next of these at every look, and then the
+    /// last of them; `None`: it cannot be read.
+    struct Disk(Mutex<std::collections::VecDeque<Option<u64>>>);
+
+    impl crate::domain::disk_reserve::DiskSpace for Disk {
+        fn space(&self) -> Option<crate::domain::disk_reserve::Space> {
+            let mut looks = self.0.lock().unwrap();
+            let free = if looks.len() > 1 {
+                looks.pop_front().flatten()
+            } else {
+                looks[0]
+            };
+            free.map(|mib| crate::domain::disk_reserve::Space {
+                total: 100 * 1_073_741_824,
+                available: mib * 1_048_576,
+            })
+        }
+    }
+
+    /// 15 GiB kept free on a disk that shows `looks`.
+    fn reserve(looks: &[Option<u64>]) -> Option<Arc<DiskReserve>> {
+        let disk = Arc::new(Disk(Mutex::new(looks.iter().copied().collect())));
+        Some(Arc::new(DiskReserve::new(15 * 1_073_741_824, disk)))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_build_waits_until_the_disk_reserve_is_free_again() {
+        let fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let began = tokio::time::Instant::now();
+        let output = fixture
+            .use_case()
+            .with_disk_reserve(reserve(&[
+                Some(10_240),
+                Some(10_240),
+                Some(16_000),
+                Some(20_480),
+            ]))
+            .run(input())
+            .await;
+        assert!(
+            matches!(output.outcome, ImageBuildOutcome::Built { .. }),
+            "{output:?}"
+        );
+        assert!(
+            began.elapsed() >= Duration::from_secs(10),
+            "it starts when a tenth more than the reserve is free"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_build_on_a_host_that_stays_low_on_disk_does_not_start() {
+        let fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let mut bounded = input();
+        bounded.timeout = Some(Duration::from_secs(600));
+        let output = fixture
+            .use_case()
+            .with_disk_reserve(reserve(&[Some(10_240)]))
+            .run(bounded)
+            .await;
+        assert!(
+            matches!(&output.outcome, ImageBuildOutcome::TimedOut(s)
+                if s.contains("did not start")
+                    && s.contains("low on disk space")
+                    && s.contains("node-7")),
+            "{output:?}"
+        );
+        assert!(fixture.engine.builds.lock().unwrap().is_empty());
+        assert!(
+            fixture.minutes.0.lock().unwrap().is_empty(),
+            "the wait is not the tenant's to pay"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disk_that_cannot_be_read_holds_no_build_back() {
+        let fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let output = fixture
+            .use_case()
+            .with_disk_reserve(reserve(&[None]))
+            .run(input())
+            .await;
+        assert!(
+            matches!(output.outcome, ImageBuildOutcome::Built { .. }),
+            "{output:?}"
+        );
+    }
+
+    /// An engine whose build never ends by itself, and that counts how often
+    /// it was asked to end what is left of one.
+    #[derive(Default)]
+    struct EndlessEngine {
+        cleared: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ImageEngine for EndlessEngine {
+        async fn mode(&self) -> Result<EngineMode, String> {
+            Ok(EngineMode::Rootless)
+        }
+        async fn clear(&self) -> Result<(), String> {
+            self.cleared
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn holds(&self, _limits: BuildLimits) -> Result<(), String> {
+            Ok(())
+        }
+        async fn build(&self, _build: EngineBuild) -> EngineBuildResult {
+            std::future::pending().await
+        }
+        async fn push(&self, _: &str, _: &str, _: &PublishBinding) -> Result<String, String> {
+            unreachable!("no build here ends")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_build_is_ended_when_the_space_goes_on_falling_under_the_reserve() {
+        let fixture = Fixture::new(
+            &pinned(),
+            Engine::new(EngineMode::Rootless, Engine::built()),
+        );
+        let engine = Arc::new(EndlessEngine::default());
+        let host = RunImageBuildUseCase::new(
+            "node-7",
+            fixture.config.clone(),
+            Arc::new(States(None)),
+            engine.clone(),
+            Arc::new(Sources(fixture.dir.path().to_path_buf())),
+            Arc::new(Bindings(None)),
+            fixture.networks.clone(),
+            fixture.minutes.clone(),
+        )
+        .with_disk_reserve(reserve(&[
+            Some(20_480),
+            Some(20_480),
+            Some(15_000),
+            Some(14_900),
+            Some(14_700),
+        ]));
+        let output = host.run(input()).await;
+        assert!(
+            matches!(&output.outcome, ImageBuildOutcome::Failed(s)
+                if s.contains("low on disk space") && s.contains("Something else")),
+            "{output:?}"
+        );
+        // Once before the build and once to end it; its place asks once more
+        // when it is given back.
+        assert!(
+            engine.cleared.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "the engine is asked to end the build"
+        );
     }
 
     /// An engine that never answers: when asked to show its limit, or, once

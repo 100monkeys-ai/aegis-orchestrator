@@ -178,7 +178,11 @@ impl StepRooms {
                                 state, &room, most,
                             )))
                         }
-                        Choice::Full { most_free: free } => most_free = Some(free),
+                        // With no server to name, as one short of disk space,
+                        // there is no figure to tell.
+                        Choice::Full { most_free: free } => {
+                            most_free = Some(free).filter(|free| *free != Room::default());
+                        }
                     }
                     ask_again_after(waited)
                 }

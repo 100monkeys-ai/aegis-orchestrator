@@ -3053,13 +3053,31 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             config.spec.registry_credentials.clone(),
         ),
     );
+    // The disk space this node keeps free of workflow steps, when its
+    // configuration names one.
+    let disk_reserve = config
+        .spec
+        .node
+        .resources
+        .as_ref()
+        .and_then(|resources| resources.disk_reserve_gb)
+        .filter(|gb| *gb > 0)
+        .map(|gb| {
+            Arc::new(
+                aegis_orchestrator_core::domain::disk_reserve::DiskReserve::new(
+                    u64::from(gb) * 1_073_741_824,
+                    Arc::new(aegis_orchestrator_core::infrastructure::step_disk::EngineDisk),
+                ),
+            )
+        });
     let step_image_manager: Arc<
         dyn aegis_orchestrator_core::infrastructure::image_manager::DockerImageManager,
     > = Arc::new(
         aegis_orchestrator_core::infrastructure::image_manager::StandardDockerImageManager::new(
             docker_for_steps.clone(),
             step_credential_resolver,
-        ),
+        )
+        .with_disk_reserve(disk_reserve.clone()),
     );
     // aegis-architecture ITEM-287: the store that says which run built each
     // unpushed image a step or a service names.
@@ -3085,6 +3103,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             Some(volume_service.clone()),
         ),
     );
+    let stopped_steps = step_runner.stopped_steps();
     // A step container whose process died is never removed by its runner:
     // swept now and every few minutes after.
     {
@@ -4039,6 +4058,38 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             .lend(node, named, machine)
             .await
             .context("Failed to record what this node lends to steps")?;
+        {
+            use aegis_orchestrator_core::application::disk_reserve::DiskReserveWatch;
+            use aegis_orchestrator_core::domain::step_room::ShortOfDisk;
+            use aegis_orchestrator_core::infrastructure::step_disk::EngineStepDisk;
+
+            let record = Arc::new(step_room_repo::PgStepRoomRepository::new(
+                pool.clone(),
+                None,
+            ));
+            if let Some(reserve) = &disk_reserve {
+                let socket = config.spec.runtime.container_socket_path.as_deref();
+                let steps = EngineStepDisk::new(
+                    connect_container_runtime(socket)
+                        .context("Failed to connect container runtime for the disk reserve")?,
+                    socket.map(|path| path.strip_prefix("unix://").unwrap_or(path).into()),
+                );
+                let watch = DiskReserveWatch::new(
+                    reserve.clone(),
+                    node,
+                    record,
+                    Arc::new(steps),
+                    stopped_steps.clone(),
+                );
+                tokio::spawn(watch.run());
+            } else {
+                // What a configuration with a reserve said does not stay.
+                record
+                    .short_of_disk(node, false)
+                    .await
+                    .context("Failed to record that this node keeps no disk reserve")?;
+            }
+        }
         start_workflow_execution_use_case.set_step_rooms(step_rooms.clone());
         state_services.set_service_resources(step_rooms.clone());
         run_container_step_use_case.set_step_rooms(step_rooms.clone());
@@ -5791,7 +5842,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     Arc::new(image_build::LoggedBuildMinutes),
                 )
                 .with_local_images(local_images.clone())
-                .with_rooms(build_rooms),
+                .with_rooms(build_rooms)
+                .with_disk_reserve(disk_reserve.clone()),
             ))
         }
         None => {

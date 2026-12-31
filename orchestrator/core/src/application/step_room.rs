@@ -32,8 +32,8 @@ use crate::domain::runner_choice::names_a_runner;
 use crate::domain::runtime::ContainerResources;
 use crate::domain::step_room::{
     asked_by, elsewhere_sentence, full_sentence, one_server_sentence, outside_its_room_sentence,
-    too_large_sentence, waited_sentence, workflow_refusal, Choice, Machine, Room, StepAsk,
-    StepRoomRepository, Waiting, WAITS_AT_MOST,
+    short_of_disk_sentence, too_large_sentence, waited_sentence, workflow_refusal, Choice, Machine,
+    Room, StepAsk, StepRoomRepository, Waiting, WAITS_AT_MOST,
 };
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{StateName, Workflow, WorkflowState};
@@ -462,9 +462,14 @@ impl StepRooms {
             Err(sentence) => return RoomAnswer::Refused(sentence),
         };
         let waits = matches!(found.choice, Choice::Full { .. }) && found.waited < WAITS_AT_MOST;
+        let for_disk = matches!(found.choice, Choice::Full { .. })
+            && self.waits_for_disk(&room, only).await;
         let sentence = match found.choice {
             Choice::On(_) if self.alone => return RoomAnswer::Here,
             Choice::On(node) => return RoomAnswer::On(node),
+            Choice::Full { .. } if for_disk => {
+                short_of_disk_sentence(state, &room, services, waits)
+            }
             _ if only.is_some() => {
                 one_server_sentence(state, &room, services, &found.choice, waits)
             }
@@ -480,6 +485,18 @@ impl StepRooms {
         }
         self.give_back(tenant, run, state).await;
         RoomAnswer::Refused(sentence)
+    }
+
+    /// Whether a state that found no room would have it but for a server's
+    /// disk space. It changes only what the state is told.
+    async fn waits_for_disk(&self, room: &Room, only: Option<NodeId>) -> bool {
+        match self.rooms.servers().await {
+            Ok(servers) => servers.waits_for_disk(room, only),
+            Err(e) => {
+                tracing::warn!(error = %e, "whether a state waits for disk space could not be read");
+                false
+            }
+        }
     }
 
     /// The state has ended, or asks no more. A row that could not be removed
@@ -682,6 +699,7 @@ spec:
                     lends: room(lends_gib, 8_000),
                     taken: room(taken_gib, 0),
                     takes_steps: true,
+                    short_of_disk: false,
                 }],
                 ..Default::default()
             },
@@ -903,6 +921,41 @@ spec:
         };
         assert!(sentence.contains("for 360 minutes"), "{sentence}");
         assert_eq!(*one.given_back.lock(), vec!["CHECK".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_step_whose_server_is_short_of_disk_space_waits_and_is_told_so() {
+        let node = NodeId(Uuid::from_u128(7));
+        for (waited, only, waits) in [
+            (90, None, true),
+            (90, Some(node), true),
+            (21_600, None, false),
+        ] {
+            let (one, service) = rooms(12, 0, waited);
+            drop(service);
+            let mut one = Arc::try_unwrap(one).ok().expect("held here alone");
+            one.servers.members[0].short_of_disk = true;
+            let one = Arc::new(one);
+            let service = StepRooms::new(one.clone(), Arc::new(Manifest(workflow())), false);
+            let answer = service
+                .take(&TenantId::consumer(), Uuid::from_u128(1), "CHECK", only)
+                .await;
+            let asks = "Step CHECK asks for 11 GiB and 5.5 CPUs, its 2 services included.";
+            let expected = if waits {
+                RoomAnswer::Waits {
+                    ask_again: Duration::from_secs(15),
+                    sentence: format!(
+                        "{asks} It waits: the server with room for it is low on disk space."
+                    ),
+                }
+            } else {
+                RoomAnswer::Refused(format!(
+                    "{asks} It waited 360 minutes, and the server with room for it is low on disk space. Run it again later."
+                ))
+            };
+            assert_eq!(answer, expected);
+            assert_eq!(one.given_back.lock().is_empty(), waits);
+        }
     }
 
     /// Another server may lend more, so what this step is told is about the
