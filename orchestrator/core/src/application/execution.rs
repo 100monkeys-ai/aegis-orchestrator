@@ -2851,7 +2851,7 @@ mod tests {
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
 
-    async fn wait_for_spawn(runtime: &TestRuntime) -> WorkerRuntimeConfig {
+    pub(super) async fn wait_for_spawn(runtime: &TestRuntime) -> WorkerRuntimeConfig {
         for _ in 0..20 {
             if let Some(config) = runtime.spawned.lock().unwrap().last().cloned() {
                 return config;
@@ -4085,7 +4085,7 @@ mod tests {
 
     /// Build a service over in-memory repositories whose runtime records every
     /// spawn, with an NFS gateway, for the workflow-workspace mount tests.
-    async fn workspace_mount_service(
+    pub(super) async fn workspace_mount_service(
         tenant_id: &CoreTenantId,
         agents: &[&Agent],
         volumes: HashMap<VolumeId, Volume>,
@@ -4139,7 +4139,7 @@ mod tests {
     /// The input the worker sends for an Agent state of the workflow
     /// execution `workflow_execution_id`, whose workspace it provisioned as
     /// `workspace_volume_id`.
-    fn workflow_step_input(
+    pub(super) fn workflow_step_input(
         workspace_volume_id: VolumeId,
         workflow_execution_id: uuid::Uuid,
     ) -> ExecutionInput {
@@ -13995,10 +13995,10 @@ impl StandardExecutionService {
         // into the container environment. If the gateway is unreachable or the token
         // issuer is not configured the execution proceeds — the agent can still attest
         // manually via POST /v1/seal/attest.
-        let seal_credentials: Option<(String, String)> = if let (
-            Some(gateway_client),
-            Some(token_issuer),
-        ) =
+        // The session is posted further down, once the run's volumes are
+        // registered: the gateway is told them with it.
+        let mut gateway_session = None;
+        let seal_credentials: Option<(String, String)> = if let (Some(_), Some(token_issuer)) =
             (&self.seal_gateway_client, &self.token_issuer)
         {
             use base64::engine::general_purpose::STANDARD;
@@ -14039,7 +14039,7 @@ impl StandardExecutionService {
 
             match token_issuer.issue(&mut claims) {
                 Ok(token) => {
-                    // 3. POST session to gateway
+                    // 3. The gateway's session
                     // Derive allowed_tool_patterns from the agent manifest's spec.tools.
                     // An empty tools list (system agents with no declared restrictions)
                     // falls back to ["*"]. Attestation will overwrite this session with
@@ -14070,6 +14070,7 @@ impl StandardExecutionService {
                             .unwrap_or_else(chrono::Utc::now)
                             .to_rfc3339(),
                         allowed_tool_patterns: pre_create_tool_patterns,
+                        volumes: None,
                     };
 
                     // Core's own store too, with the same token, key and
@@ -14086,13 +14087,7 @@ impl StandardExecutionService {
                     )
                     .await;
 
-                    if let Err(e) = gateway_client.create_session(session_request).await {
-                        tracing::warn!(
-                            execution_id = %execution_id,
-                            error = %e,
-                            "Failed to pre-create SEAL session on gateway; agent can still attest manually"
-                        );
-                    }
+                    gateway_session = Some(session_request);
 
                     Some((private_key_b64, token))
                 }
@@ -14486,6 +14481,32 @@ impl StandardExecutionService {
                 )
                 .await
                 .context("Failed to persist workspace volume to DB")?;
+        }
+
+        // The run's volumes are registered, and its container is not started:
+        // the gateway learns the session and the volumes it may mount for it
+        // (zaru ITEM-1795).
+        if let (Some(gateway_client), Some(mut session)) =
+            (&self.seal_gateway_client, gateway_session)
+        {
+            session.volumes = Some(self.nfs_gateway.as_ref().map_or_else(Vec::new, |gw| {
+                gw.volume_registry()
+                    .find_all_by_execution(execution_id)
+                    .into_iter()
+                    .map(|held| crate::application::ports::SealSessionVolume {
+                        volume_id: held.volume_id.to_string(),
+                        mount_path: held.mount_point.to_string_lossy().to_string(),
+                        read_only: held.policy.write.is_empty(),
+                    })
+                    .collect()
+            }));
+            if let Err(e) = gateway_client.create_session(session).await {
+                tracing::warn!(
+                    execution_id = %execution_id,
+                    error = %e,
+                    "The SEAL gateway did not take the run's session; it is sent again until it does"
+                );
+            }
         }
 
         let runtime_config = crate::domain::runtime::RuntimeConfig {

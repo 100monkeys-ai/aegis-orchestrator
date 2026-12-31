@@ -418,4 +418,17 @@ pub struct SealSessionCreateRequest {
     pub session_status: String,
     pub expires_at: String,
     pub allowed_tool_patterns: Vec<String>,
+    /// The volumes the execution holds: the gateway mounts no other for its
+    /// calls over SEAL (zaru ITEM-1795). `None`, left out of the request,
+    /// leaves the gateway's session with the ones it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volumes: Option<Vec<SealSessionVolume>>,
+}
+
+/// A volume an execution holds, as the SEAL gateway may mount it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SealSessionVolume {
+    pub volume_id: String,
+    pub mount_path: String,
+    pub read_only: bool,
 }

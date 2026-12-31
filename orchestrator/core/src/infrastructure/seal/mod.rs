@@ -38,6 +38,7 @@ pub mod attestation;
 pub mod audit;
 pub mod envelope;
 pub mod gateway_client;
+pub mod gateway_sessions;
 pub mod key_statement;
 pub mod middleware;
 pub mod nonce_store;

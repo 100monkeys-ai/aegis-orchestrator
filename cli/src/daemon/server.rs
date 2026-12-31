@@ -2470,12 +2470,20 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     > = {
         let gateway_url = std::env::var("AEGIS_SEAL_GATEWAY_URL")
             .unwrap_or_else(|_| "http://localhost:8089".to_string());
-        Arc::new(
-            aegis_orchestrator_core::infrastructure::seal::gateway_client::HttpSealGatewayClient::new(
-                gateway_url,
-                seal_gateway_operator_token.clone(),
+        // A session is sent again until the gateway has it, and anew to a
+        // gateway that lost it (zaru ITEM-1795).
+        let sessions = Arc::new(
+            aegis_orchestrator_core::infrastructure::seal::gateway_sessions::KeptGatewaySessions::new(
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::seal::gateway_client::HttpSealGatewayClient::new(
+                        gateway_url,
+                        seal_gateway_operator_token.clone(),
+                    ),
+                ),
             ),
-        )
+        );
+        tokio::spawn(sessions.clone().run());
+        sessions
     };
 
     // Every judge the daemon runs is bounded by its alias's room in the

@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use crate::application::ports::{SealGatewayClient, SealSessionCreateRequest};
+use crate::infrastructure::seal::gateway_sessions::{AskableSealGateway, GatewaySessionState};
 use crate::infrastructure::seal::operator_token::OperatorTokenSource;
 
 /// HTTP-based SEAL gateway client for session pre-creation.
@@ -56,6 +57,30 @@ impl SealGatewayClient for HttpSealGatewayClient {
             );
         }
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl AskableSealGateway for HttpSealGatewayClient {
+    async fn session_state(
+        &self,
+        execution_id: &str,
+    ) -> Result<GatewaySessionState, Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!("{}/v1/seal/sessions/{execution_id}", self.gateway_url);
+        let mut req = self.client.get(&url);
+        if let Some(source) = &self.operator_token {
+            let authorization = source.authorization().await?;
+            req = req.header("Authorization", authorization.expose());
+        }
+        let resp = req.send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(GatewaySessionState::Unknown);
+        }
+        let session: serde_json::Value = resp.error_for_status()?.json().await?;
+        Ok(match session["session_status"].as_str() {
+            Some("Active") => GatewaySessionState::Active,
+            _ => GatewaySessionState::Ended,
+        })
     }
 }
 
@@ -113,6 +138,7 @@ mod tests {
             session_status: "Active".to_string(),
             expires_at: "2026-09-28T00:00:00Z".to_string(),
             allowed_tool_patterns: vec!["*".to_string()],
+            volumes: None,
         }
     }
 

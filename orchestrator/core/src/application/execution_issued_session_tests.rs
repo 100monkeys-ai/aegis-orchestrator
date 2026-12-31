@@ -8,7 +8,10 @@
 //! is checked against the issued key, and the run's security context
 //! decides the call. Core's row and the gateway's carry one expiry.
 
-use super::tests::{make_agent, TestRuntime, TestVolumeService};
+use super::tests::{
+    make_agent, wait_for_spawn, workflow_step_input, workspace_mount_service, TestRuntime,
+    TestVolumeService,
+};
 use super::*;
 use crate::application::nfs_gateway::NfsVolumeRegistry;
 use crate::application::ports::{
@@ -322,6 +325,53 @@ async fn the_issued_session_is_recorded_in_cores_store_with_the_gateways_expiry(
     assert!(
         session.user_id.is_none(),
         "an issued session is the agent's own, not its person's"
+    );
+}
+
+/// The gateway is told which volumes the run holds, so it mounts no other for
+/// the run's calls over SEAL (zaru ITEM-1795): the workspace the run was
+/// started with, at its mount point, writable only if the run may write it.
+#[tokio::test]
+async fn the_gateways_session_names_the_volumes_the_run_holds() {
+    let tenant = CoreTenantId::consumer();
+    let agent = make_agent("issued-volumes-agent", None, None);
+    let (service, runtime, nfs) =
+        workspace_mount_service(&tenant, &[&agent], HashMap::new(), &[]).await;
+    let gateway = Arc::new(Gateway::default());
+    let contexts =
+        Arc::new(crate::infrastructure::security_context::InMemorySecurityContextRepository::new());
+    contexts.save(context()).await.unwrap();
+    let service = service.with_seal_session_precreation(
+        gateway.clone(),
+        Arc::new(Issuer::default()),
+        Arc::new(InMemorySealSessionRepository::new()),
+        contexts,
+    );
+
+    let workspace = VolumeId::new();
+    service
+        .start_execution(
+            agent.id,
+            workflow_step_input(workspace, uuid::Uuid::new_v4()),
+            CONTEXT.to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    wait_for_spawn(runtime.as_ref()).await;
+
+    let held = nfs
+        .volume_registry()
+        .lookup(workspace)
+        .expect("the run's workspace is registered");
+    let session = gateway.sessions.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        serde_json::to_value(&session).unwrap()["volumes"],
+        serde_json::json!([{
+            "volume_id": workspace.to_string(),
+            "mount_path": "/workspace",
+            "read_only": held.policy.write.is_empty(),
+        }])
     );
 }
 

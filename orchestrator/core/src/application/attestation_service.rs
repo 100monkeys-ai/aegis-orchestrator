@@ -541,6 +541,8 @@ impl AttestationServiceImpl {
                     session_status: "Active".to_string(),
                     expires_at: expires_at.clone(),
                     allowed_tool_patterns,
+                    // Named when the run started; not known here.
+                    volumes: None,
                 })
                 .await
             {
