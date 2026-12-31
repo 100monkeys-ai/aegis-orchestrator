@@ -222,6 +222,21 @@ pub enum CallerAnswer {
     /// allows (403 `LIMIT_EXCEEDED`): the gateway's sentence, which names the
     /// limit and holds nothing of the response.
     LimitExceeded(String),
+    /// A CLI tool needs the network, and the call's security context lets its
+    /// tools reach none (403 `EGRESS_NOT_ALLOWED`): the sentence names the
+    /// tool.
+    EgressNotAllowed(String),
+    /// A CLI tool needs the network, and the SEAL gateway is set up to give
+    /// it none (503 `EGRESS_NOT_CONFIGURED`): the sentence names the tool,
+    /// never a setting, which is the log's.
+    EgressNotConfigured(String),
+    /// A CLI tool runs with a tenant secret, and the call carried none (503
+    /// `CREDENTIAL_MISSING`): the sentence names the tool.
+    CredentialMissing(String),
+    /// A CLI tool's secret was sealed to a key the SEAL gateway no longer
+    /// holds (503 `CREDENTIAL_KEY_STALE`): nothing ran, and the call may be
+    /// made again. The sentence names the tool.
+    CredentialKeyStale(String),
     /// The remote server is limiting requests (429 `RATE_LIMIT_EXCEEDED`,
     /// AEGIS ADR-137 R6): the gateway's sentence, and the seconds the server
     /// asked the caller to wait when it said.
@@ -694,6 +709,14 @@ impl CallerAnswer {
             }
             Self::RemoteToolError(m) => SealRefusal::caller(422, "REMOTE_TOOL_ERROR", m.clone()),
             Self::LimitExceeded(m) => SealRefusal::policy(403, "LIMIT_EXCEEDED", m.clone()),
+            Self::EgressNotAllowed(m) => SealRefusal::policy(403, "EGRESS_NOT_ALLOWED", m.clone()),
+            Self::EgressNotConfigured(m) => {
+                SealRefusal::caller(503, "EGRESS_NOT_CONFIGURED", m.clone())
+            }
+            Self::CredentialMissing(m) => SealRefusal::caller(503, "CREDENTIAL_MISSING", m.clone()),
+            Self::CredentialKeyStale(m) => {
+                SealRefusal::caller(503, "CREDENTIAL_KEY_STALE", m.clone())
+            }
             Self::RemoteRateLimited { message, .. } => {
                 SealRefusal::caller(429, "RATE_LIMIT_EXCEEDED", message.clone())
             }

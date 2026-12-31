@@ -2943,6 +2943,19 @@ pub(super) fn listing_refusal(error: &SealSessionError) -> Option<ListingRefusal
     }
 }
 
+/// The operator's line for a CLI tool the platform could not run: the
+/// gateway's own words, which name the setting or the key at fault and which
+/// the caller is not told.
+fn log_cli_tool_not_ready(rpc: &str, tool_name: &str, code: &str, reason: &str) {
+    tracing::error!(
+        rpc,
+        tool = %tool_name,
+        code,
+        reason,
+        "the SEAL gateway refused a CLI tool the platform did not make ready"
+    );
+}
+
 /// What the caller is answered for a gateway RPC that failed with `status`
 /// (AEGIS ADR-132 H5; ADR-035 R5 and its rows for the gateway). A refusal
 /// carries its R5 code in [`REFUSAL_CODE_METADATA`] and its caller-facing
@@ -2953,8 +2966,12 @@ pub(super) fn listing_refusal(error: &SealSessionError) -> Option<ListingRefusal
 /// as a not-found, which the loop feeds back as "not available, do not
 /// retry"; the server's own error and a response over the capability's
 /// limit, which a narrower call may cure, as invalid arguments with the
-/// text; an upstream or rate limit, as the upstream's failure. A failure
-/// with no code is internal: its detail goes to the operator's log only.
+/// text; an upstream or rate limit, as the upstream's failure. The four
+/// refusals only a CLI tool's call meets (its network, its secret) are
+/// answered in the orchestrator's own words, because the gateway's name its
+/// settings: a stale key is shown as the upstream's failure, the other three
+/// as a not-found. A failure with no code is internal: its detail goes to the
+/// operator's log only.
 pub(super) fn gateway_refusal(
     rpc: &str,
     tool_name: &str,
@@ -2980,6 +2997,37 @@ pub(super) fn gateway_refusal(
             .answered(CallerAnswer::RemoteToolError(message)),
         Some("LIMIT_EXCEEDED") => SealSessionError::InvalidArguments(message.clone())
             .answered(CallerAnswer::LimitExceeded(message)),
+        Some("EGRESS_NOT_ALLOWED") => {
+            let sentence = format!(
+                "'{tool_name}' needs the network, and the call's security context lets its tools reach none: use a security context that allows it, or another tool."
+            );
+            SealSessionError::NotFound(sentence.clone())
+                .answered(CallerAnswer::EgressNotAllowed(sentence))
+        }
+        Some("EGRESS_NOT_CONFIGURED") => {
+            log_cli_tool_not_ready(rpc, tool_name, "EGRESS_NOT_CONFIGURED", &message);
+            let sentence = format!(
+                "'{tool_name}' needs the network, and this platform is not set up to give it any: calling it again will not help, so ask the platform's operator or use another tool."
+            );
+            SealSessionError::NotFound(sentence.clone())
+                .answered(CallerAnswer::EgressNotConfigured(sentence))
+        }
+        Some("CREDENTIAL_MISSING") => {
+            log_cli_tool_not_ready(rpc, tool_name, "CREDENTIAL_MISSING", &message);
+            let sentence = format!(
+                "'{tool_name}' runs with a stored secret, and the platform sent none with the call: calling it again will not help, so ask the platform's operator or use another tool."
+            );
+            SealSessionError::NotFound(sentence.clone())
+                .answered(CallerAnswer::CredentialMissing(sentence))
+        }
+        Some("CREDENTIAL_KEY_STALE") => {
+            log_cli_tool_not_ready(rpc, tool_name, "CREDENTIAL_KEY_STALE", &message);
+            let sentence = format!(
+                "'{tool_name}' did not run, because the secret it runs with was sealed to a key that is no longer in use: call it again."
+            );
+            SealSessionError::UpstreamUnavailable(sentence.clone())
+                .answered(CallerAnswer::CredentialKeyStale(sentence))
+        }
         Some("CREDENTIAL_CHANNEL_NOT_CONFIDENTIAL") => {
             tracing::error!(
                 rpc,

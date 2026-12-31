@@ -1222,6 +1222,89 @@ async fn a_gateway_refusal_reaches_the_caller_by_its_code() {
     }
 }
 
+/// Each refusal the gateway answers only for a CLI tool reaches the caller by
+/// its code, in one sentence that names the tool and says what to do. The
+/// gateway's own words name its settings, so neither the caller nor the
+/// agent's inner loop reads them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cli_tools_refusal_reaches_the_caller_by_its_code() {
+    use tonic::Code;
+    for (grpc, code, http_status, status, shown_as, advice) in [
+        (
+            Code::PermissionDenied,
+            "EGRESS_NOT_ALLOWED",
+            403,
+            "policy_violation",
+            "NotFound",
+            "use a security context that allows it",
+        ),
+        (
+            Code::FailedPrecondition,
+            "EGRESS_NOT_CONFIGURED",
+            503,
+            "error",
+            "NotFound",
+            "ask the platform's operator",
+        ),
+        (
+            Code::FailedPrecondition,
+            "CREDENTIAL_MISSING",
+            503,
+            "error",
+            "NotFound",
+            "ask the platform's operator",
+        ),
+        (
+            Code::FailedPrecondition,
+            "CREDENTIAL_KEY_STALE",
+            503,
+            "error",
+            "UpstreamUnavailable",
+            "call it again",
+        ),
+    ] {
+        let stub = StubGateway::new(
+            vec![listed("ext.deploy", "cli")],
+            Answer::Refuse(grpc, Some(code), "Mk7-gateway-detail".to_string()),
+        );
+        let (url, _shutdown) = serve_plaintext(stub.clone()).await;
+        let h = harness(Setup::gateway(&url)).await;
+        h.mount_workspace(h.execution);
+
+        let err = h
+            .call_with(h.execution, "ext.deploy", json!({"subcommand": "pages"}))
+            .await
+            .expect_err(code);
+        let refusal = err.refusal();
+        assert_eq!(
+            (
+                refusal.http_status,
+                refusal.code,
+                refusal.status,
+                refusal.internal
+            ),
+            (http_status, code, status, false),
+            "{code}: {err:?}"
+        );
+        assert!(
+            refusal.message.contains("'ext.deploy'") && refusal.message.contains(advice),
+            "{code}: {}",
+            refusal.message
+        );
+        let shown_variant = format!("{:?}", shown(&err));
+        assert!(
+            shown_variant.starts_with(shown_as),
+            "{code}: the inner loop is shown {shown_variant}"
+        );
+        assert!(err.platform_fault().is_none(), "{code}: {err:?}");
+        assert!(
+            !refusal.message.contains("Mk7-") && !shown_variant.contains("Mk7-"),
+            "{code}: the gateway's own words were given: {err:?}"
+        );
+        assert_eq!(stub.received.lock().unwrap().clis.len(), 1, "{code}");
+    }
+}
+
 /// A tool the gateway does not list for the tenant is answered as one that
 /// does not exist, and nothing is invoked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
