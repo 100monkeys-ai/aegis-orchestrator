@@ -56,6 +56,13 @@ impl ApprovedHost {
         then.is_some() && then == enrolled.get(&target.edge())
     }
 
+    /// Whether one of `ids`, hosts of a run, is this host: by its own id or by
+    /// a spoke that led to it.
+    pub(super) fn is_among(&self, ids: &[String]) -> bool {
+        let named = |id: &NodeId| ids.contains(&id.to_string());
+        named(&self.id) || self.spokes.iter().any(|s| named(&s.id))
+    }
+
     /// Whether the card named `target`, whatever happened to its edge since.
     fn names(&self, target: &ResolvedHost) -> bool {
         match target {

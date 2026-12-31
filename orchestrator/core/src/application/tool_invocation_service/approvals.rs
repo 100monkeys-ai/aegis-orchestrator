@@ -219,6 +219,18 @@ impl ApprovedCallRunner for ToolInvocationService {
         }
     }
 
+    /// A workflow's own apply is told from what each host recorded, a review
+    /// that runs nothing is answered, and of any other call nothing is known.
+    async fn take_up_lost_call(
+        &self,
+        request: &ToolApprovalRequest,
+    ) -> Option<Result<Value, String>> {
+        if request.tool_name == crate::domain::tool_approval::ENVIRONMENT_ENTER_TOOL {
+            return self.workflow_host_action_on_approval(request).await;
+        }
+        self.take_up_host_apply(request).await
+    }
+
     /// Only the card of a provider state's apply names a connection that can
     /// become one for something else.
     async fn still_as_on_its_card(&self, request: &ToolApprovalRequest) -> bool {

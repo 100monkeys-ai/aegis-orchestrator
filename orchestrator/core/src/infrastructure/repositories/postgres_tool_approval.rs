@@ -35,7 +35,8 @@
 //! ([`ToolApprovalRepository::find_request`],
 //! [`ToolApprovalRepository::find_request_for_user`],
 //! [`ToolApprovalRepository::list_requests_for_user`],
-//! [`ToolApprovalRepository::decide_pending`]) unseal; the person's list
+//! [`ToolApprovalRepository::decide_pending`],
+//! [`ToolApprovalRepository::take_lost_run`]) unseal; the person's list
 //! opens only what it shows ([`RequestFields::Listed`]); the operator's list
 //! ([`ToolApprovalRepository::list_requests`]) and the expiry sweep
 //! ([`ToolApprovalRepository::expire_pending_before`]) answer the sealed fields
@@ -59,8 +60,9 @@ use crate::domain::execution::ExecutionId;
 use crate::domain::repository::RepositoryError;
 use crate::domain::tenant::TenantId;
 use crate::domain::tool_approval::{
-    RequestFields, RequestPage, ToolApprovalId, ToolApprovalPolicy, ToolApprovalPolicyEffect,
-    ToolApprovalPolicyId, ToolApprovalRepository, ToolApprovalRequest, ToolApprovalStatus,
+    LostRun, RequestFields, RequestPage, ToolApprovalId, ToolApprovalPolicy,
+    ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository, ToolApprovalRequest,
+    ToolApprovalStatus, RUN_LEASE_SECONDS,
 };
 use crate::infrastructure::secrets_manager::SecretsManager;
 
@@ -708,7 +710,10 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         decided_at: DateTime<Utc>,
     ) -> Result<Option<ToolApprovalRequest>, RepositoryError> {
         let row = sqlx::query(&format!(
-            "UPDATE tool_approval_requests SET status = $2, decided_by = $3, decided_at = $4 \
+            "UPDATE tool_approval_requests SET status = $2, decided_by = $3, decided_at = $4, \
+             run_until = CASE WHEN $2 IN ('approved_once', 'approved_always') \
+             THEN $4::timestamptz + make_interval(secs => {RUN_LEASE_SECONDS}) END, \
+             run_started = $2 IN ('approved_once', 'approved_always') \
              WHERE id = $1 AND status = 'pending' RETURNING {READ_COLUMNS}"
         ))
         .bind(id.0)
@@ -760,6 +765,65 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn hold_run(
+        &self,
+        id: ToolApprovalId,
+        until: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "UPDATE tool_approval_requests SET run_until = $2 \
+             WHERE id = $1 AND run_until IS NOT NULL AND result IS NULL AND error IS NULL",
+        )
+        .bind(id.0)
+        .bind(until)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn queue_run(
+        &self,
+        id: ToolApprovalId,
+        from: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "UPDATE tool_approval_requests SET run_until = $2 \
+             WHERE id = $1 AND NOT run_started AND result IS NULL AND error IS NULL",
+        )
+        .bind(id.0)
+        .bind(from)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn take_lost_run(
+        &self,
+        now: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Option<LostRun>, RepositoryError> {
+        let row = sqlx::query(&format!(
+            "UPDATE tool_approval_requests SET run_until = $2, run_started = true \
+             FROM (SELECT id AS lost_id, run_started AS was_started \
+                 FROM tool_approval_requests \
+                 WHERE run_until < $1 AND result IS NULL AND error IS NULL \
+                 ORDER BY run_until LIMIT 1 FOR UPDATE SKIP LOCKED) lost \
+             WHERE id = lost.lost_id \
+             RETURNING {READ_COLUMNS}, lost.was_started"
+        ))
+        .bind(now)
+        .bind(until)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(LostRun {
+            started: column(&row, "was_started")?,
+            request: self.open(hydrate_request(&row)?).await?,
+        }))
     }
 
     async fn expire_pending_before(
@@ -970,6 +1034,9 @@ pub struct InMemoryToolApprovalRepository {
     /// The runs schedules started, with each schedule's name: what the
     /// PostgreSQL form reads from the execution records and `schedules`.
     runs: RwLock<HashMap<ExecutionId, (Uuid, String)>>,
+    /// Until when each approved call is held by the node that runs it, and
+    /// whether a node began it.
+    holds: RwLock<HashMap<ToolApprovalId, (DateTime<Utc>, bool)>>,
     /// The next revocation of a binding's policies fails.
     #[cfg(test)]
     pub(crate) next_revoke_fails: std::sync::atomic::AtomicBool,
@@ -1131,6 +1198,13 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
                 request.status = status;
                 request.decided_by = decided_by.map(str::to_string);
                 request.decided_at = Some(decided_at);
+                if matches!(
+                    status,
+                    ToolApprovalStatus::ApprovedOnce | ToolApprovalStatus::ApprovedAlways
+                ) {
+                    let until = decided_at + chrono::Duration::seconds(RUN_LEASE_SECONDS);
+                    self.holds.write().await.insert(id, (until, true));
+                }
                 Ok(Some(request.clone()))
             }
             _ => Ok(None),
@@ -1148,6 +1222,53 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
             request.error = error.map(str::to_string);
         }
         Ok(())
+    }
+
+    async fn hold_run(
+        &self,
+        id: ToolApprovalId,
+        until: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        if let Some((held, _)) = self.holds.write().await.get_mut(&id) {
+            *held = until;
+        }
+        Ok(())
+    }
+
+    async fn queue_run(
+        &self,
+        id: ToolApprovalId,
+        from: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        let mut holds = self.holds.write().await;
+        holds.entry(id).or_insert((from, false));
+        Ok(())
+    }
+
+    async fn take_lost_run(
+        &self,
+        now: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Option<LostRun>, RepositoryError> {
+        // The requests first, as `decide_pending` locks them.
+        let requests = self.requests.read().await;
+        let mut holds = self.holds.write().await;
+        let without_outcome = |id: &ToolApprovalId| {
+            requests
+                .get(id)
+                .is_some_and(|r| r.result.is_none() && r.error.is_none())
+        };
+        let lost = holds
+            .iter()
+            .filter(|(id, (held, _))| *held < now && without_outcome(id))
+            .min_by_key(|(_, (held, _))| *held)
+            .map(|(id, (_, started))| (*id, *started));
+        let Some((id, started)) = lost else {
+            return Ok(None);
+        };
+        holds.insert(id, (until, true));
+        let request = requests.get(&id).cloned();
+        Ok(request.map(|request| LostRun { request, started }))
     }
 
     async fn expire_pending_before(

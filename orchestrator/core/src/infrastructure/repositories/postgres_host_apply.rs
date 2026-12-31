@@ -15,7 +15,7 @@ use crate::application::host_apply_handoff::{
 use crate::domain::shared_kernel::{NodeId, TenantId};
 
 const COLUMNS: &str = "apply_id, host, tenant_id, state_name, version, executor, principal, \
-     status, report, error, attempts";
+     status, report, error, attempts, planned";
 
 pub struct PgHostApplyStore {
     pool: PgPool,
@@ -44,6 +44,7 @@ fn row_of(r: &sqlx::postgres::PgRow) -> anyhow::Result<HostApply> {
         report: r.try_get::<Option<Value>, _>("report")?,
         error: r.try_get("error")?,
         attempts: r.try_get("attempts")?,
+        planned: r.try_get("planned")?,
     })
 }
 
@@ -116,6 +117,40 @@ impl HostApplyStore for PgHostApplyStore {
         .await?;
         tx.commit().await?;
         row_of(&now)
+    }
+
+    async fn open_once(&self, row: &HostApply) -> anyhow::Result<HostApply> {
+        sqlx::query(
+            "INSERT INTO host_state_host_applies \
+             (apply_id, host, tenant_id, state_name, version, executor, principal, status, \
+              planned) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8) \
+             ON CONFLICT (apply_id, host) DO NOTHING",
+        )
+        .bind(row.apply_id)
+        .bind(&row.host)
+        .bind(row.tenant_id.as_str())
+        .bind(&row.state_name)
+        .bind(row.version)
+        .bind(row.executor.0)
+        .bind(&row.principal)
+        .bind(&row.planned)
+        .execute(&self.pool)
+        .await?;
+        self.get(row.apply_id, &row.host)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("apply {} has no row for {}", row.apply_id, row.host))
+    }
+
+    async fn rows_of(&self, apply_id: Uuid) -> anyhow::Result<Vec<HostApply>> {
+        let rows = sqlx::query(&format!(
+            "SELECT {COLUMNS} FROM host_state_host_applies WHERE apply_id = $1 \
+             ORDER BY created_at"
+        ))
+        .bind(apply_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_of).collect()
     }
 
     async fn claim(

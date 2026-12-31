@@ -3926,6 +3926,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         tool_invocation_service_builder =
             tool_invocation_service_builder.with_profiles(profiles.clone());
     }
+    let unheld_approvals = tool_approval_service.clone();
     tool_invocation_service_builder = tool_invocation_service_builder
         .with_tool_approvals(tool_approval_service)
         .with_secret_writes(secret_writes.clone());
@@ -4484,6 +4485,31 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     if let Ok(tools) = tis.get_available_tools().await {
                         catalog.refresh_from(tools).await;
                         tracing::debug!("Tool catalog refreshed");
+                    }
+                }
+            },
+        );
+    }
+
+    // The allowed calls no node holds: an apply that asks nobody is run, and
+    // a call whose node was replaced before it recorded an outcome is settled,
+    // never by running it again. Each on a task of its own.
+    {
+        let approvals = unheld_approvals;
+        let runner: Arc<
+            dyn aegis_orchestrator_core::application::tool_approval_service::ApprovedCallRunner,
+        > = tool_invocation_service.clone();
+        duty_runner.register_node_duty(
+            "approved-call-take-up",
+            aegis_orchestrator_core::application::cluster::DutySchedule::every(
+                aegis_orchestrator_core::application::tool_approval_service::TAKE_UP_INTERVAL,
+            ),
+            move || {
+                let approvals = approvals.clone();
+                let runner = runner.clone();
+                async move {
+                    if let Err(e) = approvals.take_up_lost_runs(&runner).await {
+                        warn!(error = %e, "the allowed calls no node holds could not be read");
                     }
                 }
             },

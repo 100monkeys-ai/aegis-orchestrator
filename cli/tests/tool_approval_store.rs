@@ -2088,3 +2088,77 @@ async fn a_workloads_request_keeps_its_initiator_and_reaches_the_approvers_list(
     assert_eq!(found.workload_initiator, Some(initiator));
     db.remove().await;
 }
+
+/// An approved call is held by the node that runs it, and taken up by one
+/// other once that hold has passed. A request approved before holds were kept
+/// has none and is never taken.
+#[tokio::test]
+async fn a_lost_call_is_taken_up_by_one_member_and_a_settled_or_older_one_by_none() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let svc = service(&db.pool);
+    let store = repo(&db.pool);
+    let now = chrono::Utc::now();
+    let ago = now - chrono::Duration::minutes(10);
+    let mut ids = Vec::new();
+    for subject in ["lost", "settled", "older", "denied"] {
+        let asked = gate_for(&svc, USER, &json!({ "subject": subject })).await;
+        let id = pending_id(asked);
+        let status = match subject {
+            "denied" => ToolApprovalStatus::Denied,
+            _ => ToolApprovalStatus::ApprovedOnce,
+        };
+        store
+            .decide_pending(id, status, Some(USER), ago)
+            .await
+            .unwrap()
+            .expect("it was pending");
+        ids.push(id);
+    }
+    store
+        .record_outcome(ids[1], Some(&json!({ "sent": true })), None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE tool_approval_requests SET run_until = NULL, run_started = false WHERE id = $1",
+    )
+    .bind(ids[2].0)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let until = now + chrono::Duration::seconds(90);
+    let (a, b) = tokio::join!(
+        store.take_lost_run(now, until),
+        store.take_lost_run(now, until)
+    );
+
+    let taken: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+    assert_eq!(taken.len(), 1, "one member takes it");
+    assert!(taken[0].started);
+    assert_eq!(taken[0].request.id, ids[0]);
+    assert_eq!(taken[0].request.arguments, json!({ "subject": "lost" }));
+    assert!(store.take_lost_run(now, until).await.unwrap().is_none());
+
+    // Held on, it is still not lost; let go, it is.
+    let later = until + chrono::Duration::seconds(90);
+    store.hold_run(ids[0], later).await.unwrap();
+    assert!(store.take_lost_run(until, later).await.unwrap().is_none());
+    let past = later + chrono::Duration::seconds(1);
+    let again = store.take_lost_run(past, past).await.unwrap();
+    assert_eq!(again.map(|lost| lost.request.id), Some(ids[0]));
+
+    // A call no node began is queued, and taken as not begun once.
+    store
+        .record_outcome(ids[0], None, Some("not known"))
+        .await
+        .unwrap();
+    store.queue_run(ids[2], past).await.unwrap();
+    let next = past + chrono::Duration::seconds(1);
+    let queued = store.take_lost_run(next, next).await.unwrap();
+    let queued = queued.expect("the queued call is there");
+    assert!(!queued.started, "no node had begun it");
+    assert_eq!(queued.request.id, ids[2]);
+    db.remove().await;
+}

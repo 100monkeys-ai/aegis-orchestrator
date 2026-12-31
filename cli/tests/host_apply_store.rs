@@ -350,3 +350,34 @@ async fn a_retry_reopens_a_failed_host_and_never_an_applied_one() {
     assert_eq!(kept.attempts, 2);
     db.remove().await;
 }
+
+/// An approved apply opens each host once: a host that failed stays failed,
+/// and every row names the hosts the apply is for.
+#[tokio::test]
+async fn a_host_of_an_approved_apply_is_opened_once_and_its_rows_are_read_together() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let store = PgHostApplyStore::new(db.pool.clone());
+    let apply = Uuid::new_v4();
+    let mut first = row(apply, n(5));
+    first.planned = vec!["host-a".into(), "host-b".into()];
+    store.open_once(&first).await.unwrap();
+    let until = Utc::now() + chrono::Duration::seconds(60);
+    assert!(store.claim(apply, "host-a", n(5), until).await.unwrap());
+    let why = Some("a resource failed".to_string());
+    store
+        .finish(apply, "host-a", false, None, why)
+        .await
+        .unwrap();
+
+    let kept = store.open_once(&row(apply, n(7))).await.unwrap();
+
+    assert_eq!(kept.status, HostApplyStatus::Failed);
+    assert_eq!(kept.executor, n(5));
+    let rows = store.rows_of(apply).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].planned, vec!["host-a", "host-b"]);
+    assert!(store.rows_of(Uuid::new_v4()).await.unwrap().is_empty());
+    db.remove().await;
+}

@@ -20,6 +20,10 @@
 //! - [`ToolApprovalService::expire_stale`] expires requests pending for
 //!   72 hours; the daemon runs it every ten minutes
 //!   ([`ToolApprovalService::sweep_expired`], run by the `tool-approval-expiry` cluster duty).
+//! - The node that runs an approved call holds it. When that node is replaced
+//!   its hold passes, and one other member settles the call
+//!   ([`ToolApprovalService::take_up_lost_runs`], a duty of every node) from
+//!   what it left behind; it is never run again.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,9 +38,10 @@ use crate::domain::execution::{ExecutionContexts, ExecutionId, ServerChoice};
 use crate::domain::repository::RepositoryError;
 use crate::domain::tenant::TenantId;
 use crate::domain::tool_approval::{
-    AdmittedBy, ApprovalContract, RequestFields, RequestPage, ToolApprovalDecision, ToolApprovalId,
-    ToolApprovalPolicy, ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository,
-    ToolApprovalRequest, ToolApprovalStatus, ENVIRONMENT_ENTER_TOOL, PENDING_APPROVAL_TTL_HOURS,
+    AdmittedBy, ApprovalContract, LostRun, RequestFields, RequestPage, ToolApprovalDecision,
+    ToolApprovalId, ToolApprovalPolicy, ToolApprovalPolicyEffect, ToolApprovalPolicyId,
+    ToolApprovalRepository, ToolApprovalRequest, ToolApprovalStatus, ENVIRONMENT_ENTER_TOOL,
+    PENDING_APPROVAL_TTL_HOURS, RUN_LEASE_SECONDS,
 };
 use crate::infrastructure::event_bus::EventBus;
 
@@ -261,6 +266,16 @@ const HELD_SWEEP_LOOKBACK_HOURS: i64 = PENDING_APPROVAL_TTL_HOURS + 96;
 pub trait ApprovedCallRunner: Send + Sync {
     async fn run_approved_call(&self, request: &ToolApprovalRequest) -> Result<Value, String>;
 
+    /// The outcome of an approved call whose node was replaced before it
+    /// recorded one, told from what the call left behind. It is never simply
+    /// run again. None when that cannot be told yet: it is asked again.
+    async fn take_up_lost_call(
+        &self,
+        _request: &ToolApprovalRequest,
+    ) -> Option<Result<Value, String>> {
+        Some(Err(OUTCOME_NOT_KNOWN.to_string()))
+    }
+
     /// The person's connections the run of a waiting call may act through,
     /// for its card to name: those its choice holds for the remote server its
     /// tool belongs to, empty where that names none. `None` for a tool of no
@@ -277,6 +292,23 @@ pub trait ApprovedCallRunner: Send + Sync {
     async fn still_as_on_its_card(&self, _request: &ToolApprovalRequest) -> bool {
         true
     }
+}
+
+/// What a lost call that left no record of itself is answered with, on the
+/// person's card and to its run.
+pub const OUTCOME_NOT_KNOWN: &str = "The AEGIS node that ran this was replaced before it wrote \
+     down the outcome. Whether it finished is not known, and it was not run again. Look at what \
+     it changes before you ask for it again.";
+
+/// How often each node looks for allowed calls no node holds.
+pub const TAKE_UP_INTERVAL: Duration = Duration::from_secs(3);
+
+/// How often the node that runs an approved call says so again, well within
+/// [`RUN_LEASE_SECONDS`].
+const HOLD_INTERVAL: Duration = Duration::from_secs(20);
+
+fn held_until() -> DateTime<Utc> {
+    Utc::now() + chrono::Duration::seconds(RUN_LEASE_SECONDS)
 }
 
 pub struct ToolApprovalService {
@@ -829,7 +861,9 @@ impl ToolApprovalService {
         }
 
         if decision.runs_the_call() {
-            let mut outcome = runner.run_approved_call(&decided).await;
+            let mut outcome = self
+                .holding(decided.id, runner.run_approved_call(&decided))
+                .await;
             if !kept {
                 outcome = told_not_kept(outcome);
             }
@@ -879,6 +913,76 @@ impl ToolApprovalService {
             .repo
             .revoke_profile_policies(tenant_id, user_sub, profile_id, Utc::now())
             .await?)
+    }
+
+    /// `call`, the run of the approved call `id`, held for this node until
+    /// it ends.
+    async fn holding<T>(
+        &self,
+        id: ToolApprovalId,
+        call: impl std::future::Future<Output = T> + Send,
+    ) -> T {
+        tokio::pin!(call);
+        loop {
+            tokio::select! {
+                outcome = &mut call => return outcome,
+                () = tokio::time::sleep(HOLD_INTERVAL) => {
+                    if let Err(e) = self.repo.hold_run(id, held_until()).await {
+                        tracing::warn!(approval_id = %id, error = %e, "An approved call could not be held for this node");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Leave the allowed call `id` for the first member that looks
+    /// ([`Self::take_up_lost_runs`]), so that no caller's own request has to
+    /// last as long as the call.
+    pub async fn queue_run(&self, id: ToolApprovalId) -> Result<(), ToolApprovalError> {
+        Ok(self.repo.queue_run(id, Utc::now()).await?)
+    }
+
+    /// Take the allowed calls no node holds, each by one member, and settle
+    /// each on a task of its own: one no node began is run, and `runner` tells
+    /// the outcome of any other. Each task answers whether it recorded one.
+    pub async fn take_up_lost_runs(
+        self: &Arc<Self>,
+        runner: &Arc<dyn ApprovedCallRunner>,
+    ) -> Result<Vec<tokio::task::JoinHandle<bool>>, ToolApprovalError> {
+        let mut settling = Vec::new();
+        while let Some(lost) = self.repo.take_lost_run(Utc::now(), held_until()).await? {
+            let (service, runner) = (self.clone(), runner.clone());
+            settling.push(tokio::spawn(async move {
+                service.settle(lost, runner.as_ref()).await
+            }));
+        }
+        Ok(settling)
+    }
+
+    async fn settle(&self, lost: LostRun, runner: &dyn ApprovedCallRunner) -> bool {
+        let LostRun { request, started } = lost;
+        let outcome = if started {
+            tracing::warn!(
+                approval_id = %request.id,
+                tool_name = %request.tool_name,
+                "An approved call's node is gone; its outcome is told from its records"
+            );
+            self.holding(request.id, runner.take_up_lost_call(&request))
+                .await
+        } else {
+            let run = runner.run_approved_call(&request);
+            Some(self.holding(request.id, run).await)
+        };
+        let Some(outcome) = outcome else {
+            return false;
+        };
+        match self.record_outcome(request.id, &outcome).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(approval_id = %request.id, error = %e, "The outcome of a call taken up could not be recorded");
+                false
+            }
+        }
     }
 
     /// Expire every request pending since before `now` minus 72 hours;
@@ -937,3 +1041,6 @@ impl ToolApprovalService {
             });
     }
 }
+
+#[cfg(test)]
+mod lost_run_tests;

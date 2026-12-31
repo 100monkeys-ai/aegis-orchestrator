@@ -670,6 +670,16 @@ impl HostActionAnswer {
     }
 }
 
+/// A workflow's own gated host action, as its stored call holds it.
+struct ApprovedStep {
+    action: &'static str,
+    args: serde_json::Map<String, Value>,
+    /// The run, as the hosts read who the action is for.
+    principal: HostStatePrincipal,
+    /// Why it may not run now, though it was approved.
+    refused: Option<HostActionAnswer>,
+}
+
 /// The internal action by which a run reads its gated host action's
 /// outcome (ADR-126 D4); a workflow never names it.
 const HOST_ACTION_OUTCOME: &str = "host_action_outcome";
@@ -1152,7 +1162,7 @@ impl ToolInvocationService {
         // so a person's "always allow" for it lets their deploys run alone.
         let Some(tool) = host_action_gate_tool(action) else {
             return self
-                .host_action_now(tenant, run, action, &args, &principal)
+                .host_action_now(tenant, run, action, &args, &principal, None)
                 .await;
         };
         self.host_action_at_gate(
@@ -1380,12 +1390,31 @@ impl ToolInvocationService {
         };
         match outcome {
             None => {
-                self.host_action_now(tenant, execution.0, action, args, principal)
+                self.host_action_now(tenant, execution.0, action, args, principal, None)
                     .await
+            }
+            // An apply may replace this node, and with it the worker's
+            // request: a member runs it apart, and the run waits for its
+            // outcome as for one a person approved.
+            Some(GateOutcome::Proceed { approval_id }) if action == "host_state_apply" => {
+                let Some(approvals) = &self.tool_approval_service else {
+                    return HostActionAnswer::refused(
+                        "the approval gate is not configured on this node",
+                    );
+                };
+                match approvals.queue_run(approval_id).await {
+                    Ok(()) => HostActionAnswer {
+                        sentence: Some(format!(
+                            "{tool} is allowed without a question and runs as {approval_id}"
+                        )),
+                        ..awaiting_approval(&approval_id.to_string(), tool)
+                    },
+                    Err(e) => HostActionAnswer::refused(e.to_string()),
+                }
             }
             Some(GateOutcome::Proceed { approval_id }) => {
                 let answer = self
-                    .host_action_now(tenant, execution.0, action, args, principal)
+                    .host_action_now(tenant, execution.0, action, args, principal, None)
                     .await;
                 if let Some(approvals) = &self.tool_approval_service {
                     if let Err(e) = approvals
@@ -1563,17 +1592,8 @@ impl ToolInvocationService {
             }
             .to_value()));
         }
-        let action = HOST_ACTION_GATE_TOOLS
-            .iter()
-            .find(|(_, tool)| *tool == request.tool_name)
-            .map(|(action, _)| *action)?;
-        let found = self
-            .workflow_execution_repo
-            .as_ref()?
-            .find_by_id_for_tenant(&request.tenant_id, request.execution_id)
-            .await;
-        let execution = match found {
-            Ok(found) => found?,
+        let step = match self.approved_step(request).await {
+            Ok(step) => step?,
             // Whose step it is cannot be told, so it is not run.
             Err(e) => {
                 tracing::warn!(error = %e, "the run of an approved step could not be read");
@@ -1581,66 +1601,206 @@ impl ToolInvocationService {
                 return Some(Ok(refused.to_value()));
             }
         };
-        if execution.initiating_user_sub.as_deref() != Some(request.user_sub.as_str()) {
-            return None;
-        }
-        let step = request.arguments.as_object()?;
-        if !request.is_team_host_admin_step()
-            && self
-                .is_team_host_admin_step(&request.tenant_id, request.execution_id, action, step)
+        let answer = match step.refused {
+            Some(refused) => refused,
+            None => {
+                self.host_action_now(
+                    &request.tenant_id,
+                    request.execution_id.0,
+                    step.action,
+                    &step.args,
+                    &step.principal,
+                    Some(request.id.0),
+                )
                 .await
-        {
-            let refused = HostActionAnswer::refused(HOST_ADMIN_STEP_ASKS_A_MANAGER);
-            return Some(Ok(refused.to_value()));
-        }
-        if let Some(refused) = self
-            .refuse_apply_by_origin(&request.tenant_id, action, step, &execution)
-            .await
-        {
-            return Some(Ok(refused.to_value()));
-        }
-        // The role is the person's now, not when the step was stored.
-        if let Some(refused) = self
-            .refuse_team_release(&request.tenant_id, action, &execution)
-            .await
-        {
-            return Some(Ok(refused.to_value()));
-        }
-        let args = request.arguments.as_object()?.clone();
-        if action == "host_state_apply" && !args.contains_key(APPROVED_HOSTS) {
-            return Some(Ok(HostActionAnswer::refused(NO_HOSTS_KEPT).to_value()));
-        }
-        let principal = HostStatePrincipal::Attested {
-            principal: request.user_sub.clone(),
-            via: "workflow_run",
-            reference: request.execution_id.0.to_string(),
+            }
         };
-        // The role is the person's now, not when the step was stored.
-        if let Some(refused) = self
-            .refuse_team_apply(
-                &request.tenant_id,
-                request.execution_id.0,
-                action,
-                &request.user_sub,
-            )
-            .await
-        {
-            return Some(Ok(refused.to_value()));
-        }
-        let answer = self
-            .host_action_now(
-                &request.tenant_id,
-                request.execution_id.0,
-                action,
-                &args,
-                &principal,
-            )
-            .await;
         Some(Ok(answer.to_value()))
     }
 
+    /// The workflow's own gated host action that `request` holds, and whether
+    /// it may run now. None for any other stored call.
+    async fn approved_step(
+        &self,
+        request: &crate::domain::tool_approval::ToolApprovalRequest,
+    ) -> Result<Option<ApprovedStep>, crate::domain::repository::RepositoryError> {
+        let action = HOST_ACTION_GATE_TOOLS
+            .iter()
+            .find(|(_, tool)| *tool == request.tool_name)
+            .map(|(action, _)| *action);
+        let (Some(action), Some(executions)) = (action, self.workflow_execution_repo.as_ref())
+        else {
+            return Ok(None);
+        };
+        let found = executions
+            .find_by_id_for_tenant(&request.tenant_id, request.execution_id)
+            .await?;
+        let own = found.filter(|run| {
+            run.initiating_user_sub.as_deref() == Some(request.user_sub.as_str())
+        });
+        let (Some(execution), Some(args)) = (own, request.arguments.as_object()) else {
+            return Ok(None);
+        };
+        Ok(Some(ApprovedStep {
+            action,
+            args: args.clone(),
+            principal: HostStatePrincipal::Attested {
+                principal: request.user_sub.clone(),
+                via: "workflow_run",
+                reference: request.execution_id.0.to_string(),
+            },
+            refused: self
+                .refuse_approved_step(request, action, args, &execution)
+                .await,
+        }))
+    }
+
+    /// The refusal of a step that was approved and may not run now, or `None`
+    /// when it may. A role is the person's now, not when the step was stored.
+    async fn refuse_approved_step(
+        &self,
+        request: &crate::domain::tool_approval::ToolApprovalRequest,
+        action: &str,
+        args: &serde_json::Map<String, Value>,
+        execution: &crate::domain::workflow::WorkflowExecution,
+    ) -> Option<HostActionAnswer> {
+        let (tenant, run) = (&request.tenant_id, request.execution_id);
+        if !request.is_team_host_admin_step()
+            && self
+                .is_team_host_admin_step(tenant, run, action, args)
+                .await
+        {
+            return Some(HostActionAnswer::refused(HOST_ADMIN_STEP_ASKS_A_MANAGER));
+        }
+        if let Some(refused) = self
+            .refuse_apply_by_origin(tenant, action, args, execution)
+            .await
+        {
+            return Some(refused);
+        }
+        if let Some(refused) = self.refuse_team_release(tenant, action, execution).await {
+            return Some(refused);
+        }
+        if action == "host_state_apply" && !args.contains_key(APPROVED_HOSTS) {
+            return Some(HostActionAnswer::refused(NO_HOSTS_KEPT));
+        }
+        self.refuse_team_apply(tenant, run.0, action, &request.user_sub)
+            .await
+    }
+
+    /// The outcome of an approved call whose node was replaced: a workflow's
+    /// own apply, from what each of its hosts recorded; the hosts with no
+    /// record are applied now if the step may still run, and an apply that
+    /// opened none starts now. Of any other call nothing is known. None when
+    /// the records could not be read: it is asked again.
+    pub(super) async fn take_up_host_apply(
+        &self,
+        request: &crate::domain::tool_approval::ToolApprovalRequest,
+    ) -> Option<Result<Value, String>> {
+        use crate::application::host_state_service::TakenUp;
+        use crate::application::tool_approval_service::OUTCOME_NOT_KNOWN;
+
+        let not_known = || Some(Err(OUTCOME_NOT_KNOWN.to_string()));
+        let step = match self.approved_step(request).await {
+            Ok(Some(step)) if step.action == "host_state_apply" => step,
+            Ok(_) => return not_known(),
+            Err(e) => {
+                tracing::warn!(approval_id = %request.id, error = %e, "The run of a lost call could not be read");
+                return None;
+            }
+        };
+        let Some(service) = self.host_state_service.as_ref() else {
+            return not_known();
+        };
+        let (tenant, run) = (&request.tenant_id, request.execution_id.0);
+        let (card, refused) = match approved_hosts(step.args.get(APPROVED_HOSTS)) {
+            Ok(card) => (card, step.refused),
+            Err(sentence) => (None, Some(HostActionAnswer::refused(sentence))),
+        };
+        let why = refused
+            .as_ref()
+            .map(|refused| refused.sentence.clone().unwrap_or_default());
+        let taken = service
+            .take_up(tenant, &step.principal, request.id.0, card.as_deref(), why)
+            .await;
+        let answer = match taken {
+            Ok(TakenUp::Run { run: told, stopped }) => {
+                let told = service.told(tenant, told).await;
+                let mut result = serde_json::to_value(&told).unwrap_or(Value::Null);
+                result["taken_up"] = json!(true);
+                let source = self
+                    .source_of_apply(tenant, run, &step.args, told.version)
+                    .await;
+                if let Some(source) = source {
+                    result["source"] = source;
+                }
+                match stopped {
+                    Some(why) => HostActionAnswer {
+                        ok: false,
+                        result,
+                        sentence: Some(told.summary.unwrap_or(why)),
+                    },
+                    None => host_state_answer(&told, result),
+                }
+            }
+            Ok(TakenUp::NotStarted) => match refused {
+                Some(refused) => refused,
+                None => {
+                    let approval = Some(request.id.0);
+                    self.host_action_now(
+                        tenant,
+                        run,
+                        step.action,
+                        &step.args,
+                        &step.principal,
+                        approval,
+                    )
+                    .await
+                }
+            },
+            Ok(TakenUp::NotKnown) => return not_known(),
+            Err(e) => {
+                tracing::warn!(approval_id = %request.id, error = %e, "A lost apply's records could not be read");
+                return None;
+            }
+        };
+        Some(Ok(answer.to_value()))
+    }
+
+    /// What the apply of `version` from a file of its run's tree records of
+    /// that file ([`tree_source`]); whether that apply registered it is not
+    /// known here. None for an apply that names no file, or once another
+    /// version is active.
+    async fn source_of_apply(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+        args: &serde_json::Map<String, Value>,
+        version: i32,
+    ) -> Option<Value> {
+        let path = args.get("path").and_then(Value::as_str)?;
+        let name = args.get("name").and_then(Value::as_str)?;
+        let service = self.host_state_service.as_ref()?;
+        let state = service.get(tenant, name).await.ok()?;
+        if state.version != version {
+            return None;
+        }
+        let (tree, bytes) = self.verified_run_tree_file(tenant, run, path).await.ok()?;
+        let mut source = tree_source(
+            &tree,
+            self.cut_of_run(tenant, run).await,
+            path,
+            &crate::domain::run_tree::sha256_hex(&bytes),
+            &HostStatePin::of(&state),
+            false,
+        );
+        source["registered"] = Value::Null;
+        Some(source)
+    }
+
     /// Run a host action of the run `run` at once: the gate, when it applies,
-    /// has passed.
+    /// has passed. `approval` is the approval it runs on, by which an apply's
+    /// rows are found again if this node is replaced.
     async fn host_action_now(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
@@ -1648,6 +1808,7 @@ impl ToolInvocationService {
         action: &str,
         args: &serde_json::Map<String, Value>,
         principal: &HostStatePrincipal,
+        approval: Option<uuid::Uuid>,
     ) -> HostActionAnswer {
         if self.host_state_service.is_none() {
             return HostActionAnswer::refused(NO_HOST_STATES);
@@ -1660,7 +1821,7 @@ impl ToolInvocationService {
         }
         if action != "edge_fleet_invoke" {
             return self
-                .placed_host_action(tenant, run, action, args, principal)
+                .placed_host_action(tenant, run, action, args, principal, approval)
                 .await;
         }
         // AEGIS ADR-162 D10 (zaru ITEM-818): the values the step's env names
@@ -1676,7 +1837,7 @@ impl ToolInvocationService {
             Err(sentence) => return HostActionAnswer::refused(sentence),
         };
         let answer = self
-            .placed_host_action(tenant, run, action, &args, principal)
+            .placed_host_action(tenant, run, action, &args, principal, approval)
             .await;
         super::edge_step_secrets::scrubbed(answer, &secrets)
     }
@@ -1737,6 +1898,7 @@ impl ToolInvocationService {
         action: &str,
         args: &serde_json::Map<String, Value>,
         principal: &HostStatePrincipal,
+        approval: Option<uuid::Uuid>,
     ) -> HostActionAnswer {
         let Some(service) = self.host_state_service.as_ref() else {
             return HostActionAnswer::refused(NO_HOST_STATES);
@@ -1754,7 +1916,9 @@ impl ToolInvocationService {
                     // holds.
                     if let Some(path) = args.get("path").and_then(Value::as_str) {
                         return self
-                            .host_state_apply_from_tree(tenant, run, name, path, args, principal)
+                            .host_state_apply_from_tree(
+                                tenant, run, name, path, args, principal, approval,
+                            )
                             .await;
                     }
                     if let Some(vars) = arg_json(args, "vars") {
@@ -1794,10 +1958,20 @@ impl ToolInvocationService {
                     Ok(card) => card.filter(|_| !plan),
                     Err(sentence) => return HostActionAnswer::refused(sentence),
                 };
-                match service
-                    .run_on(tenant, name, plan, principal, pin.as_ref(), card.as_deref())
-                    .await
-                {
+                let (pin, card) = (pin.as_ref(), card.as_deref());
+                let ran = match approval.filter(|_| !plan) {
+                    Some(approval) => {
+                        service
+                            .run_approved(tenant, name, principal, pin, card, approval)
+                            .await
+                    }
+                    None => {
+                        service
+                            .run_on(tenant, name, plan, principal, pin, card)
+                            .await
+                    }
+                };
+                match ran {
                     Ok(r) => {
                         let r = service.told(tenant, r).await;
                         host_state_answer(&r, serde_json::to_value(&r).unwrap_or(Value::Null))
@@ -1899,6 +2073,7 @@ impl ToolInvocationService {
     /// `aegis.host_state.update`'s validation (H3), then exactly that version
     /// applied by its digest (H4). The answer records the run's cut, its
     /// tree, the file and the version applied (H5).
+    #[allow(clippy::too_many_arguments)]
     async fn host_state_apply_from_tree(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
@@ -1907,6 +2082,7 @@ impl ToolInvocationService {
         path: &str,
         args: &serde_json::Map<String, Value>,
         principal: &HostStatePrincipal,
+        approval: Option<uuid::Uuid>,
     ) -> HostActionAnswer {
         let Some(service) = self.host_state_service.as_ref() else {
             return HostActionAnswer::refused(NO_HOST_STATES);
@@ -1949,10 +2125,20 @@ impl ToolInvocationService {
             &pin,
             registered,
         );
-        match service
-            .run_on(tenant, name, false, principal, Some(&pin), card.as_deref())
-            .await
-        {
+        let (pin, card) = (Some(&pin), card.as_deref());
+        let ran = match approval {
+            Some(approval) => {
+                service
+                    .run_approved(tenant, name, principal, pin, card, approval)
+                    .await
+            }
+            None => {
+                service
+                    .run_on(tenant, name, false, principal, pin, card)
+                    .await
+            }
+        };
+        match ran {
             Ok(r) => {
                 let r = service.told(tenant, r).await;
                 let mut result = serde_json::to_value(&r).unwrap_or(Value::Null);

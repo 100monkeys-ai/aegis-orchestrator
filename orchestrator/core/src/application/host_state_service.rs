@@ -42,6 +42,9 @@ mod apply_card;
 pub use apply_card::{ApplyCard, ApprovedHost, ApprovedSpoke};
 mod errors_told;
 mod facts_reads;
+mod taken_up;
+use taken_up::ApplyAs;
+pub use taken_up::TakenUp;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostStateError {
@@ -683,7 +686,7 @@ impl HostStateService {
     ) -> Result<HostStateRun, HostStateError> {
         if !check && self.handoff.is_some() {
             return self
-                .apply_split_pinned(tenant, name, principal, None, pin, card)
+                .apply_split_pinned(tenant, name, principal, ApplyAs::Call(None), pin, card)
                 .await;
         }
         let mut state = self.active(tenant, name, pin).await?;
@@ -902,19 +905,20 @@ impl HostStateService {
         principal: &HostStatePrincipal,
         key: Option<&str>,
     ) -> Result<HostStateRun, HostStateError> {
-        self.apply_split_pinned(tenant, name, principal, key, None, None)
+        self.apply_split_pinned(tenant, name, principal, ApplyAs::Call(key), None, None)
             .await
     }
 
     /// [`HostStateService::apply_split`] of exactly the version `pin` names
     /// when it names one (ADR-157 Update `host-state-from-the-cut-2026-12-22`,
-    /// H4), over only the hosts `card` names when the apply had one.
+    /// H4), over only the hosts `card` names when the apply had one. `this`
+    /// says which apply it is.
     async fn apply_split_pinned(
         &self,
         tenant: &TenantId,
         name: &str,
         principal: &HostStatePrincipal,
-        key: Option<&str>,
+        this: ApplyAs<'_>,
         pin: Option<&HostStatePin>,
         card: Option<&[ApprovedHost]>,
     ) -> Result<HostStateRun, HostStateError> {
@@ -931,7 +935,18 @@ impl HostStateService {
         skipped.extend(not_approved);
         let routes = self.routes_of(&targets);
         let members = h.store.live_member_hosts().await.map_err(unavailable)?;
-        let apply = apply_id(tenant, name, state.version, key);
+        // Of an approved apply: every host it is for, kept on each row, and,
+        // when it is taken up, those it still has to come to.
+        let (apply, planned, left) = match this {
+            ApplyAs::Call(key) => (apply_id(tenant, name, state.version, key), None, None),
+            ApplyAs::Approved(approved) => match approved.rest {
+                Some(rest) => (approved.id, Some(rest.planned), Some(rest.left)),
+                None => {
+                    let all = targets.iter().map(|t| t.id().to_string()).collect();
+                    (approved.id, Some(all), None)
+                }
+            },
+        };
         let who = principal_name(principal);
         self.check_platform_values(spec)?;
         let state_arg = spec.apply_state(&secrets, &self.platform);
@@ -948,6 +963,9 @@ impl HostStateService {
                 ResolvedHost::Daemon(id) => (id.to_string(), Some(*id)),
                 ResolvedHost::Spoke(s) => (s.id.to_string(), s.daemon),
             };
+            if left.as_ref().is_some_and(|left| !left.contains(&host)) {
+                continue;
+            }
             if hosts.iter().any(|r| !r.ok) {
                 skipped.push((host, "not applied: an earlier host did not apply".into()));
                 continue;
@@ -969,23 +987,27 @@ impl HostStateService {
                 });
                 continue;
             };
-            let row = h
-                .store
-                .open(
-                    &HostApply::new(
-                        apply,
-                        host.clone(),
-                        tenant.clone(),
-                        state.name.clone(),
-                        state.version,
-                        executor,
-                        who.clone(),
-                    ),
-                    enrolled.get(&target.edge()).copied(),
-                )
-                .await
-                .map_err(unavailable)?;
-            if row.status == HostApplyStatus::Applied {
+            let mut new = HostApply::new(
+                apply,
+                host.clone(),
+                tenant.clone(),
+                state.name.clone(),
+                state.version,
+                executor,
+                who.clone(),
+            );
+            let opened = match &planned {
+                Some(planned) => {
+                    new.planned = planned.clone();
+                    h.store.open_once(&new).await
+                }
+                None => {
+                    let since = enrolled.get(&target.edge()).copied();
+                    h.store.open(&new, since).await
+                }
+            };
+            let row = opened.map_err(unavailable)?;
+            if row.status.finished() {
                 hosts.push(host_run_of(&row));
                 continue;
             }
@@ -2154,6 +2176,17 @@ fn summarise(
     hosts: Vec<HostRun>,
     skipped: Vec<(String, String)>,
 ) -> HostStateRun {
+    summarise_as(&state.name, state.version, check, id, hosts, skipped)
+}
+
+fn summarise_as(
+    name: &str,
+    version: i32,
+    check: bool,
+    id: FleetCommandId,
+    hosts: Vec<HostRun>,
+    skipped: Vec<(String, String)>,
+) -> HostStateRun {
     let changed_hosts = hosts
         .iter()
         .filter(|h| {
@@ -2172,8 +2205,8 @@ fn summarise(
         .filter(|r| r.get("not_checked").is_some())
         .count();
     HostStateRun {
-        name: state.name.clone(),
-        version: state.version,
+        name: name.to_string(),
+        version,
         check,
         fleet_command_id: id.0.to_string(),
         hosts,
@@ -2192,6 +2225,7 @@ mod tests {
 
     mod card_tests;
     mod plan_tests;
+    mod taken_up_tests;
 
     #[test]
     fn an_attestation_travels_in_the_payload_with_no_user_token() {

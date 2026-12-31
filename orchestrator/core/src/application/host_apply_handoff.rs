@@ -77,6 +77,16 @@ pub fn apply_id(tenant: &TenantId, name: &str, version: i32, key: Option<&str>) 
     }
 }
 
+/// The id of the apply a person's approval `approval` runs. It names no
+/// version, so the member that takes the apply up finds its rows by the
+/// approval alone.
+pub fn approved_apply_id(approval: Uuid) -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("aegis:approved-host-state-apply:{approval}").as_bytes(),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HostApplyStatus {
@@ -130,6 +140,9 @@ pub struct HostApply {
     pub report: Option<Value>,
     pub error: Option<String>,
     pub attempts: i32,
+    /// Every host an approved apply began with, in order, by its id in the
+    /// run. Empty for any other apply.
+    pub planned: Vec<String>,
 }
 
 impl HostApply {
@@ -154,6 +167,7 @@ impl HostApply {
             report: None,
             error: None,
             attempts: 0,
+            planned: Vec::new(),
         }
     }
 }
@@ -175,6 +189,12 @@ pub trait HostApplyStore: Send + Sync {
         row: &HostApply,
         enrolled_at: Option<DateTime<Utc>>,
     ) -> anyhow::Result<HostApply>;
+    /// Open `row` of an approved apply: insert it if its (apply, host) has
+    /// none, and leave any other as it is, a failed one too. The row as it
+    /// now stands.
+    async fn open_once(&self, row: &HostApply) -> anyhow::Result<HostApply>;
+    /// Every row of an apply, in the order they were opened.
+    async fn rows_of(&self, apply_id: Uuid) -> anyhow::Result<Vec<HostApply>>;
     /// Take the pending row (apply, host) addressed to `executor`, for the
     /// lease: false when it is not pending for it.
     async fn claim(
@@ -284,6 +304,27 @@ impl HostApplyStore for InMemoryHostApplyStore {
         s.rows.push((row.clone(), None));
         s.opened.insert(key, Utc::now());
         Ok(row.clone())
+    }
+
+    async fn open_once(&self, row: &HostApply) -> anyhow::Result<HostApply> {
+        let mut s = self.inner.lock();
+        let have = s
+            .rows
+            .iter()
+            .find(|(r, _)| r.apply_id == row.apply_id && r.host == row.host);
+        if let Some((have, _)) = have {
+            return Ok(have.clone());
+        }
+        s.rows.push((row.clone(), None));
+        let key = (row.apply_id, row.host.clone());
+        s.opened.insert(key, Utc::now());
+        Ok(row.clone())
+    }
+
+    async fn rows_of(&self, apply_id: Uuid) -> anyhow::Result<Vec<HostApply>> {
+        let s = self.inner.lock();
+        let rows = s.rows.iter().map(|(r, _)| r);
+        Ok(rows.filter(|r| r.apply_id == apply_id).cloned().collect())
     }
 
     async fn claim(

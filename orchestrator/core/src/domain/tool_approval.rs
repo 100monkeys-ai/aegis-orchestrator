@@ -61,6 +61,19 @@ pub const PUBLISH_WARNED_TOOLS: [&str; 2] =
 pub const ENVIRONMENT_WARNED_TOOLS: [&str; 2] =
     ["aegis.environment.put", "aegis.environment.delete"];
 
+/// How long the node that runs an approved call holds it without saying so
+/// again. A call held no longer, with no outcome, is lost.
+pub const RUN_LEASE_SECONDS: i64 = 90;
+
+/// An allowed call that no node holds and that has no outcome.
+#[derive(Debug, Clone)]
+pub struct LostRun {
+    pub request: ToolApprovalRequest,
+    /// Whether a node had begun it: then it may have done its work. A queued
+    /// call no node began is simply run.
+    pub started: bool,
+}
+
 /// The card a run raises to the reviewers of the deploy environment one of
 /// its states names (Carbon Forge ADR-0217 D3.9). It is the platform's own
 /// question, never a tool a caller names.
@@ -743,7 +756,8 @@ pub trait ToolApprovalRepository: Send + Sync {
 
     /// Move a request from `pending` to `status`, atomically: `None` when it
     /// was not pending (already decided or expired), so two answers never
-    /// both win.
+    /// both win. A request moved to an approved status is held for the node
+    /// that decided it, for [`RUN_LEASE_SECONDS`] from `decided_at`.
     async fn decide_pending(
         &self,
         id: ToolApprovalId,
@@ -751,6 +765,32 @@ pub trait ToolApprovalRepository: Send + Sync {
         decided_by: Option<&str>,
         decided_at: DateTime<Utc>,
     ) -> Result<Option<ToolApprovalRequest>, RepositoryError>;
+
+    /// Hold the approved call `id` until `until`: said again and again by the
+    /// node that runs it. Nothing for a call with an outcome, or one no node
+    /// was ever recorded as running.
+    async fn hold_run(
+        &self,
+        id: ToolApprovalId,
+        until: DateTime<Utc>,
+    ) -> Result<(), RepositoryError>;
+
+    /// Leave the allowed call `id`, which no node has begun, for the first
+    /// member that looks for one after `from`.
+    async fn queue_run(
+        &self,
+        id: ToolApprovalId,
+        from: DateTime<Utc>,
+    ) -> Result<(), RepositoryError>;
+
+    /// Take up a call whose hold passed before `now` with no outcome
+    /// recorded, holding it until `until`: atomically, so one member takes
+    /// it. None when there is none.
+    async fn take_lost_run(
+        &self,
+        now: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Option<LostRun>, RepositoryError>;
 
     /// Record what the call returned, or why it failed.
     async fn record_outcome(

@@ -10,6 +10,7 @@
 use super::*;
 
 mod host_state_card;
+mod taken_up_steps;
 mod unlanded_runs;
 
 use crate::application::edge::dispatch_to_edge::{DispatchRequest, DispatchToEdgeService};
@@ -333,6 +334,16 @@ fn world_with(
     own: Option<NodeId>,
     approvals: Option<Arc<crate::application::tool_approval_service::ToolApprovalService>>,
 ) -> World {
+    world_splitting(own, approvals, None)
+}
+
+/// [`world_with`], on a node that splits its applies by host over `applies`
+/// when given.
+fn world_splitting(
+    own: Option<NodeId>,
+    approvals: Option<Arc<crate::application::tool_approval_service::ToolApprovalService>>,
+    applies: Option<Arc<crate::application::host_apply_handoff::InMemoryHostApplyStore>>,
+) -> World {
     let edges = Arc::new(Edges::default());
     let groups = Arc::new(Groups::default());
     let spokes = Arc::new(InMemorySpokeRepository::default());
@@ -367,6 +378,10 @@ fn world_with(
         dispatcher,
         Some(secrets),
     );
+    let host_states = match applies {
+        Some(applies) => host_states.with_handoff(applies, NodeId::new()),
+        None => host_states,
+    };
     let host_states = Arc::new(match own {
         Some(node) => host_states.with_own_host(node),
         None => host_states,
