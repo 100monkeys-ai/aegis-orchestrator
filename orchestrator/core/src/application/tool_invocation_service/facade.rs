@@ -2720,16 +2720,17 @@ impl ToolInvocationService {
         {
             // The tenant the apply acts in, resolved as its handler does.
             let tenant = Self::enforce_tenant_arg(&mut args.clone(), tenant_scope)?;
-            // In a team a provider state's apply is its owner's or an
-            // admin's (DEC-159 c3), so nobody else is asked about one. A
-            // machine's waits for one of them.
-            if tool_name == super::provider_states::PROVIDER_STATE_APPLY
-                && tenant_scope.workload.is_none()
-            {
-                if let Some(sentence) = self
-                    .refuse_team_state_change(&tenant, caller_identity.map(|id| id.sub.as_str()))
-                    .await
-                {
+            // In a team a saved state's apply is its owner's or an admin's
+            // (ADR-111 clause 8, DEC-159 c3), so nobody else is asked about
+            // one. A machine's waits for one of them.
+            if tenant_scope.workload.is_none() {
+                let person = caller_identity.map(|id| id.sub.as_str());
+                let refused = if tool_name == super::provider_states::PROVIDER_STATE_APPLY {
+                    self.refuse_team_state_change(&tenant, person).await
+                } else {
+                    self.refuse_team_host_state_change(&tenant, person).await
+                };
+                if let Some(sentence) = refused {
                     self.publish_invocation_failed(
                         invocation_id,
                         execution_id,

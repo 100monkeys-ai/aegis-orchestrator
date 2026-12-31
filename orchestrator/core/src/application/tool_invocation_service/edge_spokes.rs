@@ -501,23 +501,13 @@ impl ToolInvocationService {
     /// Whether this call is one of a machine's that a manager of the team
     /// said yes to (ADR-164 W9). A machine's call of a tool that waits at
     /// the approval gate takes no standing allow: it is past the gate only
-    /// once a person who is then a manager of the team answers its card.
-    /// The exception is a run whose version declares the tool unattended:
-    /// no card was raised for it, so it is not one.
-    async fn a_manager_answered_edge_change(
-        &self,
-        tool_name: &str,
-        execution_id: crate::domain::execution::ExecutionId,
-        tenant: &TenantId,
-        scope: &TenantScope,
-    ) -> bool {
-        use crate::domain::workflow::StepApproval;
-        if scope.workload.is_none() || !self.tool_router.requires_approval(tool_name) {
-            return false;
-        }
-        self.run_approval_of_agent_call(tenant, execution_id, tool_name)
-            .await
-            .is_none_or(|run| run.approval != StepApproval::Unattended)
+    /// once a person who is then a manager of the team answers its card,
+    /// and the run of the call on their answer says so. A call the gate let
+    /// through unattended raised no card, so it is not one.
+    fn a_manager_answered_edge_change(&self, tool_name: &str, scope: &TenantScope) -> bool {
+        scope.workload.is_some()
+            && scope.card_answered
+            && self.tool_router.requires_approval(tool_name)
     }
 
     /// ADR-111 clause 8 (aegis-architecture ITEM-303): in a team's
@@ -527,15 +517,11 @@ impl ToolInvocationService {
     async fn may_change_edges_in(
         &self,
         tool_name: &str,
-        execution_id: crate::domain::execution::ExecutionId,
         caller: Option<&UserIdentity>,
         tenant: &TenantId,
         scope: &TenantScope,
     ) -> Result<(), String> {
-        if self
-            .a_manager_answered_edge_change(tool_name, execution_id, tenant, scope)
-            .await
-        {
+        if self.a_manager_answered_edge_change(tool_name, scope) {
             return Ok(());
         }
         self.held_to_managers(
@@ -581,7 +567,7 @@ impl ToolInvocationService {
                 .ok_or_else(|| NO_HOST_STATES.to_string())
         };
         if changes_the_edge_estate(tool_name) {
-            self.may_change_edges_in(tool_name, execution_id, caller_identity, tenant, scope)
+            self.may_change_edges_in(tool_name, caller_identity, tenant, scope)
                 .await?;
         }
         match tool_name {

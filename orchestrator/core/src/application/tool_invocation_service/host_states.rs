@@ -86,6 +86,9 @@ fn view(s: &crate::domain::host_state::HostState) -> Value {
 pub(super) const SAVED_STATE_APPLIES: [&str; 2] =
     ["aegis.host_state.apply", "aegis.provider_state.apply"];
 
+/// The tool a host state's apply waits at the approval gate as.
+pub(super) const HOST_STATE_APPLY: &str = "aegis.host_state.apply";
+
 /// The version an apply's card showed, by its number and its manifest's
 /// digest; none for a call that carries none.
 pub(super) fn approved_pin(args: &Value) -> Option<HostStatePin> {
@@ -499,23 +502,13 @@ impl ToolInvocationService {
     /// Whether this call is one of a machine's that a manager of the team
     /// said yes to (ADR-164 W9). A machine's call of a tool that waits at
     /// the approval gate takes no standing allow: it is past the gate only
-    /// once a person who is then a manager of the team answers its card.
-    /// The exception is a run whose version declares the tool unattended:
-    /// no card was raised for it, so it is not one.
-    async fn a_manager_answered_host_state_change(
-        &self,
-        tool_name: &str,
-        execution_id: crate::domain::execution::ExecutionId,
-        tenant: &crate::domain::shared_kernel::TenantId,
-        scope: &TenantScope,
-    ) -> bool {
-        use crate::domain::workflow::StepApproval;
-        if scope.workload.is_none() || !self.tool_router.requires_approval(tool_name) {
-            return false;
-        }
-        self.run_approval_of_agent_call(tenant, execution_id, tool_name)
-            .await
-            .is_none_or(|run| run.approval != StepApproval::Unattended)
+    /// once a person who is then a manager of the team answers its card,
+    /// and the run of the call on their answer says so. A call the gate let
+    /// through unattended raised no card, so it is not one.
+    fn a_manager_answered_host_state_change(&self, tool_name: &str, scope: &TenantScope) -> bool {
+        scope.workload.is_some()
+            && scope.card_answered
+            && self.tool_router.requires_approval(tool_name)
     }
 
     /// ADR-111 clause 8 (aegis-architecture ITEM-312): in a team's
@@ -525,16 +518,11 @@ impl ToolInvocationService {
     async fn may_change_host_states_in(
         &self,
         tool_name: &str,
-        execution_id: crate::domain::execution::ExecutionId,
         caller: Option<&UserIdentity>,
         tenant: &crate::domain::shared_kernel::TenantId,
         scope: &TenantScope,
     ) -> Result<(), String> {
-        if !tenant.is_team()
-            || self
-                .a_manager_answered_host_state_change(tool_name, execution_id, tenant, scope)
-                .await
-        {
+        if !tenant.is_team() || self.a_manager_answered_host_state_change(tool_name, scope) {
             return Ok(());
         }
         self.held_to_managers(
@@ -560,7 +548,7 @@ impl ToolInvocationService {
             return Ok(json!({ "valid": problems.is_empty(), "problems": problems }));
         }
         if changes_host_states(tool_name) {
-            self.may_change_host_states_in(tool_name, execution_id, caller_identity, tenant, scope)
+            self.may_change_host_states_in(tool_name, caller_identity, tenant, scope)
                 .await?;
         }
         let service = self
@@ -1295,6 +1283,96 @@ impl ToolInvocationService {
         }
     }
 
+    /// The refusal of a change to `tenant`'s host states by `person`
+    /// (ADR-111 clause 8): in a team's workspace they are its active owner's
+    /// or admins'. A call that names no one is refused. `None` when it may go
+    /// on; a personal workspace is its own person's.
+    pub(super) async fn refuse_team_host_state_change(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        person: Option<&str>,
+    ) -> Option<&'static str> {
+        self.held_to_managers(tenant, person, TEAM_HOST_STATE_CHANGE_REFUSED)
+            .await
+            .err()
+    }
+
+    /// Whether `pin` is the active version of the host state that `args`
+    /// name, stored by a person who is an active owner or admin of the team
+    /// `tenant`. What cannot be read is not, and neither is a version that no
+    /// person stored.
+    pub(super) async fn a_manager_stored_host_state(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        args: &Value,
+        pin: Option<HostStatePin>,
+    ) -> bool {
+        let (Some(service), Some(name), Some(pin)) = (
+            self.host_state_service.as_ref(),
+            args.get("name").and_then(Value::as_str),
+            pin,
+        ) else {
+            return false;
+        };
+        let Ok(state) = service.get(tenant, name).await else {
+            return false;
+        };
+        if pin != HostStatePin::of(&state) {
+            return false;
+        }
+        crate::application::registration_authority::authority_in(
+            self.team_repo.as_deref(),
+            self.membership_repo.as_deref(),
+            &state.created_by,
+            tenant,
+        )
+        .await
+        .unwrap_or(false)
+    }
+
+    /// `run`, how the run's workflow version decides its step, held in a
+    /// team's workspace to who stored the version of the host state the step
+    /// applies, or the one a step with `vars` starts from, as its card
+    /// `shown` carries it: the step goes on unattended for a version of an
+    /// active owner's or admin's, and asks for any other. A step that names
+    /// its tree's file applies no stored version and is decided as before.
+    async fn step_held_to_who_stored_it(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        action: &str,
+        args: &serde_json::Map<String, Value>,
+        shown: &Value,
+        run: crate::application::tool_approval_service::RunApproval,
+    ) -> crate::application::tool_approval_service::RunApproval {
+        use crate::domain::workflow::StepApproval;
+        if action != "host_state_apply"
+            || run.approval != StepApproval::Unattended
+            || !tenant.is_team()
+            || args.get("path").and_then(Value::as_str).is_some()
+        {
+            return run;
+        }
+        let pin = if args.contains_key("path") || args.contains_key("vars") {
+            shown
+                .get(APPROVED_FROM)
+                .and_then(|from| serde_json::from_value::<HostStatePin>(from.clone()).ok())
+        } else {
+            approved_pin(shown)
+        };
+        if self.a_manager_stored_host_state(tenant, shown, pin).await {
+            return run;
+        }
+        tracing::info!(
+            tenant_id = %tenant.as_str(),
+            workflow_id = %run.workflow_id,
+            "An unattended host state apply asks: its version is not known to be an owner's or an admin's"
+        );
+        crate::application::tool_approval_service::RunApproval {
+            approval: StepApproval::Ask,
+            ..run
+        }
+    }
+
     /// ADR-111 clause 8: in a team's workspace a step applying a host state
     /// is the owner's or an admin's, as the tool is. The refusal of a run of
     /// anyone else's, or `None` when it may go on. A workload's run has no
@@ -1403,7 +1481,14 @@ impl ToolInvocationService {
                         contract: self.tool_router.approval_contract(tool),
                         profile_bounds: &[],
                         run_approval: Some(
-                            self.run_approval_of_step(tenant, execution, tool).await,
+                            self.step_held_to_who_stored_it(
+                                tenant,
+                                action,
+                                args,
+                                &arguments,
+                                self.run_approval_of_step(tenant, execution, tool).await,
+                            )
+                            .await,
                         ),
                     })
                     .await

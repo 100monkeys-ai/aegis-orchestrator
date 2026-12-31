@@ -230,11 +230,11 @@ impl ToolInvocationService {
     }
 
     /// `run`, how a run's workflow version decides its call of `tool`, held
-    /// for a provider state's apply in a team to who stored the version of
-    /// the state that `args` names and who wrote the team's registration it
-    /// goes through last: it goes on unattended when each is an active owner
-    /// or admin of the team, and asks when one is anyone else or cannot be
-    /// told.
+    /// for a saved state's apply in a team to who stored the version of the
+    /// state that `args` names and, for a provider state, who wrote the
+    /// team's registration it goes through last: it goes on unattended when
+    /// each is an active owner or admin of the team, and asks when one is
+    /// anyone else or cannot be told.
     pub(super) async fn held_to_who_stored_it(
         &self,
         tenant: &TenantId,
@@ -243,17 +243,25 @@ impl ToolInvocationService {
         run: RunApproval,
     ) -> RunApproval {
         use crate::domain::workflow::StepApproval;
-        if tool != PROVIDER_STATE_APPLY
-            || run.approval != StepApproval::Unattended
-            || !tenant.is_team()
-            || self.a_manager_stored(tenant, args).await
-        {
+        if run.approval != StepApproval::Unattended || !tenant.is_team() {
+            return run;
+        }
+        let by_a_manager = match tool {
+            PROVIDER_STATE_APPLY => self.a_manager_stored(tenant, args).await,
+            super::host_states::HOST_STATE_APPLY => {
+                let pin = super::host_states::approved_pin(args);
+                self.a_manager_stored_host_state(tenant, args, pin).await
+            }
+            _ => true,
+        };
+        if by_a_manager {
             return run;
         }
         tracing::info!(
             tenant_id = %tenant.as_str(),
             workflow_id = %run.workflow_id,
-            "An unattended provider state apply asks: its version or its registration is not known to be an owner's or an admin's"
+            tool,
+            "An unattended apply asks: its version or its registration is not known to be an owner's or an admin's"
         );
         RunApproval {
             approval: StepApproval::Ask,
@@ -306,7 +314,7 @@ impl ToolInvocationService {
     }
 
     /// [`Self::run_approval_of_agent_call`], with `args` read for the version
-    /// of a provider state the call applies. The run is one of `tenant`, the
+    /// of a saved state the call applies. The run is one of `tenant`, the
     /// call's session's; the state is the tenant's that `args` names, where
     /// they name one, as its apply is.
     pub(super) async fn approval_of_agent_call(
