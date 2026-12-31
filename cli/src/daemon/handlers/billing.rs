@@ -4324,7 +4324,7 @@ async fn handle_subscription_ended(
         .and_then(|m| m.get("user_sub"))
         .and_then(|v| v.as_str());
 
-    let Some(sub) = resolve_subscription_for_webhook_with(
+    let Some(mut sub) = resolve_subscription_for_webhook_with(
         events.event_bus,
         events.rows,
         user_sub,
@@ -4347,6 +4347,11 @@ async fn handle_subscription_ended(
         return events.follows.follow(&sub.tenant_id, &sub.tier).await;
     }
 
+    // The stored customer can be out of date; the one the event names is the
+    // one that is asked, and the one stored with what it still holds.
+    if !customer_id.is_empty() {
+        sub.stripe_customer_id = customer_id.to_string();
+    }
     // Down to what the person still pays for at Stripe, or to Free.
     let other = held_beside(events.stripe, &sub.stripe_customer_id, subscription_id).await?;
     // Before the end is stored: after it the row no longer says that a payment

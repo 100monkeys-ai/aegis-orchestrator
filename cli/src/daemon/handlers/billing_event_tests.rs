@@ -462,6 +462,33 @@ async fn an_end_is_stored_when_stripe_no_longer_has_the_customer() {
     }
 }
 
+/// The stored customer is out of date, and the one the event names still holds
+/// another subscription. The person keeps that plan, and the row names the
+/// customer who holds it (aa ITEM-483).
+#[tokio::test]
+async fn what_is_left_is_asked_of_the_customer_the_event_names() {
+    use SubscriptionStatus::Active;
+    let core = Core::keeping("sub_1", TenantTier::Pro, Active).await;
+    let named = json!({"customer": "cus_2"});
+    core.stripe
+        .answers(READ, Answer::ok(with(pro("canceled"), named.clone())))
+        .answers(LIST, Answer::ok(list(vec![with(business(), named)])));
+
+    core.receives(DELETED).await.expect("finished");
+
+    let calls = core.stripe.received();
+    let asked: Vec<_> = calls
+        .iter()
+        .filter(|call| call.call == LIST)
+        .map(|call| call.sent["customer"].as_str())
+        .collect();
+    assert_eq!(asked, ["cus_2"]);
+    let kept = plan("sub_2", TenantTier::Business, Active);
+    assert_eq!(core.plan().await, kept);
+    let row = core.row().await.expect("the row");
+    assert_eq!(row.stripe_customer_id, "cus_2");
+}
+
 /// Stripe does not know the subscription of its own event: a key of another
 /// account does that too. The plan is kept, operators are told, and the event
 /// is not asked for again.
