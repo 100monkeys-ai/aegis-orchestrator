@@ -22,7 +22,9 @@
 //! [`MIGRATION_WAIT`] (five minutes), and then stops with
 //! [`MigrationError::Busy`], having applied nothing. Because all the
 //! migrations run in one transaction, none may hold a statement PostgreSQL
-//! refuses inside one ([`refused_in_a_transaction`]).
+//! refuses inside one ([`refused_in_a_transaction`]). An index on a table that
+//! is written to all the time is therefore built after the start
+//! ([`super::later_indexes`]).
 //!
 //! Migration 1 drops the core tables before it creates them. It is applied,
 //! so its text cannot change: sqlx compares each applied migration's checksum

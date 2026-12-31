@@ -996,8 +996,8 @@ impl ExecutionRepository for PostgresExecutionRepository {
     /// The columns a list shows: of the input the beginning of its intent,
     /// and only where asked; of the iterations their recorded number. A
     /// workflow's executions are those whose input names one of its runs (the
-    /// column `workflow_execution_id` is never written), by migration 176's
-    /// index.
+    /// column `workflow_execution_id` is never written). The daemon builds the
+    /// index for it after its start (`later_indexes`).
     async fn list_rows(
         &self,
         of: &ExecutionsOf,

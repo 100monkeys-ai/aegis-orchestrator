@@ -1605,6 +1605,21 @@ impl AgentManifest {
         Ok(())
     }
 
+    /// Each JSON Schema of the manifest, with the field it stands in: the
+    /// input's, and those of the validation steps.
+    pub fn schemas(&self) -> impl Iterator<Item = (&'static str, &serde_json::Value)> {
+        let input = self.spec.input_schema.iter();
+        let steps = self.spec.execution.iter();
+        let steps = steps.flat_map(|e| [&e.validation, &e.tool_validation]);
+        let output = steps.flatten().flatten().filter_map(|step| match step {
+            ValidatorSpec::JsonSchema { schema, .. } => Some(schema),
+            _ => None,
+        });
+        input
+            .map(|schema| ("spec.input_schema", schema))
+            .chain(output.map(|schema| ("spec.execution", schema)))
+    }
+
     /// [`Self::validate`], then each declared volume held to
     /// [`VolumeSpec::admission`] for the tenant the manifest is deployed in
     /// (zaru ITEM-1521): a deploy or an update refuses the volume an
@@ -1620,17 +1635,7 @@ impl AgentManifest {
         // outside itself is refused when it is written, never stored.
         // So is one whose check would take too much work (ITEM-534), here and
         // in a validation step.
-        let input = self.spec.input_schema.iter();
-        let steps = self.spec.execution.iter();
-        let steps = steps.flat_map(|e| [&e.validation, &e.tool_validation]);
-        let output = steps.flatten().flatten().filter_map(|step| match step {
-            ValidatorSpec::JsonSchema { schema, .. } => Some(schema),
-            _ => None,
-        });
-        for (field, schema) in input
-            .map(|schema| ("spec.input_schema", schema))
-            .chain(output.map(|schema| ("spec.execution", schema)))
-        {
+        for (field, schema) in self.schemas() {
             if let Some(refusal) = crate::domain::schema_reference::schema_refusal(field, schema) {
                 return Err(refusal);
             }

@@ -6553,6 +6553,18 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     info!(address = %addr, "Daemon listening");
 
+    // Work on what is stored that no start waits for: each on its own, since
+    // a build may wait long for transactions that began before it.
+    if let Some(pool) = db_pool.clone() {
+        let indexes = pool.clone();
+        tokio::spawn(async move {
+            crate::daemon::later_indexes::build_after_start(&indexes).await;
+        });
+        tokio::spawn(async move {
+            crate::daemon::stored_schemas::look_after_start(&pool).await;
+        });
+    }
+
     // ADR-152 D5.9: a cluster node drains. The HTTP listener is closed, so
     // readiness fails and no request reaches it; the membership says
     // draining; no new execution starts here; the runs it supervises get

@@ -50,6 +50,7 @@ pub mod edge_step_env;
 pub mod handlers;
 #[cfg(unix)]
 pub mod install;
+pub mod later_indexes;
 pub(crate) mod log_sanitize;
 pub mod migrations;
 pub mod one_shot_tries_kept;
@@ -65,6 +66,9 @@ pub mod seal_client;
 pub mod server;
 pub(crate) mod state;
 pub(crate) mod stop;
+pub mod stored_schemas;
+#[cfg(test)]
+mod stored_schemas_tests;
 pub(crate) mod temporal_helpers;
 #[cfg(test)]
 pub(crate) mod test_log_capture;
