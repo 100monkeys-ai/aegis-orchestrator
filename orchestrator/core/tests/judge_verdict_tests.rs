@@ -1215,8 +1215,8 @@ async fn a_judge_that_names_them_is_given_the_exit_code_stderr_and_refused_tools
     }
 }
 
-/// A judge whose `input_schema` does not name them is not sent them: a schema
-/// that allows no other property would refuse its start.
+/// A judge whose `input_schema` does not name them is not sent them: a long
+/// stderr it did not ask for could put its input past its model's limit.
 #[tokio::test]
 async fn a_judge_that_does_not_name_them_is_not_sent_the_exit_code_or_stderr() {
     let [semantic, multi] = inputs_of_a_failed_try(serde_json::json!({

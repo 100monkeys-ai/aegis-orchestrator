@@ -521,8 +521,9 @@ pub(crate) fn judges_own_verdicts(consensus: &MultiJudgeConsensus) -> serde_json
 }
 
 /// `input` with each of `fields` that the judge's `input_schema` names among
-/// its properties. A field it does not name is left out: a schema that allows
-/// no other property would refuse the judge's start.
+/// its properties. A field it does not name is left out: each is sent whole,
+/// `stderr` at any length, and an input larger than the judge's model holds
+/// runs no judge, so a judge that did not ask is not put past its limit.
 fn with_fields_the_judge_names<const N: usize>(
     mut input: serde_json::Value,
     input_schema: Option<&serde_json::Value>,
