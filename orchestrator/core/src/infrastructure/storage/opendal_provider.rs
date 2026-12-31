@@ -12,8 +12,8 @@
 //! - **Purpose:** Implements internal responsibilities for opendal
 
 use crate::domain::storage::{
-    volume_file_mode, DirEntry, FileAttributes, FileHandle, FileType, OpenMode, StorageError,
-    StorageProvider, EXECUTABLE_FILE_MODE, REGULAR_FILE_MODE,
+    check_plain_storage_path, volume_file_mode, DirEntry, FileAttributes, FileHandle, FileType,
+    OpenMode, StorageError, StorageProvider, EXECUTABLE_FILE_MODE, REGULAR_FILE_MODE,
 };
 use async_trait::async_trait;
 use opendal::Operator;
@@ -71,6 +71,22 @@ impl OpenDalStorageProvider {
     }
 }
 
+/// Refuse a path that OpenDAL would read as another one. Beside what no
+/// provider takes ([`check_plain_storage_path`]), that is a path with
+/// whitespace at either end: `opendal::raw::normalize_path` trims it, so
+/// `v/a ` would be the object `v/a`, and `v/ ` the whole of `v/`. Every
+/// operation that takes a path asks this first; a [`FileHandle`] holds a
+/// path that passed it.
+fn check_object_path(path: &str) -> Result<(), StorageError> {
+    check_plain_storage_path(path)?;
+    if path.trim() != path {
+        return Err(StorageError::InvalidPath(format!(
+            "{path:?} begins or ends with whitespace, which this storage does not keep in a name"
+        )));
+    }
+    Ok(())
+}
+
 /// The mode an object's user metadata keeps, as one of git's two; 0644 when
 /// it keeps none (an object written before, or by a service that keeps no
 /// user metadata).
@@ -98,7 +114,7 @@ impl From<opendal::Error> for StorageError {
 #[async_trait]
 impl StorageProvider for OpenDalStorageProvider {
     async fn create_directory(&self, path: &str) -> Result<(), StorageError> {
-        crate::domain::storage::check_plain_storage_path(path)?;
+        check_object_path(path)?;
         let path = if !path.ends_with('/') {
             format!("{path}/")
         } else {
@@ -120,13 +136,12 @@ impl StorageProvider for OpenDalStorageProvider {
     /// deprecation is an error under CI's `-D warnings`.
     ///
     /// The operator's own root is not a directory to delete: a path OpenDAL
-    /// reads as it (`/`, an empty path, slashes only, any of these with
-    /// whitespace around it) is refused with [`StorageError::InvalidPath`],
-    /// as the other providers refuse theirs.
+    /// reads as it (`/`, an empty path, slashes only) is refused with
+    /// [`StorageError::InvalidPath`], as the other providers refuse theirs.
     async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
-        crate::domain::storage::check_plain_storage_path(path)?;
+        check_object_path(path)?;
         // The root holds every volume. OpenDAL's own reading of the path is
-        // asked, since it also trims whitespace.
+        // asked, since it also drops repeated slashes.
         if opendal::raw::normalize_path(path) == "/" {
             return Err(StorageError::InvalidPath(
                 "The storage root is not deleted".to_string(),
@@ -156,7 +171,7 @@ impl StorageProvider for OpenDalStorageProvider {
     // --- POSIX File Operations (ADR-036) ---
 
     async fn open_file(&self, path: &str, _mode: OpenMode) -> Result<FileHandle, StorageError> {
-        crate::domain::storage::check_plain_storage_path(path)?;
+        check_object_path(path)?;
         // OpenDAL doesn't keep a persistent remote file session open across all APIs.
         // We encode the path into the FileHandle.
         let path_bytes = path.as_bytes().to_vec();
@@ -208,7 +223,7 @@ impl StorageProvider for OpenDalStorageProvider {
     }
 
     async fn stat(&self, path: &str) -> Result<FileAttributes, StorageError> {
-        crate::domain::storage::check_plain_storage_path(path)?;
+        check_object_path(path)?;
         let meta = self.operator.stat(path).await?;
 
         let file_type = match meta.mode() {
@@ -247,7 +262,7 @@ impl StorageProvider for OpenDalStorageProvider {
     }
 
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
-        crate::domain::storage::check_plain_storage_path(path)?;
+        check_object_path(path)?;
         let entries = self.operator.list(path).await?;
         let mut result = Vec::new();
         for entry in entries {
@@ -265,7 +280,7 @@ impl StorageProvider for OpenDalStorageProvider {
     }
 
     async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
-        crate::domain::storage::check_plain_storage_path(path)?;
+        check_object_path(path)?;
         self.write_whole(path, Vec::new(), mode).await?;
         let path_bytes = path.as_bytes().to_vec();
         Ok(FileHandle(path_bytes))
@@ -278,23 +293,23 @@ impl StorageProvider for OpenDalStorageProvider {
         mode: u32,
         bytes: bytes::Bytes,
     ) -> Result<(), StorageError> {
-        crate::domain::storage::check_plain_storage_path(path)?;
+        check_object_path(path)?;
         self.write_whole(path, bytes.to_vec(), mode).await
     }
 
     async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
-        crate::domain::storage::check_plain_storage_path(path)?;
+        check_object_path(path)?;
         self.operator.delete(path).await.map_err(Into::into)
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
-        crate::domain::storage::check_plain_storage_path(from)?;
-        crate::domain::storage::check_plain_storage_path(to)?;
+        check_object_path(from)?;
+        check_object_path(to)?;
         self.operator.rename(from, to).await.map_err(Into::into)
     }
 
     async fn truncate(&self, path: &str, size: u64) -> Result<(), StorageError> {
-        crate::domain::storage::check_plain_storage_path(path)?;
+        check_object_path(path)?;
         // An object is written whole: read it, cut or zero-extend it, and
         // write it back.
         let mut content = self.operator.read(path).await?.to_vec();
@@ -307,7 +322,7 @@ impl StorageProvider for OpenDalStorageProvider {
     }
 
     async fn set_mode(&self, path: &str, mode: u32) -> Result<(), StorageError> {
-        crate::domain::storage::check_plain_storage_path(path)?;
+        check_object_path(path)?;
         // An object's user metadata is written with it: the object is
         // written again whole, its bytes as they were, with the new mode.
         let meta = self.operator.stat(path).await?;
@@ -523,6 +538,94 @@ mod tests {
             .stat("/volume/kept.txt")
             .await
             .expect("the file in memory is still there");
+    }
+
+    /// OpenDAL trims whitespace at both ends of a path, so such a path would
+    /// name another object than the one asked for: every operation refuses
+    /// it, and the object it would have reached stays as it was
+    /// (aegis-architecture ITEM-664).
+    #[tokio::test]
+    async fn a_path_with_whitespace_at_its_ends_is_refused() {
+        fn refused<T: std::fmt::Debug>(what: &str, path: &str, answer: Result<T, StorageError>) {
+            assert!(
+                matches!(answer, Err(StorageError::InvalidPath(_))),
+                "{what} of {path:?}: {answer:?}"
+            );
+        }
+
+        let (tmp, provider) = scratch();
+        let root = tmp.path();
+        place(root, "v/a", "kept");
+
+        // A no-break space and an ideographic space are trimmed like a space.
+        for path in ["/v/a ", " /v/a", " v/a", "/v/a\u{a0}", "/v/a\u{3000}"] {
+            let bytes = bytes::Bytes::from_static(b"other");
+            refused(
+                "write_new_file",
+                path,
+                provider.write_new_file(path, 0o644, bytes).await,
+            );
+            refused(
+                "create_file",
+                path,
+                provider.create_file(path, 0o644).await.map(|_| ()),
+            );
+            refused(
+                "open_file",
+                path,
+                provider
+                    .open_file(path, OpenMode::ReadOnly)
+                    .await
+                    .map(|_| ()),
+            );
+            refused("stat", path, provider.stat(path).await.map(|_| ()));
+            refused("readdir", path, provider.readdir(path).await.map(|_| ()));
+            refused("truncate", path, provider.truncate(path, 0).await);
+            refused("set_mode", path, provider.set_mode(path, 0o755).await);
+            refused("rename from", path, provider.rename(path, "/v/b").await);
+            refused("rename to", path, provider.rename("/v/a", path).await);
+            refused("delete_file", path, provider.delete_file(path).await);
+            refused(
+                "create_directory",
+                path,
+                provider.create_directory(path).await,
+            );
+            refused(
+                "delete_directory",
+                path,
+                provider.delete_directory(path).await,
+            );
+        }
+        // A folder named with one space is not the folder it lies in.
+        refused(
+            "delete_directory",
+            "/v/ ",
+            provider.delete_directory("/v/ ").await,
+        );
+
+        assert_eq!(
+            std::fs::read(root.join("v/a")).expect("/v/a is still there"),
+            b"kept"
+        );
+        assert!(!root.join("v/b").exists(), "nothing was renamed");
+    }
+
+    /// Whitespace elsewhere in a path is part of a name and is kept.
+    #[tokio::test]
+    async fn whitespace_inside_a_path_is_kept() {
+        let (tmp, provider) = scratch();
+        let root = tmp.path();
+
+        for path in ["/v/a b", "/v/ c", "/v/d /e"] {
+            provider
+                .write_new_file(path, 0o644, bytes::Bytes::from_static(b"x"))
+                .await
+                .unwrap_or_else(|e| panic!("write_new_file({path:?}) failed: {e}"));
+            assert!(
+                root.join(path.trim_start_matches('/')).is_file(),
+                "{path:?} must be on disk under its own name"
+            );
+        }
     }
 
     /// `create_directory` appends a trailing slash and `delete_directory` does
