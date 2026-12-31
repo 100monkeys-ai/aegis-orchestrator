@@ -51,7 +51,7 @@ EXPOSE 8088 50051
 # (CONTAINER_RUNTIME_GID=<host-gid>) so the container's group aligns with the host's.
 ARG CONTAINER_RUNTIME_GID=989
 # /app/platform/temporal-worker is where the temporal worker's certificate
-# volume mounts, as in docker/Dockerfile: an empty volume takes its owner from
+# volume mounts: an empty volume takes its owner from
 # this folder, so the runtime (uid 10000) can write there. The entrypoint
 # mends a volume that already has another owner.
 RUN groupadd -g ${CONTAINER_RUNTIME_GID} container-runtime || true && \

@@ -81,14 +81,19 @@ scripts/docker-build-local.sh docker
 
 ### Manual builds
 
+The build context is the folder that holds the `aegis-orchestrator` clone, not the clone itself. Run these there:
+
 ```bash
 # Multi-stage (self-contained, no local toolchain)
-docker build -f docker/Dockerfile.runtime -t aegis-runtime:local .
+docker build -f aegis-orchestrator/docker/Dockerfile.runtime -t aegis-runtime:local .
 
-# Slim (pre-built binary — must exist at repo root as ./aegis)
-cargo build --release && cp target/release/aegis .
-docker build -f docker/Dockerfile.runtime-slim -t aegis-runtime:local .
+# Slim (pre-built binary — must exist in this folder as ./aegis)
+(cd aegis-orchestrator && cargo build --release --bin aegis --locked)
+cp aegis-orchestrator/target/release/aegis .
+docker build -f aegis-orchestrator/docker/Dockerfile.runtime-slim -t aegis-runtime:local .
 ```
+
+`Dockerfile.runtime` copies the manifest of each crate by itself. A new workspace member, or a new crate named by path, is added there too; `tests/ci/image_crates.bats` fails until it is.
 
 To build the Temporal Worker image locally, clone [aegis-temporal-worker](https://github.com/100monkeys-ai/aegis-temporal-worker) and run `docker build -t aegis-temporal-worker:local .` from that repo root.
 

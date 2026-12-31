@@ -126,7 +126,7 @@ platform_chowns() {
 }
 
 @test "every runtime image has the worker's volume folder, made before /app is given to aegis" {
-  for file in Dockerfile Dockerfile.runtime Dockerfile.runtime-slim; do
+  for file in Dockerfile.runtime Dockerfile.runtime-slim; do
     made="$(grep -n 'mkdir -p .*/app/platform/temporal-worker' "$docker/$file" | cut -d: -f1)"
     given="$(grep -n 'chown -R aegis:aegis /app ' "$docker/$file" | cut -d: -f1)"
     [ -n "$made" ]

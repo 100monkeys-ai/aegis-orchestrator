@@ -23,7 +23,8 @@ WORKDIR /app
 COPY aegis-orchestrator/rust-toolchain.toml ./rust-toolchain.toml
 RUN rustup toolchain install && rustc --version
 
-# Copy workspace Cargo files for dependency caching
+# Copy workspace Cargo files for dependency caching: every member's manifest,
+# and that of every crate one of them names by path (tests/ci/image_crates.bats)
 COPY aegis-orchestrator/Cargo.toml ./Cargo.toml
 COPY aegis-orchestrator/Cargo.lock ./Cargo.lock
 COPY aegis-orchestrator/orchestrator/core/Cargo.toml ./orchestrator/core/
@@ -31,21 +32,23 @@ COPY aegis-orchestrator/orchestrator/swarm/Cargo.toml ./orchestrator/swarm/
 COPY aegis-orchestrator/cli/Cargo.toml ./cli/
 COPY aegis-orchestrator/sdks/Cargo.toml ./sdks/
 COPY aegis-orchestrator/vendor/aegis-proto/Cargo.toml ./vendor/aegis-proto/Cargo.toml
+COPY aegis-orchestrator/vendor/seal-protocol/rust/Cargo.toml ./vendor/seal-protocol/rust/Cargo.toml
 
 # Create dummy source files to build dependencies
-RUN mkdir -p orchestrator/core/src orchestrator/swarm/src cli/src sdks/src vendor/aegis-proto/src && \
+RUN mkdir -p orchestrator/core/src orchestrator/swarm/src cli/src sdks/src vendor/aegis-proto/src vendor/seal-protocol/rust/src && \
     echo "fn main() {}" > cli/src/main.rs && \
     echo "pub fn dummy() {}" > orchestrator/core/src/lib.rs && \
     echo "pub fn dummy() {}" > orchestrator/swarm/src/lib.rs && \
     echo "pub fn dummy() {}" > sdks/src/lib.rs && \
-    echo "pub fn dummy() {}" > vendor/aegis-proto/src/lib.rs
+    echo "pub fn dummy() {}" > vendor/aegis-proto/src/lib.rs && \
+    echo "pub fn dummy() {}" > vendor/seal-protocol/rust/src/lib.rs
 
 # Build dependencies only (skip building to avoid edition2024 issues with dummy files)
 # We'll do a full build after copying real source
 RUN cargo fetch --locked
 
 # Remove dummy source files (keep cargo cache)
-RUN rm -rf orchestrator/core/src orchestrator/swarm/src cli/src sdks/src vendor/aegis-proto/src target
+RUN rm -rf orchestrator/core/src orchestrator/swarm/src cli/src sdks/src vendor/aegis-proto/src vendor/seal-protocol/rust/src target
 
 # Copy actual source code
 COPY aegis-orchestrator/orchestrator/core ./orchestrator/core
@@ -56,6 +59,7 @@ COPY aegis-orchestrator/cli/migrations ./cli/migrations
 COPY aegis-orchestrator/sdks/src ./sdks/src
 COPY aegis-orchestrator/proto ./proto
 COPY aegis-orchestrator/vendor/aegis-proto ./vendor/aegis-proto
+COPY aegis-orchestrator/vendor/seal-protocol ./vendor/seal-protocol
 
 # Build the actual binary with all real source
 RUN cargo build --release --bin aegis --locked
@@ -115,7 +119,7 @@ EXPOSE 8088 50051
 # (CONTAINER_RUNTIME_GID=<host-gid>) so the container's group aligns with the host's.
 ARG CONTAINER_RUNTIME_GID=989
 # /app/platform/temporal-worker is where the temporal worker's certificate
-# volume mounts, as in docker/Dockerfile: an empty volume takes its owner from
+# volume mounts: an empty volume takes its owner from
 # this folder, so the runtime (uid 10000) can write there. The entrypoint
 # mends a volume that already has another owner.
 RUN groupadd -g ${CONTAINER_RUNTIME_GID} container-runtime || true && \

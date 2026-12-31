@@ -13,14 +13,3 @@ ROOT="$BATS_TEST_DIRNAME/../.."
     echo "$output"
     [ "$status" -eq 1 ]
 }
-
-@test "the builder stages check rustup-init against a pinned sha256 before running it" {
-    for f in "$ROOT/docker/Dockerfile" "$ROOT/docker/Dockerfile.builder"; do
-        grep -q 'static.rust-lang.org/rustup/archive/' "$f"
-        grep -qE 'sha256sum -c' "$f"
-        # The check comes before the run.
-        check=$(grep -n 'sha256sum -c' "$f" | head -1 | cut -d: -f1)
-        runs=$(grep -n '/tmp/rustup-init -y' "$f" | head -1 | cut -d: -f1)
-        [ -n "$check" ] && [ -n "$runs" ] && [ "$check" -lt "$runs" ]
-    done
-}

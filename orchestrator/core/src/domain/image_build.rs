@@ -1056,8 +1056,6 @@ mod tests {
     #[test]
     fn the_repositorys_own_build_files_are_written_plainly() {
         for text in [
-            include_str!("../../../../docker/Dockerfile"),
-            include_str!("../../../../docker/Dockerfile.builder"),
             include_str!("../../../../docker/Dockerfile.document-renderer"),
             include_str!("../../../../docker/Dockerfile.git"),
             include_str!("../../../../docker/Dockerfile.model-whisper"),
