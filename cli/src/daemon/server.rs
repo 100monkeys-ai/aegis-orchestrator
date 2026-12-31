@@ -286,6 +286,53 @@ pub fn daemon_person_tiers(
     )
 }
 
+/// The credential service as the daemon builds it over its database (BC-11,
+/// ADR-078): the one `start_daemon` hands to every route and tool that
+/// stores, shares or uses a credential. Built here and not inside
+/// `start_daemon`, so that `cli/tests/credential_service_wiring.rs` holds
+/// this same wiring to what a person may do with it.
+pub fn daemon_credential_service(
+    pool: &PgPool,
+    secrets: Arc<aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager>,
+    event_bus: Arc<EventBus>,
+    oauth_providers: Arc<
+        aegis_orchestrator_core::application::credential_service::OAuthProviderRegistry,
+    >,
+    app_token_address: String,
+) -> StandardCredentialManagementService {
+    use aegis_orchestrator_core::domain::team::{MembershipRepository, TeamRepository};
+    use aegis_orchestrator_core::infrastructure::repositories::{
+        PgMembershipRepository, PgTeamRepository,
+    };
+
+    let repo: Arc<dyn CredentialBindingRepository> =
+        Arc::new(PostgresCredentialBindingRepository::new(pool.clone()));
+    // Team-scoped bindings are authorised against ADR-111
+    // memberships (security audit 003 F-1).
+    let memberships: Arc<dyn MembershipRepository> =
+        Arc::new(PgMembershipRepository::new(pool.clone()));
+    let teams: Arc<dyn TeamRepository> = Arc::new(PgTeamRepository::new(pool.clone()));
+    StandardCredentialManagementService::new(repo, secrets, event_bus, oauth_providers)
+        .with_membership_repo(memberships.clone())
+        // What is shared with a team's whole tenant is stored and changed
+        // by an owner or admin of the team anchored at that tenant (ADR-158
+        // R14). Without the teams nobody is one, and every such store and
+        // change is refused (aegis-architecture ITEM-461).
+        .with_team_repo(teams.clone())
+        // A call in a team's workspace carries a connection only
+        // while its person is an active member of the active team.
+        .with_team_members(teams, memberships)
+        // ADR-078 SD5: each new credential and OAuth connection is
+        // held to its person's tier, read from the database.
+        .with_person_tiers(daemon_person_tiers(pool))
+        .with_app_token_address(app_token_address)
+        // A run's use of a binding's value is recorded in
+        // admin_audit_log (AEGIS ADR-150 V5, V7).
+        .with_vault_audit(Arc::new(
+            aegis_orchestrator_core::infrastructure::repositories::postgres_vault_audit::PostgresVaultAuditSink::new(pool.clone()),
+        ))
+}
+
 /// A tenant's own tier context, for a workflow run no person started
 /// (AEGIS ADR-169 D2): the tier every quota reads.
 pub fn daemon_tenant_run_contexts(
@@ -2876,8 +2923,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let credential_service: Option<Arc<dyn CredentialManagementService>> = match db_pool.as_ref() {
         None => None,
         Some(pool) => {
-            let repo = Arc::new(PostgresCredentialBindingRepository::new(pool.clone()))
-                as Arc<dyn CredentialBindingRepository>;
             // OAuth provider registry (RFC 6749 §4.1.3 token exchange),
             // loaded from `spec.oauth_providers` (AEGIS ADR-125 D2).
             // Requests against unregistered providers return
@@ -2895,42 +2940,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             let oauth_providers = Arc::new(registry);
             // An App's signature leaves only for an https address.
             config.spec.app_connections.validate()?;
-            // Team-scoped bindings are authorised against ADR-111
-            // memberships (security audit 003 F-1).
-            let memberships = Arc::new(
-                aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(
-                    pool.clone(),
-                ),
-            )
-                as Arc<dyn aegis_orchestrator_core::domain::team::MembershipRepository>;
-            let service = Arc::new(
-                StandardCredentialManagementService::new(
-                    repo,
-                    secrets_manager.clone(),
-                    event_bus.clone(),
-                    oauth_providers,
-                )
-                .with_membership_repo(memberships.clone())
-                // A call in a team's workspace carries a connection only
-                // while its person is an active member of the active team.
-                .with_team_members(
-                    Arc::new(
-                        aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
-                            pool.clone(),
-                        ),
-                    ),
-                    memberships,
-                )
-                // ADR-078 SD5: each new credential and OAuth connection is
-                // held to its person's tier, read from the database.
-                .with_person_tiers(daemon_person_tiers(pool))
-                .with_app_token_address(config.spec.app_connections.token_address.clone())
-                // A run's use of a binding's value is recorded in
-                // admin_audit_log (AEGIS ADR-150 V5, V7).
-                .with_vault_audit(Arc::new(
-                    aegis_orchestrator_core::infrastructure::repositories::postgres_vault_audit::PostgresVaultAuditSink::new(pool.clone()),
-                )),
-            );
+            let service = Arc::new(daemon_credential_service(
+                pool,
+                secrets_manager.clone(),
+                event_bus.clone(),
+                oauth_providers,
+                config.spec.app_connections.token_address.clone(),
+            ));
             tool_credentials = Some(service.clone() as Arc<dyn ToolCredentialSource>);
             mailbox_source = Some(service.clone() as Arc<dyn ToolMailboxSource>);
             calendar_source = Some(service.clone() as Arc<dyn ToolCalendarSource>);
@@ -7760,32 +7776,29 @@ models:
         }
     }
 
-    /// The daemon gives the credential service the stores of teams and of
-    /// their members, without which no call in a team's workspace carries a
-    /// connection. Read from its own source, as the listener's wiring below
-    /// is; what the service does with them is proved in core by
-    /// `connections_of_a_call_tests`.
+    /// The daemon builds its credential service with
+    /// `daemon_credential_service` and nowhere else. Read from its own
+    /// source, as the listener's wiring below is; what a person may do with
+    /// the service so built (the stores of teams and of their members among
+    /// it) is proved over PostgreSQL by
+    /// `cli/tests/credential_service_wiring.rs`.
     #[test]
-    fn the_daemon_gives_the_credential_service_the_teams_and_their_members() {
+    fn the_daemon_builds_its_credential_service_in_one_place() {
         let source = include_str!("server.rs");
         let start = source
             .find("pub async fn start_daemon(")
             .expect("server.rs defines start_daemon");
         let body = &source[start..];
         let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
-        let built = &body[body
-            .find("StandardCredentialManagementService::new(")
-            .expect("the daemon builds the credential service")..];
-        let built = &built[..built
-            .find("tool_credentials = Some(")
-            .expect("the daemon hands the credential service on")];
-        // Without white space, so a reformatting does not change it.
-        let built: String = built.split_whitespace().collect();
-        let wiring = ".with_team_members(Arc::new(aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(pool.clone()";
         assert_eq!(
-            built.matches(wiring).count(),
+            body.matches("Arc::new(daemon_credential_service(").count(),
             1,
-            "the credential service is not given its teams and members once"
+            "the daemon does not build its credential service with daemon_credential_service once"
+        );
+        assert_eq!(
+            body.matches("StandardCredentialManagementService::new(").count(),
+            0,
+            "the daemon builds a credential service of its own, past daemon_credential_service"
         );
     }
 
