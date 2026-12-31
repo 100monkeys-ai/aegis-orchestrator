@@ -333,18 +333,21 @@ impl Capability {
 
     fn path_in_allowlist(&self, path: &str, allowlist: &[PathBuf]) -> bool {
         let path_buf = PathBuf::from(path);
+        // A path is matched by its components as they are written, so one with
+        // a `..` segment is in no allowlist (zaru ITEM-1790).
+        if path_buf
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
         for allowed_path in allowlist {
             // Direct match (absolute paths)
             if path_buf.starts_with(allowed_path) {
                 return true;
             }
-            // Relative path resolution: treat as relative to the allowed directory,
-            // but only if no component is ".." (blocks traversal attacks)
-            if !path_buf.has_root()
-                && !path_buf
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
+            // Relative path resolution: treat as relative to the allowed directory
+            if !path_buf.has_root() {
                 let resolved = allowed_path.join(&path_buf);
                 if resolved.starts_with(allowed_path) {
                     return true;
@@ -459,6 +462,37 @@ mod tests {
         assert!(cap_empty
             .allows("fs.read", &json!({"path": "solution.py"}))
             .is_err());
+    }
+
+    /// A path is matched by its components as they are written, so one with a
+    /// `..` segment is outside every path allowlist, absolute or relative
+    /// (zaru ITEM-1790). The SEAL gateway matches alike.
+    #[test]
+    fn a_path_with_a_parent_segment_is_outside_the_path_allowlist() {
+        let cap = Capability {
+            path_allowlist: Some(vec![PathBuf::from("/workspace")]),
+            ..tool_only("fs.*")
+        };
+        for path in [
+            "/workspace/../other/file",
+            "/workspace/a/../../other/file",
+            "/workspace/a/../b.txt",
+            "a/../b.txt",
+        ] {
+            assert!(
+                matches!(
+                    cap.allows("fs.read", &json!({ "path": path })),
+                    Err(PolicyViolation::PathOutsideBoundary { .. })
+                ),
+                "{path} must be refused"
+            );
+        }
+        for path in ["/workspace/a/./b.txt", "/workspace/a/b.txt", "a/b.txt"] {
+            assert!(
+                cap.allows("fs.read", &json!({ "path": path })).is_ok(),
+                "{path} must be admitted"
+            );
+        }
     }
 
     /// Regression for finding 4.28 (002 audit): the domain allowlist must
