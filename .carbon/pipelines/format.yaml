@@ -40,7 +40,8 @@ spec:
         command:
           - |
             set -eu
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             cargo fmt --all -- -l > /tmp/changed
             sort -u /tmp/changed | while read -r file; do
               path="${file#/src/}"

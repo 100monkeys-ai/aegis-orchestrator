@@ -34,6 +34,14 @@ use super::fsal_backend::FsalBackend;
 /// would exhaust the thread pool and starve the tokio runtime.
 const GRPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How often a call that changes nothing (a stat, a lookup, a listing, a
+/// read) is sent before the mount answers an error, and the wait before the
+/// second time; each further wait is four times as long: 0.1, 0.4 and 1.6
+/// seconds. A call that got no answer within [`GRPC_CALL_TIMEOUT`] is not
+/// sent again.
+const READ_TRIES: usize = 4;
+const READ_FIRST_WAIT: Duration = Duration::from_millis(100);
+
 /// gRPC-backed FSAL backend for the host-side FUSE daemon.
 ///
 /// Connects to the orchestrator's `FsalService` and translates domain
@@ -140,6 +148,41 @@ fn timeout_to_fsal_error(_: tokio::time::error::Elapsed) -> FsalError {
     ))
 }
 
+/// The answer to the call `ask` sends, a call that changes nothing. One lost
+/// with the connection to the orchestrator under it is sent again (ITEM-566:
+/// a step's `cp` of its tree got "Input/output error" for files that were
+/// there), each time as a call of its own, to which `ask` gives its own
+/// request_id; the channel reconnects for it. An error the orchestrator
+/// answered is final at once.
+async fn asked_again<T, F, Fut>(call: &'static str, path: &str, ask: F) -> Result<T, FsalError>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+{
+    let mut wait = READ_FIRST_WAIT;
+    let mut tries = 1;
+    loop {
+        let status = match tokio::time::timeout(GRPC_CALL_TIMEOUT, ask()).await {
+            Err(elapsed) => return Err(timeout_to_fsal_error(elapsed)),
+            Ok(Ok(answer)) => return Ok(answer.into_inner()),
+            Ok(Err(status)) => status,
+        };
+        if tries == READ_TRIES || !connection_lost(&status) {
+            return Err(grpc_to_fsal_error(status));
+        }
+        tracing::warn!(
+            call,
+            %path,
+            tries,
+            error = %status,
+            "the connection to the orchestrator was lost under a read; it is asked again"
+        );
+        tokio::time::sleep(wait).await;
+        wait *= 4;
+        tries += 1;
+    }
+}
+
 /// A fresh id for one FSAL call (zaru ITEM-1462). It is inside the message
 /// the call's SEAL envelope signs, so two otherwise identical calls (the
 /// same Getattr of the same path, twice in a second) have different replay
@@ -166,9 +209,9 @@ impl FsalBackend for GrpcFsalBackend {
         gid: u32,
         workflow_execution_id: Option<uuid::Uuid>,
     ) -> Result<FileAttributes, FsalError> {
-        let resp = tokio::time::timeout(
-            GRPC_CALL_TIMEOUT,
-            self.client.clone().getattr(FsalGetattrRequest {
+        let resp = asked_again("getattr", path, || {
+            let mut client = self.client.clone();
+            let request = FsalGetattrRequest {
                 execution_id: execution_id.0.to_string(),
                 volume_id: volume_id.0.to_string(),
                 path: path.to_string(),
@@ -176,12 +219,10 @@ impl FsalBackend for GrpcFsalBackend {
                 container_gid: gid,
                 workflow_execution_id: wf_id_to_proto(workflow_execution_id),
                 request_id: request_id(),
-            }),
-        )
-        .await
-        .map_err(timeout_to_fsal_error)?
-        .map_err(grpc_to_fsal_error)?
-        .into_inner();
+            };
+            async move { client.getattr(request).await }
+        })
+        .await?;
 
         Ok(FileAttributes {
             file_type: parse_file_type(&resp.file_type),
@@ -202,9 +243,9 @@ impl FsalBackend for GrpcFsalBackend {
         parent_path: &str,
         name: &str,
     ) -> Result<AegisFileHandle, FsalError> {
-        let resp = tokio::time::timeout(
-            GRPC_CALL_TIMEOUT,
-            self.client.clone().lookup(FsalLookupRequest {
+        let resp = asked_again("lookup", name, || {
+            let mut client = self.client.clone();
+            let request = FsalLookupRequest {
                 execution_id: handle
                     .execution_id()
                     .map(|id| id.0.to_string())
@@ -214,12 +255,10 @@ impl FsalBackend for GrpcFsalBackend {
                 name: name.to_string(),
                 workflow_execution_id: wf_id_to_proto(handle.workflow_execution_id()),
                 request_id: request_id(),
-            }),
-        )
-        .await
-        .map_err(timeout_to_fsal_error)?
-        .map_err(grpc_to_fsal_error)?
-        .into_inner();
+            };
+            async move { client.lookup(request).await }
+        })
+        .await?;
 
         AegisFileHandle::from_bytes(&resp.file_handle)
     }
@@ -232,21 +271,19 @@ impl FsalBackend for GrpcFsalBackend {
         policy: &FsalAccessPolicy,
         workflow_execution_id: Option<uuid::Uuid>,
     ) -> Result<Vec<DirEntry>, FsalError> {
-        let resp = tokio::time::timeout(
-            GRPC_CALL_TIMEOUT,
-            self.client.clone().readdir(FsalReaddirRequest {
+        let resp = asked_again("readdir", path, || {
+            let mut client = self.client.clone();
+            let request = FsalReaddirRequest {
                 execution_id: execution_id.0.to_string(),
                 volume_id: volume_id.0.to_string(),
                 path: path.to_string(),
                 policy: policy_to_proto(policy),
                 workflow_execution_id: wf_id_to_proto(workflow_execution_id),
                 request_id: request_id(),
-            }),
-        )
-        .await
-        .map_err(timeout_to_fsal_error)?
-        .map_err(grpc_to_fsal_error)?
-        .into_inner();
+            };
+            async move { client.readdir(request).await }
+        })
+        .await?;
 
         Ok(resp
             .entries
@@ -266,9 +303,9 @@ impl FsalBackend for GrpcFsalBackend {
         offset: u64,
         size: usize,
     ) -> Result<Vec<u8>, FsalError> {
-        let resp = tokio::time::timeout(
-            GRPC_CALL_TIMEOUT,
-            self.client.clone().read(FsalReadRequest {
+        let resp = asked_again("read", path, || {
+            let mut client = self.client.clone();
+            let request = FsalReadRequest {
                 execution_id: handle
                     .execution_id()
                     .map(|id| id.0.to_string())
@@ -280,12 +317,10 @@ impl FsalBackend for GrpcFsalBackend {
                 size: size as u32,
                 workflow_execution_id: wf_id_to_proto(handle.workflow_execution_id()),
                 request_id: request_id(),
-            }),
-        )
-        .await
-        .map_err(timeout_to_fsal_error)?
-        .map_err(grpc_to_fsal_error)?
-        .into_inner();
+            };
+            async move { client.read(request).await }
+        })
+        .await?;
 
         Ok(resp.data)
     }
@@ -571,7 +606,6 @@ mod tests {
         FsalCreateFileResponse, FsalGetattrResponse, FsalLookupResponse, FsalMutateResponse,
         FsalReadResponse, FsalReaddirResponse, FsalWriteResponse,
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -584,7 +618,13 @@ mod tests {
         writes: parking_lot::Mutex<Vec<(u64, Vec<u8>)>>,
         creates: parking_lot::Mutex<Vec<(String, u32)>>,
         modes: parking_lot::Mutex<Vec<(String, u32)>>,
+        /// Every call that changes nothing and reached it: its name and
+        /// what it asked for.
+        asked: parking_lot::Mutex<Vec<String>>,
     }
+
+    /// The path whose read the recording orchestrator answers with an error.
+    const REFUSED: &str = "/src/refused.rs";
 
     /// The service the test serves, sharing its recording with the test.
     struct Recorder(Arc<Recording>);
@@ -593,27 +633,54 @@ mod tests {
     impl FsalService for Recorder {
         async fn getattr(
             &self,
-            _: Request<FsalGetattrRequest>,
+            request: Request<FsalGetattrRequest>,
         ) -> Result<Response<FsalGetattrResponse>, Status> {
-            Err(Status::unimplemented("getattr"))
+            let path = request.into_inner().path;
+            self.0.asked.lock().push(format!("getattr {path}"));
+            Ok(Response::new(FsalGetattrResponse {
+                size: 5,
+                file_type: "file".to_string(),
+                ..Default::default()
+            }))
         }
         async fn lookup(
             &self,
-            _: Request<FsalLookupRequest>,
+            request: Request<FsalLookupRequest>,
         ) -> Result<Response<FsalLookupResponse>, Status> {
-            Err(Status::unimplemented("lookup"))
+            let name = request.into_inner().name;
+            self.0.asked.lock().push(format!("lookup {name}"));
+            let path = format!("/src/{name}");
+            let handle = AegisFileHandle::new(ExecutionId::new(), VolumeId::new(), &path);
+            Ok(Response::new(FsalLookupResponse {
+                file_handle: handle.to_bytes().unwrap(),
+            }))
         }
         async fn readdir(
             &self,
-            _: Request<FsalReaddirRequest>,
+            request: Request<FsalReaddirRequest>,
         ) -> Result<Response<FsalReaddirResponse>, Status> {
-            Err(Status::unimplemented("readdir"))
+            let path = request.into_inner().path;
+            self.0.asked.lock().push(format!("readdir {path}"));
+            let entry = crate::infrastructure::aegis_runtime_proto::FsalDirEntry {
+                name: "a.rs".to_string(),
+                file_type: "file".to_string(),
+            };
+            Ok(Response::new(FsalReaddirResponse {
+                entries: vec![entry],
+            }))
         }
         async fn read(
             &self,
-            _: Request<FsalReadRequest>,
+            request: Request<FsalReadRequest>,
         ) -> Result<Response<FsalReadResponse>, Status> {
-            Err(Status::unimplemented("read"))
+            let path = request.into_inner().path;
+            self.0.asked.lock().push(format!("read {path}"));
+            if path == REFUSED {
+                return Err(Status::internal("the filer did not answer"));
+            }
+            Ok(Response::new(FsalReadResponse {
+                data: b"bytes".to_vec(),
+            }))
         }
         async fn write(
             &self,
@@ -693,14 +760,25 @@ mod tests {
         upstream: std::net::SocketAddr,
         marker: &'static [u8],
     ) -> std::net::SocketAddr {
+        proxy_dropping(upstream, marker, 1).await
+    }
+
+    /// A TCP proxy to `upstream` that, the first `times` times it sees
+    /// `marker` in what the client sends, drops that connection there, the
+    /// call unsent, and forwards everything else.
+    async fn proxy_dropping(
+        upstream: std::net::SocketAddr,
+        marker: &'static [u8],
+        times: usize,
+    ) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let dropped = Arc::new(AtomicBool::new(false));
+        let left = Arc::new(parking_lot::Mutex::new(times));
         tokio::spawn(async move {
             loop {
                 let (client, _) = listener.accept().await.unwrap();
                 let server = TcpStream::connect(upstream).await.unwrap();
-                let dropped = dropped.clone();
+                let left = left.clone();
                 tokio::spawn(async move {
                     let (mut client_read, mut client_write) = client.into_split();
                     let (mut server_read, mut server_write) = server.into_split();
@@ -712,8 +790,12 @@ mod tests {
                                 Ok(n) => n,
                             };
                             let seen = buffer[..n].windows(marker.len()).any(|w| w == marker);
-                            if seen && !dropped.swap(true, Ordering::SeqCst) {
-                                return; // drop the connection, the write unsent
+                            if seen {
+                                let mut left = left.lock();
+                                if *left > 0 {
+                                    *left -= 1;
+                                    return; // drop the connection, the call unsent
+                                }
                             }
                             if server_write.write_all(&buffer[..n]).await.is_err() {
                                 return;
@@ -773,6 +855,122 @@ mod tests {
             vec![(4096, b"PACK-BYTES-AT-4096".to_vec())],
             "the orchestrator did not receive the write once, at its offset"
         );
+    }
+
+    /// A backend whose connection to an orchestrator that answers is dropped
+    /// the first `times` times it sends `marker`, with what that orchestrator
+    /// was asked.
+    async fn backend_dropping(
+        marker: &'static [u8],
+        times: usize,
+    ) -> (GrpcFsalBackend, Arc<Recording>) {
+        let recording = Arc::new(Recording::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let service = FsalServiceServer::new(Recorder(recording.clone()));
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let proxy = proxy_dropping(upstream, marker, times).await;
+        let backend = GrpcFsalBackend::connect(&format!("http://{proxy}"))
+            .await
+            .unwrap();
+        (backend, recording)
+    }
+
+    /// ITEM-566: a step's `cp` of its tree got "Input/output error" for a
+    /// file that was there. A read changes nothing, so one lost with the
+    /// connection to the orchestrator under it is asked again, and reaches
+    /// the orchestrator once.
+    #[tokio::test]
+    async fn a_read_lost_with_its_connection_is_asked_again() {
+        let (backend, recording) = backend_dropping(b"/src/read-lost-once.rs", 1).await;
+        let path = "/src/read-lost-once.rs";
+        let handle = AegisFileHandle::new(ExecutionId::new(), VolumeId::new(), path);
+        let read = backend
+            .read(&handle, path, &FsalAccessPolicy::default(), 0, 5)
+            .await;
+
+        assert_eq!(read.map_err(|e| e.to_string()), Ok(b"bytes".to_vec()));
+        let asked = recording.asked.lock().clone();
+        assert_eq!(asked, [format!("read {path}")]);
+    }
+
+    /// ITEM-566: the same `cp` got "cannot stat" for a file that was there.
+    #[tokio::test]
+    async fn a_stat_lost_with_its_connection_is_asked_again() {
+        let (backend, recording) = backend_dropping(b"/src/stat-lost-once.rs", 1).await;
+        let path = "/src/stat-lost-once.rs";
+        let stat = backend
+            .getattr(ExecutionId::new(), VolumeId::new(), path, 1000, 1000, None)
+            .await;
+
+        assert_eq!(stat.map(|a| a.size).map_err(|e| e.to_string()), Ok(5));
+        let asked = recording.asked.lock().clone();
+        assert_eq!(asked, [format!("getattr {path}")]);
+    }
+
+    /// A stat through the mount is a lookup and then a getattr: the lookup
+    /// is asked again as well.
+    #[tokio::test]
+    async fn a_lookup_lost_with_its_connection_is_asked_again() {
+        let (backend, recording) = backend_dropping(b"looked-up.rs", 1).await;
+        let parent = AegisFileHandle::new(ExecutionId::new(), VolumeId::new(), "/src");
+        let found = backend.lookup(&parent, "/src", "looked-up.rs").await;
+
+        assert_eq!(found.map(|_| ()).map_err(|e| e.to_string()), Ok(()));
+        let asked = recording.asked.lock().clone();
+        assert_eq!(asked, ["lookup looked-up.rs"]);
+    }
+
+    /// A listing changes nothing either.
+    #[tokio::test]
+    async fn a_listing_lost_with_its_connection_is_asked_again() {
+        let (backend, recording) = backend_dropping(b"/src/listed-once", 1).await;
+        let path = "/src/listed-once";
+        let policy = FsalAccessPolicy::default();
+        let listed = backend
+            .readdir(ExecutionId::new(), VolumeId::new(), path, &policy, None)
+            .await;
+
+        let entries = listed.map(|entries| entries.len());
+        assert_eq!(entries.map_err(|e| e.to_string()), Ok(1));
+        let asked = recording.asked.lock().clone();
+        assert_eq!(asked, [format!("readdir {path}")]);
+    }
+
+    /// A read whose connection is lost every time ends with an error after
+    /// a few tries, and none of them reached the orchestrator.
+    #[tokio::test]
+    async fn a_read_lost_every_time_is_not_asked_without_end() {
+        let (backend, recording) = backend_dropping(b"/src/lost.rs", usize::MAX).await;
+        let path = "/src/lost.rs";
+        let handle = AegisFileHandle::new(ExecutionId::new(), VolumeId::new(), path);
+        let read = backend
+            .read(&handle, path, &FsalAccessPolicy::default(), 0, 5)
+            .await;
+
+        assert!(read.is_err(), "a read nobody answered gave bytes");
+        assert!(recording.asked.lock().is_empty());
+    }
+
+    /// An error the orchestrator answered is final: the read is sent once.
+    #[tokio::test]
+    async fn a_read_the_orchestrator_refused_is_not_asked_again() {
+        let (backend, recording) = backend_dropping(b"never sent", 0).await;
+        let path = REFUSED;
+        let handle = AegisFileHandle::new(ExecutionId::new(), VolumeId::new(), path);
+        let read = backend
+            .read(&handle, path, &FsalAccessPolicy::default(), 0, 5)
+            .await;
+
+        assert!(read.is_err(), "a read the orchestrator refused gave bytes");
+        let asked = recording.asked.lock().clone();
+        assert_eq!(asked, [format!("read {path}")]);
     }
 
     /// ITEM-1418: the mount's create carries the mode it asks for, and its

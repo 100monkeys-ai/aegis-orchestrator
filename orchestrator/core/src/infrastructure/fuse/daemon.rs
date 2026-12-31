@@ -707,15 +707,12 @@ impl FuseFsal {
 
         let (parent_handle, parent_path) = self.resolve_inode(parent).ok_or(Errno::ENOENT)?;
 
+        let child_path = Self::child_path(&parent_path, name);
+
         // Perform FSAL lookup to get a child handle
         let child_handle = self
             .block_on(self.backend.lookup(&parent_handle, &parent_path, name))
-            .map_err(|e| {
-                debug!(error = %e, "FUSE lookup failed");
-                fsal_error_to_errno(&e)
-            })?;
-
-        let child_path = Self::child_path(&parent_path, name);
+            .map_err(|e| lookup_failed(&child_path, &e))?;
 
         // Get attributes for the child
         match self.block_on(self.backend.getattr(
@@ -735,9 +732,8 @@ impl FuseFsal {
                 // The FSAL's LOOKUP builds the child's handle without touching
                 // storage, so a name the volume does not hold surfaces here, as
                 // ENOENT; a stat that failed is EIO.
-                debug!(error = %e, path = %child_path, "FUSE lookup getattr failed");
                 metrics::counter!("aegis_fuse_operations_total", "operation" => "lookup", "result" => "error").increment(1);
-                Err(fsal_error_to_errno(&e))
+                Err(lookup_failed(&child_path, &e))
             }
         }
     }
@@ -811,7 +807,7 @@ impl FuseFsal {
                 Ok(data)
             }
             Err(e) => {
-                error!(error = %e, ino = ino, "FUSE read failed");
+                error!(error = %e, ino = ino, path = %path, "FUSE read failed");
                 metrics::counter!("aegis_fuse_operations_total", "operation" => "read", "result" => "error").increment(1);
                 Err(fsal_error_to_errno(&e))
             }
@@ -1740,6 +1736,26 @@ fn no_room_to_list(_: NoRoom) -> Errno {
     debug!("FUSE mount at its limit for kept listings");
     metrics::counter!("aegis_mount_listings_refused_total", "transport" => "fuse").increment(1);
     Errno::ENOMEM
+}
+
+/// The errno a LOOKUP that failed is answered with, said in the log. A name
+/// the volume does not hold is looked up all the time (git probes for many),
+/// and is said at debug. Any other failure reaches the step as an error of a
+/// file that may well be there, so it is said with the path and the
+/// backend's own answer (ITEM-566: a `cp` got "Input/output error" from a
+/// stat, and the mount's log had no line for it).
+fn lookup_failed(path: &str, e: &crate::domain::fsal::FsalError) -> Errno {
+    use crate::domain::fsal::FsalError;
+    use crate::domain::storage::StorageError;
+    match e {
+        FsalError::VolumeNotFound(_)
+        | FsalError::VolumeNotAttached(_)
+        | FsalError::Storage(StorageError::FileNotFound(_) | StorageError::NotFound(_)) => {
+            debug!(error = %e, path = %path, "FUSE lookup: the name is not there");
+        }
+        _ => error!(error = %e, path = %path, "FUSE lookup failed"),
+    }
+    fsal_error_to_errno(e)
 }
 
 /// Map FSAL errors to fuser `Errno` values for FUSE responses.

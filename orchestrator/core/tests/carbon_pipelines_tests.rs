@@ -112,6 +112,24 @@ fn the_formatter_writes_nothing() {
     assert!(format.contains("mount_path: /workspace, read_only: true"));
 }
 
+/// Under `set -e` a command in front of `&&` may fail without ending the
+/// script. A step whose copy of the tree failed on one file went on in a
+/// folder without its files, and failed later with a sentence about another
+/// thing (ITEM-566). So the copy stands on a line of its own.
+#[test]
+fn no_step_copies_its_tree_in_front_of_and() {
+    for file in ["ci.yaml", "format.yaml"] {
+        let text = read(&format!(".carbon/pipelines/{file}"));
+        let hidden: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("cp ") && line.contains("&&"))
+            .collect();
+        assert!(hidden.is_empty(), "{file}: {hidden:?}");
+        assert!(text.contains("\n            cp -a /workspace/. /src/\n"));
+    }
+}
+
 #[test]
 fn the_envelope_is_what_carbon_forge_reads() {
     let ci = ci();

@@ -96,7 +96,8 @@ spec:
             trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
             [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
             echo "tree-files $(find /workspace ! -type d | wc -l)"
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             cargo fmt --all -- --check
         env:
           CARGO_TERM_COLOR: always
@@ -130,7 +131,8 @@ spec:
             apt-get update
             # make and perl build git2's vendored OpenSSL (ITEM-1343).
             apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev make perl
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
         env:
           # One clippy took 6.1 GB on 2026-12-26, and the core is checked twice,
@@ -170,7 +172,8 @@ spec:
             apt-get update
             # make and perl build git2's vendored OpenSSL (ITEM-1343).
             apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev make perl
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             cargo doc \
               --workspace \
               --locked \
@@ -224,7 +227,8 @@ spec:
             apt-get install -y --no-install-recommends shellcheck bats
             shellcheck --version
             bats --version
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             shellcheck install.sh
             bats tests/install
             shellcheck scripts/ci/*.sh
@@ -257,7 +261,8 @@ spec:
             trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
             [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
             echo "tree-files $(find /workspace ! -type d | wc -l)"
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             cargo install cargo-audit --locked --root /cache/tools
             /cache/tools/bin/cargo-audit audit
         env:
@@ -312,7 +317,8 @@ spec:
             # make and perl build git2's vendored OpenSSL (ITEM-1343).
             apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev make perl openssh-server git openssl python3 nodejs procps postgresql-client
             mkdir -p /run/sshd
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             # --keep-going: one run reports every target's compile errors.
             cargo build --workspace --tests --locked --keep-going
             # As GitHub's job: every test binary, some side by side, each run
@@ -416,7 +422,8 @@ spec:
             apt-get update
             # make and perl build git2's vendored OpenSSL (ITEM-1343).
             apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev make perl
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             cargo test -p aegis-orchestrator-core --locked --test seaweedfs_write_back_e2e
         env:
           CARGO_TERM_COLOR: always
