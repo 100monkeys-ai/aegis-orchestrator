@@ -1735,6 +1735,58 @@ pub struct PlatformConfig {
     /// Default: `temporal-worker: worker`.
     #[serde(default = "default_service_roles")]
     pub service_roles: std::collections::BTreeMap<String, String>,
+    /// Whom `((platform.alert_receiver))` names in a provider state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert_receiver: Option<AlertReceiverConfig>,
+}
+
+/// The address alerts go to and the one workspace whose provider states may
+/// name it. Each may be `env:NAME`. Without an address nothing is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertReceiverConfig {
+    pub address: String,
+    /// The workspace's id (`t-` or `u-`), never its name or slug.
+    pub workspace: String,
+}
+
+impl AlertReceiverConfig {
+    /// The workspace and the address; `None` without an address. A pair
+    /// that cannot be used is refused without repeating it.
+    pub fn resolved(
+        &self,
+    ) -> Result<Option<(crate::domain::shared_kernel::TenantId, String)>, &'static str> {
+        let read = |raw: &str| {
+            resolve_env_value(raw)
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default()
+        };
+        let address = read(&self.address);
+        if address.is_empty() {
+            return Ok(None);
+        }
+        let one_address = address
+            .split_once('@')
+            .is_some_and(|(who, at)| !who.is_empty() && !at.is_empty() && !at.contains('@'))
+            && !address
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || ",;<>()\"".contains(c));
+        if !one_address {
+            return Err("its address is not one mail address");
+        }
+        crate::domain::shared_kernel::TenantId::new(read(&self.workspace))
+            .ok()
+            .filter(|workspace| {
+                // A team's id is written with its hyphens; without them it
+                // would match no team, and nobody would be told.
+                workspace.consumer_user_sub().is_some()
+                    || workspace.as_str().strip_prefix("t-").is_some_and(|id| {
+                        uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+                    })
+            })
+            .map(|workspace| Some((workspace, address)))
+            .ok_or("its workspace is not the id of a workspace")
+    }
 }
 
 /// `spec.platform.service_roles` when it is not set: the temporal worker is
@@ -4832,6 +4884,50 @@ mod tests {
             .expect_err("an unknown key of a context")
             .to_string();
         assert!(refused.contains("denylist"), "{refused}");
+    }
+
+    /// The alert receiver is used only with an address and the id of a
+    /// workspace; unset or blank, nothing is said about it.
+    #[test]
+    fn an_alert_receiver_needs_an_address_and_a_workspace_id() {
+        const TEAM: &str = "t-3f0c5a52-6f0a-4c7e-9a51-0b8f6f1f7a10";
+        let resolved = |address: &str, workspace: &str| {
+            AlertReceiverConfig {
+                address: address.into(),
+                workspace: workspace.into(),
+            }
+            .resolved()
+        };
+        let (workspace, address) = resolved(" ops@example.com ", TEAM).unwrap().unwrap();
+        assert_eq!(
+            (workspace.as_str(), address.as_str()),
+            (TEAM, "ops@example.com")
+        );
+        for (address, workspace) in [
+            ("", ""),
+            ("env:AEGIS_TEST_UNSET_A", "env:AEGIS_TEST_UNSET_B"),
+            ("", TEAM),
+        ] {
+            assert_eq!(resolved(address, workspace), Ok(None), "{address:?}");
+        }
+        for (address, workspace) in [
+            ("ops@example.com", ""),
+            ("ops@example.com", "t-acme"),
+            ("ops@example.com", "acme"),
+            // No team has an id without its hyphens.
+            ("ops@example.com", "t-3f0c5a526f0a4c7e9a510b8f6f1f7a10"),
+            ("ops example.com", TEAM),
+            ("@example.com", TEAM),
+            ("ops@example.com, b@example.com", TEAM),
+        ] {
+            let refused = resolved(address, workspace).unwrap_err();
+            assert!(!refused.contains("example.com"), "{refused}");
+        }
+        let platform: PlatformConfig = serde_yaml::from_str(
+            "ca_key: { source: transit }\nfirst_certificates: { source: token_review }",
+        )
+        .unwrap();
+        assert_eq!(platform.alert_receiver, None);
     }
 
     /// The deploy stops a node with 30 s to end in, then kills it.

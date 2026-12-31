@@ -2784,6 +2784,11 @@ impl ToolInvocationService {
                 "ok" => {}
                 _ => failed += 1,
             }
+            // A provider may repeat what it was sent.
+            let diff = match self.provider_state_service.as_ref() {
+                Some(service) => service.hide(tenant, diff),
+                None => diff,
+            };
             let mut result = json!({ "id": id, "status": status, "diff": cut_diff(diff) });
             if let Some(found) = found {
                 result["found"] = found;

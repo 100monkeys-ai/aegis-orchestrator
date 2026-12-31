@@ -60,9 +60,9 @@ pub const TEAM_PROVIDERS_NOTE: &str =
 pub struct ProviderStateService {
     repo: Arc<dyn ProviderStateRepository>,
     registrations: Arc<dyn ProviderRegistrationRepository>,
-    /// The platform's public values a state names as `((platform.NAME))`
-    /// (AEGIS ADR-171): none without `spec.platform`, and a state that names
-    /// one is then refused.
+    /// The platform's values a state names as `((platform.NAME))` (AEGIS
+    /// ADR-171), each given as its reach says: a state that names one this
+    /// orchestrator does not have for its workspace is refused.
     platform: PlatformValues,
     /// Whose yes stands for the read tools of a registration that names an
     /// own MCP server. Without it nobody's does.
@@ -124,10 +124,35 @@ impl ProviderStateService {
         self
     }
 
-    /// The platform's public values, for `((platform.NAME))`.
+    /// The platform's values, for `((platform.NAME))`.
     pub fn with_platform_values(mut self, platform: PlatformValues) -> Self {
         self.platform = platform;
         self
+    }
+
+    /// `text` as a report of `tenant`'s run may hold it: a value of that
+    /// workspace stands as its placeholder.
+    pub fn hide(&self, tenant: &TenantId, text: String) -> String {
+        self.platform.hide(tenant, text)
+    }
+
+    /// Every problem of `manifest` with its registration `provider`. A value
+    /// of one workspace goes only to a provider the platform registered.
+    fn problems(
+        manifest: &ProviderStateManifest,
+        provider: Option<&ProviderRegistration>,
+    ) -> Vec<String> {
+        let mut problems = manifest.problems(provider.map(|r| &r.spec));
+        if provider.is_some_and(|r| r.tenant_id.is_some()) {
+            problems.extend(
+                platform_values::of_one_workspace(&manifest.spec.resources)
+                    .into_iter()
+                    .map(|name| {
+                        format!("((platform.{name})) is given only to a provider of the platform")
+                    }),
+            );
+        }
+        problems
     }
 
     /// Parse `yaml` and validate it against the registration its
@@ -143,7 +168,7 @@ impl ProviderStateService {
             .registrations
             .get(tenant, &manifest.spec.provider)
             .await?;
-        let problems = manifest.problems(provider.as_ref().map(|r| &r.spec));
+        let problems = Self::problems(&manifest, provider.as_ref());
         if problems.is_empty() {
             Ok(manifest)
         } else {
@@ -241,7 +266,7 @@ impl ProviderStateService {
     ) -> Result<(String, Vec<(String, ProviderCall)>), ProviderStateError> {
         let name = &state.manifest.spec.provider;
         let provider = self.registrations.get(tenant, name).await?;
-        let problems = state.manifest.problems(provider.as_ref().map(|r| &r.spec));
+        let problems = Self::problems(&state.manifest, provider.as_ref());
         let provider = match provider {
             Some(provider) if problems.is_empty() => provider,
             _ => return Err(ProviderStateError::Invalid(problems)),
@@ -261,13 +286,14 @@ impl ProviderStateService {
             return Err(ProviderStateError::Invalid(refused));
         }
         let resources = &state.manifest.spec.resources;
-        if let Some(reason) = self.platform.unavailable(&platform_values::used(resources)) {
+        let platform = self.platform.for_workspace(tenant);
+        if let Some(reason) = platform.unavailable(&platform_values::used(resources)) {
             return Err(ProviderStateError::Unavailable(reason));
         }
         let mut manifest = state.manifest.clone();
         manifest.spec.resources = resources
             .iter()
-            .map(|r| platform_values::render(r, &self.platform))
+            .map(|r| platform_values::render(r, &platform))
             .collect();
         let server = provider.spec.server.clone();
         let mut calls = manifest.calls(&provider.spec, check);

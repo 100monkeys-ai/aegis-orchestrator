@@ -476,17 +476,29 @@ async fn open_platform_ca(
     }
 }
 
-/// The platform's public values a host or provider state names as
-/// `((platform.NAME))`: the CA's root when it opened, none otherwise.
+/// The platform's values a host or provider state names as
+/// `((platform.NAME))`: the CA's root when it opened, and the alert receiver
+/// where `config` sets one.
 fn platform_values(
     ca: Option<&Arc<aegis_orchestrator_core::infrastructure::platform_tls::ca::PlatformCa>>,
+    config: Option<&aegis_orchestrator_core::domain::node_config::PlatformConfig>,
 ) -> aegis_orchestrator_core::domain::platform_values::PlatformValues {
-    ca.map(|ca| {
-        aegis_orchestrator_core::domain::platform_values::PlatformValues::with_trust_bundle(
-            ca.trust_bundle_pem(),
-        )
-    })
-    .unwrap_or_default()
+    let values = ca
+        .map(|ca| {
+            aegis_orchestrator_core::domain::platform_values::PlatformValues::with_trust_bundle(
+                ca.trust_bundle_pem(),
+            )
+        })
+        .unwrap_or_default();
+    let receiver = config.and_then(|platform| platform.alert_receiver.as_ref());
+    match receiver.map(|receiver| receiver.resolved()) {
+        Some(Ok(Some((workspace, address)))) => values.with_alert_receiver(workspace, address),
+        Some(Err(reason)) => {
+            tracing::warn!("spec.platform.alert_receiver counts as not set: {reason}");
+            values
+        }
+        Some(Ok(None)) | None => values,
+    }
 }
 
 /// The platform listener on the opened CA, `ca`.
@@ -3688,7 +3700,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     pool.clone(),
                 ),
             ))
-            .with_platform_values(platform_values(platform_ca.as_ref()))
+            .with_platform_values(platform_values(
+                platform_ca.as_ref(),
+                config.spec.platform.as_ref(),
+            ))
             .with_apply_holds(Arc::new(
                 aegis_orchestrator_core::infrastructure::repositories::postgres_provider_apply_holds::PgProviderApplyHolds::new(
                     pool.clone(),
@@ -3710,7 +3725,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 fleet_dispatcher.clone(),
                 Some(secrets_manager.clone()),
             )
-            .with_platform_values(platform_values(platform_ca.as_ref()));
+            .with_platform_values(platform_values(
+                platform_ca.as_ref(),
+                config.spec.platform.as_ref(),
+            ));
             // ADR-157 D6, Placement: the edge daemon on this node's own host,
             // whose applies this node refuses.
             let own_host = config

@@ -294,6 +294,101 @@ async fn a_run_revalidates_against_the_registration_as_it_stands() {
     ));
 }
 
+const POLICY: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: pool-health }
+spec:
+  provider: cloudflare
+  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  resources:
+    - { id: vm, kind: lb_pool, name: pool-a, origins: [ { name: a, address: 192.0.2.1 } ] }
+    - id: mail
+      kind: notification_policy
+      name: pool a
+      alert_type: load_balancing_health_alert
+      filters: { pools: [vm], new_health: [Unhealthy], event_source: [pool] }
+      mechanisms: { email: [ { id: "((platform.alert_receiver))" } ] }
+"#;
+
+fn policies(name: &str) -> ProviderRegistrationSpec {
+    let kinds = ["lb_pool", "notification_policy"].map(|kind| {
+        json!({ "kind": kind, "mode": "code", "tool": "execute", "generator": "cloudflare" })
+    });
+    serde_json::from_value(json!({ "name": name, "server": name, "kinds": kinds })).unwrap()
+}
+
+fn policy_service() -> ProviderStateService {
+    ProviderStateService::new(
+        Arc::new(InMemoryProviderStateRepository::default()),
+        Arc::new(InMemoryProviderRegistrationRepository::with_platform(vec![
+            policies("cloudflare"),
+        ])),
+    )
+}
+
+/// The alert receiver is filled in for the workspace it was set for, in a
+/// plan and an apply; any other workspace is answered as if it were not set.
+#[tokio::test]
+async fn the_alert_receiver_is_filled_in_for_its_own_workspace() {
+    let (a, b) = (tenant("a"), tenant("b"));
+    let unset = policy_service();
+    let set = policy_service().with_platform_values(
+        PlatformValues::default().with_alert_receiver(a.clone(), "ops@example.com".into()),
+    );
+    for check in [true, false] {
+        let mut answers = Vec::new();
+        for (svc, workspace) in [(&unset, &a), (&unset, &b), (&set, &b)] {
+            let state = svc.register(workspace, POLICY, "alice").await.unwrap();
+            match svc.calls(workspace, &state, None, check).await {
+                Err(ProviderStateError::Unavailable(reason)) => answers.push(reason),
+                other => panic!("check {check}: {other:?}"),
+            }
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(answers[0], answers[2]);
+
+        let state = set.register(&a, POLICY, "alice").await.unwrap();
+        let (_, calls) = set.calls(&a, &state, None, check).await.unwrap();
+        let code = |i: usize| match &calls[i].1 {
+            ProviderCall::Execute { args, .. } => args["code"].as_str().unwrap().to_string(),
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            code(1).contains(r#"{"id":"ops@example.com"}"#),
+            "{}",
+            code(1)
+        );
+        assert!(!code(0).contains("ops@example.com"));
+        assert!(!state.manifest_yaml.contains("ops@example.com"));
+        assert_eq!(
+            set.hide(&a, "no such address: ops@example.com".into()),
+            "no such address: ((platform.alert_receiver))"
+        );
+    }
+}
+
+/// Only a provider of the platform is given it, never one a workspace has
+/// registered, whichever workspace asks.
+#[tokio::test]
+async fn a_workspaces_own_provider_is_not_given_the_alert_receiver() {
+    let a = tenant("a");
+    let svc = policy_service().with_platform_values(
+        PlatformValues::default().with_alert_receiver(a.clone(), "ops@example.com".into()),
+    );
+    let own = POLICY.replace("provider: cloudflare", "provider: mine");
+    for workspace in [&a, &tenant("b")] {
+        svc.save_provider(workspace, policies("mine"), "alice")
+            .await
+            .unwrap();
+        let p = svc.validate(workspace, &own).await;
+        assert_eq!(
+            p,
+            ["((platform.alert_receiver)) is given only to a provider of the platform"]
+        );
+    }
+}
+
 /// A state names the platform root as `((platform.trust_bundle))` and the
 /// run declares it in place (AEGIS ADR-171); an orchestrator with no
 /// platform CA refuses the run, and a name that is no platform value is
